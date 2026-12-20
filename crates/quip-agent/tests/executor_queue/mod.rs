@@ -3,7 +3,7 @@
 //! policy the last request used, and one at a time before the first.
 use super::*;
 
-fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) -> NodeId {
+pub(super) fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) -> NodeId {
     let mut store = fixture.journal.store.lock().unwrap();
     let id = NodeId::new();
     store

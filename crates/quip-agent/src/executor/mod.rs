@@ -1166,6 +1166,7 @@ impl Executor {
                         InputAdvance::Appended
                     )
                 {
+                    retry.input_appended();
                     pool_retry = None;
                     continue;
                 }
@@ -1340,6 +1341,7 @@ impl Executor {
                 .stage_pending_mail(lease, &loaded.branch, window, framing, staging)
                 .await?;
             if mail != mail::Staged::Empty {
+                retry.input_appended();
                 framed = true;
                 continuation_staged = continuing;
                 if self.delegated && mail == mail::Staged::Redirect {
@@ -2114,9 +2116,7 @@ impl Executor {
                 requests = requests.saturating_add(1);
                 boundary_policy = Some(policy);
                 let Some(mut generation) = generated else {
-                    // The new input is durable. Its larger prompt can need its
-                    // own compaction. Keep staged mail and the retry limits.
-                    retry.recovered_capacity = false;
+                    retry.input_appended();
                     pool_retry = None;
                     progress.clear_stream();
                     progress.phase(TurnPhase::WaitingForModel);

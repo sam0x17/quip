@@ -86,7 +86,7 @@ pub(super) struct RequestRetry {
     /// Pool failures share a limit of two exclusive retries, including
     /// failures during an in-turn summary.
     pub pool_retries: u32,
-    /// The request's one compaction (plan line 154), kept across its retries.
+    /// One compaction per prompt, kept across retries of the same input.
     /// Spent when a compaction commits, or when the threshold check finds
     /// nothing to remove; the other sites block when nothing can be removed.
     /// A transient summary failure leaves it unspent, so the retried request
@@ -107,6 +107,13 @@ pub(super) struct RequestRetry {
 }
 
 impl RequestRetry {
+    /// Newly committed input can push an already compacted prompt over
+    /// capacity. Give the larger prompt one compaction without renewing
+    /// retry limits or reporting the same capacity issue twice.
+    pub(super) fn input_appended(&mut self) {
+        self.recovered_capacity = false;
+    }
+
     /// A validated length stop leaves the entire response unaccepted, even
     /// if some tool calls look complete. Keep that draft in interrupted
     /// history and retry from the last accepted step. Ordinary requests

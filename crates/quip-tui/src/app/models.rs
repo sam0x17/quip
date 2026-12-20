@@ -1448,10 +1448,11 @@ impl Panel {
         let Some(model) = model else {
             return;
         };
-        let options = effort_ids(model);
-        let Some(index) = self
-            .effort_for(state, model)
-            .and_then(|current| options.iter().position(|option| *option == current))
+        let options = effort_choices(state, model);
+        let current = self.effort_for(state, model);
+        let Some(index) = options
+            .iter()
+            .position(|option| option.id == current.as_deref())
         else {
             return;
         };
@@ -1461,8 +1462,13 @@ impl Panel {
             index.saturating_sub(1)
         };
         if next != index {
-            self.effort.clone_from(&options[next]);
-            self.effort_changed = true;
+            if let Some(id) = options[next].id {
+                self.effort = id.to_owned();
+                self.effort_changed = true;
+            } else {
+                self.effort.clear();
+                self.effort_changed = false;
+            }
         }
     }
 
@@ -1521,13 +1527,9 @@ impl Panel {
         if switching {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
-        // A switch to a local model without a level takes the level saved
-        // for the new model, as upstream does, and a switch to a Claude or
-        // Codex model can take an effort `[thinking.models]` saves for it,
-        // which the preview does not show. So a level or effort the user
-        // chose on a model that offers a choice goes with the switch even
-        // when it matches the preview. Otherwise an effort or level the
-        // daemon would choose anyway needs no change.
+        // An explicit choice goes with the switch even when the user
+        // returns to the previewed effort. An untouched row continues to
+        // follow the daemon's defaults.
         let offered = model
             .external
             .as_ref()
@@ -2203,7 +2205,10 @@ impl Modal {
                 if forward
                     && has_context
                     && target.is_none_or(|model| {
-                        panel.effort_for(state, model).as_ref() == effort_ids(model).last()
+                        panel.effort_for(state, model).as_deref()
+                            == effort_choices(state, model)
+                                .last()
+                                .and_then(|choice| choice.id)
                     })
                 {
                     panel.focus = Focus::Context;
@@ -2957,19 +2962,36 @@ fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<Reasoning
         .or_else(|| levels.first().copied())
 }
 
-/// The efforts a model offers, as ids: an external model's own, else its
-/// thinking levels (EP §6.3).
-fn effort_ids(model: &ChatModel) -> Vec<String> {
+struct EffortChoice<'a> {
+    id: Option<&'a str>,
+    description: &'a str,
+}
+
+/// A provider can offer levels but leave its default unspecified. Keep
+/// that initial choice distinct from a named effort such as Codex's `none`.
+fn effort_choices<'a>(state: &ChatModelState, model: &'a ChatModel) -> Vec<EffortChoice<'a>> {
     match &model.external {
-        Some(external) => external
-            .efforts
-            .iter()
-            .map(|effort| effort.id.clone())
-            .collect(),
+        Some(external) => {
+            let mut choices = Vec::new();
+            if !external.efforts.is_empty() && resolved_effort(state, model).is_none() {
+                choices.push(EffortChoice {
+                    id: None,
+                    description: "",
+                });
+            }
+            choices.extend(external.efforts.iter().map(|effort| EffortChoice {
+                id: Some(&effort.id),
+                description: &effort.description,
+            }));
+            choices
+        }
         None => model
             .thinking_levels
             .iter()
-            .map(|level| level.as_str().to_owned())
+            .map(|level| EffortChoice {
+                id: Some(level.as_str()),
+                description: level_description(*level),
+            })
             .collect(),
     }
 }
@@ -3004,11 +3026,8 @@ fn clamp_effort(effort: &str, model: &ChatModel) -> Option<String> {
     }
 }
 
-/// The effort the daemon selects for `model`: the chat's shown one for its
-/// own model, else the saved preference when offered, else the model's
-/// default (EP §6.3). The chat model state does not carry the efforts
-/// `[thinking.models]` saves, so for another Claude or Codex model this
-/// predicts the model's default where the daemon applies a saved effort.
+/// Keep a supported effort of the chat's own on a switch, then use the
+/// saved effort reported by the daemon, then the provider default (EP §6.3).
 fn resolved_effort(state: &ChatModelState, model: &ChatModel) -> Option<String> {
     let Some(external) = &model.external else {
         return resolved_level(state, model).map(|level| level.as_str().to_owned());
@@ -3019,10 +3038,16 @@ fn resolved_effort(state: &ChatModelState, model: &ChatModel) -> Option<String> 
     state
         .preferences
         .effort
-        .clone()
+        .as_ref()
         .filter(|effort| external.offers_effort(effort))
+        .or_else(|| {
+            state
+                .switch_effort
+                .get(&model.id)
+                .filter(|effort| external.offers_effort(effort))
+        })
+        .cloned()
         .or_else(|| external.default_effort.clone())
-        .or_else(|| external.efforts.first().map(|effort| effort.id.clone()))
 }
 
 /// The chat's model by its row label, or its id when it is not listed.

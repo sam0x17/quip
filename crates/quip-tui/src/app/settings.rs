@@ -4731,7 +4731,7 @@ mod tests {
 
     /// A daemon on a 32,768-token window with a configured 65,536-token
     /// reserve, which the window clamps to a quarter of itself.
-    fn small_window() -> DisplayProfile {
+    pub(super) fn small_window() -> DisplayProfile {
         DisplayProfile {
             model: "local-qwen4".into(),
             thinking: "high".into(),
@@ -4897,6 +4897,10 @@ mod tests {
             }
         );
         assert_eq!(modal.context_page().options[0], "[ ]  Automatic compaction");
+        assert_eq!(
+            screen(&mut modal, 100, 40)[2],
+            " Effective limit 32,768 tokens · automatic compaction off"
+        );
         assert!(!modal.draft.context.auto_compaction);
         assert!(!modal.original.context.auto_compaction);
         // Block images too.
@@ -4972,7 +4976,9 @@ mod tests {
             configured: Some(65_536),
             clamp: Some(ContextClamp::SystemPrompt),
         };
-        let modal = with_profile(profile.clone());
+        let mut modal = with_profile(profile.clone());
+        select_row(&mut modal, MainRow::Context);
+        modal.key(key(KeyCode::Char(' ')));
         let page = modal.context_page();
         assert_eq!(
             page.context,

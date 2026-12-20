@@ -173,11 +173,13 @@ impl Modal {
         let width = usize::from(width);
         let budget = usize::from(height.saturating_sub(6));
         let spare = budget.saturating_sub(rows.len() + 1);
-        let efforts = model.map(effort_ids).unwrap_or_default();
+        let efforts = model
+            .map(|model| effort_choices(state, model))
+            .unwrap_or_default();
         let chosen = model.and_then(|model| panel.effort_for(state, model));
         let selected = efforts
             .iter()
-            .position(|id| Some(id) == chosen.as_ref())
+            .position(|effort| effort.id == chosen.as_deref())
             .unwrap_or_default();
         if spare > efforts.len() {
             rows.push(Line::raw(""));
@@ -187,14 +189,17 @@ impl Modal {
         let start = selected
             .saturating_sub(visible / 2)
             .min(efforts.len().saturating_sub(visible));
-        let column = efforts.iter().map(|id| id.width()).max().unwrap_or(0);
-        for (index, id) in efforts.iter().enumerate().skip(start).take(visible) {
+        let column = efforts
+            .iter()
+            .filter_map(|effort| effort.id)
+            .map(|id| id.width())
+            .max()
+            .unwrap_or(0);
+        for (index, effort) in efforts.iter().enumerate().skip(start).take(visible) {
             let active = index == selected;
             let focus = active && panel.focus == Focus::Effort;
-            let description = match model.and_then(|model| model.external.as_ref()) {
-                Some(external) => external.efforts[index].description.as_str(),
-                None => parse_level(id).map(level_description).unwrap_or_default(),
-            };
+            let id = effort.id.unwrap_or("Provider default");
+            let description = effort.description;
             let marker = if focus {
                 "→ ●"
             } else if active {

@@ -1333,6 +1333,59 @@ async fn mail_staged_into_a_failed_request_reaches_its_retry_once() {
     assert_eq!(requests[0], requests[1], "the retry repeats the request");
 }
 
+#[tokio::test]
+async fn new_mail_after_compaction_can_make_room_on_retry_without_duplicate_delivery() {
+    const NOTE: &str = "The fixture has moved to the archive.";
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user requested a file and report."),
+        unavailable(),
+        capacity_error(),
+        answer("Prepare the report."),
+        answer("The archive was checked."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let root = fixture.run.session_id;
+    let child = super::mail_execution::child_of(&fixture);
+    let blobs = fixture.executor.blobs.clone();
+    // The first checkpoint already committed. The retry will stage this
+    // update before sending the larger request that overflows again.
+    *fixture.journal.before_retry_schedule.lock().unwrap() = Some(Box::new(move |store, _| {
+        super::mail_execution::send_mail(store, &blobs, (child, root), MailKind::Update, NOTE);
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 2);
+    assert_eq!(mail_nodes(&fixture), 1);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed, cursor.read), (1, 1, 1));
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 6);
+    assert_eq!(occurrences(&requests[2], NOTE), 0);
+    assert_eq!(occurrences(&requests[3], NOTE), 1);
+    assert!(requests[4].get("tools").is_none());
+    assert_eq!(
+        occurrences(&requests[4], NOTE),
+        0,
+        "keep unread mail verbatim"
+    );
+    assert_eq!(occurrences(&requests[5], NOTE), 1);
+    assert_eq!(occurrences(&requests[5], "Prepare the report."), 1);
+}
+
 /// A run that its unread mail continues at its final response stages that
 /// mail once. A transient failure of the continued request is retried with
 /// the staged mail instead of blocking for want of new mail.
@@ -1677,22 +1730,42 @@ async fn a_thinking_only_cutoff_reduces_effort_for_one_response_and_respects_the
     }
 }
 
+fn managed_xhigh(server: &FakeServer) -> Fixture {
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.provider = OpenAiProvider::new(
+        server.endpoint.clone(),
+        ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .with_prompt_progress()
+    .with_managed_reasoning()
+    .into();
+    fixture.executor.request_options.reasoning = Some(quip_types::ReasoningLevel::Xhigh);
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
+    fixture
+}
+
+fn thinking_only(reason: &str) -> Reply {
+    Reply {
+        bytes: [
+            delta(
+                json!({"reasoning_content":"stuck reasoning"}),
+                json!(reason),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
 #[tokio::test]
 async fn managed_qwen_recovers_thinking_only_stops_and_restores_xhigh_after_one_tool() {
     for reason in ["stop", "length"] {
         let server = FakeServer::start(vec![
-            Reply {
-                bytes: [
-                    delta(
-                        json!({"reasoning_content":"stuck reasoning"}),
-                        json!(reason),
-                    ),
-                    b"data: [DONE]\n\n".to_vec(),
-                ]
-                .concat(),
-                hold_open: false,
-                status: 200,
-            },
+            thinking_only(reason),
             tool_reply(
                 "write-1",
                 "write",
@@ -1701,18 +1774,7 @@ async fn managed_qwen_recovers_thinking_only_stops_and_restores_xhigh_after_one_
             answer("Finished."),
         ])
         .await;
-        let mut fixture = Fixture::new(server.endpoint.clone());
-        fixture.executor.provider = OpenAiProvider::new(
-            server.endpoint.clone(),
-            ProviderProfile::qwen_llama_cpp("fixture-qwen"),
-            StreamLimits::default(),
-        )
-        .unwrap()
-        .with_prompt_progress()
-        .with_managed_reasoning()
-        .into();
-        fixture.executor.request_options.reasoning = Some(quip_types::ReasoningLevel::Xhigh);
-        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
+        let mut fixture = managed_xhigh(&server);
         let reads = Arc::new(AtomicUsize::new(0));
         let counter = reads.clone();
         fixture.executor.reasoning_policy = Some(Arc::new(move || quip_types::ReasoningSettings {
@@ -1751,6 +1813,84 @@ async fn managed_qwen_recovers_thinking_only_stops_and_restores_xhigh_after_one_
         let history = attempts(&fixture);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].1["output_recovery"], true);
+    }
+}
+
+#[tokio::test]
+async fn queued_steering_after_a_thinking_only_stop_can_compact_the_new_prompt_once() {
+    for finish in ["length", "stop"] {
+        let server = FakeServer::start(vec![
+            capacity_error(),
+            answer("Original task."),
+            thinking_only(finish),
+            capacity_error(),
+            answer("Original task plus a chart."),
+            tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"chart.txt","content":"ok"}),
+            ),
+            answer("Done."),
+        ])
+        .await;
+        let fixture = managed_xhigh(&server);
+        // The original user message gets the first attempt. Only the
+        // recovery boundary can consume this queued instruction.
+        let id = super::queue_execution::queue(&fixture, QueuedInputKind::Steering, "Add a chart.");
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        let history = fixture.history();
+        assert_eq!(history.iter().filter(|node| node.id == id).count(), 1);
+        assert_eq!(checkpoints(&fixture), 2);
+        assert_eq!(fixture.tools().len(), 1);
+        assert_eq!(attempts(&fixture).len(), 1);
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[2]["reasoning_effort"], "xhigh");
+        assert!(!requests[2]["messages"].to_string().contains("Add a chart."));
+        assert_eq!(requests[3]["reasoning_effort"], "off");
+        let summary = requests[4]["messages"].to_string();
+        assert!(summary.contains("Original task."));
+        assert_eq!(summary.matches("Add a chart.").count(), 1);
+        assert!(!summary.contains("stuck reasoning"));
+        assert_eq!(requests[5]["reasoning_effort"], "off");
+        assert!(
+            requests[5]["messages"]
+                .to_string()
+                .contains("Original task plus a chart.")
+        );
+        assert_eq!(requests[6]["reasoning_effort"], "xhigh");
+    }
+}
+
+#[tokio::test]
+async fn a_steered_retry_cannot_renew_the_output_limit_or_compact_unchanged_input_again() {
+    for exhausted in [
+        capacity_error(),
+        length_stop(json!({"content":"Incomplete"})),
+    ] {
+        let server = FakeServer::start(vec![
+            thinking_only("length"),
+            capacity_error(),
+            answer("Original task plus a chart."),
+            exhausted,
+        ])
+        .await;
+        let mut fixture = managed_xhigh(&server);
+        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+            max_retries: 1,
+            ..RetryPolicy::BASELINE
+        }));
+        super::queue_execution::queue(&fixture, QueuedInputKind::Steering, "Add a chart.");
+        assert!(matches!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Blocked { .. }
+        ));
+        assert_eq!(checkpoints(&fixture), 1);
+        assert!(fixture.tools().is_empty());
+        assert_eq!(server.finish().await.len(), 4);
     }
 }
 

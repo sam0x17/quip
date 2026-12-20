@@ -4,7 +4,7 @@
 //! its default. A per-chat choice still wins over every knob.
 
 use super::env::{ClaudeEnv, EnvSource};
-use super::models::{ModelLimits, ResolvedClaudeModel, family};
+use super::models::{ModelLimits, ResolvedClaudeModel, ThinkingStyle, family};
 
 /// `CLAUDE_CODE_EFFORT_LEVEL`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -81,15 +81,17 @@ pub fn knobs(env: &ClaudeEnv, model: &ResolvedClaudeModel, honor: bool) -> Knobs
     knobs
 }
 
-/// The effort a chat without its own choice uses: `None` for `auto` or a
-/// model without efforts, the knob's level when the model offers it, else
-/// the table's default.
+/// The effort a chat without its own choice uses. With `auto`, adaptive
+/// models omit the effort and budget models use the table's default.
 pub fn default_effort(limits: &ModelLimits, knobs: &Knobs) -> Option<&'static str> {
     if limits.efforts.is_empty() {
         return None;
     }
     match &knobs.effort {
-        Some((EffortKnob::Auto, _)) => None,
+        Some((EffortKnob::Auto, _)) => match limits.thinking {
+            ThinkingStyle::Adaptive => None,
+            ThinkingStyle::Budget => limits.default_effort,
+        },
         Some((EffortKnob::Level(level), _)) => limits
             .efforts
             .iter()

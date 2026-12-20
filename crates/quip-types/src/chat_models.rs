@@ -844,6 +844,11 @@ pub struct ChatModelState {
     /// model that offers it; omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub switch_thinking: BTreeMap<String, ReasoningLevel>,
+    /// Saved efforts that would apply when switching to another external
+    /// model by ID. A supported chat effort takes priority. Older daemons
+    /// omit this map, so clients fall back to the provider's default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub switch_effort: BTreeMap<String, String>,
     /// The external providers this chat's configuration resolves, ready or
     /// not, as labels. Empty from older daemons and for a chat without an
     /// environment snapshot.
@@ -967,9 +972,11 @@ mod tests {
         assert_eq!(state.default_thinking, None);
         assert_eq!(state.thinking_default, None);
         assert!(state.switch_thinking.is_empty());
+        assert!(state.switch_effort.is_empty());
         let wire = serde_json::to_string(&state).unwrap();
         assert!(!wire.contains("thinking_default"));
         assert!(!wire.contains("switch_thinking"));
+        assert!(!wire.contains("switch_effort"));
     }
 
     #[test]
@@ -1002,6 +1009,7 @@ mod tests {
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("medium".into()),
             switch_thinking: BTreeMap::from([("local-qwen4-standard".into(), ReasoningLevel::Low)]),
+            switch_effort: BTreeMap::from([("codex/gpt-5.5".into(), "none".into())]),
             providers: Vec::new(),
         };
         let wire = serde_json::to_value(&state).unwrap();
@@ -1009,6 +1017,10 @@ mod tests {
         assert_eq!(
             wire["switch_thinking"],
             serde_json::json!({"local-qwen4-standard": "low"})
+        );
+        assert_eq!(
+            wire["switch_effort"],
+            serde_json::json!({"codex/gpt-5.5": "none"})
         );
         assert_eq!(
             serde_json::from_value::<ChatModelState>(wire.clone()).unwrap(),

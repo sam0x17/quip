@@ -12,7 +12,10 @@ They also cover finishing or cancelling a response while control is
 pending. Worker checks exercise changes to both the thinking budget and
 the loop guard before the first request reaches the worker.
 Recovery tests cover reasoning-only length and stop finishes and restoration
-of xhigh. A CPU run with a llama.cpp router and synthetic weights also
+of xhigh. A larger prompt after steering or new agent mail can compact
+once on retry. Tests check that the new input arrives once and that
+unchanged requests keep their retry and compaction limits.
+A CPU run with a llama.cpp router and synthetic weights also
 checked that a response can continue into an answer or a tool call while
 another chat streams. This exercise measured neither Qwen quality nor speed.
 

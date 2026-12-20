@@ -575,11 +575,12 @@ the daemon sizes it, the saved number otherwise, and `(clamped to N for this
 backend)` or `(clamped to N to fit the system prompt)` when the daemon uses
 less. Type a
 whole number from 1 to 16,777,216 or leave the field empty to restore
-automatic sizing. The page's first lines give the daemon's effective limit,
-where compaction starts and the counted or estimated tokens of the system
-prompt and tools, read from the running daemon when the panel opens; they
-describe the saved values, so a budget changed in the draft shows only its
-number until it is saved. **Default thinking** shows the chosen level, or
+automatic sizing. The header shows the daemon's effective limit and the
+counted or estimated cost of the system prompt and tools. It shows the
+compaction threshold when **Automatic compaction** is checked and
+`automatic compaction off` otherwise. The daemon calculates the threshold
+from saved budgets. A draft budget shows only its number until saved.
+**Default thinking** shows the chosen level, or
 `backend default (LEVEL)` with the backend's default level that the chat's
 model state reports, as `/thinking` marks it ` · default`; a draft that drops a
 saved default reads `backend default` until it is saved. It opens the list
@@ -7911,6 +7912,11 @@ steering before the retry. Ordinary requests, including agent wakeups,
 share one configured retry count across transient and length failures.
 A disconnect or malformed call alone cannot trigger this recovery.
 
+Quip can compact once for a given prompt. If steering or new agent mail
+arrives before a retry, the larger prompt gets its own compaction if
+needed. This leaves the remaining retry count unchanged. A retry with
+the same input cannot trigger another compaction.
+
 Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after
 the daemon restarts.
@@ -9771,9 +9777,16 @@ all models if the saved scope excludes the active model. This leaves the
 saved scope intact.
 
 An untouched effort lets the daemon pick the level as it does for Ctrl+P.
-For a Claude or Codex model the preview shows its default even when
-`[thinking.models]` saves a different effort for it. A level you change
-goes with the model switch even if you return to the suggested level,
+When switching to a Claude or Codex model, the preview keeps the chat's
+own effort if the model supports it. Otherwise it shows a supported
+effort saved for that model in `[thinking.models]`, falling back to the
+provider default. Older daemons omit saved efforts from the preview.
+When a provider offers levels but leaves its default unspecified,
+**Provider default** leaves the choice to the provider. The chat shows
+`auto` in this case. Claude models that require a fixed thinking budget
+show the level used for that budget. Selecting `none` explicitly requests
+that level. A level you change goes with
+the model switch even if you return to the suggested level,
 unless the new model offers only one. If another client saves first, the
 picker stays open with refreshed values. If a refresh changes the target
 model, `/model` returns to the list so you can choose again. `/effort`

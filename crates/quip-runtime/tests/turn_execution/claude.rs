@@ -769,6 +769,78 @@ async fn context_settings_apply_to_a_claude_models_policy() {
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn automatic_effort_distinguishes_an_adaptive_model_from_a_fixed_thinking_budget() {
+    const HAIKU: &str = "claude/claude-haiku-4-5";
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
+    config
+        .providers
+        .claude
+        .models
+        .push("claude-haiku-4-5".into());
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "automatic effort home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                    ("CLAUDE_CODE_EFFORT_LEVEL", "auto"),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let haiku = change(&mut client, &initial, ChatModelChange::Model(HAIKU.into()))
+        .await
+        .unwrap();
+    claude.push(anthropic::text("claude-haiku-4-5", "Budget."));
+    let run = turn(&mut client, &session, "first").await;
+    finished_run(&mut client, run.id).await;
+    let opus = change(&mut client, &haiku, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    claude.push(anthropic::text("claude-opus-5-5", "Adaptive."));
+    let run = turn(&mut client, &session, "second").await;
+    finished_run(&mut client, run.id).await;
+    let requests: Vec<_> = claude
+        .requests()
+        .iter()
+        .filter(|request| request.path() == "/v1/messages")
+        .map(|request| request.json())
+        .collect();
+    daemon.stop().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["thinking"]["budget_tokens"], 20_000);
+    assert_eq!(requests[1]["thinking"]["type"], "adaptive");
+    assert!(requests[1]["output_config"].get("effort").is_none());
+    let listed = |id: &str| {
+        initial
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .external
+            .as_ref()
+            .unwrap()
+            .default_effort
+            .as_deref()
+    };
+    assert_eq!(haiku.display.thinking, "high");
+    assert_eq!(listed(HAIKU), Some("high"));
+    assert_eq!(opus.display.thinking, "auto");
+    assert_eq!(listed(OPUS), None);
+    assert_eq!(haiku.preferences.effort, None);
+    assert_eq!(opus.preferences.effort, None);
+}
+
 /// The effort `[thinking.models]` saves for a Claude model is the chat's
 /// effort there until the chat picks one of its own (EP §6.3).
 #[tokio::test]
@@ -794,11 +866,13 @@ async fn a_saved_model_effort_applies_until_the_chat_picks_its_own() {
         )
         .await;
     let initial = state(&mut client, session.id).await;
+    assert_eq!(initial.switch_effort[OPUS], "low");
     let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
         .await
         .unwrap();
     assert_eq!(chosen.preferences.effort, None);
     assert_eq!(chosen.display.thinking, "low");
+    assert!(!chosen.switch_effort.contains_key(OPUS));
     claude.push(anthropic::text("claude-opus-5-5", "Saved."));
     let run = turn(&mut client, &session, "first").await;
     finished_run(&mut client, run.id).await;

@@ -70,6 +70,11 @@ async fn codex_models_are_listed_per_chat_and_route_to_the_gateway_directly() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.codex.enabled = ProviderEnabled::On;
+    config.thinking.models.insert(GPT.into(), "low".into());
+    config
+        .thinking
+        .models
+        .insert("codex/gpt-lite".into(), "low".into());
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let base = format!("{}/backend-api/codex", codex.origin());
     let home = codex_home(&fixture, "codex home", &base);
@@ -97,6 +102,9 @@ async fn codex_models_are_listed_per_chat_and_route_to_the_gateway_directly() {
     assert_eq!(gpt.display_id.as_deref(), Some("gpt-5.5"));
     assert_eq!(gpt.context_tokens, 258_400);
     let external = gpt.external.as_ref().unwrap();
+    assert_eq!(external.default_effort.as_deref(), Some("medium"));
+    assert_eq!(initial.switch_effort.len(), 1);
+    assert_eq!(initial.switch_effort[GPT], "low");
     assert_eq!(external.endpoint_label, "127.0.0.1");
     assert_eq!(external.billing, Billing::Unknown);
     assert_eq!(external.via.as_deref(), Some("Codex provider gateway"));
@@ -123,6 +131,7 @@ async fn codex_models_are_listed_per_chat_and_route_to_the_gateway_directly() {
     // Codex's default provider without a credential needs the Codex login,
     // which Quip can't use.
     let unconfigured = state(&mut client, bare.id).await;
+    assert!(unconfigured.switch_effort.is_empty());
     assert!(
         unconfigured
             .models
@@ -218,6 +227,15 @@ async fn codex_models_are_listed_per_chat_and_route_to_the_gateway_directly() {
     .await
     .unwrap();
     assert_eq!(local_again.preferences.effort, None);
+    let switched = change(
+        &mut client,
+        &local_again,
+        ChatModelChange::Model(GPT.into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched.display.thinking, local_again.switch_effort[GPT]);
+    assert_eq!(switched.preferences.effort, None);
     daemon.stop().await;
 }
 

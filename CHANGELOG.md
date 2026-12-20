@@ -1179,6 +1179,13 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A retry can compact the prompt again if a new queued message or agent
+  update pushes it over the context limit. Retry limits still apply.
+- The Context policy header follows the **Automatic compaction** checkbox,
+  including when a failed save restores the previous setting.
+- When switching to a Claude or Codex model in `/model`, the effort
+  selector now shows the saved level that Enter will apply.
+
 - If another program takes a GPU after Quip starts a small chat on a
   different card, other small chats can keep using the available card.
   Chats that need both GPUs keep their place in line.

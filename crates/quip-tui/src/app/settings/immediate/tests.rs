@@ -918,6 +918,37 @@ async fn automatic_compaction_changes_the_footer_at_once() {
     );
 }
 
+#[tokio::test]
+async fn context_header_follows_the_toggle_through_a_late_profile_and_refusal() {
+    let (mut app, _, _) = opened(false, vec![PreferenceRefusal::Changed]);
+    let (actions, _) = mpsc::channel(4);
+    let before = super::super::tests::small_window();
+    let (profile, read) = oneshot::channel();
+    app.settings.as_mut().unwrap().live.refresh = Some(read);
+    open(&mut app, MainRow::Context, &actions);
+    choose(&mut app, 5, &actions); // Keep an unsaved loop guard edit.
+    choose(&mut app, 0, &actions);
+
+    // The opening profile arrives after the change but before its save finishes.
+    profile.send(Some(before)).unwrap();
+    assert!(app.settings.as_mut().unwrap().poll_profile());
+    assert_eq!(options(&app)[0], "[ ]  Automatic compaction");
+    assert_eq!(
+        screen(&mut app, 100)[2],
+        " Effective limit 32,768 tokens · automatic compaction off"
+    );
+
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert_eq!(options(&app)[0], "[✔]  Automatic compaction");
+    assert_eq!(
+        screen(&mut app, 100)[2],
+        " Effective limit 32,768 tokens · compaction starts at 24,576"
+    );
+    assert!(!modal(&app).draft.reasoning.loop_guard);
+    assert!(modal(&app).original.reasoning.loop_guard);
+}
+
 /// TUI mode asks the event loop for the other layout and says so, unless
 /// another overlay is open; a refused save switches back.
 #[tokio::test]

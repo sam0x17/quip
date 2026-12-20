@@ -309,6 +309,7 @@ fn chat_models(session_id: SessionId) -> ChatModelState {
         default_thinking: None,
         thinking_default: None,
         switch_thinking: Default::default(),
+        switch_effort: Default::default(),
         providers: Vec::new(),
     }
 }

@@ -2193,6 +2193,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         default_thinking: None,
                         thinking_default: None,
                         switch_thinking: Default::default(),
+                        switch_effort: Default::default(),
                         providers: Vec::new(),
                     }),
                     (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
@@ -8132,6 +8133,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         default_thinking: Some(ReasoningLevel::High),
         thinking_default: Some("high".into()),
         switch_thinking: Default::default(),
+        switch_effort: Default::default(),
         providers: Vec::new(),
     }
 }

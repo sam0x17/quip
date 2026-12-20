@@ -104,10 +104,11 @@ is the level a chat gets on its current model without a level of its own: the
 saved level for that model, else the saved default, else the daemon's
 default, clamped with `clamp`. The optional `thinking_default` is the
 global default that the thinking selector marks, as saved and spelled as in
-`ThinkingLevel`. The optional `switch_thinking` maps each other model with levels to
-the level a model switch without one would leave the chat. Both are omitted
-when absent or empty, so older clients ignore them, and states from older
-daemons decode with `None` and an empty map.
+`ThinkingLevel`. The optional `switch_thinking` maps other local models to
+the levels the chat would get on switching. For other external models,
+`switch_effort` maps model IDs to saved efforts that would apply when the
+chat has no supported effort of its own. Older clients ignore these fields.
+Absent maps decode as empty and empty maps are omitted.
 
 A chat's model state and the `GetDisplayProfile` reply carry a
 `DisplayProfile`. Its optional `context_policy` is the `ContextPolicyView` a

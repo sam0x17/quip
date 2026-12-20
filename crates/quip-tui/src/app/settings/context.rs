@@ -200,8 +200,10 @@ impl Modal {
         let mut context = Vec::new();
         if let Some(profile) = profile {
             let limit = format!("Effective limit {} tokens", grouped(profile.context_tokens));
+            // The opening profile supplies the threshold even when disabled.
+            // Its switch can predate a change or rollback in this panel.
             context.push(match policy {
-                Some(policy) if policy.automatic => format!(
+                Some(policy) if self.shown.flag(Setting::AutoCompact) => format!(
                     "{limit} · compaction starts at {}",
                     grouped(policy.trigger_tokens)
                 ),

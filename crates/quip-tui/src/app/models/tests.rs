@@ -628,9 +628,90 @@ fn an_automatic_provider_switch_cannot_carry_a_local_effort_to_gpt() {
     assert!(messages.try_recv().is_err());
 }
 
-/// A switch to a Claude or Codex model carries an effort the user chose
-/// even when it matches the preview, which does not
-/// show an effort `[thinking.models]` saves for the model.
+#[test]
+fn a_saved_external_effort_is_previewed_without_making_it_a_chat_override() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.truncate(1);
+    let gpt = codex_row("gpt-5.5", "GPT-5.5", false);
+    let id = gpt.id.clone();
+    assert_eq!(
+        gpt.external.as_ref().unwrap().default_effort.as_deref(),
+        Some("medium")
+    );
+    state.switch_effort.insert(id.clone(), "high".into());
+    state.models.push(gpt);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    let rows = choose_model(&mut app, &actions, "gpt-5.5");
+    assert!(rows.contains("→ ●high"), "{rows}");
+    assert!(messages.try_recv().is_err());
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(sent_change(&mut messages), ChatModelChange::Model(id));
+}
+
+#[test]
+fn an_external_preview_keeps_supported_chat_efforts_and_distinguishes_none_from_absent() {
+    let mut state = claude_state(&attached());
+    on_claude(&mut state);
+    let mut gpt = codex_row("gpt-5.5", "GPT-5.5", false);
+    assert_eq!(resolved_effort(&state, &gpt).as_deref(), Some("medium"));
+    state.switch_effort.insert(gpt.id.clone(), "none".into());
+    // A stale entry for an effort the model no longer offers is ignored.
+    assert_eq!(resolved_effort(&state, &gpt).as_deref(), Some("medium"));
+    gpt.external.as_mut().unwrap().efforts[0].id = "none".into();
+    state.preferences.effort = Some("max".into());
+    assert_eq!(resolved_effort(&state, &gpt).as_deref(), Some("none"));
+    state.preferences.effort = Some("high".into());
+    assert_eq!(resolved_effort(&state, &gpt).as_deref(), Some("high"));
+    let external = gpt.external.as_mut().unwrap();
+    external.default_effort = None;
+    external.efforts.clear();
+    assert_eq!(resolved_effort(&state, &gpt), None);
+}
+
+#[test]
+fn an_unspecified_provider_default_and_a_named_none_are_separate_choices() {
+    for select_none in [false, true] {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.truncate(1);
+        let mut gpt = codex_row("gpt-5.5", "GPT-5.5", false);
+        let external = gpt.external.as_mut().unwrap();
+        external.default_effort = None;
+        external.efforts[0].id = "none".into();
+        external.efforts[0].description = "No reasoning".into();
+        let switch = ChatModelChange::Model(gpt.id.clone());
+        state.models.push(gpt);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model", &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        let rows = choose_model(&mut app, &actions, "gpt-5.5");
+        assert!(rows.contains("→ ●Provider default"), "{rows}");
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        let rows = panel_text(&app, 80);
+        assert!(
+            rows.lines()
+                .any(|row| row.contains("→ ●none") && row.contains("No reasoning")),
+            "{rows}"
+        );
+        let expected = if select_none {
+            ChatModelChange::Batch(vec![switch, ChatModelChange::Effort(Some("none".into()))])
+        } else {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+            assert!(panel_text(&app, 80).contains("→ ●Provider default"));
+            switch
+        };
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert_eq!(sent_change(&mut messages), expected);
+    }
+}
+
+/// A switch carries an effort the user explicitly chose even when it
+/// matches the preview.
 #[test]
 fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
     let mut app = attached();

@@ -394,6 +394,7 @@ mod tests {
             default_thinking: Some(ReasoningLevel::High),
             providers: Vec::new(),
             switch_thinking: Default::default(),
+            switch_effort: Default::default(),
             thinking_default: None,
         }
     }

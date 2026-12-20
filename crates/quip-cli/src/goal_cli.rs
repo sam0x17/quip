@@ -355,6 +355,7 @@ mod notice_tests {
             default_thinking: None,
             thinking_default: None,
             switch_thinking: Default::default(),
+            switch_effort: Default::default(),
             providers: Vec::new(),
         };
         let claude = |billing| ChatModel {

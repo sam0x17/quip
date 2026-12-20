@@ -663,6 +663,7 @@ impl FakeDaemon {
                     default_thinking: None,
                     providers: Vec::new(),
                     switch_thinking: Default::default(),
+                    switch_effort: Default::default(),
                     thinking_default: None,
                 }))
             }

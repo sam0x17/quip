@@ -1650,26 +1650,25 @@ impl ChatInference {
         })
     }
 
-    /// `preferences` as a chat on the Claude or Codex `model` uses them:
-    /// without an effort of the chat's own that the model offers, the
-    /// effort `[thinking.models]` saves for the model, when it offers that
-    /// (EP §6.3). Otherwise the model's default applies.
+    /// Apply the model's saved effort only when the chat has no supported
+    /// effort of its own. Preview and dispatch use the same rule (EP §6.3).
+    fn saved_effort_for(&self, model: &ChatModel, own: Option<&str>) -> Option<&String> {
+        let external = model.external.as_ref()?;
+        if own.is_some_and(|effort| external.offers_effort(effort)) {
+            return None;
+        }
+        self.thinking
+            .models
+            .get(&model.id)
+            .filter(|saved| external.offers_effort(saved))
+    }
+
     fn with_saved_effort(
         &self,
         model: &ChatModel,
         mut preferences: ChatModelPreferences,
     ) -> ChatModelPreferences {
-        if let Some(external) = &model.external
-            && !preferences
-                .effort
-                .as_deref()
-                .is_some_and(|effort| external.offers_effort(effort))
-            && let Some(saved) = self
-                .thinking
-                .models
-                .get(&model.id)
-                .filter(|saved| external.offers_effort(saved))
-        {
+        if let Some(saved) = self.saved_effort_for(model, preferences.effort.as_deref()) {
             preferences.effort = Some(saved.clone());
         }
         preferences
@@ -1699,6 +1698,15 @@ impl ChatInference {
                 Some((other.id.clone(), self.level_on(other, own)?))
             })
             .collect();
+        let switch_effort = view
+            .models
+            .iter()
+            .filter(|other| other.id != model.id)
+            .filter_map(|other| {
+                let saved = self.saved_effort_for(other, preferences.effort.as_deref())?;
+                Some((other.id.clone(), saved.clone()))
+            })
+            .collect();
         let context = self.context_of(&model.id);
         let context_tokens = context.effective(preferences.context_tokens);
         let mut display = DisplayProfile {
@@ -1718,7 +1726,19 @@ impl ChatInference {
             let context = model.context.clone().unwrap_or_default();
             display.thinking = external
                 .effort(&self.with_saved_effort(model, preferences.clone()))
-                .unwrap_or_else(|| "off".into());
+                .unwrap_or_else(|| {
+                    // An adaptive provider can choose its own effort.
+                    // Reserve "off" for models without levels or a real off choice.
+                    if model
+                        .external
+                        .as_ref()
+                        .is_some_and(|info| !info.efforts.is_empty())
+                    {
+                        "auto".into()
+                    } else {
+                        "off".into()
+                    }
+                });
             display.context_tokens = external.ceiling(&preferences);
             display.context_policy = external
                 .policy(display.context_tokens, self.context.policy.overrides)
@@ -1750,6 +1770,7 @@ impl ChatInference {
             default_thinking,
             thinking_default: self.thinking_default(),
             switch_thinking,
+            switch_effort,
             providers: view
                 .claude
                 .as_deref()
