@@ -120,10 +120,25 @@ pub(in crate::app) struct Installs {
     /// Unanswered requests whose screens closed, oldest first. Reopening
     /// progress must follow the same command, including for Stop.
     waiting: Vec<ModelInstallRequest>,
+    /// Only the background action that wrote the status may clear it.
+    background: Option<(Background, String)>,
+    /// A list can report a finished job before the install receipt identifies
+    /// it. Remember what the terminal has already done for that job.
+    early_results: std::collections::HashMap<ModelJobId, EarlyResult>,
     /// A control can outlive its progress screen. Stop and Resume can
     /// both be outstanding for one job while the worker is busy.
     pending_stops: std::collections::HashSet<ModelJobId>,
     pending_resumes: std::collections::HashSet<ModelJobId>,
+}
+
+enum EarlyResult {
+    Refreshed,
+    Announced,
+}
+
+enum Background {
+    Waiting(CommandId),
+    Job { id: ModelJobId, paused: bool },
 }
 
 /// What `/model`'s list shows of the jobs.
@@ -304,6 +319,28 @@ fn running(phase: ModelJobPhase) -> bool {
 }
 
 impl Installs {
+    fn clear_stale_status(&mut self, status: &mut String) {
+        let Some((source, message)) = &self.background else {
+            return;
+        };
+        if status != message {
+            self.background = None;
+            return;
+        }
+        let current = match source {
+            Background::Waiting(id) => self.waiting.iter().any(|r| r.command_id == *id),
+            Background::Job { id, paused } => self.jobs.iter().any(|job| {
+                job.id == *id
+                    && running(job.phase)
+                    && (job.phase == ModelJobPhase::Paused) == *paused
+            }),
+        };
+        if !current {
+            status.clear();
+            self.background = None;
+        }
+    }
+
     pub(super) fn installed_result(&self) -> Option<&str> {
         let screen = self.screen.as_ref()?;
         if screen.installed_here.is_some() {
@@ -1675,20 +1712,32 @@ impl App {
                 // `/model` closes too, so the footer shows the progress.
                 // The status names the ID, short enough for 80 columns.
                 let model = safe_text(&screen.row.id);
-                let started = screen.job.is_some();
-                let request = screen.request.is_some();
-                let paused = screen.paused();
+                let owner = if let Some(job) = &screen.job {
+                    Some(Background::Job {
+                        id: job.id,
+                        paused: screen.paused(),
+                    })
+                } else {
+                    screen
+                        .request
+                        .as_ref()
+                        .map(|r| Background::Waiting(r.command_id))
+                };
+                self.status = match owner {
+                    Some(Background::Job { paused: true, .. }) => {
+                        format!("{model} stays paused; the footer shows it.")
+                    }
+                    Some(Background::Job { .. }) => format!(
+                        "{model} keeps installing in the Quip service; the footer shows it."
+                    ),
+                    Some(Background::Waiting(_)) => format!(
+                        "{model} installs once the Quip service answers; the footer shows it."
+                    ),
+                    None => String::new(),
+                };
+                installs.background = owner.map(|source| (source, self.status.clone()));
                 installs.screen = None;
                 self.models.modal = None;
-                self.status = if paused {
-                    format!("{model} stays paused; the footer shows it.")
-                } else if started {
-                    format!("{model} keeps installing in the Quip service; the footer shows it.")
-                } else if request {
-                    format!("{model} installs once the Quip service answers; the footer shows it.")
-                } else {
-                    String::new()
-                };
             }
             Effect::SwitchChat(model) => {
                 if self.chat_change_pending() {
@@ -1756,34 +1805,50 @@ impl App {
         ))
     }
 
-    /// The jobs, or what became of a request about them. A job this
-    /// terminal saw running that ends with no screen showing it, as one
-    /// kept in the background or started elsewhere, says how it ended.
+    /// Report a background job that we saw running or whose install
+    /// command this terminal sent, even if the first reply is its result.
     pub(in crate::app) fn model_jobs_update(&mut self, update: ModelJobsUpdate) {
-        let installs = &self.models.installs;
+        let installs = &mut self.models.installs;
         let was_installed = installs.installed_result().is_some();
-        // A short install from another terminal can finish between two
-        // polls. Refresh the open picker even if we never saw it running,
-        // without announcing a historical job as a new completion.
-        let newly_installed = self.models.modal.is_some()
-            && matches!(&update, ModelJobsUpdate::Jobs(jobs) if jobs.iter().any(|job| {
-                job.phase == ModelJobPhase::Installed
-                    && !installs.jobs.iter().any(|old| old.id == job.id && old.phase == job.phase)
-            }));
-        let before: Vec<_> = installs
+        let mut before: Vec<_> = installs
             .jobs
             .iter()
             .filter(|job| running(job.phase))
             .map(|job| job.id)
             .collect();
+        let mut notice_only = None;
+        if let ModelJobsUpdate::InstallJob(command, job) = &update
+            && job.phase.is_finished()
+            && installs
+                .waiting
+                .iter()
+                .any(|request| request.command_id == *command)
+        {
+            match installs.early_results.remove(&job.id) {
+                Some(EarlyResult::Announced) => {}
+                Some(EarlyResult::Refreshed) => notice_only = Some((**job).clone()),
+                None => before.push(job.id),
+            }
+        }
+        // A short install from another terminal can finish between two
+        // polls. Refresh the open picker even if we never saw it running,
+        // without announcing a historical job as a new completion.
+        // A pending /model install also needs a fresh catalog, even if
+        // its first read started before the install finished.
+        let needs_catalog = self.models.modal.is_some() || installs.pending_open.is_some();
+        let newly_installed = needs_catalog
+            && matches!(&update, ModelJobsUpdate::Jobs(jobs) if jobs.iter().any(|job| {
+                job.phase == ModelJobPhase::Installed
+                    && !installs.jobs.iter().any(|old| old.id == job.id && old.phase == job.phase)
+            }));
         // The screen's job ends on the screen, or with its own status.
         let followed = installs
             .screen
             .as_ref()
             .and_then(|screen| screen.job.as_ref())
             .map(|job| job.id);
-        let said = self.models.installs.update(update);
-        let installs = &self.models.installs;
+        let said = installs.update(update);
+        installs.clear_stale_status(&mut self.status);
         let ended: Vec<ModelJob> = installs
             .jobs
             .iter()
@@ -1798,13 +1863,33 @@ impl App {
             .as_ref()
             .and_then(|screen| screen.job.as_ref())
             .map(|job| job.id);
+        let early = &mut installs.early_results;
+        if installs.waiting.is_empty()
+            && !installs
+                .screen
+                .as_ref()
+                .is_some_and(|screen| screen.request.is_some())
+        {
+            early.clear();
+        } else {
+            early.retain(|id, _| {
+                installs
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == *id && job.phase.is_finished())
+            });
+            for job in &installs.jobs {
+                if before.contains(&job.id) && job.phase.is_finished() {
+                    early.insert(job.id, EarlyResult::Announced);
+                } else if newly_installed && job.phase == ModelJobPhase::Installed {
+                    early.entry(job.id).or_insert(EarlyResult::Refreshed);
+                }
+            }
+        }
         // A service may answer Install with the finished job directly,
         // including for /model install ID with no panel underneath.
         let installed = !was_installed && installs.installed_result().is_some();
-        if installed
-            || newly_installed
-            || (gone || !ended.is_empty()) && self.models.modal.is_some()
-        {
+        if installed || newly_installed || (gone || !ended.is_empty()) && needs_catalog {
             self.refresh_model_catalog();
         }
         if (installed
@@ -1820,6 +1905,7 @@ impl App {
         }
         let notices: Vec<String> = ended
             .iter()
+            .chain(notice_only.as_ref())
             .filter(|job| Some(job.id) != followed && Some(job.id) != shown)
             .filter_map(|job| {
                 if self.remote_model_host() {

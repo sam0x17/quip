@@ -95,11 +95,12 @@ fn change(
     include_new: bool,
 ) -> Result<GpuDraft, String> {
     let row = &rows[index];
+    let removing = value == 0 && checked(row, choice);
     match &row.availability {
-        GpuAvailability::Ineligible(reason) => {
+        GpuAvailability::Ineligible(reason) if !removing => {
             return Err(format!("{} cannot run the model. {reason}.", row.label));
         }
-        GpuAvailability::Missing if value != 0 || !checked(row, choice) => {
+        GpuAvailability::Missing if !removing => {
             return Err(format!("{} is no longer present.", row.label));
         }
         _ => {}
@@ -121,9 +122,9 @@ fn change(
                 present |= limit != 0;
                 all &= limit == 100;
             }
-            // Keep the original percentage through a temporary driver
-            // restriction. An edit to another card must not enable this one.
-            GpuAvailability::Ineligible(_) if !include_new && limit != 100 => all = false,
+            // Keep an explicit selection through a temporary driver restriction.
+            // Even a 100% limit must remain visible until the user removes it.
+            GpuAvailability::Ineligible(_) if !include_new => all = false,
             GpuAvailability::Missing if limit != 0 => all = false,
             _ => {}
         }
@@ -293,6 +294,10 @@ impl Panel {
                     let value = percent(row, &self.choice);
                     let on = value > 0;
                     let text = match &row.availability {
+                        GpuAvailability::Ineligible(reason) if on => format!(
+                            "{} · {value}% · {} — cannot run the model ({reason}). Space removes it",
+                            row.label, row.description
+                        ),
                         GpuAvailability::Ineligible(reason) => {
                             format!(
                                 "{} · {} — cannot run the model ({reason})",

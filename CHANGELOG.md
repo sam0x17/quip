@@ -1179,6 +1179,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- In **GPU Allocation**, press Space to remove a saved GPU that can no
+  longer run the model. Quip keeps the other cards’ limits.
+- If you hide a model installation before the service replies, Quip
+  reports the outcome even when the first reply is the final result.
+
 - A retry can compact the prompt again if a new queued message or agent
   update pushes it over the context limit. Retry limits still apply.
 - The Context policy header follows the **Automatic compaction** checkbox,

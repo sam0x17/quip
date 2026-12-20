@@ -224,6 +224,69 @@ async fn editing_a_slider_preserves_a_temporarily_unavailable_cards_limit() {
 }
 
 #[tokio::test]
+async fn a_saved_ineligible_card_can_be_removed_without_losing_other_limits() {
+    for (choice, percent, expected) in [
+        (
+            GpuDraft::Budgets([("id0".into(), 95), ("id2".into(), 60)].into()),
+            "60%",
+            GpuDraft::Budgets([("id0".into(), 90)].into()),
+        ),
+        (
+            GpuDraft::Listed(vec!["id0".into(), "id2".into()]),
+            "100%",
+            GpuDraft::Listed(vec!["id0".into()]),
+        ),
+    ] {
+        let mut inventory = view(false);
+        inventory.rows.remove(1);
+        let (_, mut modal) = open(choice, Ok(inventory));
+        refresh(&mut modal).await;
+        select_row(&mut modal, MainRow::Gpus);
+        select(&mut modal, 0);
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("At least one GPU must stay checked.")
+        );
+        if matches!(expected, GpuDraft::Budgets(_)) {
+            modal.key(key(KeyCode::Left));
+        }
+        modal.key(key(KeyCode::Down));
+        let before = modal.list_page().unwrap().options;
+        assert!(before[1].starts_with(CHECKED));
+        modal.key(key(KeyCode::Char(' ')));
+        let after = modal.list_page().unwrap().options;
+        assert!(after[1].starts_with(UNCHECKED));
+        assert!(before[1].contains(percent));
+        assert!(before[1].contains("Space removes it"));
+        assert!(after[1].contains("needs compute 8.9"));
+        assert!(!after[1].contains("Space removes it"));
+        select(&mut modal, 1);
+        assert!(modal.error.as_ref().unwrap().contains("needs compute 8.9"));
+        select(&mut modal, 2);
+        assert_eq!(modal.draft.gpus, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn replacing_the_only_saved_gpu_keeps_the_selection_explicit() {
+    let mut inventory = view(false);
+    inventory.rows.remove(1);
+    let (_, mut modal) = open(GpuDraft::Listed(vec!["id2".into()]), Ok(inventory));
+    refresh(&mut modal).await;
+    select_row(&mut modal, MainRow::Gpus);
+    select(&mut modal, 1);
+    assert_eq!(
+        modal.error.as_deref(),
+        Some("At least one GPU must stay checked.")
+    );
+    select(&mut modal, 0);
+    assert!(modal.list_page().unwrap().options[1].starts_with(CHECKED));
+    select(&mut modal, 1);
+    select(&mut modal, 2);
+    assert_eq!(modal.draft.gpus, Some(GpuDraft::Listed(vec!["id0".into()])));
+}
+
+#[tokio::test]
 async fn keyboard_limits_preserve_other_cards_and_never_disable_the_last_one() {
     let mut inventory = view(false);
     inventory.rows.push(device(3, GpuAvailability::Missing));

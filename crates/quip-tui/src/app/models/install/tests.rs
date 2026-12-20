@@ -1740,6 +1740,7 @@ fn a_job_that_ends_in_the_background_says_how() {
         &actions,
     );
     assert_eq!(app.model_jobs_footer(), None);
+    assert!(app.status.is_empty(), "{}", app.status);
     let shown = flat(&notices(&mut app)[before..].join("\n"));
     assert!(
         shown.contains(
@@ -1872,6 +1873,135 @@ fn a_job_started_elsewhere_that_ends_says_what_to_do() {
     );
 }
 
+fn inventory_reads(
+    app: &mut App,
+    actions: &mpsc::Sender<Action>,
+    messages: &mut mpsc::Receiver<Action>,
+) -> usize {
+    app.send_install_requests(actions);
+    let mut reads = 0;
+    while let Ok(action) = messages.try_recv() {
+        if let Action::ReadChatModels(id) = action {
+            assert_eq!(id, app.session.as_ref().unwrap().id);
+            reads += 1;
+        }
+    }
+    reads
+}
+
+#[test]
+fn a_hidden_install_can_finish_in_the_first_reply() {
+    for (phase, expected) in [
+        (ModelJobPhase::Installed, "is installed in"),
+        (ModelJobPhase::Failed, "Free space there"),
+        (ModelJobPhase::NeedsTerminal, "quip model download"),
+        (
+            ModelJobPhase::Cancelled,
+            "The install of qwen4-standard stopped",
+        ),
+    ] {
+        for keep_panel in [true, false] {
+            let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+            press(&mut app, KeyCode::Enter, &actions);
+            press(&mut app, KeyCode::Enter, &actions);
+            if keep_panel {
+                press(&mut app, KeyCode::Esc, &actions);
+            } else {
+                assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &actions));
+            }
+            sent(&mut messages);
+            let (_tx, rx) = tokio::sync::oneshot::channel();
+            app.models.catalog.reading = Some(rx);
+            let command = install_command(&app);
+            if !keep_panel && phase == ModelJobPhase::Installed {
+                // A second /model install is still reading the previous catalog.
+                app.models.installs.pending_open = Some("qwen4-standard".into());
+            }
+            if !keep_panel && phase == ModelJobPhase::Cancelled {
+                app.status = "Waiting for another command.".into();
+            }
+            let result = job(ModelJobId::new(), phase);
+            let receipt = || ModelJobsUpdate::InstallJob(command, Box::new(result.clone()));
+            update(&mut app, receipt(), &actions);
+            assert_eq!(app.models.modal.is_some(), keep_panel);
+            assert!(app.models.installs.screen.is_none());
+            assert_eq!(app.model_jobs_footer(), None);
+            let shown = notices(&mut app);
+            assert!(flat(&shown.join(" ")).contains(expected), "{shown:?}");
+            if keep_panel || phase == ModelJobPhase::Installed {
+                assert!(app.models.catalog.refresh);
+            }
+            if !keep_panel && phase == ModelJobPhase::Cancelled {
+                assert_eq!(app.status, "Waiting for another command.");
+            } else if !keep_panel {
+                assert!(app.status.is_empty(), "{}", app.status);
+            }
+            assert_eq!(
+                inventory_reads(&mut app, &actions, &mut messages),
+                usize::from(phase == ModelJobPhase::Installed)
+            );
+            update(&mut app, receipt(), &actions);
+            update(&mut app, ModelJobsUpdate::Jobs(vec![result]), &actions);
+            assert_eq!(notices(&mut app), shown);
+            assert_eq!(inventory_reads(&mut app, &actions, &mut messages), 0);
+        }
+    }
+}
+
+#[test]
+fn a_job_list_cannot_answer_a_hidden_install_or_duplicate_its_notice() {
+    for saw_running in [false, true] {
+        let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+        press(&mut app, KeyCode::Enter, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
+        press(&mut app, KeyCode::Esc, &actions);
+        sent(&mut messages);
+        let command = install_command(&app);
+        let id = ModelJobId::new();
+        let result = job(id, ModelJobPhase::Installed);
+        update(
+            &mut app,
+            ModelJobsUpdate::InstallJob(
+                CommandId::new(),
+                Box::new(job(ModelJobId::new(), ModelJobPhase::Failed)),
+            ),
+            &actions,
+        );
+        assert!(!flat(&notices(&mut app).join(" ")).contains("did not install"));
+        if saw_running {
+            update(
+                &mut app,
+                ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Downloading)]),
+                &actions,
+            );
+        }
+        update(
+            &mut app,
+            ModelJobsUpdate::Jobs(vec![result.clone()]),
+            &actions,
+        );
+        assert_eq!(install_command(&app), command);
+        assert_eq!(
+            flat(&notices(&mut app).join(" ")).contains("is installed in"),
+            saw_running
+        );
+        assert_eq!(inventory_reads(&mut app, &actions, &mut messages), 1);
+        update(
+            &mut app,
+            ModelJobsUpdate::InstallJob(command, Box::new(result)),
+            &actions,
+        );
+        assert_eq!(app.model_jobs_footer(), None);
+        assert_eq!(
+            flat(&notices(&mut app).join(" "))
+                .matches("is installed in")
+                .count(),
+            1
+        );
+        assert_eq!(inventory_reads(&mut app, &actions, &mut messages), 0);
+    }
+}
+
 /// Keep in background before the service answered says the install waits
 /// for it, and the footer does; the job it gets shows in the footer, and a
 /// refusal or an older service leaves a notice, since no screen shows it.
@@ -1922,6 +2052,7 @@ fn keep_in_background_before_the_service_answers_waits_for_it() {
         &actions,
     );
     assert_eq!(app.model_jobs_footer(), None);
+    assert!(app.status.is_empty(), "{}", app.status);
     assert!(
         flat(&notices(&mut app)[before..].join("\n"))
             .contains("The Quip service did not come back, so nothing installs qwen4-standard.")
