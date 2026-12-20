@@ -2079,7 +2079,7 @@ impl Executor {
                 // Keep the provider's stream future out of the enclosing
                 // request state machine. It can be large on debug builds.
                 let mut stale = false;
-                let current = || {
+                let current = |reasoning: Option<ReasoningSettings>| {
                     // A worker check can finish in the same poll that
                     // requests a pause. Return to the loop before marking
                     // this request sent, even if the worker is ready.
@@ -2087,6 +2087,7 @@ impl Executor {
                         || self.images_blocked() != block_images
                         || self.current_security() != security
                         || self.external_revisions() != external_seen
+                        || reasoning.is_some_and(|limits| limits != self.current_reasoning())
                         || stop.is_cancelled();
                     !stale
                 };

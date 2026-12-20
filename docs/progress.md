@@ -8,6 +8,9 @@ Managed Qwen requests can reserve output for answers and tools at any
 thinking level. On llama.cpp, sustained repetition can also trigger a
 request to close the current thinking block. Loopback tests cover the
 control request, refusal, tool calls and answer delivery on the same stream.
+They also cover finishing or cancelling a response while control is
+pending. Worker checks exercise changes to both the thinking budget and
+the loop guard before the first request reaches the worker.
 Recovery tests cover reasoning-only length and stop finishes and restoration
 of xhigh. These tests use simulated workers.
 

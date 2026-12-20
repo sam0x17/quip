@@ -1601,6 +1601,7 @@ async fn a_refusal_is_reported_only_before_the_dispatch_marker() {
 
 mod reasoning_control {
     use super::*;
+    use tokio::net::TcpStream;
     use tokio::time::timeout;
 
     const ID: &str = "chatcmpl-1234567890abcdefABCDEF1234567890";
@@ -1633,7 +1634,7 @@ mod reasoning_control {
         }))
     }
 
-    async fn control(listener: &TcpListener, case: Case) {
+    async fn receive_control(listener: &TcpListener) -> TcpStream {
         let (mut stream, _) = listener.accept().await.unwrap();
         let request = http::receive(&mut stream).await;
         assert_eq!(request.method, "POST");
@@ -1647,6 +1648,11 @@ mod reasoning_control {
             request.json(),
             json!({"model":"managed-alias", "id":ID, "action":"reasoning_end"})
         );
+        stream
+    }
+
+    async fn control(listener: &TcpListener, case: Case) {
+        let mut stream = receive_control(listener).await;
         let (status, body) = if case == Case::Rejected {
             ("503 Service Unavailable", r#"{"error":"unavailable"}"#)
         } else {
@@ -1660,7 +1666,7 @@ mod reasoning_control {
         stream.write_all(response.as_bytes()).await.unwrap();
     }
 
-    async fn exchange(case: Case) {
+    async fn setup(case: Case) -> (TcpListener, OpenAiProvider, CompletionRequest) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}{CHAT}", listener.local_addr().unwrap());
         let mut config = EndpointConfig::new(&endpoint)
@@ -1675,6 +1681,14 @@ mod reasoning_control {
         } else {
             provider.with_managed_reasoning()
         };
+        let mut req = request();
+        req.max_output_tokens = Some(16_384);
+        req.reasoning = Some(ReasoningLevel::Xhigh);
+        (listener, provider, req)
+    }
+
+    async fn exchange(case: Case) {
+        let (listener, provider, mut req) = setup(case).await;
         let mut settings = quip_types::ReasoningSettings::default();
         match case {
             Case::Disabled => settings.loop_guard = false,
@@ -1685,9 +1699,6 @@ mod reasoning_control {
             Case::LargeWindow => settings.loop_window_bytes = 32_768,
             _ => {}
         }
-        let mut req = request();
-        req.max_output_tokens = Some(16_384);
-        req.reasoning = Some(ReasoningLevel::Xhigh);
         let uses_tool = matches!(case, Case::Tool | Case::ToolAfterControl);
         if uses_tool {
             req.tools.push(ToolDefinition {
@@ -1847,6 +1858,81 @@ mod reasoning_control {
         timeout(Duration::from_secs(5), exchange(case))
             .await
             .unwrap_or_else(|_| panic!("reasoning exchange timed out for {case:?}"));
+    }
+
+    async fn pending_control(drop_stream: bool) {
+        let (listener, provider, req) = setup(Case::Accepted).await;
+        let server = async {
+            let (mut answer, _) = listener.accept().await.unwrap();
+            let generation = http::receive(&mut answer).await;
+            assert_eq!(generation.target, CHAT);
+            assert_eq!(generation.json()["reasoning_control"], true);
+            answer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            answer
+                .write_all(&piece(ID, json!({"reasoning_content":"!".repeat(16_384)})))
+                .await
+                .unwrap();
+            answer
+        };
+        let (mut answer, stream) = tokio::join!(server, provider.stream_with_progress(req, |_| {}));
+        let mut stream = stream.unwrap();
+        assert!(matches!(
+            stream.next_event().await.unwrap(),
+            Some(ModelEvent::Thinking(_))
+        ));
+        // Poll the generation until the complete control POST arrives. The
+        // worker never acknowledges it, even when the generation finishes.
+        let mut control = tokio::select! {
+            socket = receive_control(&listener) => socket,
+            _ = stream.next_event() => panic!("no further output has been sent"),
+        };
+        let finish = async {
+            if drop_stream {
+                drop(stream);
+                assert!(matches!(answer.read(&mut [0]).await, Ok(0) | Err(_)));
+            } else {
+                let end = [
+                    piece(ID, json!({"content":"Done"})),
+                    event(
+                        json!({"id":ID,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ),
+                    b"data: [DONE]\n\n".to_vec(),
+                ]
+                .concat();
+                answer.write_all(&end).await.unwrap();
+                while stream.next_event().await.unwrap().is_some() {}
+                let result = stream.result().unwrap();
+                assert_eq!(result.text, "Done");
+                assert_eq!(result.finish_reason, FinishReason::Stop);
+            }
+            assert!(matches!(control.read(&mut [0]).await, Ok(0) | Err(_)));
+        };
+        // A detached control would eventually close on its own two-second
+        // timeout. Require both sockets to settle before that can happen.
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected second control or generation"),
+            result = timeout(Duration::from_millis(1500), finish) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_cancels_its_pending_reasoning_control() {
+        timeout(Duration::from_secs(5), pending_control(true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_finishes_while_reasoning_control_is_pending() {
+        timeout(Duration::from_secs(5), pending_control(false))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -7846,7 +7846,9 @@ engine makes the goal wait for it without charging a failure.
 A model can exhaust a single response while the context still has space.
 Use **Context policy** in `/settings` or `quip settings set` to change
 how managed Qwen workers handle thinking. Changes apply to the next
-generation, including during a turn. The defaults are
+generation, including during a turn. If the limits change during the
+llama.cpp slot check, Quip rebuilds the unsent request. Changing limits
+after dispatch leaves the running generation alone. The defaults are
 
 ```toml
 [reasoning]

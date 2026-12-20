@@ -1175,6 +1175,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- If you change local Qwen thinking limits while Quip is checking a
+  llama.cpp worker, the waiting request uses the new limits. Once sent,
+  a request keeps its settings for the rest of that response.
 - When no tools are available, the built-in prompt asks for a direct
   answer and tells the model to avoid simulating tool calls.
 - On supported Linux GPUs, `quip probe --plan` shows how many 256K and

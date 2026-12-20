@@ -58,6 +58,13 @@ impl Executor {
         }
     }
 
+    pub(super) fn current_reasoning(&self) -> ReasoningSettings {
+        self.reasoning_policy
+            .as_ref()
+            .map(|read| read())
+            .unwrap_or_default()
+    }
+
     pub(super) async fn generate(
         &self,
         provider: &ModelProvider,
@@ -65,7 +72,7 @@ impl Executor {
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
-        current: impl FnOnce() -> bool + Send,
+        current: impl FnOnce(Option<ReasoningSettings>) -> bool + Send,
     ) -> Generation {
         let mut span = perf::span(perf::Kind::Generate);
         let mut counters = None;
@@ -94,8 +101,11 @@ impl Executor {
                             send.send_replace(Some(counts));
                         }) as _
                     });
-                    let settings = self.reasoning_policy.as_ref().map(|read| read()).unwrap_or_default();
-                    return local.stream_with_reasoning(request, report, current, settings).await;
+                    let settings = (report.is_some() && local.manages_qwen_reasoning())
+                        .then(|| self.current_reasoning());
+                    return local.stream_with_reasoning(
+                        request, report, || current(settings), settings.unwrap_or_default(),
+                    ).await;
                 }
                 provider.stream(request).await
             }) => result,

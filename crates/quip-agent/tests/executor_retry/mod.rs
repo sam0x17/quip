@@ -2571,15 +2571,33 @@ async fn check_slot_cancellation(ready: bool, summary: bool) {
 
 #[tokio::test]
 async fn slot_worker_recheck_applies_a_revoked_tool_before_sending() {
-    check_slot_policy(false).await;
+    check_slot_policy(PolicyChange::RevokeShell).await;
 }
 
 #[tokio::test]
 async fn slot_worker_recheck_applies_block_images_before_sending() {
-    check_slot_policy(true).await;
+    check_slot_policy(PolicyChange::BlockImages).await;
 }
 
-async fn check_slot_policy(image: bool) {
+#[tokio::test]
+async fn slot_worker_recheck_refreshes_the_thinking_budget_before_sending() {
+    check_slot_policy(PolicyChange::ThinkingBudget).await;
+}
+
+#[tokio::test]
+async fn slot_worker_recheck_can_disable_the_loop_guard_before_sending() {
+    check_slot_policy(PolicyChange::DisableGuard).await;
+}
+
+#[derive(Clone, Copy)]
+enum PolicyChange {
+    RevokeShell,
+    BlockImages,
+    ThinkingBudget,
+    DisableGuard,
+}
+
+async fn check_slot_policy(change: PolicyChange) {
     use crate::image_execution::{screenshot, sent_images, user_image};
     use quip_agent::executor::Ceiling;
 
@@ -2587,16 +2605,33 @@ async fn check_slot_policy(image: bool) {
     let mut fixture = Fixture::new(server.endpoint.clone());
     let changed = Arc::new(AtomicBool::new(false));
     let policy = changed.clone();
-    if image {
-        fixture.executor.image_policy = Some(Arc::new(move || policy.load(Ordering::SeqCst)));
-        fixture.append(user_image("Example", screenshot(&fixture, 0)));
-    } else {
-        fixture.executor.permission_ceiling = Some(Arc::new(move || {
-            Ceiling::Ready(AgentPermissions {
-                shell: !policy.load(Ordering::SeqCst),
-                ..AgentPermissions::FULL
-            })
-        }));
+    match change {
+        PolicyChange::BlockImages => {
+            fixture.executor.image_policy = Some(Arc::new(move || policy.load(Ordering::SeqCst)));
+            fixture.append(user_image("Example", screenshot(&fixture, 0)));
+        }
+        PolicyChange::RevokeShell => {
+            fixture.executor.permission_ceiling = Some(Arc::new(move || {
+                Ceiling::Ready(AgentPermissions {
+                    shell: !policy.load(Ordering::SeqCst),
+                    ..AgentPermissions::FULL
+                })
+            }));
+        }
+        PolicyChange::ThinkingBudget | PolicyChange::DisableGuard => {
+            fixture.executor.request_options.reasoning = Some(quip_types::ReasoningLevel::Xhigh);
+            fixture.executor.reasoning_policy = Some(Arc::new(move || {
+                let mut settings = quip_types::ReasoningSettings::default();
+                if policy.load(Ordering::SeqCst) {
+                    if matches!(change, PolicyChange::ThinkingBudget) {
+                        settings.budget_percent = 50;
+                    } else {
+                        settings.loop_guard = false;
+                    }
+                }
+                settings
+            }));
+        }
     }
     let gate = Arc::new(InferenceProbe {
         retire_on_prepare: Some(usize::MAX),
@@ -2605,11 +2640,13 @@ async fn check_slot_policy(image: bool) {
     fixture.executor.inference_gate = Some(gate.clone());
     let output = fixture.executor.policy.output_tokens as u32;
     fixture.executor.provider = OpenAiProvider::new(
-        server.endpoint.clone(),
+        server.endpoint.clone().with_api_key("worker-test"),
         ProviderProfile::qwen_llama_cpp("fixture-qwen"),
         StreamLimits::default(),
     )
     .unwrap()
+    .with_prompt_progress()
+    .with_managed_reasoning()
     .with_llama_slot_dispatch(move || {
         let changed = changed.clone();
         Ok(
@@ -2626,11 +2663,21 @@ async fn check_slot_policy(image: bool) {
     );
     let requests = server.finish().await;
     assert_eq!(requests.len(), 1);
-    if image {
-        assert!(sent_images(&requests[0]).is_empty());
-    } else {
-        let tools = requests[0]["tools"].as_array().unwrap();
-        assert!(tools.iter().all(|tool| tool["function"]["name"] != "bash"));
+    match change {
+        PolicyChange::ThinkingBudget => {
+            assert_eq!(requests[0]["reasoning_effort"], "xhigh");
+            assert_eq!(requests[0]["reasoning_budget_tokens"], output / 2);
+            assert_eq!(requests[0]["reasoning_control"], true);
+        }
+        PolicyChange::DisableGuard => {
+            assert_eq!(requests[0]["reasoning_effort"], "xhigh");
+            assert!(requests[0].get("reasoning_control").is_none());
+        }
+        PolicyChange::BlockImages => assert!(sent_images(&requests[0]).is_empty()),
+        PolicyChange::RevokeShell => {
+            let tools = requests[0]["tools"].as_array().unwrap();
+            assert!(tools.iter().all(|tool| tool["function"]["name"] != "bash"));
+        }
     }
     assert_eq!(gate.preparations.load(Ordering::SeqCst), 2);
     assert_eq!(gate.active.load(Ordering::SeqCst), 0);
