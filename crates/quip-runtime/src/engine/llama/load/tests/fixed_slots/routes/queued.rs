@@ -152,6 +152,31 @@ async fn retirement_can_retry_only_a_preparation_refused_before_dispatch() {
 }
 
 #[tokio::test]
+async fn a_count_refused_by_retirement_reassigns_only_the_unsent_request() {
+    for harness in [loaded().await, shared().await] {
+        let gate = Arc::new(harness.gate);
+        let routes = controller(&gate, &harness.fake);
+        let a = route(&routes).await;
+        let lease = admit(&a).await;
+        pool(&a).begin(128, 64).unwrap();
+        let first = a.provider.stream(chat(A)).await.unwrap();
+        let b = route(&routes).await;
+        let _held = admit(&b).await;
+        let waiting = b.gate.as_ref().unwrap();
+        pool(&b).begin_count();
+        drop((first, lease));
+        let mut count = b.provider.count_tokens(&chat(B)).await;
+        assert_eq!(count.as_ref().unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(waiting.reassign_refused().is_none());
+        pool(&b).end_count(count.as_mut().err());
+        assert!(waiting.reassign_refused().is_some());
+        assert!(waiting.reassign_refused().is_none());
+        assert_eq!(harness.fake.with(|s| s.tokenizer_requests), 0);
+        assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["123456789"]);
+    }
+}
+
+#[tokio::test]
 async fn a_sent_sibling_cannot_claim_a_refusal_when_the_router_retires() {
     let harness = loaded().await;
     let gate = Arc::new(harness.gate);
@@ -166,6 +191,9 @@ async fn a_sent_sibling_cannot_claim_a_refusal_when_the_router_retires() {
     let second = b.provider.stream(chat(B)).await.unwrap();
     drop((first, lease));
     drop(second);
+    // A retained provider can still attempt a count. It cannot authorize
+    // replay of the completion that was already sent.
+    assert!(b.provider.count_tokens(&chat(B)).await.is_err());
     let gate = b.gate.as_ref().unwrap();
     assert!(gate.reassign_refused().is_none());
     assert!(gate.reassign_before_send().is_none());
@@ -376,6 +404,140 @@ async fn shared() -> Harness {
     harness
 }
 
+fn automatic_pool(gate: &Arc<LlamaGate>, fake: &FakeRouter) -> EngineRoutes {
+    let mut config = execution(gate, fake);
+    let (inference, _) = generation(gate, fake);
+    config.managed_inference = Some(inference.clone());
+    config.capacity.automatic = true;
+    config.capacity.configured = quip_types::FULL_CONTEXT_TOKENS;
+    config.capacity.model_limit = Some(quip_types::FULL_CONTEXT_TOKENS);
+    config.policy = quip_agent::compaction::CompactionPolicy::for_capacity(
+        quip_types::FULL_CONTEXT_TOKENS,
+        8192,
+    )
+    .unwrap();
+    let capacity = Arc::new(GenerationCapacity::new(&config));
+    let routes = EngineRoutes::launched(inference, capacity);
+    routes
+        .health()
+        .launched_other(None, MODEL, &config.capacity);
+    routes
+}
+
+#[tokio::test]
+async fn a_retained_tokenizer_cannot_redirect_a_sent_completion_after_pressure() {
+    let harness = shared().await;
+    let gate = Arc::new(harness.gate);
+    let routes = automatic_pool(&gate, &harness.fake);
+    let a = route(&routes).await;
+    let retained = a.provider.clone();
+    let _lease = admit(&a).await;
+    pool(&a).begin(128, 64).unwrap();
+    let stream = a.provider.stream(chat(A)).await.unwrap();
+    let admission = a.gate.as_ref().unwrap();
+    for _ in 0..2 {
+        admission.capacity_error(
+            220_000,
+            &quip_models::ModelError::new(ErrorKind::ContextOverflow, "fixture"),
+        );
+    }
+    assert!(routes.health().cap().unwrap() < u64::from(LARGE));
+    assert!(retained.count_tokens(&chat(B)).await.is_err());
+    assert!(admission.reassign_refused().is_none());
+    assert!(admission.reassign_before_send().is_none());
+    drop(stream);
+    let mut lost = quip_models::ModelError::new(ErrorKind::Transport, "reply lost");
+    pool(&a).end(Some(&mut lost));
+    assert!(retained.count_tokens(&chat(B)).await.is_err());
+    assert!(admission.reassign_refused().is_none());
+    assert!(admission.reassign_before_send().is_none());
+    // Only the executor can start a fresh operation on the same lease.
+    pool(&a).begin_count();
+    let mut count = a.provider.count_tokens(&chat(B)).await;
+    assert_eq!(count.as_ref().unwrap_err().kind, ErrorKind::Cancelled);
+    pool(&a).end_count(count.as_mut().err());
+    assert!(admission.reassign_refused().is_some());
+    assert!(admission.reassign_refused().is_none());
+    assert_eq!(harness.fake.with(|s| s.chats.len()), 1);
+    assert_eq!(harness.fake.with(|s| s.tokenizer_requests), 0);
+}
+
+#[tokio::test]
+async fn one_chat_can_reserve_the_exact_unified_maximum_and_auto_stays_smaller() {
+    use crate::capacity::plan::LinuxLayout;
+    let layout = LinuxLayout::shared(4, KvCache::F16, TOTAL).unwrap();
+    let usable = u64::from(TOTAL) - layout.margin();
+    let harness = shared().await;
+    let gate = Arc::new(harness.gate);
+    let routes = automatic_pool(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    let reserved = || {
+        let mut snapshot = Default::default();
+        worker.ledger().snapshot(&mut snapshot);
+        snapshot.pool.unwrap().reserved_tokens
+    };
+    assert_eq!(routes.choices_of(MODEL).effective(None), u64::from(LARGE));
+    let session = SessionId::new();
+    let widest = routes
+        .route_model(session, None, false, MODEL, Some(usable))
+        .await
+        .unwrap();
+    assert_eq!(widest.context_limit, Some(usable));
+    assert_eq!(widest.context_tokens, Some(usable));
+    pool(&widest).prepare(session, false);
+    let hold = admit(&widest).await;
+    assert_eq!(reserved(), Some(usable));
+    pool(&widest).begin(usable - 64, 64).unwrap();
+    let sibling = route(&routes).await;
+    assert_eq!(sibling.context_tokens, Some(u64::from(LARGE)));
+    let mut next = Box::pin(admit(&sibling));
+    tokio::select! {
+        _ = &mut next => panic!("no space until the large request finishes"),
+        () = eventually("waiting for the cache", || worker.ledger().activity().queued == 1) => {}
+    }
+    let reply = widest.provider.complete(chat(A)).await.unwrap();
+    pool(&widest).end(None);
+    assert!(reply.text.contains("123456789"));
+    drop((hold, widest));
+    let granted = timeout(Duration::from_secs(5), next).await.unwrap();
+    assert_eq!(reserved(), Some(u64::from(LARGE)));
+    drop((granted, sibling));
+    assert_eq!(reserved(), Some(0));
+
+    // A pressure cap can arrive after the large window has been
+    // prepared. Refuse it before any further completion reaches the worker.
+    let stale = routes
+        .route_model(session, None, false, MODEL, Some(usable))
+        .await
+        .unwrap();
+    pool(&stale).prepare(session, false);
+    let held = admit(&stale).await;
+    pool(&stale).begin(128, 64).unwrap();
+    let admission = stale.gate.as_ref().unwrap();
+    for _ in 0..2 {
+        admission.capacity_error(
+            400_000,
+            &quip_models::ModelError::new(ErrorKind::ContextOverflow, "fixture"),
+        );
+    }
+    assert_eq!(routes.health().cap(), Some(360_000));
+    assert!(stale.provider.complete(chat(B)).await.is_err());
+    let proof = admission.reassign_refused().expect("refused before send");
+    assert_eq!(harness.fake.with(|s| s.chats.len()), 1);
+    drop((held, stale));
+    let resized = routes
+        .route_model(session, None, false, MODEL, Some(usable))
+        .await
+        .unwrap();
+    drop(proof);
+    assert_eq!(resized.context_tokens, Some(360_000));
+    let hold = admit(&resized).await;
+    assert_eq!(reserved(), Some(360_000));
+    drop((hold, resized));
+    assert_eq!(reserved(), Some(0));
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
 #[tokio::test]
 async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
     use crate::capacity::plan::LinuxLayout;
@@ -387,7 +549,7 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
     assert!(
         worker
             .reserve(Request {
-                tokens: u64::from(LARGE) + 1,
+                tokens: u64::from(TOTAL) - layout.margin() + 1,
                 ..request()
             })
             .await

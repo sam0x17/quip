@@ -538,9 +538,21 @@ impl HealthMonitor {
     /// A request of `prompt_tokens` for `run` met a capacity error. A run
     /// that already reported one in this daemon is not recorded again.
     pub fn capacity_error(&self, prompt_tokens: u64, kind: CapacityErrorKind, run: Option<RunId>) {
+        self.capacity_error_at(prompt_tokens, kind, run, 0);
+    }
+
+    /// A unified worker can serve an explicit request above its launch
+    /// default. Judge such a failure against the window actually granted.
+    pub(crate) fn capacity_error_at(
+        &self,
+        prompt_tokens: u64,
+        kind: CapacityErrorKind,
+        run: Option<RunId>,
+        window: u64,
+    ) {
         let now = (self.clock)();
         let mut state = self.lock();
-        let ceiling_tokens = state.ceiling;
+        let ceiling_tokens = state.ceiling.max(window);
         let Some(record) = &mut state.record else {
             return;
         };

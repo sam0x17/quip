@@ -638,14 +638,13 @@ impl EngineRoutes {
         })))
     }
 
-    /// Context changes can stop and start a worker on the same cards.
+    /// Inventory and context changes can restart a worker on the same cards.
     /// Only the monitor can use this queue-only view without a destination.
     pub(crate) fn switching_monitor_status(&self) -> Option<EngineStatus> {
         self.switching_gpu_status().or_else(|| {
-            self.windows
-                .switching
-                .load(Ordering::Acquire)
-                .then(|| self.transition_status(None))
+            (self.swapping.load(Ordering::Acquire)
+                || self.windows.switching.load(Ordering::Acquire))
+            .then(|| self.transition_status(None))
         })
     }
 

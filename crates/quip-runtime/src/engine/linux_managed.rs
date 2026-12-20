@@ -1024,6 +1024,7 @@ impl ManagedLlamaPlan {
                 &gpus,
                 weights.tier,
                 config_for(gpus.reading.clone()),
+                &capacity,
                 resolved,
                 None,
             )
@@ -1070,6 +1071,10 @@ impl ManagedLlamaPlan {
             work.clone(),
             gpus.reading.clone(),
         );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if worker.shared_pool().is_some() {
+            self.shared_output(&mut router, &capacity);
+        }
         if full {
             // Stage the allocation tested by the trial. Chat requests
             // still respect a smaller saved output preference.
@@ -1193,6 +1198,7 @@ impl ManagedLlamaPlan {
                             &fresh,
                             weights.tier,
                             config_for(fresh.reading.clone()),
+                            &capacity,
                             resolution.as_ref().expect("parallel capacity"),
                             Some(review.layout),
                         )

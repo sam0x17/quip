@@ -352,6 +352,21 @@ fn health_records_are_bounded_and_replace_what_they_cannot_read() {
     assert_eq!(small.cap(START + 1).unwrap().tokens, 32_768);
 }
 
+#[test]
+fn a_shared_window_above_auto_can_trigger_a_partial_health_cap() {
+    let monitor = HealthMonitor::in_memory();
+    monitor.launched(&applied(None, 262_144), None);
+    for _ in 0..2 {
+        monitor.capacity_error_at(
+            400_000,
+            CapacityErrorKind::ContextOverflow,
+            Some(RunId::new()),
+            657_152,
+        );
+    }
+    assert_eq!(monitor.cap(), Some(360_000));
+}
+
 /// A run counts once: however many of its turns fail, only its first
 /// capacity error is recorded, so one bad moment in one run never sets the
 /// cap. A second run's error does.

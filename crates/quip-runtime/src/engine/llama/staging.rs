@@ -314,37 +314,42 @@ impl GpuLayout {
         &self,
         weights: WeightPlacement,
         cards: &crate::capacity::host::GpuSetFacts,
-        window: u64,
+        capacity: &crate::capacity::ContextCapacity,
         maximum: u64,
-    ) -> Option<u8> {
-        let (shape, ()) = crate::capacity::plan::fit_shared(window, maximum, |shape| {
-            let budget = Section::for_model(shape, true)
-                .cache_budget(weights, self, shape.shared_pool()?)
-                .ok()?;
-            if cards.used.len() != budget.free_mib.len()
-                || cards.memory_total_mib.len() != cards.used.len()
-            {
-                return None;
-            }
-            for ((uuid, total), need) in cards
-                .used
-                .iter()
-                .zip(&cards.memory_total_mib)
-                .zip(budget.free_mib)
-            {
-                if need > (*total)?
-                    || cards
-                        .limits
-                        .as_ref()
-                        .and_then(|c| c.limit_mib(uuid, *total))
-                        .is_some_and(|cap| need > cap.saturating_add(budget.reserve_mib))
+    ) -> Option<LinuxLayout> {
+        let (shape, ()) = crate::capacity::plan::fit_shared(
+            capacity.limit,
+            maximum,
+            capacity.can_grow_shared(),
+            |shape| {
+                let budget = Section::for_model(shape, true)
+                    .cache_budget(weights, self, shape.shared_pool()?)
+                    .ok()?;
+                if cards.used.len() != budget.free_mib.len()
+                    || cards.memory_total_mib.len() != cards.used.len()
                 {
                     return None;
                 }
-            }
-            Some(())
-        })?;
-        Some(shape.sequences())
+                for ((uuid, total), need) in cards
+                    .used
+                    .iter()
+                    .zip(&cards.memory_total_mib)
+                    .zip(budget.free_mib)
+                {
+                    if need > (*total)?
+                        || cards
+                            .limits
+                            .as_ref()
+                            .and_then(|c| c.limit_mib(uuid, *total))
+                            .is_some_and(|cap| need > cap.saturating_add(budget.reserve_mib))
+                    {
+                        return None;
+                    }
+                }
+                Some(())
+            },
+        )?;
+        Some(shape)
     }
 }
 

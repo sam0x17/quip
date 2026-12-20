@@ -145,7 +145,18 @@ pub fn render(models: Vec<ChatModel>, search: Option<&str>) -> String {
             [
                 crate::terminal_safe(&model.provider),
                 crate::terminal_safe(model.label()),
-                format_token_count(model.context_tokens),
+                // A managed model can offer an exact fit above Auto. A
+                // rounded value here need not be a selectable ceiling.
+                if model.local.is_some()
+                    && model
+                        .context
+                        .as_ref()
+                        .is_some_and(|context| context.default < model.context_tokens)
+                {
+                    model.context_tokens.to_string()
+                } else {
+                    format_token_count(model.context_tokens)
+                },
                 format_token_count(u64::from(model.output_tokens)),
                 // An external model's efforts are its levels (EP §6.3).
                 yes(model
@@ -294,6 +305,25 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn a_managed_context_above_auto_keeps_the_exact_maximum() {
+        let mut row = ChatModel {
+            id: "model".into(),
+            provider: "llama.cpp".into(),
+            context_tokens: 657_152,
+            context: Some(quip_types::ModelContext {
+                choices: vec![262_144, 524_288, 657_152],
+                default: 262_144,
+                ..Default::default()
+            }),
+            local: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(render(vec![row.clone()], None).contains("657152"));
+        row.local = None;
+        assert!(render(vec![row], None).contains("657.2K"));
     }
 
     #[test]

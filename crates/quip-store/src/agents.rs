@@ -317,6 +317,9 @@ impl ContextGrantTable {
             } if *minimum > 0 && minimum <= default && default <= full && full <= model_limit => {
                 match requested {
                     Default => (Some(*default), None),
+                    // Save a larger ordinary grant when following Auto would
+                    // shrink it. Never turn Full into a dedicated 1M request.
+                    Full if full > default => (Some(*full), Some(*full)),
                     Full => (Some(*full), Some(*model_limit)),
                     Tokens(count) if count < *minimum => {
                         return Err(StoreError::Invalid(format!(

@@ -1165,6 +1165,21 @@ impl Reservation {
         true
     }
 
+    /// Race a redirect against the final send marker under the same
+    /// ledger lock. A prepared handle may already be with the provider.
+    pub(crate) fn withdraw_preparation(&self) -> bool {
+        let mut state = self.ledger.lock();
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        if !matches!(row.phase, Phase::Reserved | Phase::PendingStore) {
+            return false;
+        }
+        row.prepared = std::sync::Weak::new();
+        true
+    }
+
     pub(crate) fn streaming(&self) -> bool {
         matches!(
             self.ledger.lock().rows[&self.order.ticket].phase,

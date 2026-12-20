@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- On a shared llama.cpp worker, `/model` offers powers of two and the exact
+  usable maximum for one chat. Home restores Auto. End selects the largest
+  available window. Other chats can wait for space while it is in use.
+
 - GPT gateways in `/model` can now list the GPTs in the Codex catalog,
   including Astra 6.3 and Sol 6.2. With a compatible gateway, Quip uses
   your running Codex daemon for models that need it and keeps ordinary

@@ -175,12 +175,12 @@ impl Executor {
             let count = tokio::select! {
                 biased;
                 _ = stop.cancelled() => FixedCount::Cancelled,
-                count = self.count_fixed(provider, fixed, (cancellation, revoked)) => count,
+                count = self.count_fixed(provider, fixed, pool, (cancellation, revoked)) => count,
             };
             match count {
                 FixedCount::Counted(tokens) => costs.count_system(tokens),
                 FixedCount::Unavailable => {}
-                FixedCount::Cancelled => {
+                FixedCount::Refused | FixedCount::Cancelled => {
                     return Err(ExecutorError::Invariant("compaction cancelled".into()));
                 }
                 FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),

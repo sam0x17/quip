@@ -4,8 +4,8 @@ use quip_agent::{
     compaction::{self, CompactionReason},
     context::{ContextEstimator, LocalEstimator},
     executor::{
-        ImageSizes, InferenceRouter, LoadedContext, RouteTurn, Routing, SystemCount,
-        blocked_image_costs, context_costs, load_context, measure_system_costs,
+        ImageSizes, InferenceRouter, LoadedContext, PoolAdmission, RouteTurn, Routing, SystemCount,
+        blocked_image_costs, context_costs, load_context, measure_system_costs_with_pool,
     },
 };
 use quip_store::Store;
@@ -514,6 +514,7 @@ impl Supervisor {
                     maximum,
                     larger_policies: routed.then_some(larger_policies.as_slice()),
                     block_images,
+                    pool,
                     count: SystemCount {
                         cache: &system_tokens,
                         provider: &provider,
@@ -737,6 +738,7 @@ struct CompactionCosts<'a> {
     block_images: bool,
     /// Where a large system prompt is counted.
     count: SystemCount<'a>,
+    pool: Option<&'a dyn PoolAdmission>,
 }
 
 async fn summarize_source(
@@ -793,7 +795,13 @@ async fn summarize_source(
             costs.reserve_request_clock();
             // As a turn does before it compacts, the system prompt and tools
             // are counted first where the backend counts tokens.
-            measure_system_costs(&mut costs, &loaded.projection.system, charges.count).await;
+            measure_system_costs_with_pool(
+                &mut costs,
+                &loaded.projection.system,
+                charges.count,
+                charges.pool,
+            )
+            .await?;
             // The shortfall compares the system prompt, tool schemas and
             // notes; images belong to messages that compaction frees. As
             // for a turn, a route with its own policy is checked with its

@@ -59,6 +59,10 @@ impl LinuxLayout {
         self.shared_pool
     }
 
+    pub(crate) fn usable_pool(self) -> Option<u64> {
+        u64::from(self.shared_pool?).checked_sub(self.margin())
+    }
+
     pub fn sequences(self) -> u8 {
         self.sequences
     }
@@ -121,12 +125,15 @@ impl LinuxLayout {
     }
 }
 
-/// Try the largest useful pool first. Leave room for metadata and
-/// alignment in addition to the full windows we promise at admission.
+/// Maximize the number of full ordinary windows first. For an automatic
+/// launch, spend the remaining budget on one larger explicit window or a
+/// mixture of smaller ones. Prices for a fixed slot count must be monotone
+/// and use one snapshot of the host and GPU limits.
 pub(crate) fn fit_shared<T>(
     window: u64,
     maximum: u64,
-    mut price: impl FnMut(LinuxLayout) -> Option<T>,
+    grow: bool,
+    price: impl Fn(LinuxLayout) -> Option<T>,
 ) -> Option<(LinuxLayout, T)> {
     let unit = window.min(crate::capacity::elastic::ROOT_WINDOW);
     if unit < MINIMUM_CONTEXT {
@@ -134,24 +141,35 @@ pub(crate) fn fit_shared<T>(
     }
     let limit = maximum.min(quip_types::FULL_CONTEXT_TOKENS);
     for count in (2..=16u8).rev() {
-        let tokens = u64::from(count) * unit;
+        let mut tokens = u64::from(count) * unit;
         if tokens < window {
             break;
         }
-        let shape = LinuxLayout::new(
-            count,
-            crate::capacity::elastic::Layout::Shared,
-            KvCache::F16,
-        )
-        .ok()?;
-        let physical = (tokens + shape.margin()).next_multiple_of(GRANULARITY);
-        if physical > limit {
+        // A small card may have space for Auto and a smaller sibling,
+        // even when two complete windows would not fit.
+        if grow && count == 2 {
+            tokens = tokens.min(window + MINIMUM_CONTEXT);
+        }
+        let shape = LinuxLayout::new(count, Layout::Shared, KvCache::F16).ok()?;
+        let floor = (tokens + shape.margin()).next_multiple_of(GRANULARITY);
+        if floor > limit {
             continue;
         }
-        let shape = LinuxLayout::shared(count, KvCache::F16, u32::try_from(physical).ok()?).ok()?;
-        if let Some(key) = price(shape) {
-            return Some((shape, key));
+        let layout =
+            |size: u64| LinuxLayout::shared(count, KvCache::F16, u32::try_from(size).ok()?).ok();
+        let Some(base) = layout(floor) else { continue };
+        let Some(key) = price(base) else { continue };
+        if grow {
+            // Probe the aligned excess, never an invalid undersized pool.
+            let extra = largest_context(limit - floor, |more| {
+                layout(floor + more).and_then(&price).is_some()
+            });
+            if let Some(extra) = extra {
+                let best = layout(floor + extra)?;
+                return Some((best, price(best)?));
+            }
         }
+        return Some((base, key));
     }
     None
 }
@@ -212,5 +230,38 @@ impl SplitEstimate {
             extra_creep,
             q8,
         })
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn use_the_last_aligned_step_without_losing_a_full_slot() {
+        let fit = |limit, grow| {
+            fit_shared(262_144, 1_048_576, grow, |shape| {
+                let pool = shape.shared_pool()?;
+                (pool <= limit).then_some(pool)
+            })
+        };
+        let (shape, charged) = fit(724_993, true).unwrap();
+        assert_eq!(shape.sequences(), 5);
+        assert_eq!(charged, 724_992);
+        assert_eq!(shape.usable_pool(), Some(722_688));
+        assert_eq!(fit(724_991, true).unwrap().1, 720_896);
+        assert_eq!(fit(724_993, false).unwrap().1, 659_456);
+        assert_eq!(fit(1_100_000, true).unwrap().1, 1_048_576);
+        assert!(fit(266_239, true).is_none());
+    }
+
+    #[test]
+    fn a_small_pool_can_fit_one_ordinary_chat_and_a_smaller_sibling() {
+        let fit = |limit, grow| fit_shared(131_072, limit, grow, |_| Some(()));
+        assert!(fit(167_935, true).is_none());
+        let (shape, _) = fit(167_936, true).unwrap();
+        assert_eq!(shape.sequences(), 2);
+        assert_eq!(shape.usable_pool(), Some(166_400));
+        assert!(fit(167_936, false).is_none());
     }
 }

@@ -30,6 +30,7 @@ struct Route {
 
 #[derive(Default)]
 struct State {
+    withdrawn: bool,
     lease: Option<Arc<()>>,
     dispatch: Option<Dispatch>,
 }
@@ -38,6 +39,9 @@ struct Dispatch {
     worker: FixedSlots,
     reservation: Reservation,
     pending: Option<LlamaSlot>,
+    // Returning the slot to Reserved does not prove a failed stream
+    // was unsent. Wait for the executor to start a fresh request.
+    settled: bool,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     checking: std::sync::Weak<()>,
     refused: Arc<std::sync::atomic::AtomicBool>,
@@ -133,12 +137,10 @@ impl FixedPool {
     ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
         // A fixed partition is never available to a sibling. A shared
         // worker reserves the chat's own ceiling across all its streams.
-        let limit = u64::from(self.0.loader.context_tokens);
-        let tokens = if self.0.loader.shared_pool().is_some() {
-            requested.unwrap_or(limit).min(limit)
-        } else {
-            limit
-        };
+        let default = u64::from(self.0.loader.context_tokens);
+        let tokens = self
+            .shared_window()
+            .map_or(default, |limit| requested.unwrap_or(default).min(limit));
         let gate = Arc::new(Route {
             worker: self.clone(),
             assigned: assigned.map(|grant| Mutex::new(Some(grant))),
@@ -191,7 +193,8 @@ fn expired_grant() -> ModelError {
 impl Route {
     fn live(&self, state: &State, dispatch: &Dispatch) -> bool {
         let gate = &self.worker.0;
-        state.lease.is_some()
+        !state.withdrawn
+            && state.lease.is_some()
             && gate.accepting.load(Ordering::Acquire)
             && !gate.slots.closed()
             && gate.slots.current().as_ref().is_some_and(|binding| {
@@ -235,6 +238,9 @@ impl Route {
 impl InferenceGate for Route {
     fn acquire(&self) -> Result<Box<dyn Send>, String> {
         let mut state = self.state.lock().expect("fixed slot lease");
+        if state.withdrawn {
+            return Err("the llama.cpp assignment has been withdrawn".into());
+        }
         if state.lease.is_some() {
             return Err("the llama.cpp route is already in use".into());
         }
@@ -244,7 +250,11 @@ impl InferenceGate for Route {
 
     fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
         let state = self.state.lock().expect("fixed slot lease");
-        if state.lease.is_some() && state.dispatch.is_none() && self.worker.retiring() {
+        if !state.withdrawn
+            && state.lease.is_some()
+            && state.dispatch.is_none()
+            && self.worker.retiring()
+        {
             // The controller waits for a replacement before routing
             // again. Do not retain either the slot or a generation lease.
             Some(Box::new(()))
@@ -256,7 +266,8 @@ impl InferenceGate for Route {
     fn reassign_refused(&self) -> Option<Box<dyn Send>> {
         let state = self.state.lock().expect("fixed slot lease");
         let dispatch = state.dispatch.as_ref()?;
-        if self.worker.retiring()
+        if !state.withdrawn
+            && self.worker.retiring()
             && dispatch.refused.swap(false, Ordering::AcqRel)
             && !dispatch.reservation.streaming()
         {
@@ -300,7 +311,7 @@ impl Route {
             state
                 .lease
                 .clone()
-                .filter(|_| state.dispatch.is_none())
+                .filter(|_| !state.withdrawn && state.dispatch.is_none())
                 .ok_or("invalid llama.cpp dispatch lease")?
         };
         let (root, exclusive, position) = self.request.lock().expect("fixed slot request").clone();
@@ -355,7 +366,8 @@ impl Route {
         };
         drop(parked);
         let mut state = self.state.lock().expect("fixed slot lease");
-        if state.dispatch.is_some()
+        if state.withdrawn
+            || state.dispatch.is_some()
             || !state
                 .lease
                 .as_ref()
@@ -370,6 +382,7 @@ impl Route {
             engine: lease_guard,
             fixed,
             pending: None,
+            settled: false,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             checking: Default::default(),
             refused: Arc::default(),
@@ -407,16 +420,44 @@ impl PoolAdmission for Route {
             .unwrap_or_default()
     }
 
+    fn withdraw_unsent(&self) -> bool {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if state.withdrawn || state.lease.is_none() {
+            return false;
+        }
+        if let Some(dispatch) = state.dispatch.as_mut() {
+            if dispatch.settled || !dispatch.reservation.withdraw_preparation() {
+                return false;
+            }
+            dispatch.pending = None;
+        }
+        state.withdrawn = true;
+        true
+    }
+
     fn begin_count(&self) {
         let mut state = self.state.lock().expect("fixed slot lease");
         if let Some(dispatch) = state.dispatch.as_mut() {
             dispatch.reservation.begin_count();
+            dispatch.settled = false;
+            // Only this executor-owned count may request a new assignment.
+            // Detached provider handles never own a completion's refusal.
+            dispatch.refused = Arc::default();
         }
     }
 
     fn end_count(&self, error: Option<&mut ModelError>) {
         let mut state = self.state.lock().expect("fixed slot lease");
         if let Some(dispatch) = state.dispatch.as_mut() {
+            if error
+                .as_ref()
+                .is_some_and(|e| e.kind == ErrorKind::Cancelled)
+                && self.worker.retiring()
+                && dispatch.pending.is_none()
+                && !dispatch.reservation.streaming()
+            {
+                dispatch.refused.store(true, Ordering::Release);
+            }
             let memory = error.filter(|e| e.kind == ErrorKind::MemoryAdmission);
             if dispatch.reservation.end_count(memory.is_some())
                 && let Some(error) = memory
@@ -428,6 +469,9 @@ impl PoolAdmission for Route {
 
     fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
         let mut state = self.state.lock().expect("fixed slot lease");
+        if state.withdrawn {
+            return Err(expired_grant());
+        }
         let dispatch = state.dispatch.as_mut().ok_or_else(expired)?;
         let slot = dispatch.reservation.slot();
         let worker = dispatch.worker.clone();
@@ -449,6 +493,7 @@ impl PoolAdmission for Route {
             dispatch.checking = Arc::downgrade(&checking);
             checking
         };
+        dispatch.settled = false;
         let fixed = Arc::downgrade(&dispatch.fixed);
         dispatch.pending = Some(
             prepared
@@ -480,6 +525,7 @@ impl PoolAdmission for Route {
         if let Some(dispatch) = state.dispatch.as_mut()
             && dispatch.reservation.streaming()
         {
+            dispatch.settled = true;
             let overlap = dispatch
                 .reservation
                 .stream_ended(error.as_deref().map(|e| e.kind));

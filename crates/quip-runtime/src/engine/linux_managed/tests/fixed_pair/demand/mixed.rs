@@ -218,7 +218,7 @@ pub(super) async fn exercise(
         Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(LARGE)));
     pending(&mut later).await;
     let full = large.await;
-    assert_eq!(full.context_limit, Some(LARGE));
+    assert_eq!(full.context_limit, Some(722_688));
     drop(full);
     assert_eq!(later.await.unwrap().context_tokens, Some(LARGE));
 }
@@ -314,7 +314,7 @@ async fn only_a_forced_stop_can_revoke_a_parked_chat() {
 // the whole window catches a route that advertises more than it grants.
 async fn reserve(route: InferenceRoute, window: u64) -> (InferenceRoute, Box<dyn Send>) {
     assert_eq!(route.context_tokens, Some(window));
-    assert_eq!(route.context_limit, Some(LARGE));
+    assert_eq!(route.context_limit, Some(722_688));
     let gate = route.gate.as_ref().unwrap();
     let lease = gate.acquire().unwrap();
     gate.check_dispatch().await.unwrap();
@@ -414,7 +414,8 @@ pub(super) async fn tighten(
 
     let resumed = survivor.await.unwrap();
     drop(later);
-    assert_eq!(resumed.context_limit, Some(SMALL));
+    assert_eq!(resumed.context_limit, Some(166_400));
+    assert_eq!(resumed.context_tokens, Some(SMALL));
     dispatch(&resumed, &routes).await;
     drop(resumed);
     assert_eq!(routes.requested_activity().0, (0, 0));

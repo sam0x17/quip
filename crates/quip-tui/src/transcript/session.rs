@@ -10,7 +10,7 @@ use quip_types::{
 /// A report drawn as /session draws it: bold headings over dim labels.
 pub(super) enum SessionInfo {
     /// `/session`.
-    Stats(StatsReport),
+    Stats(Box<StatsReport>),
     /// `/env`.
     Environment(EnvironmentInfo),
 }
@@ -36,6 +36,7 @@ pub(super) struct StatsReport {
 /// The chat's requested and effective context ceilings when the report ran.
 struct ContextReport {
     requested: Option<u64>,
+    local: bool,
     effective: u64,
     limit: u64,
     reason: String,
@@ -54,11 +55,15 @@ impl Transcript {
             .filter(|state| state.context_limit > 0)
             .map(|state| ContextReport {
                 requested: state.preferences.context_tokens,
+                local: state
+                    .models
+                    .iter()
+                    .any(|model| model.id == state.display.model && model.external.is_none()),
                 effective: state.display.context_tokens,
                 limit: state.context_limit,
                 reason: single_line(&state.context_reason),
             });
-        self.push_notice(super::NoticeContent::Session(SessionInfo::Stats(
+        self.push_notice(super::NoticeContent::Session(SessionInfo::Stats(Box::new(
             StatsReport {
                 id: session.id,
                 name: single_line(&session.name),
@@ -67,7 +72,7 @@ impl Transcript {
                 stats,
                 context,
             },
-        )));
+        ))));
     }
 }
 
@@ -163,6 +168,9 @@ impl StatsReport {
             rows.spacer();
             heading(rows, "Context");
             let chat = match context.requested {
+                None if context.local && context.effective < context.limit => {
+                    format!("{} tokens (automatic)", number(context.effective))
+                }
                 None => format!(
                     "{} tokens (max; follows the effective ceiling)",
                     number(context.effective)

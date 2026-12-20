@@ -1634,7 +1634,7 @@ pub(crate) mod linux {
             .iter()
             .map(|g| g.device.uuid.clone())
             .collect::<Vec<_>>();
-        let split_pool = layout.shared_pool().filter(|_| selected.len() == 2);
+        let single = selected.len() == 1;
         let devices = listing(&selected.iter().map(String::as_str).collect::<Vec<_>>());
         let gpu = GpuSet::of(
             first.gpu_reading.as_deref().unwrap(),
@@ -1672,7 +1672,18 @@ pub(crate) mod linux {
             generation.join("metrics"),
             "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
         )?;
-        let report = if let Some(pool) = split_pool {
+        let report = if let Some(pool) = layout.shared_pool().filter(|_| single) {
+            // One card carries all ten attention and thirty recurrent
+            // blocks. Match the independent device report to the preset.
+            let slots = u64::from(layout.sequences());
+            fs::write(generation.join("fixed-slot"), pool.to_string())?;
+            fs::write(generation.join("shared-slots"), slots.to_string())?;
+            let mut report = memory(17_157_376_512, 12_060_602_368);
+            report["n_ctx"] = pool.into();
+            report["devices"][0]["context"] =
+                (66_158_592 * slots + 25_600 * u64::from(pool)).into();
+            report
+        } else if let Some(pool) = layout.shared_pool() {
             // Two equal 4090s. The shared pool spans five attention and
             // fifteen recurrent blocks per card, with PLE on CUDA0.
             let slots = u64::from(layout.sequences());

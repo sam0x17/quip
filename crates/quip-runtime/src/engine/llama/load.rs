@@ -688,6 +688,17 @@ impl Loader {
         self.router.model_id.clone()
     }
 
+    /// Capacity of one chat when all other slots are free. Keep the same
+    /// metadata and alignment allowance as the reservation ledger.
+    pub(super) fn shared_window(&self) -> Option<u64> {
+        let pool = self.pool.as_ref()?;
+        let total = pool.shared_pool?;
+        let layout =
+            crate::capacity::plan::LinuxLayout::shared(pool.slots, Default::default(), total)
+                .ok()?;
+        layout.usable_pool()
+    }
+
     pub(super) fn shared_pool(&self) -> Option<u64> {
         self.pool.as_ref()?.shared_pool.map(u64::from)
     }
@@ -737,7 +748,9 @@ impl Loader {
         Ok(super::slots::Identity {
             worker,
             count: usize::from(count),
-            window: u64::from(self.context_tokens),
+            window: self
+                .shared_window()
+                .unwrap_or(u64::from(self.context_tokens)),
             shared_pool: self.shared_pool(),
             devices,
         })

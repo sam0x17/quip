@@ -25,15 +25,20 @@ fn read_inventory(app: &mut App, tx: &mpsc::Sender<Action>, rx: &mut mpsc::Recei
 }
 
 #[test]
-fn switching_back_to_a_model_with_a_dedicated_window_preserves_only_an_explicit_full_pin() {
+fn switching_back_previews_offered_windows_above_auto_and_keeps_full_explicit() {
     for (requested, expected) in [
         (None, 262_144),
         (Some(32_768), 32_768),
-        (Some(524_288), 262_144),
+        (Some(524_288), 524_288),
+        (Some(657_152), 657_152),
+        (Some(360_000), 360_000),
+        (Some(786_432), 657_152),
         (Some(FULL_CONTEXT_TOKENS), FULL_CONTEXT_TOKENS),
     ] {
         let (mut app, mut state) = fixture();
         state.display.model = "qwen4-standard".into();
+        state.models[0].context.as_mut().unwrap().choices =
+            vec![32_768, 262_144, 524_288, 657_152, FULL_CONTEXT_TOKENS];
         state.preferences.context_tokens = requested;
         state.context_reason = "not measured on this host".into();
         state.context_limit = 65_536;
@@ -48,6 +53,10 @@ fn switching_back_to_a_model_with_a_dedicated_window_preserves_only_an_explicit_
         let slider = text.lines().find(|line| line.contains("Context ")).unwrap();
         assert!(!slider.contains("not measured"), "{slider}");
         assert!(
+            text.contains("Effective ceiling 1,048,576 tokens"),
+            "{text}"
+        );
+        assert!(
             slider.contains(&format!("●{}", context_window(expected))),
             "{slider}"
         );
@@ -58,6 +67,143 @@ fn switching_back_to_a_model_with_a_dedicated_window_preserves_only_an_explicit_
             ChatModelChange::Model("qwen4-abliterated".into())
         );
     }
+}
+
+fn refresh_context(app: &mut App, state: &mut ChatModelState, maximum: u64) {
+    state.context_limit = maximum;
+    state.context_choices = vec![131_072, 262_144, 524_288, maximum];
+    state.models[0].context_tokens = maximum;
+    state.models[0].context.as_mut().unwrap().choices = state.context_choices.clone();
+    chat_model_update(app, state, None);
+}
+
+#[test]
+fn refreshed_context_drafts_show_the_choice_enter_saves() {
+    for (initial, maximum, expected) in [
+        (657_152, 722_688, 524_288),
+        (657_152, 589_824, 589_824),
+        (FULL_CONTEXT_TOKENS, 722_688, FULL_CONTEXT_TOKENS),
+    ] {
+        let (mut app, mut state) = fixture();
+        refresh_context(&mut app, &mut state, initial);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/effort", &tx);
+        // Focus the slider, then select the current maximum.
+        app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+        refresh_context(&mut app, &mut state, maximum);
+        let text = panel_text(&app, 120);
+        assert!(
+            text.contains(&format!("●{}", context_window(expected))),
+            "{text}"
+        );
+        assert_eq!(text.contains("(pinned)"), expected == FULL_CONTEXT_TOKENS);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert_eq!(
+            sent_change(&mut rx),
+            ChatModelChange::Context(Some(expected))
+        );
+    }
+}
+
+#[test]
+fn refreshing_an_untouched_context_keeps_the_saved_value_between_ticks() {
+    let (mut app, mut state) = fixture();
+    state.preferences.context_tokens = Some(657_152);
+    state.display.context_tokens = 657_152;
+    refresh_context(&mut app, &mut state, 657_152);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    refresh_context(&mut app, &mut state, 722_688);
+    let text = panel_text(&app, 120);
+    assert!(text.contains("●657152"), "{text}");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn context_above_auto_selects_the_exact_fit_and_restores_auto() {
+    let (mut app, mut state) = fixture();
+    refresh_context(&mut app, &mut state, 657_152);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    choose_model(&mut app, &tx, "qwen4-abliterated");
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    assert!(
+        text.contains("●256K (auto) ─ 512K ─ 657152 (max)"),
+        "{text}"
+    );
+    assert!(text.contains("End selects the largest"), "{text}");
+    assert!(text.contains("Effective ceiling 657,152 tokens"), "{text}");
+    for (code, tick) in [
+        (KeyCode::Right, "●512K"),
+        (KeyCode::Right, "●657152 (max)"),
+        (KeyCode::Home, "●256K (auto)"),
+        (KeyCode::End, "●657152 (max)"),
+    ] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+        let text = panel_text(&app, 80);
+        assert!(text.contains(tick), "{text}");
+    }
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let change = sent_change(&mut rx);
+    assert_eq!(change, ChatModelChange::Context(Some(657_152)));
+    state.preferences.context_tokens = Some(657_152);
+    state.display.context_tokens = 657_152;
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(app.status, "Context ceiling: 657152");
+    assert!(footer(&mut app).contains("• 657152"));
+
+    app.command("/effort", &tx);
+    for code in [KeyCode::End, KeyCode::Home, KeyCode::Enter] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    let Action::SetChatModels(reset) = rx.try_recv().unwrap() else {
+        panic!("expected a context reset");
+    };
+    assert_eq!(reset.change, ChatModelChange::Context(None));
+    state.preferences.context_tokens = None;
+    state.display.context_tokens = 262_144;
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, Some(reset.change));
+    assert_eq!(app.status, "Context ceiling: auto (256K)");
+    assert!(footer(&mut app).contains("• 256K"));
+    app.transcript.show_session_stats(
+        app.session.as_ref().unwrap(),
+        "/session",
+        Default::default(),
+        Some(&state),
+    );
+    assert!(app.transcript.rows(100).iter().any(|line| {
+        line.to_string()
+            .contains("Chat ceiling: 262,144 tokens (automatic)")
+    }));
+}
+
+#[test]
+fn a_model_switch_can_apply_an_intermediate_window_below_a_dedicated_one() {
+    let (mut app, mut state) = fixture();
+    state.display.model = "qwen4-standard".into();
+    state.display.context_tokens = 65_536;
+    state.context_limit = 65_536;
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    choose_model(&mut app, &tx, "qwen4-abliterated");
+    for code in [KeyCode::End, KeyCode::Right, KeyCode::Enter] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen4-abliterated".into()),
+            ChatModelChange::Context(Some(524_288)),
+        ])
+    );
 }
 
 #[tokio::test]

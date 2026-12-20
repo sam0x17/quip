@@ -363,18 +363,26 @@ impl GpuPreview {
         if plan::OverheadEstimate::find(linux.gguf_architecture, linux.backend_source_revision)
             == Some(plan::QWEN4_B13085_OVERHEAD)
             && let Ok(layout) = GpuLayout::for_tier(entry, files, &set.split_devices()?)
-            && let Some(units) = layout.packing(
+            && let Some(shape) = layout.packing(
                 WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
                 set,
-                window,
+                capacity,
                 self.target.model_limit?,
             )
         {
-            let pairs = if window >= large { units / 2 } else { 0 };
+            let usable = shape.usable_pool()?;
+            let slots = u64::from(shape.sequences());
+            let pairs = if window >= large
+                || (capacity.can_grow_shared() && capacity.configured >= large)
+            {
+                (usable / large).min(slots)
+            } else {
+                0
+            };
             return Some(GpuPacking {
-                large: pairs,
-                small: units - 2 * pairs,
-                small_only: units,
+                large: pairs as u8,
+                small: ((usable - pairs * large) / small).min(slots - pairs) as u8,
+                small_only: (usable / small).min(slots) as u8,
             });
         }
         Some(GpuPacking {
@@ -1247,6 +1255,12 @@ pub struct ContextCapacity {
 }
 
 impl ContextCapacity {
+    /// A matching measurement and an explicit pin both bound the
+    /// ordinary per-chat limit, regardless of the aggregate pool size.
+    pub(crate) fn can_grow_shared(&self) -> bool {
+        self.automatic && self.measured.is_none() && self.limit < self.configured
+    }
+
     pub fn configured(tokens: u64) -> Self {
         Self::resolve(tokens, None, ReceiptLookup::Missing)
     }

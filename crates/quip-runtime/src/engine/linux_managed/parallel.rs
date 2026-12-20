@@ -1,5 +1,5 @@
 //! Size a single shared cache across the selected cards. A chat's
-//! advertised context is independent of the physical size of the cache.
+//! automatic window can be smaller than the usable cache.
 use super::*;
 use crate::capacity::{host::gpu::GpuFreeMemory, plan::fit_shared};
 
@@ -33,11 +33,29 @@ fn available(reading: &DetectedGpus, free: &[GpuFreeMemory]) -> Option<Vec<u64>>
 }
 
 impl ManagedLlamaPlan {
+    /// Keep the ordinary chat's output budget, but let the shared worker
+    /// accept the higher budget of an explicit window. Both the staged
+    /// digest and the launched preset must include this same predict cap.
+    pub(super) fn shared_output(&self, config: &mut LlamaConfig, capacity: &ContextCapacity) {
+        if capacity.can_grow_shared() {
+            let limit = self
+                .managed
+                .output_tokens
+                .unwrap_or(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS);
+            config.output_tokens = config.output_tokens.max(
+                limit
+                    .min(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS)
+                    .min(config.context_tokens.saturating_sub(1)),
+            );
+        }
+    }
+
     pub(super) async fn parallel(
         &self,
         gpus: &LaunchGpus,
         tier: GgufTier,
-        config: LlamaConfig,
+        mut config: LlamaConfig,
+        capacity: &ContextCapacity,
         _resolution: &(CapacityTarget, validations::Earlier),
         staged: Option<LinuxLayout>,
     ) -> Option<Candidate> {
@@ -85,16 +103,18 @@ impl ManagedLlamaPlan {
         )?;
         let window = u64::from(config.context_tokens);
         let maximum = config.model_limit;
-        let ceiling = layout.packing(config.placement, gpus.facts().known()?, window, maximum)?;
+        let ceiling = layout.packing(config.placement, gpus.facts().known()?, capacity, maximum)?;
+        self.shared_output(&mut config, capacity);
+        let grow = capacity.can_grow_shared();
         let inventory = self.inventory.clone();
-        let live = tokio::task::spawn_blocking(move || {
+        let observed = tokio::task::spawn_blocking(move || {
             let free = available(
                 config.gpu_reading.as_deref()?,
                 &inventory.free_memory().ok()?,
             )?;
             let host = inventory.available_ram_kib()?;
-            fit_shared(window, maximum, |shape| {
-                if shape.sequences() > ceiling || staged.is_some_and(|wanted| wanted != shape) {
+            let price = |shape: LinuxLayout| {
+                if shape.sequences() > ceiling.sequences() {
                     return None;
                 }
                 let (key, needs, extra) = config.shared_fit(shape).ok()?;
@@ -102,17 +122,32 @@ impl ManagedLlamaPlan {
                     && needs.iter().zip(&free).all(|(need, have)| need <= have)
                     && host >= llama::MINIMUM_POOL_RAM_KIB + extra.div_ceil(1024))
                 .then_some(key)
-            })
+            };
+            // Revalidate the exact staged layout. Freeing memory during
+            // startup must not replace it with a different, larger plan.
+            if let Some(shape) = staged {
+                return Some(price(shape).map(|key| (shape, key)));
+            }
+            Some(fit_shared(window, maximum, grow, price))
         })
         .await
         .ok()?;
+        // Without telemetry, keep the ordinary launch on cards that
+        // cannot even fit a second full window. A measured shortage
+        // still participates in the normal retry policy.
+        if observed.is_none()
+            && ceiling.usable_pool()? < 2 * window.min(crate::capacity::elastic::ROOT_WINDOW)
+        {
+            return None;
+        }
+        let live = observed.flatten();
         // A temporary shortage must not permanently disable parallelism.
         // Keep the same inventory and window while serving one at a time.
         let (layout, primary_digest) =
             live.unwrap_or_else(|| (LinuxLayout::default(), ordinary_digest.clone()));
         Some(Candidate {
             layout,
-            constrained: layout.sequences() < ceiling,
+            constrained: layout.sequences() < ceiling.sequences(),
             primary_digest,
             ordinary_digest,
             #[cfg(test)]

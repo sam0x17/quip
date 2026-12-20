@@ -1472,20 +1472,26 @@ impl Panel {
         self.context
             .as_ref()
             .filter(|(id, _)| model.is_some_and(|model| model.id == *id))
-            .map_or(view.current, |(_, tokens)| tokens.unwrap_or(view.default))
+            .map_or(view.current, |(_, tokens)| {
+                view.resolve_draft(*tokens).unwrap_or(view.default)
+            })
     }
 
     fn step_context(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
         let (Some(model), Some(view)) = (model, context_view(state, model)) else {
             return;
         };
-        let index = view.index(self.context_tokens(&view, Some(model)));
+        let current = self.context_tokens(&view, Some(model));
         let next = if forward {
-            (index + 1).min(view.choices.len() - 1)
+            view.choices
+                .partition_point(|&tick| tick <= current)
+                .min(view.choices.len() - 1)
         } else {
-            index.saturating_sub(1)
+            view.choices
+                .partition_point(|&tick| tick < current)
+                .saturating_sub(1)
         };
-        if next != index {
+        if view.choices[next] != current {
             let tokens = view.choices[next];
             let requested = (tokens != view.default || view.full_available()).then_some(tokens);
             self.context = Some((model.id.clone(), requested));
@@ -1543,16 +1549,7 @@ impl Panel {
             && let Some((id, requested)) = &self.context
             && *id == model.id
         {
-            // A measurement can change while this panel is open. Never
-            // substitute a lower ceiling for an explicit full window.
-            let requested = match requested {
-                Some(FULL_CONTEXT_TOKENS) if !view.external => Some(FULL_CONTEXT_TOKENS),
-                Some(tokens) => {
-                    let tokens = view.choices[view.index(*tokens)];
-                    (tokens != view.default).then_some(tokens)
-                }
-                None => None,
-            };
+            let requested = view.resolve_draft(*requested);
             let stored = if view.external {
                 state.preferences.context_by_model.get(&model.id).copied()
             } else {
@@ -1583,16 +1580,25 @@ struct ContextView {
 }
 
 impl ContextView {
+    fn maximum(&self) -> u64 {
+        self.choices.last().copied().unwrap_or(self.default)
+    }
+
     fn full_available(&self) -> bool {
         !self.external && self.choices.contains(&FULL_CONTEXT_TOKENS)
     }
 
-    /// The tick for `tokens`: the largest choice not above it.
-    fn index(&self, tokens: u64) -> usize {
-        self.choices
-            .iter()
-            .rposition(|choice| *choice <= tokens)
-            .unwrap_or(0)
+    /// A refresh can move the ticks under an edit. Preview and submit the
+    /// same choice, leaving saved ceilings between ticks untouched.
+    fn resolve_draft(&self, requested: Option<u64>) -> Option<u64> {
+        let requested = requested?;
+        // Never substitute a smaller window for an explicit local 1M pin.
+        if !self.external && requested == FULL_CONTEXT_TOKENS {
+            return Some(requested);
+        }
+        let index = self.choices.partition_point(|&tick| tick <= requested);
+        let tokens = self.choices[index.saturating_sub(1)];
+        (tokens != self.default).then_some(tokens)
     }
 
     fn label(&self, tokens: u64) -> String {
@@ -1606,7 +1612,7 @@ impl ContextView {
         } else {
             let max = if self.full_requested && tokens == FULL_CONTEXT_TOKENS {
                 " (pinned)"
-            } else if Some(&tokens) == self.choices.last() {
+            } else if tokens == self.maximum() {
                 " (max)"
             } else if tokens == self.default {
                 " (auto)"
@@ -1655,9 +1661,18 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
         Some(_) if model.is_some_and(|model| model.id == state.display.model) => {
             state.display.context_tokens
         }
-        // Only an explicit 1M pin can exceed the ordinary window.
+        // A saved ceiling can fall between ticks after a change in
+        // capacity. Preserve the exact request up to the ordinary maximum.
         Some(FULL_CONTEXT_TOKENS) => FULL_CONTEXT_TOKENS.min(last),
-        Some(requested) => requested.min(default),
+        Some(requested) => requested.min(
+            choices
+                .iter()
+                .rev()
+                .copied()
+                .find(|&choice| choice != FULL_CONTEXT_TOKENS)
+                .unwrap_or(default)
+                .max(default),
+        ),
     };
     Some(ContextView {
         choices,
@@ -2164,9 +2179,10 @@ impl Modal {
                 if key.modifiers.is_empty() && panel.focus == Focus::Context && local_context =>
             {
                 if let Some(model) = target
-                    && context_view(state, Some(model)).is_some_and(|view| view.full_available())
+                    && let Some(view) = context_view(state, Some(model))
+                    && (view.maximum() > view.default || view.full_available())
                 {
-                    panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
+                    panel.context = Some((model.id.clone(), Some(view.maximum())));
                 }
             }
             KeyCode::Home if key.modifiers.is_empty() && panel.focus == Focus::Context => {
@@ -2717,12 +2733,17 @@ fn page(selected: usize, count: usize, up: bool) -> usize {
 
 /// Tick labels joined by rules, the chosen one marked. Narrow terminals show
 /// a window around the choice with ellipses.
-fn context_slider(view: &ContextView, chosen: usize, width: usize) -> Vec<Span<'static>> {
+fn context_slider(view: &ContextView, tokens: u64, width: usize) -> Vec<Span<'static>> {
+    // Display a retained off-grid value without submitting it as a new choice.
+    let mut ticks = view.choices.clone();
+    let chosen = ticks.binary_search(&tokens).unwrap_or_else(|at| {
+        ticks.insert(at, tokens);
+        at
+    });
     let muted = role("muted");
     let selected = role("accent").add_modifier(Modifier::BOLD);
-    let last = view.choices.len().saturating_sub(1);
-    let labels: Vec<String> = view
-        .choices
+    let last = ticks.len().saturating_sub(1);
+    let labels: Vec<String> = ticks
         .iter()
         .enumerate()
         .map(|(index, tokens)| {
@@ -2852,10 +2873,12 @@ fn context_summary(state: &ChatModelState) -> String {
             format!("default ({tokens})")
         };
     }
-    if state.preferences.context_tokens.is_none() {
-        format!("max ({tokens})")
-    } else {
+    if state.preferences.context_tokens.is_some() {
         tokens
+    } else if state.display.context_tokens < state.context_limit {
+        format!("auto ({tokens})")
+    } else {
+        format!("max ({tokens})")
     }
 }
 

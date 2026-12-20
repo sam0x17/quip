@@ -51,11 +51,12 @@ impl Shortcuts<'_> {
             }
         } else if view.full_requested {
             "This chat needs 1M. The current engine offers less."
-        } else if home {
-            return "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner.".into();
+        } else if view.maximum() > view.default && self.edits(KeyCode::End) {
+            "End selects the largest available context."
         } else {
-            return "Lower ceilings compact this chat sooner.".into();
-        }.to_owned();
+            "Lower ceilings compact this chat sooner."
+        }
+        .to_owned();
         if home {
             detail.push_str(" Home restores automatic sizing.");
         }
@@ -261,7 +262,7 @@ impl Modal {
                 let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
                 slider.extend(context_slider(
                     view,
-                    view.index(panel.context_tokens(view, model)),
+                    panel.context_tokens(view, model),
                     width.saturating_sub(11 + tag_width),
                 ));
                 if let Some(tag) = tag {
@@ -291,7 +292,7 @@ impl Modal {
                 let (limit, reason) = if current {
                     (state.context_limit, state.context_reason.as_str())
                 } else {
-                    (view.default, view.reason.as_str())
+                    (view.maximum(), view.reason.as_str())
                 };
                 let mut note = format!("Effective ceiling {} tokens ({reason}).", grouped(limit));
                 if current

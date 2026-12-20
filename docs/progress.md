@@ -23,6 +23,15 @@ chats fit at 256K and 128K. It honors the per-card limits and the effective
 chat window. Other GPU users, available RAM and the active run limit
 can reduce the number of concurrent chats.
 
+On a shared llama.cpp worker with automatic sizing and no matching
+measurement, Quip keeps the normal slot count and uses the remaining
+memory for context. It checks the model limit, each card's memory budget
+and free space, host RAM and the worker's cache overhead. The last ordinary
+choice in `/model` is the usable size for one chat, including its reply.
+Smaller choices follow powers of two. Home restores Auto and End selects
+the largest offered window, including a separate 1M profile if available.
+An explicit large window can wait for other chats to release their space.
+
 Checked llama.cpp routes verify the worker before sending a token count.
 A count cannot use a released slot or take the next prepared completion.
 In the isolated two-worker study, each card must honor a configured

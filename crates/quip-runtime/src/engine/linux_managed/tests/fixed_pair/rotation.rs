@@ -70,7 +70,8 @@ async fn rotate() {
             None,
             |first, others, stores, worker| {
                 assert_eq!(worker.sequences(), 2);
-                assert_eq!(worker.shared_pool(), Some(266_240));
+                let usable = worker.usable_pool().unwrap();
+                assert!((WINDOW..2 * WINDOW).contains(&usable));
                 work = first.working_directory.clone();
                 launch_fixture_worker(first, others, stores, runtime, worker)
             },

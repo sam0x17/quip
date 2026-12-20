@@ -9,7 +9,9 @@ use quip_agent::{
         ContextCosts, ContextOverrides, FixedContextCosts, MEASURED_SYSTEM_TOKENS,
         SYSTEM_COUNT_USER_MESSAGE,
     },
-    executor::AUTO_COMPACTION_OFF_REASON,
+    executor::{
+        AUTO_COMPACTION_OFF_REASON, PoolAdmission, SystemCount, measure_system_costs_with_pool,
+    },
 };
 use std::collections::VecDeque;
 
@@ -413,4 +415,133 @@ async fn a_refused_count_is_not_sent_again_with_the_next_request() {
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);
     assert_eq!(server.take(), [Sent::Count, Sent::Generation]);
     assert_eq!(fixture.executor.system_tokens.revision(), 0);
+}
+
+#[derive(Default)]
+struct RetiringCount {
+    active: AtomicBool,
+    refused: AtomicBool,
+    started: AtomicUsize,
+    admissions: AtomicUsize,
+}
+
+impl PoolAdmission for RetiringCount {
+    fn prepare(&self, _: SessionId, _: bool) {}
+
+    fn begin_count(&self) {
+        assert!(!self.active.swap(true, Ordering::SeqCst));
+        self.started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end_count(&self, error: Option<&mut quip_models::ModelError>) {
+        assert!(self.active.swap(false, Ordering::SeqCst));
+        if let Some(error) = error {
+            assert_eq!(error.kind, quip_models::ErrorKind::Cancelled);
+            assert!(!self.refused.swap(true, Ordering::SeqCst));
+        }
+    }
+
+    fn begin(&self, _: u64, _: u64) -> Result<(), quip_models::ModelError> {
+        assert!(!self.active.load(Ordering::SeqCst));
+        assert!(!self.refused.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    fn end(&self, _: Option<&mut quip_models::ModelError>) {}
+}
+
+impl InferenceGate for RetiringCount {
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        self.admissions.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(()))
+    }
+
+    fn pool(&self) -> Option<&dyn PoolAdmission> {
+        Some(self)
+    }
+
+    fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+        self.refused
+            .swap(false, Ordering::SeqCst)
+            .then(|| Box::new(()) as Box<dyn Send>)
+    }
+}
+
+fn retiring_count(server: &MeasuringServer) -> (Fixture, Arc<RetiringCount>) {
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let gate = Arc::new(RetiringCount::default());
+    let retire = AtomicBool::new(true);
+    let ModelProvider::OpenAiChat(provider) = fixture.executor.provider.clone() else {
+        unreachable!()
+    };
+    fixture.executor.provider = provider
+        .with_llama_dispatch_guard(
+            move || {
+                if retire.swap(false, Ordering::SeqCst) {
+                    return Err(quip_models::ModelError::new(
+                        quip_models::ErrorKind::Cancelled,
+                        "tokenizer grant expired",
+                    ));
+                }
+                Ok(())
+            },
+            std::future::pending,
+        )
+        .into();
+    fixture.executor.inference_gate = Some(gate.clone());
+    fixture.executor.policy = small_window();
+    seed_prompt(&fixture, 256 * KIB);
+    (fixture, gate)
+}
+
+#[tokio::test]
+async fn retired_system_count_reassigns_before_an_estimated_shortfall() {
+    let server = MeasuringServer::start(131_072, Vec::new()).await;
+    let (fixture, gate) = retiring_count(&server);
+    let policy = fixture.executor.policy;
+    assert!(
+        policy
+            .ceiling_shortfall(policy, estimated_fixed(&fixture))
+            .is_some()
+    );
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(gate.admissions.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.started.load(Ordering::SeqCst), 3);
+    assert!(!gate.active.load(Ordering::SeqCst));
+    assert!(gate.reassign_refused().is_none());
+    assert!(matches!(
+        server.take().as_slice(),
+        [Sent::SystemCount(_), Sent::Count, Sent::Generation]
+    ));
+}
+
+#[tokio::test]
+async fn manual_system_count_returns_the_refusal_before_planning() {
+    let server = MeasuringServer::start(131_072, Vec::new()).await;
+    let (fixture, gate) = retiring_count(&server);
+    let projection = project_native(&fixture.history()).unwrap();
+    let mut costs = ContextCosts::from(estimated_fixed(&fixture));
+    let count = SystemCount {
+        cache: &fixture.executor.system_tokens,
+        provider: &fixture.executor.provider,
+        model: fixture.executor.provider.model(),
+        options: &fixture.executor.request_options,
+        blobs: &fixture.executor.blobs,
+    };
+    assert!(matches!(
+        measure_system_costs_with_pool(&mut costs, &projection.system, count, gate.pool()).await,
+        Err(quip_agent::compaction::CompactionError::Cancelled)
+    ));
+    assert!(gate.reassign_refused().is_some());
+    assert!(gate.reassign_refused().is_none());
+    assert!(server.take().is_empty());
+    assert!(!costs.system_counted);
+    for _ in 0..2 {
+        measure_system_costs_with_pool(&mut costs, &projection.system, count, gate.pool())
+            .await
+            .unwrap();
+        assert!(costs.system_counted);
+    }
+    assert_eq!(gate.started.load(Ordering::SeqCst), 2);
+    assert!(matches!(server.take().as_slice(), [Sent::SystemCount(_)]));
 }

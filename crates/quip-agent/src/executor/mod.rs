@@ -31,7 +31,7 @@ pub use coordinated::{
     NOT_RUN, coordinated_tool_definitions,
 };
 use fixed::{FixedCount, FixedPrompt};
-pub use fixed::{SystemCount, measure_system_costs};
+pub use fixed::{SystemCount, measure_system_costs, measure_system_costs_with_pool};
 pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
@@ -265,6 +265,13 @@ pub trait PoolAdmission: Send + Sync {
 
     fn prepare_retry(&self, root: SessionId, _prior: &PoolRetry) {
         self.prepare(root, true);
+    }
+
+    /// Permanently fence an obsolete assignment before redirecting it.
+    /// Return true only once and only if the current request cannot have
+    /// crossed its send marker, including a concurrent provider dispatch.
+    fn withdraw_unsent(&self) -> bool {
+        false
     }
 
     /// Observe sibling work during a request's tokenizer call. Counting
@@ -1563,9 +1570,9 @@ impl Executor {
                     if provider.supports_token_counting() {
                         progress.phase(TurnPhase::CountingTokens);
                     }
-                    match self.count_fixed(provider, &fixed, signals).await {
+                    match self.count_fixed(provider, &fixed, pool, signals).await {
                         FixedCount::Counted(tokens) => costs.count_system(tokens),
-                        FixedCount::Unavailable => {
+                        FixedCount::Unavailable | FixedCount::Refused => {
                             if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
                                 priority = Some(ticket);
                                 continue 'request;

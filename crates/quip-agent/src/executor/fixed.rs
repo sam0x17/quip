@@ -98,24 +98,43 @@ impl FixedPrompt {
     /// Count this prompt with `provider` and keep the count in `cache`, or
     /// remember that counting it failed. The count is a
     /// [`CountTokens`](perf::Kind::CountTokens) span.
-    async fn count(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> Option<u64> {
-        let counted = perf::timed_with(
+    async fn count(
+        &self,
+        cache: &SystemTokenCache,
+        provider: &ModelProvider,
+        pool: Option<&dyn PoolAdmission>,
+    ) -> FixedCount {
+        // Only an actual tokenizer call owns a count. A stop or revocation
+        // drops the pending future and the lease, as for a whole request.
+        if let Some(pool) = pool {
+            pool.begin_count();
+        }
+        let mut counted = perf::timed_with(
             perf::Kind::CountTokens,
             || provider.count_tokens(&self.request),
             |count| count.input_tokens,
         )
         .await;
+        if let Some(pool) = pool {
+            pool.end_count(counted.as_mut().err());
+        }
         match counted {
             Ok(count) => {
                 cache.insert(self.key.clone(), self.configured, count.input_tokens);
-                Some(count.input_tokens)
+                FixedCount::Counted(count.input_tokens)
             }
-            // A redirected request did not reach the tokenizer. Let the
-            // replacement assignment measure the system prompt normally.
-            Err(error) if error.kind == quip_models::ErrorKind::Cancelled => None,
+            // Leave the replacement route free to count immediately.
+            // Only the gate can prove that reassignment is safe.
+            Err(error) if error.kind == ErrorKind::Cancelled => {
+                if pool.is_some() {
+                    FixedCount::Refused
+                } else {
+                    FixedCount::Unavailable
+                }
+            }
             Err(_) => {
                 cache.insert_failure(self.key.clone(), Instant::now());
-                None
+                FixedCount::Unavailable
             }
         }
     }
@@ -146,6 +165,18 @@ pub async fn measure_system_costs(
     system: &SystemState,
     count: SystemCount<'_>,
 ) {
+    // Without a pooled assignment a failed count always keeps the estimate.
+    let _ = measure_system_costs_with_pool(costs, system, count, None).await;
+}
+
+/// Count the fixed prompt under the manual summary's existing admission.
+/// Return a cancelled count to the route owner before planning a checkpoint.
+pub async fn measure_system_costs_with_pool(
+    costs: &mut ContextCosts,
+    system: &SystemState,
+    count: SystemCount<'_>,
+    pool: Option<&dyn PoolAdmission>,
+) -> Result<(), compaction::CompactionError> {
     // A prompt whose blob sections cannot be read is not counted; the
     // caller reads them first and reports that.
     let Ok(prompt) = FixedPrompt::new(
@@ -155,18 +186,20 @@ pub async fn measure_system_costs(
         count.options,
         count.blobs,
     ) else {
-        return;
+        return Ok(());
     };
-    let counted = match prompt.cached(count.cache) {
-        Some(tokens) => Some(tokens),
-        None if prompt.countable(count.cache, count.provider) => {
-            prompt.count(count.cache, count.provider).await
-        }
-        None => None,
-    };
-    if let Some(tokens) = counted {
+    if let Some(tokens) = prompt.cached(count.cache) {
         costs.count_system(tokens);
+    } else if prompt.countable(count.cache, count.provider) {
+        match prompt.count(count.cache, count.provider, pool).await {
+            FixedCount::Counted(tokens) => costs.count_system(tokens),
+            FixedCount::Unavailable => {}
+            FixedCount::Refused | FixedCount::Cancelled | FixedCount::Revoked => {
+                return Err(compaction::CompactionError::Cancelled);
+            }
+        }
     }
+    Ok(())
 }
 
 /// How counting a fixed prompt ended.
@@ -175,6 +208,8 @@ pub(super) enum FixedCount {
     /// The engine does not count tokens, or this count failed now or
     /// recently. The estimate stays, so a failed count never fails the turn.
     Unavailable,
+    /// The provider cancelled an admitted count. Check for a route ticket.
+    Refused,
     Cancelled,
     Revoked,
 }
@@ -188,6 +223,7 @@ impl Executor {
         &self,
         provider: &ModelProvider,
         prompt: &FixedPrompt,
+        pool: Option<&dyn PoolAdmission>,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> FixedCount {
         if let Some(tokens) = prompt.cached(&self.system_tokens) {
@@ -196,13 +232,12 @@ impl Executor {
         if !prompt.countable(&self.system_tokens, provider) {
             return FixedCount::Unavailable;
         }
-        let count = tokio::select! {
+        tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return FixedCount::Cancelled,
-            _ = wait_for_engine_revoke(revoked) => return FixedCount::Revoked,
-            count = prompt.count(&self.system_tokens, provider) => count,
-        };
-        count.map_or(FixedCount::Unavailable, FixedCount::Counted)
+            _ = cancellation.cancelled() => FixedCount::Cancelled,
+            _ = wait_for_engine_revoke(revoked) => FixedCount::Revoked,
+            count = prompt.count(&self.system_tokens, provider, pool) => count,
+        }
     }
 
     /// `reason`, from [`CompactionPolicy::ceiling_shortfall`] or

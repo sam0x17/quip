@@ -421,6 +421,8 @@ pub(crate) enum SwapEnd {
 /// An engine's gate that also tells the health monitor about capacity
 /// errors, with the run whose request met them.
 struct HealthGate {
+    shared_window: bool,
+    window: u64,
     gate: Arc<dyn InferenceGate>,
     health: Option<Arc<HealthMonitor>>,
     #[cfg(test)]
@@ -449,27 +451,49 @@ impl HealthGate {
         }
     }
 
-    fn check_redirect(&self) -> std::result::Result<(), String> {
+    fn check_window(&self) -> bool {
         #[cfg(test)]
-        if let Some(window) = self.promised
+        if self.promised.is_some() {
+            return true;
+        }
+        self.shared_window
+    }
+
+    // The same guard runs on completions and on retained tokenizer
+    // handles. A count can observe a change after a sibling has sent.
+    // Preserve priority only if the pool fences the unsent preparation.
+    fn record_redirect(&self, ticket: Box<dyn Send>) {
+        let mut pending = self.redirected.lock().expect("GPU redirect");
+        if pending.is_none() && self.gate.pool().is_none_or(|pool| pool.withdraw_unsent()) {
+            *pending = Some(ticket);
+        }
+    }
+
+    fn check_redirect(&self) -> std::result::Result<(), String> {
+        if self.check_window()
             && self
                 .health
                 .as_ref()
                 .and_then(|h| h.cap())
-                .is_some_and(|cap| cap < window)
+                .is_some_and(|cap| cap < self.window)
         {
+            #[cfg(test)]
+            if self.promised.is_some() {
+                return Err("The worker can no longer serve this context window.".into());
+            }
+            self.record_redirect(self.retirement_ticket(Box::new(())));
             return Err("The worker can no longer serve this context window.".into());
         }
         let Some(order) = &self.order else {
             return Ok(());
         };
-        let mut ticket = self.redirected.lock().expect("GPU redirect");
         // A best-effort count may fall back to an estimate. Keep the first
         // refusal latched so the route still cannot send a summary or answer.
-        if ticket.is_none() {
-            *ticket = order.redirect();
+        if self.redirected.lock().expect("GPU redirect").is_some() {
+            return Err("The GPU assignment changed before dispatch.".into());
         }
-        if ticket.is_some() {
+        if let Some(ticket) = order.redirect() {
+            self.record_redirect(ticket);
             return Err("The GPU assignment changed before dispatch.".into());
         }
         Ok(())
@@ -480,8 +504,7 @@ impl HealthGate {
         provider: quip_models::OpenAiProvider,
     ) -> quip_models::OpenAiProvider {
         if self.order.is_none() {
-            #[cfg(test)]
-            if self.promised.is_some() {
+            if self.check_window() {
                 let gate = Arc::downgrade(self);
                 return provider.with_llama_dispatch_guard(
                     move || {
@@ -518,7 +541,7 @@ impl HealthGate {
                     };
                     let order = gate.order.as_ref().expect("managed GPU order");
                     let ticket = order.reroute().await;
-                    *gate.redirected.lock().expect("GPU redirect") = Some(ticket);
+                    gate.record_redirect(ticket);
                     ModelError::new(
                         ErrorKind::Cancelled,
                         "The GPU assignment changed before dispatch.",
@@ -633,7 +656,7 @@ impl InferenceGate for HealthGate {
             // generation's health and saved measurements untouched.
             let _runs = self.activity.runs.lock().expect("engine activity mutex");
             if !self.activity.revoked.is_cancelled() {
-                health.capacity_error(prompt_tokens, kind, self.run);
+                health.capacity_error_at(prompt_tokens, kind, self.run, self.window);
             }
         }
         self.gate.capacity_error(prompt_tokens, error);
@@ -1787,7 +1810,7 @@ impl EngineRoutes {
             self.model_health(&generation.capacity, model).cloned()
         };
         let cap = health.as_ref().and_then(|monitor| monitor.cap());
-        let limit = choices.effective(cap);
+        let limit = choices.dispatch_limit(cap);
         #[cfg(test)]
         let promised = generation
             .inference
@@ -1830,6 +1853,8 @@ impl EngineRoutes {
         };
         let claim = Arc::new(claim);
         let gate = Arc::new(HealthGate {
+            shared_window: generation.inference.shared_window(model).is_some(),
+            window,
             #[cfg(test)]
             promised,
             claim: claim.clone(),

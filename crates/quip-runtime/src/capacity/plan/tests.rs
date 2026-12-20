@@ -1942,7 +1942,7 @@ fn ordinary_chat_estimates_follow_gpu_caps_and_the_effective_window() {
     let cards = listed_4090s(false);
     for (percent, pin, mix) in [
         (100, None, "2 × 256K + 1 × 128K or 5 × 128K"),
-        (75, None, "1 × 256K + 1 × 128K or 3 × 128K"),
+        (75, None, "2 × 256K or 3 × 128K"),
         (100, Some(131_072), "5 × 128K"),
     ] {
         let mut settings = llama_settings();

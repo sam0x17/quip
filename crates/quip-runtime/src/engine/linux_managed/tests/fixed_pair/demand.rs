@@ -238,11 +238,11 @@ async fn switches(case: Demand) {
     inventory.free = vec![
         GpuFreeMemory {
             uuid: SECOND.into(),
-            free_mib: Some(24_564),
+            free_mib: Some(24_000),
         },
         GpuFreeMemory {
             uuid: FIRST.into(),
-            free_mib: Some(24_564),
+            free_mib: Some(24_000),
         },
     ];
     if case == Demand::DefaultSmall {
@@ -281,6 +281,10 @@ async fn switches(case: Demand) {
         move |primary, others, stores, layout| {
             let index = count.fetch_add(1, Ordering::SeqCst);
             let cards = primary.gpu_reading.as_ref().unwrap().selection.launched();
+            if layout.shared_pool().is_some() && cards.len() == 1 {
+                assert_eq!(primary.context_tokens, SMALL as u32);
+                assert_eq!(primary.output_tokens, 32_768);
+            }
             if index == 1 {
                 assert_eq!(cards.len(), 1);
                 assert_eq!(cards[0].device.uuid, preferred);
@@ -321,7 +325,8 @@ async fn switches(case: Demand) {
             let busy =
                 (competing && index == 0).then(|| primary.working_directory.join("foreign-job"));
             let runtime = private(root.join(format!("worker-{index}")));
-            let slot = (cards.len() == 1).then(|| primary.working_directory.join("fixed-slot"));
+            let slot = (cards.len() == 1 && layout.shared_pool().is_none())
+                .then(|| primary.working_directory.join("fixed-slot"));
             Box::pin(async move {
                 let engine =
                     launch_fixture_worker(primary, others, stores, runtime, layout).await?;

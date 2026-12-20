@@ -25,6 +25,8 @@ impl InferenceGate for Admitted {
 
 fn route(switch: &Arc<GpuSwitch>, owner: Owner) -> Arc<HealthGate> {
     Arc::new(HealthGate {
+        shared_window: false,
+        window: 262_144,
         gate: Arc::new(Admitted),
         health: None,
         promised: None,

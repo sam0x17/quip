@@ -1060,13 +1060,19 @@ async fn automatic_placement_uses_the_actual_free_memory_of_each_card() {
         let preset = std::fs::read_to_string(work.join("models.ini")).unwrap();
         assert_eq!(config.capacity.limit, 262_144);
         assert_eq!(engine.fixed_pools().count(), usize::from(expected > 1));
+        let choices = GenerationCapacity::new(&config).choices;
+        let maximum = choices.effective(Some(u64::MAX));
+        assert_eq!(choices.effective(None), 262_144);
         if expected > 1 {
+            let physical = maximum + 1024 + 256 * u64::from(expected);
+            assert!(physical.is_multiple_of(crate::capacity::plan::GRANULARITY));
+            assert!(maximum > u64::from(expected) * 131_072 + 4096);
+            assert!(maximum < u64::from(expected + 1) * 131_072);
             assert!(preset.contains(&format!("parallel = {expected}\n")));
             assert!(preset.contains("kv-unified = true\n"));
-            assert!(preset.contains(&format!(
-                "ctx-size = {}\n",
-                u64::from(expected) * 131_072 + 4096
-            )));
+            assert!(preset.contains(&format!("ctx-size = {physical}\n")));
+        } else {
+            assert_eq!(maximum, 262_144);
         }
         drop(config);
         engine.stop_owned().await.unwrap();

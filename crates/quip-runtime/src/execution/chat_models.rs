@@ -766,6 +766,8 @@ pub(crate) struct ContextChoices {
     limit: u64,
     /// A separately measured 1M profile can exceed the normal ceiling.
     normal: u64,
+    /// A unified cache can serve an explicit choice above the default.
+    automatic: u64,
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
@@ -821,6 +823,7 @@ impl ContextChoices {
         Self {
             limit: policy.context_window,
             normal: policy.context_window,
+            automatic: policy.context_window,
             choices: context_choices(policy, fixed).into(),
             reason: capacity.reason().into(),
             hint: capacity.raise_hint(),
@@ -829,6 +832,35 @@ impl ContextChoices {
             fixed,
             counted,
         }
+    }
+
+    /// Price a single chat against the staged worker, regardless of how many
+    /// chats are using it now. A pin or a matching measurement is binding.
+    fn offer_shared(&mut self, capacity: &ContextCapacity, policy: CompactionPolicy, usable: u64) {
+        if !capacity.can_grow_shared() {
+            return;
+        }
+        let maximum = usable
+            .min(capacity.configured)
+            .min(capacity.model_limit.unwrap_or(u64::MAX))
+            .min(policy.context_window);
+        if maximum <= self.normal || maximum >= FULL_CONTEXT_TOKENS {
+            return;
+        }
+        let Ok(policy) = policy.with_ceiling(Some(maximum)) else {
+            return;
+        };
+        if !policy.holds_fixed_costs(self.fixed) {
+            return;
+        }
+        self.limit = maximum;
+        self.normal = maximum;
+        self.policy = policy;
+        self.choices = self.ticks(policy, self.fixed).into();
+        self.reason = format!(
+            "Auto uses {} tokens. The shared cache fits one chat of up to {} tokens. Larger windows may wait for other chats.",
+            crate::capacity::grouped(self.automatic), crate::capacity::grouped(maximum)
+        ).into();
     }
 
     /// A cap follows the configured model's current generation. It can
@@ -890,7 +922,7 @@ impl ContextChoices {
         model_limit: u64,
         fallback: bool,
     ) -> quip_store::ContextGrantTable {
-        let full = self.effective(cap).min(model_limit);
+        let full = self.dispatch_limit(cap).min(model_limit);
         let mut offered = self
             .choices
             .iter()
@@ -909,7 +941,7 @@ impl ContextChoices {
         quip_store::ContextGrantTable::Ready {
             fallback,
             minimum: offered.first().copied().unwrap_or_default(),
-            default: full,
+            default: self.automatic.min(full),
             full,
             offered,
             model_limit,
@@ -920,7 +952,7 @@ impl ContextChoices {
     fn model_context(&self) -> Option<ModelContext> {
         (!self.choices.is_empty()).then(|| ModelContext {
             choices: self.choices.to_vec(),
-            default: self.normal,
+            default: self.automatic,
             reason: self.reason.to_string(),
         })
     }
@@ -938,12 +970,24 @@ impl ContextChoices {
         Self {
             limit: policy.context_window,
             normal: policy.context_window,
-            choices: context_choices(policy, fitted.fixed).into(),
+            automatic: self.automatic.min(policy.context_window),
+            choices: self.ticks(policy, fitted.fixed).into(),
             policy,
             fixed: fitted.fixed,
             counted: fitted.counted,
             ..self.clone()
         }
+    }
+
+    fn ticks(&self, policy: CompactionPolicy, fixed: FixedContextCosts) -> Vec<u64> {
+        let automatic = self.automatic.min(policy.context_window);
+        let mut offered = context_choices(policy, fixed);
+        // Keep Auto selectable just like the ordinary ceiling on an
+        // unshared worker, even if a new prompt outgrows that window.
+        if let Err(at) = offered.binary_search(&automatic) {
+            offered.insert(at, automatic);
+        }
+        offered
     }
 
     /// The compaction budgets a turn gets at `ceiling`, fitted to the costs
@@ -959,8 +1003,12 @@ impl ContextChoices {
         match requested {
             Some(FULL_CONTEXT_TOKENS) => self.limit.min(FULL_CONTEXT_TOKENS),
             Some(tokens) => tokens.min(self.normal),
-            None => self.normal,
+            None => self.automatic,
         }
+    }
+
+    pub(crate) fn dispatch_limit(&self, cap: Option<u64>) -> u64 {
+        cap.map_or(self.normal, |cap| self.normal.min(cap))
     }
 }
 
@@ -1020,6 +1068,12 @@ impl GenerationCapacity {
             choices
         };
         let mut configured = choices(&config.capacity);
+        if let Some(inference) = &config.managed_inference
+            && let Some(model) = config.chat_models.first()
+            && let Some(usable) = inference.shared_window(&model.id)
+        {
+            configured.offer_shared(&config.capacity, config.policy, usable);
+        }
         // Describe what this launch measured. Runtime pressure is a
         // separate, temporary reduction shown by the live pool status.
         if let Some(inference) = &config.managed_inference
@@ -1928,7 +1982,7 @@ impl ChatInference {
                         // follow later measurements automatically.
                         let full = tokens == FULL_CONTEXT_TOKENS;
                         preferences.context_tokens =
-                            (full || tokens != context.normal).then_some(tokens);
+                            (full || tokens != context.automatic).then_some(tokens);
                     }
                 }
             }
@@ -2456,6 +2510,67 @@ mod tests {
             system_prompt: tokens,
             ..FixedContextCosts::default()
         }
+    }
+
+    #[test]
+    fn an_irregular_shared_maximum_keeps_auto_and_honors_partial_health_caps() {
+        let max = 764 * 1024;
+        let mut capacity = ContextCapacity::configured(FULL_CONTEXT_TOKENS);
+        capacity.limit = 262_144;
+        let policy = automatic(FULL_CONTEXT_TOKENS, 32_768);
+        let mut offered =
+            ContextChoices::with_cost(&capacity, automatic(262_144, 32_768), prompt(8_000), true);
+        offered.offer_shared(&capacity, policy, max);
+        assert_eq!(offered.limit, 262_144, "honor the configured pin");
+        capacity.automatic = true;
+        capacity.measured = Some(crate::capacity::MeasuredCapacity {
+            tokens: 262_144,
+            at_ms: 1,
+        });
+        offered.offer_shared(&capacity, policy, max);
+        assert_eq!(offered.limit, 262_144, "honor a matching measurement");
+        capacity.measured = None;
+        capacity.model_limit = Some(400_000);
+        offered.offer_shared(&capacity, policy, max);
+        assert_eq!(offered.limit, 400_000);
+        capacity.model_limit = None;
+        offered.offer_shared(&capacity, policy, max);
+        let view = offered.refit(&offered);
+        assert_eq!(
+            view.choices.as_ref(),
+            [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, max]
+        );
+        assert_eq!(view.model_context().unwrap().default, 262_144);
+        assert_eq!(view.effective(None), 262_144);
+        assert_eq!(view.effective(Some(524_288)), 524_288);
+        assert_eq!(view.effective(Some(max)), max);
+        for cap in [124_928, 384_000, max] {
+            let capped = view.with_health_cap(Some(cap));
+            assert_eq!(capped.choices.last(), Some(&cap));
+            assert_eq!(capped.effective(None), cap.min(262_144));
+            assert_eq!(capped.effective(Some(max)), cap);
+            assert_eq!(view.dispatch_limit(Some(cap)), cap);
+            let quip_store::ContextGrantTable::Ready {
+                default,
+                full,
+                offered,
+                ..
+            } = view.child_grants(Some(cap), FULL_CONTEXT_TOKENS, true)
+            else {
+                panic!()
+            };
+            assert_eq!(default, cap.min(262_144));
+            assert_eq!(full, cap);
+            assert_eq!(offered.last(), Some(&full));
+        }
+        offered.fixed = prompt(300_000);
+        let large_prompt = offered.refit(&offered);
+        assert!(large_prompt.choices.contains(&large_prompt.automatic));
+        offered.fixed = prompt(8_000);
+        offered.automatic = 160_000;
+        let refit = offered.refit(&offered);
+        assert_eq!(refit.choices.iter().filter(|&&n| n == 160_000).count(), 1);
+        assert_eq!(refit.model_context().unwrap().default, 160_000);
     }
 
     #[test]
@@ -3841,6 +3956,43 @@ mod tests {
             capacity.measurement_bounds_pin = false;
             capacity.limit = FULL_CONTEXT_TOKENS;
             assert_eq!(ordinary_limit(&capacity), 786_432);
+        }
+
+        #[test]
+        fn shared_choices_round_trip_through_the_chat_and_model_catalog() {
+            let mut config = config();
+            let (backend, mut capacity) = generation(None);
+            let model = Arc::get_mut(&mut capacity).unwrap();
+            let max = 764 * 1024;
+            model
+                .choices
+                .offer_shared(&model.capacity, config.policy, max);
+            config.engine_routes = Some(Arc::new(EngineRoutes::launched(backend, capacity)));
+            let mut chats = super::inference(config.chat_models.to_vec());
+            chats.managed = config.engine_routes.clone();
+            chats.context = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
+            let mut prefs = ChatModelPreferences::default();
+            let session = SessionId::new();
+            for tokens in [524_288, max, 262_144] {
+                chats
+                    .apply(&mut prefs, ChatModelChange::Context(Some(tokens)))
+                    .unwrap();
+                assert_eq!(prefs.context_tokens, (tokens != 262_144).then_some(tokens));
+                let state = chats.state(session, prefs.clone());
+                assert_eq!(state.display.context_tokens, tokens);
+                assert_eq!(state.context_limit, max);
+                assert_eq!(state.context_choices.last(), Some(&max));
+                assert_eq!(
+                    config.test_catalog().models[0].context,
+                    state.models[0].context
+                );
+            }
+            assert!(
+                chats
+                    .apply(&mut prefs, ChatModelChange::Context(Some(max + 1)))
+                    .is_err()
+            );
+            assert_eq!(prefs.context_tokens, None);
         }
 
         #[test]

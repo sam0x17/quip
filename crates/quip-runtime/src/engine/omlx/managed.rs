@@ -1347,6 +1347,10 @@ impl ManagedInference {
             .as_deref()
     }
 
+    pub(crate) fn shared_window(&self, model: &str) -> Option<u64> {
+        self.fixed_pool(model)?.shared_window()
+    }
+
     pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
         if let Some(pool) = self.fixed_pool(model) {
             return pool.status();

@@ -1144,10 +1144,29 @@ async fn a_gpu_edit_during_inventory_launch_waits_for_the_next_transition() {
     let launches = fixture.launches.clone();
     let pause = fixture.pause.clone();
     let hold = pause.acquire().await.unwrap();
+    let routes = fixture.routes.clone();
+    assert!(routes.switching_monitor_status().is_none());
     let save = async {
         while launches.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
         }
+        // No GPU choice or context change is pending. An inventory-only
+        // transition must still keep queued public runs visible.
+        let run = RunId::new();
+        let mut claim = routes.removals.claim("other-model");
+        let queued = routes.windows.waiting(Some(run), &mut claim);
+        assert!(routes.switching_gpu_status().is_none());
+        let status = routes.switching_monitor_status().unwrap();
+        assert!(status.next_gpus.is_none() && status.gpus.is_empty());
+        assert_eq!(
+            status.assignments,
+            [EngineAssignment {
+                run,
+                admitted: false,
+                slot: None
+            }]
+        );
+        drop((queued, claim));
         let stamp = store.load().unwrap().stamp;
         store.set(&stamp, "capacity.gpus", None).unwrap();
         watch.changed().await;

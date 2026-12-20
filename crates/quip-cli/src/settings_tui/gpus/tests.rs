@@ -592,7 +592,7 @@ fn preview_reprices_each_slider_and_obeys_the_per_chat_ceiling() {
         &model,
     );
     assert!(
-        medium.note.contains("1 × 256K + 1 × 128K"),
+        medium.note.contains("2 × 256K or 3 × 128K"),
         "{}",
         medium.note
     );

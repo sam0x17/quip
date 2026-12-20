@@ -54,7 +54,7 @@ fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
     for (context, window, stored) in [
         (None, 84_992, None),
         (Some(Automatic), 84_992, None),
-        (Some(Full), 170_496, None),
+        (Some(Full), 170_496, Some(170_496)),
         (Some(Tokens(82_000)), 65_536, Some(65_536)),
         (Some(Tokens(84_992)), 84_992, Some(84_992)),
         (Some(Tokens(900_000)), 170_496, Some(170_496)),
