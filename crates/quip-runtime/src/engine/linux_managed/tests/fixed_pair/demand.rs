@@ -24,6 +24,7 @@ struct Pressure {
     unreadable: AtomicBool,
     fail_inventory: AtomicBool,
     foreign: AtomicBool,
+    after_apps: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     preempt: Mutex<Option<Arc<EngineRoutes>>>,
 }
 
@@ -57,6 +58,10 @@ impl GpuInventory for Pressure {
         let mut apps = self.inventory.compute_apps()?;
         if self.foreign.load(Ordering::SeqCst) {
             apps.push(foreign_job());
+        }
+        let after = self.after_apps.lock().unwrap().take();
+        if let Some(after) = after {
+            after();
         }
         Ok(apps)
     }
@@ -191,6 +196,10 @@ enum Demand {
     DefaultSmall,
     SmallFirst,
     LargeFirst,
+    LatePressure,
+    StaleReading,
+    RestartDuringRead,
+    RenewedPressure,
     EarlyRecovery,
     Sustained,
     Unreadable,
@@ -208,6 +217,10 @@ enum Demand {
 }
 
 async fn switches(case: Demand) {
+    let late = matches!(
+        case,
+        Demand::LatePressure | Demand::StaleReading | Demand::RestartDuringRead
+    );
     let mixed = matches!(
         case,
         Demand::SmallFirst | Demand::LargeFirst | Demand::EarlyRecovery | Demand::Sustained
@@ -217,9 +230,13 @@ async fn switches(case: Demand) {
         || parked
         || matches!(
             case,
-            Demand::Sharing | Demand::DefaultSmall | Demand::SkippedBudget
+            Demand::Sharing
+                | Demand::DefaultSmall
+                | Demand::SkippedBudget
+                | Demand::RenewedPressure
         );
     let preferred = if competing
+        || late
         || matches!(
             case,
             Demand::Busy | Demand::LessFree | Demand::Reverse | Demand::Capped | Demand::Duplicate
@@ -232,7 +249,7 @@ async fn switches(case: Demand) {
     let (mut plan, paths) = fixture(root.path());
     let mut inventory = two_rtx_4090s();
     inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
-    if case == Demand::Reverse {
+    if case == Demand::Reverse || late {
         inventory.details = Some(vec![indexed(SECOND, 0), indexed(FIRST, 1)]);
     }
     inventory.free = vec![
@@ -361,7 +378,7 @@ async fn switches(case: Demand) {
         mixed::parked(&mut controller, &paths, &pressure, case).await;
         return;
     }
-    if mixed {
+    if mixed || late || case == Demand::RenewedPressure {
         if case == Demand::Sustained {
             mixed::sustained(&mut controller, &paths, &pressure).await;
         } else {
@@ -539,7 +556,15 @@ async fn switches(case: Demand) {
             }
             let wanted = (case == Demand::Concurrent).then_some(SMALL);
             let next = request(&routes, wanted);
-            tokio::task::yield_now().await;
+            // An otherwise eligible promotion can first wait for a fresh
+            // read of the other card. Keep the original assignment alive.
+            timeout(Duration::from_secs(5), async {
+                while routes.swap_check() == SwapCheck::None && !next.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the ordinary split must be requested");
             assert!(!next.is_finished());
             assert_eq!(routes.swap_check(), SwapCheck::Waiting);
             if case == Demand::Unsent {

@@ -105,6 +105,59 @@ fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
 }
 
 #[test]
+fn probe_paste_leaves_the_hidden_draft_and_running_turn_alone() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    capacity(&mut app, status(None));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    assert!(drawn_screen(&mut app, 110, 40).contains("Start probe"));
+
+    app.event(Event::Paste("!example".into()), &actions);
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.probe.modal.is_none());
+    assert!(app.editor.is_empty());
+    assert!(messages.try_recv().is_err());
+
+    app.event(Event::Paste("visible".into()), &actions);
+    assert_eq!(app.editor.text(), "visible");
+}
+
+#[test]
+fn probe_paste_ignores_file_drops_until_progress_is_hidden() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe status", &actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 6))));
+    assert!(drawn_screen(&mut app, 110, 40).contains("esc hide"));
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let drop = Event::Paste(file.path().canonicalize().unwrap().display().to_string());
+    app.event(drop.clone(), &actions);
+    assert!(app.attachments.paste.is_none());
+    assert!(app.editor.is_empty());
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.probe.modal.is_none());
+    assert!(messages.try_recv().is_err());
+
+    app.event(drop, &actions);
+    assert!(app.attachments.paste.is_some());
+}
+
+#[test]
+fn probe_paste_reaches_the_picker_if_it_covers_the_probe() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert!(app.probe.modal.is_some());
+    app.screen = Screen::Picker;
+    app.event(Event::Paste("needle".into()), &actions);
+    assert_eq!(app.editor.text(), "needle");
+}
+
+#[test]
 fn rebound_probe_confirmation_ignores_old_keys_and_unrelated_super_shortcuts() {
     use crate::keymap::{Action::*, Keymap};
     let mut app = attached();
@@ -1728,6 +1781,52 @@ fn capacity_is_read_again_when_model_opens_and_after_a_settings_save() {
     assert!(checked(&mut messages));
 }
 
+fn assert_measure_only(app: &mut App) {
+    let screen = drawn_screen(app, 120, 32);
+    assert!(
+        screen.lines().any(|row| row.trim() == "/probe measure"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn probe_banner_shows_the_rebound_dismiss_key_only_when_it_works() {
+    use crate::keymap::{Action::AppInterrupt, Keymap};
+    let mut app = attached();
+    app.set_keymap(Keymap::test_bindings(&[(AppInterrupt, "f3")]));
+    capacity(&mut app, status(None));
+    app.run = Some(running(&app));
+    assert_measure_only(&mut app);
+    assert!(drawn_screen(&mut app, 120, 32).contains("f3 to interrupt"));
+
+    app.run = None;
+    app.editor.set_text("draft").unwrap();
+    assert_measure_only(&mut app);
+    app.editor.set_text("").unwrap();
+    assert!(drawn_screen(&mut app, 120, 32).contains("/probe measure  f3 dismiss"));
+    let (actions, _messages) = mpsc::channel(4);
+    press(&mut app, &actions, KeyCode::F(3));
+    assert!(app.probe.banner.is_none());
+}
+
+#[test]
+fn probe_banner_omits_dismiss_while_escape_cancels_other_work() {
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    app.mailbox = Some(Box::new(quip_types::MailboxSummary {
+        timer: Some(quip_types::ToolInvocationId::new()),
+        ..Default::default()
+    }));
+    assert_measure_only(&mut app);
+    app.mailbox = None;
+    app.extension_running = Some("hello".into());
+    assert_measure_only(&mut app);
+    app.extension_running = None;
+    let (actions, _messages) = mpsc::channel(4);
+    assert!(app.start_compaction("", &actions));
+    assert_measure_only(&mut app);
+}
+
 /// Escape stops a running `!` command before it dismisses the banner, as
 /// the reference agent's abort comes first.
 #[test]
@@ -1742,6 +1841,7 @@ fn escape_cancels_a_running_shell_command_before_the_banner() {
         panic!("expected the shell command");
     };
     assert!(app.editor.is_empty());
+    assert_measure_only(&mut app);
     press(&mut app, &actions, KeyCode::Esc);
     assert!(matches!(
         messages.try_recv(),

@@ -228,6 +228,10 @@ pub struct EngineAssignment {
     pub admitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<usize>,
+    /// Live ledger charge for this slot. This can differ from the chat's
+    /// configured context limit after the backend counts the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_tokens: Option<u64>,
 }
 
 /// A saved GPU choice still waiting to take effect.

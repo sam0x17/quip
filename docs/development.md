@@ -1538,6 +1538,11 @@ and the chat has no override. For example, if a 256K request is waiting for both
 a later 128K request can use the free GPU. The 256K request keeps its
 full window and queue position. This works in either arrival order.
 
+Before draining a single-card worker for competing demand, Quip rechecks
+the other cards needed for the split. This catches programs that started
+after the worker launched. The request keeps its queue position during the
+read. A change of worker or GPU settings invalidates the reading.
+
 Quip checks for capacity while chats are running or waiting. When the
 other card is free, the current answer can finish before the split
 resumes. A missing or ambiguous reading leaves admission to the ordinary
@@ -4620,6 +4625,13 @@ or verify the model there. Removing that verified copy records the completed
 installation before withdrawing the receipt, so restarting the service
 cannot revive the old failure. The original job and its message remain in
 `quip model jobs` under the usual history limit.
+
+The live chat list in `quip status` shows **Reserved** when a shared pool
+reports the token charge for a public chat's slot. For example, 128K means
+131,072 tokens of pool capacity. The charge can change as the worker
+settles a request. GPU memory and generated token counts are separate
+measurements. Quip omits the charge for queued requests and ambiguous
+matches. Older daemons can omit `reserved_tokens` from slot assignments.
 
 In a terminal, `quip status` shows these jobs below the live chat list.
 Scroll down to see the model, progress and next step. The dashboard reads

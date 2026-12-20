@@ -1450,13 +1450,56 @@ async fn display_observes_granted_slots_without_granting_the_queue() {
         pool.snapshot(&mut rows);
         rows.owners
     };
-    assert_eq!(snapshot(), vec![(first.session, row.slot())]);
+    let owner = |req: Request, slot| SlotOwner {
+        session: req.session,
+        slot,
+        reserved_tokens: req.tokens,
+    };
+    assert_eq!(snapshot(), [owner(first, row.slot())]);
     assert!(poll(&mut next).is_pending());
     drop(row);
     let replacement = granted(&mut next);
-    assert_eq!(snapshot(), vec![(second.session, replacement.slot())]);
+    assert_eq!(snapshot(), [owner(second, replacement.slot())]);
     drop(replacement);
     assert!(snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn display_tracks_live_charges_across_settlement_and_drain() {
+    let pool = llama(2, 524_288);
+    let small = request(131_072);
+    let large = request(262_144);
+    let mut first = pool.acquire(small).await.unwrap();
+    let second = pool.acquire(large).await.unwrap();
+    let snapshot = || {
+        let mut rows = SlotSnapshot::default();
+        pool.snapshot(&mut rows);
+        (rows.pool.unwrap(), rows.owners)
+    };
+    let small_row = SlotOwner {
+        session: small.session,
+        slot: first.slot(),
+        reserved_tokens: small.tokens,
+    };
+    let mut large_row = SlotOwner {
+        session: large.session,
+        slot: second.slot(),
+        reserved_tokens: large.tokens,
+    };
+    assert_eq!(snapshot().1, [small_row, large_row]);
+    let second = second.settle(135_791).await.unwrap();
+    large_row.reserved_tokens = 135_791;
+    first.dispatched();
+    assert_eq!(snapshot().1, [small_row, large_row]);
+
+    // The aggregate still counts a draining slot, but the chat has lost it.
+    drop(first);
+    let (summary, owners) = snapshot();
+    assert_eq!(owners, [large_row]);
+    assert_eq!(summary.draining, 1);
+    assert_eq!(summary.reserved_tokens, Some(small.tokens + 135_791));
+    drop(second);
+    assert!(snapshot().1.is_empty());
 }
 
 #[tokio::test]
@@ -1472,7 +1515,14 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
     first.stream_ended(None);
     let mut slots = SlotSnapshot::default();
     assert_eq!(ledger.snapshot(&mut slots).in_flight, 1);
-    assert_eq!(slots.owners, vec![(current.session, first.slot())]);
+    assert_eq!(
+        slots.owners,
+        [SlotOwner {
+            session: current.session,
+            slot: first.slot(),
+            reserved_tokens: current.tokens,
+        }]
+    );
     first.writing();
     slots.owners.clear();
     assert_eq!(ledger.snapshot(&mut slots).storing, 1);

@@ -13,7 +13,8 @@ use crate::capacity::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::engine) struct SingleCard {
     pub(in crate::engine) card: String,
-    pub(in crate::engine) pressure: Option<SplitPressure>,
+    pub(in crate::engine) blocked: bool,
+    peers: SplitPressure,
     previous: Vec<String>,
     needed: u64,
     choice: GpuChoice,
@@ -26,6 +27,26 @@ pub(in crate::engine) struct SingleCard {
 /// inspect the other devices when checking for recovered capacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::engine) struct SplitPressure(Vec<(String, u64)>);
+
+/// A new job can take a peer after the single worker has started.
+/// Keep the forecast even if every device was free at publication.
+pub(in crate::engine) struct PeerCheck {
+    inventory: Arc<dyn GpuInventory>,
+    peers: SplitPressure,
+}
+
+impl PeerCheck {
+    pub(in crate::engine) async fn pressure(&self) -> Option<SplitPressure> {
+        let free = unoccupied(self.inventory.clone()).await?;
+        self.peers.blocked(&free).then(|| self.peers.clone())
+    }
+}
+
+impl SingleCard {
+    pub(in crate::engine) fn pressure(&self) -> Option<SplitPressure> {
+        self.blocked.then(|| self.peers.clone())
+    }
+}
 
 impl SplitPressure {
     // Only a positive observation can hold up another chat. Missing
@@ -85,34 +106,40 @@ impl From<crate::RuntimeError> for SingleFailure {
     }
 }
 
+async fn unoccupied(inventory: Arc<dyn GpuInventory>) -> Option<Vec<GpuFreeMemory>> {
+    tokio::task::spawn_blocking(move || {
+        if inventory.available_ram_kib()? < llama::MINIMUM_POOL_RAM_KIB {
+            return None;
+        }
+        let mut free = inventory.free_memory().ok()?;
+        // A one-card load requires exclusive compute access even if
+        // another process holds only a small fraction of its VRAM.
+        let apps = inventory.compute_apps().ok()?;
+        for row in &mut free {
+            if apps
+                .iter()
+                .any(|app| app.gpu_uuid.eq_ignore_ascii_case(&row.uuid))
+            {
+                // A busy device has no usable space for a new load.
+                row.free_mib = Some(0);
+            }
+        }
+        Some(free)
+    })
+    .await
+    .ok()?
+}
+
 impl ManagedLlamaPlan {
-    async fn unoccupied(&self) -> Option<Vec<GpuFreeMemory>> {
-        let inventory = self.inventory.clone();
-        tokio::task::spawn_blocking(move || {
-            if inventory.available_ram_kib()? < llama::MINIMUM_POOL_RAM_KIB {
-                return None;
-            }
-            let mut free = inventory.free_memory().ok()?;
-            // A one-card load requires exclusive compute access even if
-            // another process holds only a small fraction of its VRAM.
-            let apps = inventory.compute_apps().ok()?;
-            for row in &mut free {
-                if apps
-                    .iter()
-                    .any(|app| app.gpu_uuid.eq_ignore_ascii_case(&row.uuid))
-                {
-                    // A busy device has no usable space for a new load.
-                    row.free_mib = Some(0);
-                }
-            }
-            Some(free)
-        })
-        .await
-        .ok()?
+    pub(in crate::engine) fn peer_check(&self, card: SingleCard) -> PeerCheck {
+        PeerCheck {
+            inventory: self.inventory.clone(),
+            peers: card.peers,
+        }
     }
 
     pub(in crate::engine) async fn split_blocked(&self, pressure: &SplitPressure) -> bool {
-        self.unoccupied()
+        unoccupied(self.inventory.clone())
             .await
             .is_some_and(|free| pressure.blocked(&free))
     }
@@ -161,7 +188,7 @@ impl ManagedLlamaPlan {
             )?,
         };
         let needed = required_free_bytes(&estimate, ROOT_WINDOW);
-        let free = self.unoccupied().await?;
+        let free = unoccupied(self.inventory.clone()).await?;
         let split = llama::GpuLayout::for_tier(
             self.catalog,
             self.tier.files,
@@ -228,7 +255,8 @@ impl ManagedLlamaPlan {
                     .collect(),
             );
             return Some(SingleCard {
-                pressure: others.blocked(&free).then_some(others),
+                blocked: others.blocked(&free),
+                peers: others,
                 card,
                 previous: ordinary.used.clone(),
                 needed,
@@ -244,7 +272,7 @@ impl ManagedLlamaPlan {
     pub(in crate::engine) async fn launch_single(
         &self,
         paths: &RuntimePaths,
-        single: &SingleCard,
+        single: &mut SingleCard,
     ) -> Result<(ExecutionConfig, LlamaEngine), SingleFailure> {
         let stale = || crate::engine::state_error("the single GPU proposal changed before startup");
         if self.saved_choice() != single.choice
@@ -309,10 +337,10 @@ impl ManagedLlamaPlan {
         };
         let fresh = self.read_choice(single.choice.clone()).await;
         let available = match &fresh.reading {
-            Some(reading) => self
-                .unoccupied()
-                .await
-                .map(|free| evaluate(reading, &free, single.needed)),
+            Some(reading) => unoccupied(self.inventory.clone()).await.map(|free| {
+                single.blocked = single.peers.blocked(&free);
+                evaluate(reading, &free, single.needed)
+            }),
             None => None,
         };
         let lost_card = available

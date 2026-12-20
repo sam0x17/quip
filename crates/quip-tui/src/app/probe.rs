@@ -1306,7 +1306,7 @@ pub(super) fn clock(seconds: u64) -> String {
 }
 
 /// The banner's dock rows: the offer and how to dismiss it.
-pub(super) fn banner_rows(text: &str, width: u16, keys: &Keymap) -> Vec<Line<'static>> {
+pub(super) fn banner_rows(text: &str, width: u16, dismiss: &str) -> Vec<Line<'static>> {
     let muted = role("muted");
     let mut rows = Vec::new();
     // Rows break between words, after a one-column margin on each side.
@@ -1319,11 +1319,6 @@ pub(super) fn banner_rows(text: &str, width: u16, keys: &Keymap) -> Vec<Line<'st
             ]));
         }
     }
-    let dismiss = if keys.configured(AppInterrupt) {
-        keys.text(AppInterrupt)
-    } else {
-        "esc"
-    };
     rows.push(hint(&[("/probe", "measure"), (dismiss, "dismiss")], muted));
     rows
 }

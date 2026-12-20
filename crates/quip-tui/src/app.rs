@@ -1543,8 +1543,9 @@ impl App {
                 if self.directory_prompt.is_some()
                     || self.trust_open()
                     || self.anonymous.prompt.is_some()
+                    || (self.screen != Screen::Picker && self.probe.modal.is_some())
                 {
-                    // The selector ignores pasted text.
+                    // Keep pasted text and file drops out of the hidden composer.
                     return (false, had_hint);
                 }
                 if let Some(search) = &mut self.search {

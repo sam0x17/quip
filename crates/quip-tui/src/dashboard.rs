@@ -84,6 +84,15 @@ fn gib(n: u64) -> String {
     format!("{:.1}", n as f64 / 1024.0)
 }
 
+// A reservation is an exact count. Only 131072 tokens should read as 128K.
+fn reservation(tokens: u64) -> String {
+    if tokens > 0 && tokens.is_multiple_of(1024) {
+        format!("{}K", tokens / 1024)
+    } else {
+        tokens.to_string()
+    }
+}
+
 fn gauge(width: usize, value: u64, total: u64, worker: Option<u64>) -> Vec<Span<'static>> {
     let cells = |n: u64| {
         ((n.min(total) as u128 * width as u128 + u128::from(total / 2)) / u128::from(total.max(1)))
@@ -254,24 +263,24 @@ impl Snapshot {
         }
     }
 
-    fn placement(&self, chat: &ChatActivity) -> String {
+    fn placement(&self, chat: &ChatActivity) -> (String, Option<String>) {
         let Some(engine) = &self.engine else {
-            return "—".into();
+            return ("—".into(), None);
         };
         let Some(row) = engine
             .assignments
             .iter()
             .find(|r| Some(r.run) == chat.run_id)
         else {
-            return if chat.state == "Queued" {
+            let place = if chat.state == "Queued" {
                 "Queued"
             } else {
                 "—"
-            }
-            .into();
+            };
+            return (place.into(), None);
         };
         if !row.admitted {
-            return "Queued".into();
+            return ("Queued".into(), None);
         }
         let cards = self
             .cards
@@ -286,8 +295,9 @@ impl Snapshot {
         };
         if let Some(slot) = row.slot {
             place.push_str(&format!(" · S{}", slot + 1));
+            return (place, row.reserved_tokens.map(reservation));
         }
-        place
+        (place, None)
     }
 
     fn lines(&self, width: usize, now: u64) -> Vec<Line<'static>> {
@@ -426,19 +436,34 @@ impl Snapshot {
             lines.push(Line::from(" No chats running".dark_gray()));
             return;
         }
-        let compact = width < 52;
-        let wide = width >= 74;
-        let large = width >= 96;
-        let placement = if large { 20 } else { 15 };
-        let task_width = if large { 23 } else { 17 };
-        let name_width = if compact {
-            width.saturating_sub(task_width + 2)
-        } else if wide {
-            (width / 4).clamp(17, 36)
+        // Only make room for reservations reported for visible chats.
+        // Keep exact token counts whole, even at irregular window sizes.
+        let placements: Vec<_> = rows.iter().map(|chat| self.placement(chat)).collect();
+        let reserved = placements
+            .iter()
+            .filter_map(|(_, tokens)| tokens.as_ref())
+            .map(|tokens| tokens.len().max("RESERVED".len()))
+            .max()
+            .filter(|size| width >= size + 24);
+        let available = width - reserved.map_or(0, |size| size + 1);
+        let compact = available < 52;
+        let wide = width >= 74 && available >= 65;
+        let large = available >= 96;
+        let (placement, task_width) = if large {
+            (20, 23)
+        } else if reserved.is_some() && (available < 36 || (wide && available < 74)) {
+            (13, 14)
         } else {
-            width.saturating_sub(placement + task_width + 4).max(8)
+            (15, 17)
         };
-        let model_width = width.saturating_sub(name_width + task_width + placement + 14);
+        let name_width = if compact {
+            available.saturating_sub(task_width + 2)
+        } else if wide {
+            (available / 4).clamp(17, 36)
+        } else {
+            available.saturating_sub(placement + task_width + 4).max(8)
+        };
+        let model_width = available.saturating_sub(name_width + task_width + placement + 14);
         let head = |s: &str, n: usize| column(s, n).dark_gray();
         let mut columns = vec![
             " ".into(),
@@ -448,6 +473,12 @@ impl Snapshot {
             " ".into(),
             head("PLACEMENT", placement),
         ];
+        if compact {
+            columns.truncate(4);
+        }
+        if let Some(size) = reserved {
+            columns.extend([" ".into(), head("RESERVED", size)]);
+        }
         if wide {
             columns.extend([
                 " ".into(),
@@ -456,11 +487,8 @@ impl Snapshot {
                 head("MODEL", model_width),
             ]);
         }
-        if compact {
-            columns.truncate(4);
-        }
         lines.push(Line::from(columns));
-        for chat in rows {
+        for (chat, (place, tokens)) in rows.iter().zip(placements) {
             let child = chat.id != chat.root_id;
             let name = if chat.name.is_empty() {
                 // Sessions created together share the leading timestamp.
@@ -475,7 +503,6 @@ impl Snapshot {
                 chat.name.clone()
             };
             let title = if child { format!("  ↳ {name}") } else { name };
-            let place = self.placement(chat);
             let state = column(&chat.state, task_width);
             let state = if chat.state == "Idle" {
                 state.dark_gray()
@@ -497,6 +524,15 @@ impl Snapshot {
                 None => chat.model.clone(),
             };
             let age = elapsed(now, chat.started_at);
+            if compact {
+                line.truncate(4);
+            }
+            if let Some(size) = reserved {
+                line.extend([
+                    " ".into(),
+                    column(tokens.as_deref().unwrap_or("—"), size).cyan(),
+                ]);
+            }
             if wide {
                 line.extend([
                     " ".into(),
@@ -504,9 +540,6 @@ impl Snapshot {
                     " ".into(),
                     column(&model, model_width).into(),
                 ]);
-            }
-            if compact {
-                line.truncate(4);
             }
             lines.push(Line::from(line));
             if compact {
@@ -816,11 +849,13 @@ mod tests {
                     run: chat.run_id.unwrap(),
                     admitted: true,
                     slot: Some(1),
+                    reserved_tokens: None,
                 },
                 EngineAssignment {
                     run: child.run_id.unwrap(),
                     admitted: false,
                     slot: None,
+                    reserved_tokens: None,
                 },
             ],
         };
@@ -844,6 +879,83 @@ mod tests {
     }
 
     #[test]
+    fn live_chat_reservations_stay_with_their_slots_across_resize() {
+        let mut sample = split_worker();
+        let second = activity("Review");
+        let engine = sample.engine.as_mut().unwrap();
+        engine.assignments[0].reserved_tokens = Some(131_072);
+        engine.assignments.push(EngineAssignment {
+            run: second.run_id.unwrap(),
+            admitted: true,
+            slot: Some(0),
+            reserved_tokens: Some(262_144),
+        });
+        sample.chats.as_mut().unwrap().push(second);
+        let mut view = View {
+            sample: Some(sample),
+            ..Default::default()
+        };
+        for width in [40, 52, 64, 74, 80, 96, 120] {
+            let text = screen(&mut view, width, 32);
+            let row = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
+            assert!(row("CHAT / AGENT").contains("RESERVED"), "{text}");
+            assert!(row("Build").contains("128K"), "{text}");
+            assert!(row("Review").contains("256K"), "{text}");
+            assert!(row("↳ Hinton").contains('—'), "{text}");
+            assert_eq!(text.matches("128K").count(), 1, "{text}");
+            assert_eq!(text.matches("256K").count(), 1, "{text}");
+            assert!(
+                text.contains("GPU 0+1 · S2") && text.contains("GPU 0+1 · S1"),
+                "{text}"
+            );
+            if width >= 74 {
+                assert!(
+                    row("Build").contains("S2") && row("Review").contains("S1"),
+                    "{text}"
+                );
+                assert!(row("Review").contains("Qwen"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn reservations_require_a_matching_admitted_slot_and_keep_an_exact_size() {
+        let mut view = View {
+            sample: Some(split_worker()),
+            ..Default::default()
+        };
+        let old = screen(&mut view, 80, 24);
+        assert!(!old.contains("RESERVED"), "{old}");
+        let engine = view.sample.as_mut().unwrap().engine.as_mut().unwrap();
+        // A queued row or a stale run from a different sample must never
+        // give the visible child a reservation.
+        engine.assignments[1].reserved_tokens = Some(524_288);
+        engine.assignments[1].slot = Some(0);
+        engine.assignments.push(EngineAssignment {
+            run: RunId::new(),
+            admitted: true,
+            slot: Some(2),
+            reserved_tokens: Some(262_144),
+        });
+        for (tokens, label) in [(128_000, "125K"), (131_073, "131073")] {
+            let engine = view.sample.as_mut().unwrap().engine.as_mut().unwrap();
+            engine.assignments[0].reserved_tokens = Some(tokens);
+            for width in [40, 80] {
+                let text = screen(&mut view, width, 24);
+                assert!(text.contains(label) && !text.contains("128K"), "{text}");
+                assert!(!text.contains("512K") && !text.contains("256K"), "{text}");
+            }
+        }
+        let engine = view.sample.as_mut().unwrap().engine.as_mut().unwrap();
+        engine.assignments[0].slot = None;
+        let unpooled = screen(&mut view, 80, 24);
+        assert!(
+            !unpooled.contains("RESERVED") && !unpooled.contains("131073"),
+            "{unpooled}"
+        );
+    }
+
+    #[test]
     fn slot_pressure_and_shared_reservations_are_shown_once_above_both_cards() {
         let mut view = View {
             sample: Some(split_worker()),
@@ -857,6 +969,7 @@ mod tests {
             run: RunId::new(),
             admitted: false,
             slot: None,
+            reserved_tokens: None,
         });
         engine.pool = Some(Box::new(EnginePool {
             slots: 4,
@@ -943,8 +1056,8 @@ mod tests {
     fn a_split_worker_and_queued_child_share_no_fictitious_memory_totals() {
         let mut snapshot = split_worker();
         let chats = snapshot.chats.as_ref().unwrap();
-        assert_eq!(snapshot.placement(&chats[0]), "GPU 0+1 · S2");
-        assert_eq!(snapshot.placement(&chats[1]), "Queued");
+        assert_eq!(snapshot.placement(&chats[0]), ("GPU 0+1 · S2".into(), None));
+        assert_eq!(snapshot.placement(&chats[1]), ("Queued".into(), None));
         for width in [40, 80, 120] {
             let lines = snapshot.lines(width, 153_000);
             let text = lines

@@ -675,7 +675,8 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
                 [EngineAssignment {
                     run,
                     admitted: false,
-                    slot: None
+                    slot: None,
+                    reserved_tokens: None,
                 }]
             );
             let error = crate::server::hold_engine_stop(false, Some(&routes), None).unwrap_err();
@@ -826,7 +827,8 @@ async fn a_stop_during_a_gpu_launch_or_rollback_never_publishes_the_router() {
                 [EngineAssignment {
                     run,
                     admitted: false,
-                    slot: None
+                    slot: None,
+                    reserved_tokens: None,
                 }]
             );
             if prepare {
@@ -1163,7 +1165,8 @@ async fn a_gpu_edit_during_inventory_launch_waits_for_the_next_transition() {
             [EngineAssignment {
                 run,
                 admitted: false,
-                slot: None
+                slot: None,
+                reserved_tokens: None,
             }]
         );
         drop((queued, claim));
@@ -2360,7 +2363,8 @@ async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn
             [EngineAssignment {
                 run,
                 admitted: false,
-                slot: None
+                slot: None,
+                reserved_tokens: None,
             }]
         );
         assert!(queue.pool.is_none());
@@ -2379,6 +2383,58 @@ async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn
     assert!(script.trigger().is_none());
     assert!(!routes.dispatch_closed());
     routes.set_owners(0);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_request_queued_during_probe_drain_survives_the_production_restart() {
+    use crate::engine::controller::probe::script::{ProbeScript, ScriptedResult};
+
+    let mut fixture = Fixture::start().await;
+    let script = ProbeScript::new(Some(ScriptedResult {
+        context_tokens: SINGLE_CONTEXT,
+        instances: 1,
+    }));
+    fixture.controller.script_probes(script.clone());
+    let active = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    let routes = fixture.routes.clone();
+    let (_handle, transition) = fixture
+        .controller
+        .begin_probe(
+            &fixture.paths,
+            CapacityProbeRequest {
+                start: CapacityStart::RequestBoundary,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("probe refused: {:?}", error.1));
+    let during = async {
+        while !routes.dispatch.probing.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        let mut next =
+            Box::pin(routes.route_model(SessionId::new(), None, false, &fixture.model, None));
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("passed the probe transition"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(routes.windows.waiters(), 1);
+        drop(active);
+        script.measuring().await;
+        script.release();
+        next.await
+    };
+    let ((controller, end), next) = bounded(async { tokio::join!(transition, during) }).await;
+    fixture.controller = controller;
+    fixture.controller.ended_probe(&end);
+    assert_eq!(
+        next.expect("request survived the probe").context_tokens,
+        Some(SINGLE_CONTEXT)
+    );
     fixture.stop().await;
 }
 
@@ -2405,6 +2461,7 @@ async fn a_window_wait_is_visible_until_route_or_cancellation_without_private_ru
         run: visible,
         admitted: false,
         slot: None,
+        reserved_tokens: None,
     };
     let (counts, assignments) = routes.requested_activity();
     assert_eq!(counts, (0, 4));
@@ -2463,6 +2520,7 @@ async fn a_published_window_counts_once_before_the_caller_collects_its_route() {
         run,
         admitted: false,
         slot: None,
+        reserved_tokens: None,
     };
     assert_eq!(routes.requested_activity(), ((0, 1), vec![queued]));
     assert!(matches!(

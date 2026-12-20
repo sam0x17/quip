@@ -10,6 +10,24 @@ async fn pending<T>(future: &mut (impl Future<Output = T> + Unpin)) {
     }
 }
 
+async fn hold_read<T>(
+    pressure: &Pressure,
+    next: &mut (impl Future<Output = T> + Unpin),
+) -> std::sync::mpsc::Sender<()> {
+    let (started, read) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *pressure.after_apps.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(15)).unwrap();
+    }));
+    pending(next).await;
+    timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+}
+
 // Mirror the executor's pre-send waits. A ticket survives until routing
 // the same session again, with no inference lease held across the swap.
 async fn admitted(routes: &EngineRoutes, window: u64) -> InferenceRoute {
@@ -117,13 +135,101 @@ pub(super) async fn exercise(
         ));
         let first = first.await;
         let held = first.permit.acquire().await.unwrap();
-        let mut cancelled = Box::pin(admitted(&routes, LARGE));
-        pending(&mut cancelled).await;
-        pending(&mut large).await;
-        drop(cancelled);
-        assert_eq!(routes.swap_check(), SwapCheck::None);
-        assert!(!first.revoked.is_cancelled());
-        drop(held);
+        if case == Demand::RestartDuringRead {
+            let request = || {
+                Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(LARGE)))
+            };
+            let mut head = request();
+            let release = hold_read(pressure, &mut head).await;
+            let mut behind = request();
+            pending(&mut behind).await;
+            controller
+                .command(paths, EngineCommand::Restart { force: true })
+                .await
+                .unwrap();
+            assert!(first.revoked.is_cancelled());
+            drop(held);
+            drop(first);
+            // Neither the queue nor the replacement engine should have to
+            // wait for the old driver read to return.
+            assert!(
+                timeout(Duration::from_secs(2), head)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the old head crossed a forced restart"
+            );
+            assert!(
+                behind.await.is_none(),
+                "the old queue survived a forced restart"
+            );
+            assert_eq!(request().await.unwrap().context_tokens, Some(LARGE));
+            release.send(()).unwrap();
+            return;
+        }
+        if matches!(
+            case,
+            Demand::LatePressure | Demand::RenewedPressure | Demand::StaleReading
+        ) {
+            if case == Demand::RenewedPressure {
+                // Let the original pressure clear while one answer is
+                // active. The same GPU will become busy a second time.
+                pressure.foreign.store(false, Ordering::SeqCst);
+                watcher.changed().await;
+                watcher.changed().await;
+                assert_eq!(routes.swap_check(), SwapCheck::None);
+            }
+            let mut next =
+                Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(SMALL)));
+            if case == Demand::StaleReading {
+                // Hold a free reading on the driver thread. An edit and its
+                // reversal invalidate the reading even on the same worker.
+                let release = hold_read(pressure, &mut next).await;
+                routes.tighten_dispatch_order();
+                watcher.changed().await;
+                pressure.foreign.store(true, Ordering::SeqCst);
+                release.send(()).unwrap();
+            } else {
+                // A foreign job starts on SECOND after FIRST is already warm.
+                // Request another route before the next background poll.
+                pressure.foreign.store(true, Ordering::SeqCst);
+            }
+            if case == Demand::RenewedPressure {
+                pending(&mut large).await;
+            }
+            assert_eq!(routes.swap_check(), SwapCheck::None);
+            let queued = timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut large, if case == Demand::RenewedPressure => {
+                            panic!("large chat dispatched on the small worker")
+                        }
+                        route = &mut next => break route.unwrap(),
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {
+                            assert_eq!(routes.swap_check(), SwapCheck::None);
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("small chat must be able to queue on the warm card");
+            assert_eq!(queued.context_limit, Some(SMALL));
+            assert_eq!(routes.swap_check(), SwapCheck::None);
+            assert!(!first.revoked.is_cancelled());
+            drop(held);
+            drop(first);
+            dispatch(&queued, &routes).await;
+            pending(&mut large).await;
+        } else {
+            let mut cancelled = Box::pin(admitted(&routes, LARGE));
+            pending(&mut cancelled).await;
+            pending(&mut large).await;
+            drop(cancelled);
+            assert_eq!(routes.swap_check(), SwapCheck::None);
+            assert!(!first.revoked.is_cancelled());
+            drop(held);
+        }
     }
 
     if case == Demand::EarlyRecovery {
@@ -240,6 +346,34 @@ async fn a_waiting_split_yields_to_a_later_small_chat_until_both_cards_are_free(
 #[tokio::test]
 async fn a_busy_split_cannot_displace_the_small_worker_or_lose_a_parked_ticket() {
     timeout(Duration::from_secs(30), switches(Demand::SmallFirst))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn late_pressure_on_the_other_gpu_keeps_a_warm_worker_for_competing_small_chats() {
+    timeout(Duration::from_secs(30), switches(Demand::LatePressure))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_forced_restart_interrupts_the_peer_read_and_the_waiters_behind_it() {
+    timeout(Duration::from_secs(30), switches(Demand::RestartDuringRead))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_gpu_edit_and_reversal_discard_the_free_reading_before_promotion() {
+    timeout(Duration::from_secs(30), switches(Demand::StaleReading))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn renewed_pressure_parks_a_large_chat_and_keeps_the_warm_card_available() {
+    timeout(Duration::from_secs(30), switches(Demand::RenewedPressure))
         .await
         .unwrap();
 }

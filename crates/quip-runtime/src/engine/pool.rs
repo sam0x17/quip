@@ -115,11 +115,18 @@ pub struct Activity {
     pub orphaned: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine) struct SlotOwner {
+    pub session: SessionId,
+    pub slot: usize,
+    pub reserved_tokens: u64,
+}
+
 /// Read slot owners and pool usage under the same ledger lock. Monitoring
 /// must never expire a reservation or promote a waiting request.
 #[derive(Default)]
 pub(in crate::engine) struct SlotSnapshot {
-    pub owners: Vec<(SessionId, usize)>,
+    pub owners: Vec<SlotOwner>,
     pub pool: Option<quip_types::EnginePool>,
 }
 
@@ -801,7 +808,7 @@ impl Ledger {
 
     fn summarize(
         state: &State,
-        mut slots: Option<&mut Vec<(SessionId, usize)>>,
+        mut slots: Option<&mut Vec<SlotOwner>>,
         copy: Option<usize>,
     ) -> Activity {
         let mut activity = Activity {
@@ -823,7 +830,11 @@ impl Ledger {
                 Phase::Reserved | Phase::PendingStore | Phase::Streaming => {
                     activity.in_flight += 1;
                     if let Some(slots) = &mut slots {
-                        slots.push((row.order.request.session, row.slot));
+                        slots.push(SlotOwner {
+                            session: row.order.request.session,
+                            slot: row.slot,
+                            reserved_tokens: row.order.request.tokens,
+                        });
                     }
                 }
                 Phase::Storing(_) | Phase::Writing => activity.storing += 1,

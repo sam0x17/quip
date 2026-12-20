@@ -724,7 +724,19 @@ impl App {
             };
         }
         if let Some(banner) = &self.probe.banner {
-            dock.extend(super::probe::banner_rows(banner, width, &self.keymap));
+            // Interrupting work takes priority over dismissing the banner.
+            let dismiss = if working
+                || self.compaction.is_some()
+                || self.standalone_timer().is_some()
+                || self.running_shell().is_some()
+                || self.extension_running.is_some()
+                || !self.editor.is_empty()
+            {
+                ""
+            } else {
+                self.turn_interrupt_hint()
+            };
+            dock.extend(super::probe::banner_rows(banner, width, dismiss));
             dock.push(Line::raw(""));
         }
         self.push_agents(&mut dock, width, height, lines_count);

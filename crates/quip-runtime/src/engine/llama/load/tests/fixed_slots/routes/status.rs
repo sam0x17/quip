@@ -2,6 +2,62 @@ use super::*;
 use crate::engine::llama::idle::{Release, run};
 
 #[tokio::test]
+async fn only_unambiguous_public_slots_report_the_live_charge() {
+    let harness = loaded().await;
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    let req = request();
+    let run = RunId::new();
+    let visible = route_for(&routes, req.session, Some(run)).await;
+    let queued = quip_types::EngineAssignment {
+        run,
+        admitted: false,
+        slot: None,
+        reserved_tokens: None,
+    };
+    assert_eq!(routes.requested_activity().1, [queued]);
+    let held = worker.reserve(req).await.unwrap();
+    let held = held.settle(12_345).await.unwrap();
+    let active = quip_types::EngineAssignment {
+        run,
+        admitted: true,
+        slot: Some(held.slot()),
+        reserved_tokens: Some(12_345),
+    };
+    assert_eq!(routes.requested_activity().1, [active]);
+    // The ledger cannot say which request owns this slot, including
+    // when the other route has no public run to display.
+    for (other, private) in [
+        (Some(RunId::new()), false),
+        (Some(RunId::new()), true),
+        (None, false),
+        (None, true),
+    ] {
+        let duplicate = routes
+            .route_model(req.session, other, private, MODEL, None)
+            .await
+            .unwrap();
+        assert!(routes.requested_activity().1.is_empty());
+        drop(duplicate);
+        assert_eq!(routes.requested_activity().1, [active]);
+    }
+    let other = worker.reserve(req).await.unwrap();
+    assert!(routes.requested_activity().1.is_empty());
+    drop(other);
+    assert_eq!(routes.requested_activity().1, [active]);
+    drop(held);
+    assert_eq!(routes.requested_activity().1, [queued]);
+    drop(visible);
+    let _private = routes
+        .route_model(req.session, Some(RunId::new()), true, MODEL, None)
+        .await
+        .unwrap();
+    let _held = worker.reserve(req).await.unwrap();
+    assert_eq!(routes.requested_activity(), ((1, 0), vec![]));
+}
+
+#[tokio::test]
 async fn idle_unload_hides_capacity_until_the_next_checked_worker() {
     let harness = loaded().await;
     let gate = Arc::new(harness.gate);

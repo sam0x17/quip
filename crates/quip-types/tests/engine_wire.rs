@@ -41,6 +41,23 @@ fn engine_activity_reports_sleeping_models_and_reads_older_daemons() {
 }
 
 #[test]
+fn slot_reservations_are_optional_on_the_wire() {
+    let run = RunId::new();
+    let legacy = json!({"run": run, "admitted": true, "slot": 1});
+    let mut row: EngineAssignment = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(row.reserved_tokens, None);
+    assert_eq!(serde_json::to_value(row).unwrap(), legacy);
+
+    row.reserved_tokens = Some(131_073);
+    let value = serde_json::to_value(row).unwrap();
+    assert_eq!(value["reserved_tokens"], 131_073);
+    assert_eq!(
+        serde_json::from_value::<EngineAssignment>(value).unwrap(),
+        row
+    );
+}
+
+#[test]
 fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
     let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
                    Process 48213 (python3) uses 2,600 MiB.";

@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- In `quip status`, the **Reserved** column shows how much context each
+  active chat holds in a shared model pool. The column appears when the
+  daemon can match a reservation to a chat.
+
 - In `/settings` under **Context policy**, adjust the share of a local Qwen
   response available for thinking. Managed llama.cpp can also end repetitive
   thinking early and continue the same response. If a managed Qwen request
@@ -1174,6 +1178,15 @@ journal format or the library APIs.
   `/settings`, which also holds the rows that save at once, or `/appearance`.
 
 ### Fixed
+
+- If another program takes a GPU after Quip starts a small chat on a
+  different card, other small chats can keep using the available card.
+  Chats that need both GPUs keep their place in line.
+- A forced engine restart interrupts queued requests even when Quip is
+  checking GPU availability. New requests can use the replacement engine.
+- Pasting into the `/probe` dialog no longer changes the hidden draft or
+  attaches files to it. The probe banner shows a dismiss shortcut only
+  when pressing that key will dismiss it.
 
 - If you change local Qwen thinking limits while Quip is checking a
   llama.cpp worker, the waiting request uses the new limits. Once sent,

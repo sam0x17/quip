@@ -38,11 +38,10 @@ async fn real_routing_preserves_large_windows_and_cancels_queued_demand() {
     let (counts, placements) = routes.requested_activity();
     assert_eq!(counts, (2, 1));
     for (run, slot) in [(first, 1), (second, 0)] {
-        assert!(
-            placements
-                .iter()
-                .any(|row| row.run == run && row.admitted && row.slot == Some(slot))
-        );
+        let row = placements.iter().find(|row| row.run == run).unwrap();
+        assert!(row.admitted);
+        assert_eq!(row.slot, Some(slot));
+        assert_eq!(row.reserved_tokens, Some(u64::from(SLOT)));
     }
     drop(third);
     assert_eq!(group.queued(), 0);

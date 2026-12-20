@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::linux_managed::single::SplitPressure;
 
-pub(super) struct Observation {
+pub(in crate::engine::controller) struct Observation {
     activity: Arc<GenerationActivity>,
     profile: Profile,
     revision: u64,
@@ -32,6 +32,65 @@ impl GpuSwitch {
 }
 
 impl EngineRoutes {
+    // Only read the other GPUs when an arrival would otherwise drain a
+    // usable worker. Once blocked, the regular watcher handles recovery.
+    pub(in crate::engine::controller) fn recheck_split(
+        &self,
+        model: &str,
+        requested: Option<u64>,
+        competing: bool,
+        checked: Option<Observation>,
+    ) -> Option<impl Future<Output = Observation> + use<>> {
+        if !self.small_worker()
+            || self.gpus.sharing()
+            || requested == Some(FULL_CONTEXT_TOKENS)
+            || !self.single_model(model)
+            || !self.inventory().added.is_empty()
+            || (!competing && self.accepts_single(model, requested))
+        {
+            return None;
+        }
+        let current = self.current.lock().expect("engine routes mutex");
+        let generation = current
+            .as_ref()
+            .filter(|g| g.profile == Profile::SingleCard)?;
+        let mut state = self.gpus.state();
+        if state.ready().is_some() || state.tightened() {
+            return None;
+        }
+        let revision = state.revision;
+        if let Some(read) = checked
+            && read.revision == revision
+            && Arc::ptr_eq(&read.activity, &generation.activity)
+        {
+            // Unlike a blocked split, this worker is still usable. Leave
+            // its unsent assignments and their dispatch ranks alone.
+            if let Some(pressure) = read.pressure {
+                state.pressure = Some(pressure);
+                drop(state);
+                drop(current);
+                self.gpus.wake();
+            }
+            return None;
+        }
+        let activity = generation.activity.clone();
+        activity.peers.as_ref()?;
+        Some(async move {
+            let pressure = activity
+                .peers
+                .as_ref()
+                .expect("checked peers")
+                .pressure()
+                .await;
+            Observation {
+                activity,
+                profile: Profile::SingleCard,
+                revision,
+                pressure,
+            }
+        })
+    }
+
     pub(super) fn observe_pressure(&self, waiting: bool) {
         let current = self.current.lock().expect("engine routes mutex");
         let Some(generation) = current.as_ref() else {
@@ -101,7 +160,7 @@ impl EngineRoutes {
             let pressure = if let Some(ordinary) = ordinary {
                 plan.single_card(&ordinary)
                     .await
-                    .and_then(|card| card.pressure)
+                    .and_then(|card| card.pressure())
             } else {
                 let pressure = pressure.expect("checking a constrained worker");
                 plan.split_blocked(&pressure).await.then_some(pressure)

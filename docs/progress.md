@@ -12,12 +12,16 @@ They also cover finishing or cancelling a response while control is
 pending. Worker checks exercise changes to both the thinking budget and
 the loop guard before the first request reaches the worker.
 Recovery tests cover reasoning-only length and stop finishes and restoration
-of xhigh. These tests use simulated workers.
+of xhigh. A CPU run with a llama.cpp router and synthetic weights also
+checked that a response can continue into an answer or a tool call while
+another chat streams. This exercise measured neither Qwen quality nor speed.
 
 The dashboard shows queued chats before a worker or slot is assigned.
 Each public run appears once across a route change. Private requests
 contribute only to aggregate counts. The shared pool shows its unreserved
-token budget when that fits beside the reservation total.
+token budget when that fits beside the reservation total. The chat list
+shows the live token reservation when a public run uniquely matches an
+active slot. Tests cover mixed window sizes, cancellation and settlement.
 
 When the effective tool list is empty, Quip’s built-in prompt asks for a
 direct answer and warns against inventing tool results. The prompt follows
@@ -52,10 +56,20 @@ production model instance.
 In an isolated two-card run a shared worker reserved two 256K windows and one 128K
 window. A fourth request queued and could be cancelled without disturbing
 the other three. The prompts were short. All three replies included extra
-text and failed the exact-output check. Full-window performance and
-the effect of the prompt change on those replies remain unverified.
+text and failed the exact-output check. A repeat with thinking off on two
+RTX 4090s confirmed the same reservations and cancellation behavior.
+All three replies matched the expected text exactly, including whitespace.
+Both runs used short prompts and a single shared model. Full-window
+performance and the cause of the earlier extra text remain unverified.
 
-Esc dismisses the foreground menu before it can interrupt work. In
+Simulated GPU tests cover a job starting on the other card after a
+single-card worker is warm, including a second busy period after recovery.
+Small chats can still use the warm worker. A larger chat keeps its place
+until the split can resume.
+
+Pasting while the probe dialog is open leaves the hidden composer alone.
+The probe banner hides its dismiss hint when the shortcut has another
+effect. Esc dismisses the foreground menu before it can interrupt work. In
 nested menus, press Esc once per level. This also applies to suggestions
 in the composer during compaction or a branch summary. Terminals that
 identify key repeats let Quip ignore a held Esc key. Some terminals

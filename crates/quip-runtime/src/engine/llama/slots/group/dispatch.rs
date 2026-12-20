@@ -254,8 +254,8 @@ impl Group {
             if let Some(rows) = slots.as_deref_mut() {
                 // Each independent worker owns one local slot numbered zero.
                 rows.pool = None;
-                for (_, slot) in &mut rows.owners[start..] {
-                    *slot = index;
+                for owner in &mut rows.owners[start..] {
+                    owner.slot = index;
                 }
             }
         }

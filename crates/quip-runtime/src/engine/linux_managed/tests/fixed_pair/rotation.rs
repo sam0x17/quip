@@ -126,11 +126,12 @@ async fn rotate() {
         let pool = slots.pool.unwrap();
         assert_eq!((pool.occupied, pool.queued), (1, (9 - n).min(4)));
         assert_eq!(pool.reserved_tokens, Some(WINDOW));
-        let [(owner, slot)] = slots.owners.as_slice() else {
+        let [owner] = slots.owners.as_slice() else {
             panic!("one active root expected");
         };
-        assert_eq!(*owner, roots[i]);
-        sends.push_str(&format!("{slot}\n"));
+        assert_eq!(owner.session, roots[i]);
+        assert_eq!(owner.reserved_tokens, WINDOW);
+        sends.push_str(&format!("{}\n", owner.slot));
         assert_eq!(std::fs::read_to_string(work.join("sends")).unwrap(), sends);
         drop(current);
         if turns.is_empty() {

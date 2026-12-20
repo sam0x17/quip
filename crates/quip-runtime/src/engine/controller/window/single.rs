@@ -56,11 +56,11 @@ impl EngineRoutes {
         &self,
         model: &str,
         requested: Option<u64>,
+        competing: bool,
     ) {
         if self.small_worker()
             && (!self.accepts_single(model, requested)
-                || (!self.gpus.sharing()
-                    && (self.local_activity() != (0, 0) || self.windows.waiters() > 1))
+                || (!self.gpus.sharing() && competing)
                 || self.gpus.pending()
                 || self.gpus.tightened()
                 || !self.inventory().added.is_empty())
@@ -194,7 +194,7 @@ impl Managed {
             None
         };
         let ready = if let Some(card) = selected
-            && (routes.windows.waiters() == 1 || card.pressure.is_some())
+            && (routes.windows.waiters() == 1 || card.blocked)
             && eligible()
         {
             process
@@ -236,12 +236,12 @@ impl Managed {
         let launch = loop {
             if request.reply.is_closed()
                 || routes.swap_stop_requested()
-                || (routes.windows.waiters() != 1 && card.pressure.is_none())
+                || (routes.windows.waiters() != 1 && !card.blocked)
                 || !routes.gpus.window_allowed(&self.plan)
             {
                 break None;
             }
-            match plan.launch_single(paths, &card).await {
+            match plan.launch_single(paths, &mut card).await {
                 Ok(pair) => break Some(pair),
                 Err(SingleFailure::Pressure) if !retried => {
                     let Some(ordinary) = routes.gpus.ordinary() else {
@@ -271,10 +271,11 @@ impl Managed {
                 if !*stopped
                     && !request.reply.is_closed()
                     && routes.gpus.window_allowed(&self.plan)
-                    && (routes.windows.waiters() == 1 || card.pressure.is_some())
+                    && (routes.windows.waiters() == 1 || card.blocked)
                     && routes.accepts_single(&request.model, request.requested)
                     && capacity.of(&request.model).1.effective(None) == SMALL
                 {
+                    let pressure = card.pressure();
                     *routes.current.lock().expect("engine routes mutex") = Some(Generation {
                         profile: Profile::SingleCard,
                         capacity,
@@ -282,9 +283,12 @@ impl Managed {
                             .managed_inference
                             .take()
                             .expect("single managed inference"),
-                        activity: Arc::default(),
+                        activity: Arc::new(GenerationActivity {
+                            peers: Some(plan.peer_check(card)),
+                            ..Default::default()
+                        }),
                     });
-                    routes.gpus.single_started(card.pressure);
+                    routes.gpus.single_started(pressure);
                     true
                 } else {
                     false

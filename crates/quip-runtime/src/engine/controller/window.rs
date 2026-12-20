@@ -62,12 +62,16 @@ impl Default for Windows {
 // before the caller polls its reply channel. Never store private run IDs.
 #[derive(Default)]
 struct Waiters {
+    // Shared by requests that entered since the last forced engine stop.
+    // Ordinary worker changes preserve the queue.
+    revoked: Cancellation,
     callers: u64,
     next: u64,
     pending: BTreeMap<u64, Option<RunId>>,
 }
 
 pub(super) struct Waiting<'a> {
+    pub(super) revoked: Cancellation,
     waiters: &'a Mutex<Waiters>,
     id: u64,
 }
@@ -97,6 +101,7 @@ impl Windows {
         waiters.pending.insert(id, run);
         claim.window_wait = Some(id);
         Waiting {
+            revoked: waiters.revoked.clone(),
             waiters: &self.waiters,
             id,
         }
@@ -123,6 +128,7 @@ impl Windows {
                 run,
                 admitted: false,
                 slot: None,
+                reserved_tokens: None,
             })
             .collect();
         (total, visible)
@@ -191,6 +197,14 @@ impl Windows {
             reply,
         });
         receive
+    }
+
+    pub(super) fn interrupt_waiters(&self) {
+        let previous = {
+            let mut waiters = self.waiters.lock().expect("window waiters");
+            std::mem::take(&mut waiters.revoked)
+        };
+        previous.cancel();
     }
 
     pub(super) fn cancel_pending(&self) {

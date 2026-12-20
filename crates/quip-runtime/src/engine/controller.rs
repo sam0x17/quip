@@ -587,6 +587,7 @@ impl InferenceGate for HealthGate {
                     .runs
                     .lock()
                     .expect("engine activity mutex")
+                    .by_run
                     .get_mut(&run)
             {
                 row.admitted = true;
@@ -717,13 +718,23 @@ struct Generation {
 #[derive(Default)]
 struct GenerationActivity {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    peers: Option<super::linux_managed::single::PeerCheck>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     small: Arc<()>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     gpu_wait: AtomicBool,
     revoked: Cancellation,
     // Unlike revocation, retirement only redirects unsent work.
     retiring: Cancellation,
-    runs: Mutex<std::collections::BTreeMap<RunId, RouteStatus>>,
+    runs: Mutex<RouteActivity>,
+}
+
+#[derive(Default, Clone)]
+struct RouteActivity {
+    by_run: std::collections::BTreeMap<RunId, RouteStatus>,
+    // A private route or a summary without a run can also own a slot.
+    // Count them when resolving ownership without exposing them as rows.
+    pooled: std::collections::BTreeMap<SessionId, usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -932,7 +943,7 @@ impl EngineRoutes {
                     .expect("engine activity mutex");
                 generation.inference.close_fixed();
                 generation.activity.revoked.cancel();
-                runs.keys().copied().collect()
+                runs.by_run.keys().copied().collect()
             })
         };
         self.generations.send_modify(|count| *count += 1);
@@ -1452,15 +1463,19 @@ impl EngineRoutes {
         let (active, queued) = generation.inference.snapshot(&mut slots);
         // A run can have more than one request. Prefer its routed row
         // and apply the generation's privacy checks.
-        pending.retain(|row| !runs.contains_key(&row.run));
+        pending.retain(|row| !runs.by_run.contains_key(&row.run));
         let assignments = runs
+            .by_run
             .into_iter()
             .filter_map(|(run, row)| {
                 let session = row.session?;
-                let slot = if row.pooled {
-                    let mut matches = slots.owners.iter().filter(|(owner, _)| *owner == session);
-                    let first = matches.next().map(|(_, slot)| *slot);
-                    if matches.next().is_some() {
+                let owner = if row.pooled {
+                    // Attribute the charge only for one route and one live slot.
+                    let mut matches = slots.owners.iter().filter(|owner| owner.session == session);
+                    let first = matches.next();
+                    if first.is_some()
+                        && (matches.next().is_some() || runs.pooled.get(&session) != Some(&1))
+                    {
                         return None;
                     }
                     first
@@ -1470,11 +1485,12 @@ impl EngineRoutes {
                 Some(EngineAssignment {
                     run,
                     admitted: if row.pooled {
-                        slot.is_some()
+                        owner.is_some()
                     } else {
                         row.admitted
                     },
-                    slot,
+                    slot: owner.map(|owner| owner.slot),
+                    reserved_tokens: owner.map(|owner| owner.reserved_tokens),
                 })
             })
             .chain(pending)
@@ -1498,17 +1514,24 @@ impl EngineRoutes {
 }
 
 struct RunAdmission {
-    run: RunId,
+    run: Option<RunId>,
+    pooled: Option<SessionId>,
     activity: Arc<GenerationActivity>,
 }
 
 impl Drop for RunAdmission {
     fn drop(&mut self) {
-        self.activity
-            .runs
-            .lock()
-            .expect("engine activity mutex")
-            .remove(&self.run);
+        let mut runs = self.activity.runs.lock().expect("engine activity mutex");
+        if let Some(run) = self.run {
+            runs.by_run.remove(&run);
+        }
+        if let Some(session) = self.pooled {
+            let count = runs.pooled.get_mut(&session).expect("pooled route");
+            *count -= 1;
+            if *count == 0 {
+                runs.pooled.remove(&session);
+            }
+        }
     }
 }
 
@@ -1572,7 +1595,7 @@ impl EngineRoutes {
         // Hold the claim across both queues and the whole assignment,
         // including a handoff to the dedicated 1M worker.
         let mut claim = self.removals.claim(model);
-        let _queued = self
+        let queued = self
             .windows
             .waiting(if private { None } else { run }, &mut claim);
         // Count inventory waiters until they leave or are cancelled.
@@ -1589,12 +1612,18 @@ impl EngineRoutes {
             // Subscribed before looking, so a generation published in
             // between is not missed.
             let mut generations = self.generations.subscribe();
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let mut peer_read = None;
             let transition = loop {
                 let transition = self.transition.lock().await;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let checked = peer_read.take();
                 // A GPU waiter can give up its assignment while this
                 // request waits. Hold our place behind older assignments
                 // so new arrivals cannot pass us during the switch.
-                if priority.as_ref().is_some_and(|ticket| ticket.revoked()) {
+                if queued.revoked.is_cancelled()
+                    || priority.as_ref().is_some_and(|ticket| ticket.revoked())
+                {
                     return None.into();
                 }
                 if self.gpus.ahead((session, run)) {
@@ -1618,6 +1647,21 @@ impl EngineRoutes {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    // Waiters can join without the transition lock. Use one
+                    // observation of demand for both the check and the drain.
+                    let competing = self.small_worker()
+                        && (self.windows.waiters() > 1 || self.local_activity() != (0, 0));
+                    if let Some(read) = self.recheck_split(model, requested, competing, checked) {
+                        // Keep our queue position while the driver reads. Check
+                        // revocation, priority and the generation again on return.
+                        drop(transition);
+                        peer_read = tokio::select! {
+                            biased;
+                            () = queued.revoked.cancelled() => return None.into(),
+                            observed = read => Some(observed),
+                        };
+                        continue;
+                    }
                     if let Some(place) = self.park_split((session, run), model, requested) {
                         // Keep the older dispatch rank, never the sole window permit.
                         priority = Some(place);
@@ -1631,7 +1675,7 @@ impl EngineRoutes {
                         tokio::time::sleep(IDLE_POLL).await;
                         continue;
                     }
-                    self.check_single_demand(model, requested);
+                    self.check_single_demand(model, requested, competing);
                 }
                 if !self.temporary_window() && !self.retiring_fixed() {
                     break transition;
@@ -1827,22 +1871,29 @@ impl EngineRoutes {
         self.windows.routed(&claim);
         claim.assigned();
         let health_run = run;
-        let run = run.map(|run| {
-            generation
+        let pooled = route.gate.pool().is_some();
+        let run = (run.is_some() || pooled).then(|| {
+            let mut runs = generation
                 .activity
                 .runs
                 .lock()
-                .expect("engine activity mutex")
-                .insert(
+                .expect("engine activity mutex");
+            if pooled {
+                *runs.pooled.entry(session).or_default() += 1;
+            }
+            if let Some(run) = run {
+                runs.by_run.insert(
                     run,
                     RouteStatus {
                         session: (!private).then_some(session),
-                        pooled: route.gate.pool().is_some(),
+                        pooled,
                         admitted: false,
                     },
                 );
+            }
             RunAdmission {
                 run,
+                pooled: pooled.then_some(session),
                 activity: generation.activity.clone(),
             }
         });
@@ -2642,6 +2693,11 @@ impl Managed {
         // Keep the durable intent if termination fails or the daemon exits
         // before the child is reaped. Startup will honor the inhibition.
         self.record_intent(true)?;
+        if force {
+            // A forced stop interrupts the queue too. A probe can also
+            // withdraw production, but its waiting chats must resume.
+            self.routes.windows.interrupt_waiters();
+        }
         let affected = self.routes.revoke();
         if let Some(process) = &mut self.process {
             match permit {
