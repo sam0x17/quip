@@ -469,16 +469,11 @@ pub enum ExecutionSettings {
     ManagedLlamaCpp(ManagedLlamaSettings),
 }
 
-/// Candidate Linux CUDA profile with one inference slot.
-///
-/// The 32,768-token default context passed long-prompt recall on the RTX 4090.
-/// It is a measured lower bound and the automatic context's fallback: a
-/// capacity receipt for this host sets the ceiling of each engine launch.
-/// Measured with the Qwen4 tokenizer, Quip's system prompt and tool definitions
-/// take about 7,300 tokens with the default Lightpanda browser tools (3,200
-/// without them), so the earlier 8,192-token default could not hold an agent
-/// turn. Reasoning tokens count against the output limit, which follows the
-/// launched context unless it is pinned.
+/// Managed Linux CUDA settings. On supported GPUs, multiple chats can
+/// share one model while each reserves its own context window. A matching
+/// capacity receipt sets the automatic ceiling. Otherwise Quip estimates
+/// it from GPU memory and falls back to 32,768 tokens without GPU facts.
+/// Reasoning tokens count against the output limit.
 ///
 /// `context_tokens` and `output_tokens` are pins. Saved settings omit a
 /// capacity the user did not choose, and a missing value follows the shipped

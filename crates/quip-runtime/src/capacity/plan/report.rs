@@ -1485,7 +1485,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         && let Some(fit) = preview.packing(&capacity)
     {
         notes.push(format!(
-            "{} Other GPU use or limited system RAM can reduce the number of concurrent chats.",
+            "{} Other GPU use, limited system RAM or a lower run limit can reduce the number of concurrent chats.",
             fit.estimate_note()
         ));
     }

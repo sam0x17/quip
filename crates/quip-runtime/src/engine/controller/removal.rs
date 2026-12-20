@@ -89,6 +89,9 @@ struct Claims {
 }
 
 pub(super) struct Claim {
+    /// Connect the caller's window wait to this exact assignment, even
+    /// when another request has the same run or no run at all.
+    pub(super) window_wait: Option<u64>,
     waiting: bool,
     claims: Arc<Mutex<BTreeMap<String, Claims>>>,
     id: String,
@@ -124,6 +127,7 @@ impl Removals {
         count.total += 1;
         count.waiting += 1;
         Claim {
+            window_wait: None,
             waiting: true,
             claims: self.claims.clone(),
             id: id.into(),
@@ -517,7 +521,11 @@ mod tests {
 
     fn tracked(state: &std::path::Path) -> EngineRoutes {
         use crate::capacity::health::HealthMonitor;
-        let routes = EngineRoutes::new(generation(false).1, Arc::new(HealthMonitor::new(state)));
+        let routes = EngineRoutes::new(
+            quip_types::EngineBackend::Omlx,
+            generation(false).1,
+            Arc::new(HealthMonitor::new(state)),
+        );
         launch(&routes, 'a');
         routes
     }

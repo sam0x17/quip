@@ -19,6 +19,7 @@ pub(in crate::engine) enum RouterKind {
     },
     SurveyFixture {
         pause_at: Option<usize>,
+        first_text: Option<Arc<tokio::sync::Semaphore>>,
     },
     FailAfterStart(Arc<std::sync::Mutex<Vec<u32>>>),
 }
@@ -126,7 +127,7 @@ fn fixture_files(work: &Path, kind: &RouterKind, card: &str) -> io::Result<()> {
     ) {
         fs::write(work.join("recall-count"), [])?;
     }
-    if let RouterKind::SurveyFixture { pause_at } = kind {
+    if let RouterKind::SurveyFixture { pause_at, .. } = kind {
         fs::write(work.join("recall-count"), [])?;
         if let Some(index) = pause_at {
             fs::write(work.join("card"), card)?;

@@ -1,7 +1,76 @@
 use super::*;
-use crate::engine::llama::{RouterKind, settled_engine_lease};
+use crate::{
+    capacity::probe::{Answer, RECALL_OUTPUT_TOKENS},
+    engine::{
+        linux_managed::paired::survey::Interval,
+        llama::{RouterKind, settled_engine_lease},
+    },
+};
 use quip_tools::native::Cancellation;
 use tokio::time::{Duration, timeout};
+
+fn fixture(pause_at: Option<usize>) -> RouterKind {
+    RouterKind::SurveyFixture {
+        pause_at,
+        first_text: None,
+    }
+}
+
+fn interval(sent: u64, first: u64, last: u64) -> Interval {
+    let counted = ROOT_WINDOW - u64::from(RECALL_OUTPUT_TOKENS);
+    Interval {
+        begin: Duration::from_nanos(sent - 1),
+        sent: Duration::from_nanos(sent),
+        first_text: Duration::from_nanos(first),
+        last_text: Duration::from_nanos(last),
+        end: Duration::from_nanos(sent + 110),
+        answer: Answer {
+            recalled: true,
+            complete: true,
+            prompt_tokens: Some(counted),
+            counted_tokens: counted,
+            output_tokens: Some(u64::from(RECALL_OUTPUT_TOKENS)),
+            first_token: Some(Duration::from_nanos(5)),
+            elapsed: Duration::from_nanos(100),
+        },
+    }
+}
+
+#[test]
+fn overlapping_calls_need_a_positive_common_text_interval() {
+    let early = interval(1, 6, 50);
+    // Thinking starts at 25. Completion metadata arrives well after
+    // the last text. Neither extends the interval of visible output.
+    for first in [51, 50, 49] {
+        let late = interval(20, first, 120);
+        assert!(early.begin.max(late.begin) < early.end.min(late.end));
+        assert_eq!(early.text_overlaps(&late), first == 49);
+        assert_eq!(late.text_overlaps(&early), first == 49);
+    }
+    assert!(!early.text_overlaps(&interval(20, 30, 30)));
+    assert!(!early.text_overlaps(&interval(20, 40, 30)));
+}
+
+#[test]
+fn text_bounds_are_checked_against_the_response_clock() {
+    let peer = interval(1, 6, 101);
+    let mut valid = interval(20, 25, 120);
+    assert!(peer.text_overlaps(&valid));
+    valid.first_text -= Duration::from_nanos(1);
+    assert!(!peer.text_overlaps(&valid));
+    assert!(!peer.text_overlaps(&interval(20, 25, 121)));
+    for fault in 0..5 {
+        let mut row = interval(20, 25, 120);
+        match fault {
+            0 => row.answer.first_token = None,
+            1 => row.answer.first_token = Some(Duration::MAX),
+            2 => row.answer.elapsed = Duration::MAX,
+            3 => row.begin = Duration::from_nanos(21),
+            _ => row.end = Duration::from_nanos(119),
+        }
+        assert!(!peer.text_overlaps(&row), "fault {fault}");
+    }
+}
 
 #[tokio::test]
 async fn first_occupancy_and_concurrent_observations_without_a_candidate() {
@@ -9,13 +78,21 @@ async fn first_occupancy_and_concurrent_observations_without_a_candidate() {
     let (plan, store, _) = setup(root.path(), budgets(99));
     let study = plan.study(&store.load().unwrap().stamp).unwrap();
     let directory = plan.state_dir.join("managed-llama");
+    let seen = Arc::new(tokio::sync::Semaphore::new(0));
     let mut survey = Box::pin(study.survey(
-        RouterKind::SurveyFixture { pause_at: Some(2) },
+        RouterKind::SurveyFixture {
+            pause_at: Some(2),
+            first_text: Some(seen.clone()),
+        },
         Cancellation::default(),
     ));
-    // Neither second answer can finish until both have actually been
-    // received by their separate native routers. Serial requests fail.
     let paused = paused(&directory, &mut survey, 2).await;
+    // A router writing a frame does not mean its client has read it.
+    // Hold both streams until each collector has observed reply text.
+    let _both = timeout(Duration::from_secs(5), seen.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(requests(&directory, "sends"), 4);
     for file in paused {
         std::fs::remove_file(file).unwrap();
@@ -25,6 +102,7 @@ async fn first_occupancy_and_concurrent_observations_without_a_candidate() {
         .unwrap()
         .unwrap();
     assert!(observations.fixture);
+    assert!(observations.resources.is_none());
     assert_eq!(observations.profile.instances, 2);
     assert_ne!(observations.keys[0], observations.keys[1]);
     assert_eq!(observations.free_before_bytes, [24_000 * MIB; 2]);
@@ -41,6 +119,7 @@ async fn first_occupancy_and_concurrent_observations_without_a_candidate() {
     }
     let [a, b] = &observations.together;
     assert!(a.begin.max(b.begin) < a.end.min(b.end));
+    assert!(a.first_text.max(b.first_text) < a.last_text.min(b.last_text));
     for answer in observations.single.iter().chain([&a.answer, &b.answer]) {
         assert!(answer.passed());
         assert!((ROOT_WINDOW - 320..=ROOT_WINDOW - 256).contains(&answer.counted_tokens));
@@ -154,12 +233,7 @@ async fn busy_cold_card_or_cancelled_survey_never_starts_a_router() {
         } else {
             stop.cancel();
         }
-        assert!(
-            study
-                .survey(RouterKind::SurveyFixture { pause_at: None }, stop)
-                .await
-                .is_err()
-        );
+        assert!(study.survey(fixture(None), stop).await.is_err());
         exited(&directory, 0).await;
     }
 }
@@ -193,10 +267,7 @@ async fn abandoned_or_stale_survey_stops_both_workers_without_another_send() {
         let (plan, store, reader) = setup(root.path(), GpuChoice::All);
         let directory = plan.state_dir.join("managed-llama");
         let study = plan.study(&store.load().unwrap().stamp).unwrap();
-        let mut pending = Box::pin(study.survey(
-            RouterKind::SurveyFixture { pause_at: Some(1) },
-            Cancellation::default(),
-        ));
+        let mut pending = Box::pin(study.survey(fixture(Some(1)), Cancellation::default()));
         let pause = paused(&directory, &mut pending, 1).await.pop().unwrap();
         let counts = requests(&directory, "counts");
         assert_eq!(guarded::generations(&directory).len(), 2);
@@ -243,7 +314,7 @@ async fn a_stalled_count_or_stream_can_be_cancelled_without_releasing_the_reply(
         let kind = if counting {
             RouterKind::StallCount
         } else {
-            RouterKind::SurveyFixture { pause_at: Some(2) }
+            fixture(Some(2))
         };
         eprintln!("Survey fixture case (counting={counting}, abandon={abandon})");
         let mut pending = Box::pin(study.survey(kind, stop.clone()));
@@ -384,10 +455,7 @@ async fn a_broken_stream_cancels_its_stalled_peer() {
         let (plan, store, _) = setup(root.path(), GpuChoice::All);
         let directory = plan.state_dir.join("managed-llama");
         let study = plan.study(&store.load().unwrap().stamp).unwrap();
-        let mut pending = Box::pin(study.survey(
-            RouterKind::SurveyFixture { pause_at: Some(2) },
-            Cancellation::default(),
-        ));
+        let mut pending = Box::pin(study.survey(fixture(Some(2)), Cancellation::default()));
         let stalls = paused(&directory, &mut pending, 2).await;
         assert_eq!(requests(&directory, "sends"), 4);
         let failed = stalls
@@ -423,10 +491,7 @@ async fn cancellation_retires_both_workers_but_waits_for_inventory_to_exit() {
     let directory = plan.state_dir.join("managed-llama");
     let study = plan.study(&store.load().unwrap().stamp).unwrap();
     let stop = Cancellation::default();
-    let mut pending = Box::pin(study.survey(
-        RouterKind::SurveyFixture { pause_at: Some(1) },
-        stop.clone(),
-    ));
+    let mut pending = Box::pin(study.survey(fixture(Some(1)), stop.clone()));
     let pause = paused(&directory, &mut pending, 1).await.pop().unwrap();
     let (entered, seen) = oneshot::channel();
     let (resume, release) = oneshot::channel();

@@ -178,12 +178,14 @@ impl ProbeHandle {
 
     /// `quip engine status` during the probe: the engine as it was, without
     /// a process once the probe has stopped it, and the probe.
-    pub fn engine_status(&self) -> EngineStatus {
+    pub fn engine_status(&self, routes: Option<&EngineRoutes>) -> EngineStatus {
         let mut status = self.engine.clone();
         // The probe holds a snapshot from before the drain. Never present
         // those assignments or reservations as live, even while waiting.
         status.assignments.clear();
         status.pool = None;
+        // The cached wait describes a worker before the probe started.
+        status.gpu_wait = None;
         let stopped = self
             .progress
             .borrow()
@@ -195,6 +197,19 @@ impl ProbeHandle {
             status.gpus.clear();
             for budget in &mut status.gpu_budgets {
                 budget.launched_percent = None;
+            }
+        }
+        // Keep new arrivals visible during the probe. Once production
+        // stops, only the live queue can describe their placement.
+        if let Some(routes) = routes {
+            if stopped {
+                status.assignments = routes.windows.queued().1;
+            } else {
+                let fresh = routes.request_snapshot();
+                status.assignments = fresh.assignments;
+                if let Some(activity) = &mut status.activity {
+                    (activity.active_requests, activity.queued_requests) = fresh.counts;
+                }
             }
         }
         status.affected_runs = Vec::new();
@@ -1390,6 +1405,7 @@ fn a_probe_never_reports_reservations_from_before_the_drain() {
         flags: Arc::default(),
         engine: serde_json::from_value(serde_json::json!({
             "backend": "omlx", "inhibited": false, "process_id": 42, "affected_runs": [],
+            "gpu_wait": "previous worker",
             "assignments": [{"run": RunId::new(), "admitted": true, "slot": 0}],
             "pool": {"slots": 2, "limit": 2, "occupied": 1, "queued": 0, "storing": 0, "draining": 0}
         }))
@@ -1400,6 +1416,7 @@ fn a_probe_never_reports_reservations_from_before_the_drain() {
         automatic: false,
     };
     assert!(handle.engine.pool.is_some());
+    assert!(handle.engine.gpu_wait.is_some());
     assert_eq!(handle.engine.assignments.len(), 1);
     for phase in [
         ProbePhase::Pending,
@@ -1407,7 +1424,7 @@ fn a_probe_never_reports_reservations_from_before_the_drain() {
         ProbePhase::Restoring,
     ] {
         updates.send_modify(|progress| progress.phase = Some(phase));
-        let status = handle.engine_status();
+        let status = handle.engine_status(None);
         assert_eq!(status.probe.unwrap().phase, wire_phase(phase));
         assert_eq!(
             status.process_id,
@@ -1415,5 +1432,6 @@ fn a_probe_never_reports_reservations_from_before_the_drain() {
         );
         assert!(status.pool.is_none());
         assert!(status.assignments.is_empty());
+        assert!(status.gpu_wait.is_none());
     }
 }

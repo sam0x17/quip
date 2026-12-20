@@ -1,6 +1,7 @@
 //! Collect first observations in isolation. A result has no authority to
 //! run chats. Fitting, resource limits and simultaneous qualification are
 //! separate from collecting these individual samples.
+mod samples;
 use super::*;
 use crate::capacity::{ProbeDeviceMemory, probe::Answer};
 use llama::{GroupLease, Instrument, RouterKind};
@@ -10,29 +11,87 @@ use tokio::task::spawn_blocking;
 
 pub(in crate::engine) struct Observations {
     pub fixture: bool,
+    pub resources: Option<samples::Resources>,
     pub profile: CapacityProfile,
     pub layout: CapacityPlan,
     pub keys: [String; 2],
     pub free_before_bytes: [u64; 2],
     pub loaded: [ProbeDeviceMemory; 2],
     pub single: [Answer; 2],
-    // Times bracket each call relative to the same client clock.
-    // Client overlap alone does not certify concurrent GPU decode.
+    // Overlapping text delivery is necessary but cannot by itself
+    // certify simultaneous GPU decode.
     pub together: [Interval; 2],
     pub final_reading: [ProbeDeviceMemory; 2],
 }
 
+// All times use one batch clock. Only the durations inside Answer
+// are relative to the collector's own start (sent).
 pub(in crate::engine) struct Interval {
     pub begin: Duration,
+    pub sent: Duration,
+    pub first_text: Duration,
+    pub last_text: Duration,
     pub end: Duration,
     pub answer: Answer,
 }
 
-async fn timed(member: &mut Instrument, start: Instant) -> RuntimeResult<Interval> {
+impl Interval {
+    fn valid_text(&self) -> bool {
+        let Some(token) = self
+            .answer
+            .first_token
+            .and_then(|t| self.sent.checked_add(t))
+        else {
+            return false;
+        };
+        self.begin <= self.sent
+            && token <= self.first_text
+            && self.first_text < self.last_text
+            && self
+                .sent
+                .checked_add(self.answer.elapsed)
+                .is_some_and(|done| self.last_text <= done && done <= self.end)
+    }
+
+    pub(in crate::engine) fn text_overlaps(&self, peer: &Self) -> bool {
+        self.valid_text()
+            && peer.valid_text()
+            && self.first_text.max(peer.first_text) < self.last_text.min(peer.last_text)
+    }
+}
+
+async fn timed(
+    member: &mut Instrument,
+    start: Instant,
+    kind: &RouterKind,
+) -> RuntimeResult<Interval> {
     let begin = start.elapsed();
-    let answer = member.ask().await?;
+    let mut text = None;
+    let answer = member
+        .ask_observed(|sent| {
+            // One clock read per nonempty text event. A single event
+            // has zero width even if the stream stays open afterwards.
+            let at = start.elapsed();
+            let (_, _, last) = text.get_or_insert_with(|| {
+                if let RouterKind::SurveyFixture {
+                    first_text: Some(seen),
+                    ..
+                } = kind
+                {
+                    seen.add_permits(1);
+                }
+                (sent.duration_since(start), at, at)
+            });
+            *last = at;
+        })
+        .await?;
+    let (sent, first_text, last_text) =
+        text.ok_or_else(|| state_error("Missing calibration reply text."))?;
     Ok(Interval {
         begin,
+        sent,
+        first_text,
+        last_text,
         end: start.elapsed(),
         answer,
     })
@@ -230,9 +289,12 @@ impl Survey {
 
     async fn run(self: &Arc<Self>, engines: &mut Vec<LlamaEngine>) -> RuntimeResult<Observations> {
         let owner = self.clone();
-        spawn_blocking(move || {
+        let baseline = spawn_blocking(move || {
             owner.current()?;
-            owner.study.cold().map(|_| ())
+            let cold = owner.study.cold()?;
+            matches!(owner.kind, RouterKind::Installed)
+                .then(|| samples::Baseline::cold(&owner.study, &cold.inventory))
+                .transpose()
         })
         .await
         .map_err(state_error)??;
@@ -272,7 +334,7 @@ impl Survey {
             _ = two.wait_for_exit() => Err(state_error("A calibration router exited.")),
             _ = left.wait() => Err(state_error("A calibration worker exited or its monitor failed.")),
             _ = right.wait() => Err(state_error("A calibration worker exited or its monitor failed.")),
-            result = self.measure(first,second,a,b,pids) => result,
+            result = self.monitored(baseline, pids, self.measure(first,second,a,b,pids)) => result,
         }
     }
     async fn measure(
@@ -282,7 +344,7 @@ impl Survey {
         a: u64,
         b: u64,
         pids: [u32; 2],
-    ) -> RuntimeResult<Observations> {
+    ) -> RuntimeResult<(Instant, Observations)> {
         let loaded = self.memory(&mut first, &mut second).await?;
         self.check(pids).await?;
         first.size(0).await?;
@@ -298,20 +360,30 @@ impl Survey {
         second.size(3).await?;
         self.check(pids).await?;
         let start = Instant::now();
-        let (left, right) = tokio::try_join!(timed(&mut first, start), timed(&mut second, start))?;
-        let together = [left, right];
+        let (left, right) = tokio::try_join!(
+            timed(&mut first, start, &self.kind),
+            timed(&mut second, start, &self.kind)
+        )?;
         let final_reading = self.memory(&mut first, &mut second).await?;
         self.check(pids).await?;
-        Ok(Observations {
-            fixture: !matches!(self.kind, RouterKind::Installed),
-            profile: self.study.profile.clone(),
-            layout: self.study.layout.clone(),
-            keys: self.study.keys.clone(),
-            free_before_bytes: [a, b],
-            loaded,
-            single,
-            together,
-            final_reading,
-        })
+        if !left.text_overlaps(&right) {
+            return Err(state_error("No overlap in the observed calibration text."));
+        }
+        let together = [left, right];
+        Ok((
+            start,
+            Observations {
+                resources: None,
+                fixture: !matches!(self.kind, RouterKind::Installed),
+                profile: self.study.profile.clone(),
+                layout: self.study.layout.clone(),
+                keys: self.study.keys.clone(),
+                free_before_bytes: [a, b],
+                loaded,
+                single,
+                together,
+                final_reading,
+            },
+        ))
     }
 }

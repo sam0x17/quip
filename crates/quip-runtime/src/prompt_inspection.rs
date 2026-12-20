@@ -207,7 +207,7 @@ impl Inspector {
         } else {
             (
                 self.projected(journal, &session, blobs).await?,
-                "Current saved projection",
+                "Reconstructed from this chat with the current build",
             )
         };
         let mut result = PromptInspection {
@@ -244,8 +244,9 @@ impl Inspector {
         Ok(result)
     }
 
-    /// After a restart or cache eviction, show what the journal actually
-    /// holds. It cannot prove the original tokenizer or its template flags.
+    /// After a restart or cache eviction, apply this build's request
+    /// defaults to the saved journal. The original request and tokenizer
+    /// settings are no longer available.
     async fn projected(
         &self,
         journal: &JournalHandle,

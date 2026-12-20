@@ -922,7 +922,7 @@ fn quips_own_loaded_worker_counts_as_free_gpu_memory() {
         [
             "Quip's own llama.cpp worker uses 19,025 MiB of GPU memory. A probe stops it before \
           measuring, so the prediction counts that memory as free.",
-            "Estimated fit: 1 × 128K. Other GPU use or limited system RAM can \
+            "Estimated fit: 1 × 128K. Other GPU use, limited system RAM or a lower run limit can \
              reduce the number of concurrent chats."
         ]
     );
@@ -1958,7 +1958,7 @@ fn ordinary_chat_estimates_follow_gpu_caps_and_the_effective_window() {
             (1, 1)
         );
         let note = format!(
-            "Estimated fit: {mix}. Other GPU use or limited system RAM can reduce the number of concurrent chats."
+            "Estimated fit: {mix}. Other GPU use, limited system RAM or a lower run limit can reduce the number of concurrent chats."
         );
         let text = plan.render();
         assert_eq!(text.matches("Estimated fit:").count(), 1, "{text}");
@@ -2353,7 +2353,7 @@ fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
         [
             "Quip's own llama.cpp worker uses 40,000 MiB of GPU memory. A probe stops it before \
           measuring, so the prediction counts that memory as free.",
-            "Estimated fit: 2 × 256K + 1 × 128K or 5 × 128K. Other GPU use or limited system RAM can \
+            "Estimated fit: 2 × 256K + 1 × 128K or 5 × 128K. Other GPU use, limited system RAM or a lower run limit can \
              reduce the number of concurrent chats."
         ]
     );

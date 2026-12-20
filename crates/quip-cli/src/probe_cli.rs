@@ -539,8 +539,8 @@ pub(crate) fn instances_decision(paths: &RuntimePaths) -> Result<InstancesDecisi
         quip_runtime::ExecutionSettings::ManagedLlamaCpp(_)
     ) {
         return Ok(InstancesDecision {
-            message: "Instances: 1. On qualified GPUs with full offload, chats can share this model copy. Available memory and each \
-                      chat's context window determine how many can run at once. See /model → GPU \
+            message: "Instances: 1. On qualified GPUs with full offload, chats can share this model copy. Available memory, context \
+                      windows and the active run limit determine how many can run at once. See /model → GPU \
                       Allocation for an estimate."
                 .into(),
             probe: false,

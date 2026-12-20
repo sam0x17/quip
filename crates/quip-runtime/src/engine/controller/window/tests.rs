@@ -237,13 +237,17 @@ impl Fixture {
     }
 
     fn request(&self, full: bool) -> tokio::task::JoinHandle<Routing> {
+        self.request_run(full, None)
+    }
+
+    fn request_run(&self, full: bool, run: Option<RunId>) -> tokio::task::JoinHandle<Routing> {
         let routes = self.routes.clone();
         let model = self.model.clone();
         tokio::spawn(async move {
             routes
                 .routing(
                     SessionId::new(),
-                    None,
+                    run,
                     false,
                     &model,
                     full.then_some(FULL_CONTEXT_TOKENS),
@@ -640,7 +644,8 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
     let routes = fixture.routes.clone();
     let full = fixture.request(true);
     bounded(routes.wanted()).await;
-    let normal = fixture.request(false);
+    let run = RunId::new();
+    let normal = fixture.request_run(false, Some(run));
     bounded(async {
         while routes.requested_activity().0 != (0, 2) {
             tokio::task::yield_now().await;
@@ -661,6 +666,18 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
             .await;
             assert!(routes.windows.switching.load(Ordering::Acquire));
             assert!(routes.switching_gpu_status().is_none());
+            let monitor = routes.switching_monitor_status().unwrap();
+            assert_eq!(monitor.backend, EngineBackend::LlamaCpp);
+            assert!(monitor.next_gpus.is_none() && monitor.gpus.is_empty());
+            assert!(monitor.process_id.is_none() && monitor.pool.is_none());
+            assert_eq!(
+                monitor.assignments,
+                [EngineAssignment {
+                    run,
+                    admitted: false,
+                    slot: None
+                }]
+            );
             let error = crate::server::hold_engine_stop(false, Some(&routes), None).unwrap_err();
             assert_eq!(error.code, ErrorCode::Busy);
             assert!(!routes.swap_stop_requested());
@@ -792,15 +809,26 @@ async fn a_stop_during_a_gpu_launch_or_rollback_never_publishes_the_router() {
             } else {
                 hold
             };
+            let run = RunId::new();
             let queue = routes.clone();
             let waiting = tokio::spawn(async move {
                 queue
-                    .routing(SessionId::new(), None, false, &model, None)
+                    .routing(SessionId::new(), Some(run), false, &model, None)
                     .await
             });
             while routes.windows.waiters() == 0 {
                 tokio::task::yield_now().await;
             }
+            let switching = routes.switching_gpu_status().unwrap();
+            assert!(switching.gpus.is_empty() && switching.process_id.is_none());
+            assert_eq!(
+                switching.assignments,
+                [EngineAssignment {
+                    run,
+                    admitted: false,
+                    slot: None
+                }]
+            );
             if prepare {
                 assert!(transitions::preempt(None, Some(&routes), ProbeStop::Daemon).is_some());
             } else {
@@ -2284,7 +2312,8 @@ async fn a_cancelled_window_cannot_hand_its_stop_check_to_a_later_chat() {
 async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn() {
     let mut fixture = Fixture::start().await;
     let routes = fixture.routes.clone();
-    let waiting = fixture.request(true);
+    let run = RunId::new();
+    let waiting = fixture.request_run(true, Some(run));
     bounded(routes.wanted()).await;
     routes.set_owners(2);
     let hold = routes.transition.lock().await;
@@ -2295,7 +2324,7 @@ async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn
         start: CapacityStart::Idle,
         ..Default::default()
     };
-    let Ok((_handle, transition)) = fixture
+    let Ok((handle, transition)) = fixture
         .controller
         .begin_probe(&fixture.paths, request)
         .await
@@ -2306,9 +2335,20 @@ async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn
         while !routes.dispatch_closed() {
             tokio::task::yield_now().await;
         }
+        let queue = handle.engine_status(Some(&routes));
+        assert_eq!(
+            queue.assignments,
+            [EngineAssignment {
+                run,
+                admitted: false,
+                slot: None
+            }]
+        );
+        assert!(queue.pool.is_none());
         // Only the chat that prompted the probe to yield goes away.
         waiting.abort();
         assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+        assert!(handle.engine_status(Some(&routes)).assignments.is_empty());
         routes.set_owners(1);
         assert!(!routes.drain_ready());
         drop(hold);
@@ -2320,5 +2360,106 @@ async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn
     assert!(script.trigger().is_none());
     assert!(!routes.dispatch_closed());
     routes.set_owners(0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_window_wait_is_visible_until_route_or_cancellation_without_private_run_ids() {
+    let fixture = Fixture::start().await;
+    let routes = fixture.routes.clone();
+    let hold = routes.windows.enter().await;
+    let visible = RunId::new();
+    let request =
+        |id, private| Box::pin(routes.routing(SessionId::new(), id, private, &fixture.model, None));
+    let mut first = request(Some(visible), false);
+    let mut second = request(Some(visible), false);
+    let mut hidden = request(Some(RunId::new()), true);
+    let mut anonymous = request(None, false);
+    for pending in [&mut first, &mut second, &mut hidden, &mut anonymous] {
+        tokio::select! {
+            biased;
+            _ = pending.as_mut() => panic!("passed the held window permit"),
+            () = std::future::ready(()) => {}
+        }
+    }
+    let queued = EngineAssignment {
+        run: visible,
+        admitted: false,
+        slot: None,
+    };
+    let (counts, assignments) = routes.requested_activity();
+    assert_eq!(counts, (0, 4));
+    assert_eq!(assignments, [queued]);
+    drop(first);
+    drop(anonymous);
+    assert_eq!(routes.requested_activity(), ((0, 2), vec![queued]));
+    drop(second);
+    assert_eq!(routes.requested_activity(), ((0, 1), vec![]));
+    drop(hidden);
+    assert_eq!(routes.requested_activity(), ((0, 0), vec![]));
+
+    // The assignment replaces the wait record without a second display row.
+    let mut next = request(Some(visible), false);
+    tokio::select! {
+        biased;
+        _ = next.as_mut() => panic!("passed the held window permit"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(routes.requested_activity().1, [queued]);
+    drop(hold);
+    let Routing::Ready(route) = bounded(next).await else {
+        panic!("route refused")
+    };
+    assert_eq!(routes.windows.waiters(), 0);
+    assert_eq!(routes.requested_activity().1, [queued]);
+    let mut claim = routes.removals.claim(&fixture.model);
+    let duplicate = routes.windows.waiting(Some(visible), &mut claim);
+    assert_eq!(routes.requested_activity(), ((0, 2), vec![queued]));
+    drop(duplicate);
+    drop(claim);
+    drop(route);
+    assert_eq!(routes.requested_activity(), ((0, 0), vec![]));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_window_counts_once_before_the_caller_collects_its_route() {
+    let mut fixture = Fixture::start().await;
+    let routes = fixture.routes.clone();
+    let model = fixture.model.clone();
+    let run = RunId::new();
+    let mut request = Box::pin(routes.routing(
+        SessionId::new(),
+        Some(run),
+        false,
+        &model,
+        Some(FULL_CONTEXT_TOKENS),
+    ));
+    tokio::select! {
+        biased;
+        _ = request.as_mut() => panic!("expected a window switch"),
+        () = bounded(routes.wanted()) => {}
+    }
+    let queued = EngineAssignment {
+        run,
+        admitted: false,
+        slot: None,
+    };
+    assert_eq!(routes.requested_activity(), ((0, 1), vec![queued]));
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::WindowChanged
+    ));
+    // The caller has not polled the receiver. Its scheduling guard is
+    // still alive, but the generation already owns this request.
+    assert_eq!(routes.windows.waiters(), 1);
+    assert_eq!(routes.requested_activity(), ((0, 1), vec![queued]));
+    let Routing::Ready(route) = bounded(request).await else {
+        panic!("expected the new route")
+    };
+    assert_eq!(routes.windows.waiters(), 0);
+    assert_eq!(routes.requested_activity(), ((0, 1), vec![queued]));
+    drop(route);
+    fixture.swap().await.unwrap();
     fixture.stop().await;
 }

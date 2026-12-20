@@ -41,6 +41,11 @@ journal format or the library APIs.
 - Agents can check their model's child windows and request queue with
   `agent_list` and `capacity=true`. Full-window spawns show the size the
   child received.
+- Quip stops sending token counts to a managed GPU worker when the chat
+  loses its slot or the worker is replaced.
+- `quip status` shows a chat as queued while it waits for a model route.
+  On wider terminals, shared pools also show how many tokens are still
+  unreserved. A free slot may have too little room for another chat.
 - On managed Linux GPUs, chats can share a model and reserve different
   context windows. Use **GPU Allocation** in `/model` to adjust each
   card's VRAM limit and preview how many 256K and 128K chats fit.

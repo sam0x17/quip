@@ -734,7 +734,7 @@ async fn serve_inner(
                             continue;
                         }
                         let reply = match &control.request {
-                            EngineRequest::Monitor | EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
+                            EngineRequest::Monitor | EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status(engine_routes.as_deref()))),
                             EngineRequest::Capacity(CapacityCommand::Status) => {
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
@@ -760,7 +760,11 @@ async fn serve_inner(
                     }
                     if engine_change.is_some() {
                         let reply = match control.request {
-                            EngineRequest::Monitor | EngineRequest::Engine(EngineCommand::Status) => engine_routes
+                            EngineRequest::Monitor => engine_routes
+                                .as_deref()
+                                .and_then(EngineRoutes::switching_monitor_status)
+                                .map(ServerResult::Engine),
+                            EngineRequest::Engine(EngineCommand::Status) => engine_routes
                                 .as_deref()
                                 .and_then(EngineRoutes::switching_gpu_status)
                                 .map(ServerResult::Engine),

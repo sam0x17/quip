@@ -4,6 +4,11 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The dashboard shows queued chats before a worker or slot is assigned.
+Each public run appears once across a route change. Private requests
+contribute only to aggregate counts. The shared pool shows its unreserved
+token budget when that fits beside the reservation total.
+
 When the effective tool list is empty, Quip’s built-in prompt asks for a
 direct answer and warns against inventing tool results. The prompt follows
 the tools available on each request, including changes in a resumed chat.
@@ -15,7 +20,15 @@ On Linux, `quip probe --instances-only` and `/probe instances` count model
 copies. The ordinary probe measures one request at a time. On qualified
 GPUs with full offload, `quip probe --plan` also estimates how many normal
 chats fit at 256K and 128K. It honors the per-card limits and the effective
-chat window. Free memory at launch can reduce the number of active chats.
+chat window. Other GPU users, available RAM and the active run limit
+can reduce the number of concurrent chats.
+
+Checked llama.cpp routes verify the worker before sending a token count.
+A count cannot use a released slot or take the next prepared completion.
+In the isolated two-worker study, each card must honor a configured
+128K chat window. The sampler checks worker memory and both cards’ activity
+during overlapping text delivery. This study does not enable a second
+production model instance.
 
 In an isolated two-card run a shared worker reserved two 256K windows and one 128K
 window. A fourth request queued and could be cancelled without disturbing

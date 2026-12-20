@@ -235,13 +235,7 @@ async fn load_projected(
         after,
     };
     match journal.read_context_pages(request).await? {
-        ContextRead::Complete(pages) => {
-            let mut loaded = project_pages(pages, previous)?;
-            // Do this after both a fresh projection and each incremental
-            // update. Replay and import comparisons need the literal text.
-            loaded.projection.system.use_request_defaults();
-            Ok(loaded)
-        }
+        ContextRead::Complete(pages) => project_pages(pages, previous),
         ContextRead::TextLimit => Err(ExecutorError::Invariant(
             "active context exceeds the projection memory bound".into(),
         )),
@@ -311,6 +305,9 @@ fn project_pages(
     let importing = ProjectionBuilder::from_selected(nodes)
         .extend_projection(&mut projection, importing)
         .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+    // Both fresh and incremental request loads use the effective prompt.
+    // Replay and import comparisons still project the literal history.
+    projection.system.use_request_defaults();
     Ok(LoadedContext {
         branch: pages.cursor.branch().clone(),
         projection,

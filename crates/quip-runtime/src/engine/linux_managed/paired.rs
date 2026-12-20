@@ -96,7 +96,6 @@ impl ManagedLlamaPlan {
             || self.managed.model != MODEL
             || self.tier != GgufTier::setup(self.catalog)
             || self.tier.id != "Q3_K_M"
-            || self.managed.context_tokens.is_some()
             || self.managed.output_tokens.is_some()
             || self.managed.max_active_runs < 2
             || self.managed.allow_unqualified_gpu
@@ -105,8 +104,24 @@ impl ManagedLlamaPlan {
             || !matches!(&self.settings.execution, ExecutionSettings::ManagedLlamaCpp(m) if m == &self.managed)
         {
             return Err(state_error(
-                "This study requires automatic managed Q3 settings.",
+                "This study requires compatible managed Q3 settings.",
             ));
+        }
+        // A saved context is per chat. The ordinary single-router
+        // selection still has one pin. These workers each serve one
+        // chat, so each must meet that same exact window independently.
+        let mut pins = self.settings.capacity_plan();
+        if self.managed.context_tokens.is_some() {
+            let CapacityPins::Plan(plan) = &mut pins else {
+                return Err(state_error("Expected a Linux capacity plan."));
+            };
+            let [pin] = &plan.copies[..] else {
+                return Err(state_error("Expected one configured Linux window."));
+            };
+            if pin.pool_tokens != Some(ROOT_WINDOW) {
+                return Err(state_error("The pair requires 128K per chat."));
+            }
+            plan.copies.push(pin.clone());
         }
         ReceiptGuard::before_launch(&self.state_dir)?;
         let lease = self.lease_store()?;
@@ -205,7 +220,7 @@ impl ManagedLlamaPlan {
             weights,
             host,
             cards,
-            pins: CapacityPins::default(),
+            pins,
             output,
             profile,
             keys,

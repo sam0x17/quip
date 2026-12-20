@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::engine::linux_managed::LaunchedGpus;
-use std::sync::atomic::AtomicU64;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 struct Request {
@@ -23,7 +23,7 @@ pub(super) struct Windows {
     /// Serialize route selection, never ordinary inference. A request
     /// awaiting a different profile stays at the head while it drains.
     order: Arc<Semaphore>,
-    waiters: AtomicU64,
+    waiters: Mutex<Waiters>,
     pub(super) switching: AtomicBool,
     pub(super) stale: AtomicBool,
     /// Only the semaphore head can enter normally. An older unsent
@@ -43,7 +43,7 @@ impl Default for Windows {
     fn default() -> Self {
         Self {
             order: Arc::new(Semaphore::new(1)),
-            waiters: AtomicU64::new(0),
+            waiters: Mutex::default(),
             switching: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -57,22 +57,75 @@ impl Default for Windows {
     }
 }
 
-struct Waiting<'a>(&'a AtomicU64);
+// Scheduling counts a caller until its routing future returns. Status
+// counts it here only until the generation takes over, which may happen
+// before the caller polls its reply channel. Never store private run IDs.
+#[derive(Default)]
+struct Waiters {
+    callers: u64,
+    next: u64,
+    pending: BTreeMap<u64, Option<RunId>>,
+}
+
+pub(super) struct Waiting<'a> {
+    waiters: &'a Mutex<Waiters>,
+    id: u64,
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut waiters = self.waiters.lock().expect("window waiters");
+        waiters.callers -= 1;
+        waiters.pending.remove(&self.id);
     }
 }
 
 impl Windows {
     pub(super) fn waiters(&self) -> u64 {
-        self.waiters.load(Ordering::Relaxed)
+        self.waiters.lock().expect("window waiters").callers
     }
 
-    pub(super) fn waiting(&self) -> impl Drop + '_ {
-        self.waiters.fetch_add(1, Ordering::Relaxed);
-        Waiting(&self.waiters)
+    pub(super) fn waiting<'a>(
+        &'a self,
+        run: Option<RunId>,
+        claim: &mut removal::Claim,
+    ) -> Waiting<'a> {
+        let mut waiters = self.waiters.lock().expect("window waiters");
+        waiters.next += 1;
+        let id = waiters.next;
+        waiters.callers += 1;
+        waiters.pending.insert(id, run);
+        claim.window_wait = Some(id);
+        Waiting {
+            waiters: &self.waiters,
+            id,
+        }
+    }
+
+    pub(super) fn routed(&self, claim: &removal::Claim) {
+        if let Some(id) = claim.window_wait {
+            self.waiters
+                .lock()
+                .expect("window waiters")
+                .pending
+                .remove(&id);
+        }
+    }
+
+    pub(super) fn queued(&self) -> (u64, Vec<EngineAssignment>) {
+        let waiters = self.waiters.lock().expect("window waiters");
+        let total = waiters.pending.len() as u64;
+        let runs: BTreeSet<_> = waiters.pending.values().flatten().copied().collect();
+        drop(waiters);
+        let visible = runs
+            .into_iter()
+            .map(|run| EngineAssignment {
+                run,
+                admitted: false,
+                slot: None,
+            })
+            .collect();
+        (total, visible)
     }
 
     pub(super) async fn enter(&self) -> (OwnedSemaphorePermit, quip_agent::executor::QueuePlace) {

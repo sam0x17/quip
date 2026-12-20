@@ -348,7 +348,10 @@ async fn inspect_prompt_counts_only_the_actual_system_message_and_its_advertised
     else {
         panic!("expected saved prompt");
     };
-    assert_eq!(saved.source, "Current saved projection");
+    assert_eq!(
+        saved.source,
+        "Reconstructed from this chat with the current build"
+    );
     assert!(saved.prompt.contains("inspect this"));
     assert_eq!(saved.skills, ["one", "two"]);
     assert_eq!(saved.tokens, None);

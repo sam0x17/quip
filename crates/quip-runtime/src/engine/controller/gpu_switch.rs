@@ -630,10 +630,28 @@ impl EngineRoutes {
         if !self.swapping.load(Ordering::Acquire) {
             return None;
         }
-        let state = self.gpus.state();
-        let destination = state.switching.as_ref()?;
-        Some(EngineStatus {
-            backend: EngineBackend::LlamaCpp,
+        let destination = self.gpus.state().switching.clone()?;
+        Some(self.transition_status(Some(NextGpus {
+            gpus: destination,
+            waiting_for: NextGpus::SWITCHING.into(),
+            blocked: None,
+        })))
+    }
+
+    /// Context changes can stop and start a worker on the same cards.
+    /// Only the monitor can use this queue-only view without a destination.
+    pub(crate) fn switching_monitor_status(&self) -> Option<EngineStatus> {
+        self.switching_gpu_status().or_else(|| {
+            self.windows
+                .switching
+                .load(Ordering::Acquire)
+                .then(|| self.transition_status(None))
+        })
+    }
+
+    fn transition_status(&self, next_gpus: Option<NextGpus>) -> EngineStatus {
+        EngineStatus {
+            backend: self.backend,
             inhibited: false,
             process_id: None,
             activity: None,
@@ -641,16 +659,12 @@ impl EngineRoutes {
             gpu_wait: None,
             probe: None,
             gpus: Vec::new(),
-            next_gpus: Some(NextGpus {
-                gpus: destination.clone(),
-                waiting_for: NextGpus::SWITCHING.into(),
-                blocked: None,
-            }),
+            next_gpus,
             gpu_switch_error: None,
             gpu_budgets: Vec::new(),
-            assignments: Vec::new(),
+            assignments: self.windows.queued().1,
             pool: None,
-        })
+        }
     }
 
     pub(super) fn gpu_check(&self) -> Option<SwapCheck> {

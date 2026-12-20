@@ -5,7 +5,7 @@ use crate::capacity::{
     ProbeDeviceMemory,
     probe::{
         Answer, Calibration, Markers, OracleError, RECALL_OUTPUT_TOKENS, RecallPrompt, RecallSpec,
-        collect,
+        collect_observed,
     },
 };
 use crate::engine::state_error;
@@ -198,6 +198,13 @@ impl Instrument {
     }
 
     pub(in crate::engine) async fn ask(&mut self) -> crate::Result<Answer> {
+        self.ask_observed(|_| {}).await
+    }
+
+    pub(in crate::engine) async fn ask_observed(
+        &mut self,
+        text_delta: impl FnMut(std::time::Instant),
+    ) -> crate::Result<Answer> {
         let prompt = self
             .pending
             .take()
@@ -205,7 +212,7 @@ impl Instrument {
         let pool = self.route.pool().unwrap();
         pool.begin(prompt.counted_tokens(), u64::from(RECALL_OUTPUT_TOKENS))
             .map_err(state_error)?;
-        let mut result = collect(&self.provider, &prompt).await;
+        let mut result = collect_observed(&self.provider, &prompt, text_delta).await;
         pool.end(result.as_mut().err());
         let answer = result.map_err(OracleError::from).map_err(state_error)?;
         if !answer.passed()

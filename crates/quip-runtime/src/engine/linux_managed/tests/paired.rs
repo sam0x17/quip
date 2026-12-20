@@ -480,3 +480,41 @@ fn automatic_study_never_replaces_an_explicit_setting() {
         assert!(plan.study(&current.stamp).is_err(), "change {change}");
     }
 }
+
+#[test]
+fn exact_128k_setting_constrains_each_independent_worker_without_rewriting_settings() {
+    use crate::capacity::elastic::CapacityPins;
+    let root = tempfile::tempdir().unwrap();
+    let (mut plan, store, _) = setup(root.path(), GpuChoice::All);
+    let old = store.load().unwrap();
+    let mut settings = old.settings;
+    let ExecutionSettings::ManagedLlamaCpp(m) = &mut settings.execution else {
+        unreachable!()
+    };
+    m.context_tokens = Some(ROOT_WINDOW as u32);
+    plan.managed = m.clone();
+    let current = store.update(&old.stamp, settings).unwrap();
+    plan.settings = current.settings;
+    let study = plan.study(&current.stamp).unwrap();
+    let (fit, data) = sample(&study);
+    let two = RootDemand::new(2).at_least(ROOT_WINDOW);
+    let (configs, checked) = study.replay(fit.clone(), &data, two).unwrap();
+    let CapacityPins::Plan(pinned) = checked.selection().pins else {
+        unreachable!()
+    };
+    assert_eq!(pinned.copies.len(), 2);
+    for (config, pin) in configs.iter().zip(&pinned.copies) {
+        assert_eq!(pin.pool_tokens, Some(ROOT_WINDOW));
+        assert_eq!(u64::from(config.context_tokens), ROOT_WINDOW);
+    }
+    assert!(
+        study
+            .replay(fit, &data, two.at_least(2 * ROOT_WINDOW))
+            .is_err()
+    );
+    assert_eq!(store.load().unwrap().stamp, current.stamp);
+    let CapacityPins::Plan(ordinary) = plan.settings.capacity_plan() else {
+        unreachable!()
+    };
+    assert_eq!(ordinary.copies, pinned.copies[..1]);
+}

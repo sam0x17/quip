@@ -150,17 +150,30 @@ impl FixedPool {
             state: Arc::default(),
         });
         let state = Arc::downgrade(&gate.state);
-        let provider = provider.with_llama_slot_dispatch(move || {
-            let state = state.upgrade().ok_or_else(expired)?;
-            let mut guard = state.lock().expect("fixed slot lease");
-            guard
-                .dispatch
-                .as_mut()
-                .and_then(|dispatch| dispatch.pending.take())
-                .ok_or_else(expired)
-        });
-        // The token counter skips the slot callback. All managed
-        // independent sends need the same live grant, including counts.
+        let route = Arc::downgrade(&gate);
+        let provider = provider.with_checked_llama_slot_dispatch(
+            move || {
+                let state = state.upgrade().ok_or_else(expired)?;
+                let mut guard = state.lock().expect("fixed slot lease");
+                guard
+                    .dispatch
+                    .as_mut()
+                    .and_then(|dispatch| dispatch.pending.take())
+                    .ok_or_else(expired)
+            },
+            move || {
+                let route = route.upgrade().ok_or_else(expired_grant)?;
+                let state = route.state.lock().expect("fixed slot lease");
+                let dispatch = state.dispatch.as_ref().ok_or_else(expired_grant)?;
+                if route.live(&state, dispatch) {
+                    Ok(())
+                } else {
+                    Err(expired_grant())
+                }
+            },
+        );
+        // Independent workers also require the live listener and approval
+        // checks on every send, including tokenizer requests.
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let provider = if gate.assigned.is_some() && self.0.loader.independent_gpu.get().is_some() {
             gate.protect(provider)
@@ -171,29 +184,34 @@ impl FixedPool {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn expired_grant() -> ModelError {
+    ModelError::new(ErrorKind::Cancelled, "The worker assignment expired.")
+}
+
 impl Route {
+    fn live(&self, state: &State, dispatch: &Dispatch) -> bool {
+        let gate = &self.worker.0;
+        state.lease.is_some()
+            && gate.accepting.load(Ordering::Acquire)
+            && !gate.slots.closed()
+            && gate.slots.current().as_ref().is_some_and(|binding| {
+                Arc::ptr_eq(binding, &dispatch.worker.binding)
+                    && binding.ledger.admission_status().0
+            })
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     fn protect(self: &Arc<Self>, provider: OpenAiProvider) -> OpenAiProvider {
         let route = Arc::downgrade(self);
         provider.with_llama_dispatch_guard(
             move || {
-                let cancelled =
-                    || ModelError::new(ErrorKind::Cancelled, "The worker assignment expired.");
-                let route = route.upgrade().ok_or_else(cancelled)?;
+                let route = route.upgrade().ok_or_else(expired_grant)?;
                 let gate = &route.worker.0;
                 route.worker.check_listener();
                 let approved = gate.loader.check_approval().is_ok();
                 let state = route.state.lock().expect("fixed slot lease");
-                let dispatch = state.dispatch.as_ref().ok_or_else(cancelled)?;
-                if approved
-                    && state.lease.is_some()
-                    && gate.accepting.load(Ordering::Acquire)
-                    && !gate.slots.closed()
-                    && gate.slots.current().as_ref().is_some_and(|binding| {
-                        Arc::ptr_eq(binding, &dispatch.worker.binding)
-                            && binding.ledger.admission_status().0
-                    })
-                {
+                let dispatch = state.dispatch.as_ref().ok_or_else(expired_grant)?;
+                if approved && route.live(&state, dispatch) {
                     return Ok(());
                 }
                 // A provider guard refusal precedes the slot's own
@@ -207,7 +225,7 @@ impl Route {
                 {
                     dispatch.refused.store(true, Ordering::Release);
                 }
-                Err(cancelled())
+                Err(expired_grant())
             },
             std::future::pending,
         )

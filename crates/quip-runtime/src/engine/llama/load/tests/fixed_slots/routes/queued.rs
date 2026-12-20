@@ -624,3 +624,51 @@ async fn changed_pressure_cancels_the_idle_redirect_before_the_next_provider_pol
         assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["123456789"]);
     }
 }
+
+#[tokio::test]
+async fn tokenizer_requires_a_live_route_without_taking_its_next_completion() {
+    for harness in [loaded().await, shared().await] {
+        let gate = Arc::new(harness.gate);
+        let routes = controller(&gate, &harness.fake);
+        let first = route(&routes).await;
+        let retained = first.provider.clone();
+        let hits = || harness.fake.with(|s| s.tokenizer_requests);
+        let refused = async |provider: &quip_models::ModelProvider| {
+            let before = hits();
+            let error = provider.count_tokens(&chat(A)).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Cancelled, "{error}");
+            assert_eq!(hits(), before);
+        };
+        refused(&retained).await;
+        let lease = admit(&first).await;
+        pool(&first).begin_count();
+        let count = retained.count_tokens(&chat(A)).await.unwrap();
+        pool(&first).end_count(None);
+        assert!(count.input_tokens > 0);
+        summary(&first).await;
+        pool(&first).begin(128, 64).unwrap();
+        // A tokenizer check cannot consume the prepared completion.
+        assert_eq!(retained.count_tokens(&chat(A)).await.unwrap(), count);
+        assert!(
+            retained
+                .complete(chat(C))
+                .await
+                .unwrap()
+                .text
+                .contains("222222222")
+        );
+        pool(&first).end(None);
+        assert_eq!(hits(), 2);
+        drop(lease);
+        refused(&retained).await;
+        let second = route(&routes).await;
+        let _lease = admit(&second).await;
+        refused(&retained).await;
+        drop(first);
+        refused(&retained).await;
+        assert!(second.provider.count_tokens(&chat(B)).await.is_ok());
+        gate.slots.close();
+        refused(&second.provider).await;
+        assert_eq!(hits(), 3);
+    }
+}

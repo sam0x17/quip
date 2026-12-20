@@ -174,7 +174,8 @@ pub struct EngineStatus {
     /// daemons and when no card identity is available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_budgets: Vec<GpuBudget>,
-    /// Managed requests in this generation, excluding private sessions.
+    /// Managed requests, including those waiting for a route. Private
+    /// sessions are only included in aggregate activity counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<EngineAssignment>,
     /// The current worker's checked reservation pool, when available.

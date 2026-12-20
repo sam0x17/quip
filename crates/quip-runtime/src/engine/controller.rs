@@ -238,6 +238,7 @@ impl EnginePlan {
 }
 
 pub(crate) struct EngineRoutes {
+    backend: EngineBackend,
     current: Mutex<Option<Generation>>,
     windows: window::Windows,
     gpus: Arc<gpu_switch::GpuSwitch>,
@@ -717,8 +718,13 @@ struct RequestSnapshot {
 }
 
 impl EngineRoutes {
-    fn new(capacity: Arc<GenerationCapacity>, health: Arc<HealthMonitor>) -> Self {
+    fn new(
+        backend: EngineBackend,
+        capacity: Arc<GenerationCapacity>,
+        health: Arc<HealthMonitor>,
+    ) -> Self {
         Self {
+            backend,
             current: Mutex::default(),
             windows: window::Windows::default(),
             gpus: Arc::default(),
@@ -1405,10 +1411,11 @@ impl EngineRoutes {
     /// affinity. Release the activity lock before inspecting any ledger.
     fn request_snapshot(&self) -> RequestSnapshot {
         let current = self.current.lock().expect("engine routes mutex");
-        let waiting = self.windows.waiters();
+        let (waiting, mut pending) = self.windows.queued();
         let Some(generation) = current.as_ref() else {
             return RequestSnapshot {
                 counts: (0, waiting),
+                assignments: pending,
                 ..Default::default()
             };
         };
@@ -1420,6 +1427,9 @@ impl EngineRoutes {
             .clone();
         let mut slots = crate::engine::pool::SlotSnapshot::default();
         let (active, queued) = generation.inference.snapshot(&mut slots);
+        // A run can have more than one request. Prefer its routed row
+        // and apply the generation's privacy checks.
+        pending.retain(|row| !runs.contains_key(&row.run));
         let assignments = runs
             .into_iter()
             .filter_map(|(run, row)| {
@@ -1444,6 +1454,7 @@ impl EngineRoutes {
                     slot,
                 })
             })
+            .chain(pending)
             .collect();
         RequestSnapshot {
             counts: (active, queued.saturating_add(waiting)),
@@ -1537,10 +1548,12 @@ impl EngineRoutes {
     ) -> Routing {
         // Hold the claim across both queues and the whole assignment,
         // including a handoff to the dedicated 1M worker.
-        let claim = self.removals.claim(model);
+        let mut claim = self.removals.claim(model);
+        let _queued = self
+            .windows
+            .waiting(if private { None } else { run }, &mut claim);
         // Count inventory waiters until they leave or are cancelled.
         let mut waiter = None;
-        let _queued = self.windows.waiting();
         let (turn, transition) = loop {
             let priority = self.gpus.ticket((session, run));
             let ticket = if priority.is_none() {
@@ -1787,6 +1800,8 @@ impl EngineRoutes {
         }
         let window = choices.effective(requested).min(limit);
         let route = select(generation, window)?;
+        // Publish the handoff under the same lock used by request_snapshot.
+        self.windows.routed(&claim);
         claim.assigned();
         let health_run = run;
         let run = run.map(|run| {
@@ -2018,7 +2033,7 @@ impl EngineController {
             &config,
             process.is_some().then_some(health.as_ref()),
         ));
-        let mut routes = EngineRoutes::new(capacity.clone(), health);
+        let mut routes = EngineRoutes::new(plan.backend(), capacity.clone(), health);
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
         if process.is_some() {
@@ -2700,6 +2715,7 @@ impl EngineRoutes {
     /// stop`, with the capacity `config` resolves.
     pub(crate) fn unpublished(config: &ExecutionConfig) -> Self {
         Self::new(
+            EngineBackend::None,
             Arc::new(GenerationCapacity::new(config)),
             Arc::new(HealthMonitor::in_memory()),
         )
@@ -2707,7 +2723,11 @@ impl EngineRoutes {
 
     /// Routes to an engine launched with `capacity`, as after daemon startup.
     pub(crate) fn launched(inference: ManagedInference, capacity: Arc<GenerationCapacity>) -> Self {
-        let routes = Self::new(capacity.clone(), Arc::new(HealthMonitor::in_memory()));
+        let routes = Self::new(
+            EngineBackend::None,
+            capacity.clone(),
+            Arc::new(HealthMonitor::in_memory()),
+        );
         routes.publish(inference, capacity);
         routes
     }

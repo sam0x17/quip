@@ -284,6 +284,7 @@ pub(super) struct RouterState {
     pub deferred: u64,
     pub metrics: MetricsScript,
     pub metric_reads: usize,
+    pub tokenizer_requests: usize,
     pub fail_metric_read: Option<usize>,
     pub pause_metric_read: Option<(usize, tokio::sync::oneshot::Receiver<()>)>,
     pub properties: Value,
@@ -358,6 +359,7 @@ impl Default for RouterState {
             deferred: 0,
             metrics: MetricsScript::Counters,
             metric_reads: 0,
+            tokenizer_requests: 0,
             fail_metric_read: None,
             pause_metric_read: None,
             properties: Value::Null,
@@ -718,6 +720,7 @@ impl FakeRouter {
             }
         }
         if method == "POST" && path == "/v1/chat/completions/input_tokens" {
+            self.with(|state| state.tokenizer_requests += 1);
             // Like chat requests, b13085 without autoload refuses a count for
             // a model that is not loaded, with HTTP 400 "model is not loaded",
             // and starts no worker (checked on the RTX 4090 host).

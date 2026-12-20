@@ -66,7 +66,9 @@ impl History {
         assert_eq!(pages.appended.then_some(pages.nodes.len()), delta);
         let loaded = project_pages(pages, self.cache.as_mut()).unwrap();
         assert_eq!(loaded.branch, self.branch);
-        assert_eq!(loaded.projection, project_native(&self.nodes).unwrap());
+        let mut expected = project_native(&self.nodes).unwrap();
+        expected.system.use_request_defaults();
+        assert_eq!(loaded.projection, expected);
         self.cache.insert(loaded)
     }
 }
@@ -254,4 +256,61 @@ fn branch_switch_rewind_and_fork_rebuild_the_projected_path() {
     fork.load(None);
     fork.append(message(Role::User, "on the copy"));
     fork.load(Some(1));
+}
+
+#[test]
+fn request_defaults_follow_checkpoint_tool_changes_on_incremental_and_fresh_loads() {
+    use crate::{compaction::SystemKey, context::DEFAULT_SYSTEM_PROMPT};
+    use quip_types::ToolDefinition;
+
+    let mut history = History::new();
+    history.append(message(Role::System, DEFAULT_SYSTEM_PROMPT));
+    let checkpoint = history.load(None).projection.system.checkpoint();
+    assert_eq!(checkpoint.text.as_deref(), Some(DEFAULT_SYSTEM_PROMPT));
+    history.append(NodePayload::Compaction {
+        first_kept: None,
+        source_revision: history.branch.context_revision,
+        summary: "retained state".into(),
+        system_checkpoint: checkpoint.clone(),
+        controller_notes: None,
+    });
+    let tool = ToolDefinition {
+        name: "read".into(),
+        description: "Read a file.".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    };
+    let mut keys = Vec::new();
+    for stage in 0..3 {
+        if stage == 1 {
+            history.append(NodePayload::SystemPatch(SystemPatch {
+                tools_added: vec![tool.clone()],
+                ..SystemPatch::default()
+            }));
+        } else if stage == 2 {
+            history.append(NodePayload::SystemPatch(SystemPatch {
+                tools_removed: vec![tool.name.clone()],
+                ..SystemPatch::default()
+            }));
+        }
+        let current = &history.load((stage != 0).then_some(1)).projection.system;
+        let prompt = current.prompt_text().unwrap();
+        let key = SystemKey::new("fixture", current);
+        let saved = current.checkpoint();
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        if stage == 1 {
+            assert_eq!(prompt, DEFAULT_SYSTEM_PROMPT);
+            assert_eq!(saved.tools_added, std::slice::from_ref(&tool));
+        } else {
+            assert!(prompt.contains("No tools are available"));
+            assert_eq!(saved, checkpoint);
+        }
+        history.cache = None;
+        let fresh = &history.load(None).projection.system;
+        assert_eq!(fresh.prompt_text().unwrap(), prompt);
+        assert_eq!(SystemKey::new("fixture", fresh), key);
+        assert_eq!(serde_json::to_vec(&fresh.checkpoint()).unwrap(), bytes);
+        keys.push(key);
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[2]);
 }

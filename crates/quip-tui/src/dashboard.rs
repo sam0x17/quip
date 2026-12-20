@@ -134,6 +134,16 @@ fn pool_lines(pool: &EnginePool, width: usize) -> Vec<Line<'static>> {
     }
     if let (Some(reserved), Some(shared)) = (pool.reserved_tokens, pool.shared_tokens) {
         field(format!("{reserved}/{shared} tokens reserved").cyan());
+        // A pool can have spare slots but little unreserved context.
+        // Show the difference only when it costs no chat rows.
+        if let Some(left) = shared.checked_sub(reserved)
+            && let Some(line) = lines.last_mut()
+        {
+            let extra = format!("  {left} unreserved").cyan();
+            if line.width() + extra.width() <= width {
+                line.spans.push(extra);
+            }
+        }
     }
     lines
 }
@@ -878,6 +888,37 @@ mod tests {
                 assert_eq!(chats(&text), chats(&before));
             }
         }
+    }
+
+    #[test]
+    fn unreserved_tokens_fit_beside_the_shared_budget_or_stay_hidden() {
+        let mut pool = EnginePool {
+            slots: 5,
+            limit: 5,
+            occupied: 3,
+            draining: 0,
+            storing: 0,
+            queued: 1,
+            reserved_tokens: Some(2 * 262_144 + 131_072),
+            shared_tokens: Some(657_152),
+        };
+        let summary = |pool: &EnginePool, width| {
+            let rows = pool_lines(pool, width);
+            assert_eq!(rows.len(), 1);
+            rows[0].to_string()
+        };
+        let base = " Slots 3/5  slot queue 1  655360/657152 tokens reserved";
+        let detail = format!("{base}  1792 unreserved");
+        assert_eq!(summary(&pool, 80), detail);
+        assert_eq!(summary(&pool, detail.len()), detail);
+        assert_eq!(summary(&pool, detail.len() - 1), base);
+
+        pool.reserved_tokens = pool.shared_tokens;
+        assert!(summary(&pool, 80).ends_with("  0 unreserved"));
+        pool.reserved_tokens = Some(657_153);
+        assert!(!summary(&pool, 80).contains("unreserved"));
+        pool.shared_tokens = None;
+        assert_eq!(summary(&pool, 80), " Slots 3/5  slot queue 1");
     }
 
     #[test]

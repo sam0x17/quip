@@ -45,6 +45,11 @@ fn controller(gate: &Arc<LlamaGate>, fake: &FakeRouter) -> EngineRoutes {
 fn execution(gate: &LlamaGate, fake: &FakeRouter) -> ExecutionConfig {
     let endpoint = EndpointConfig::new(&format!("http://{}/v1/chat/completions", fake.address))
         .unwrap()
+        .with_tokenizer_endpoint(&format!(
+            "http://{}/v1/chat/completions/input_tokens",
+            fake.address
+        ))
+        .unwrap()
         .with_api_key(KEY);
     ExecutionConfig::llama_with_endpoint(
         endpoint,
@@ -214,6 +219,11 @@ async fn a_worker_replacement_fences_preparations_and_waiters_but_a_clean_reload
     // A changed worker alone is not a scheduled router replacement.
     assert!(c.gate.as_ref().unwrap().reassign_before_send().is_none());
     assert!(FixedSlots::bind(gate.clone()).await.is_err());
+    assert_eq!(
+        b.provider.count_tokens(&chat(B)).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(harness.fake.with(|s| s.tokenizer_requests), 0);
     assert!(a.provider.stream(chat(A)).await.is_err());
     assert!(harness.fake.with(|s| s.chats.is_empty()));
     drop((lease, other, wait_lease, a, b, c));

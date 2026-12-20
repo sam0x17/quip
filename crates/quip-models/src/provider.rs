@@ -237,6 +237,7 @@ impl DispatchGuard {
 
 struct SlotBinding {
     model: String,
+    check_count: Box<dyn Fn() -> Result<()> + Send + Sync>,
     take: Box<dyn Fn() -> Result<LlamaSlot> + Send + Sync>,
 }
 
@@ -353,11 +354,23 @@ impl OpenAiProvider {
     /// and summary consumes its own prepared slot from the route's gate.
     /// Token counts never bind a slot. Keep single-sequence routes unbound.
     pub fn with_llama_slot_dispatch(
+        self,
+        take: impl Fn() -> Result<LlamaSlot> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_checked_llama_slot_dispatch(take, || Ok(()))
+    }
+
+    /// Bind a slot and its tokenizer to the same managed route. A count
+    /// checks the live grant after encoding, without consuming the next
+    /// completion's slot or changing its proof of dispatch.
+    pub fn with_checked_llama_slot_dispatch(
         mut self,
         take: impl Fn() -> Result<LlamaSlot> + Send + Sync + 'static,
+        check_count: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Self {
         self.slot = Some(Arc::new(SlotBinding {
             model: self.profile.model.clone(),
+            check_count: Box::new(check_count),
             take: Box::new(take),
         }));
         self
@@ -536,6 +549,9 @@ impl OpenAiProvider {
             request = request.bearer_auth(key);
         }
         self.check_dispatch()?;
+        if let Some(slot) = &self.slot {
+            (slot.check_count)()?;
+        }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {
