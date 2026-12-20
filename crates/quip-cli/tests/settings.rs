@@ -557,6 +557,64 @@ fn receipt(output: &Output) -> serde_json::Value {
 }
 
 #[test]
+fn local_reasoning_settings_are_validated_per_leaf_and_apply_on_next_use() {
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    assert!(!initial.toml.contains("[reasoning]"));
+    for (path, value) in [
+        ("reasoning.budget_percent", "0"),
+        ("reasoning.loop_guard", "false"),
+        ("reasoning.loop_window_bytes", "32768"),
+        ("reasoning.budget_percent", "99"),
+        ("reasoning.budget_percent", "1"),
+        ("reasoning.loop_window_bytes", "4096"),
+    ] {
+        let result = receipt(&cli(root.path(), &["set", path, value], None));
+        assert_eq!(result["activation"], "next_use");
+        assert_eq!(
+            result["changes"],
+            serde_json::json!([{"path": path, "class": "next_use"}])
+        );
+    }
+    let saved = store.load().unwrap();
+    assert_eq!(
+        saved.settings.reasoning,
+        quip_types::ReasoningSettings {
+            budget_percent: 1,
+            loop_guard: false,
+            loop_window_bytes: 4096,
+        }
+    );
+    for (path, value) in [
+        ("reasoning.budget_percent", "100"),
+        ("reasoning.loop_window_bytes", "4095"),
+        ("reasoning.loop_window_bytes", "32769"),
+        ("reasoning.loop_guard", "1"),
+        ("reasoning.unknown", "true"),
+    ] {
+        assert!(
+            !cli(root.path(), &["set", path, value], None)
+                .status
+                .success(),
+            "{path}"
+        );
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+    }
+    for (path, default) in [
+        ("reasoning.budget_percent", "75"),
+        ("reasoning.loop_window_bytes", "8192"),
+        ("reasoning.loop_guard", "true"),
+    ] {
+        success(&cli(root.path(), &["set", path, default], None));
+    }
+    let reset = store.load().unwrap();
+    assert!(reset.settings.reasoning.is_default());
+    assert!(!reset.toml.contains("[reasoning]"));
+}
+
+#[test]
 fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     let root = tempfile::tempdir().unwrap();
     let initial = receipt(&cli(root.path(), &["init"], None));

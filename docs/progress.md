@@ -4,6 +4,13 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Managed Qwen requests can reserve output for answers and tools at any
+thinking level. On llama.cpp, sustained repetition can also trigger a
+request to close the current thinking block. Loopback tests cover the
+control request, refusal, tool calls and answer delivery on the same stream.
+Recovery tests cover reasoning-only length and stop finishes and restoration
+of xhigh. These tests use simulated workers.
+
 The dashboard shows queued chats before a worker or slot is assigned.
 Each public run appears once across a route change. Private requests
 contribute only to aggregate counts. The shared pool shows its unreserved

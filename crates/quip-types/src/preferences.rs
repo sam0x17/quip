@@ -131,6 +131,55 @@ impl ContextPreferences {
     }
 }
 
+/// `[reasoning]` controls thinking limits for local Qwen requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReasoningSettings {
+    /// Share of the request's output budget available for thinking.
+    /// Zero disables this limit without disabling the loop guard.
+    #[serde(skip_serializing_if = "ReasoningSettings::default_budget")]
+    pub budget_percent: u8,
+    #[serde(skip_serializing_if = "is_true")]
+    pub loop_guard: bool,
+    /// Bytes of recent thinking inspected for repetition.
+    #[serde(skip_serializing_if = "ReasoningSettings::default_window")]
+    pub loop_window_bytes: u32,
+}
+
+impl Default for ReasoningSettings {
+    fn default() -> Self {
+        Self {
+            budget_percent: 75,
+            loop_guard: true,
+            loop_window_bytes: 8192,
+        }
+    }
+}
+
+impl ReasoningSettings {
+    fn default_budget(value: &u8) -> bool {
+        *value == Self::default().budget_percent
+    }
+
+    fn default_window(value: &u32) -> bool {
+        *value == Self::default().loop_window_bytes
+    }
+
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.budget_percent > 99 {
+            return Err("reasoning.budget_percent must be 0 (unlimited) or between 1 and 99");
+        }
+        if !(4096..=32768).contains(&self.loop_window_bytes) {
+            return Err("reasoning.loop_window_bytes must be between 4096 and 32768");
+        }
+        Ok(())
+    }
+}
+
 /// `[thinking]`: the default reasoning level for new chats and per-model
 /// levels. `default` is any of the seven [`ThinkingLevel`]s, stored as requested
 /// and clamped to each model's levels where it applies, like the upstream

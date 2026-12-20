@@ -224,6 +224,10 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking_budget: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_control: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_format: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<LlamaTemplateKwargs>,
@@ -347,10 +351,36 @@ pub(crate) fn encode_progress_request(
     request: &CompletionRequest,
     profile: &ProviderProfile,
     limits: &StreamLimits,
+    settings: Option<quip_types::ReasoningSettings>,
 ) -> Result<Vec<u8>> {
     let mut wire = prepare_wire(request, profile, limits, &mut ImageParts::Send)?;
     wire.return_progress = Some(true);
+    if let Some(settings) = settings
+        && profile.qwen_reasoning
+        && request.reasoning.unwrap_or_default() != ReasoningLevel::Off
+        && !request.ignore_eos
+    {
+        let budget = thinking_budget(wire.max_tokens, settings.budget_percent);
+        match profile.protocol {
+            ProviderProtocol::LlamaCpp => {
+                wire.reasoning_budget_tokens = budget;
+                wire.reasoning_control = settings.loop_guard.then_some(true);
+            }
+            ProviderProtocol::OpenAi if profile.omlx_thinking_budget => {
+                wire.thinking_budget = budget
+            }
+            ProviderProtocol::OpenAi => {}
+        }
+    }
     encode_bounded(&wire, limits.request_bytes)
+}
+
+// A budget applies within max_tokens. Disabling it does not turn off thinking.
+fn thinking_budget(max: u32, percent: u8) -> Option<u32> {
+    if percent == 0 || max <= 1 {
+        return None;
+    }
+    Some(((u64::from(max) * u64::from(percent.min(99)) / 100) as u32).max(1))
 }
 
 /// Images left out of a tokenizer request, with their estimated prompt tokens.
@@ -710,6 +740,8 @@ fn prepare_wire<'a>(
             && reasoning.is_some_and(|level| level != ReasoningLevel::Off)
             && max_tokens > 1)
             .then_some(max_tokens - max_tokens.div_ceil(4)),
+        reasoning_budget_tokens: None,
+        reasoning_control: None,
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
             .filter(|_| profile.protocol == ProviderProtocol::LlamaCpp)
@@ -989,9 +1021,10 @@ mod tests {
                 .0,
             plain
         );
-        let mut probe: Value =
-            serde_json::from_slice(&encode_progress_request(&request, &profile, &limits).unwrap())
-                .unwrap();
+        let mut probe: Value = serde_json::from_slice(
+            &encode_progress_request(&request, &profile, &limits, None).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             probe.as_object_mut().unwrap().remove("return_progress"),
             Some(json!(true))
@@ -1000,7 +1033,7 @@ mod tests {
         limits.request_bytes = plain.len();
         assert_eq!(encode_request(&request, &profile, &limits).unwrap(), plain);
         assert_eq!(
-            encode_progress_request(&request, &profile, &limits)
+            encode_progress_request(&request, &profile, &limits, None)
                 .unwrap_err()
                 .kind,
             ErrorKind::LimitExceeded
@@ -1229,6 +1262,80 @@ mod tests {
     }
 
     #[test]
+    fn managed_qwen_preserves_effort_and_budgets_the_actual_output_limit() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mac = ProviderProfile {
+            omlx_thinking_budget: true,
+            ..ProviderProfile::qwen_omlx("local-qwen4")
+        };
+        let limits = StreamLimits::default();
+        for (max, percent, guard, expected) in [
+            (32_768, 75, true, Some(24_576_u32)),
+            (4097, 50, false, Some(2048)),
+            (8192, 0, true, None),
+            (8192, 0, false, None),
+            (2, 1, true, Some(1)),
+            (1, 99, false, None),
+        ] {
+            let settings = quip_types::ReasoningSettings {
+                budget_percent: percent,
+                loop_guard: guard,
+                ..Default::default()
+            };
+            let mut request = with_history(vec![]);
+            request.reasoning = Some(ReasoningLevel::Xhigh);
+            request.max_output_tokens = Some(max);
+            for (profile, key) in [
+                (&llama, "reasoning_budget_tokens"),
+                (&mac, "thinking_budget"),
+            ] {
+                let body =
+                    encode_progress_request(&request, profile, &limits, Some(settings)).unwrap();
+                let wire: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(wire["max_tokens"], max);
+                assert_eq!(wire["reasoning_effort"], "xhigh");
+                assert_eq!(wire.get(key).cloned(), expected.map(Value::from));
+                assert_eq!(
+                    wire.get("reasoning_control"),
+                    (guard && profile.protocol == ProviderProtocol::LlamaCpp)
+                        .then_some(&Value::Bool(true))
+                );
+                let (count, _) = encode_tokenize_request(&request, profile, &limits).unwrap();
+                let count: Value = serde_json::from_slice(&count).unwrap();
+                for field in [
+                    "thinking_budget",
+                    "reasoning_budget_tokens",
+                    "reasoning_control",
+                ] {
+                    assert!(count.get(field).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_controls_stay_off_for_disabled_thinking_probes_and_external_profiles() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let external = ProviderProfile::qwen_omlx("external");
+        let limits = StreamLimits::default();
+        for (profile, level, probe, policy) in [
+            (&llama, ReasoningLevel::Off, false, true),
+            (&llama, ReasoningLevel::High, true, true),
+            (&llama, ReasoningLevel::High, false, false),
+            (&external, ReasoningLevel::Xhigh, false, true),
+        ] {
+            let mut request = request();
+            request.reasoning = Some(level);
+            request.ignore_eos = probe;
+            let settings = policy.then(quip_types::ReasoningSettings::default);
+            let body = encode_progress_request(&request, profile, &limits, settings).unwrap();
+            let mut wire: Value = serde_json::from_slice(&body).unwrap();
+            wire.as_object_mut().unwrap().remove("return_progress");
+            assert_eq!(wire, encoded_with(&request, profile));
+        }
+    }
+
+    #[test]
     fn managed_omlx_leaves_room_for_tools_and_matches_the_counted_template() {
         let profile = ProviderProfile {
             omlx_thinking_budget: true,
@@ -1253,7 +1360,7 @@ mod tests {
                 expected.map(Value::from)
             );
             let mut progress: Value = serde_json::from_slice(
-                &encode_progress_request(&request, &profile, &limits).unwrap(),
+                &encode_progress_request(&request, &profile, &limits, None).unwrap(),
             )
             .unwrap();
             assert_eq!(

@@ -7,11 +7,70 @@
 use super::{Field, ListPage, Modal, Mode, Setting, checkbox};
 use crate::app::models::grouped;
 use quip_types::{
-    ContextBudget, ContextClamp, ContextPolicyView, ContextPreferences, MAX_CONTEXT_OVERRIDE_TOKENS,
+    ContextBudget, ContextClamp, ContextPolicyView, ContextPreferences,
+    MAX_CONTEXT_OVERRIDE_TOKENS, ReasoningSettings,
 };
 
-/// Automatic compaction, Block images, the two budgets and the way back.
-pub(super) const ROWS: usize = 5;
+/// Two immediate settings, two compaction budgets, three Qwen controls and Back.
+pub(super) const ROWS: usize = 8;
+pub(super) const LOOP_GUARD: usize = 5;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReasoningLimit {
+    Budget,
+    Window,
+}
+
+impl ReasoningLimit {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Budget => {
+                "Local Qwen thinking % of output (1–99, 0 unlimited, empty restores 75)"
+            }
+            Self::Window => "llama.cpp loop window in bytes (4096–32768, empty restores 8192)",
+        }
+    }
+
+    pub(super) fn value(self, settings: ReasoningSettings) -> String {
+        match self {
+            Self::Budget => settings.budget_percent.to_string(),
+            Self::Window => settings.loop_window_bytes.to_string(),
+        }
+    }
+
+    pub(super) fn set(
+        self,
+        settings: &mut ReasoningSettings,
+        input: &str,
+    ) -> Result<(), &'static str> {
+        let input = input.trim();
+        let mut next = *settings;
+        let defaults = ReasoningSettings::default();
+        let error = "Enter a whole number or leave empty for the default.";
+        if !input.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(error);
+        }
+        match self {
+            Self::Budget => {
+                next.budget_percent = if input.is_empty() {
+                    defaults.budget_percent
+                } else {
+                    input.parse().map_err(|_| error)?
+                }
+            }
+            Self::Window => {
+                next.loop_window_bytes = if input.is_empty() {
+                    defaults.loop_window_bytes
+                } else {
+                    input.parse().map_err(|_| error)?
+                }
+            }
+        }
+        next.validate()?;
+        *settings = next;
+        Ok(())
+    }
+}
 
 const BUDGET_ERROR: &str = "Enter a whole number from 1 to 16,777,216, or leave empty for auto.";
 
@@ -152,6 +211,11 @@ impl Modal {
         }
         context.extend(policy.and_then(fixed_line));
         let draft = &self.draft.context;
+        let reasoning = self.draft.reasoning;
+        let budget = match reasoning.budget_percent {
+            0 => "unlimited".into(),
+            percent => format!("{percent}% of output"),
+        };
         let flag = |setting: Setting| checkbox(setting.label(), self.shown.flag(setting));
         ListPage {
             title: "Context policy".into(),
@@ -161,6 +225,12 @@ impl Modal {
                 flag(Setting::BlockImages),
                 Budget::Reserve.row(draft, policy),
                 Budget::KeepRecent.row(draft, policy),
+                format!("Local Qwen thinking budget: {budget}"),
+                checkbox("llama.cpp loop guard", reasoning.loop_guard),
+                format!(
+                    "llama.cpp loop window: {} bytes",
+                    grouped(reasoning.loop_window_bytes.into())
+                ),
                 "Back to settings".into(),
             ],
             note: self.preference_note(),
@@ -172,6 +242,8 @@ impl Modal {
         match self.selected {
             2 => self.edit(Field::Budget(Budget::Reserve)),
             3 => self.edit(Field::Budget(Budget::KeepRecent)),
+            4 => self.edit(Field::Reasoning(ReasoningLimit::Budget)),
+            6 => self.edit(Field::Reasoning(ReasoningLimit::Window)),
             _ => self.show(Mode::Main),
         }
     }

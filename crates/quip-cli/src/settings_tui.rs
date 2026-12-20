@@ -494,6 +494,7 @@ fn draft(settings: &Settings) -> Draft {
         additional_skill_dirs: settings.skills.additional_dirs.clone(),
         context: settings.context,
         thinking_default: settings.thinking.default,
+        reasoning: settings.reasoning,
         goals: settings.goals,
         auto_retry: settings.retry.enabled,
     }
@@ -857,6 +858,7 @@ impl EditSession {
             ..draft.context
         };
         settings.thinking.default = draft.thinking_default;
+        settings.reasoning = draft.reasoning;
         settings.goals = draft.goals;
         settings.retry.enabled = draft.auto_retry;
         settings.validate().map_err(|error| error.to_string())?;
@@ -2525,6 +2527,43 @@ url = "https://example.invalid/mcp"
             }
         }
         assert!(SettingsSource.open(&paths).unwrap().draft.auto_update);
+    }
+
+    #[tokio::test]
+    async fn local_reasoning_edits_preserve_concurrent_settings_and_restore_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        assert!(panel.draft.reasoning.is_default());
+        panel.draft.reasoning.budget_percent = 0;
+        panel.draft.reasoning.loop_guard = false;
+        panel.draft.reasoning.loop_window_bytes = 4096;
+        store
+            .set(&initial.stamp, "retry.enabled", Some("false"))
+            .unwrap();
+        let saved = panel.session.save(Some(panel.draft)).await.unwrap();
+        assert!(saved.retry.is_none());
+        assert_eq!(
+            saved.message,
+            "Local Qwen safeguards saved for the next request."
+        );
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            panel.draft.reasoning,
+            quip_types::ReasoningSettings {
+                budget_percent: 0,
+                loop_guard: false,
+                loop_window_bytes: 4096,
+            }
+        );
+        panel.draft.reasoning = quip_types::ReasoningSettings::default();
+        panel.session.save(Some(panel.draft)).await.unwrap();
+        let reset = store.load().unwrap();
+        assert!(!reset.toml.contains("[reasoning]"));
+        assert!(!reset.settings.retry.enabled);
     }
 
     /// Automatic model retry edits `[retry] enabled` alone: turning it off

@@ -17,6 +17,9 @@ use reqwest::{Client, Response, Url};
 use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
+mod reasoning;
+mod repetition;
+
 /// Local inference bypasses ambient proxies unless the caller opts in.
 #[derive(Clone, Default)]
 pub enum ProxyPolicy {
@@ -250,6 +253,7 @@ pub struct OpenAiProvider {
     slot: Option<Arc<SlotBinding>>,
     dispatch_guard: Option<Arc<DispatchGuard>>,
     prompt_progress: bool,
+    managed_reasoning: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
     limits: StreamLimits,
@@ -326,6 +330,7 @@ impl OpenAiProvider {
             slot: None,
             dispatch_guard: None,
             prompt_progress: false,
+            managed_reasoning: false,
             config,
             profile,
             limits,
@@ -341,6 +346,17 @@ impl OpenAiProvider {
 
     pub fn supports_prompt_progress(&self) -> bool {
         self.prompt_progress
+    }
+
+    /// Enable generation controls on Quip's own Qwen workers. An endpoint
+    /// that supports progress alone need not implement these extensions.
+    pub fn with_managed_reasoning(mut self) -> Self {
+        self.managed_reasoning = true;
+        self
+    }
+
+    pub fn manages_qwen_reasoning(&self) -> bool {
+        self.managed_reasoning && self.profile.qwen_reasoning
     }
 
     /// Enable the per-request thinking limit on a managed oMLX route.
@@ -656,8 +672,21 @@ impl OpenAiProvider {
         progress: Option<Box<dyn Fn(PromptProgress) + Send + Sync>>,
         current: impl FnOnce() -> bool + Send,
     ) -> Result<CompletionStream> {
+        self.stream_with_reasoning(request, progress, current, Default::default())
+            .await
+    }
+
+    /// As in `stream_with_slot_check`, with the current managed engine's
+    /// reasoning limits. External routes do not opt in to managed controls.
+    pub async fn stream_with_reasoning(
+        &self,
+        request: CompletionRequest,
+        progress: Option<Box<dyn Fn(PromptProgress) + Send + Sync>>,
+        current: impl FnOnce() -> bool + Send,
+        settings: quip_types::ReasoningSettings,
+    ) -> Result<CompletionStream> {
         let observer = progress.map(|report| ProgressObserver { report, last: None });
-        self.chat_stream(request, observer, current)
+        self.chat_stream(request, observer, current, settings)
             .await
             .map(CompletionStream::from)
     }
@@ -667,6 +696,7 @@ impl OpenAiProvider {
         mut request: CompletionRequest,
         progress: Option<ProgressObserver>,
         current: impl FnOnce() -> bool + Send,
+        settings: quip_types::ReasoningSettings,
     ) -> Result<ChatStream> {
         self.check_slot_route(&request)?;
         let slot = if let Some(binding) = &self.slot {
@@ -682,8 +712,20 @@ impl OpenAiProvider {
         } else {
             None
         };
+        // Only agent generations request progress on a managed worker.
+        // Summaries and probes keep their original request shapes.
+        let policy = (self.manages_qwen_reasoning() && progress.is_some()).then_some(settings);
+        let reasoning = policy.and_then(|limits| reasoning::Control::new(self, &request, limits));
         let body = if progress.is_some() {
-            encode_progress_request(&request, &self.profile, &self.limits)?
+            encode_progress_request(
+                &request,
+                &self.profile,
+                &self.limits,
+                policy.map(|mut limits| {
+                    limits.loop_guard = reasoning.is_some();
+                    limits
+                }),
+            )?
         } else {
             encode_request(&request, &self.profile, &self.limits)?
         };
@@ -798,6 +840,7 @@ impl OpenAiProvider {
         Ok(ChatStream {
             row,
             progress,
+            reasoning,
             response: Some(response),
             decoder: SseDecoder::new(self.limits.sse_line_bytes, self.limits.sse_event_bytes),
             assembler: Assembler::new(self.limits.clone()),
@@ -1100,6 +1143,7 @@ impl ProgressObserver {
 pub(crate) struct ChatStream {
     row: Option<OwnedMutexGuard<bool>>,
     progress: Option<ProgressObserver>,
+    reasoning: Option<reasoning::Control>,
     response: Option<Response>,
     decoder: SseDecoder,
     assembler: Assembler,
@@ -1162,6 +1206,7 @@ impl ChatStream {
     }
 
     fn fail(&mut self, error: ModelError) {
+        self.reasoning = None;
         self.response = None;
         self.row = None;
         self.chunk = Bytes::new();
@@ -1172,6 +1217,7 @@ impl ChatStream {
     }
 
     fn finish(&mut self) {
+        self.reasoning = None;
         match self.assembler.finish() {
             Ok(response) => {
                 self.result = Some(response);
@@ -1192,7 +1238,17 @@ impl ChatStream {
             .progress
             .as_ref()
             .and_then(|_| PromptProgress::parse(value.get("prompt_progress")?));
+        if let Some(control) = &mut self.reasoning
+            && !control.observe_id(&value)
+        {
+            self.reasoning = None;
+        }
         let events = self.assembler.push(value)?;
+        if let Some(control) = &mut self.reasoning
+            && !control.observe(self.assembler.partial())
+        {
+            self.reasoning = None;
+        }
         if let (Some(observer), Some(progress)) = (&mut self.progress, progress) {
             observer.observe(progress);
         }
@@ -1292,7 +1348,24 @@ impl ChatStream {
                 ));
                 continue;
             };
-            let next = tokio::time::timeout(self.read_timeout, response.chunk()).await;
+            let next = {
+                let mut read =
+                    std::pin::pin!(tokio::time::timeout(self.read_timeout, response.chunk()));
+                if let Some(send) = self.reasoning.as_mut().and_then(|c| c.pending()) {
+                    // The control belongs to this live stream. Never detach it,
+                    // delay cancellation or extend the generation's read timeout.
+                    tokio::select! {
+                        biased;
+                        () = send => {
+                            self.reasoning = None;
+                            read.await
+                        }
+                        result = &mut read => result,
+                    }
+                } else {
+                    read.await
+                }
+            };
             match next {
                 Ok(Ok(Some(chunk))) => {
                     let remaining = self.limits.aggregate_bytes.saturating_sub(self.wire_bytes);

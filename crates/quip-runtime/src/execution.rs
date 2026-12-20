@@ -192,8 +192,9 @@ impl ExecutionConfig {
     }
 
     /// An external endpoint's profile for its configured wire format. A
-    /// llama.cpp server gets the managed backend's request fields; images are
-    /// still charged conservatively, since Quip does not pin that server.
+    /// llama.cpp server gets the template and reasoning format fields.
+    /// Budgets and live controls require a managed route. Charge external
+    /// images conservatively since Quip does not pin that server.
     pub(crate) fn external_profile_for(
         model: &str,
         protocol: crate::settings::ExternalProtocol,
@@ -1836,6 +1837,9 @@ impl Supervisor {
             mcp,
             extensions,
             image_policy: self.image_policy(),
+            reasoning_policy: self.live_settings.clone().map(|live| {
+                Arc::new(move || live.current().reasoning) as Arc<dyn Fn() -> _ + Send + Sync>
+            }),
             retry_policy: Some(self.retry_sampler()),
             retry_clock: None,
             queue_modes: self.queue_sampler(),

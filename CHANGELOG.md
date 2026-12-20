@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- In `/settings` under **Context policy**, adjust the share of a local Qwen
+  response available for thinking. Managed llama.cpp can also end repetitive
+  thinking early and continue the same response. If a managed Qwen request
+  still ends with only reasoning, Quip can retry without thinking and
+  restore the selected effort after a successful step.
+
 - On a shared llama.cpp worker, `/model` offers powers of two and the exact
   usable maximum for one chat. Home restores Auto. End selects the largest
   available window. Other chats can wait for space while it is in use.

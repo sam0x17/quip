@@ -66,8 +66,8 @@ impl SettingsBaseline {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotSettings {
     /// Increases only when a value below that a turn prepares or caches
-    /// changes. `queue` is sampled at each input boundary and does not move
-    /// it.
+    /// changes. Queue modes and reasoning safeguards are sampled separately
+    /// at each input boundary and each model request respectively.
     pub generation: u64,
     /// The newest valid saved revision these values came from.
     pub stamp: Option<SettingsStamp>,
@@ -79,6 +79,8 @@ pub struct HotSettings {
     pub context: ContextPreferences,
     /// The default thinking level and the levels saved for each model.
     pub thinking: ThinkingPreferences,
+    /// Local Qwen safeguards, sampled for each model request.
+    pub reasoning: quip_types::ReasoningSettings,
     /// The saved default for chats without a model of their own. Managed
     /// engines can serve a new default at the next turn.
     pub default_model: Option<String>,
@@ -141,6 +143,7 @@ impl LiveSettings {
             context: effective.context,
             default_model,
             thinking: effective.thinking,
+            reasoning: effective.reasoning,
             images: effective.images,
             queue,
             providers: effective.providers,
@@ -272,6 +275,7 @@ impl LiveState {
                 context: settings.context,
                 default_model,
                 thinking: settings.thinking.clone(),
+                reasoning: settings.reasoning,
                 images: settings.images,
                 providers: settings.providers.clone(),
                 security: settings.security,
@@ -301,6 +305,42 @@ mod tests {
             .map(|snapshot| snapshot.settings.clone())
             .unwrap_or_default();
         LiveSettings::new(SettingsBaseline::new(store.clone(), captured, effective))
+    }
+
+    #[test]
+    fn local_reasoning_is_live_without_rebuilding_the_turn() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        let before = live.current();
+        let mut settings = first.settings.clone();
+        settings.reasoning = quip_types::ReasoningSettings {
+            budget_percent: 0,
+            loop_guard: false,
+            loop_window_bytes: 32768,
+        };
+        let saved = store.update(&first.stamp, settings).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.reasoning, saved.settings.reasoning);
+        assert_eq!(hot.generation, before.generation);
+        assert_eq!(hot.stamp.as_ref(), Some(&saved.stamp));
+        assert!(live.status().restart_pending.is_empty());
+        assert_eq!(started(&store).current().reasoning, hot.reasoning);
+        let path = saved.origin.join("settings.toml");
+        std::fs::write(
+            path,
+            saved
+                .toml
+                .replace("budget_percent = 0", "budget_percent = 100"),
+        )
+        .unwrap();
+        assert_eq!(live.current().reasoning, hot.reasoning);
+        assert!(
+            live.status()
+                .error
+                .unwrap()
+                .contains("reasoning.budget_percent")
+        );
     }
 
     #[test]

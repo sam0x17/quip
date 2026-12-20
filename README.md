@@ -193,6 +193,10 @@ In `/model`, type to search or use **↑** and **↓** to browse. The checkmark 
 
 To change only the active model’s reasoning level, open `/effort` or set it directly with `/effort high`. To adjust the context window, press **End** from the level list to reach **Context**, then use **←** or **→**. Where **GPU Allocation** is available, **Tab** switches to it from either step without applying your choices.
 
+For local Qwen, open **Context policy** in `/settings` to adjust how much of each response can go to thinking. You can keep `/effort xhigh`. By default Quip asks its managed engines to spend at most 75% of the output limit on thinking. With a 32,768-token limit that leaves 8,192 tokens for an answer or tool call. Set the percentage to 0 to remove the thinking cap.
+
+On managed llama.cpp, the **loop guard** also asks Qwen to finish thinking when it keeps repeating itself. It watches two successive windows of reasoning, each 8,192 bytes by default. If it steps in too soon, increase the window or turn the guard off. Save changes to apply them on the next model request.
+
 Automatic sizing follows the ordinary limit for the model, backend and host. Hardware probing is optional. Setup and updates skip it by default. You can measure a larger window with `quip probe` or `/probe`. `quip doctor` explains the limit and `quip status` shows it with any running probe.
 
 Run `quip status` in a terminal to watch GPU usage, chats and model downloads. Scroll down for paused installs and the commands to resume them. Press **q** to close the dashboard. Use `quip status --json` for one snapshot.

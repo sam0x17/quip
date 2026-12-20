@@ -28,8 +28,8 @@ use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, MAX_SYSTEM_PROMPT_BYTES, PromptTooLarge,
-    QueueMode, QueueModes, SecurityPreferences, ThinkingPreferences, ToolSettings, UiPreferences,
-    UntrustedContent,
+    QueueMode, QueueModes, ReasoningSettings, SecurityPreferences, ThinkingPreferences,
+    ToolSettings, UiPreferences, UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,8 @@ pub struct Settings {
     pub context: ContextPreferences,
     #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
     pub thinking: ThinkingPreferences,
+    #[serde(default, skip_serializing_if = "ReasoningSettings::is_default")]
+    pub reasoning: ReasoningSettings,
     #[serde(default, skip_serializing_if = "GoalPreferences::is_default")]
     pub goals: GoalPreferences,
     #[serde(default, skip_serializing_if = "UiPreferences::is_default")]
@@ -214,6 +216,7 @@ impl Default for Settings {
             tools: ToolSettings::default(),
             context: ContextPreferences::default(),
             thinking: ThinkingPreferences::default(),
+            reasoning: ReasoningSettings::default(),
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
@@ -1083,6 +1086,7 @@ impl Settings {
         self.tools.validate().map_err(SettingsError::Invalid)?;
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
+        self.reasoning.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
         self.retry.validate()?;
         self.providers.validate()?;

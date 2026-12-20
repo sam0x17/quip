@@ -706,6 +706,7 @@ impl Fixture {
             quip_paths: None,
             coordinated: None,
             image_policy: None,
+            reasoning_policy: None,
             retry_policy: None,
             retry_clock: None,
             queue_modes: None,

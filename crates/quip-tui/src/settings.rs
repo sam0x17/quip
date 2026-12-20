@@ -53,6 +53,8 @@ pub struct Draft {
     /// `[thinking].default`, the level new chats start at. `None` uses the
     /// backend's default.
     pub thinking_default: Option<quip_types::ThinkingLevel>,
+    /// Local Qwen safeguards, applied together when the draft is saved.
+    pub reasoning: quip_types::ReasoningSettings,
     /// `[goals]`: whether goals resume after a daemon restart.
     pub goals: quip_types::GoalPreferences,
     /// `[retry] enabled`: whether a run retries a model request that failed

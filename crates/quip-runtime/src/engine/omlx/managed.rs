@@ -1516,7 +1516,11 @@ impl ManagedInference {
             return None;
         }
         slot.assigned.fetch_add(1, Ordering::Relaxed);
-        let mut provider = slot.provider.clone().with_prompt_progress();
+        let mut provider = slot
+            .provider
+            .clone()
+            .with_prompt_progress()
+            .with_managed_reasoning();
         if let Some(pool) = &slot.fixed {
             let (provider, gate) = pool.route(
                 provider,

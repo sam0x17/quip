@@ -365,6 +365,7 @@ enum Field {
     IdleTimeout,
     AgentLimit(agents::Limit),
     Budget(context::Budget),
+    Reasoning(context::ReasoningLimit),
 }
 
 struct Edit {
@@ -384,6 +385,7 @@ impl Field {
             Self::IdleTimeout => IDLE_TITLE,
             Self::AgentLimit(limit) => return limit.title(),
             Self::Budget(budget) => budget.title(),
+            Self::Reasoning(limit) => limit.title(),
         }
         .into()
     }
@@ -391,7 +393,11 @@ impl Field {
     fn single_line(self) -> bool {
         matches!(
             self,
-            Self::ModelAlias | Self::IdleTimeout | Self::AgentLimit(_) | Self::Budget(_)
+            Self::ModelAlias
+                | Self::IdleTimeout
+                | Self::AgentLimit(_)
+                | Self::Budget(_)
+                | Self::Reasoning(_)
         )
     }
 }
@@ -971,6 +977,7 @@ impl Modal {
                     MainRow::AutoRetry => Some(&mut self.draft.auto_retry),
                     _ => None,
                 },
+                (Mode::Context, context::LOOP_GUARD) => Some(&mut self.draft.reasoning.loop_guard),
                 (Mode::Info(info::Page::Extensions), row) => {
                     self.draft.extensions.values_mut().nth(row)
                 }
@@ -1171,9 +1178,10 @@ impl Modal {
         if let Mode::Edit(edit) = &mut self.mode {
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
-                    Field::IdleTimeout | Field::AgentLimit(_) | Field::Budget(_) => {
-                        "Enter a number on one line.".into()
-                    }
+                    Field::IdleTimeout
+                    | Field::AgentLimit(_)
+                    | Field::Budget(_)
+                    | Field::Reasoning(_) => "Enter a number on one line.".into(),
                     _ => "Enter a single model alias.".into(),
                 });
             } else if let Err(error) = edit.editor.insert(text) {
@@ -1199,7 +1207,9 @@ impl Modal {
             Mode::InstanceChange(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
             Mode::Gpus => return self.leave_gpus(),
-            Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
+            Mode::Edit(edit) if matches!(edit.field, Field::Budget(_) | Field::Reasoning(_)) => {
+                Mode::Context
+            }
             Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
         };
@@ -1522,6 +1532,7 @@ impl Modal {
             Field::Budget(budget) => budget
                 .get(&self.draft.context)
                 .map_or_else(String::new, |tokens| tokens.to_string()),
+            Field::Reasoning(limit) => limit.value(self.draft.reasoning),
         };
         let mut editor = Editor::new();
         if let Err(error) = editor.set_text(&value) {
@@ -1568,6 +1579,12 @@ impl Modal {
             }
             Field::Budget(budget) => {
                 if let Err(error) = budget.set(&mut candidate.context, value) {
+                    self.error = Some(error.into());
+                    return;
+                }
+            }
+            Field::Reasoning(limit) => {
+                if let Err(error) = limit.set(&mut candidate.reasoning, value) {
                     self.error = Some(error.into());
                     return;
                 }
@@ -2356,6 +2373,9 @@ impl Draft {
             context.keep_recent_tokens,
             context.reserve_tokens,
             thinking_default,
+            reasoning.budget_percent,
+            reasoning.loop_guard,
+            reasoning.loop_window_bytes,
             goals,
             auto_retry,
         );
@@ -4804,6 +4824,45 @@ mod tests {
     }
 
     #[test]
+    fn local_reasoning_limits_validate_before_changing_the_draft() {
+        let mut modal = with_profile(small_window());
+        select_row(&mut modal, MainRow::Context);
+        let edit = |modal: &mut Modal, value: &str| {
+            modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            modal.paste(value);
+            modal.key(key(KeyCode::Enter));
+        };
+        select(&mut modal, 4);
+        edit(&mut modal, "100");
+        assert!(modal.error.as_deref().unwrap().contains("budget_percent"));
+        assert_eq!(modal.draft.reasoning.budget_percent, 75);
+        edit(&mut modal, "0");
+        assert!(matches!(modal.mode, Mode::Context));
+        assert_eq!(
+            modal.context_page().options[4],
+            "Local Qwen thinking budget: unlimited"
+        );
+        modal.key(key(KeyCode::Down));
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(!modal.draft.reasoning.loop_guard);
+        select(&mut modal, 6);
+        edit(&mut modal, "4095");
+        assert!(
+            modal
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("loop_window_bytes")
+        );
+        edit(&mut modal, "4096");
+        assert_eq!(modal.draft.reasoning.loop_window_bytes, 4096);
+        select(&mut modal, 6);
+        edit(&mut modal, "");
+        assert_eq!(modal.draft.reasoning.loop_window_bytes, 8192);
+        assert!(modal.original.reasoning.is_default());
+    }
+
+    #[test]
     fn the_context_page_edits_the_draft_beside_the_daemons_values() {
         let mut modal = with_profile(small_window());
         select_row(&mut modal, MainRow::Context);
@@ -4821,6 +4880,9 @@ mod tests {
                 "[ ]  Block images",
                 "Reserve tokens: 65,536 (clamped to 8,192 for this backend)",
                 "Recent tail tokens: auto (2,048)",
+                "Local Qwen thinking budget: 75% of output",
+                "[✔]  llama.cpp loop guard",
+                "llama.cpp loop window: 8,192 bytes",
                 "Back to settings",
             ]
         );

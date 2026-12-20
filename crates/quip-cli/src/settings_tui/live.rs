@@ -354,6 +354,7 @@ enum Group {
     AutoUpdate,
     /// `[retry]`, which a run reads at its next failed model request.
     Retry,
+    Reasoning,
     /// Goal recovery, which reads its setting when a daemon starts.
     Goals,
     /// A setting the editor does not show.
@@ -374,6 +375,7 @@ impl Group {
             (Some("appearance"), _) => Self::Appearance,
             (Some("auto_update"), None) => Self::AutoUpdate,
             (Some("retry"), _) => Self::Retry,
+            (Some("reasoning"), _) => Self::Reasoning,
             (Some("goals"), _) => Self::Goals,
             _ => Self::Other,
         }
@@ -390,6 +392,7 @@ impl Group {
             Self::Appearance => ("Appearance", "appearance"),
             Self::AutoUpdate => ("Automatic update setting", "automatic update setting"),
             Self::Retry => ("Retry setting", "retry setting"),
+            Self::Reasoning => ("Local Qwen safeguards", "local Qwen safeguards"),
             Self::Goals => ("Goal recovery setting", "goal recovery setting"),
             Self::Other => ("Settings", "settings"),
         }
@@ -421,6 +424,7 @@ impl LiveChanges {
             Group::Appearance,
             Group::AutoUpdate,
             Group::Retry,
+            Group::Reasoning,
             Group::Goals,
             Group::Other,
         ];
@@ -466,6 +470,9 @@ impl LiveChanges {
             (None, [Group::Appearance]) => "Appearance saved.".into(),
             (None, [Group::Lightpanda]) => "Lightpanda setting saved.".into(),
             (None, [Group::Retry]) => "Retry setting saved.".into(),
+            (None, [Group::Reasoning]) => {
+                "Local Qwen safeguards saved for the next request.".into()
+            }
             (None, [Group::Goals]) => {
                 "Settings saved. Goal recovery uses it at the next daemon start.".into()
             }

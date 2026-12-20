@@ -88,6 +88,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
     ("context", ApplyClass::NextTurn),
     ("thinking", ApplyClass::NextTurn),
+    ("reasoning", ApplyClass::NextUse),
     // Goal recovery reads it when the daemon starts. That is a use, not a
     // restart the save waits for, so no restart is reported for it.
     ("goals", ApplyClass::NextUse),
@@ -196,6 +197,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         tools: _,
         context: _,
         thinking: _,
+        reasoning: _,
         goals: _,
         ui: _,
         images: _,
@@ -509,6 +511,11 @@ follow_up_mode = "all"
 [appearance]
 hide_thinking = false
 
+[reasoning]
+budget_percent = 0
+loop_guard = false
+loop_window_bytes = 4096
+
 [skills]
 codex = false
 
@@ -615,6 +622,7 @@ untrusted_content = "prompt"
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
         ("context", ApplyClass::NextTurn),
         ("thinking", ApplyClass::NextTurn),
+        ("reasoning", ApplyClass::NextUse),
         ("goals", ApplyClass::NextUse),
         ("ui", ApplyClass::Client),
         ("images", ApplyClass::NextUse),

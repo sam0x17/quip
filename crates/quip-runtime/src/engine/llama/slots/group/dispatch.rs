@@ -198,7 +198,7 @@ impl Group {
             .map_err(DispatchError::Blocked)?;
         drop(pending.proof.take());
         Ok((
-            provider.with_prompt_progress(),
+            provider.with_prompt_progress().with_managed_reasoning(),
             Arc::new(Gate {
                 turn: pending.turn.clone(),
                 request: pending.request,

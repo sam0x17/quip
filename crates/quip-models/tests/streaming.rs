@@ -1598,3 +1598,300 @@ async fn a_refusal_is_reported_only_before_the_dispatch_marker() {
     }
     assert_eq!(server.await.unwrap()["id_slot"], 0);
 }
+
+mod reasoning_control {
+    use super::*;
+    use tokio::time::timeout;
+
+    const ID: &str = "chatcmpl-1234567890abcdefABCDEF1234567890";
+    const OTHER: &str = "chatcmpl-9876543210abcdefABCDEF1234567890";
+    const CHAT: &str = "/v1/chat/completions";
+    const BEARER: &str = "Bearer api-secret";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Case {
+        Accepted,
+        ToolAfterControl,
+        Disabled,
+        SmallWindow,
+        LargeWindow,
+        Unmanaged,
+        Rejected,
+        Text,
+        Tool,
+        Missing,
+        Malformed,
+        Short,
+        Conflicting,
+        NoKey,
+    }
+
+    fn piece(id: &str, delta: Value) -> Vec<u8> {
+        event(json!({
+            "id": id,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+        }))
+    }
+
+    async fn control(listener: &TcpListener, case: Case) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = http::receive(&mut stream).await;
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/v1/chat/completions/control?autoload=false"
+        );
+        assert_eq!(request.header("authorization"), Some(BEARER));
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(
+            request.json(),
+            json!({"model":"managed-alias", "id":ID, "action":"reasoning_end"})
+        );
+        let (status, body) = if case == Case::Rejected {
+            ("503 Service Unavailable", r#"{"error":"unavailable"}"#)
+        } else {
+            ("200 OK", r#"{"success":true}"#)
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn exchange(case: Case) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}{CHAT}", listener.local_addr().unwrap());
+        let mut config = EndpointConfig::new(&endpoint)
+            .unwrap()
+            .with_proxy_policy(quip_models::ProxyPolicy::Disabled);
+        if case != Case::NoKey {
+            config = config.with_api_key("api-secret");
+        }
+        let provider = llama_provider(config).with_prompt_progress();
+        let provider = if case == Case::Unmanaged {
+            provider
+        } else {
+            provider.with_managed_reasoning()
+        };
+        let mut settings = quip_types::ReasoningSettings::default();
+        match case {
+            Case::Disabled => settings.loop_guard = false,
+            Case::SmallWindow => {
+                settings.loop_window_bytes = 4096;
+                settings.budget_percent = 50;
+            }
+            Case::LargeWindow => settings.loop_window_bytes = 32_768,
+            _ => {}
+        }
+        let mut req = request();
+        req.max_output_tokens = Some(16_384);
+        req.reasoning = Some(ReasoningLevel::Xhigh);
+        let uses_tool = matches!(case, Case::Tool | Case::ToolAfterControl);
+        if uses_tool {
+            req.tools.push(ToolDefinition {
+                name: "echo".into(),
+                description: "Echo".into(),
+                parameters: json!({"type":"object"}),
+            });
+        }
+
+        // 8,580 bytes per chunk. Two windows take one chunk at 4 KiB,
+        // two chunks at 8 KiB, and more than this entire stream at 32 KiB.
+        let repeated = "Check again. ".repeat(660);
+        let (consumed, wait) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (mut answer, _) = listener.accept().await.unwrap();
+            let generation = http::receive(&mut answer).await;
+            assert_eq!(generation.method, "POST");
+            assert_eq!(generation.target, CHAT);
+            let auth = (case != Case::NoKey).then_some(BEARER);
+            assert_eq!(generation.header("authorization"), auth);
+            let body = generation.json();
+            assert_eq!(body["model"], "managed-alias");
+            assert_eq!(body["max_tokens"], 16_384);
+            assert_eq!(body["return_progress"], true);
+            if matches!(case, Case::NoKey | Case::Disabled | Case::Unmanaged) {
+                assert!(body.get("reasoning_control").is_none());
+            } else {
+                assert_eq!(body["reasoning_control"], true);
+            }
+            match case {
+                Case::Unmanaged => assert!(body.get("reasoning_budget_tokens").is_none()),
+                Case::SmallWindow => assert_eq!(body["reasoning_budget_tokens"], 8192),
+                _ => assert_eq!(body["reasoning_budget_tokens"], 12_288),
+            }
+
+            answer
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                    Connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let id = match case {
+                Case::Malformed => "chatcmpl-1234567890abcdef/BCDEF1234567890",
+                Case::Short => "chatcmpl-1234567890abcdefABCDEF123456789",
+                _ => ID,
+            };
+            // The pinned worker includes the same completion ID on its
+            // prompt-progress update, before the first generated token.
+            let mut progress = progress_chunk(23, 10, 13, json!(1.0));
+            progress["id"] = json!(id);
+            progress["choices"][0]["delta"]["content"] = Value::Null;
+            answer.write_all(&event(progress)).await.unwrap();
+            let tool = || {
+                json!({"tool_calls":[{
+                    "index":0, "id":"call-1", "type":"function",
+                    "function":{"name":"echo", "arguments":"{}"}
+                }]})
+            };
+            let first = match case {
+                Case::Text => json!({"content":"Earlier. "}),
+                Case::Tool => tool(),
+                _ => json!({"role":"assistant"}),
+            };
+            let opening = if case == Case::Missing {
+                delta(first, Value::Null)
+            } else {
+                piece(id, first)
+            };
+            answer.write_all(&opening).await.unwrap();
+            let id = if case == Case::Conflicting { OTHER } else { id };
+            let thought = piece(id, json!({"reasoning_content":repeated}));
+            let control_after = match case {
+                Case::SmallWindow => Some(1),
+                Case::Accepted | Case::Rejected | Case::ToolAfterControl => Some(2),
+                _ => None,
+            };
+            for chunk in 1..=4 {
+                answer.write_all(&thought).await.unwrap();
+                // Withhold subsequent bytes until the intervention arrives.
+                // The remaining chunks must never trigger a second attempt.
+                if control_after == Some(chunk) {
+                    control(&listener, case).await;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("unexpected request during {case:?}"),
+                ready = wait => ready.unwrap(),
+            }
+            let (output, reason) = match case {
+                Case::Tool => (json!({}), "tool_calls"),
+                Case::ToolAfterControl => (tool(), "tool_calls"),
+                _ => (json!({"content":"Done"}), "stop"),
+            };
+            let end = [
+                event(json!({"id":id,"choices":[{"index":0,"delta":output,"finish_reason":reason}]})),
+                event(json!({"id":id,"choices":[], "usage":{"prompt_tokens":23,"completion_tokens":4000}})),
+                b"data: [DONE]\n\n".to_vec(),
+            ].concat();
+            answer.write_all(&end).await.unwrap();
+        };
+        let client = async {
+            let mut stream = if matches!(case, Case::Accepted | Case::Unmanaged) {
+                provider.stream_with_progress(req, |_| {}).await
+            } else {
+                provider
+                    .stream_with_reasoning(req, Some(Box::new(|_| {})), || true, settings)
+                    .await
+            }
+            .unwrap();
+            let mut observed = String::new();
+            let mut signal = Some(consumed);
+            while let Some(event) = stream.next_event().await.unwrap() {
+                if let ModelEvent::Thinking(chunk) = event {
+                    observed.push_str(&chunk);
+                    if observed.len() == 4 * repeated.len() {
+                        signal.take().unwrap().send(()).unwrap();
+                    }
+                }
+            }
+            assert_eq!(observed, repeated.repeat(4));
+            let response = stream.into_result().unwrap();
+            assert_eq!(response.thinking, observed);
+            assert_eq!(response.usage.input, 23);
+            assert_eq!(response.usage.output, 4000);
+            if uses_tool {
+                assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+                assert_eq!(response.tool_calls.len(), 1);
+                let call = &response.tool_calls[0];
+                assert_eq!(call.id, "call-1");
+                assert_eq!(call.name, "echo");
+                assert_eq!(call.arguments, json!({}));
+            } else {
+                assert_eq!(response.finish_reason, FinishReason::Stop);
+                assert_eq!(
+                    response.text,
+                    if case == Case::Text {
+                        "Earlier. Done"
+                    } else {
+                        "Done"
+                    }
+                );
+            }
+        };
+        // Joining locally drops both ends on timeout, including the open SSE socket.
+        tokio::join!(server, client);
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "{case:?}"
+        );
+    }
+
+    async fn check(case: Case) {
+        timeout(Duration::from_secs(5), exchange(case))
+            .await
+            .unwrap_or_else(|_| panic!("reasoning exchange timed out for {case:?}"));
+    }
+
+    #[tokio::test]
+    async fn one_control_post_ends_thinking_without_replacing_the_stream() {
+        check(Case::Accepted).await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_after_reasoning_control_finishes_the_original_stream() {
+        check(Case::ToolAfterControl).await;
+    }
+
+    #[tokio::test]
+    async fn disabling_the_loop_guard_keeps_the_managed_thinking_budget() {
+        check(Case::Disabled).await;
+    }
+
+    #[tokio::test]
+    async fn custom_thinking_limits_apply_to_both_the_request_and_the_live_guard() {
+        check(Case::SmallWindow).await;
+        check(Case::LargeWindow).await;
+    }
+
+    #[tokio::test]
+    async fn progress_alone_does_not_enable_managed_reasoning_controls() {
+        check(Case::Unmanaged).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_control_is_not_retried_and_the_same_answer_finishes() {
+        check(Case::Rejected).await;
+    }
+
+    #[tokio::test]
+    async fn text_or_tool_output_prevents_late_reasoning_control() {
+        check(Case::Text).await;
+        check(Case::Tool).await;
+    }
+
+    #[tokio::test]
+    async fn reasoning_control_requires_a_stable_valid_id_and_authentication() {
+        check(Case::Missing).await;
+        check(Case::Malformed).await;
+        check(Case::Short).await;
+        check(Case::Conflicting).await;
+        check(Case::NoKey).await;
+    }
+}

@@ -669,6 +669,8 @@ pub struct Executor {
     /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
     /// `request_options.block_images`.
     pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Limits on local reasoning, sampled when each generation starts.
+    pub reasoning_policy: Option<Arc<dyn Fn() -> quip_types::ReasoningSettings + Send + Sync>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
@@ -872,6 +874,7 @@ impl Executor {
         let mut output_retries = 0_u32;
         let mut recovering_output = options.retry_output;
         let mut empty_reply = false;
+        let mut thinking_only = false;
         // The policy of the last request this execution sent, which bounds
         // the queued input a boundary delivers in one batch. Until it sends
         // one, the chat's ceiling is not known, so a resumed run's boundary
@@ -972,8 +975,10 @@ impl Executor {
                         .await;
                 }
             }
-            let guidance = recovering_output.then_some(if empty_reply {
-                "Your last reply was empty. Continue the goal with a short answer or one tool call. Check existing results before repeating any work."
+            let guidance = recovering_output.then_some(if thinking_only {
+                "Your last response ended before an answer or tool call. Check prior results before repeating work. Give a short answer or take one small step with a tool now."
+            } else if empty_reply {
+                "Your last reply was empty. Continue the task with a short answer or one tool call. Check existing results before repeating any work."
             } else if output_retries >= 2 {
                 "Take the smallest possible next step now. Quip discarded the unfinished reply and ran none of its tool calls. Check prior results. Use one short tool call or give a concise answer. Make only a small, targeted edit at a time."
             } else {
@@ -1519,12 +1524,16 @@ impl Executor {
                     && local.profile().qwen_reasoning
                     && let Some(level) = options.reasoning
                 {
-                    options.reasoning =
-                        Some(if output_retries >= 2 || level == ReasoningLevel::Off {
+                    options.reasoning = Some(
+                        if output_retries >= 2
+                            || level == ReasoningLevel::Off
+                            || (thinking_only && local.manages_qwen_reasoning())
+                        {
                             ReasoningLevel::Off
                         } else {
                             ReasoningLevel::Low
-                        });
+                        },
+                    );
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
@@ -2225,16 +2234,16 @@ impl Executor {
             let position = pool.map(PoolAdmission::retry_position);
             pool_retry = None;
             drop(permit);
+            let managed_qwen = matches!(provider,
+                ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning());
             let (partial, failure) = match attempt {
                 Attempt::Generated(Generation::Complete(response)) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
-                    // An empty stop contains no executable calls. Retry only
-                    // goal work, sharing the bounded length-recovery budget.
-                    if goal_attempt
-                        && answer.is_none()
-                        && output_retries < 2
+                    // A worker can close thinking but emit no answer. Preserve
+                    // that attempt and share the existing output retry limit.
+                    if (managed_qwen || (goal_attempt && answer.is_none() && output_retries < 2))
                         && response.finish_reason == quip_models::FinishReason::Stop
                         && response.text.trim().is_empty()
                         && response.tool_calls.is_empty()
@@ -2243,6 +2252,34 @@ impl Executor {
                             .iter()
                             .any(|part| matches!(part, quip_models::AssistantPart::ToolCall { .. }))
                     {
+                        let recover = answer.is_none()
+                            && retry.can_retry_output(goal_attempt, output_retries, || {
+                                self.sample_retry_policy()
+                            });
+                        thinking_only =
+                            managed_qwen && (thinking_only || !response.thinking.is_empty());
+                        if managed_qwen {
+                            let reason = bridge::EMPTY_ANSWER.to_string();
+                            let partial = PartialResponse {
+                                thinking: response.thinking,
+                                text: response.text,
+                                usage: response.usage,
+                                finish_reason: Some(response.finish_reason),
+                                ..Default::default()
+                            };
+                            self.persist_partial(
+                                lease,
+                                &mut loaded.branch,
+                                (&partial, provider.model(), progress.thinking_ms()),
+                                &reason,
+                                None,
+                                recover,
+                            )
+                            .await?;
+                            if !recover {
+                                return self.block(lease, reason).await;
+                            }
+                        }
                         progress.clear_stream();
                         output_retries += 1;
                         empty_reply = true;
@@ -2292,6 +2329,7 @@ impl Executor {
                     output_retries = 0;
                     recovering_output = false;
                     empty_reply = false;
+                    thinking_only = false;
                     steering_checked = false;
                     continuing = false;
                     continuation_staged = false;
@@ -2359,6 +2397,10 @@ impl Executor {
                         progress.clear_stream();
                         output_retries += 1;
                         empty_reply = false;
+                        thinking_only = managed_qwen
+                            && !partial.thinking.is_empty()
+                            && partial.text.trim().is_empty()
+                            && partial.tool_calls.is_empty();
                         recovering_output = true;
                         retry_output = true;
                         steering_checked = false;

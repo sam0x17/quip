@@ -766,6 +766,10 @@ pub fn neutralize_request(request: &mut CompletionRequest, tokens: &[&str]) {
     }
 }
 
+// Goal recovery recognizes the complete rendered error in persisted runs.
+pub(crate) const EMPTY_ANSWER: BridgeError =
+    BridgeError::Invalid("provider returned no answer or tool calls");
+
 /// Only complete provider output can become an executable assistant message.
 /// A response with parts keeps their order and seals; its tool calls, its
 /// text and its thinking must agree with the response's fields, which decide
@@ -788,9 +792,7 @@ pub fn assistant_message(
         ));
     }
     if response.text.is_empty() && response.tool_calls.is_empty() {
-        return Err(BridgeError::Invalid(
-            "provider returned no answer or tool calls",
-        ));
+        return Err(EMPTY_ANSWER);
     }
     let parts = if response.parts.is_empty() {
         let mut parts = Vec::with_capacity(response.tool_calls.len() + 2);

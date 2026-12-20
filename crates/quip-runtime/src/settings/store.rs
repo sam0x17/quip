@@ -607,7 +607,7 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// gone, and keeps their comments at the end. A build without such a table
 /// refuses it even when it is empty. `along` limits this to the tables on
 /// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
-/// stays even when empty, and so does an empty `[tools]`, `[retry]` or
+/// stays even when empty, and so does an empty `[tools]`, `[retry]`, `[reasoning]` or
 /// `[ui.terminal]` with a comment on it; one without a comment goes, as a
 /// build from before that table refuses it.
 fn without_empty_tables(
@@ -620,6 +620,7 @@ fn without_empty_tables(
     for (path, default) in [
         (&["tools"][..], settings.tools.is_default()),
         (&["retry"][..], settings.retry.is_default()),
+        (&["reasoning"][..], settings.reasoning.is_default()),
         (&["ui", "terminal"][..], settings.ui.terminal.is_default()),
     ] {
         if default && !commented_table(pruned.as_table(), path) {
@@ -759,6 +760,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     insert_table(&mut document, &["tools"], &settings.tools)?;
     insert_table(&mut document, &["context"], &settings.context)?;
     insert_table(&mut document, &["thinking"], &settings.thinking)?;
+    insert_table(&mut document, &["reasoning"], &settings.reasoning)?;
     insert_table(
         &mut document,
         &["thinking", "models"],
@@ -1581,6 +1583,37 @@ allow_partial_offload = true
         assert_eq!(cleared.settings.capacity.gpus, GpuChoice::All);
         assert!(!cleared.toml.contains(ID));
         assert!(!cleared.toml.contains("[capacity"));
+    }
+
+    #[test]
+    fn default_reasoning_preserves_older_documents_and_partial_edits() {
+        let base = Settings::default().to_toml().unwrap();
+        assert!(!base.contains("[reasoning]"));
+        let explicit = format!(
+            "{base}\n[reasoning]\nbudget_percent = 75\nloop_guard = true\nloop_window_bytes = 8192\n"
+        );
+        assert_eq!(
+            Settings::from_toml(&explicit).unwrap().to_toml().unwrap(),
+            base
+        );
+        let changed = set_leaf(&base, "reasoning.loop_guard", Some("false")).unwrap();
+        let partial = Settings::from_toml(&changed).unwrap();
+        assert_eq!(
+            partial.reasoning,
+            quip_types::ReasoningSettings {
+                budget_percent: 75,
+                loop_guard: false,
+                loop_window_bytes: 8192,
+            }
+        );
+        assert!(!changed.contains("budget_percent"));
+        assert!(!changed.contains("loop_window_bytes"));
+        let reset = set_leaf(&changed, "reasoning.loop_guard", None).unwrap();
+        assert!(!reset.contains("[reasoning]"));
+        assert_eq!(
+            Settings::from_toml(&reset).unwrap().to_toml().unwrap(),
+            base
+        );
     }
 
     #[test]

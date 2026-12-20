@@ -331,8 +331,9 @@ configuration can also use `kind = "environment"` and a variable `name`.
 
 An external endpoint gets OpenAI-style chat completion requests, as oMLX takes
 them. With `protocol = "llama_cpp"` in `[execution]`, an external llama.cpp
-server gets the reasoning fields that Quip's managed llama.cpp backend sends on
-Linux, and `tokenizer_endpoint`, when set, names the server's
+server gets the llama.cpp template and reasoning format fields. Thinking
+budgets and live controls apply only to managed engines. When set,
+`tokenizer_endpoint` names the server's
 `/v1/chat/completions/input_tokens` route instead of an OpenAI-style
 `/v1/tokenize`. Images are still charged conservatively, since Quip does not
 pin that server. The key applies when the daemon next starts and is written
@@ -395,6 +396,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update` | At each automatic check in every terminal using this installation |
+| `next_use` | `[reasoning]` | At the next managed Qwen generation, including during a turn |
 | `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | Terminals read these settings at startup. `/settings` applies interface and Show thinking changes in the current terminal. `/reload` reads the theme, `theme_paths`, Show thinking and `[ui]` again, keeping the current layout. Quiet startup affects the resource listing on reload and the header at the next startup |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
@@ -471,7 +473,7 @@ the prompt read-only, under "Edit prompts over 64 KiB with an external editor
 keys, Page Up, Page Down, Home and End scroll it by wrapped row, so a prompt
 written as one long paragraph can be read to its end, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
-level, goal recovery, agents, Lightpanda, appearance, update checks or
+level, local reasoning limits, goal recovery, agents, Lightpanda, appearance, update checks or
 automatic model retry, or the default model on a managed engine, is saved without
 restarting the daemon; new turns use a saved prompt, skills, context policy,
 default level and default model. On either managed engine the Model row lists the
@@ -635,6 +637,7 @@ a separate file.
 | Skills | `skills.enabled`, `codex`, `claude`, `user`, `project`, `additional_dirs` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
 | Plugin, built-in and disabled skills | `skills.claude_plugins`, `builtin`, `disabled_skills` | none: the file or `quip settings set` | `next_turn` |
 | Context policy | `[context]` | **Context policy** | `next_turn` |
+| Local Qwen safeguards | `[reasoning]` | Thinking budget, llama.cpp loop guard and loop window in **Context policy** | `next_use` |
 | Default thinking level | `thinking.default` | **Default thinking** | `next_turn` |
 | Thinking level per model | `[thinking.models]` | **Thinking per model** | `next_turn` |
 | Goal behavior | `goals.resume_after_restart` | **Resume goals after restart** | `next_use` |
@@ -7840,16 +7843,51 @@ same goal makes three requests. A lasting failure such as a refused
 credential or invalid request blocks the goal immediately. Stopping the
 engine makes the goal wait for it without charging a failure.
 
-A model can also exhaust a single response while the context still has
-space. The managed Mac engine gets a thinking budget of three quarters
-of the output limit when thinking is enabled. With a 32,768-token limit
-that leaves 8,192 tokens for closing markers, text and calls if the
-engine enforces the budget. Compaction still depends on context usage and the chat's settings.
+A model can exhaust a single response while the context still has space.
+Use **Context policy** in `/settings` or `quip settings set` to change
+how managed Qwen workers handle thinking. Changes apply to the next
+generation, including during a turn. The defaults are
+
+```toml
+[reasoning]
+budget_percent = 75
+loop_guard = true
+loop_window_bytes = 8192
+```
+
+For example, `quip settings set reasoning.budget_percent 60` asks the
+engine to close thinking after 60% of each request's output allowance.
+Values from 1 through 99 set a percentage. Zero removes this limit.
+On llama.cpp Quip sends `reasoning_budget_tokens` and on oMLX it sends
+`thinking_budget`. At the default 75%, a 32,768-token response has
+8,192 tokens left for closing markers, text and calls if the worker
+enforces the limit. Effort, the total output limit and the compaction
+policy stay unchanged.
+
+On managed llama.cpp the loop guard works independently of that limit.
+It looks for very low variety among 16-byte phrases over two windows
+of reasoning, checking every quarter window. A varied window resets
+the count. Changing counters alone can still indicate repetition.
+The window accepts 4,096 through 32,768 bytes. A larger window gives
+productive but repetitive work longer to finish. Use
+`quip settings set reasoning.loop_guard false` to turn the guard off.
+
+Before any text or tool call, Quip can send one authenticated
+`reasoning_end` request for the current model and completion ID to the
+same loopback worker. It continues reading the original stream even
+when control fails. Only that stream can supply the reply and tool calls.
+Dropping the stream cancels any outstanding control. External endpoints,
+probes, token counts and summaries keep their existing request formats.
 
 When the provider reports a length stop, a goal can retry that response
 twice within the same turn. Quip asks for smaller steps and checks for
-queued steering. For Qwen the first recovery request uses low effort,
-then the second turns thinking off. If already off, it stays off.
+queued steering. For Qwen the first recovery request normally uses low
+effort, then the second turns thinking off. If already off, it stays off.
+When a managed Qwen response contains only thinking and ends with
+`length` or `stop`, Quip can turn thinking off on the first retry.
+That retry uses the same allowance, including on ordinary turns.
+If a managed Qwen reply still ends with a blank answer and no tool calls
+after that allowance runs out, Quip saves the attempt and blocks the turn.
 The next accepted response restores normal behavior. Quip saves each
 discarded attempt for inspection. Its incomplete calls never run.
 Ordinary turns can also recover up to twice, even when the model was

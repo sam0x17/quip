@@ -1678,6 +1678,157 @@ async fn a_thinking_only_cutoff_reduces_effort_for_one_response_and_respects_the
 }
 
 #[tokio::test]
+async fn managed_qwen_recovers_thinking_only_stops_and_restores_xhigh_after_one_tool() {
+    for reason in ["stop", "length"] {
+        let server = FakeServer::start(vec![
+            Reply {
+                bytes: [
+                    delta(
+                        json!({"reasoning_content":"stuck reasoning"}),
+                        json!(reason),
+                    ),
+                    b"data: [DONE]\n\n".to_vec(),
+                ]
+                .concat(),
+                hold_open: false,
+                status: 200,
+            },
+            tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"done.txt","content":"ok"}),
+            ),
+            answer("Finished."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.provider = OpenAiProvider::new(
+            server.endpoint.clone(),
+            ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .with_prompt_progress()
+        .with_managed_reasoning()
+        .into();
+        fixture.executor.request_options.reasoning = Some(quip_types::ReasoningLevel::Xhigh);
+        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        fixture.executor.reasoning_policy = Some(Arc::new(move || quip_types::ReasoningSettings {
+            budget_percent: if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                75
+            } else {
+                50
+            },
+            ..Default::default()
+        }));
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(requests[0]["reasoning_effort"], "xhigh");
+        assert_eq!(
+            requests[0]["reasoning_budget_tokens"],
+            requests[0]["max_tokens"].as_u64().unwrap() * 3 / 4
+        );
+        assert_eq!(requests[1]["reasoning_effort"], "off");
+        assert!(requests[1].get("reasoning_budget_tokens").is_none());
+        assert_eq!(requests[2]["reasoning_effort"], "xhigh");
+        assert_eq!(
+            requests[2]["reasoning_budget_tokens"],
+            requests[2]["max_tokens"].as_u64().unwrap() / 2
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.to_string().contains("stuck reasoning"))
+        );
+        assert_eq!(fixture.tools().len(), 1);
+        let history = attempts(&fixture);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].1["output_recovery"], true);
+    }
+}
+
+#[tokio::test]
+async fn a_blank_managed_reply_at_the_retry_limit_is_saved_and_never_completes_the_turn() {
+    for (limit, blank, goal) in [
+        (0, "", false),
+        (0, "\n", false),
+        (2, "", false),
+        (2, "  \n", false),
+        (2, "", true),
+        (2, "\n", true),
+    ] {
+        let script = (0..=limit)
+            .map(|index| Reply {
+                bytes: [
+                    delta(
+                        json!({
+                            "reasoning_content": if index == 0 { "no answer" } else { "" },
+                            "content": blank,
+                        }),
+                        json!("stop"),
+                    ),
+                    b"data: [DONE]\n\n".to_vec(),
+                ]
+                .concat(),
+                hold_open: false,
+                status: 200,
+            })
+            .collect();
+        let server = FakeServer::start(script).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.provider = OpenAiProvider::new(
+            server.endpoint.clone(),
+            ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .with_prompt_progress()
+        .with_managed_reasoning()
+        .into();
+        fixture.executor.retry_policy = Some(Arc::new(move || RetryPolicy {
+            max_retries: limit,
+            ..RetryPolicy::BASELINE
+        }));
+        let outcome = tokio::time::timeout(
+            HANG,
+            fixture.executor.execute_with_goal_prompt(
+                fixture.run.lease(),
+                Cancellation::new(),
+                goal.then_some("Write one file."),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The runtime uses this exact persisted string to offer /goal resume.
+        assert_eq!(outcome, TurnOutcome::Blocked {
+            reason: "context is not valid for this request: provider returned no answer or tool calls".into(),
+        });
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1 + limit as usize);
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .all(|r| r["reasoning_effort"] == "off")
+        );
+        assert!(fixture.tools().is_empty());
+        let history = attempts(&fixture);
+        assert_eq!(history.len(), requests.len());
+        for (i, (_, details, _)) in history.iter().enumerate() {
+            assert_eq!(details["output_recovery"] == true, i < limit as usize);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_goal_discards_cutoff_calls_and_keeps_already_settled_tools() {
     let server = FakeServer::start(vec![
         tool_reply(

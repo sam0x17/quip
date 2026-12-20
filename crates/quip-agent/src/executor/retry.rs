@@ -121,7 +121,16 @@ impl RequestRetry {
     ) -> bool {
         error.kind == ErrorKind::Truncated
             && partial.finish_reason == Some(quip_models::FinishReason::Length)
-            && output_retries < 2
+            && self.can_retry_output(goal_attempt, output_retries, policy)
+    }
+
+    pub(super) fn can_retry_output(
+        &self,
+        goal_attempt: bool,
+        output_retries: u32,
+        policy: impl FnOnce() -> RetryPolicy,
+    ) -> bool {
+        output_retries < 2
             && (goal_attempt || self.attempt.saturating_add(output_retries) < policy().ceiling())
     }
 }

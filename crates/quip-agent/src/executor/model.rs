@@ -94,7 +94,8 @@ impl Executor {
                             send.send_replace(Some(counts));
                         }) as _
                     });
-                    return local.stream_with_slot_check(request, report, current).await;
+                    let settings = self.reasoning_policy.as_ref().map(|read| read()).unwrap_or_default();
+                    return local.stream_with_reasoning(request, report, current, settings).await;
                 }
                 provider.stream(request).await
             }) => result,
