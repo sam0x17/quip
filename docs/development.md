@@ -1636,8 +1636,10 @@ The prediction does not change any limit.
   GPU and picks the best quantization tier that has download pins and fits
   ([capacity planning](linux-feasibility.md#capacity-planning)). Memory held
   by Quip's own loaded worker counts as free, because a probe stops it first;
-  other compute processes' memory does not. It always plans one instance with
-  one inference slot and says why.
+  other compute processes' memory does not. The ordinary probe tests one
+  request on one model copy. During normal use multiple chats can share
+  that copy. Their context windows and available memory determine how many
+  can run at once. See GPU Allocation in `/model` for a packing estimate.
 - The fallback follows the selected hardware and model. A pin or applicable
   measurement takes precedence. The plan reports which ceiling applies.
   External endpoints retain their configured value.

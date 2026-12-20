@@ -25,8 +25,8 @@ pub use native::{
 };
 pub use notices::ImportNotice;
 pub use system::{
-    CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SectionCache, SectionUnavailable, SystemState,
-    store_large_sections,
+    CUSTOM_PROMPT_SECTION, DEFAULT_SYSTEM_PROMPT, SYSTEM_OVERRIDE_SECTION, SectionCache,
+    SectionUnavailable, SystemState, store_large_sections,
 };
 
 use quip_types::{Message, Role, UserShellResult};

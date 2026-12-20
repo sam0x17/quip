@@ -2445,7 +2445,7 @@ async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320()
     assert_eq!(decision.output_tokens, 23_040);
     assert_eq!(decision.quantization.as_deref(), Some("Q3_K_M"));
     // The Linux bound and its reasons.
-    assert!(decision.reasons[0].contains("One llama.cpp router drives one GPU"));
+    assert!(decision.reasons[0].contains("One model copy uses one GPU"));
     assert!(
         decision
             .reasons
@@ -3725,7 +3725,7 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_933_888() {
     );
     assert_eq!(
         report.decision.reasons[0],
-        "One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet."
+        "One model copy is split by layers across 2 GPUs."
     );
     assert_eq!(
         report

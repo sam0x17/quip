@@ -1160,6 +1160,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When no tools are available, the built-in prompt asks for a direct
+  answer and tells the model to avoid simulating tool calls.
+- Linux probe reports now explain how several chats can share one
+  model copy and where to find the GPU allocation estimate.
 - When an answer or a child report arrives before the current turn
   ends, the agent can read it and set another wait in the same turn.
   Previously, Quip could reject the new wait even after the first

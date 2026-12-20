@@ -359,6 +359,62 @@ async fn tool_flags_reach_a_new_chat_at_creation_and_replace_or_keep_a_saved_one
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn the_default_prompt_tracks_tool_selection_across_turns() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let mut config = config(endpoint);
+    config.custom_system_prompt = "Keep the answer short.".into();
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let chat = fixture.session(&mut client).await;
+    let disabled = ToolFlags {
+        no_tools: Some(NoTools::All),
+        ..ToolFlags::default()
+    };
+    let read = ToolFlags {
+        tools: Some(vec!["read".into()]),
+        ..ToolFlags::default()
+    };
+    for (flags, enabled) in [(disabled.clone(), false), (read, true), (disabled, false)] {
+        let setup = chat_setup::PreparedSetup {
+            tools: Some(flags),
+            ..Default::default()
+        };
+        bounded(apply(
+            &mut client,
+            chat.id,
+            &setup,
+            false,
+            ChatOrigin::Existing,
+        ))
+        .await
+        .unwrap();
+        let run = settings::turn(&mut client, &chat, "Reply with only OK.").await;
+        let (mut stream, body) = request(&listener).await;
+        let system = settings::system(&body);
+        assert!(system.contains("Keep the answer short."));
+        assert_eq!(
+            system.contains("No tools are available for this request."),
+            !enabled
+        );
+        assert_eq!(system.contains("using the available tools"), enabled);
+        assert_eq!(system.contains("Report what you changed"), enabled);
+        assert_eq!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
+            enabled
+        );
+        goals::say(&mut stream, "OK").await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+    }
+    drop(client);
+    daemon.stop().await;
+}
+
 /// `--models` gives a chat without history its scope, the levels its
 /// patterns gave, and the scoped model it starts on, which a turn then
 /// uses; a chat with history gets the scope and keeps its model.

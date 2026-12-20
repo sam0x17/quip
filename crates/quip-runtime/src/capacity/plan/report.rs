@@ -609,12 +609,19 @@ impl ProbePlan {
                     .map_or(String::new(), |limit| format!(", limited by {limit}"))
             ));
         }
-        line(format!(
-            "  Instances: {} with {} inference slot{} each",
-            prediction.instances,
-            prediction.parallel,
-            if prediction.parallel == 1 { "" } else { "s" }
-        ));
+        if self.backend.as_deref() == Some("llama.cpp")
+            && prediction.instances == 1
+            && prediction.parallel == 1
+        {
+            line("  Probe setup: 1 model copy, 1 request at a time".into());
+        } else {
+            line(format!(
+                "  Instances: {} with {} inference slot{} each",
+                prediction.instances,
+                prediction.parallel,
+                if prediction.parallel == 1 { "" } else { "s" }
+            ));
+        }
         if let Some(tokens) = prediction.output_tokens {
             line(format!("  Output: {} tokens", grouped(u64::from(tokens))));
         }

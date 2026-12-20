@@ -539,8 +539,9 @@ pub(crate) fn instances_decision(paths: &RuntimePaths) -> Result<InstancesDecisi
         quip_runtime::ExecutionSettings::ManagedLlamaCpp(_)
     ) {
         return Ok(InstancesDecision {
-            message: "Instances: 1. Managed llama.cpp runs one copy with one inference slot, \
-                      even when the model is split across several GPUs."
+            message: "Instances: 1. Chats can share this model copy. Available memory and each \
+                      chat's context window determine how many can run at once. See /model → GPU \
+                      Allocation for an estimate."
                 .into(),
             probe: false,
             current: 1,

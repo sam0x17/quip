@@ -543,14 +543,15 @@ fn linux_runs_one_instance_with_one_slot_and_says_why() {
         (1, 1, 1, 1)
     );
     assert_eq!(plan.reasons.len(), 3);
-    assert!(plan.reasons[0].contains("One llama.cpp router drives one GPU"));
+    assert!(plan.reasons[0].contains("One model copy uses one GPU"));
     // linux-engine measured the worker at 19,024 MiB with 5,042 MiB free.
     assert_eq!(
         plan.reasons[1],
         "A second resident copy needs 17,220 MiB of GPU memory for its weights and projector \
          alone; 5,041 MiB would remain after one copy at 32,768 tokens."
     );
-    assert!(plan.reasons[2].contains("--parallel 1"));
+    assert!(plan.reasons[2].contains("probe measures one request at a time (--parallel 1)"));
+    assert!(plan.reasons[2].contains("chats can share a model copy"));
     assert_eq!(plan.alternatives[0].context_tokens, Some(184_320));
     assert!(!plan.alternatives[1].available);
     assert_eq!(
@@ -572,10 +573,11 @@ fn linux_names_one_copy_split_across_several_gpus() {
     assert_eq!((plan.instances, plan.parallel), (1, 1));
     assert_eq!(
         plan.reasons[0],
-        "One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet."
+        "One model copy is split by layers across 2 GPUs."
     );
     assert_eq!(plan.alternatives[0].context_tokens, Some(765_952));
-    assert!(plan.reasons[2].contains("--parallel 1"));
+    assert!(plan.reasons[2].contains("probe measures one request at a time (--parallel 1)"));
+    assert!(plan.reasons[2].contains("chats can share a model copy"));
 }
 
 /// A probe of one copy split across several GPUs takes longer, as its
@@ -1962,6 +1964,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
              (GPU-00000002…).",
             "  GPUs: all",
             "  Context: 933,888 tokens, limited by GPU 0's memory",
+            "  Probe setup: 1 model copy, 1 request at a time",
             "  GPU memory per GPU, at 933,888 tokens:",
             "  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,964 MiB \
              predicted",
@@ -1969,7 +1972,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
              predicted",
             "  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism off",
             "  - Q3_K_M (rank 1): chosen, 933,888 tokens",
-            "  One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet.",
+            "  One model copy is split by layers across 2 GPUs.",
             "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
              with per-GPU shares from the GGUF layer sizes and the two-GPU qualification of \
              2026-12-12; a probe measures them.",
