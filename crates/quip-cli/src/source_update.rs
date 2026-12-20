@@ -292,6 +292,9 @@ impl BuildTarget {
             return Err(unsafe_target());
         }
         check_contents(&path, target.dev(), build)?;
+        if build {
+            quip_runtime::capacity::host::mac::exclude_cache_from_backup(&path);
+        }
         Ok(Some(Self { path, lock }))
     }
 
@@ -345,6 +348,15 @@ fn check_contents(path: &Path, device: u64, build: bool) -> io::Result<()> {
         return Err(unsafe_target());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn exclude_existing_target(config: &Path) {
+    if !quip_runtime::capacity::host::mac::cache_is_excluded(&config.join(TARGET))
+        && let Ok(Some(target)) = BuildTarget::open(config, false)
+    {
+        quip_runtime::capacity::host::mac::exclude_cache_from_backup(&target.path);
+    }
 }
 
 /// Returns false if there is no cache. A concurrent build or clean returns
@@ -809,6 +821,25 @@ mod tests {
         assert!(command.as_std().get_envs().any(|(key, value)| {
             key == "CARGO_TARGET_DIR" && value == Some(config.join(TARGET).as_os_str())
         }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_targets_are_excluded_on_creation_upgrade_and_recreation() {
+        use quip_runtime::capacity::host::mac::cache_is_excluded;
+        let (_root, config) = config();
+        let path = config.join(TARGET);
+        let cache = build_target(&config);
+        assert!(cache_is_excluded(&path));
+        assert!(!cache_is_excluded(&config));
+        rustix::fs::removexattr(&path, "com.apple.metadata:com_apple_backup_excludeItem").unwrap();
+        assert!(!cache_is_excluded(&path));
+        drop(cache);
+        exclude_existing_target(&config);
+        assert!(cache_is_excluded(&path));
+        assert!(clean(&config).unwrap());
+        let next = build_target(&config);
+        assert!(cache_is_excluded(&next.path));
     }
 
     #[test]

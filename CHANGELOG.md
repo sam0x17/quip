@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- `quip clean` now clears the managed oMLX inference cache as well as
+  cached source builds. On macOS, Quip excludes both cache directories
+  from Time Machine backups. Installed models and chats stay in place.
 - In `quip status`, the **Reserved** column shows how much context each
   active chat holds in a shared model pool. The column appears when the
   daemon can match a reservation to a chat.

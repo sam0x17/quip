@@ -1,3 +1,8 @@
+mod cache;
+pub(crate) use cache::clean_cache;
+#[cfg(target_os = "macos")]
+pub use cache::exclude_existing_caches;
+pub use cache::{clean_offline_cache, has_cache};
 mod rows;
 mod switching;
 use rows::{Row, StoreGate};
@@ -438,11 +443,9 @@ impl ManagedOmlxPlan {
         owned_directory(&root).map_err(engine_error)?;
         // Production may have stopped for a probe that just ended.
         let process_lease = settled_engine_lease(&root).await.map_err(engine_error)?;
-        let cache = root.join(format!(
-            "cache-{OMLX_VERSION}-{}-{}",
-            self.catalog.id, self.catalog.mac_artifact.revision,
-        ));
+        let cache = root.join(cache::name(self.catalog));
         owned_directory(&cache).map_err(engine_error)?;
+        crate::capacity::host::mac::exclude_cache_from_backup(&cache);
         // A pinned count ignores the receipt's; an automatic one adopts it.
         let validated = self
             .capacity_target()

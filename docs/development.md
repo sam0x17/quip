@@ -2443,10 +2443,28 @@ Before staging the executable Quip compares the full commit in Cargo's
 receipt and the short commit printed by the new binary with the requested
 revision. The crates.io updater uses its own build directories.
 
-Run `quip clean` to reclaim this build space. The next source update
-recompiles dependencies. Cleaning leaves installed versions, update
-receipts, settings, models and chats in place. It refuses an active build,
-a linked target or a directory without Quip's ownership marker.
+Run `quip clean` to remove this build cache and the managed oMLX disk
+cache. The next update recompiles dependencies and the next model request
+rebuilds its inference cache. Quip keeps installed versions, update
+receipts, settings, models and chats. It refuses an active build, a linked
+target or a directory without Quip's ownership marker.
+
+The build cache is removed first. If a managed inference server holds
+the cache lock, the CLI asks its daemon to clear the cache in one engine
+transition. An idle server restarts with its previous model inventory.
+A deliberately stopped server stays stopped. If a request is active or
+queued, or a capacity probe is running, retry after it finishes. The
+build cache may already be gone. With no engine running, cleanup works
+offline and needs no daemon. Quip checks the engine lease and the known
+cache layout for the pinned models before removing blocks. Unexpected
+files, links and unrelated sibling directories are left alone.
+
+On macOS, Quip marks the build directory and each managed oMLX disk
+cache for exclusion from Time Machine on creation and reuse. Startup
+also checks for caches left by earlier versions. The exclusion belongs
+to the directory, leaving models and the journal eligible for backup.
+A filesystem that cannot store the attribute can still use the cache.
+Exclusions do not prune existing backups or local snapshots.
 
 If another updater is running in the same private state directory,
 `quip update` follows it through completion. It replays up to 1 MiB of

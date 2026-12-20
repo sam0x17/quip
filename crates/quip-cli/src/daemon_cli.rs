@@ -420,6 +420,13 @@ async fn foreground(
             eprintln!("quip: {notice}");
         }
     }
+    // A previous build may have populated the caches before it could
+    // exclude them. Repair the marks on upgrade, before engine launch.
+    #[cfg(target_os = "macos")]
+    {
+        crate::source_update::exclude_existing_target(&paths.config);
+        quip_runtime::engine::omlx::exclude_existing_caches(&paths.state);
+    }
     let baseline =
         quip_runtime::SettingsBaseline::new(store.clone(), snapshot.clone(), effective.clone());
     let state = paths.state.clone();

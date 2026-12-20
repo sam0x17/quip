@@ -32,6 +32,7 @@ use tokio::{
     time::Instant,
 };
 
+mod cache;
 mod gpu_switch;
 #[cfg(test)]
 mod independent;
@@ -2490,6 +2491,10 @@ impl EngineController {
         let result = async {
             let affected_runs = match command {
                 EngineCommand::Status => Vec::new(),
+                EngineCommand::CleanCache => {
+                    Box::pin(managed.clean_cache(paths)).await?;
+                    Vec::new()
+                }
                 EngineCommand::Start => {
                     managed.start(paths).await?;
                     Vec::new()
@@ -3156,6 +3161,141 @@ mod tests {
         async fn restart(controller: &mut EngineController, paths: &RuntimePaths) {
             controller
                 .command(paths, EngineCommand::Restart { force: false })
+                .await
+                .unwrap();
+        }
+
+        fn cache_directory(fixture: &Fixture) -> PathBuf {
+            let generations = fixture.generations();
+            let settings = fs::read(generations.first().unwrap().join("settings.json")).unwrap();
+            let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+            PathBuf::from(settings["cache"]["ssd_cache_dir"].as_str().unwrap())
+        }
+
+        #[tokio::test]
+        async fn cache_clean_protects_requests_and_preserves_a_deliberate_stop() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+            let (mut controller, _) = EngineController::initialize(paths, Some(plan), None)
+                .await
+                .unwrap();
+            let routes = controller.routes().unwrap();
+            let before = fixture.generations();
+            let cache = cache_directory(&fixture);
+            let shard = cache.join("a");
+            fs::DirBuilder::new().mode(0o700).create(&shard).unwrap();
+            let block = shard.join(format!("{}.safetensors", "a".repeat(64)));
+            fs::write(&block, b"cache block").unwrap();
+            let request = routes
+                .route_model(SessionId::new(), None, false, fixture.model, None)
+                .await
+                .unwrap();
+            let error = controller
+                .command(paths, EngineCommand::CleanCache)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Busy);
+            drop(request);
+            // Also check for requests seen by the backend alone.
+            let mode = before.first().unwrap().join("fixture-mode");
+            fs::write(&mode, "loading").unwrap();
+            let error = controller
+                .command(paths, EngineCommand::CleanCache)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Busy);
+            fs::remove_file(mode).unwrap();
+            assert_eq!(fixture.generations(), before);
+            assert!(block.exists());
+
+            // A request arriving after withdrawal must wait for the
+            // replacement instead of seeing the engine as disabled.
+            let mut generations = routes.generations.subscribe();
+            let (status, route) = tokio::join!(
+                async {
+                    controller
+                        .command(paths, EngineCommand::CleanCache)
+                        .await
+                        .unwrap()
+                },
+                async {
+                    generations.changed().await.unwrap();
+                    assert!(routes.is_available());
+                    routes
+                        .route_model(SessionId::new(), None, false, fixture.model, None)
+                        .await
+                }
+            );
+            assert!(route.is_some());
+            drop(route);
+            assert!(status.process_id.is_some() && !status.inhibited);
+            assert!(status.affected_runs.is_empty());
+            assert_eq!(
+                read_engine_intent(&paths.state).unwrap(),
+                EngineIntent::Unrecorded
+            );
+            assert!(cache.is_dir() && !block.exists());
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+            let status = controller
+                .command(paths, EngineCommand::CleanCache)
+                .await
+                .unwrap();
+            assert!(status.inhibited && status.process_id.is_none());
+            assert_eq!(
+                read_engine_intent(&paths.state).unwrap(),
+                EngineIntent::Inhibited
+            );
+            assert!(!cache.exists());
+        }
+
+        #[tokio::test]
+        async fn a_refused_cache_file_still_restores_the_engine() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+            let (mut controller, _) = EngineController::initialize(paths, Some(plan), None)
+                .await
+                .unwrap();
+            let routes = controller.routes().unwrap();
+            let unexpected = cache_directory(&fixture).join("notes.txt");
+            fs::write(&unexpected, b"keep").unwrap();
+            let (error, _) = fixture
+                .launch(async || {
+                    controller
+                        .command(paths, EngineCommand::CleanCache)
+                        .await
+                        .unwrap_err()
+                })
+                .await;
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
+            assert!(controller.has_process() && routes.is_available());
+            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+            assert_eq!(
+                read_engine_intent(&paths.state).unwrap(),
+                EngineIntent::Unrecorded
+            );
+
+            fs::remove_file(unexpected).unwrap();
+            fixture.fail_next_launch();
+            let error = controller
+                .command(paths, EngineCommand::CleanCache)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("quip engine start"));
+            assert!(!controller.has_process() && !routes.is_available());
+            assert_eq!(
+                read_engine_intent(&paths.state).unwrap(),
+                EngineIntent::Unrecorded
+            );
+            controller
+                .command(paths, EngineCommand::Start)
+                .await
+                .unwrap();
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
                 .await
                 .unwrap();
         }

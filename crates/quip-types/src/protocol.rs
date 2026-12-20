@@ -150,9 +150,15 @@ pub enum ContextClamp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EngineCommand {
+    /// Remove disposable oMLX cache blocks during an idle engine transition.
+    CleanCache,
     Start,
-    Stop { force: bool },
-    Restart { force: bool },
+    Stop {
+        force: bool,
+    },
+    Restart {
+        force: bool,
+    },
     Status,
 }
 

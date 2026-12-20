@@ -15,6 +15,7 @@ mod asset_download;
 mod capacity_view;
 mod cargo_install;
 mod chat_flags;
+mod clean_cli;
 mod companion;
 mod connect_cli;
 mod daemon_cli;
@@ -385,7 +386,7 @@ enum Action {
     },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
-    /// Remove the cached Cargo build files used by source updates.
+    /// Remove cached update builds and managed oMLX inference data. Keep models and chats.
     Clean,
     /// Inspect the chats and settings of your previous setup before migration.
     Migration {
@@ -1064,16 +1065,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Extension { command } => extension_cli::run(paths, command).await?,
         Action::Trust { command } => trust_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
-        Action::Clean => match source_update::clean(&paths.config) {
-            Ok(true) => println!("Removed the Quip update build cache."),
-            Ok(false) => println!("No cached Quip update builds."),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err(
-                    "Quip is using the build cache. Try again after the update finishes.".into(),
-                );
-            }
-            Err(error) => return Err(error.into()),
-        },
+        Action::Clean => clean_cli::run(&paths).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Deliver(options) => deliver_cli::run(&paths, options).await?,

@@ -258,6 +258,61 @@ fn sysctl_string(name: &str) -> Option<String> {
         .ok()
 }
 
+/// Give an owned cache a sticky Time Machine exclusion. Callers validate
+/// the cache and hold its lease. Only this directory gets the attribute,
+/// so replacing it does not exclude unrelated future contents at the path.
+pub fn exclude_cache_from_backup(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    if mark_cache(path).is_err() {
+        eprintln!("quip: could not exclude a cache from Time Machine");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+#[cfg(any(target_os = "macos", test))]
+const EXCLUSION: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+// The binary property list for the string "com.apple.backupd" written by
+// tmutil addexclusion. Apply through the open directory to avoid following
+// a replacement link or waiting on the backup service during engine launch.
+#[cfg(any(target_os = "macos", test))]
+const STICKY: &[u8; 61] = b"bplist00_\x10\x11com.apple.backupd\x08\
+    \0\0\0\0\0\0\x01\x01\
+    \0\0\0\0\0\0\0\x01\
+    \0\0\0\0\0\0\0\0\
+    \0\0\0\0\0\0\0\x1c";
+
+/// Skip a full ownership scan on startup if this cache already has its mark.
+#[cfg(target_os = "macos")]
+pub fn cache_is_excluded(path: &std::path::Path) -> bool {
+    let mut value = [0u8; STICKY.len()];
+    rustix::fs::lgetxattr(path, EXCLUSION, &mut value[..]) == Ok(value.len()) && &value == STICKY
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mark_cache(path: &std::path::Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, XattrFlags, fgetxattr, fsetxattr, open};
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?);
+    let metadata = dir.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || path.canonicalize()? != path
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut value = [0u8; STICKY.len()];
+    if fgetxattr(&dir, EXCLUSION, &mut value[..]) != Ok(value.len()) || &value != STICKY {
+        fsetxattr(&dir, EXCLUSION, STICKY, XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,4 +479,56 @@ mod tests {
         assert!(sysctls.memory_bytes.is_some() && sysctls.os_version.is_some());
         assert!(!MacFacts::from_sysctls(&sysctls).translated);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn backup_exclusion_rejects_links_and_nonprivate_directories() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let link = root.join("link");
+    symlink(&root, &link).unwrap();
+    assert!(mark_cache(&link).is_err());
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        mark_cache(&shared).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn time_machine_mark_follows_the_cache_and_spares_its_sibling() {
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cache = root.join("cache");
+    let moved = root.join("moved");
+    let sibling = root.join("models");
+    for path in [&cache, &sibling] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let marked =
+        |path: &std::path::Path| rustix::fs::getxattr_query(path, EXCLUSION) == Ok(STICKY.len());
+    assert!(!marked(&cache));
+    exclude_cache_from_backup(&cache);
+    fs::rename(&cache, &moved).unwrap();
+    assert!(marked(&moved));
+    assert!(!marked(&sibling));
+    assert!(!marked(&root));
+    // A temporary parent may itself be excluded, so also check the
+    // directory attribute above.
+    let output = super::command::run_within(
+        std::path::Path::new("/usr/bin/tmutil"),
+        &[std::ffi::OsStr::new("isexcluded"), moved.as_os_str()],
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(output.contains("[Excluded]"));
 }

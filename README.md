@@ -107,7 +107,9 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 The Git install checks for updates when you open a terminal chat and every five minutes while it stays open. All terminals share the same check interval. With `quip connect`, each machine uses its own settings. Quip builds in the background and switches between turns once all active work finishes. An untouched blank tab reopens automatically. Edited unsaved chats and temporary chats hold the update until saved or closed.
 
-Quip reuses Cargo build output in `~/.quip/target`. Run `quip clean` to free that space. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
+Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
+
+Run `quip clean` before a migration to clear cached builds in `~/.quip/target` and the managed oMLX inference cache. Quip keeps your models, chats and settings. On macOS, Quip marks both caches for exclusion from Time Machine. The next update and the first prompt after cleanup can take longer.
 
 Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
 
