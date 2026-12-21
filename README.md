@@ -79,6 +79,10 @@ Run `quip models` for separate tables of installed models and available download
 
 Open `/model` to see which models are installed and which you can download. With `quip connect`, the list and download progress come from the remote machine. You can switch this chat to a model it serves. To install or remove files or change the default, open Quip on that machine.
 
+The picker shows full local model names, including the weight format. Search by name or ID, press Enter to choose a model, then pick a reasoning level. The footer uses the short ID when space is tight.
+
+To try [NVIDIA Nemotron Labs Cascade 3 30B A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B), select it under **Available** or run `quip model download nemotron-cascade-3`. This experimental option is text-only and offers **high** (thinking on) and **off**. Earlier images stay in the chat and appear as placeholders to Cascade. Allow about 33.6 GB of disk space for the Mac oQ8e weights or 19.9 GB for the default Linux Q3_K_M weights. Quip also recognizes the pinned Linux Q4_K_M weights (24.5 GB). Context requires additional memory. Qwen4 Uncensored remains the default.
+
 In a local chat, choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
 
 After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. On managed Mac and Linux engines, chats following the default switch on their next turn. A running turn keeps its model. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.

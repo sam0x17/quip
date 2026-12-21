@@ -1762,6 +1762,46 @@ fn thinking_only(reason: &str) -> Reply {
 }
 
 #[tokio::test]
+async fn cascade_recovers_a_thinking_only_reply_and_restores_thinking_after_the_tool() {
+    for reason in ["stop", "length"] {
+        let server = FakeServer::start(vec![
+            thinking_only(reason),
+            tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"done.txt","content":"ok"}),
+            ),
+            answer("Finished."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.provider = OpenAiProvider::new(
+            server.endpoint.clone(),
+            ProviderProfile::managed_llama_cpp(quip_models::catalog::CASCADE_ID),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .with_prompt_progress()
+        .into();
+        fixture.executor.request_options.reasoning = Some(quip_types::ReasoningLevel::High);
+        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::BASELINE));
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 3);
+        for (request, enabled) in requests.iter().zip([true, false, true]) {
+            assert_eq!(request["chat_template_kwargs"]["enable_thinking"], enabled);
+            assert!(request.get("reasoning_budget_tokens").is_none());
+            assert!(!request.to_string().contains("stuck reasoning"));
+        }
+        assert_eq!(fixture.tools().len(), 1);
+        assert_eq!(attempts(&fixture)[0].1["output_recovery"], true);
+    }
+}
+
+#[tokio::test]
 async fn managed_qwen_recovers_thinking_only_stops_and_restores_xhigh_after_one_tool() {
     for reason in ["stop", "length"] {
         let server = FakeServer::start(vec![

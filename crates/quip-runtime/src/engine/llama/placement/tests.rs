@@ -212,6 +212,13 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
         let files = linux_model_files(entry);
         let bytes = files.weights_bytes;
         let placement = WeightPlacement::full_offload(bytes, files.projector_bytes);
+        if entry.family == quip_models::catalog::CASCADE_FAMILY {
+            assert_eq!(placement.projector_bytes, 0);
+            assert_eq!(placement.gpu_bytes, 19_643_158_272);
+            assert_eq!(bytes.mtp, 0);
+            assert_eq!(placement.host_bytes, bytes.size - bytes.gpu_resident);
+            continue;
+        }
         assert_eq!(placement.projector_bytes, EXPECTED.projector_bytes);
         // 16,362.6 MiB of weights and 857.6 MiB of projector.
         assert_eq!(placement.gpu_mib(), 17_221);

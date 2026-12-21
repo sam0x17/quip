@@ -312,7 +312,14 @@ fn plan_linux_setup(
         .unwrap_or_default();
     let split = used.len() > 1;
     // What each used GPU holds of the chosen tier, in CUDA order.
-    let mut holdings = Vec::new();
+    let mut holdings = if used.len() == 1 {
+        vec![GpuHolding {
+            projector: model.mac_profile.capabilities.supports_images,
+            ..GpuHolding::whole()
+        }]
+    } else {
+        Vec::new()
+    };
     if !used.is_empty() {
         let devices = used
             .iter()
@@ -469,11 +476,7 @@ fn gpu_lines(
         format!("  {label}: {name}, {total}, {free}{role}")
     };
     for (cuda, gpu) in selection.used.iter().enumerate() {
-        let holding = if used == 1 {
-            Some(GpuHolding::whole())
-        } else {
-            holdings.get(cuda).cloned()
-        };
+        let holding = holdings.get(cuda).cloned();
         rows.push((
             gpu.details.as_ref().and_then(|details| details.index),
             describe(
@@ -1607,10 +1610,18 @@ mod preflight_tests {
             quip_process: &|_| false,
         };
         let eligible = Eligibility::llama(host.facts, host.gpus, host.options, host.choice);
-        let lines = gpu_lines(&host, &eligible.gpus.unwrap(), &[]);
+        let selection = eligible.gpus.unwrap();
+        let lines = gpu_lines(&host, &selection, &[GpuHolding::whole()]);
         assert!(lines[0].contains("1 of 2 used"));
         assert!(lines[1].contains("1% VRAM limit is too small for a split"));
-        assert!(lines[2].contains("every layer"));
+        assert!(lines[2].contains("every layer, the vision projector"));
+        let text_only = GpuHolding {
+            projector: false,
+            ..GpuHolding::whole()
+        };
+        let lines = gpu_lines(&host, &selection, &[text_only]);
+        assert!(lines[2].contains("every layer and the output layer"));
+        assert!(!lines[2].contains("projector"));
     }
 
     /// One listed GPU prints no GPU lines.

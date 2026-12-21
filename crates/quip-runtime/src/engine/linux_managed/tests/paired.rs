@@ -386,8 +386,9 @@ fn health_and_replaced_verified_inputs_disable_a_cold_pair() {
     linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
     assert!(study.measure().is_err());
     let next = plan.study(&store.load().unwrap().stamp).unwrap();
-    let [weights, _] = plan.weight_files().unwrap();
-    std::fs::remove_file(weights).unwrap();
+    let files = plan.weight_files().unwrap();
+    assert_eq!(files.len(), 2);
+    std::fs::remove_file(&files[0]).unwrap();
     assert!(next.measure().is_err());
 }
 

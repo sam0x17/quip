@@ -31,7 +31,7 @@ use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
 use quip_models::{
     EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits,
-    catalog::{CatalogEntry, MODEL_CATALOG, catalog_entry},
+    catalog::{CatalogEntry, MODEL_CATALOG, QWEN4_FAMILY, catalog_entry},
 };
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
@@ -275,13 +275,13 @@ impl ManagedOmlxPlan {
         )
     }
 
-    /// The profile a capacity probe measures and the host facts behind its
-    /// fingerprint, from one reading of the host.
     /// Whether the settings read Qwen4's per-layer embeddings from the SSD.
     pub(crate) fn ple_ssd_offload(&self) -> bool {
-        self.managed.qwen4_ple_ssd_offload
+        self.catalog.family == QWEN4_FAMILY && self.managed.qwen4_ple_ssd_offload
     }
 
+    /// The profile a capacity probe measures and the host facts behind its
+    /// fingerprint, from one reading of the host.
     pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
         let facts = (self.host)();
         let target = CapacityTarget::omlx_with_maximum(
@@ -620,13 +620,8 @@ impl ManagedOmlxPlan {
         instances: NonZeroU32,
         context_tokens: u32,
     ) -> RuntimeResult<OmlxEngine> {
-        self.start_probe_with_offload(
-            probe,
-            instances,
-            context_tokens,
-            self.managed.qwen4_ple_ssd_offload,
-        )
-        .await
+        self.start_probe_with_offload(probe, instances, context_tokens, self.ple_ssd_offload())
+            .await
     }
 
     /// [`Self::start_probe`] with PLE SSD offload on or off, as a probe
@@ -1166,7 +1161,7 @@ impl ManagedInference {
             } else {
                 let lease = admission.try_acquire(slot).map_err(engine_error)?;
                 let endpoint = lease.endpoint_config().map_err(engine_error)?;
-                let mut profile = ProviderProfile::qwen_omlx(alias);
+                let mut profile = ProviderProfile::managed_omlx(alias);
                 profile.max_output_tokens = catalog_entry(model)
                     .map_or(first.profile().max_output_tokens, |entry| {
                         entry.mac_profile.max_output_tokens
@@ -1174,10 +1169,15 @@ impl ManagedInference {
                 OpenAiProvider::new(endpoint, profile, StreamLimits::default())
                     .map_err(engine_error)?
             };
+            let provider = if provider.profile().qwen_reasoning {
+                provider.with_omlx_thinking_budget()
+            } else {
+                provider
+            };
             slots.push(Slot {
                 fixed: None,
                 model_id: model.clone(),
-                provider: provider.with_omlx_thinking_budget(),
+                provider,
                 permit: Arc::new(Semaphore::new(
                     stores.as_ref().map_or(1, |gate| gate.limit(slot)),
                 )),
@@ -1633,6 +1633,30 @@ mod tests {
                 .model,
             "local-qwen4"
         );
+    }
+
+    #[test]
+    fn mixed_omlx_generation_routes_each_alias_with_its_own_capabilities() {
+        use quip_models::catalog::{CASCADE_ID, DEFAULT_MODEL_ID, MAC_CASCADE_PROFILE};
+        let (mut admission, provider) = row_fixture();
+        let state = Arc::get_mut(&mut admission.0).unwrap();
+        state.aliases.push(MAC_CASCADE_PROFILE.model_alias.into());
+        state.models.push(CASCADE_ID.into());
+        state.directories.push(format!("{CASCADE_ID}-instance-1"));
+        let routes = ManagedInference::new(admission, provider, None, None).unwrap();
+        let cascade = routes.route_model(SessionId::new(), CASCADE_ID).unwrap();
+        let profile = cascade.provider.profile();
+        assert_eq!(profile.model, MAC_CASCADE_PROFILE.model_alias);
+        assert!(profile.supports_tools && profile.supports_reasoning());
+        assert!(!profile.supports_images);
+        assert!(!profile.omlx_thinking_budget);
+        assert!(!cascade.provider.manages_qwen_reasoning());
+        let qwen = routes
+            .route_model(SessionId::new(), DEFAULT_MODEL_ID)
+            .unwrap();
+        assert!(qwen.provider.profile().supports_images);
+        assert!(qwen.provider.profile().omlx_thinking_budget);
+        assert!(qwen.provider.manages_qwen_reasoning());
     }
 
     pub(super) fn row_fixture() -> (OmlxAdmission, OpenAiProvider) {

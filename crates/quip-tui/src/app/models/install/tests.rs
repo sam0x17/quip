@@ -165,7 +165,7 @@ fn on_available(
     app.command("/model", &actions);
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Down, &actions);
-    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    assert!(panel_text(&app, 110).contains("→   Qwen4 35B A3B Standard (8-bit)"));
     (app, actions, messages)
 }
 
@@ -273,7 +273,7 @@ fn enter_on_an_available_row_opens_the_install_confirmation() {
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     assert!(app.install_rows(110, 40).is_none());
-    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    assert!(panel_text(&app, 110).contains("→   Qwen4 35B A3B Standard (8-bit)"));
     press(&mut app, KeyCode::Enter, &actions);
     press(&mut app, KeyCode::Esc, &actions);
     assert!(app.install_rows(110, 40).is_none());
@@ -1108,7 +1108,10 @@ fn keep_in_background_leaves_the_job_running() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(
+        text.contains("→   Qwen4 35B A3B Standard (8-bit)"),
+        "{text}"
+    );
     assert!(text.contains("downloading 19%"), "{text}");
     assert!(
         flat(&text).contains(

@@ -1,5 +1,7 @@
 use super::OmlxError;
-use quip_models::catalog::{CatalogEntry, catalog_entry, mac_remote_code_pins};
+use quip_models::catalog::{
+    CASCADE_FAMILY, CatalogEntry, QWEN4_FAMILY, catalog_entry, mac_remote_code_pins,
+};
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
 
-/// Selected Qwen catalog model and native oMLX server settings.
+/// Selected catalog model and native oMLX server settings.
 pub struct OmlxConfig {
     pub model_id: String,
     pub weights: PathBuf,
@@ -277,6 +279,16 @@ impl StagedModel<'_> {
         let profile = self.entry.mac_profile;
         let reasoning = profile.default_reasoning;
         let sampling = reasoning.sampling();
+        // Cascade's pinned template takes a boolean and oMLX uses zero
+        // to disable top-k. Keep these defaults overridable per request.
+        let (kwargs, top_k) = if self.entry.family == CASCADE_FAMILY {
+            (json!({"enable_thinking": true}), Some(0))
+        } else {
+            (
+                json!({"reasoning_effort": reasoning.as_str()}),
+                sampling.top_k,
+            )
+        };
         let capacity = capacity_settings(&profile);
         let allocation = &capacity["model"];
         let first = self.alias();
@@ -287,7 +299,7 @@ impl StagedModel<'_> {
                 } else {
                     format!("{first}-{slot}")
                 };
-                let settings = json!({
+                let mut settings = json!({
                     "model_alias": alias,
                     "is_default": self.default && slot == 1,
                     "is_pinned": false,
@@ -297,15 +309,17 @@ impl StagedModel<'_> {
                     "max_tokens": self.output_tokens,
                     "temperature": sampling.temperature,
                     "top_p": sampling.top_p,
-                    "top_k": sampling.top_k,
+                    "top_k": top_k,
                     "min_p": 0.0,
                     "repetition_penalty": 1.0,
                     "mtp_enabled": allocation["mtp_enabled"],
                     "mtp_adaptive_max_depth": allocation["mtp_adaptive_max_depth"],
-                    "qwen4_ple_ssd_offload": self.qwen4_ple_ssd_offload,
-                    "turboquant_kv_enabled": allocation["turboquant_kv_enabled"],
-                    "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
                 });
+                if self.entry.family == QWEN4_FAMILY {
+                    settings["qwen4_ple_ssd_offload"] = json!(self.qwen4_ple_ssd_offload);
+                }
+                settings["turboquant_kv_enabled"] = allocation["turboquant_kv_enabled"].clone();
+                settings["chat_template_kwargs"] = kwargs.clone();
                 StagedInstance {
                     directory: format!("{}-instance-{slot}", self.entry.id),
                     alias,
@@ -354,9 +368,7 @@ impl OmlxConfig {
             .iter()
             .map(|other| {
                 catalog_entry(&other.model_id)
-                    .ok_or(OmlxError::Invalid(
-                        "unknown oMLX model from the Qwen catalog",
-                    ))
+                    .ok_or(OmlxError::Invalid("unknown oMLX catalog model"))
                     .and_then(ReviewedCode::of)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -371,9 +383,7 @@ impl OmlxConfig {
     }
 
     fn catalog_entry(&self) -> Result<&'static CatalogEntry, OmlxError> {
-        catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
-            "unknown oMLX model from the Qwen catalog",
-        ))
+        catalog_entry(&self.model_id).ok_or(OmlxError::Invalid("unknown oMLX catalog model"))
     }
 
     /// [`Self::stage`] for `staging`, checking the model's remote code
@@ -455,7 +465,7 @@ impl OmlxConfig {
             // alias that the rows check did not exercise.
             if self.instances.get() != 1
                 || !self.others.is_empty()
-                || qwen4_ple_ssd_offload
+                || (qwen4_ple_ssd_offload && model.family == QWEN4_FAMILY)
                 || u64::from(self.context_tokens) != rows.window
             {
                 return Err(OmlxError::Invalid(
@@ -511,9 +521,8 @@ impl OmlxConfig {
         };
         let mut models = vec![(staged, weights)];
         for (other, reviewed) in self.others.iter().zip(others_reviewed) {
-            let entry = catalog_entry(&other.model_id).ok_or(OmlxError::Invalid(
-                "unknown oMLX model from the Qwen catalog",
-            ))?;
+            let entry = catalog_entry(&other.model_id)
+                .ok_or(OmlxError::Invalid("unknown oMLX catalog model"))?;
             if models.iter().any(|(staged, _)| staged.entry.id == entry.id) {
                 return Err(OmlxError::Invalid(
                     "an oMLX generation stages each model once",
@@ -550,8 +559,7 @@ impl OmlxConfig {
                     entry.mac_profile.max_output_tokens,
                     other.context_tokens,
                 ),
-                qwen4_ple_ssd_offload: qwen4_ple_ssd_offload
-                    && entry.family == quip_models::catalog::QWEN4_FAMILY,
+                qwen4_ple_ssd_offload,
                 trust_remote_code: reviewed.trusted(&weights)?,
             };
             models.push((staged, weights));
@@ -697,13 +705,15 @@ fn capacity_settings(profile: &quip_models::catalog::MacProfile) -> Value {
 /// A digest of [`capacity_settings`] and the per-image token limit, for the
 /// capacity profile's backend revision.
 pub(crate) fn capacity_preset_digest(entry: &quip_models::catalog::CatalogEntry) -> String {
-    let images = quip_models::vision::ImageTokenProfile::Qwen4Omlx
-        .unknown_image_tokens()
-        .to_string();
+    let images = if entry.mac_profile.capabilities.supports_images {
+        quip_models::vision::ImageTokenProfile::Qwen4Omlx.unknown_image_tokens()
+    } else {
+        0
+    };
     crate::capacity::digest(&[
         "quip-omlx-capacity-preset-v1",
         &capacity_settings(&entry.mac_profile).to_string(),
-        &images,
+        &images.to_string(),
     ])
 }
 
@@ -765,7 +775,7 @@ fn write_json(parent: &File, name: &str, value: &Value) -> Result<(), OmlxError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_models::catalog::{DEFAULT_MODEL_ID, QWEN4_REMOTE_CODE};
+    use quip_models::catalog::{CASCADE_ID, DEFAULT_MODEL_ID, QWEN4_REMOTE_CODE};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     fn private_state(root: &Path) -> PathBuf {
@@ -899,7 +909,67 @@ mod tests {
         assert_eq!(fs::read(weights.join("config.json")).unwrap(), b"{}\n");
     }
 
-    /// Stand-in weights for the catalog's other curated model.
+    #[test]
+    fn cascade_stages_its_native_template_without_remote_code_or_qwen_options() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        let entry = catalog_entry(CASCADE_ID).unwrap();
+        let weights = root.path().join("Cascade");
+        fs::create_dir(&weights).unwrap();
+        fs::write(
+            weights.join("config.json"),
+            br#"{"model_type":"nemotron_h"}"#,
+        )
+        .unwrap();
+        config.others.push(OmlxModel {
+            model_id: CASCADE_ID.to_owned(),
+            weights,
+            context_tokens: 131_072,
+        });
+        for default in [false, true] {
+            if default {
+                let other = &mut config.others[0];
+                std::mem::swap(&mut config.weights, &mut other.weights);
+                std::mem::swap(&mut config.model_id, &mut other.model_id);
+                std::mem::swap(&mut config.context_tokens, &mut other.context_tokens);
+            }
+            let other = &config.others[0];
+            let prepared = config
+                .stage_with_others(
+                    &state.join(if default { "primary" } else { "additional" }),
+                    128 * GIB,
+                    Staging::Production { cache: None },
+                    true,
+                    &reviewed(&config),
+                    &[ReviewedCode::fixture(
+                        catalog_entry(&other.model_id).unwrap(),
+                        &other.weights,
+                    )],
+                )
+                .unwrap();
+            let models = read_json(prepared.base.join("model_settings.json"));
+            let cascade = &models["models"]["nemotron-cascade-3-instance-1"];
+            assert_eq!(cascade["model_alias"], entry.mac_profile.model_alias);
+            assert_eq!(cascade["is_default"], default);
+            assert_eq!(cascade["max_context_window"], 131_072);
+            assert_eq!(cascade["max_tokens"], 16_384);
+            assert_eq!(cascade["trust_remote_code"], false);
+            assert_eq!(cascade["mtp_enabled"], false);
+            assert_eq!(cascade["top_k"], 0);
+            assert_eq!(
+                cascade["chat_template_kwargs"],
+                json!({"enable_thinking": true})
+            );
+            assert!(cascade.get("qwen4_ple_ssd_offload").is_none());
+            let qwen = &models["models"]["qwen4-abliterated-instance-1"];
+            assert_eq!(qwen["qwen4_ple_ssd_offload"], true);
+            assert_eq!(qwen["trust_remote_code"], true);
+            assert_eq!(qwen["chat_template_kwargs"]["reasoning_effort"], "high");
+        }
+    }
+
+    /// Stand-in weights for the standard Qwen model.
     fn other_model(root: &Path, context_tokens: u32) -> (OmlxModel, ReviewedCode) {
         let entry = catalog_entry("qwen4-standard").unwrap();
         let weights = root.join("standard Qwen weights");
@@ -1471,6 +1541,11 @@ mod tests {
                 "qwen4-standard",
                 "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
                 "a6ecad024f2202ba0f0969d5f98d2e4498494619",
+            ),
+            (
+                CASCADE_ID,
+                "dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-oQ8e",
+                "e148438c3c8a06a097f0b47c526e6051ab8a8e44",
             ),
         ] {
             let entry = catalog_entry(id).unwrap();

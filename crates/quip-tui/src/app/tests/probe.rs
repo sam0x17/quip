@@ -341,6 +341,35 @@ fn model_panel_omits_unbound_actions() {
 }
 
 #[test]
+fn switching_the_probe_to_cascade_drops_the_qwen_offload_comparison() {
+    let mut app = attached();
+    let mut plan = status(None);
+    plan.probe_model = Some("qwen4-abliterated".into());
+    capacity(&mut app, plan.clone());
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Char(' '));
+    assert!(drawn_screen(&mut app, 110, 40).contains("[✔]  Include SSD-backed embeddings"));
+    plan.probe_model = Some(quip_types::models::CASCADE_ID.into());
+    capacity(&mut app, plan);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        !screen.contains("Include SSD-backed embeddings"),
+        "{screen}"
+    );
+    assert!(!screen.contains("The SSD comparison"), "{screen}");
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(
+        matches!(&sent(&mut messages)[..], [CapacityCommand::Start(request)] if !request.include_offload)
+    );
+}
+
+#[test]
 fn a_mac_already_using_ssd_has_no_second_mode_to_compare() {
     let mut app = attached();
     let mut pinned = status(None);

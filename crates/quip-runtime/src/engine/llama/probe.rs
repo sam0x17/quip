@@ -653,7 +653,7 @@ impl LlamaOracle {
     ) -> Result<Self, LlamaError> {
         let provider = OpenAiProvider::new(
             endpoint,
-            ProviderProfile::qwen_llama_cpp(router.model_id.as_str()),
+            ProviderProfile::managed_llama_cpp(router.model_id.as_str()),
             StreamLimits::default(),
         )
         .map_err(|_| LlamaError::Invalid("invalid llama.cpp probe endpoint"))?;

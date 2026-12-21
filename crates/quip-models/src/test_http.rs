@@ -24,6 +24,15 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// Reserve a loopback port without listening. Dropping a listener before
+/// the request lets a parallel fixture claim the port and answer it.
+#[cfg(test)]
+pub(crate) fn refusing_socket() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    socket
+}
+
 #[derive(Clone, Debug)]
 pub struct Recorded {
     pub method: String,

@@ -84,8 +84,8 @@ pub(crate) struct ProbeArgs {
         "resume",
     ])]
     apply: Option<String>,
-    /// Also validate PLE SSD offload on a Mac when the settings do not pin
-    /// it.
+    /// Also validate Qwen4 embedding offload to SSD on a Mac when the
+    /// settings do not pin it.
     #[arg(long)]
     include_offload: bool,
     /// On managed llama.cpp, also measure the next context above the
@@ -95,8 +95,9 @@ pub(crate) struct ProbeArgs {
     #[arg(long, conflicts_with = "include_offload")]
     allow_partial_offload: bool,
     /// Check a 1,048,576-token window with 32,768 tokens for output.
-    /// Runs one long trial with SSD backing on managed oMLX or CPU spill
-    /// allowed on managed llama.cpp. Leaves settings and receipts unchanged.
+    /// Runs one long trial. On Mac, Qwen4 uses SSD-backed embeddings and
+    /// Cascade stays resident. Linux allows CPU spill. Leaves settings and
+    /// receipts unchanged.
     #[arg(long, conflicts_with_all = [
         "plan", "apply", "context_only", "instances_only", "include_offload", "allow_partial_offload",
         "status", "cancel", "resume", "unpin",

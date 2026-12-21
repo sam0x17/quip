@@ -441,10 +441,8 @@ async fn every_trigger_moves_the_download_to_the_mirror() {
     let hf = scripted_hugging_face(pinned).await;
     let port = hf.addr.port();
     let tls = UntrustedTls::start();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let socket = crate::test_http::refusing_socket();
+    let closed = socket.local_addr().unwrap();
     // Nothing is listed, so every fallback ends at the lookup.
     let site = SiteFixture::start(Site::default()).await;
     let unreachable = |host: &str, failure, failures| FallbackReason::Unreachable {

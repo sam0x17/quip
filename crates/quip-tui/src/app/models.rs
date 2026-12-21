@@ -444,6 +444,12 @@ impl Controls {
         current_model(state).map(ChatModel::label)
     }
 
+    pub(super) fn full_model_name(&self) -> Option<&str> {
+        let model = current_model(self.state.as_ref()?)?;
+        let name = picker_name(model);
+        (name != model.label()).then_some(name)
+    }
+
     pub(super) fn multiple_providers(&self) -> bool {
         self.state.as_ref().is_some_and(|state| {
             let models = model_pool(state, !state.preferences.scoped_models.is_empty());
@@ -2548,25 +2554,45 @@ impl Modal {
             };
             let mark = if item.marked { "✓ " } else { "  " };
             let mark = Span::styled(mark, accent);
-            // Preserve size, progress and license when the long catalog
-            // name also appears in the selected model's description below.
-            let description = item
+            let short = item
                 .catalog()
-                .filter(|_| {
-                    item.section == Section::Available
-                        && item.label.width() + item.description.width() + 6 > usize::from(width)
-                })
-                .and_then(|row| {
-                    item.description
-                        .strip_prefix(&row.name)?
-                        .strip_prefix(" · ")
+                .map(|row| &row.id)
+                .or_else(|| model_id(item).filter(|_| item.section == Section::Installed));
+            let label = if item.label.width() + 4 > usize::from(width) {
+                short
+                    .filter(|id| id.width() < item.label.width())
+                    .unwrap_or(&item.label)
+            } else {
+                &item.label
+            };
+            // Hide the secondary command ID first. Size, progress and license
+            // stay next to the full model name whenever there is room.
+            let description = short
+                .filter(|_| item.label.width() + item.description.width() + 6 > usize::from(width))
+                .and_then(|id| {
+                    let tail = item.description.strip_prefix(id)?;
+                    tail.strip_prefix(" · ").or_else(|| tail.strip_prefix("  "))
                 })
                 .unwrap_or(&item.description);
+            // Drop a whole optional suffix rather than cutting a license
+            // or load estimate in half on an 80-column terminal.
+            let room = usize::from(width).saturating_sub(label.width() + 6);
+            let description = if description.width() > room {
+                description
+                    .strip_suffix(" (about 20 s)")
+                    .or_else(|| {
+                        let license = item.catalog()?.install.license.as_deref()?;
+                        description.strip_suffix(license)?.strip_suffix(" · ")
+                    })
+                    .unwrap_or(description)
+            } else {
+                description
+            };
             rows.push(Line::from(vec![
                 select,
                 mark,
                 Span::styled(
-                    safe_text(&item.label),
+                    safe_text(label),
                     if marked == Some(index) {
                         accent
                     } else {
@@ -2675,6 +2701,21 @@ impl Modal {
                 .target(state)
                 .filter(|model| self.highlighted_id(state).as_ref() == Some(&model.id))
                 .map(|model| {
+                    if picker_name(model) != model.label() {
+                        let inputs = if model.images {
+                            "Text and images"
+                        } else {
+                            "Text only"
+                        };
+                        // The row already shows the full name unless it is too
+                        // wide. Keep the other form visible in the details.
+                        let other = if model.name.width() + 4 > width {
+                            &model.name
+                        } else {
+                            &model.id
+                        };
+                        return format!("{inputs} · {other}");
+                    }
                     // Through the Codex pipe or the Claude-session transport the
                     // login is the CLI's own: say whose, and the plan usage it
                     // draws on once the provider reported it.
@@ -3166,9 +3207,22 @@ fn cycle_index(current: Option<usize>, count: usize, backwards: bool) -> Option<
     }
 }
 
+fn picker_name(model: &ChatModel) -> &str {
+    if model.external.is_none()
+        && matches!(model.provider.as_str(), "oMLX" | "llama.cpp")
+        && !model.name.is_empty()
+    {
+        &model.name
+    } else {
+        model.label()
+    }
+}
+
 fn model_item(model: &ChatModel, marked: bool, section: Section) -> Item {
-    let label = model.label();
-    let name = if model.name == model.id || model.name == label {
+    let label = picker_name(model);
+    let name = if label != model.label() {
+        model.label()
+    } else if model.name == model.id || model.name == label {
         ""
     } else {
         &model.name
@@ -3198,6 +3252,7 @@ fn model_item(model: &ChatModel, marked: bool, section: Section) -> Item {
         // with the same provider embedded in a longer label.
         search: {
             let provider = &model.provider;
+            let label = model.label();
             let mut text = format!("{provider} {provider}/{label} {provider} {label}");
             if !model.name.is_empty() {
                 text.push(' ');
@@ -3254,8 +3309,7 @@ fn sectioned_items(
             };
             let mut item = model_item(model, marked, section);
             if let Some(local) = model.local {
-                // Keep the load notice visible at 80 columns. The selected
-                // row also gives the full model name below the slider.
+                // Put the load notice first when space is tight.
                 let mut labels = Vec::new();
                 if catalog.and_then(configured_model) == Some(model.id.as_str()) {
                     labels.push("default");
@@ -3264,8 +3318,12 @@ fn sectioned_items(
                     labels.push("not measured");
                 }
                 if !local.resident {
-                    labels.push("loads on first use (about 20 s)");
-                    item.description = labels.join(" · ");
+                    labels.push(if model.images {
+                        "loads on first use (about 20 s)"
+                    } else {
+                        "on demand"
+                    });
+                    item.description = format!("{} · {}", model.id, labels.join(" · "));
                 } else if !labels.is_empty() {
                     item.description.push_str(" · ");
                     item.description.push_str(&labels.join(" · "));
@@ -3404,7 +3462,7 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
         CatalogModelState::EarlierInstall => "in earlier install".to_owned(),
         CatalogModelState::Unknown(_) => "could not check".to_owned(),
     };
-    let mut description = format!("{} · {} · {state}", row.name, row.size);
+    let mut description = format!("{} · {} · {state}", row.id, row.size);
     if section == Section::Available
         && let Some(license) = &row.install.license
     {
@@ -3412,7 +3470,11 @@ fn catalog_item(row: CatalogRow, section: Section) -> Item {
         description.push_str(license);
     }
     Item {
-        label: row.id.clone(),
+        label: if row.name.is_empty() {
+            row.id.clone()
+        } else {
+            row.name.clone()
+        },
         search: format!("{} {}", row.id, row.name).to_lowercase(),
         description,
         marked: false,

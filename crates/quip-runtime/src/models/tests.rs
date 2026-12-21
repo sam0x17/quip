@@ -2620,7 +2620,7 @@ async fn missing_alternate_weights_keep_the_original_tier_until_the_directory_is
         let original = receipt_digest(&records, model, &path).unwrap();
         fs::remove_file(path.join(files.weights)).unwrap();
         assert_separate_download(&f, model, true).await;
-        assert!(path.join(files.projector).is_file());
+        assert!(path.join(files.projector.unwrap()).is_file());
         assert_eq!(receipt_digest(&records, model, &path).unwrap(), original);
 
         // Reusing a pathname does not turn a new directory into the old store.
@@ -2639,7 +2639,11 @@ async fn a_foreign_projector_blocks_the_download_even_as_a_dangling_link() {
         for link in [false, true] {
             let f = fixture().await;
             let path = private_directory(&f.destination(model));
-            let file = path.join(linux_model_files(catalog_entry(other).unwrap()).projector);
+            let file = path.join(
+                linux_model_files(catalog_entry(other).unwrap())
+                    .projector
+                    .unwrap(),
+            );
             if link {
                 std::os::unix::fs::symlink("missing", &file).unwrap();
             } else {
@@ -2663,9 +2667,9 @@ async fn default_repairs_accept_their_own_projector_with_or_without_a_receipt() 
         let path = private_directory(&f.destination(model));
         let entry = catalog_entry(model).unwrap();
         let files = linux_model_files(entry);
-        fs::write(path.join(files.projector), b"partial").unwrap();
+        fs::write(path.join(files.projector.unwrap()), b"partial").unwrap();
         storage::check_default_download(config, entry, &path).unwrap();
-        fs::remove_file(path.join(files.projector)).unwrap();
+        fs::remove_file(path.join(files.projector.unwrap())).unwrap();
         storage::platform_weights::sparse_verified_fixture(config, model, &path);
         fs::remove_file(path.join(files.weights)).unwrap();
         storage::check_default_download(config, entry, &path).unwrap();

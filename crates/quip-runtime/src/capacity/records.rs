@@ -553,8 +553,9 @@ impl CapacityProbeReport {
         };
         // A short natural reply can succeed even if llama.cpp fitted a
         // smaller cache. Only the worker used for the final recall counts.
-        let ssd = self.profile.backend == "omlx";
-        let window_confirmed = ssd
+        let mac = self.profile.backend == "omlx";
+        let ssd = self.profile.supports_ple_offload();
+        let window_confirmed = mac
             || self
                 .steps
                 .iter()
@@ -579,7 +580,7 @@ impl CapacityProbeReport {
                 step.kind == ProbeStepKind::Validate
                     && step.outcome == ProbeStepOutcome::Passed
                     && step.context_tokens == Some(FULL_CONTEXT_TOKENS)
-                    && (ssd || step.linux_headroom())
+                    && (mac || step.linux_headroom())
                     && step.full_context.is_some_and(|usage| {
                         usage.output_limit == FULL_CONTEXT_OUTPUT
                             && (1..=u64::from(usage.output_limit)).contains(&usage.generated)

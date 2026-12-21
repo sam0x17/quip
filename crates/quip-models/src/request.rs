@@ -238,6 +238,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ignore_eos: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     id_slot: Option<u32>,
@@ -264,7 +266,8 @@ struct TokenizeWireRequest<'a> {
 
 #[derive(Serialize)]
 struct TokenizeTemplateKwargs {
-    reasoning_effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_thinking: Option<bool>,
 }
@@ -282,6 +285,10 @@ enum WireMessage<'a> {
     },
     User {
         content: Vec<WireUserContent<'a>>,
+    },
+    #[serde(rename = "user")]
+    TextUser {
+        content: String,
     },
     Assistant {
         content: Option<Cow<'a, str>>,
@@ -429,18 +436,27 @@ pub(crate) fn encode_tokenize_request(
         continue_final_message: false,
         add_special_tokens: None,
         return_token_strs: false,
-        chat_template_kwargs: prepared.reasoning_effort.map(|reasoning_effort| {
-            TokenizeTemplateKwargs {
-                reasoning_effort,
-                // A positive budget enables thinking in oMLX's generation template.
-                // Its tokenizer only receives the resulting template settings.
-                enable_thinking: match reasoning_effort {
-                    "off" => Some(false),
-                    _ if prepared.thinking_budget.is_some() => Some(true),
-                    _ => None,
-                },
-            }
-        }),
+        chat_template_kwargs: if profile.cascade {
+            prepared
+                .chat_template_kwargs
+                .map(|kwargs| TokenizeTemplateKwargs {
+                    reasoning_effort: None,
+                    enable_thinking: Some(kwargs.enable_thinking),
+                })
+        } else {
+            prepared.reasoning_effort.map(|reasoning_effort| {
+                TokenizeTemplateKwargs {
+                    reasoning_effort: Some(reasoning_effort),
+                    // A positive budget enables thinking in oMLX's generation template.
+                    // Its tokenizer only receives the resulting template settings.
+                    enable_thinking: match reasoning_effort {
+                        "off" => Some(false),
+                        _ if prepared.thinking_budget.is_some() => Some(true),
+                        _ => None,
+                    },
+                }
+            })
+        },
     };
     Ok((encode_bounded(&wire, limits.request_bytes)?, omitted))
 }
@@ -468,16 +484,26 @@ fn prepare_wire<'a>(
             "only llama.cpp can generate past the end-of-sequence token",
         ));
     }
-    let reasoning = if profile.qwen_reasoning {
+    let reasoning = if profile.supports_reasoning() {
         Some(request.reasoning.unwrap_or_default())
     } else if request.reasoning.is_some() {
         return Err(invalid("the endpoint has no configured reasoning support"));
     } else {
         None
     };
-    let sampling = request
-        .sampling
-        .or_else(|| reasoning.map(ReasoningLevel::sampling));
+    // llama.cpp would otherwise apply its own top-k and min-p filters.
+    let cascade_defaults = profile.cascade && profile.protocol == ProviderProtocol::LlamaCpp;
+    let sampling = request.sampling.or_else(|| {
+        if profile.cascade {
+            Some(Sampling {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: None,
+            })
+        } else {
+            reasoning.map(ReasoningLevel::sampling)
+        }
+    });
     if let Some(sampling) = sampling {
         validate_sampling(sampling)?;
     }
@@ -548,7 +574,23 @@ fn prepare_wire<'a>(
                     // role markers.
                     parts.push(WireUserContent::Text { text: "".into() });
                 }
-                messages.push(WireMessage::User { content: parts });
+                if profile.cascade {
+                    // This text template concatenates message.content as a string.
+                    // Keep the same representation for tokenization and inference.
+                    let content = parts
+                        .into_iter()
+                        .map(|part| match part {
+                            WireUserContent::Text { text } => Ok(text),
+                            WireUserContent::ImageUrl { .. } => {
+                                Err(invalid("Cascade requires text input"))
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .join("\n");
+                    messages.push(WireMessage::TextUser { content });
+                } else {
+                    messages.push(WireMessage::User { content: parts });
+                }
             }
             RequestMessage::Assistant { .. } => {
                 let ChatAssistant {
@@ -558,7 +600,7 @@ fn prepare_wire<'a>(
                 } = message.chat_assistant().expect("an assistant message");
                 budget.charge(text.len())?;
                 if let Some(thinking) = &thinking {
-                    if !profile.qwen_reasoning {
+                    if !profile.supports_reasoning() {
                         return Err(invalid(
                             "the endpoint has no configured reasoning replay support",
                         ));
@@ -732,7 +774,9 @@ fn prepare_wire<'a>(
         // a grammar is set" (HTTP 400). Without a tool choice of none it
         // builds a tool-call grammar for any request that offers tools.
         tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
-        reasoning_effort: reasoning.map(ReasoningLevel::as_str),
+        reasoning_effort: reasoning
+            .filter(|_| !profile.cascade)
+            .map(ReasoningLevel::as_str),
         // Thinking counts against max_tokens. Ask the pinned engine to
         // close it with a quarter of this reply left for text or tools.
         thinking_budget: (profile.omlx_thinking_budget
@@ -744,13 +788,16 @@ fn prepare_wire<'a>(
         reasoning_control: None,
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
-            .filter(|_| profile.protocol == ProviderProtocol::LlamaCpp)
+            .filter(|_| profile.cascade || profile.protocol == ProviderProtocol::LlamaCpp)
             .map(|level| LlamaTemplateKwargs {
                 enable_thinking: level != ReasoningLevel::Off,
             }),
         temperature: sampling.map(|value| value.temperature),
         top_p: sampling.map(|value| value.top_p),
-        top_k: sampling.and_then(|value| value.top_k),
+        top_k: sampling
+            .and_then(|value| value.top_k)
+            .or(cascade_defaults.then_some(0)),
+        min_p: cascade_defaults.then_some(0.0),
         ignore_eos: request.ignore_eos.then_some(true),
         id_slot: request.id_slot,
     })
@@ -1006,6 +1053,75 @@ mod tests {
                 RequestMessage::user("Hello λ"),
             ],
             ..CompletionRequest::default()
+        }
+    }
+
+    #[test]
+    fn cascade_sends_the_same_text_and_thinking_switch_for_counting_and_generation() {
+        use crate::catalog::{CASCADE_ID, MAC_CASCADE_PROFILE};
+        for profile in [
+            ProviderProfile::managed_llama_cpp(CASCADE_ID),
+            ProviderProfile::managed_omlx(MAC_CASCADE_PROFILE.model_alias),
+            ProviderProfile::managed_omlx(format!("{}-2", MAC_CASCADE_PROFILE.model_alias)),
+        ] {
+            assert!(profile.cascade && profile.supports_tools && !profile.supports_images);
+            for level in [ReasoningLevel::High, ReasoningLevel::Off] {
+                let mut req = with_history(vec![RequestMessage::Assistant {
+                    parts: vec![
+                        AssistantPart::thinking("Plan"),
+                        AssistantPart::text("Ready"),
+                    ],
+                }]);
+                req.messages.push(RequestMessage::user("Next"));
+                req.reasoning = Some(level);
+                let limits = StreamLimits::default();
+                let generated: Value = serde_json::from_slice(
+                    &encode_progress_request(&req, &profile, &limits, Some(Default::default()))
+                        .unwrap(),
+                )
+                .unwrap();
+                let tokenized: Value = serde_json::from_slice(
+                    &encode_tokenize_request(&req, &profile, &limits).unwrap().0,
+                )
+                .unwrap();
+                for key in ["messages", "tools", "chat_template_kwargs"] {
+                    assert_eq!(generated[key], tokenized[key]);
+                }
+                assert_eq!(generated["messages"][1]["content"], "Hello λ");
+                assert_eq!(generated["messages"][2]["reasoning_content"], "Plan");
+                assert_eq!(generated["tools"][0]["function"]["name"], "read");
+                assert_eq!(
+                    generated["chat_template_kwargs"],
+                    json!({"enable_thinking": level != ReasoningLevel::Off})
+                );
+                assert_eq!(generated["temperature"], 1.0);
+                assert_eq!(generated["top_p"], 0.95);
+                if profile.protocol == ProviderProtocol::LlamaCpp {
+                    assert_eq!(generated["top_k"], 0);
+                    assert_eq!(generated["min_p"], 0.0);
+                    req.sampling = Some(Sampling {
+                        temperature: 0.6,
+                        top_p: 0.9,
+                        top_k: Some(12),
+                    });
+                    let custom: Value =
+                        serde_json::from_slice(&encode_request(&req, &profile, &limits).unwrap())
+                            .unwrap();
+                    assert_eq!(custom["top_k"], 12);
+                    assert_eq!(custom["temperature"], 0.6);
+                    assert_eq!(custom["top_p"], 0.9);
+                } else {
+                    assert!(generated.get("top_k").is_none() && generated.get("min_p").is_none());
+                }
+                for key in [
+                    "reasoning_effort",
+                    "thinking_budget",
+                    "reasoning_budget_tokens",
+                    "reasoning_control",
+                ] {
+                    assert!(generated.get(key).is_none(), "{key}");
+                }
+            }
         }
     }
 

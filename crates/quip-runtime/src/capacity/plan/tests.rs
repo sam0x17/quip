@@ -1576,6 +1576,67 @@ fn two_gpus() -> QuantizationInputs {
 }
 
 #[test]
+fn cascade_prices_text_only_weights_and_six_attention_blocks_without_qwen_overhead() {
+    use quip_models::catalog::{CASCADE_ID, catalog_entry};
+    let entry = catalog_entry(CASCADE_ID).unwrap();
+    let overhead = OverheadEstimate::find(
+        entry.linux_candidate.gguf_architecture,
+        entry.linux_candidate.backend_source_revision,
+    )
+    .unwrap();
+    assert!(overhead.points.is_empty());
+    assert_eq!(overhead.kv_bytes_per_attention_block * 6, 6144);
+    let inputs = QuantizationInputs {
+        overhead,
+        ..two_gpus()
+    };
+    for tier in linux_ladder(entry) {
+        let model = VramModel::for_tier(tier, ProjectorPlacement::Pinned, overhead).unwrap();
+        assert_eq!(model.projector_bytes, 0);
+        assert!(!quantization::requirement(tier, &model, 0).contains("projector"));
+        assert_eq!(
+            model.weights_bytes,
+            match tier.id {
+                "Q3_K_M" => 19_643_158_272,
+                "Q4_K_M" => 24_265_012_992,
+                _ => panic!("unknown Cascade tier"),
+            }
+        );
+        let split =
+            quantization::plan_for_tier(linux_ladder(entry), &inputs, &[None, None], tier.id)
+                .chosen
+                .unwrap()
+                .split
+                .unwrap();
+        assert_eq!(split.devices.len(), 2);
+        assert!(
+            split
+                .plan
+                .devices
+                .iter()
+                .all(|device| !device.load.projector)
+        );
+        assert_eq!(
+            split
+                .plan
+                .devices
+                .iter()
+                .map(|device| device.load.attention_blocks)
+                .sum::<u32>(),
+            6
+        );
+    }
+    let mac = InstanceCost::mac_estimate(CASCADE_ID);
+    assert!(!mac.measured);
+    assert_eq!(mac.resident_bytes, 34 * GIB);
+    assert_eq!(mac.bytes_per_token, 12 * 1024);
+    assert_eq!(
+        InstanceCost::mac_estimate(MODEL_CATALOG[0].id),
+        QWEN4_MAC_INSTANCE_ESTIMATE
+    );
+}
+
+#[test]
 fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
     let plan = quantization::plan_for_tier(
         ladder(),
@@ -1651,7 +1712,10 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
     assert_eq!(plan.candidates[1].reason, None);
 
     // An unrestricted comparison prefers Q4 on the pair. Setup remains Q3.
-    for entry in MODEL_CATALOG {
+    for entry in MODEL_CATALOG
+        .iter()
+        .filter(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+    {
         let best = plan_quantization(linux_ladder(entry), &two_gpus())
             .chosen
             .unwrap();

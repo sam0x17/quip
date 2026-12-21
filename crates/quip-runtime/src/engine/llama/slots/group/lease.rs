@@ -111,19 +111,32 @@ impl GroupLease {
         // Staging resolves both files. Acquire the lock on the same
         // directory and pass the resolved files through to staging.
         config.weights = config.weights.canonicalize()?;
-        config.projector = config.projector.canonicalize()?;
+        config.projector = config
+            .projector
+            .as_ref()
+            .map(std::fs::canonicalize)
+            .transpose()?;
         let directory = config
             .weights
             .parent()
             .ok_or(LlamaError::Invalid("missing model directory"))?;
-        if config.projector.parent() != Some(directory) {
+        if config
+            .projector
+            .as_ref()
+            .is_some_and(|path| path.parent() != Some(directory))
+        {
             return Err(LlamaError::Invalid(
                 "independent worker files must share a model directory",
             ));
         }
         let store = Serving::acquire(directory)?;
         if config.weights.canonicalize()? != config.weights
-            || config.projector.canonicalize()? != config.projector
+            || config
+                .projector
+                .as_ref()
+                .map(std::fs::canonicalize)
+                .transpose()?
+                != config.projector
             || !store.holds_directory(directory)?
         {
             return Err(LlamaError::Invalid(

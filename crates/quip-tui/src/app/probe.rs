@@ -458,6 +458,13 @@ impl Probe {
                 View::Plan
             };
         }
+        if let Some(modal) = &mut self.modal
+            && (self.status.as_ref().and_then(|s| s.probe_model.as_ref())
+                != status.probe_model.as_ref()
+                || !modal.can_compare_offload(Some(&status)))
+        {
+            modal.include_offload = false;
+        }
         self.received = now;
         self.status = Some(status);
         self.refresh_banner();
@@ -607,7 +614,6 @@ impl Probe {
 
     /// A key while the modal shows.
     pub(super) fn key(&mut self, key: KeyEvent, keys: &Keymap) -> Effect {
-        let backend = self.status.as_ref().map(|status| status.backend);
         let running = self
             .status
             .as_ref()
@@ -616,7 +622,7 @@ impl Probe {
         let Some(modal) = &mut self.modal else {
             return Effect::Stay;
         };
-        let effect = modal.key(key, backend, running, keys);
+        let effect = modal.key(key, self.status.as_ref(), running, keys);
         match &effect {
             Effect::Close => self.modal = None,
             Effect::Hide => self.modal = None,
@@ -670,16 +676,24 @@ impl Modal {
         }
     }
 
-    fn choices(backend: Option<EngineBackend>) -> Vec<Choice> {
+    fn can_compare_offload(&self, status: Option<&CapacityStatus>) -> bool {
+        status.is_some_and(|s| {
+            s.backend == EngineBackend::Omlx
+                && self.expected_model.as_deref().or(s.probe_model.as_deref())
+                    != Some(quip_types::models::CASCADE_ID)
+        })
+    }
+
+    fn choices(&self, status: Option<&CapacityStatus>) -> Vec<Choice> {
         let mut choices = vec![Choice::Start, Choice::RequestBoundary];
-        if backend == Some(EngineBackend::Omlx) {
+        if self.can_compare_offload(status) {
             choices.push(Choice::IncludeOffload);
         }
         choices.push(Choice::Cancel);
         choices
     }
 
-    fn request(&self) -> CapacityCommand {
+    fn request(&self, status: Option<&CapacityStatus>) -> CapacityCommand {
         let request = CapacityProbeRequest {
             scope: self.scope,
             start: if self.request_boundary {
@@ -689,7 +703,7 @@ impl Modal {
             },
             dry_run: self.dry_run,
             wait_seconds: None,
-            include_offload: self.include_offload,
+            include_offload: self.include_offload && self.can_compare_offload(status),
             trigger: CapacityTrigger::Explicit,
             allow_partial_offload: false,
             full_context: false,
@@ -706,7 +720,7 @@ impl Modal {
     fn key(
         &mut self,
         key: KeyEvent,
-        backend: Option<EngineBackend>,
+        status: Option<&CapacityStatus>,
         running: Option<&CapacityRun>,
         keys: &Keymap,
     ) -> Effect {
@@ -718,7 +732,7 @@ impl Modal {
                 if cancel {
                     return Effect::Close;
                 }
-                let choices = Self::choices(backend);
+                let choices = self.choices(status);
                 let enter = action == Some(TuiSelectConfirm);
                 match action {
                     Some(TuiSelectUp) => self.selected = self.selected.saturating_sub(1),
@@ -732,7 +746,7 @@ impl Modal {
                     }
                     _ if enter || (plain && key.code == KeyCode::Char(' ')) => {
                         match choices[self.selected.min(choices.len() - 1)] {
-                            Choice::Start if enter => return Effect::Send(self.request()),
+                            Choice::Start if enter => return Effect::Send(self.request(status)),
                             Choice::Cancel if enter => return Effect::Close,
                             Choice::RequestBoundary => {
                                 self.request_boundary = !self.request_boundary;
@@ -819,6 +833,7 @@ impl Modal {
                     let gpus = current.map_or(&[][..], |current| current.gpus.as_slice());
                     if backend == EngineBackend::Omlx {
                         let compare_ssd = self.include_offload
+                            && self.can_compare_offload(status)
                             && current.and_then(CapacitySummary::memory_mode)
                                 != Some(MemoryMode::SsdPle);
                         for line in [
@@ -931,7 +946,7 @@ impl Modal {
                     None => {}
                 }
                 rows.push(Line::raw(""));
-                let choices = Self::choices(status.map(|status| status.backend));
+                let choices = self.choices(status);
                 let options: Vec<String> = choices
                     .iter()
                     .map(|choice| match choice {

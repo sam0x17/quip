@@ -1,10 +1,7 @@
 //! The conservative ceiling of an automatic profile without a matching
 //! receipt.
 
-use super::{
-    MINIMUM_CONTEXT, QWEN4_MAC_INSTANCE_ESTIMATE, QWEN4_SSD_PLE_ESTIMATE, instance_context,
-    mac_budget,
-};
+use super::{InstanceCost, MINIMUM_CONTEXT, QWEN4_SSD_PLE_ESTIMATE, instance_context, mac_budget};
 
 /// The kind of host a fallback is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +19,13 @@ pub enum FallbackHost {
 /// with GPU facts uses the installed tier and the selected cards.
 pub fn conservative_fallback(host: FallbackHost, configured: u64) -> u64 {
     match host {
-        FallbackHost::Mac { memory_bytes } => mac_default(memory_bytes, 1, false, configured),
+        FallbackHost::Mac { memory_bytes } => mac_default(
+            quip_models::catalog::DEFAULT_MODEL_ID,
+            memory_bytes,
+            1,
+            false,
+            configured,
+        ),
         FallbackHost::Linux => MINIMUM_CONTEXT,
         FallbackHost::External => configured,
     }
@@ -38,14 +41,20 @@ pub(crate) fn automatic_window(estimate: Option<u64>, limit: u64) -> u64 {
         .unwrap_or(MINIMUM_CONTEXT.min(limit))
 }
 
-pub(crate) fn mac_default(memory: Option<u64>, instances: u32, ssd: bool, limit: u64) -> u64 {
+pub(crate) fn mac_default(
+    model: &str,
+    memory: Option<u64>,
+    instances: u32,
+    ssd: bool,
+    limit: u64,
+) -> u64 {
     let Some(memory) = memory else {
         return 131_072.min(limit);
     };
     let cost = if ssd {
         QWEN4_SSD_PLE_ESTIMATE
     } else {
-        QWEN4_MAC_INSTANCE_ESTIMATE
+        InstanceCost::mac_estimate(model)
     };
     automatic_window(
         instance_context(instances, mac_budget(memory), cost, limit),

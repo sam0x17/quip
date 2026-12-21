@@ -4,9 +4,8 @@ use super::verified_model::{self, ModelFormat, ModelPin};
 use crate::capacity::gguf::{GgufLayout, HeaderLimits, LLAMA_CPP_PLACEMENT};
 use quip_models::{
     catalog::{
-        CatalogEntry, LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes,
-        LinuxModelFiles, QuantTier, catalog_entry, linux_ladder, linux_model_files,
-        linux_setup_tier, linux_tier_manifest,
+        CatalogEntry, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes, LinuxModelFiles, QuantTier,
+        catalog_entry, linux_ladder, linux_model_files, linux_setup_tier, linux_tier_manifest,
     },
     download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress},
 };
@@ -111,12 +110,19 @@ fn check_layout(
 ) -> Result<(), LlamaWeightsError> {
     let pinned = match artifact.path() {
         path if path == files.weights => files.weights_bytes,
-        path if path == files.projector => files.projector_bytes,
+        path if Some(path) == files.projector => files.projector_bytes,
+        path if files.projector.is_none() => {
+            return Err(LlamaWeightsError::Content(format!(
+                "{path} is not the pinned weights file {}",
+                files.weights
+            )));
+        }
         path => {
             return Err(LlamaWeightsError::Content(format!(
                 "{path} is neither the weights {} nor the projector {} whose GPU-resident \
                  bytes are pinned, so its layout cannot be checked",
-                files.weights, files.projector
+                files.weights,
+                files.projector.unwrap_or_default()
             )));
         }
     };
@@ -339,7 +345,7 @@ fn tier_manifest(
     let manifest = linux_tier_manifest(entry, tier)
         .map_err(|_| LlamaWeightsError::Invalid("the pinned GGUF model manifest is invalid"))?;
     let files = tier.linux_files().ok_or(LlamaWeightsError::Invalid(
-        "the GGUF tier needs both weights and a projector",
+        "the GGUF tier is missing pinned files",
     ))?;
     let artifact = entry.linux_candidate.model_artifact;
     let pin = ModelPin {
@@ -348,7 +354,7 @@ fn tier_manifest(
         revision: artifact.revision,
         format: ModelFormat::Gguf {
             weights_quantization: tier.id,
-            projector_quantization: LINUX_PROJECTOR_QUANTIZATION,
+            projector_quantization: files.projector_quantization(),
         },
     };
     Ok((pin, manifest, files))
@@ -465,7 +471,7 @@ mod tests {
         };
         LinuxModelFiles {
             weights: WEIGHTS,
-            projector: PROJECTOR,
+            projector: Some(PROJECTOR),
             weights_bytes: LinuxFileBytes {
                 size: size(WEIGHTS),
                 gpu_resident,
@@ -488,7 +494,7 @@ mod tests {
             revision: "0123456789abcdef0123456789abcdef01234567",
             format: ModelFormat::Gguf {
                 weights_quantization: LINUX_WEIGHTS_QUANTIZATION,
-                projector_quantization: LINUX_PROJECTOR_QUANTIZATION,
+                projector_quantization: quip_models::catalog::LINUX_PROJECTOR_QUANTIZATION,
             },
         }
     }
@@ -527,11 +533,19 @@ mod tests {
             sparse_tier_fixture(&config, entry.id, &weights, "Q4_K_M");
             let verified = verified_weights(&config, entry.id, &weights).unwrap();
             assert_eq!(verified.tier.id, "Q4_K_M");
-            assert!(verified.tier.files.weights.ends_with("-Q4_K_M.gguf"));
-            assert_eq!(
-                verified.tier.files.weights_bytes.gpu_resident,
-                22_676_516_352
-            );
+            if entry.family == quip_models::catalog::CASCADE_FAMILY {
+                assert!(verified.tier.files.projector.is_none());
+                assert_eq!(
+                    verified.tier.files.weights_bytes.gpu_resident,
+                    24_265_012_992
+                );
+            } else {
+                assert!(verified.tier.files.weights.ends_with("-Q4_K_M.gguf"));
+                assert_eq!(
+                    verified.tier.files.weights_bytes.gpu_resident,
+                    22_676_516_352
+                );
+            }
             // Sparse files cannot pass a real header check even with the test receipt.
             assert!(check_verified_layout(&config, entry.id, &weights).is_err());
             let setup = linux_model_files(entry);
@@ -758,7 +772,10 @@ mod tests {
 
     #[test]
     fn the_catalog_pins_match_their_golden_layouts() {
-        for entry in quip_models::catalog::MODEL_CATALOG {
+        for entry in quip_models::catalog::MODEL_CATALOG
+            .iter()
+            .filter(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+        {
             let files = linux_model_files(entry);
             assert!(files.weights_bytes.gpu_resident > files.weights_bytes.mtp);
             let pinned = files.weights_bytes.layer_layout.unwrap();

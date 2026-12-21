@@ -165,8 +165,11 @@ fn golden_headers_reproduce_the_qualified_accounting() {
     assert_eq!(projector.host_resident_bytes(), 0);
     assert_eq!(projector.mtp_bytes, 0);
 
-    // The catalog's pinned facts are these layouts, for every variant.
-    for entry in MODEL_CATALOG {
+    // The catalog's pinned facts are these layouts, for both Qwen4 variants.
+    for entry in MODEL_CATALOG
+        .iter()
+        .filter(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+    {
         for tier in linux_ladder(entry) {
             let layout = match tier.id {
                 "Q3_K_M" => &q3,

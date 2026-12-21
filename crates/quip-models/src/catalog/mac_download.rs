@@ -1,5 +1,5 @@
 use super::{
-    CatalogEntry, ModelVariant,
+    CASCADE_ID, CatalogEntry, ModelVariant,
     quant::{QuantFormat, QuantTier, TierFile, TierFileRole},
 };
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 // The pinned Hugging Face trees supply lengths and LFS SHA-256 object IDs.
 // For ordinary Git blobs, the SHA-256 is over pinned resolver bytes verified
-// against the length and Git blob ID in the tree.
+// against the length and Git blob ID in the tree. Cascade uses the engine's
+// native implementation, so its snapshot excludes both Python modules.
 const SNAPSHOTS: &str = include_str!("mac_snapshots.json");
 
 #[derive(Deserialize)]
@@ -66,11 +67,21 @@ const STANDARD_MAC: [QuantTier; 1] = [mac_tier(
     &super::STANDARD,
     &[snapshot("Qwen4-35B-A3B-oQ8e-mtp", 62_059_354_716)],
 )];
+const CASCADE_MAC: [QuantTier; 1] = [mac_tier(
+    &super::CASCADE,
+    &[snapshot(
+        "Nemotron-Labs-Cascade-3-30B-A3B-oQ8e",
+        33_577_311_657,
+    )],
+)];
 
 /// The Mac quantization ladder: the one pinned 8-bit MLX snapshot (oMLX's
 /// `oQ8e` mixed-precision layout). Its file facts match the embedded
 /// snapshot metadata [`mac_download_manifest`] reads.
 pub fn mac_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    if entry.id == CASCADE_ID {
+        return &CASCADE_MAC;
+    }
     match entry.variant {
         ModelVariant::Abliterated => &ABLITERATED_MAC,
         ModelVariant::Standard => &STANDARD_MAC,
@@ -158,10 +169,10 @@ pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::MODEL_CATALOG;
+    use crate::catalog::{MODEL_CATALOG, catalog_entry};
 
     #[test]
-    fn both_pinned_mac_snapshots_include_all_weights_and_runtime_files() {
+    fn both_qwen_mac_snapshots_include_all_weights_and_runtime_files() {
         for (entry, bytes) in MODEL_CATALOG.iter().zip([62_059_353_720, 62_059_354_716]) {
             let manifest = mac_download_manifest(entry).unwrap();
             assert_eq!(manifest.total_bytes(), bytes);
@@ -185,6 +196,36 @@ mod tests {
             {
                 assert!(files.iter().any(|file| file.path() == path), "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn cascade_mac_uses_a_native_tokenizer_without_repository_code() {
+        let entry = catalog_entry(CASCADE_ID).unwrap();
+        let manifest = mac_download_manifest(entry).unwrap();
+        let tier = &mac_ladder(entry)[0];
+        assert_eq!(manifest.total_bytes(), 33_577_311_657);
+        assert_eq!(tier.total_bytes(), manifest.total_bytes());
+        assert_eq!(Some(tier.files[0].path), entry.mac_artifact.directory);
+        assert!(mac_remote_code_pins(entry).unwrap().is_empty());
+        let files = manifest.artifacts();
+        assert_eq!(files.len(), 17);
+        assert!(!files.iter().any(|file| file.path().ends_with(".py")));
+        for path in (1..=7)
+            .map(|shard| format!("model-{shard:05}-of-00007.safetensors"))
+            .chain(
+                [
+                    "config.json",
+                    "model.safetensors.index.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+        {
+            assert!(files.iter().any(|file| file.path() == path), "{path}");
         }
     }
 

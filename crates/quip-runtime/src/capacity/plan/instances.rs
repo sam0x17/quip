@@ -37,6 +37,24 @@ pub const QWEN4_MAC_INSTANCE_ESTIMATE: InstanceCost = InstanceCost {
 };
 
 impl InstanceCost {
+    /// Cascade's oQ8e weights round up to 32 GiB. Leave 2 GiB for
+    /// recurrent state and buffers and budget twice the 6 KiB per
+    /// token required by the six attention blocks until measured.
+    pub(crate) fn mac_estimate(model: &str) -> Self {
+        if model == quip_models::catalog::CASCADE_ID {
+            Self {
+                resident_bytes: (u64::from(
+                    quip_models::catalog::MAC_CASCADE_PROFILE.estimated_resident_memory_gib,
+                ) + 2)
+                    * GIB,
+                bytes_per_token: 12 * 1024,
+                measured: false,
+            }
+        } else {
+            QWEN4_MAC_INSTANCE_ESTIMATE
+        }
+    }
+
     /// The plan and the daemon start from the same compatible per-instance
     /// cost. A context-only probe can pin a count after resolving the target.
     /// This guides planning only. The probe still checks the chosen size.
@@ -46,8 +64,9 @@ impl InstanceCost {
         memory: u64,
         report: Option<&CapacityProbeReport>,
     ) -> Self {
+        let estimate = Self::mac_estimate(&target.profile.model);
         let Some(report) = report else {
-            return QWEN4_MAC_INSTANCE_ESTIMATE;
+            return estimate;
         };
         let profile = &report.profile;
         let decision = &report.decision;
@@ -66,17 +85,17 @@ impl InstanceCost {
                     ..target.profile.clone()
                 })
         {
-            return QWEN4_MAC_INSTANCE_ESTIMATE;
+            return estimate;
         }
         let Some(cost) = &report.memory_model else {
-            return QWEN4_MAC_INSTANCE_ESTIMATE;
+            return estimate;
         };
         if cost.resident_bytes == 0
             || cost.resident_bytes > memory
             || cost.bytes_per_token == 0
             || cost.bytes_per_token > memory
         {
-            return QWEN4_MAC_INSTANCE_ESTIMATE;
+            return estimate;
         }
         Self {
             resident_bytes: cost.resident_bytes,
@@ -273,9 +292,14 @@ pub fn plan_linux_instances_for(
         free_bytes,
     ) {
         (Some(model), Some(free)) => format!(
-            "A second resident copy needs {} MiB of GPU memory for its weights and projector \
+            "A second resident copy needs {} MiB of GPU memory for its weights{} \
              alone; {} MiB would remain after one copy at {} tokens.",
             grouped(mib_round(model.resident_bytes())),
+            if model.projector_bytes == 0 {
+                ""
+            } else {
+                " and projector"
+            },
             grouped(mib_floor(
                 free.saturating_sub(model.predict(MINIMUM_CONTEXT))
             )),
@@ -289,7 +313,9 @@ pub fn plan_linux_instances_for(
         "One model copy uses one GPU.".to_owned()
     };
     let parallel = u32::from(worker.sequences());
-    let slots = if parallel == 1 {
+    let slots = if model.is_some_and(|model| model.overhead == super::vram::CASCADE_OVERHEAD) {
+        "Cascade 3 uses one inference slot (--parallel 1).".to_owned()
+    } else if parallel == 1 {
         "The ordinary probe measures one request at a time (--parallel 1). On qualified GPUs with full offload, \
          chats can share a model copy when the model and their context windows fit in VRAM."
             .to_owned()

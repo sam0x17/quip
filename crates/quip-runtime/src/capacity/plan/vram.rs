@@ -4,8 +4,8 @@
 use super::{MIB, MINIMUM_CONTEXT, SplitEstimate, largest_context, split::PipelineMode};
 use crate::capacity::{OverheadPoint, VramFit};
 use quip_models::catalog::{
-    LLAMA_CPP_CANDIDATE_REVISION, LayerLayout, QWEN4_GGUF_ARCHITECTURE, QuantEngine, QuantTier,
-    TierFileRole,
+    CASCADE_GGUF_ARCHITECTURE, LLAMA_CPP_CANDIDATE_REVISION, LayerLayout, QWEN4_GGUF_ARCHITECTURE,
+    QuantEngine, QuantTier, TierFileRole,
 };
 
 /// GPU memory left free beside the worker: llama.cpp's fit target and the
@@ -25,13 +25,13 @@ const QWEN4_BYTES_PER_TOKEN: u64 = 27_567;
 /// compute buffers and the CUDA context, everything the worker allocates
 /// beyond the weights and projector.
 ///
-/// These are planning estimates, fitted to one qualification run. They
+/// These are planning estimates, measured or derived from the architecture. They
 /// choose what to download and where a probe starts, and never set a limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverheadEstimate {
     /// The `general.architecture` the estimate applies to.
     pub architecture: &'static str,
-    /// The llama.cpp revision it was measured on.
+    /// The llama.cpp revision the estimate applies to.
     pub backend_revision: &'static str,
     /// Measured `(context tokens, bytes)`, ascending. Between points the
     /// overhead is linear; below the first it is the first point.
@@ -94,8 +94,24 @@ pub const QWEN4_B13085_OVERHEAD: OverheadEstimate = OverheadEstimate {
     source: "planning estimate from the RTX 4090 qualification of 2026-12-09",
 };
 
+/// Cascade 3 has six attention blocks. Each token in each block keeps
+/// two heads of 128 F16 values for each of K and V. Budget an additional
+/// 2 KiB per token for compute, plus 2 GiB per GPU for CUDA, the Mamba
+/// state and fixed buffers until a probe measures this architecture.
+pub(crate) const CASCADE_OVERHEAD: OverheadEstimate = OverheadEstimate {
+    architecture: CASCADE_GGUF_ARCHITECTURE,
+    backend_revision: LLAMA_CPP_CANDIDATE_REVISION,
+    points: &[],
+    base_bytes: 2 * super::GIB,
+    bytes_per_token: 8 * 1024,
+    kv_bytes_per_attention_block: 1024,
+    split_first_less_bytes: 0,
+    split_other_less_bytes: 0,
+    source: "Cascade 3 planning estimate from the F16 KV layout and allowances for CUDA, recurrent state and compute",
+};
+
 /// Every overhead estimate Quip has, by architecture and backend revision.
-pub const OVERHEAD_ESTIMATES: [OverheadEstimate; 1] = [QWEN4_B13085_OVERHEAD];
+pub const OVERHEAD_ESTIMATES: [OverheadEstimate; 2] = [QWEN4_B13085_OVERHEAD, CASCADE_OVERHEAD];
 
 impl OverheadEstimate {
     /// The estimate for `architecture` on `backend_revision`.
@@ -246,7 +262,7 @@ impl VramModel {
         }
         let weights = tier.file(TierFileRole::Weights)?;
         let projector_bytes = match projector {
-            ProjectorPlacement::Pinned => tier.file(TierFileRole::Projector)?.gpu_resident_bytes?,
+            ProjectorPlacement::Pinned => tier.linux_files()?.projector_bytes.gpu_resident,
             ProjectorPlacement::Gpu(bytes) => bytes,
             ProjectorPlacement::Cpu => 0,
         };

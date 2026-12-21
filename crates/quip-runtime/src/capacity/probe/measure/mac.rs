@@ -11,8 +11,7 @@ use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
     ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome, grouped,
     plan::{
-        GIB, InstanceCost, InstancePlan, MacInstanceInputs, QWEN4_MAC_INSTANCE_ESTIMATE,
-        instance_context, plan_mac_instances,
+        GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context, plan_mac_instances,
     },
     probe::{
         Abort, Answer, Clock, GuardRejection, MacContract, MacSample, MacWatch, OracleError,
@@ -239,7 +238,9 @@ where
     }
 
     fn comparing_ssd(&self, cx: &MeasureContext<'_>) -> bool {
-        self.inputs.include_offload && !cx.profile.ple_ssd_offload
+        self.inputs.include_offload
+            && cx.profile.supports_ple_offload()
+            && !cx.profile.ple_ssd_offload
     }
 
     fn extended(&self, cx: &MeasureContext<'_>) -> bool {
@@ -732,8 +733,11 @@ where
             }
         }
         if points.len() == MAC_CALIBRATION_TOKENS.len()
-            && plausible_bytes_per_token(&points, QWEN4_MAC_INSTANCE_ESTIMATE.bytes_per_token)
-                .is_none()
+            && plausible_bytes_per_token(
+                &points,
+                InstanceCost::mac_estimate(&cx.profile.model).bytes_per_token,
+            )
+            .is_none()
             && stepper
                 .budget
                 .allows(self.validation_time(MAC_EXTRA_CALIBRATION_TOKENS))
@@ -821,7 +825,7 @@ where
                     "This model cannot serve a 1,048,576-token window.".into(),
                 ));
             }
-            (true, 1)
+            (cx.profile.supports_ple_offload(), 1)
         } else {
             (cx.profile.ple_ssd_offload, inputs.initial_count())
         };
@@ -872,12 +876,13 @@ where
                     MacValidation::ContractAbort => "the memory reserve was too low",
                     _ => "the reply did not recall all four markers",
                 };
+                let backing = if offload { "SSD-backed " } else { "" };
                 return Err(End::Failed(format!(
-                    "The SSD-backed 1M trial failed because {reason}."
+                    "The {backing}1M trial failed because {reason}."
                 )));
             }
             return Ok(ProbeResult::full_context(
-                true,
+                offload,
                 None,
                 std::mem::take(&mut self.state.steps),
                 std::mem::take(&mut self.state.conditions),
@@ -920,8 +925,10 @@ where
                 grouped(MAC_CALIBRATION_TOKENS[0])
             )));
         };
-        let measured_slope =
-            plausible_bytes_per_token(&points, QWEN4_MAC_INSTANCE_ESTIMATE.bytes_per_token);
+        let measured_slope = plausible_bytes_per_token(
+            &points,
+            InstanceCost::mac_estimate(&cx.profile.model).bytes_per_token,
+        );
         let bytes_per_token = measured_slope.unwrap_or(inputs.estimate.bytes_per_token);
 
         // With R and s measured, an automatic count may change.
@@ -1019,7 +1026,7 @@ where
                 reason: Some("not measured: PLE SSD offload is pinned".into()),
                 resident_bytes: None,
             });
-        } else {
+        } else if cx.profile.supports_ple_offload() {
             let offloaded = self
                 .offload_alternative(
                     stepper,

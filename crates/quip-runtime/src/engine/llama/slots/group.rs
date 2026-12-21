@@ -72,7 +72,7 @@ impl Endpoint {
         {
             return Err("Invalid worker output allowance or address.".into());
         }
-        let mut profile = ProviderProfile::qwen_llama_cpp(&router.model_id);
+        let mut profile = ProviderProfile::managed_llama_cpp(&router.model_id);
         profile.max_output_tokens = output;
         let provider = OpenAiProvider::new(
             router.control.endpoint().map_err(|e| e.to_string())?,

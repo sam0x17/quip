@@ -93,7 +93,7 @@ pub struct LlamaConfig {
     pub executable: PathBuf,
     pub library_directory: PathBuf,
     pub weights: PathBuf,
-    pub projector: PathBuf,
+    pub projector: Option<PathBuf>,
     pub model_id: String,
     pub context_tokens: u32,
     pub output_tokens: u32,
@@ -1500,9 +1500,10 @@ impl LlamaConfig {
                 let overhead = self
                     .overhead
                     .ok_or(LlamaError::Invalid("missing 1M memory estimate"))?;
+                let projector = self.projector.as_ref().map(fs::metadata).transpose()?;
                 let files = fs::metadata(&self.weights)?
                     .len()
-                    .checked_add(fs::metadata(&self.projector)?.len())
+                    .checked_add(projector.map_or(0, |file| file.len()))
                     .ok_or(LlamaError::Invalid("invalid 1M model file sizes"))?;
                 Some(
                     crate::capacity::probe::measure::full_window_host_bytes(
@@ -1565,9 +1566,11 @@ impl LlamaConfig {
             &self.executable,
             &self.library_directory,
             &self.weights,
-            &self.projector,
             &self.working_directory,
-        ] {
+        ]
+        .into_iter()
+        .chain(&self.projector)
+        {
             if !path.is_absolute() {
                 return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
             }
@@ -1812,9 +1815,19 @@ struct PresetText {
     runtime: String,
 }
 
+// An unrecognized legacy model keeps the original vision requirement.
+fn needs_projector(id: &str) -> bool {
+    quip_models::catalog::catalog_entry(id)
+        .is_none_or(|entry| entry.mac_profile.capabilities.supports_images)
+}
+
 impl PresetText {
     fn model_section(model_id: &str, weights: &str, weight_name: &str, projector: &str) -> String {
-        format!("[{model_id}]\nmodel = {weights}/{weight_name}\nmmproj = {projector}\n")
+        let mut section = format!("[{model_id}]\nmodel = {weights}/{weight_name}\n");
+        if needs_projector(model_id) {
+            section.push_str(&format!("mmproj = {projector}\n"));
+        }
+        section
     }
 
     fn new(
@@ -1899,19 +1912,22 @@ fn capacity_digest_for(
             !matches!(key, "ctx-size" | "predict")
         })
         .collect();
-    let placement = format!(
+    let placement_key = format!(
         "{} {} {}",
         placement.gpu_bytes, placement.host_bytes, placement.projector_bytes
     );
-    let images = quip_models::vision::ImageTokenProfile::Qwen4LlamaCpp
-        .unknown_image_tokens()
-        .to_string();
+    let images = if placement.projector_bytes == 0 {
+        0
+    } else {
+        quip_models::vision::ImageTokenProfile::Qwen4LlamaCpp.unknown_image_tokens()
+    }
+    .to_string();
     crate::capacity::digest(&[
         "quip-llama-capacity-preset-v1",
         &keys.join("\n"),
         &section.arguments(&ROUTER_ARGUMENTS).join(" "),
         &images,
-        &placement,
+        &placement_key,
         &if gpus > 1 {
             placement::rules_identity_multi()
         } else {
@@ -1937,7 +1953,8 @@ struct PresetKey<'a> {
     placement: WeightPlacement,
     /// The weights and projector files by name and length, so a record never
     /// outlives a file replaced under the same name.
-    files: [(&'a str, u64); 2],
+    weights: (&'a str, u64),
+    projector: Option<(&'a str, u64)>,
 }
 
 impl PresetKey<'_> {
@@ -1946,9 +1963,8 @@ impl PresetKey<'_> {
             "{} {} {}",
             self.placement.gpu_bytes, self.placement.host_bytes, self.placement.projector_bytes
         );
-        let files = self
-            .files
-            .iter()
+        let files = std::iter::once(self.weights)
+            .chain(self.projector)
             .map(|(name, length)| format!("{name} {length}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2018,10 +2034,10 @@ pub(crate) fn reviewed_primary_digest(
         section,
         router_arguments: &ROUTER_ARGUMENTS,
         placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
-        files: [
-            (files.weights, files.weights_bytes.size),
-            (files.projector, files.projector_bytes.size),
-        ],
+        weights: (files.weights, files.weights_bytes.size),
+        projector: files
+            .projector
+            .map(|path| (path, files.projector_bytes.size)),
     }
     .digest();
     preset.runtime.push_str(&section.keys());

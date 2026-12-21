@@ -159,7 +159,7 @@ pub fn ssd_ple_suggestion(
     model_limit: u64,
     offload_candidate: bool,
 ) -> Option<String> {
-    if report.decision.ple_ssd_offload {
+    if report.decision.ple_ssd_offload || !report.profile.supports_ple_offload() {
         return None;
     }
     let [_, mut offload] = memory_mode_costs(Some(report), Some(measured_tokens));

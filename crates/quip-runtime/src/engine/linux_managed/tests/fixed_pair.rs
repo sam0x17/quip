@@ -598,8 +598,9 @@ async fn a_fixed_pool_must_match_the_reviewed_primary_after_staging() {
             model.backend.push_str("-other")
         }),
         ("substituted projector", |model, _| {
-            model.projector = model.projector.with_file_name("other.gguf");
-            std::fs::write(&model.projector, []).unwrap();
+            let projector = model.projector.as_mut().unwrap();
+            *projector = projector.with_file_name("other.gguf");
+            std::fs::write(projector, []).unwrap();
         }),
         ("reversed GPUs", |model, _| {
             Arc::make_mut(model.gpu_reading.as_mut().unwrap())

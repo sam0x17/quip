@@ -230,7 +230,7 @@ impl ModelProvider {
         match self {
             Self::OpenAiChat(provider) => provider
                 .profile()
-                .qwen_reasoning
+                .supports_reasoning()
                 .then_some(ReasoningLevel::Off),
             // Effort is the provider's setting, not a reasoning level.
             Self::Anthropic(_)

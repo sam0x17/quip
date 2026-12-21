@@ -529,6 +529,31 @@ async fn a_changed_image_setting_applies_to_the_next_request_of_a_turn() {
     )));
 }
 
+#[tokio::test]
+async fn cascade_keeps_image_history_as_text_without_changing_the_chat_policy() {
+    let server = FakeServer::start(vec![answer("Ready.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.provider = OpenAiProvider::new(
+        server.endpoint.clone(),
+        ProviderProfile::cascade_omlx("local-nemotron-cascade-3"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .into();
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image("Keep this", source.clone()));
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert!(!fixture.executor.request_options.block_images);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["content"] == format!("Keep this\n{}", quip_agent::bridge::BLOCKED_IMAGE_TEXT)
+    }));
+    assert!(!requests[0].to_string().contains("data:image/"));
+    assert!(fixture.executor.blobs.open_reader(&source).is_ok());
+}
+
 /// Without an image policy, the request options decide, as for an embedder
 /// or a daemon started without live settings.
 #[tokio::test]

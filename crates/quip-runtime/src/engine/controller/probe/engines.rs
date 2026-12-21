@@ -116,9 +116,18 @@ impl DaemonMeasurement {
                 if request.full_context && omlx.model_limit() < quip_types::FULL_CONTEXT_TOKENS {
                     return Err("This model cannot serve a 1,048,576-token window.".into());
                 }
+                let entry = quip_models::catalog::catalog_entry(omlx.probe_model())
+                    .ok_or("the oMLX probe model is missing from the catalog")?;
+                if request.include_offload && entry.family != quip_models::catalog::QWEN4_FAMILY {
+                    return Err("This model has no per-layer embeddings to offload.".into());
+                }
                 let spec = config.probe_recall_spec(
                     seed,
-                    Some(ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
+                    entry
+                        .mac_profile
+                        .capabilities
+                        .supports_images
+                        .then(|| ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
                 );
                 let rows = if request.trigger == quip_types::CapacityTrigger::Explicit
                     && request.scope == CapacityScope::Full
@@ -166,11 +175,15 @@ impl DaemonMeasurement {
                 mac_measurement(engines, inputs)
             }
             EnginePlan::Llama(llama) => {
+                let (entry, tier) = llama.installed();
                 let spec = config.probe_recall_spec(
                     seed,
-                    Some(ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
+                    entry
+                        .mac_profile
+                        .capabilities
+                        .supports_images
+                        .then(|| ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
                 );
-                let (entry, tier) = llama.installed();
                 let candidate = entry.linux_candidate;
                 let overhead = OverheadEstimate::find(
                     candidate.gguf_architecture,
@@ -287,12 +300,15 @@ struct ProbeGpus {
 }
 
 /// LoadPrediction gives a missing metadata reading zero bytes. An unknown
-/// page residency is fine, but both pinned files must be in the host floor.
+/// page residency is fine, but all pinned files must be in the host floor.
 fn verify_full_window_bytes(tier: GgufTier, file_bytes: u64) -> Result<(), String> {
     let weights = tier.files.weights_bytes.size;
     let projector = tier.files.projector_bytes.size;
-    if weights == 0 || projector == 0 || weights.checked_add(projector) != Some(file_bytes) {
-        return Err("The 1M window needs the verified weights and projector sizes.".into());
+    if weights == 0
+        || tier.files.projector.is_some() != (projector > 0)
+        || weights.checked_add(projector) != Some(file_bytes)
+    {
+        return Err("The 1M window needs the verified model file sizes.".into());
     }
     Ok(())
 }
@@ -568,7 +584,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_full_window_needs_both_pinned_file_sizes() {
+    fn the_full_window_needs_all_pinned_file_sizes() {
         let entry =
             quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
         let mut tier = GgufTier::setup(entry);
@@ -581,6 +597,14 @@ mod tests {
         }
         tier.files.weights_bytes.size = u64::MAX;
         assert!(verify_full_window_bytes(tier, u64::MAX).is_err());
+
+        let cascade =
+            quip_models::catalog::catalog_entry(quip_models::catalog::CASCADE_ID).unwrap();
+        let tier = GgufTier::setup(cascade);
+        let weights = tier.files.weights_bytes.size;
+        assert!(verify_full_window_bytes(tier, weights).is_ok());
+        assert!(verify_full_window_bytes(tier, weights + projector).is_err());
+        assert!(verify_full_window_bytes(tier, weights - 1).is_err());
     }
 
     fn rtx_4090(index: u32, uuid: &str, qualified: bool) -> LaunchedGpu {

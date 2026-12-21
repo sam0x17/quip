@@ -24,11 +24,11 @@
 >
 
   Installed
-  ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX] · default
+  ✓ Qwen4 35B A3B Uncensored (8-bit)  qwen4-abliterated  [oMLX] · default
   Claude
     claude-opus-5-5  Claude Opus 5.5  [Claude]
   Available
-→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · partial 12.3 GB · Apache-2.0
+→   Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · partial 12.3 GB · Apache-2.0
 
   Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter finishes the install through the Quip
   service, continuing from the files already here. Then choose it in /settings on the Model row to switch every chat
@@ -37,4 +37,4 @@
  ↑↓ navigate · enter install · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-◖░░░◗ 0.0% (auto)                                                                   (oMLX) qwen4-abliterated • high • 1M
+◖░░░◗ 0.0% (auto)                                                    (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M

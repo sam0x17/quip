@@ -1101,16 +1101,17 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             instances: managed.instances.map(|count| count.get()),
             output_tokens: None,
             quantization: None,
-            ple_ssd_offload: managed.qwen4_ple_ssd_offload,
+            ple_ssd_offload: target.profile.ple_ssd_offload,
             gpus: None,
         },
         prediction,
         fallback: PlanFallback {
             current: target.fallback,
             planned: super::mac_default(
+                entry.id,
                 memory,
                 managed.instance_count().get(),
-                managed.qwen4_ple_ssd_offload,
+                target.profile.ple_ssd_offload,
                 u64::from(entry.mac_profile.context_tokens),
             ),
             applies: target.automatic && set_by == CeilingSource::Unmeasured,
@@ -1332,7 +1333,10 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let mut holdings: Vec<GpuHolding> = if split {
         Vec::new()
     } else {
-        vec![GpuHolding::whole()]
+        vec![GpuHolding {
+            projector: entry.mac_profile.capabilities.supports_images,
+            ..GpuHolding::whole()
+        }]
     };
     match (devices, overhead) {
         (Some(devices), Some(overhead)) => {

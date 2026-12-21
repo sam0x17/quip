@@ -404,7 +404,7 @@ impl<'a> Planner<'a> {
         DeviceLoad {
             block_bytes: self.block_bytes[slots.end] - self.block_bytes[slots.start],
             attention_blocks: self.attention[slots.end] - self.attention[slots.start],
-            projector: device == 0,
+            projector: device == 0 && self.model.projector_bytes > 0,
             output: slots.end == self.slots(),
             split: self.split,
         }

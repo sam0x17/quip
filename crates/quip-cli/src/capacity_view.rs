@@ -304,13 +304,15 @@ impl CapacityView {
             .collect()
     }
 
-    /// How a managed engine holds the model's per-layer embeddings: managed
-    /// oMLX as its settings say, managed llama.cpp always SSD-backed.
+    /// Only Qwen4 has per-layer embeddings to map from disk.
     pub(crate) fn memory(&self) -> Option<MemoryMode> {
         match self.target.profile.backend.as_str() {
+            "external" => None,
+            _ if self.target.profile.model == quip_models::catalog::CASCADE_ID => {
+                Some(MemoryMode::Resident)
+            }
             "omlx" if self.target.profile.ple_ssd_offload => Some(MemoryMode::SsdPle),
             "omlx" => Some(MemoryMode::Resident),
-            "external" => None,
             _ => Some(MemoryMode::SsdPle),
         }
     }

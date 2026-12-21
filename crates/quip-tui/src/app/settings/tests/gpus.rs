@@ -603,10 +603,14 @@ async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
         let draw = |app: &mut crate::app::App| drawn_screen(app, width, height);
         let assert_effort = |screen: &str| {
             for expected in [
-                "  Model  qwen4-abliterated",
+                "  Model  Qwen4 35B A3B Uncensored (8-bit)",
                 "→ ●xhigh",
                 "●256K",
-                "Active: (llama.cpp) qwen4-abliterated • high • 256K",
+                if width == 80 {
+                    "Active: (llama.cpp) qwen4-abliterated • high • 256K"
+                } else {
+                    "Active: (llama.cpp) Qwen4 35B A3B Uncensored (8-bit) • high • 256K"
+                },
             ] {
                 assert!(
                     screen.contains(expected),
@@ -622,7 +626,7 @@ async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
         press(&mut app, KeyCode::Enter);
         let list = draw(&mut app);
         assert!(
-            list.contains("→ ✓ qwen4-abliterated") && list.contains("gpt-5.5"),
+            list.contains("→ ✓ Qwen4 35B A3B Uncensored (8-bit)") && list.contains("gpt-5.5"),
             "{list}"
         );
         press(&mut app, KeyCode::Enter);
@@ -658,7 +662,7 @@ async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
         chat_model_update(&mut app, &state, Some(change));
         let screen = draw(&mut app);
         assert!(
-            screen.contains("(llama.cpp) qwen4-abliterated • xhigh • 256K"),
+            screen.contains("(llama.cpp) Qwen4 35B A3B Uncensored (8-bit) • xhigh • 256K"),
             "{screen}"
         );
         assert!(

@@ -23,7 +23,7 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Reasoning effort
-  Model  qwen4-standard
+  Model  Qwen4 35B A3B Standard (8-bit)
 
    off    No reasoning
 → ●low    Light reasoning
@@ -37,4 +37,4 @@
  ↑↓ choose · enter apply · esc back · End context
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-◖░░░◗ 0.0% (auto)                                                         Active: (oMLX) qwen4-abliterated • high • 256K
+◖░░░◗ 0.0% (auto)                                          Active: (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 256K

@@ -16,6 +16,9 @@ use crate::{CommandId, ModelJobId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Managed text-only model without a per-layer embedding offload mode.
+pub const CASCADE_ID: &str = "nemotron-cascade-3";
+
 /// A model request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]

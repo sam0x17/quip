@@ -177,6 +177,40 @@
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
         }
       ]
+    },
+    {
+      "id": "nemotron-cascade-3",
+      "repo": "mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "revision": "a09b21b91d2be085c9a59edeb43d5a4ea7a3ade4",
+      "source_family": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+      "license": "OpenMDW-1.1",
+      "architecture": "NemotronHForCausalLM",
+      "model_type": "nemotron_h",
+      "gguf_architecture": "nemotron_h_moe",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "Q3_K_M",
+          "file": "Nemotron-Labs-Cascade-3-30B-A3B.Q3_K_M.gguf",
+          "bytes": 19849243104,
+          "gpu_resident_bytes": 19643158272,
+          "gpu_resident_provenance": "GGUF offsets and tensor shapes from bytes 0-7903944 at the pinned revision, 2026-12-21 UTC. All 401 tensors except token_embd.weight count toward full offload.",
+          "sha256": "140052f1c7afc54004e979fab1458277f2f5e8a81e5a69c25b40ae9ad0e83cd5",
+          "download_url": "https://huggingface.co/mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/resolve/a09b21b91d2be085c9a59edeb43d5a4ea7a3ade4/Nemotron-Labs-Cascade-3-30B-A3B.Q3_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata. Only the header was read."
+        },
+        {
+          "role": "weights",
+          "quantization": "Q4_K_M",
+          "file": "Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_M.gguf",
+          "bytes": 24515138016,
+          "gpu_resident_bytes": 24265012992,
+          "gpu_resident_provenance": "GGUF offsets and tensor shapes from bytes 0-7903944 at the pinned revision, 2026-12-21 UTC. All 401 tensors except token_embd.weight count toward full offload.",
+          "sha256": "422bc7c5936014f965ecab18d0f39d0bfc3ff8a15ee110251a4250ac03fb408f",
+          "download_url": "https://huggingface.co/mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/resolve/a09b21b91d2be085c9a59edeb43d5a4ea7a3ade4/Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata. Only the header was read."
+        }
+      ]
     }
   ],
   "qualification_policy": {

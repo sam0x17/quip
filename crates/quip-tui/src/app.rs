@@ -3924,7 +3924,19 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
         let text = panel_text(app, 110);
         assert!(text.contains("Reasoning effort"), "{text}");
-        let model = format!("  Model  {label}");
+        let shown = app
+            .models
+            .state()
+            .unwrap()
+            .models
+            .iter()
+            .find(|model| {
+                model.id == label
+                    && matches!(model.provider.as_str(), "oMLX" | "llama.cpp")
+                    && !model.name.is_empty()
+            })
+            .map_or(label, |model| model.name.as_str());
+        let model = format!("  Model  {shown}");
         assert!(text.lines().any(|line| line == model), "{text}");
         assert!(!text.lines().any(|line| line.starts_with("> ")), "{text}");
         text
@@ -6432,9 +6444,9 @@ mod tests {
         assert!(!app.take_palette(&mut probe));
         assert_eq!(cell_style(&mut app, 60, 20, "Prompt about opal"), fallback);
 
-        for event in fixtures::replies(&fixtures::dark()) {
-            probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
-        }
+        fixtures::send_reports(&mut probe, &fixtures::dark(), |event| {
+            panic!("a color reply leaked as {event:?}")
+        });
         assert!(app.take_palette(&mut probe));
         assert_eq!(app.theme.reports(), &fixtures::dark());
         let solved = role("userMessageBg").bg.unwrap();

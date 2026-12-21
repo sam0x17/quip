@@ -146,9 +146,8 @@ async fn a_redirect_is_never_followed() {
 
 #[tokio::test]
 async fn an_unreachable_site_is_an_outage() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = crate::test_http::refusing_socket();
     let base = format!("http://{}/", closed.local_addr().unwrap());
-    drop(closed);
     let api = PirateFace::for_tests(&base);
     assert_eq!(
         api.listing(REPOSITORY, None).await,

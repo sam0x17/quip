@@ -457,12 +457,15 @@ impl Probe {
     }
 
     /// Forward every event outside a recognized, complete OSC report.
-    pub(crate) fn filter(&mut self, event: Event, mut deliver: impl FnMut(Event)) {
+    pub(crate) fn filter(&mut self, event: Event, deliver: impl FnMut(Event)) {
+        self.filter_at(event, Instant::now(), deliver);
+    }
+
+    fn filter_at(&mut self, event: Event, now: Instant, mut deliver: impl FnMut(Event)) {
         if self.complete {
             deliver(event);
             return;
         }
-        let now = Instant::now();
         self.release_expired(now, &mut deliver);
         if !self.pending.is_empty() {
             if matches_key(&event, 'g', KeyModifiers::CONTROL)
@@ -698,6 +701,19 @@ pub(crate) mod fixtures {
         Probe::new(Instant::now() - INITIAL_WAIT, previous)
     }
 
+    /// A single burst of OSC replies. Scheduling delays between synthetic
+    /// keys must not look like gaps in a terminal's input stream.
+    pub(crate) fn send_reports(
+        probe: &mut Probe,
+        reports: &Reports,
+        mut deliver: impl FnMut(Event),
+    ) {
+        let now = Instant::now();
+        for event in replies(reports) {
+            probe.filter_at(event, now, &mut deliver);
+        }
+    }
+
     /// The key events of OSC replies carrying `reports`, as crossterm parses them.
     pub(crate) fn replies(reports: &Reports) -> Vec<Event> {
         let hex = |[r, g, b]: Rgb| format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}");
@@ -737,8 +753,11 @@ mod tests {
     }
 
     fn feed(probe: &mut Probe, events: Vec<Event>) {
+        let now = Instant::now();
         for event in events {
-            probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
+            probe.filter_at(event, now, |event| {
+                panic!("a color reply leaked as {event:?}")
+            });
         }
     }
 

@@ -908,7 +908,7 @@ async fn an_independent_router_refuses_files_outside_its_model_lock() {
     for member in 0..2 {
         let (config, devices) = config(&root.path().join(format!("router-{member}")), member);
         let original = if member == 0 {
-            &config.projector
+            config.projector.as_ref().unwrap()
         } else {
             &config.weights
         };

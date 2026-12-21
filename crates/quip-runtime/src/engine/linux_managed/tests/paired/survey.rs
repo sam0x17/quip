@@ -150,14 +150,29 @@ async fn paused<T>(
             Ok(_) => panic!("survey completed before all pauses (expected {count})"),
             Err(error) => panic!("survey failed before all pauses (expected {count}): {error}"),
         },
-        _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("no live survey"),
         ready = async {
+            // A cold launch and two full-window solo requests precede
+            // the concurrent streams. Give each phase its own watchdog
+            // under parallel test load. Never extend a stalled phase.
+            let budget = Duration::from_secs(15);
+            let mut deadline = tokio::time::Instant::now() + budget;
+            let mut sent = false;
             loop {
-                if directory.exists() {
-                    let paused: Vec<_> = guarded::generations(directory).into_iter()
-                        .map(|work| work.join("pause-stream")).filter(|path| path.exists()).collect();
-                    if paused.len() == count { break paused; }
+                let workers = if directory.exists() {
+                    guarded::generations(directory)
+                } else {
+                    Vec::new()
+                };
+                let paused: Vec<_> = workers.iter().map(|work| work.join("pause-stream"))
+                    .filter(|path| path.exists()).collect();
+                if paused.len() == count { break paused; }
+                if !sent && workers.iter().any(|work| work.join("sends").is_file()) {
+                    sent = true;
+                    deadline = tokio::time::Instant::now() + budget;
                 }
+                assert!(tokio::time::Instant::now() < deadline,
+                    "survey setup stalled with {} workers, first send {sent}, {} of {count} pauses",
+                    workers.len(), paused.len());
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         } => ready,

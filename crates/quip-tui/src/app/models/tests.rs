@@ -1017,6 +1017,7 @@ pub(in crate::app) fn managed_state(app: &App) -> ChatModelState {
     let local = &mut state.models[0];
     local.id = "qwen4-abliterated".into();
     local.name = "Qwen4 35B A3B Uncensored (8-bit)".into();
+    local.images = true;
     local.provider = "oMLX".into();
     state.display.model = "qwen4-abliterated".into();
     state
@@ -1173,11 +1174,11 @@ fn the_panel_lists_installed_provider_and_available_sections() {
         &[
             " Select Model",
             "  Installed",
-            "→ ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]",
+            "→ ✓ Qwen4 35B A3B Uncensored (8-bit)  qwen4-abliterated  [oMLX]",
             "  Claude",
             "    claude-opus-5-5  Claude Opus 5.5  [Claude]",
             "  Available",
-            "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · not installed",
+            "    Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · not installed",
         ],
     );
     assert!(text.contains("enter next"), "{text}");
@@ -1204,7 +1205,7 @@ fn the_panel_lists_installed_provider_and_available_sections() {
         let text = panel_text(&app, 110);
         assert!(
             text.contains(&format!(
-                "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · {shown}"
+                "    Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · {shown}"
             )),
             "{text}"
         );
@@ -1237,7 +1238,10 @@ fn an_available_row_shows_its_command_without_effort_or_context() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(
+        text.contains("→   Qwen4 35B A3B Standard (8-bit)"),
+        "{text}"
+    );
     assert!(
         flat(&text).contains(
             "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter \
@@ -1282,10 +1286,13 @@ fn an_available_row_shows_its_command_without_effort_or_context() {
     // back to the first instead of to the effort row.
     app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
-    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    assert!(panel_text(&app, 110).contains("→   Qwen4 35B A3B Standard (8-bit)"));
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     let text = panel_text(&app, 110);
-    assert!(text.contains("→ ✓ qwen4-abliterated"), "{text}");
+    assert!(
+        text.contains("→ ✓ Qwen4 35B A3B Uncensored (8-bit)"),
+        "{text}"
+    );
     let text = choose_model(&mut app, &actions, "qwen4-abliterated");
     assert!(text.contains("→ ●high"), "{text}");
     assert!(text.contains("Effective ceiling"), "{text}");
@@ -1445,7 +1452,7 @@ fn enter_on_an_available_row_copies_the_command_and_says_how_to_install() {
     app.command("/model", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    assert!(panel_text(&app, 110).contains("→   Qwen4 35B A3B Standard (8-bit)"));
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert!(app.models.modal.is_none());
     assert!(matches!(
@@ -1534,9 +1541,9 @@ fn the_search_filters_every_section() {
         &text,
         &[
             "  Installed",
-            "→ ✓ qwen4-abliterated",
+            "→ ✓ Qwen4 35B A3B Uncensored (8-bit)",
             "  Available",
-            "    qwen4-standard",
+            "    Qwen4 35B A3B Standard (8-bit)",
         ],
     );
     assert!(!text.contains("Claude"), "{text}");
@@ -1545,7 +1552,10 @@ fn the_search_filters_every_section() {
     // the download even though the served model also matches in order.
     app.command("/model standard", &actions);
     let text = panel_text(&app, 110);
-    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(
+        text.contains("→   Qwen4 35B A3B Standard (8-bit)"),
+        "{text}"
+    );
 
     app.command("/model opus", &actions);
     let text = panel_text(&app, 110);
@@ -1559,7 +1569,10 @@ fn the_search_filters_every_section() {
     // panel on its row.
     app.command("/model qwen4-standard", &actions);
     let text = panel_text(&app, 110);
-    assert_in_order(&text, &["  Available", "→   qwen4-standard"]);
+    assert_in_order(
+        &text,
+        &["  Available", "→   Qwen4 35B A3B Standard (8-bit)"],
+    );
     assert!(!text.contains("Installed"), "{text}");
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     let screen = app.install_rows(110, 40).expect("the install confirmation");
@@ -1598,7 +1611,7 @@ fn a_search_selects_the_best_match_in_any_section() {
         &text,
         &[
             "  Installed",
-            "  ✓ qwen4-abliterated",
+            "  ✓ Qwen4 35B A3B Uncensored (8-bit)",
             "  Claude",
             "→   claude-mini-5",
         ],
@@ -1631,12 +1644,15 @@ fn a_refresh_keeps_the_highlighted_curated_row() {
     app.command("/model", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    assert!(panel_text(&app, 110).contains("→   qwen4-standard"));
+    assert!(panel_text(&app, 110).contains("→   Qwen4 35B A3B Standard (8-bit)"));
     let mut state = managed_state(&app);
     state.preferences.revision += 1;
     chat_model_update(&mut app, &state, None);
     let text = panel_text(&app, 110);
-    assert!(text.contains("→   qwen4-standard"), "{text}");
+    assert!(
+        text.contains("→   Qwen4 35B A3B Standard (8-bit)"),
+        "{text}"
+    );
     assert!(
         flat(&text).contains("Enter installs Qwen4 35B A3B Standard (8-bit) through the Quip"),
         "{text}"
@@ -1694,7 +1710,7 @@ fn an_external_endpoint_shows_a_note_instead_of_available_models() {
         &text,
         &[
             "  Installed",
-            "→ ✓ qwen4-abliterated",
+            "→ ✓ Qwen4 35B A3B Uncensored (8-bit)",
             "  Models are managed by your inference server.",
         ],
     );
@@ -1713,8 +1729,8 @@ fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
         &text,
         &[
             "  Installed",
-            "→ ✓ qwen4-abliterated",
-            "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · downloaded",
+            "→ ✓ Qwen4 35B A3B Uncensored (8-bit)",
+            "    Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · downloaded",
             "  Claude",
         ],
     );
@@ -1816,9 +1832,9 @@ fn the_catalog_is_read_off_the_ui_thread_each_time_the_panel_opens() {
         &text,
         &[
             "  Installed",
-            "→ ✓ qwen4-abliterated",
+            "→ ✓ Qwen4 35B A3B Uncensored (8-bit)",
             "  Available",
-            "    qwen4-standard",
+            "    Qwen4 35B A3B Standard (8-bit)",
         ],
     );
 
@@ -2240,8 +2256,11 @@ fn model_search_finds_the_configured_default_even_when_another_model_is_active()
         app.command(&format!("/model {query}"), &actions);
         let modal = app.models.modal.take().expect("the panel opens");
         let items = modal.items(&state);
-        assert_eq!(items[modal.selected].label, "qwen4-abliterated");
-        assert_eq!(items[0].label, "qwen4-abliterated");
+        assert_eq!(
+            items[modal.selected].label,
+            "Qwen4 35B A3B Uncensored (8-bit)"
+        );
+        assert_eq!(items[0].label, "Qwen4 35B A3B Uncensored (8-bit)");
     }
 }
 
@@ -2320,11 +2339,14 @@ fn a_late_catalog_keeps_the_model_whose_effort_and_context_were_edited() {
         .unwrap();
     poll_until_read(&mut app);
     let modal = app.models.modal.as_ref().unwrap();
-    assert_eq!(modal.items(&state)[0].label, "qwen4-abliterated");
+    assert_eq!(
+        modal.items(&state)[0].label,
+        "Qwen4 35B A3B Uncensored (8-bit)"
+    );
     assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-standard");
     let after = panel_text(&app, 110);
     assert!(
-        after.contains("  Model  qwen4-standard") && after.contains("  ●low"),
+        after.contains("  Model  Deflector") && after.contains("  ●low"),
         "{after}"
     );
     while messages.try_recv().is_ok() {}
@@ -2364,7 +2386,10 @@ fn a_second_refresh_keeps_edits_on_the_model_hidden_by_search() {
     release.send(Some(ModelCatalog::Managed(catalog))).unwrap();
     poll_until_read(&mut app);
     let modal = app.models.modal.as_ref().unwrap();
-    assert_eq!(modal.items(&state)[0].label, "qwen4-standard");
+    assert_eq!(
+        modal.items(&state)[0].label,
+        "Qwen4 35B A3B Standard (8-bit)"
+    );
     assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-abliterated");
 
     chat_model_update(&mut app, &state, None);

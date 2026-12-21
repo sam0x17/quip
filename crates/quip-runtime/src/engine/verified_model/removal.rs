@@ -240,11 +240,16 @@ fn pinned_manifest(saved: &Receipt) -> io::Result<ArtifactManifest> {
         else {
             return Err(invalid());
         };
-        if projector_quantization != catalog::LINUX_PROJECTOR_QUANTIZATION {
-            return Err(invalid());
-        }
         let tier = catalog::find_tier(catalog::linux_ladder(entry), weights_quantization)
             .ok_or_else(invalid)?;
+        if projector_quantization
+            != tier
+                .linux_files()
+                .ok_or_else(invalid)?
+                .projector_quantization()
+        {
+            return Err(invalid());
+        }
         (
             entry.linux_candidate.model_artifact,
             catalog::linux_tier_manifest(entry, tier),

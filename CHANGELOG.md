@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- The managed model catalog includes NVIDIA Nemotron Labs Cascade 3
+  30B A3B as an experimental text-only option on Mac and Linux. Choose
+  it in `/model` or run `quip model download nemotron-cascade-3`.
+  The picker shows full local model names and still accepts short IDs.
 - `theme_paths` searches directories recursively and supports wildcard
   filters, `!` exclusions and exact `+` and `-` overrides. Discovery
   respects `.gitignore`, `.ignore` and `.fdignore`.

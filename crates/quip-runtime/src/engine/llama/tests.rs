@@ -43,7 +43,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         executable: libraries.join("llama-server"),
         library_directory: libraries,
         weights,
-        projector,
+        projector: Some(projector),
         model_id: "local-qwen4".into(),
         context_tokens: 4096,
         output_tokens: 256,
@@ -270,12 +270,17 @@ fn the_vram_records_key_ignores_only_the_context_and_output_sizes() {
             fs::write(&config.weights, b"GGUF\x03 a different file").unwrap();
         }),
         preset_digest(|config, _| {
-            fs::write(&config.projector, b"GGUF\x03 a smaller projector").unwrap();
+            fs::write(
+                config.projector.as_ref().unwrap(),
+                b"GGUF\x03 a smaller projector",
+            )
+            .unwrap();
         }),
         preset_digest(|config, _| {
-            let renamed = config.projector.with_file_name("projector-q8.gguf");
-            fs::rename(&config.projector, &renamed).unwrap();
-            config.projector = renamed;
+            let projector = config.projector.as_mut().unwrap();
+            let renamed = projector.with_file_name("projector-q8.gguf");
+            fs::rename(&*projector, &renamed).unwrap();
+            *projector = renamed;
         }),
     ] {
         assert_ne!(base, changed);
@@ -296,7 +301,8 @@ fn the_vram_records_key_covers_the_runtime_keys_router_arguments_and_placement()
             host_bytes: 12_071_609_728,
             projector_bytes: 899_263_424,
         },
-        files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 899_283_680)],
+        weights: ("model.gguf", 29_715_747_712),
+        projector: Some(("mmproj.gguf", 899_283_680)),
     };
     let digest = base.digest();
     assert_eq!(digest.len(), 64);
@@ -321,11 +327,11 @@ fn the_vram_records_key_covers_the_runtime_keys_router_arguments_and_placement()
             ..base
         },
         PresetKey {
-            files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 1)],
+            projector: Some(("mmproj.gguf", 1)),
             ..base
         },
         PresetKey {
-            files: [("model.gguf", 29_715_747_712), ("other.gguf", 899_283_680)],
+            projector: Some(("other.gguf", 899_283_680)),
             ..base
         },
     ];
@@ -463,7 +469,8 @@ fn one_gpu_keeps_its_preset_and_digests() {
             host_bytes: 12_071_609_728,
             projector_bytes: 899_263_424,
         },
-        files: [("model.gguf", 29_715_747_712), ("mmproj.gguf", 899_283_680)],
+        weights: ("model.gguf", 29_715_747_712),
+        projector: Some(("mmproj.gguf", 899_283_680)),
     };
     assert_eq!(
         key.digest(),
@@ -2604,7 +2611,8 @@ fn linux_layout_binds_both_digests_to_the_production_worker() {
             section,
             router_arguments: &ROUTER_ARGUMENTS,
             placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
-            files: [("model.gguf", 100), ("projector.gguf", 10)],
+            weights: ("model.gguf", 100),
+            projector: Some(("projector.gguf", 10)),
         };
         assert!(capacity.insert(digest));
         assert!(records.insert(key.digest()));

@@ -245,15 +245,19 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
         &text,
         &[
             "  Installed",
-            "  ✓ qwen4-abliterated",
-            "→   qwen4-standard",
+            "  ✓ Qwen4 35B A3B Uncensored (8-bit)",
+            "→   Qwen4 35B A3B Standard (8-bit)",
             "  Claude",
             "    claude-opus-5-5",
-            "  Model Name: Qwen4 35B A3B Standard (8-bit).",
+            "  Text and images · qwen4-standard",
         ],
     );
     assert!(text.contains("enter next"), "{text}");
-    assert_eq!(text.matches("qwen4-standard").count(), 1);
+    let standard_rows = text.lines().filter(|row| {
+        row.trim_start_matches([' ', '→', '✓'])
+            .starts_with("Qwen4 35B A3B Standard (8-bit)")
+    });
+    assert_eq!(standard_rows.count(), 1, "{text}");
     assert!(
         !text.contains("Reasoning effort") && !text.contains("Context  "),
         "{text}"
@@ -274,7 +278,7 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
     let text = panel_text(&app, 110);
     let next = text
         .lines()
-        .find(|line| line.starts_with("→   qwen4-standard"))
+        .find(|line| line.starts_with("→   Qwen4 35B A3B Standard (8-bit)"))
         .unwrap();
     assert!(!next.contains("loads on first use"), "{next}");
     let controls = choose_model(&mut app, &tx, "qwen4-standard");
@@ -295,6 +299,84 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
         ChatModelChange::Model("qwen4-standard".into())
     );
     assert!(app.settings.is_none() && rx.try_recv().is_err());
+}
+
+#[test]
+fn cascade_and_qwen_keep_their_own_names_and_effort_choices_when_switching() {
+    const ID: &str = "nemotron-cascade-3";
+    const NAME: &str = "NVIDIA Nemotron Labs Cascade 3 30B A3B (oQ8e)";
+    let (mut app, mut state) = fixture();
+    state.models.push(ChatModel {
+        id: ID.into(),
+        name: NAME.into(),
+        images: false,
+        thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::High],
+        ..state.models[2].clone()
+    });
+    state.display.thinking = "xhigh".into();
+    state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+    state
+        .switch_thinking
+        .insert(ID.into(), ReasoningLevel::High);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    let press = |app: &mut App, code| app.key(key(code, KeyModifiers::NONE), &tx);
+
+    app.command("/model", &tx);
+    assert!(panel_text(&app, 110).contains("→ ✓ Qwen4 35B A3B Uncensored (8-bit)"));
+    app.paste_model_search(ID);
+    let list = panel_text(&app, 110);
+    assert!(list.contains(&format!("→   {NAME}")), "{list}");
+    assert!(list.contains("Text only · nemotron-cascade-3"), "{list}");
+    let compact = panel_text(&app, 80);
+    let row = compact.lines().find(|row| row.starts_with("→   ")).unwrap();
+    assert!(
+        row.ends_with("on demand") && row.chars().count() <= 80,
+        "{row}"
+    );
+    assert!(panel_text(&app, 32).contains("→   nemotron-cascade-3"));
+    let levels = choose_model(&mut app, &tx, NAME);
+    assert!(panel_text(&app, 32).contains("  Model  nemotron-cascade-3"));
+    assert_in_order(&levels, &["   off", "→ ●high"]);
+    assert!(
+        !levels.contains("   low") && !levels.contains("xhigh"),
+        "{levels}"
+    );
+    press(&mut app, KeyCode::Up);
+    assert!(panel_text(&app, 110).contains("→ ●off"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(panel_text(&app, 110), list);
+    press(&mut app, KeyCode::Esc);
+    assert!(rx.try_recv().is_err());
+
+    // A new selection by display name must not inherit the cancelled edit.
+    app.command("/model NVIDIA 30B", &tx);
+    assert!(choose_model(&mut app, &tx, NAME).contains("→ ●high"));
+    press(&mut app, KeyCode::Enter);
+    let change = sent_change(&mut rx);
+    assert_eq!(change, ChatModelChange::Model(ID.into()));
+    state.preferences.revision += 1;
+    state.preferences.model = Some(ID.into());
+    state.display.model = ID.into();
+    state.display.thinking = "high".into();
+    state
+        .switch_thinking
+        .insert("qwen4-abliterated".into(), ReasoningLevel::Xhigh);
+    chat_model_update(&mut app, &state, Some(change));
+
+    app.command("/model", &tx);
+    assert!(panel_text(&app, 110).contains(&format!("→ ✓ {NAME}")));
+    app.paste_model_search("qwen4-abliterated");
+    let levels = choose_model(&mut app, &tx, "qwen4-abliterated");
+    assert_in_order(&levels, &["   off", "   low", "   high", "→ ●xhigh"]);
+    press(&mut app, KeyCode::Enter);
+    let update = next_update(&mut rx);
+    assert_eq!(update.expected_revision, state.preferences.revision);
+    assert_eq!(
+        update.change,
+        ChatModelChange::Model("qwen4-abliterated".into())
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -479,7 +561,14 @@ fn long_local_context_notes_cannot_push_effort_or_the_current_model_off_screen()
         if command == "/model" {
             for (width, height) in [(48, 17), (80, 24), (120, 40), (32, 14)] {
                 let screen = drawn_screen(&mut app, width, height);
-                assert!(screen.contains("→ ✓ qwen4-abliterated"), "{screen}");
+                assert!(
+                    screen.contains(if width < 36 {
+                        "→ ✓ qwen4-abliterated"
+                    } else {
+                        "→ ✓ Qwen4 35B A3B Uncensored (8-bit)"
+                    }),
+                    "{screen}"
+                );
                 assert!(
                     !screen.contains("●high") && !screen.contains("Context  "),
                     "{screen}"
@@ -491,7 +580,11 @@ fn long_local_context_notes_cannot_push_effort_or_the_current_model_off_screen()
             let screen = drawn_screen(&mut app, width, height);
             for expected in [
                 "Reasoning effort",
-                "  Model  qwen4-abliterated",
+                if width < 41 {
+                    "  Model  qwen4-abliterated"
+                } else {
+                    "  Model  Qwen4 35B A3B Uncensored (8-bit)"
+                },
                 "→ ●high",
                 "Context  ",
             ] {

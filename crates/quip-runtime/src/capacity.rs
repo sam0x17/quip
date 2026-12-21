@@ -104,6 +104,14 @@ pub struct CapacityProfile {
 }
 
 impl CapacityProfile {
+    /// PLE offload is a Qwen4 option. A resident text model can still
+    /// qualify for a full window without claiming an SSD embedding table.
+    fn supports_ple_offload(&self) -> bool {
+        self.backend == "omlx"
+            && quip_models::catalog::catalog_entry(&self.model)
+                .is_some_and(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if self.backend.is_empty()
             || self.model.is_empty()
@@ -297,7 +305,7 @@ fn split_member_bytes(
     let projector = files.projector_bytes.gpu_resident;
     if count < 2
         || index >= count
-        || projector == 0
+        || files.projector.is_some() != (projector > 0)
         || layout.output_bytes == 0
         || blocks.contains(&0)
     {
@@ -518,14 +526,15 @@ impl CapacityTarget {
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
         let automatic = managed.context_tokens.is_none();
-        // The model limit is known to fail on a 128 GiB Mac, so an
-        // unmeasured automatic profile uses a size whose peak fits with room
-        // to spare.
+        let offload =
+            managed.qwen4_ple_ssd_offload && entry.family == quip_models::catalog::QWEN4_FAMILY;
+        // Leave headroom until the probe measures this model on this Mac.
         let fallback = if automatic {
             plan::mac_default(
+                entry.id,
                 host.mac().and_then(|mac| mac.memory_bytes),
                 managed.instance_count().get(),
-                managed.qwen4_ple_ssd_offload,
+                offload,
                 configured,
             )
         } else {
@@ -544,7 +553,7 @@ impl CapacityTarget {
                 model: entry.id.into(),
                 weights: format!("{}@{}", artifact.repository, artifact.revision),
                 instances: managed.instance_count().get(),
-                ple_ssd_offload: managed.qwen4_ple_ssd_offload,
+                ple_ssd_offload: offload,
             },
             configured,
             model_limit: Some(model_limit),
@@ -717,8 +726,8 @@ impl CapacityTarget {
     pub(crate) fn full_context_profile(&self) -> CapacityProfile {
         let mut profile = self.profile.clone();
         profile.instances = 1;
-        profile.ple_ssd_offload = profile.backend == "omlx";
-        if !profile.ple_ssd_offload {
+        profile.ple_ssd_offload = profile.supports_ple_offload();
+        if profile.backend != "omlx" {
             let (base, previous) = host::inventory::split_gpu_token(&profile.backend_revision);
             let devices = self
                 .gpus
@@ -906,7 +915,13 @@ pub fn installed_holdings(
     };
     match set.used.len() {
         0 => None,
-        1 => Some(vec![plan::GpuHolding::whole()]),
+        1 => Some(vec![plan::GpuHolding {
+            projector: quip_models::catalog::catalog_entry(&managed.model)?
+                .mac_profile
+                .capabilities
+                .supports_images,
+            ..plan::GpuHolding::whole()
+        }]),
         _ if settings.capacity.allow_partial_offload => None,
         _ => {
             let (entry, tier) = installed_tier(settings, config_dir, managed)?;

@@ -26,15 +26,15 @@
 >
 
   Installed
-  ✓ qwen4-abliterated  Qwen4 35B A3B Uncensored (8-bit)  [oMLX]
+  ✓ Qwen4 35B A3B Uncensored (8-bit)  qwen4-abliterated  [oMLX]
   Claude
     claude-opus-5-5  Claude Opus 5.5  [Claude]
   Available
-→   qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · downloading 19% · Apache-2.0
+→   Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · downloading 19% · Apache-2.0
 
   Downloading Qwen4 35B A3B Standard (8-bit) from Hugging Face. Enter shows its progress.
 
  ↑↓ navigate · enter show progress · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-◖░░░◗ 0.0% (auto)                                                                   (oMLX) qwen4-abliterated • high • 1M
+◖░░░◗ 0.0% (auto)                                                    (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M

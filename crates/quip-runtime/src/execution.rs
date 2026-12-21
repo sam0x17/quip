@@ -281,8 +281,11 @@ impl ExecutionConfig {
         output_tokens: u32,
     ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
-        let model =
-            chat_models::chat_model(&profile.model, "OpenAI-compatible", profile.qwen_reasoning);
+        let model = chat_models::chat_model(
+            &profile.model,
+            "OpenAI-compatible",
+            profile.supports_reasoning(),
+        );
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))

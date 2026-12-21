@@ -292,6 +292,7 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
             [
                 ("qwen4-abliterated", ModelState::Installed),
                 ("qwen4-standard", ModelState::Partial(present)),
+                ("nemotron-cascade-3", ModelState::NotDownloaded),
             ]
         );
 
@@ -327,7 +328,8 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
             "{shown}"
         );
         let available = json(|output| inventory.write_available(true, output));
-        assert_eq!(available["models"].as_array().unwrap().len(), 1);
+        assert_eq!(available["models"].as_array().unwrap().len(), 2);
+        assert_eq!(available["models"][1]["id"], "nemotron-cascade-3");
         assert_eq!(available["models"][0]["state"], "partial");
         assert_eq!(available["models"][0]["present_bytes"], present);
 
@@ -385,6 +387,11 @@ fn verified_gguf_tiers_drive_the_model_list_and_install_facts() {
             "qwen4-standard",
             "Qwen4 35B A3B Standard (Q4_K_M)",
             38_207_465_984,
+        ),
+        (
+            "nemotron-cascade-3",
+            "NVIDIA Nemotron Labs Cascade 3 30B A3B (Q4_K_M)",
+            24_515_138_016,
         ),
     ];
     for (id, _, _) in expected {
@@ -671,7 +678,10 @@ fn unreadable_settings_are_a_state_with_a_reason_in_both_commands() {
             "{shown}"
         );
         let listed = json(|output| inventory.write_list(true, output));
-        assert_eq!(listed["models"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            listed["models"].as_array().unwrap().len(),
+            MODEL_CATALOG.len()
+        );
         assert_eq!(
             listed["models"][0],
             json!({
@@ -775,6 +785,10 @@ fn a_linked_or_shared_model_directory_is_a_state() {
     .unwrap();
     let inventory = inventory(&config, &host(Platform::LinuxGguf, &config));
     for model in &inventory.models {
+        if model.entry.id == "nemotron-cascade-3" {
+            assert_eq!(model.state, ModelState::NotDownloaded);
+            continue;
+        }
         assert_eq!(
             model.state,
             ModelState::Unknown("not a private directory".into()),
@@ -907,7 +921,7 @@ fn commands_name_a_config_directory_that_is_not_the_default() {
         ..elsewhere
     };
     assert!(
-        super::inventory(&config, &unknown).models.len() == 2
+        super::inventory(&config, &unknown).models.len() == MODEL_CATALOG.len()
             && managed_catalog(&super::inventory(&config, &unknown)).models[0]
                 .download
                 .ends_with(&format!("--config-dir {quoted}"))

@@ -27,16 +27,27 @@ use std::path::Path;
 /// reserve with room left for a conversation.
 pub(crate) const MINIMUM_CONTEXT_CHOICE: u64 = compaction::MINIMUM_CONTEXT_CEILING;
 
+fn managed_entry(id: &str, provider: &str) -> Option<&'static CatalogEntry> {
+    match provider {
+        "oMLX" | "llama.cpp" => catalog_entry(id),
+        _ => None,
+    }
+}
+
 pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel {
+    let entry = managed_entry(id, provider);
     ChatModel {
         id: id.into(),
-        name: if provider == "oMLX" {
-            catalog_entry(id).map_or(id, |entry| entry.name).into()
-        } else {
-            id.into()
-        },
+        name: entry
+            .map_or(id, |entry| match provider {
+                "llama.cpp" => crate::models::storage::linux_model_name(entry),
+                _ => entry.name,
+            })
+            .into(),
         provider: provider.into(),
-        thinking_levels: if reasoning {
+        thinking_levels: if let Some(entry) = entry {
+            entry.mac_profile.capabilities.reasoning_levels.to_vec()
+        } else if reasoning {
             QWEN_REASONING_LEVELS.to_vec()
         } else {
             Vec::new()
@@ -72,7 +83,11 @@ fn with_limits(
     ChatModel {
         context_tokens: policy.context_window,
         output_tokens: u32::try_from(policy.output_tokens).unwrap_or(u32::MAX),
-        images: profile.supports_images,
+        // A single engine can serve both vision and text-only models.
+        images: managed_entry(&model.id, &model.provider)
+            .map_or(profile.supports_images, |entry| {
+                entry.mac_profile.capabilities.supports_images
+            }),
         ..model
     }
 }
@@ -141,7 +156,7 @@ impl BackendModels {
         Self {
             provider: "oMLX",
             models: vec![entry.id.to_owned()],
-            profile: ProviderProfile::qwen_omlx(profile.model_alias),
+            profile: ProviderProfile::managed_omlx(profile.model_alias),
             context_tokens: u64::from(profile.context_tokens),
             output_tokens: profile.max_output_tokens,
             capacity_target: None,
@@ -158,7 +173,7 @@ impl BackendModels {
         Self {
             provider: "llama.cpp",
             models: vec![entry.id.to_owned()],
-            profile: ProviderProfile::qwen_llama_cpp(entry.id),
+            profile: ProviderProfile::managed_llama_cpp(entry.id),
             context_tokens: u64::from(entry.mac_profile.context_tokens),
             output_tokens: managed
                 .output_tokens
@@ -229,7 +244,19 @@ impl BackendModels {
                     }
                     None => (base, None),
                 };
-                let model = chat_model(id, self.provider, self.profile.qwen_reasoning);
+                let mut model = chat_model(id, self.provider, self.profile.supports_reasoning());
+                if self.provider == "llama.cpp"
+                    && let Some(target) = target
+                    && target.profile.model == *id
+                    && let Some(entry) = catalog_entry(id)
+                    && let Some((_, tier)) = target.profile.weights.rsplit_once(':')
+                    && entry
+                        .linux_candidate
+                        .candidate_quantizations
+                        .contains(&tier)
+                {
+                    model.name = crate::models::storage::linux_tier_name(entry, tier).into();
+                }
                 ChatModel {
                     local: self
                         .local
@@ -253,7 +280,7 @@ impl ExecutionConfig {
     ) {
         self.chat_models = models
             .into_iter()
-            .map(|id| chat_model(id, provider, self.provider.profile().qwen_reasoning))
+            .map(|id| chat_model(id, provider, self.provider.profile().supports_reasoning()))
             .collect();
         self.refresh_chat_model_limits();
     }
@@ -403,6 +430,7 @@ impl ExecutionConfig {
     ) -> ImportDestination {
         ImportDestination {
             next_turn: self.next_turn_context(live),
+            supports_images: self.provider.profile().supports_images,
             image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
         }
     }
@@ -632,6 +660,7 @@ impl NextTurnContext {
 /// is fitted to.
 pub(crate) struct ImportDestination {
     next_turn: NextTurnContext,
+    supports_images: bool,
     /// Each sent image's vision tokens, at most.
     image_tokens: u64,
 }
@@ -647,11 +676,13 @@ impl ImportDestination {
             policy,
             fixed,
             block_images,
+            saved,
             ..
         } = self.next_turn.current();
         // A blocked image costs its placeholder text. Charging it to every
         // image, not once per run of images, can only overestimate.
-        let image_tokens = if block_images {
+        let supports_images = saved.map_or(self.supports_images, |model| model.row.images);
+        let image_tokens = if block_images || !supports_images {
             compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens
         } else {
             self.image_tokens
@@ -2772,6 +2803,13 @@ mod tests {
                 .image_tokens
         };
         assert_eq!(charged(&config, None), vision);
+        let cascade = ExecutionConfig::for_backend(
+            quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap(),
+            BackendModels::omlx(catalog_entry(quip_models::catalog::CASCADE_ID).unwrap()),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(charged(&cascade, None), placeholder);
         config.request_options.block_images = true;
         assert_eq!(charged(&config, None), placeholder);
 
@@ -2864,6 +2902,44 @@ mod tests {
                 chats.context.effective(preferences.context_tokens),
                 FULL_CONTEXT_TOKENS
             );
+        }
+    }
+
+    #[test]
+    fn a_mixed_catalog_preserves_each_models_own_capabilities() {
+        use quip_models::catalog::{CASCADE_ID, DEFAULT_MODEL_ID};
+        for backend in [
+            BackendModels::omlx(catalog_entry(CASCADE_ID).unwrap()),
+            BackendModels::llama(
+                &ManagedLlamaSettings::default(),
+                catalog_entry(DEFAULT_MODEL_ID).unwrap(),
+            ),
+        ] {
+            let other = if backend.profile.cascade {
+                DEFAULT_MODEL_ID
+            } else {
+                CASCADE_ID
+            };
+            let root = tempfile::tempdir().unwrap();
+            let catalog = backend
+                .serving([(other.to_owned(), None)])
+                .catalog(root.path())
+                .unwrap();
+            assert_eq!(catalog.models.len(), 2);
+            for model in catalog.models {
+                let caps = catalog_entry(&model.id).unwrap().mac_profile.capabilities;
+                assert_eq!(model.images, caps.supports_images);
+                assert_eq!(model.thinking_levels, caps.reasoning_levels);
+                assert!(model.name.contains("A3B"));
+                if model.id == CASCADE_ID {
+                    assert!(model.name.contains("NVIDIA Nemotron Labs Cascade 3"));
+                    assert!(!model.images);
+                    assert_eq!(
+                        model.thinking_levels,
+                        [ReasoningLevel::Off, ReasoningLevel::High]
+                    );
+                }
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 use super::{
-    ABLITERATED_GGUF, CatalogEntry, ModelVariant, PinnedArtifact, STANDARD_GGUF, catalog_entry,
+    ABLITERATED_GGUF, CASCADE_GGUF, CASCADE_ID, CatalogEntry, ModelVariant, PinnedArtifact,
+    STANDARD_GGUF, catalog_entry,
     quant::{LayerLayout, QuantFormat, QuantTier, TierFile, TierFileRole, find_tier},
 };
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
@@ -11,9 +12,22 @@ pub const LINUX_PROJECTOR_QUANTIZATION: &str = "F16";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinuxModelFiles {
     pub weights: &'static str,
-    pub projector: &'static str,
+    /// Only models with vision ship a projector.
+    pub projector: Option<&'static str>,
     pub weights_bytes: LinuxFileBytes,
+    /// Zero for a text-only model.
     pub projector_bytes: LinuxFileBytes,
+}
+
+impl LinuxModelFiles {
+    /// Both verification and retirement bind receipts to this exact tier.
+    pub fn projector_quantization(self) -> &'static str {
+        if self.projector.is_some() {
+            LINUX_PROJECTOR_QUANTIZATION
+        } else {
+            "none"
+        }
+    }
 }
 
 /// Byte counts of one pinned GGUF file.
@@ -21,9 +35,8 @@ pub struct LinuxModelFiles {
 pub struct LinuxFileBytes {
     /// Exact file length, as pinned for download verification.
     pub size: u64,
-    /// Tensor bytes llama.cpp places on the GPU with full offload. The rest of
-    /// the file (metadata, the host-side PLE table and token embedding) stays
-    /// in host memory.
+    /// Tensor bytes llama.cpp places on the GPU with full offload. Metadata,
+    /// token embeddings and any host-side PLE table stay in host memory.
     pub gpu_resident: u64,
     /// The part of `gpu_resident` that belongs to the multi-token prediction
     /// block, zero for a file without one. Whether the backend allocates it
@@ -57,16 +70,26 @@ impl LinuxFileBytes {
 }
 
 impl QuantTier {
-    /// The GGUF weights and projector of a llama.cpp tier, with their sizes
-    /// and GPU-resident bytes. `None` for a tier without both files.
+    /// The GGUF weights and any projector of a llama.cpp tier, with their
+    /// sizes and GPU-resident bytes. A vision tier still needs both files.
     pub fn linux_files(&self) -> Option<LinuxModelFiles> {
         let weights = self.file(TierFileRole::Weights)?;
-        let projector = self.file(TierFileRole::Projector)?;
+        let projector = self.file(TierFileRole::Projector);
+        let projector_bytes = match projector {
+            Some(file) => LinuxFileBytes::of(file)?,
+            None if self.pins == Some(CASCADE_GGUF) => LinuxFileBytes {
+                size: 0,
+                gpu_resident: 0,
+                mtp: 0,
+                layer_layout: None,
+            },
+            None => return None,
+        };
         Some(LinuxModelFiles {
             weights: weights.path,
-            projector: projector.path,
+            projector: projector.map(|file| file.path),
             weights_bytes: LinuxFileBytes::of(weights)?,
-            projector_bytes: LinuxFileBytes::of(projector)?,
+            projector_bytes,
         })
     }
 }
@@ -270,6 +293,146 @@ const STANDARD_PROJECTOR: TierFile = gguf(
     Some("96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad"),
 );
 
+// Cascade has 52 blocks and a separate output layer. Its pinned GGUF
+// headers contain 401 tensors. The token embedding stays on the host,
+// and there is no prediction block or vision projector.
+const CASCADE_Q3_K_M_LAYOUT: LayerLayout = LayerLayout {
+    block_bytes: &[
+        20_461_312,
+        852_623_360,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_300_224,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_300_224,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_257_216,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_257_216,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_257_216,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        13_257_216,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+        20_461_312,
+        812_088_320,
+    ],
+    allocated_blocks: 52,
+    attention_blocks: &[5, 12, 19, 26, 33, 42],
+    output_bytes: 374_352_384,
+};
+const CASCADE_Q3_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "Nemotron-Labs-Cascade-3-30B-A3B.Q3_K_M.gguf",
+    19_849_243_104,
+    19_643_158_272,
+    0,
+    Some(&CASCADE_Q3_K_M_LAYOUT),
+    Some("140052f1c7afc54004e979fab1458277f2f5e8a81e5a69c25b40ae9ad0e83cd5"),
+);
+const CASCADE_Q4_K_M_LAYOUT: LayerLayout = LayerLayout {
+    block_bytes: &[
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        14_719_488,
+        893_158_400,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        14_719_488,
+        893_158_400,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        14_977_536,
+        1_136_368_640,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        14_719_488,
+        893_158_400,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        14_719_488,
+        893_158_400,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        893_158_400,
+        25_385_728,
+        14_977_536,
+        893_158_400,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        1_136_368_640,
+        25_385_728,
+        1_136_368_640,
+    ],
+    allocated_blocks: 52,
+    attention_blocks: &[5, 12, 19, 26, 33, 42],
+    output_bytes: 374_352_384,
+};
+const CASCADE_Q4_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_M.gguf",
+    24_515_138_016,
+    24_265_012_992,
+    0,
+    Some(&CASCADE_Q4_K_M_LAYOUT),
+    Some("422bc7c5936014f965ecab18d0f39d0bfc3ff8a15ee110251a4250ac03fb408f"),
+);
+
 /// Each tier belongs to the same revision of the variant's repository.
 const fn ladder(
     q4: &'static [TierFile],
@@ -304,9 +467,13 @@ const STANDARD_LADDER: [QuantTier; 2] = ladder(
     &[STANDARD_Q3_K_M, STANDARD_PROJECTOR],
     STANDARD_GGUF,
 );
+const CASCADE_LADDER: [QuantTier; 2] = ladder(&[CASCADE_Q4_K_M], &[CASCADE_Q3_K_M], CASCADE_GGUF);
 
 /// The llama.cpp quantization ladder of `entry`, best quality first.
 pub fn linux_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    if entry.id == CASCADE_ID {
+        return &CASCADE_LADDER;
+    }
     match entry.variant {
         ModelVariant::Abliterated => &ABLITERATED_LADDER,
         ModelVariant::Standard => &STANDARD_LADDER,
@@ -319,15 +486,15 @@ pub fn linux_setup_tier(entry: &CatalogEntry) -> &'static QuantTier {
         .expect("every Linux ladder has the setup tier")
 }
 
-/// Return the GGUF weights and projector filenames relative to the model
+/// Return the GGUF weights and optional projector paths relative to the model
 /// directory, with their pinned sizes, GPU-resident and MTP bytes.
 pub fn linux_model_files(entry: &CatalogEntry) -> LinuxModelFiles {
     linux_setup_tier(entry)
         .linux_files()
-        .expect("the setup tier has GGUF weights and a projector")
+        .expect("the setup tier has the required GGUF files")
 }
 
-/// Build the pinned Q3_K_M weights and F16 projector download manifest.
+/// Build the default download manifest, including an F16 projector for vision.
 pub fn linux_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
     linux_tier_manifest(entry, linux_setup_tier(entry))
 }
@@ -379,27 +546,51 @@ fn resolver_url(pin: PinnedArtifact, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::MODEL_CATALOG;
+    use crate::catalog::{MODEL_CATALOG, QWEN4_FAMILY};
     use serde::Deserialize;
     use std::{fs, io, path::Path};
 
     #[test]
-    fn linux_manifests_include_both_files_for_each_variant() {
+    fn linux_manifests_include_both_files_for_each_qwen_variant() {
         for (entry, bytes) in MODEL_CATALOG.iter().zip([30_615_031_392, 30_615_030_272]) {
             let manifest = linux_download_manifest(entry).unwrap();
             let files = linux_model_files(entry);
             assert_eq!(manifest.total_bytes(), bytes);
             assert_eq!(manifest.artifacts().len(), 2);
-            for path in [files.weights, files.projector] {
+            for path in [files.weights, files.projector.unwrap()] {
                 assert!(manifest.artifacts().iter().any(|file| file.path() == path));
             }
         }
     }
 
     #[test]
+    fn cascade_tiers_pin_only_weights_while_vision_still_requires_a_projector() {
+        let entry = catalog_entry(CASCADE_ID).unwrap();
+        assert_eq!(
+            linux_download_manifest(entry).unwrap().total_bytes(),
+            19_849_243_104
+        );
+        for tier in linux_ladder(entry) {
+            let files = tier.linux_files().unwrap();
+            assert_eq!(files.projector, None);
+            assert_eq!(files.projector_bytes.size, 0);
+            assert_eq!(files.projector_bytes.gpu_resident, 0);
+            assert_eq!(files.weights_bytes.mtp, 0);
+            let manifest = linux_tier_manifest(entry, tier).unwrap();
+            assert_eq!(manifest.artifacts().len(), 1);
+            assert_eq!(manifest.artifacts()[0].path(), files.weights);
+            assert_eq!(manifest.total_bytes(), files.weights_bytes.size);
+        }
+        let mut vision = *linux_setup_tier(&MODEL_CATALOG[1]);
+        vision.files = &[STANDARD_Q3_K_M];
+        assert!(vision.linux_files().is_none());
+        assert!(linux_tier_manifest(&MODEL_CATALOG[1], &vision).is_err());
+    }
+
+    #[test]
     fn pinned_files_record_the_bytes_full_offload_puts_on_the_gpu() {
         const MIB: f64 = 1024.0 * 1024.0;
-        for entry in MODEL_CATALOG {
+        for entry in MODEL_CATALOG.iter().filter(|e| e.family == QWEN4_FAMILY) {
             let files = linux_model_files(entry);
             let manifest = linux_download_manifest(entry).unwrap();
             assert_eq!(files.weights_bytes.gpu_resident, 17_644_137_984);
@@ -432,7 +623,7 @@ mod tests {
             // digests only.
             for (path, bytes) in [
                 (files.weights, files.weights_bytes),
-                (files.projector, files.projector_bytes),
+                (files.projector.unwrap(), files.projector_bytes),
             ] {
                 let artifact = manifest
                     .artifacts()
@@ -453,10 +644,6 @@ mod tests {
                 let bytes = files.weights_bytes;
                 let layout = bytes.layer_layout.unwrap();
                 assert!(files.projector_bytes.layer_layout.is_none());
-                // 40 blocks and the prediction block, then the output layer.
-                assert_eq!(layout.block_bytes.len(), 41);
-                assert_eq!(layout.allocated_blocks, 40);
-                assert_eq!(layout.slots(), 42);
                 assert_eq!(
                     layout.block_bytes.iter().sum::<u64>() + layout.output_bytes,
                     bytes.gpu_resident,
@@ -470,6 +657,18 @@ mod tests {
                     bytes.mtp
                 );
                 assert_eq!(layout.allocated_bytes(), bytes.gpu_resident_without_mtp());
+                if entry.id == CASCADE_ID {
+                    assert_eq!(layout.block_bytes.len(), 52);
+                    assert_eq!(layout.allocated_blocks, 52);
+                    assert_eq!(layout.slots(), 53);
+                    assert_eq!(layout.slot_bytes(52), 374_352_384);
+                    assert_eq!(layout.attention_blocks, [5, 12, 19, 26, 33, 42]);
+                    continue;
+                }
+                // 40 Qwen blocks and the prediction block, then the output layer.
+                assert_eq!(layout.block_bytes.len(), 41);
+                assert_eq!(layout.allocated_blocks, 40);
+                assert_eq!(layout.slots(), 42);
                 assert_eq!(layout.slot_bytes(40), 0, "the prediction block");
                 assert_eq!(layout.slot_bytes(41), layout.output_bytes);
                 assert_eq!(layout.slot_bytes(42), layout.output_bytes);
@@ -559,15 +758,20 @@ mod tests {
             for tier in linux_ladder(entry) {
                 let manifest = linux_tier_manifest(entry, tier).unwrap();
                 let files = tier.linux_files().unwrap();
-                for (role, quantization, path, bytes) in [
-                    ("weights", tier.id, files.weights, files.weights_bytes),
+                let weights = ("weights", tier.id, files.weights, files.weights_bytes);
+                let projector = files.projector.map(|path| {
                     (
                         "vision_projector",
                         LINUX_PROJECTOR_QUANTIZATION,
-                        files.projector,
+                        path,
                         files.projector_bytes,
-                    ),
-                ] {
+                    )
+                });
+                assert_eq!(
+                    projector.is_some(),
+                    entry.mac_profile.capabilities.supports_images
+                );
+                for (role, quantization, path, bytes) in std::iter::once(weights).chain(projector) {
                     let expected = recorded
                         .artifacts
                         .iter()
@@ -609,9 +813,15 @@ mod tests {
         for entry in MODEL_CATALOG {
             let q4 = find_tier(linux_ladder(entry), "Q4_K_M").unwrap();
             let files = q4.linux_files().unwrap();
-            assert_eq!(mib(files.weights_bytes.gpu_resident), 21_626.0);
-            assert_eq!(files.weights_bytes.mtp, 486_792_192);
-            assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
+            if entry.id == CASCADE_ID {
+                assert_eq!(files.weights_bytes.gpu_resident, 24_265_012_992);
+                assert_eq!(files.weights_bytes.mtp, 0);
+                assert_eq!(files.projector_bytes.gpu_resident, 0);
+            } else {
+                assert_eq!(mib(files.weights_bytes.gpu_resident), 21_626.0);
+                assert_eq!(files.weights_bytes.mtp, 486_792_192);
+                assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
+            }
             let q4_files = linux_tier_manifest(entry, q4).unwrap();
             assert_eq!(q4_files.total_bytes(), q4.total_bytes());
             let mut changed = *q4;

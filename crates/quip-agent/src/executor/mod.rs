@@ -1533,8 +1533,12 @@ impl Executor {
                     .await?;
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
+                // Keep prior image-bearing conversations usable when switching to
+                // a text-only model. The live setting is still checked separately.
+                let text_only = block_images
+                    || matches!(provider, ModelProvider::OpenAiChat(local) if local.profile().cascade);
                 let mut costs = perf::time(perf::Kind::ContextCosts, || {
-                    if block_images {
+                    if text_only {
                         blocked_image_costs(&loaded.projection, estimator)
                     } else {
                         context_costs(
@@ -1547,7 +1551,7 @@ impl Executor {
                     }
                 });
                 let mut options = self.request_options.clone();
-                options.block_images = block_images;
+                options.block_images = text_only;
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
                 }
@@ -1555,11 +1559,12 @@ impl Executor {
                 // counting its prompt. Leave the chat's preference intact.
                 if recovering_output
                     && let ModelProvider::OpenAiChat(local) = provider
-                    && local.profile().qwen_reasoning
+                    && local.profile().supports_reasoning()
                     && let Some(level) = options.reasoning
                 {
                     options.reasoning = Some(
-                        if output_retries >= 2
+                        if local.profile().cascade
+                            || output_retries >= 2
                             || level == ReasoningLevel::Off
                             || (thinking_only && local.manages_qwen_reasoning())
                         {
@@ -2291,8 +2296,8 @@ impl Executor {
             let position = pool.map(PoolAdmission::retry_position);
             pool_retry = None;
             drop(permit);
-            let managed_qwen = matches!(provider,
-                ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning());
+            let recover_empty = matches!(provider,
+                ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning() || local.profile().cascade);
             let (partial, failure) = match attempt {
                 Attempt::Generated(Generation::Complete(response)) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
@@ -2300,7 +2305,7 @@ impl Executor {
                     }
                     // A worker can close thinking but emit no answer. Preserve
                     // that attempt and share the existing output retry limit.
-                    if (managed_qwen || (goal_attempt && answer.is_none() && output_retries < 2))
+                    if (recover_empty || (goal_attempt && answer.is_none() && output_retries < 2))
                         && response.finish_reason == quip_models::FinishReason::Stop
                         && response.text.trim().is_empty()
                         && response.tool_calls.is_empty()
@@ -2314,8 +2319,8 @@ impl Executor {
                                 self.sample_retry_policy()
                             });
                         thinking_only =
-                            managed_qwen && (thinking_only || !response.thinking.is_empty());
-                        if managed_qwen {
+                            recover_empty && (thinking_only || !response.thinking.is_empty());
+                        if recover_empty {
                             let reason = bridge::EMPTY_ANSWER.to_string();
                             let partial = PartialResponse {
                                 thinking: response.thinking,
@@ -2454,7 +2459,7 @@ impl Executor {
                         progress.clear_stream();
                         output_retries += 1;
                         empty_reply = false;
-                        thinking_only = managed_qwen
+                        thinking_only = recover_empty
                             && !partial.thinking.is_empty()
                             && partial.text.trim().is_empty()
                             && partial.tool_calls.is_empty();

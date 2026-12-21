@@ -12,6 +12,25 @@ use std::borrow::Cow;
 /// The character inserted after the first character of a listed spelling.
 pub const NEUTRALIZER: char = '\u{200B}';
 
+/// ChatML boundaries and the markers used by the Cascade tool template.
+pub const CASCADE_CONTROL_TOKENS: &[&str] = &[
+    "<unk>",
+    "<s>",
+    "</s>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+];
+
 /// Added special tokens of the Qwen chat template family (Qwen4 text and
 /// vision). Every spelling starts with `<`.
 pub const QWEN_CONTROL_TOKENS: &[&str] = &[

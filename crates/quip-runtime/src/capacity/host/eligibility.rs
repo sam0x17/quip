@@ -317,6 +317,9 @@ fn distinct_buses(a: &GpuDetails, b: &GpuDetails) -> bool {
 }
 
 /// An unknown or incomplete layout leaves the original selection intact.
+/// The unqualified Cascade profile also budgets its fixed worker overhead
+/// on every card. Its first block alone is only about 20 MiB, with no
+/// projector. Such a tiny assignment cannot pass the cold load check.
 fn split_impossible(index: usize, bytes: u64) -> bool {
     !MODEL_CATALOG.is_empty()
         && MODEL_CATALOG.iter().all(|entry| {
@@ -327,7 +330,13 @@ fn split_impossible(index: usize, bytes: u64) -> bool {
                         && tier
                             .linux_files()
                             .and_then(|files| split_member_bytes(files, 2, index))
-                            .is_some_and(|minimum| bytes < minimum)
+                            .is_some_and(|minimum| {
+                                bytes < minimum
+                                    || (entry.family == quip_models::catalog::CASCADE_FAMILY
+                                        && bytes
+                                            < crate::capacity::plan::vram::CASCADE_OVERHEAD
+                                                .base_bytes)
+                            })
                 })
         })
 }

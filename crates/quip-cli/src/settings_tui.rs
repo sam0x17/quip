@@ -1217,6 +1217,16 @@ fn instance_report(
 /// benchmark; managed llama.cpp always maps them from the GGUF file.
 fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryChoices> {
     match &settings.execution {
+        ExecutionSettings::ManagedOmlx(managed)
+            if managed.model == quip_models::catalog::CASCADE_ID =>
+        {
+            None
+        }
+        ExecutionSettings::ManagedLlamaCpp(managed)
+            if managed.model == quip_models::catalog::CASCADE_ID =>
+        {
+            None
+        }
         ExecutionSettings::ManagedLlamaCpp(_) => Some(MemoryChoices {
             fixed: Some(
                 "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
@@ -2713,7 +2723,13 @@ url = "https://example.invalid/mcp"
 
         let mut first = SettingsSource.open(&paths).unwrap();
         let stale = SettingsSource.open(&paths).unwrap();
-        assert_eq!(first.models.len(), 2);
+        assert!(
+            first
+                .models
+                .iter()
+                .map(|model| model.id)
+                .eq(MODEL_CATALOG.iter().map(|entry| entry.id))
+        );
         assert!(first.draft.managed_omlx.is_none());
         assert!(first.max_instances.is_none());
         assert!(first.draft.user_skills && first.draft.project_skills);

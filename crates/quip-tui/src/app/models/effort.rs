@@ -165,7 +165,17 @@ impl Modal {
         }
         rows.push(Line::styled(" Reasoning effort", accent));
         let model = panel.target(state);
-        let name = model.map_or_else(|| display_label(state), ChatModel::label);
+        let name = model.map_or_else(
+            || display_label(state),
+            |model| {
+                let full = picker_name(model);
+                if full.width() + 9 <= usize::from(width) {
+                    full
+                } else {
+                    model.label()
+                }
+            },
+        );
         rows.push(Line::from(vec![
             Span::styled("  Model  ", muted),
             Span::styled(safe_text(name), selected_style),

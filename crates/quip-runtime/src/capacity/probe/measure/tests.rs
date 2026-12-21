@@ -6222,6 +6222,67 @@ async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_
 }
 
 #[tokio::test]
+async fn mac_cascade_measures_and_qualifies_only_the_resident_model() {
+    use quip_models::catalog::CASCADE_ID;
+
+    let (_root, state) = state();
+    let mut target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    target.profile.model = CASCADE_ID.into();
+    target.profile.weights = "fixture/cascade@0123".into();
+    assert!(target.full_window(&state).is_none());
+    for full in [false, true] {
+        let script = MacScript {
+            resident: 32 * GIB,
+            prior: crate::capacity::plan::InstanceCost::mac_estimate(CASCADE_ID),
+            calibration_bytes_per_token: 16 * 1024,
+            validation_bytes_per_token: 16 * 1024,
+            ..MacScript::default()
+        };
+        let mut probe = mac_probe(script, target.instances, !full);
+        let mut trial = request(
+            if full { "cascade-full" } else { "cascade" },
+            target.clone(),
+        );
+        if full {
+            trial.mode = ProbeMode::FullContext;
+        }
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let starts = lock(&probe.world).starts.clone();
+        assert_eq!(starts.len(), 1);
+        assert!(!starts[0].ple_ssd_offload);
+        if full {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            let capacity = target.full_window(&state).unwrap();
+            assert_eq!((capacity.limit, capacity.instances), (MODEL_LIMIT, 1));
+            let mut report = crate::capacity::read_full_context_report(&state, "omlx", CASCADE_ID)
+                .unwrap()
+                .unwrap();
+            assert!(report.full_context_passed());
+            report.profile.ple_ssd_offload = true;
+            report.decision.ple_ssd_offload = true;
+            assert!(!report.full_context_passed());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+            let report = read_report(&state, "omlx", CASCADE_ID).unwrap().unwrap();
+            assert!(
+                report
+                    .alternatives
+                    .iter()
+                    .all(|a| a.ple_ssd_offload.is_none())
+            );
+            assert!(target.full_window(&state).is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_installable_candidate()
  {
     for refuse in [false, true] {

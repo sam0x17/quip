@@ -66,6 +66,13 @@ pub fn linux_model_name(entry: &CatalogEntry) -> &'static str {
 
 /// The name for a verified catalog tier in the picker and service history.
 pub fn linux_tier_name(entry: &CatalogEntry, quantization: &str) -> &'static str {
+    if entry.family == quip_models::catalog::CASCADE_FAMILY {
+        return match quantization {
+            "Q3_K_M" => "NVIDIA Nemotron Labs Cascade 3 30B A3B (Q3_K_M)",
+            "Q4_K_M" => "NVIDIA Nemotron Labs Cascade 3 30B A3B (Q4_K_M)",
+            _ => entry.name,
+        };
+    }
     match (entry.variant, quantization) {
         (ModelVariant::Abliterated, "Q4_K_M") => "Qwen4 35B A3B Uncensored (Q4_K_M)",
         (ModelVariant::Standard, "Q4_K_M") => "Qwen4 35B A3B Standard (Q4_K_M)",
@@ -124,8 +131,8 @@ pub fn check_default_download(
             .flat_map(linux_ladder)
             .filter_map(|tier| tier.linux_files())
         {
-            for name in [files.weights, files.projector] {
-                if name == default.weights || name == default.projector {
+            for name in std::iter::once(files.weights).chain(files.projector) {
+                if name == default.weights || Some(name) == default.projector {
                     continue;
                 }
                 match fs::symlink_metadata(destination.join(name)) {

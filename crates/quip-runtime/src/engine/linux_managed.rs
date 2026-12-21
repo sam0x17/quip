@@ -590,14 +590,16 @@ impl ManagedLlamaPlan {
             .filter(|weights| weights.tier == self.tier)
     }
 
-    /// The weights and projector files a probe load reads.
-    pub(crate) fn weight_files(&self) -> Option<[PathBuf; 2]> {
+    /// All files the worker will read, including a projector for vision models.
+    pub(crate) fn weight_files(&self) -> Option<Vec<PathBuf>> {
         let weights = self.probe_weights()?;
         let files = weights.tier.files;
-        Some([
-            weights.directory.join(files.weights),
-            weights.directory.join(files.projector),
-        ])
+        Some(
+            std::iter::once(files.weights)
+                .chain(files.projector)
+                .map(|name| weights.directory.join(name))
+                .collect(),
+        )
     }
 
     /// The capacity the next launch with the weights verified at preflight
@@ -721,7 +723,7 @@ impl ManagedLlamaPlan {
             executable: executable.to_owned(),
             library_directory: library_directory.to_owned(),
             weights: weights.directory.join(files.weights),
-            projector: weights.directory.join(files.projector),
+            projector: files.projector.map(|path| weights.directory.join(path)),
             model_id: self.catalog.id.to_owned(),
             context_tokens,
             output_tokens,
@@ -1503,6 +1505,18 @@ impl ManagedLlamaPlan {
         let backend = BackendModels::llama(&self.managed, self.catalog)
             .serving(others.iter().map(|model| (model.id().into(), None)));
         let mut config = ExecutionConfig::for_backend(endpoint, backend, self.exec_helper.clone())?;
+        // A verified installation can use a different tier from setup, and
+        // each additional model has its own receipt.
+        for row in Arc::make_mut(&mut config.chat_models) {
+            let (entry, tier) = if row.id == self.catalog.id {
+                (self.catalog, self.tier)
+            } else if let Some(other) = others.iter().find(|other| other.id() == row.id) {
+                (other.plan.catalog, other.weights.tier)
+            } else {
+                continue;
+            };
+            row.name = crate::models::storage::linux_tier_name(entry, tier.id).into();
+        }
         config.other_capacity = others
             .iter()
             .map(|model| (model.id().into(), model.capacity.clone()))
@@ -1794,7 +1808,7 @@ mod tests {
         // Changed weights fail verification, and the plan refuses them.
         std::fs::OpenOptions::new()
             .write(true)
-            .open(weights.join(verified.tier.files.projector))
+            .open(weights.join(verified.tier.files.projector.unwrap()))
             .unwrap()
             .set_len(1)
             .unwrap();
@@ -2899,7 +2913,7 @@ mod tests {
         let replace = |plan: &ManagedLlamaPlan, tier| {
             let old = plan.verified_weights().unwrap();
             std::fs::remove_file(old.directory.join(old.tier.files.weights)).unwrap();
-            std::fs::remove_file(old.directory.join(old.tier.files.projector)).unwrap();
+            std::fs::remove_file(old.directory.join(old.tier.files.projector.unwrap())).unwrap();
             llama_weights::sparse_tier_fixture(
                 &paths.config,
                 plan.catalog.id,
@@ -2940,7 +2954,10 @@ mod tests {
             .start_probe_with(&probe, 131_072, false, gpus.reading.clone(), |config, _| {
                 let files = current.tier.files;
                 assert_eq!(config.weights, current.directory.join(files.weights));
-                assert_eq!(config.projector, current.directory.join(files.projector));
+                assert_eq!(
+                    config.projector,
+                    files.projector.map(|path| current.directory.join(path))
+                );
                 assert_eq!(config.layer_layout, files.weights_bytes.layer_layout);
                 assert_eq!(
                     config.placement,
@@ -3264,7 +3281,24 @@ mod tests {
     #[tokio::test]
     async fn a_managed_inventory_launch_routes_each_verified_model_at_its_own_limit() {
         use crate::capacity::host::gpu::tests::FIRST;
-        Box::pin(inventory_dispatch(&[FIRST], ["Q3_K_M"; 2])).await;
+        Box::pin(inventory_dispatch(
+            &[FIRST],
+            ["Q3_K_M"; 2],
+            "qwen4-standard",
+        ))
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cascade_and_qwen_route_through_the_same_managed_inventory() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        Box::pin(inventory_dispatch(
+            &[FIRST, SECOND],
+            ["Q3_K_M"; 2],
+            quip_models::catalog::CASCADE_ID,
+        ))
+        .await;
     }
 
     #[cfg(target_os = "linux")]
@@ -3272,12 +3306,17 @@ mod tests {
     async fn split_dispatch_keeps_mixed_tiers_and_their_receipts_separate_in_both_orders() {
         use crate::capacity::host::gpu::tests::{FIRST, SECOND};
         for tiers in [["Q3_K_M", "Q4_K_M"], ["Q4_K_M", "Q3_K_M"]] {
-            Box::pin(inventory_dispatch(&[FIRST, SECOND], tiers)).await;
+            Box::pin(inventory_dispatch(
+                &[FIRST, SECOND],
+                tiers,
+                "qwen4-standard",
+            ))
+            .await;
         }
     }
 
     #[cfg(target_os = "linux")]
-    async fn inventory_dispatch(gpus: &[&str], tiers: [&str; 2]) {
+    async fn inventory_dispatch(gpus: &[&str], tiers: [&str; 2], companion: &str) {
         use crate::{
             capacity::ReceiptLookup,
             engine::{controller::EngineRoutes, llama::tests::linux},
@@ -3286,7 +3325,6 @@ mod tests {
         use std::{fs, time::Duration};
 
         const PRIMARY: &str = "qwen4-abliterated";
-        const SECONDARY: &str = "qwen4-standard";
         let root = tempfile::tempdir().unwrap();
         let (plan, settings) = fixture_plan(
             root.path(),
@@ -3302,7 +3340,7 @@ mod tests {
             let previous = measure_on(&plan, 32_768);
             let old = plan.verified_weights().unwrap();
             fs::remove_file(old.directory.join(old.tier.files.weights)).unwrap();
-            fs::remove_file(old.directory.join(old.tier.files.projector)).unwrap();
+            fs::remove_file(old.directory.join(old.tier.files.projector.unwrap())).unwrap();
             llama_weights::sparse_tier_fixture(&paths.config, PRIMARY, &old.directory, tiers[0]);
             plan.tier = plan.verified_weights().unwrap().tier;
             assert!(
@@ -3311,10 +3349,10 @@ mod tests {
         }
         let directory = settings
             .model_storage
-            .destination(&paths.config, SECONDARY)
+            .destination(&paths.config, companion)
             .unwrap();
-        llama_weights::sparse_tier_fixture(&paths.config, SECONDARY, &directory, tiers[1]);
-        let other = plan.replacing(PRIMARY, Some(SECONDARY)).unwrap().unwrap();
+        llama_weights::sparse_tier_fixture(&paths.config, companion, &directory, tiers[1]);
+        let other = plan.replacing(PRIMARY, Some(companion)).unwrap().unwrap();
         assert_eq!([plan.tier.id, other.tier.id], tiers);
         let receipts = [measure_on(&plan, 65_536), measure_on(&other, 131_072)];
         let primary_only = [PRIMARY.to_owned()];
@@ -3373,6 +3411,7 @@ mod tests {
             for ((row, receipt), tier) in rows.iter().zip(expected).zip([plan.tier, other.tier]) {
                 let id = receipt.profile.model.as_str();
                 assert!(receipt.profile.weights.ends_with(&format!(":{}", tier.id)));
+                assert!(row.name.contains(tier.id), "{}", row.name);
                 let tokens = receipt.context_tokens;
                 assert_eq!(row.id, id);
                 assert_eq!(
@@ -3398,6 +3437,10 @@ mod tests {
                     row.output_tokens
                 )));
                 assert!(section.contains(tier.files.weights));
+                assert_eq!(
+                    section.contains("mmproj = "),
+                    tier.files.projector.is_some()
+                );
                 if gpus.len() == 2 && only.is_none() {
                     assert!(section.contains("device = CUDA0,CUDA1\n"));
                     linux::stage_split_report(&work, section, tier.files.weights_bytes, tokens);
@@ -3424,25 +3467,25 @@ mod tests {
                 }
             }
             if only.is_some() {
-                assert!(!preset.contains(SECONDARY));
-                assert!(engine.gate_for(SECONDARY).is_err());
+                assert!(!preset.contains(companion));
+                assert!(engine.gate_for(companion).is_err());
                 assert!(
                     routes
-                        .route_model(session, None, false, SECONDARY, None)
+                        .route_model(session, None, false, companion, None)
                         .await
                         .is_none()
                 );
             } else {
                 let secondary = &launched.models[0];
-                assert_eq!(secondary.model, SECONDARY);
+                assert_eq!(secondary.model, companion);
                 assert_eq!(secondary.receipt_digest, Some(receipts[1].digest()));
                 assert_eq!(secondary.context_tokens, receipts[1].context_tokens);
-                engine.release_for_removal(SECONDARY).await.unwrap();
+                engine.release_for_removal(companion).await.unwrap();
                 assert_eq!(
                     fs::read_to_string(work.join("transitions")).unwrap(),
                     format!(
                         "load {PRIMARY}\nunload {PRIMARY}\nconfirmed {PRIMARY}\n\
-                         load {SECONDARY}\nunload {SECONDARY}\nconfirmed {SECONDARY}\n"
+                         load {companion}\nunload {companion}\nconfirmed {companion}\n"
                     )
                 );
             }

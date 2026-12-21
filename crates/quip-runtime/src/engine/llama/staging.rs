@@ -363,7 +363,7 @@ impl Inventory {
     /// Capture the exact section before any companion is appended.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn primary_text(&self) -> String {
-        debug_assert_eq!(self.links.len(), 2);
+        debug_assert!((1..=2).contains(&self.links.len()));
         self.text.clone()
     }
 
@@ -428,11 +428,18 @@ impl Inventory {
         let context = section.context(model, compute, layout)?;
         let pool = section.pool_budget(model, device, layout, context)?;
         let weights = model.weights.canonicalize()?;
-        let projector = model.projector.canonicalize()?;
-        if !weights.is_file() || !projector.is_file() || weights == projector {
-            return Err(LlamaError::Invalid(
-                "llama.cpp requires local weights and projector",
-            ));
+        let projector = model.projector.as_ref().map(fs::canonicalize).transpose()?;
+        if !weights.is_file()
+            || projector.is_some() != needs_projector(&model.model_id)
+            || projector
+                .as_ref()
+                .is_some_and(|file| !file.is_file() || file == &weights)
+        {
+            return Err(LlamaError::Invalid(if needs_projector(&model.model_id) {
+                "llama.cpp requires local weights and projector"
+            } else {
+                "this text-only model requires local weights without a projector"
+            }));
         }
         let weight_name = weights
             .file_name()
@@ -447,10 +454,16 @@ impl Inventory {
         let parent = weights.parent().ok_or(LlamaError::Invalid(
             "llama.cpp weights need a parent directory",
         ))?;
-        let projector_name = projector
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
+        let projector_file = match &projector {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
+                Some((name, path.metadata()?.len()))
+            }
+            None => None,
+        };
         let id = &model.model_id;
         let mut preset = PresetText::new(
             id,
@@ -481,10 +494,8 @@ impl Inventory {
             // The router strips probe-only arguments before starting a worker.
             router_arguments: &ROUTER_ARGUMENTS,
             placement: model.placement,
-            files: [
-                (weight_name, weights.metadata()?.len()),
-                (projector_name, projector.metadata()?.len()),
-            ],
+            weights: (weight_name, weights.metadata()?.len()),
+            projector: projector_file,
         }
         .digest();
         preset.runtime.push_str(&section.keys());
@@ -497,7 +508,9 @@ impl Inventory {
             (weights, projector)
         };
         self.links.push((weight_link, parent.to_owned()));
-        self.links.push((projector_link, projector));
+        if let Some(projector) = projector {
+            self.links.push((projector_link, projector));
+        }
         self.text.push_str(&preset.text());
         let expected = match device {
             Some(device) => layout.expectation(device, model.placement, compute, context),
@@ -1062,7 +1075,8 @@ mod tests {
         let alias = temp.path().join("download alias");
         symlink(second.weights.parent().unwrap(), &alias).unwrap();
         second.weights = alias.join(second.weights.file_name().unwrap());
-        second.projector = alias.join(second.projector.file_name().unwrap());
+        second.projector =
+            Some(alias.join(second.projector.as_ref().unwrap().file_name().unwrap()));
         second.placement.projector_bytes += 1024;
         let gpus = two_gpus(unreadable_gpu());
         let staged = first
@@ -1089,7 +1103,7 @@ mod tests {
             );
             assert_eq!(
                 fs::read_link(root.join(format!("projector{suffix}.gguf"))).unwrap(),
-                model.projector.canonicalize().unwrap()
+                model.projector.as_ref().unwrap().canonicalize().unwrap()
             );
         }
         assert_eq!(staged.others.len(), 1);
@@ -1101,6 +1115,54 @@ mod tests {
         assert_eq!(other.preset_digest, alone.preset_digest);
         assert_eq!(other.expected, alone.expected);
         assert_eq!(other.split, alone.split);
+    }
+
+    #[tokio::test]
+    async fn cascade_stages_without_a_projector_in_either_inventory_position() {
+        use quip_models::catalog::{CASCADE_ID, catalog_entry, linux_model_files};
+
+        let temp = private_temp();
+        let (mut qwen, mut cascade) = pair(temp.path());
+        let entry = catalog_entry(CASCADE_ID).unwrap();
+        let files = linux_model_files(entry);
+        cascade.model_id = entry.id.into();
+        fs::remove_file(cascade.projector.take().unwrap()).unwrap();
+        cascade.placement =
+            WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes);
+        cascade.overhead = OverheadEstimate::find(
+            entry.linux_candidate.gguf_architecture,
+            entry.linux_candidate.backend_source_revision,
+        );
+        cascade.layer_layout = files.weights_bytes.layer_layout;
+        let gpus = two_gpus(unreadable_gpu());
+        let staged = qwen
+            .prepare_inventory(Some(&gpus), from_ref(&cascade), LinuxLayout::default())
+            .await
+            .unwrap();
+        let root = &qwen.working_directory;
+        let ini = fs::read_to_string(root.join("models.ini")).unwrap();
+        let (qwen_text, cascade_text) = ini.split_once(&format!("[{CASCADE_ID}]")).unwrap();
+        assert!(qwen_text.contains("mmproj = projector.gguf\n"));
+        assert!(!cascade_text.contains("mmproj"));
+        assert!(
+            !root
+                .join(format!("projector-{CASCADE_ID}.gguf"))
+                .is_symlink()
+        );
+        let digest = staged.others[0].preset_digest.clone();
+        drop(staged);
+
+        next_generation(temp.path(), &mut qwen, &mut cascade, "swapped");
+        let swapped = cascade
+            .prepare_inventory(Some(&gpus), from_ref(&qwen), LinuxLayout::default())
+            .await
+            .unwrap();
+        let root = &cascade.working_directory;
+        let ini = fs::read_to_string(root.join("models.ini")).unwrap();
+        assert_eq!(ini.matches("mmproj").count(), 1);
+        assert!(ini.contains("mmproj = projector-local-qwen4.gguf\n"));
+        assert!(!root.join("projector.gguf").is_symlink());
+        assert_eq!(swapped.preset_digest, digest);
     }
 
     #[tokio::test]
@@ -1138,7 +1200,7 @@ mod tests {
         drop(swapped);
 
         next_generation(root, &mut first, &mut second, "changed");
-        fs::write(&second.projector, b"changed").unwrap();
+        fs::write(second.projector.as_ref().unwrap(), b"changed").unwrap();
         let changed = first
             .prepare_inventory(Some(&gpu), from_ref(&second), LinuxLayout::default())
             .await
@@ -1219,7 +1281,10 @@ mod tests {
         second.backend.push_str("-other");
         refused(&first, &second).await;
         second.backend = first.backend.clone();
-        second.projector = second.weights.clone();
+        second.projector = Some(second.weights.clone());
+        refused(&first, &second).await;
+        second.model_id = "qwen4-standard".into();
+        second.projector = None;
         refused(&first, &second).await;
     }
 

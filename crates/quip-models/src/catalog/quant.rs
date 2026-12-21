@@ -197,7 +197,8 @@ pub struct LayerLayout {
     /// speculative decoding is off.
     pub allocated_blocks: u32,
     /// The allocated blocks that hold KV cache, those with an `attn_k`
-    /// tensor, ascending. The others hold recurrent state.
+    /// tensor, ascending. Other blocks may hold recurrent state or contain
+    /// only feed-forward layers.
     pub attention_blocks: &'static [u32],
     /// GPU-resident bytes outside the blocks: the output layer, which goes
     /// to the last GPU of a split.

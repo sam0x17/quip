@@ -157,14 +157,18 @@ impl EnginePlan {
         }
     }
 
-    /// How each instance holds the model: managed oMLX as its settings
-    /// say, and managed llama.cpp always with SSD-backed embeddings, which
-    /// it maps from the GGUF file.
+    /// llama.cpp maps Qwen4's per-layer embeddings from the GGUF file.
+    /// Cascade has no such table.
     pub(crate) fn memory_mode(&self) -> quip_types::MemoryMode {
         match self {
             Self::Omlx(plan) if plan.ple_ssd_offload() => quip_types::MemoryMode::SsdPle,
             Self::Omlx(_) => quip_types::MemoryMode::Resident,
-            Self::Llama(_) => quip_types::MemoryMode::SsdPle,
+            Self::Llama(plan)
+                if plan.installed().0.family == quip_models::catalog::QWEN4_FAMILY =>
+            {
+                quip_types::MemoryMode::SsdPle
+            }
+            Self::Llama(_) => quip_types::MemoryMode::Resident,
         }
     }
 

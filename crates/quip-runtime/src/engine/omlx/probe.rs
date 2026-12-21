@@ -73,7 +73,7 @@ impl OmlxOracle {
             pid,
             provider: OpenAiProvider::new(
                 endpoint,
-                ProviderProfile::qwen_omlx(alias),
+                ProviderProfile::managed_omlx(alias),
                 StreamLimits::default(),
             )
             .map_err(invalid)?,

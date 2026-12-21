@@ -1337,10 +1337,12 @@ mod tiers {
     }
 
     #[test]
-    fn removal_previews_and_withdraws_the_verified_tier_of_both_variants() {
+    fn removal_previews_and_withdraws_each_verified_tier_including_text_only() {
         let f = q4();
-        let other = f.weights.parent().unwrap().join(OTHER);
-        platform_weights::sparse_tier_fixture(&f.paths.config, OTHER, &other, "Q4_K_M");
+        for model in MODEL_CATALOG.iter().filter(|model| model.id != ID) {
+            let other = f.weights.parent().unwrap().join(model.id);
+            platform_weights::sparse_tier_fixture(&f.paths.config, model.id, &other, "Q4_K_M");
+        }
         recover(&f.paths);
         for model in MODEL_CATALOG {
             let pinned = manifest(model, "Q4_K_M");

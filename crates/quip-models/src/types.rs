@@ -131,6 +131,8 @@ pub struct ProviderProfile {
     pub supports_images: bool,
     pub supports_tools: bool,
     pub qwen_reasoning: bool,
+    /// Cascade's text-only template accepts a boolean thinking switch.
+    pub cascade: bool,
     /// The managed oMLX server can end thinking early to leave room for
     /// tools and text. External Qwen endpoints share the base profile.
     pub omlx_thinking_budget: bool,
@@ -146,6 +148,49 @@ pub struct ProviderProfile {
 }
 
 impl ProviderProfile {
+    pub fn supports_reasoning(&self) -> bool {
+        self.qwen_reasoning || self.cascade
+    }
+
+    pub fn cascade_omlx(model: impl Into<String>) -> Self {
+        Self {
+            cascade: true,
+            supports_tools: true,
+            stream_usage: true,
+            control_tokens: Some(crate::control_tokens::CASCADE_CONTROL_TOKENS),
+            ..Self::generic(model, crate::catalog::MAC_CASCADE_PROFILE.max_output_tokens)
+        }
+    }
+
+    /// Managed oMLX gives additional instances a numeric suffix.
+    pub fn managed_omlx(model: impl Into<String>) -> Self {
+        let model = model.into();
+        let alias = crate::catalog::MAC_CASCADE_PROFILE.model_alias;
+        if model == crate::catalog::CASCADE_ID
+            || model == alias
+            || model
+                .strip_prefix(alias)
+                .and_then(|s| s.strip_prefix('-'))
+                .is_some_and(|s| s.parse::<u32>().is_ok())
+        {
+            Self::cascade_omlx(model)
+        } else {
+            Self::qwen_omlx(model)
+        }
+    }
+
+    pub fn managed_llama_cpp(model: impl Into<String>) -> Self {
+        let model = model.into();
+        if model == crate::catalog::CASCADE_ID {
+            Self {
+                protocol: ProviderProtocol::LlamaCpp,
+                ..Self::cascade_omlx(model)
+            }
+        } else {
+            Self::qwen_llama_cpp(model)
+        }
+    }
+
     pub fn qwen_omlx(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
@@ -154,6 +199,7 @@ impl ProviderProfile {
             supports_images: true,
             supports_tools: true,
             qwen_reasoning: true,
+            cascade: false,
             omlx_thinking_budget: false,
             stream_usage: true,
             require_done: true,
@@ -183,6 +229,7 @@ impl ProviderProfile {
             supports_images: false,
             supports_tools: false,
             qwen_reasoning: false,
+            cascade: false,
             omlx_thinking_budget: false,
             stream_usage: false,
             require_done: true,

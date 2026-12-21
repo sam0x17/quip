@@ -809,11 +809,9 @@ mod tests {
         for before_attach in [true, false] {
             let colors = fixtures::reports(Some([200, 15, 0]), Some([30, 50, 60]));
             let mut probe = fixtures::probe(Default::default());
-            for key in fixtures::replies(&colors) {
-                probe.filter(key, |event| {
-                    preview.delivered(&event, &app, &tx, &mut pending)
-                });
-            }
+            fixtures::send_reports(&mut probe, &colors, |event| {
+                preview.delivered(&event, &app, &tx, &mut pending)
+            });
             assert!(pending.last_input.is_none());
             if before_attach {
                 app.fresh.id = app.fresh.opening.take();

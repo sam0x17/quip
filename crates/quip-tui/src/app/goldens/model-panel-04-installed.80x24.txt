@@ -14,11 +14,11 @@
 > standard
 
   Installed
-→   qwen4-standard  not measured · loads on first use (about 20 s)
+→   Qwen4 35B A3B Standard (8-bit)  not measured · loads on first use
 
-  Model Name: Qwen4 35B A3B Standard (8-bit).
+  Text and images · qwen4-standard
 
  ↑↓ navigate · enter next · ctrl+s set as default · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-◖░░░◗ 0.0% (auto)                         (oMLX) qwen4-abliterated • high • 256K
+◖░░░◗ 0.0% (auto)          (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 256K

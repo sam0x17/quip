@@ -94,6 +94,9 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(run(&paths).await.is_err());
         assert!(cache.exists());
+        // An unrelated concurrent spawn can briefly inherit the file
+        // description before exec. End this simulated lease explicitly.
+        lock.unlock().unwrap();
         drop(lock);
         run(&paths).await.unwrap();
         assert!(!cache.exists());

@@ -812,14 +812,18 @@ fn reason(
 /// GPU has 14,950 MiB free`. The weights are the bytes the engine allocates
 /// and the context includes the KV cache, compute buffers and CUDA context.
 pub fn requirement(tier: &QuantTier, model: &VramModel, free_bytes: u64) -> String {
+    let projector = if model.projector_bytes == 0 {
+        String::new()
+    } else {
+        format!(" + projector {}", grouped(mib_round(model.projector_bytes)))
+    };
     format!(
-        "needs {} MiB of free GPU memory for a {}-token context with {} (weights {} + \
-         projector {} + context {} + reserve {}); this GPU has {} MiB free",
+        "needs {} MiB of free GPU memory for a {}-token context with {} (weights {}{projector} \
+         + context {} + reserve {}); this GPU has {} MiB free",
         grouped(mib_ceil(required_free_bytes(model, MINIMUM_CONTEXT))),
         grouped(MINIMUM_CONTEXT),
         tier.id,
         grouped(mib_round(model.weights_bytes)),
-        grouped(mib_round(model.projector_bytes)),
         grouped(mib_round(model.overhead.bytes(MINIMUM_CONTEXT))),
         grouped(mib_round(GPU_RESERVE_BYTES + GPU_CREEP_BYTES)),
         grouped(mib_floor(free_bytes)),

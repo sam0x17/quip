@@ -1402,29 +1402,41 @@ impl App {
             .unwrap_or_else(|| "no-model".into());
 
         let counters = parts.join(" ");
-        if self.models.multiple_providers()
-            && let Some(provider) = self.models.provider()
-        {
-            let qualified = format!("({provider}) {model}");
-            if safe_text(&qualified).width()
-                + counters.width()
-                + usize::from(!counters.is_empty())
-                + meter.width()
-                + usize::from(!meter.is_empty())
-                + context_stat.width()
-                + window.width()
-                + 2
-                + if window.is_empty() { 0 } else { 3 }
-                <= width
-            {
-                model = qualified;
-            }
-        }
-
         // Keep the running model distinct from the draft above the levels.
-        if self.choosing_effort() && !self.allocation_open() {
-            model.insert_str(0, "Active: ");
-        }
+        let prefix = if self.choosing_effort() && !self.allocation_open() {
+            "Active: "
+        } else {
+            ""
+        };
+        let reserved = prefix.width()
+            + counters.width()
+            + usize::from(!counters.is_empty())
+            + meter.width()
+            + usize::from(!meter.is_empty())
+            + context_stat.width()
+            + window.width()
+            + 2
+            + if window.is_empty() { 0 } else { 3 };
+        let fits = |name: &str| reserved + safe_text(name).width() <= width;
+        let expanded = self.models.full_model_name().and_then(|full| {
+            let suffix = model.strip_prefix(self.models.model_label()?)?;
+            Some(format!("{full}{suffix}"))
+        });
+        let qualified = self
+            .models
+            .provider()
+            .filter(|_| self.models.multiple_providers())
+            .and_then(|provider| {
+                expanded
+                    .iter()
+                    .chain([&model])
+                    .map(|name| format!("({provider}) {name}"))
+                    .find(|name| fits(name))
+            });
+        model = qualified
+            .or_else(|| expanded.filter(|name| fits(name)))
+            .unwrap_or(model);
+        model.insert_str(0, prefix);
         let location = if self.input.closing {
             Line::styled(
                 truncate("Waiting for pause confirmation…", width, "..."),
