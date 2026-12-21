@@ -936,8 +936,7 @@ async fn a_peer_that_refuses_connections_is_found_but_never_connected() {
     let _serial = SERIAL.lock().await;
     let bytes = content(4, 40_000);
     let torrent = TorrentBuilder::new(PIECE).file("model.bin", &bytes);
-    let socket = crate::test_http::refusing_socket();
-    let refused = socket.local_addr().unwrap();
+    let refused = crate::test_http::unreachable_addr();
     let run = no_peers_run(&[refused], &bytes, &torrent).await;
     assert_eq!(run.no_peers(), NoPeersDetail::NoneConnected { found: 1 });
     assert!(
@@ -1460,8 +1459,7 @@ async fn a_cancelled_swarm_partial_survives_an_unreachable_hugging_face_and_resu
     assert!(!partial.is_empty() && partial.len() <= bytes.len());
 
     // Hugging Face cannot be reached: the swarm slot is left as it was.
-    let socket = crate::test_http::refusing_socket();
-    let refused = socket.local_addr().unwrap();
+    let refused = crate::test_http::unreachable_addr();
     let manifest = http_manifest("model.bin", &format!("http://{refused}/model.bin"), &bytes);
     assert!(
         http_downloader()

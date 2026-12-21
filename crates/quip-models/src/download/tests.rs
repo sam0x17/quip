@@ -185,8 +185,7 @@ async fn without_confirmation_the_first_dns_failure_is_final() {
 
 #[tokio::test]
 async fn a_refused_connection_is_retried_three_times() {
-    let closed = crate::test_http::refusing_socket();
-    let url = format!("http://{}/model", closed.local_addr().unwrap());
+    let url = format!("http://{}/model", crate::test_http::unreachable_addr());
     let error = single_failure(&downloader(resolving(), 1), &url).await;
     let (host, source) = remote(&error);
     assert!(matches!(

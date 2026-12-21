@@ -24,13 +24,12 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-/// Reserve a loopback port without listening. Dropping a listener before
-/// the request lets a parallel fixture claim the port and answer it.
+/// Port zero cannot have a listener. Connecting to it fails immediately on
+/// both supported systems. A bound, non-listening port times out on macOS,
+/// and releasing the port lets parallel fixtures take it.
 #[cfg(test)]
-pub(crate) fn refusing_socket() -> tokio::net::TcpSocket {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    socket
+pub(crate) fn unreachable_addr() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
 }
 
 #[derive(Clone, Debug)]
