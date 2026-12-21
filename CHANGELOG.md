@@ -1201,6 +1201,8 @@ journal format or the library APIs.
 
 ### Fixed
 
+- If another terminal deletes a remote chat while you browse history,
+  F7 copies your unfinished draft, including an edited queued message.
 - The background terminal hint and `/ps` now explain that `/close` leaves
   saved work running and `/stop` ends all background jobs in this chat.
   The footer shows when a queued update is waiting for this chat's jobs.

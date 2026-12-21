@@ -809,6 +809,18 @@ impl ModelService {
                 entry.record.job.model == request.model && !finished(entry.record.job.phase)
             }) {
                 let ids = &mut entry.record.command_ids;
+                // A missing list in a recovered record is not evidence
+                // that the first client to rejoin created this download.
+                if ids.is_empty() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        format!(
+                            "Cannot join model job {} because its original request is missing. \
+                             Use `quip model jobs` to check the existing download.",
+                            entry.record.job.id
+                        ),
+                    ));
+                }
                 ids.push(request.command_id);
                 if ids.len() > MAX_COMMAND_IDS {
                     ids.remove(0);

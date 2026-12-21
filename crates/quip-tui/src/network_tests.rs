@@ -6592,6 +6592,67 @@ async fn jobs_command_lists_and_kills_a_background_job() {
 }
 
 #[tokio::test]
+async fn remote_chat_jobs_include_the_host_argument_in_the_reattach_hint() {
+    let (_directory, mut paths, listener) = fixture();
+    paths.remote = true;
+    let (chat, _) = session();
+    let id = chat.id;
+    let session = chat.clone();
+    let server = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let bind = read_request(&mut stream).await;
+        assert!(
+            matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+        );
+        reply(
+            &mut stream,
+            &bind,
+            ServerResult::BoundSession {
+                session,
+                ephemeral: false,
+            },
+        )
+        .await;
+        let request = read_request(&mut stream).await;
+        assert!(matches!(
+            request.action,
+            ClientAction::ListJobs { session_id: Some(s) } if s == id
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Jobs(vec![background_job(id)]),
+        )
+        .await;
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(chat.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        worker
+            .handle(Action::AgentActivity {
+                session: chat,
+                action: crate::agents::parse_ps("").unwrap(),
+                draft: "/ps".into(),
+                ceiling: None,
+            })
+            .await
+            .unwrap();
+        let Update::AgentNotice(message) = rx.recv().await.unwrap() else {
+            panic!("expected the remote job list");
+        };
+        assert!(
+            message.contains("Reattach with quip connect HOST."),
+            "{message}"
+        );
+        server.await.unwrap();
+    })
+    .await
+    .expect("remote job listing must finish");
+}
+
+#[tokio::test]
 async fn chat_jobs_list_and_stop_only_running_commands_in_the_attached_session() {
     use crate::agents::{parse_ps, parse_stop};
     tokio::time::timeout(Duration::from_secs(5), async {

@@ -1997,7 +1997,8 @@ impl App {
                     }
                     self.orphaned_draft =
                         if self.screen == Screen::Chat && self.picker_rename.is_none() {
-                            Some(self.editor.text().to_owned())
+                            // Up can hide the only copy of an unfinished queue edit.
+                            Some(self.editor.unfinished_draft().0.to_owned())
                         } else {
                             self.drafts.get(&session.id).cloned()
                         }

@@ -460,7 +460,7 @@ impl Worker {
                 } else if local {
                     if self.private_scope.is_none() {
                         let command = if self.paths.is_remote() {
-                            "quip connect"
+                            "quip connect HOST"
                         } else {
                             "quip resume"
                         };

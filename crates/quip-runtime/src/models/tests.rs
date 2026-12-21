@@ -1224,6 +1224,31 @@ async fn install_origin_rejects_missing_and_ambiguous_histories() {
 }
 
 #[tokio::test]
+async fn joining_an_unattributed_install_cannot_claim_it() {
+    let fixture = fixture().await;
+    let paused = recorded_job(MODEL, ModelJobPhase::Paused, 1);
+    let mut saved = JobRecord::new(paused.clone(), CommandId::new());
+    saved.command_ids.clear();
+    JobStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(&saved)
+        .unwrap();
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let before = record(&fixture.paths, &paused);
+    let joined = request(MODEL);
+    let result = service.handle(ModelCommand::Install(joined.clone())).await;
+    let error = refused(&service, ModelCommand::InstallOrigin(joined)).await;
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(result.unwrap_err().code, ErrorCode::Internal);
+    assert_eq!(record(&fixture.paths, &paused), before);
+    assert_eq!(
+        cancel(&service, paused.id).await.phase,
+        ModelJobPhase::Cancelled
+    );
+    service.shutdown().await;
+}
+
+#[tokio::test]
 async fn install_origin_waits_for_the_first_save_to_settle() {
     let fixture = fixture().await;
     let service = fixture.start(FakeDisk::free(PLENTY)).await;

@@ -997,16 +997,28 @@ fn a_refused_picker_delete_shows_red_in_the_header() {
     assert_eq!(app.rows.len(), 2);
 }
 
-#[test]
-fn external_remote_deletion_keeps_unsent_text_out_of_the_picker_until_copied() {
+fn remote_chat(root: &tempfile::TempDir) -> App {
     let mut app = attached();
-    let root = tempfile::tempdir().unwrap();
     let mut paths =
         quip_runtime::RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
     paths.remote = true;
     app.paths = Some(paths);
+    app
+}
+
+fn archive_in_another_client(app: &mut App) {
     let mut session = app.session.clone().unwrap();
-    let replacement = other_chat(&app, &session.name);
+    let replacement = other_chat(app, &session.name);
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    app.update(Update::Picker(vec![row(replacement)]));
+}
+
+#[test]
+fn external_remote_deletion_keeps_unsent_text_out_of_the_picker_until_copied() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = remote_chat(&root);
     app.editor.set_text("private draft").unwrap();
     app.attachments.reading = true;
     app.attachments
@@ -1015,10 +1027,7 @@ fn external_remote_deletion_keeps_unsent_text_out_of_the_picker_until_copied() {
     app.attachments
         .queue(Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)))
         .unwrap();
-    session.archived = true;
-    session.metadata_revision += 1;
-    app.update(Update::Session(session));
-    app.update(Update::Picker(vec![row(replacement)]));
+    archive_in_another_client(&mut app);
     assert!(app.editor.is_empty());
     let shown = screen(&mut app, 120, 20);
     assert!(!shown.contains("private draft"));
@@ -1032,4 +1041,66 @@ fn external_remote_deletion_keeps_unsent_text_out_of_the_picker_until_copied() {
     assert!(app.attachments.next_event().is_none());
     assert!(rx.try_recv().is_err());
     assert!(app.editor.is_empty());
+}
+
+#[test]
+fn remote_deletion_copies_the_unfinished_edit_behind_history() {
+    use crate::editor::QueuedText;
+
+    let root = tempfile::tempdir().unwrap();
+    for (draft, source, expected) in [
+        ("new notes", None, "new notes"),
+        ("!edited", Some(QueuedText::Literal), "!edited"),
+        ("", None, "older prompt"),
+    ] {
+        let mut app = remote_chat(&root);
+        app.editor.record_history("older prompt");
+        app.editor.set_draft(draft, source).unwrap();
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "older prompt");
+
+        archive_in_another_client(&mut app);
+        let shown = screen(&mut app, 120, 20);
+        assert!(shown.contains("F7 copy draft text"), "{shown}");
+        assert!(!shown.contains("older prompt"));
+        assert!(!shown.contains(expected));
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(!app.key(key(KeyCode::F(7), KeyModifiers::NONE), &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == expected));
+        assert!(rx.try_recv().is_err());
+        assert!(app.editor.is_empty());
+    }
+}
+
+#[test]
+fn remote_deletion_uses_the_cached_draft_instead_of_the_picker_query() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = remote_chat(&root);
+    app.editor.set_text("cached draft").unwrap();
+    assert!(app.save_draft());
+    app.update(Update::Picker(Vec::new()));
+    app.editor.set_text("picker query").unwrap();
+    archive_in_another_client(&mut app);
+    assert_eq!(app.orphaned_draft.as_deref(), Some("cached draft"));
+}
+
+#[test]
+fn remote_deletion_recovery_excludes_local_ephemeral_and_empty_drafts() {
+    let root = tempfile::tempdir().unwrap();
+    for (remote, ephemeral, draft) in [
+        (false, false, "local draft"),
+        (true, true, "private draft"),
+        (true, false, ""),
+    ] {
+        let mut app = if remote {
+            remote_chat(&root)
+        } else {
+            attached()
+        };
+        app.ephemeral = ephemeral;
+        app.editor.set_text(draft).unwrap();
+        archive_in_another_client(&mut app);
+        assert!(app.orphaned_draft.is_none());
+        assert!(!screen(&mut app, 120, 20).contains("F7 copy draft text"));
+    }
 }
