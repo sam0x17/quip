@@ -33,9 +33,34 @@ pub enum GpuChoice {
     /// An explicit set with a maximum share of total VRAM per card.
     /// A missing or zero entry makes that device unavailable to Quip.
     Budgets(BTreeMap<String, u8>),
+    /// A runtime ceiling on every eligible device, including later additions.
+    /// Persist the reserve separately, never as an invented device list.
+    #[doc(hidden)]
+    AllCapped(u8),
 }
 
 impl GpuChoice {
+    /// Apply the global reserve after per-device opt-outs and limits.
+    pub fn with_reserve(&self, reserve: u8) -> Self {
+        if reserve == 0 {
+            return self.clone();
+        }
+        let ceiling = 100u8.saturating_sub(reserve);
+        match self {
+            Self::All => Self::AllCapped(ceiling),
+            Self::AllCapped(limit) => Self::AllCapped((*limit).min(ceiling)),
+            Self::Listed(ids) => {
+                Self::Budgets(ids.iter().map(|id| (lowercase_uuid(id), ceiling)).collect())
+            }
+            Self::Budgets(limits) => Self::Budgets(
+                limits
+                    .iter()
+                    .map(|(id, limit)| (id.clone(), (*limit).min(ceiling)))
+                    .collect(),
+            ),
+        }
+    }
+
     /// A list as the writers store it: each UUID in lowercase, sorted, each
     /// once.
     pub fn listed<Uuid: AsRef<str>>(uuids: impl IntoIterator<Item = Uuid>) -> Self {
@@ -70,7 +95,8 @@ impl GpuChoice {
     }
 
     pub(crate) fn has_limits(&self) -> bool {
-        matches!(self, Self::Budgets(limits) if limits.values().any(|value| (1..100).contains(value)))
+        matches!(self, Self::AllCapped(_))
+            || matches!(self, Self::Budgets(limits) if limits.values().any(|value| (1..100).contains(value)))
     }
 
     /// A two-card selection with one unrestricted and one capped GPU.
@@ -85,6 +111,7 @@ impl GpuChoice {
     pub fn percent(&self, uuid: &str) -> u8 {
         match self {
             Self::All => 100,
+            Self::AllCapped(limit) => *limit,
             Self::Listed(uuids) if uuids.iter().any(|id| id.eq_ignore_ascii_case(uuid)) => 100,
             Self::Listed(_) => 0,
             Self::Budgets(limits) => limits.get(&lowercase_uuid(uuid)).copied().unwrap_or(0),
@@ -105,7 +132,7 @@ impl GpuChoice {
     /// UUIDs the user selected explicitly. None follows all eligible cards.
     pub fn chosen(&self) -> Option<Vec<&str>> {
         match self {
-            Self::All => None,
+            Self::All | Self::AllCapped(_) => None,
             Self::Listed(ids) => Some(ids.iter().map(String::as_str).collect()),
             Self::Budgets(limits) => Some(
                 limits
@@ -120,7 +147,7 @@ impl GpuChoice {
     /// Pin a replacement to the same physical devices and limits as the
     /// previous generation, even when a different edit is pending.
     pub(crate) fn restricted_to(&self, used: &[String]) -> Self {
-        if matches!(self, Self::Budgets(_)) {
+        if matches!(self, Self::Budgets(_) | Self::AllCapped(_)) {
             Self::Budgets(
                 used.iter()
                     .map(|id| (lowercase_uuid(id), self.percent(id)))
@@ -133,7 +160,7 @@ impl GpuChoice {
 
     /// Every eligible GPU: the default, which files leave out.
     pub fn is_all(&self) -> bool {
-        *self == Self::All
+        matches!(self, Self::All | Self::AllCapped(_))
     }
 
     /// Why the file cannot hold this choice: an empty list, more than
@@ -141,7 +168,8 @@ impl GpuChoice {
     /// lowercase, or one listed twice.
     pub fn validate(&self) -> Result<(), &'static str> {
         let uuids = match self {
-            Self::All => return Ok(()),
+            Self::All | Self::AllCapped(1..=99) => return Ok(()),
+            Self::AllCapped(_) => return Err(PERCENT),
             Self::Listed(ids) => ids,
             Self::Budgets(limits) => {
                 if limits.len() > MAX_CHOSEN_GPUS {
@@ -222,6 +250,9 @@ impl Serialize for GpuChoice {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::All => serializer.serialize_str("all"),
+            Self::AllCapped(_) => Err(serde::ser::Error::custom(
+                "the effective GPU reserve is not a saved device selection",
+            )),
             Self::Listed(uuids) => uuids.serialize(serializer),
             Self::Budgets(limits) => limits.serialize(serializer),
         }
@@ -298,6 +329,29 @@ mod tests {
     }
 
     #[test]
+    fn linux_os_reserve_caps_each_gpu_and_preserves_tighter_choices() {
+        let all = GpuChoice::All.with_reserve(25);
+        assert_eq!(all.chosen(), None);
+        assert_eq!(all.limit_mib(FIRST, Some(24_001)), Some(18_000));
+        assert_eq!(all.limit_mib(SECOND, Some(48_000)), Some(36_000));
+        assert_eq!(all.limit_mib(SECOND, None), Some(0));
+        assert!(all.has_limits());
+        let pinned = all.restricted_to(&[FIRST.into()]);
+        assert_eq!(pinned.percent(FIRST), 75);
+        assert_eq!(pinned.percent(SECOND), 0);
+        let chosen = GpuChoice::budgets([(FIRST.into(), 90), (SECOND.into(), 50)].into());
+        assert_eq!(chosen.with_reserve(0), chosen);
+        let reduced = chosen.with_reserve(30);
+        assert_eq!(reduced.percent(FIRST), 70);
+        assert_eq!(reduced.percent(SECOND), 50);
+        assert_eq!(chosen.percent(FIRST), 90);
+        assert_eq!(
+            GpuChoice::listed([FIRST]).with_reserve(1).percent(SECOND),
+            0
+        );
+    }
+
+    #[test]
     fn memory_limits_follow_the_device_and_round_down() {
         let choice = read(&format!("gpus = {{ {FIRST} = 75, {SECOND} = 0 }}")).unwrap();
         assert_eq!(choice.chosen(), Some(vec![FIRST]));
@@ -357,7 +411,7 @@ mod tests {
         assert_eq!(
             read(&format!("gpus = [{}]", many[..16].join(", "))).map(|choice| match choice {
                 GpuChoice::Listed(uuids) => uuids.len(),
-                GpuChoice::All => 0,
+                GpuChoice::All | GpuChoice::AllCapped(_) => 0,
                 GpuChoice::Budgets(limits) => limits.len(),
             }),
             Ok(16)

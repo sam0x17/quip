@@ -29,7 +29,7 @@ impl LlamaEngine {
         &self,
         model: &str,
     ) -> Result<(), LlamaError> {
-        if let Some(gate) = self.gates.get(model) {
+        for gate in self.copies().filter_map(|router| router.gates.get(model)) {
             gate.release().await?;
         }
         Ok(())

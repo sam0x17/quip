@@ -300,7 +300,7 @@ impl EngineRoutes {
             .lock()
             .expect("engine routes mutex")
             .as_ref()
-            .is_some_and(|g| g.profile == Profile::SingleCard)
+            .is_some_and(|g| matches!(g.profile, Profile::SingleCard | Profile::Copies))
     }
 
     pub(super) fn temporary_window(&self) -> bool {

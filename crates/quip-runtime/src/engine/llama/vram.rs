@@ -71,17 +71,17 @@ enum Stored {
     Newer,
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) type Writers = std::sync::Arc<WriteOrder>;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) struct WriteOrder {
     _lease: std::fs::File,
     next: std::sync::atomic::AtomicU64,
     last: tokio::sync::Mutex<std::collections::BTreeMap<(String, u32), u64>>,
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl WriteOrder {
     pub(super) fn new(lease: std::fs::File) -> Writers {
         std::sync::Arc::new(Self {
@@ -125,7 +125,7 @@ pub(super) struct ExpectedVram {
     keys: Vec<String>,
     context_tokens: u32,
     last: Mutex<Option<Vec<FullLoad>>>,
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     writers: std::sync::OnceLock<std::sync::Weak<WriteOrder>>,
 }
 
@@ -143,14 +143,14 @@ impl ExpectedVram {
             keys,
             context_tokens,
             last: Mutex::new(last),
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             writers: Default::default(),
         }
     }
 
     // Keep a lease only during the write. Retained references to an old
     // endpoint must neither hold a generation open nor write after it ends.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn share_writes(&self, writers: &Writers) {
         assert!(self.writers.set(std::sync::Arc::downgrade(writers)).is_ok());
     }
@@ -168,9 +168,9 @@ impl ExpectedVram {
         if loads.len() != self.keys.len() {
             return;
         }
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let shared = self.writers.get().is_some();
-        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let shared = false;
         let records = {
             let mut last = self.last.lock().expect("expected VRAM mutex");
@@ -196,7 +196,7 @@ impl ExpectedVram {
             records
         };
         let directory = self.directory.clone();
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let writers = match self.writers.get() {
             Some(group) => match group.upgrade() {
                 Some(lock) => Some((lock.sequence(), lock)),
@@ -207,7 +207,7 @@ impl ExpectedVram {
         let written = tokio::task::spawn_blocking(move || {
             // The caller can be cancelled during a cold load. The writer
             // owns the shared lock through the whole read and replacement.
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if let Some((sequence, writers)) = writers {
                 return writers.commit(sequence, &directory, records);
             }

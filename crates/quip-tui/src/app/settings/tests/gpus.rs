@@ -42,6 +42,11 @@ fn view(measured: bool) -> GpuInventoryView {
 fn open(choice: GpuDraft, read: Result<GpuInventoryView, String>) -> (Host, Modal) {
     let (mut host, _) = measured_modal();
     host.initial.gpus = Some(choice);
+    host.initial
+        .managed_omlx
+        .as_mut()
+        .unwrap()
+        .os_reserve_percent = 0;
     host.hardware_probe = Some("checking GPUs…".into());
     host.overview.backend.mode = BackendMode::ManagedLlamaCpp;
     *host.session.inventory.lock().unwrap() = Some(Box::pin(async move { read }));
@@ -149,6 +154,31 @@ async fn gpu_toggles_use_the_keymap_refuse_unusable_choices_and_preserve_focus()
     assert_eq!(modal.draft.gpus, Some(GpuDraft::Listed(vec!["id1".into()])));
     assert!(!modal.pending());
     assert!(option(&modal, MainRow::Gpus).contains("next idle"));
+}
+
+#[tokio::test]
+async fn reserve_caps_the_preview_but_keeps_saved_slider_values() {
+    let choice = GpuDraft::Budgets([("id0".into(), 60), ("id1".into(), 100)].into());
+    let (host, mut modal) = open(choice.clone(), Ok(view(true)));
+    refresh(&mut modal).await;
+    *host.session.inventory.lock().unwrap() = Some(Box::pin(async { Ok(view(false)) }));
+    select_row(&mut modal, MainRow::OsReserve);
+    modal.paste("20");
+    modal.key(key(KeyCode::Enter));
+    refresh(&mut modal).await;
+    select_row(&mut modal, MainRow::Gpus);
+    let options = modal.list_page().unwrap().options;
+    assert!(
+        modal
+            .list_page()
+            .unwrap()
+            .note
+            .unwrap()
+            .contains("No matching measurement")
+    );
+    assert!(options[0].contains("60%  14.4 of 24.0 GiB"));
+    assert!(options[1].contains("100%  capped at 80% · 19.2 of 24.0 GiB"));
+    assert_eq!(modal.draft.gpus, Some(choice));
 }
 
 #[tokio::test]

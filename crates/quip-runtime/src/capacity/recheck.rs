@@ -68,7 +68,11 @@ pub(super) fn breached_limit(report: &super::CapacityProbeReport, step: &super::
     else {
         return false;
     };
-    let budget = super::probe::contract::budget_from_others(total, others);
+    let reserve = report
+        .conditions
+        .os_reserve_percent
+        .unwrap_or(crate::settings::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT);
+    let budget = super::probe::contract::budget_from_others(total, others, reserve);
     budget > 0 && peak > budget
 }
 

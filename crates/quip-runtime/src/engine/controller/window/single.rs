@@ -2,7 +2,24 @@
 //! ordinary catalog remains installed throughout. Small requests can
 //! share the healthy device when the split would wait on another GPU.
 use super::*;
-use crate::engine::linux_managed::single::SingleFailure;
+use crate::engine::linux_managed::{
+    copies::Copies,
+    single::{SingleCard, SingleFailure},
+};
+
+enum Placement {
+    One(SingleCard),
+    Many(Box<Copies>),
+}
+
+impl Placement {
+    fn accepts(&self, waiters: u64) -> bool {
+        match self {
+            Self::One(card) => waiters == 1 || card.blocked,
+            Self::Many(_) => true,
+        }
+    }
+}
 
 const SMALL: u64 = 131_072;
 const RETRY: Duration = Duration::from_secs(30);
@@ -16,7 +33,7 @@ impl EngineRoutes {
         let mut current = self.current.lock().expect("engine routes mutex");
         if let Some(generation) = current
             .as_mut()
-            .filter(|g| g.profile == Profile::SingleCard)
+            .filter(|g| matches!(g.profile, Profile::SingleCard | Profile::Copies))
         {
             generation.profile = Profile::Draining;
             self.gpus.release_split();
@@ -58,12 +75,27 @@ impl EngineRoutes {
         requested: Option<u64>,
         competing: bool,
     ) {
-        if self.small_worker()
-            && (!self.accepts_single(model, requested)
-                || (!self.gpus.sharing() && competing)
-                || self.gpus.pending()
-                || self.gpus.tightened()
-                || !self.inventory().added.is_empty())
+        let profile = self
+            .current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .map(|g| (g.profile, g.capacity.capacity.limit));
+        let incompatible = match profile {
+            Some((Profile::Copies, window)) => {
+                requested == Some(FULL_CONTEXT_TOKENS)
+                    || !self.single_model(model)
+                    || self.capacity().of(model).1.effective(requested) > window
+            }
+            Some((Profile::SingleCard, _)) => {
+                !self.accepts_single(model, requested) || (!self.gpus.sharing() && competing)
+            }
+            _ => return,
+        };
+        if incompatible
+            || self.gpus.pending()
+            || self.gpus.tightened()
+            || !self.inventory().added.is_empty()
         {
             self.restore_single();
         }
@@ -82,10 +114,8 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
     ) -> bool {
-        // Keep the ordinary layout for an unpinned chat unless the loader
-        // is waiting and a fresh reading confirms another card is blocked.
-        if (requested.is_none() && !self.gpus.sharing())
-            || !self.accepts_single(model, requested)
+        if requested == Some(FULL_CONTEXT_TOKENS)
+            || !self.single_model(model)
             || self.small_worker()
             || self.temporary_window()
             || self.gpus.pending()
@@ -100,8 +130,13 @@ impl EngineRoutes {
         {
             return false;
         }
+        let window = self.capacity().of(model).1.effective(requested);
         self.gpus.ordinary().is_some_and(|launch| {
-            launch.used.len() > 1 && launch.limit.is_some_and(|limit| limit >= SMALL)
+            launch.might_copy(window)
+                || ((requested.is_some() || self.gpus.sharing())
+                    && self.accepts_single(model, requested)
+                    && launch.used.len() > 1
+                    && launch.limit.is_some_and(|limit| limit >= SMALL))
         })
     }
 
@@ -189,12 +224,25 @@ impl Managed {
         });
         let selected = if cold && eligible() {
             let ordinary = routes.gpus.ordinary().expect("checked GPU set");
-            plan.single_card(&ordinary).await
+            let window = routes
+                .capacity()
+                .of(&request.model)
+                .1
+                .effective(request.requested);
+            if let Some(copies) = plan.copies_for(&ordinary, window).await {
+                Some(Placement::Many(Box::new(copies)))
+            } else if routes.accepts_single(&request.model, request.requested)
+                && (request.requested.is_some() || routes.gpus.sharing())
+            {
+                plan.single_card(&ordinary).await.map(Placement::One)
+            } else {
+                None
+            }
         } else {
             None
         };
         let ready = if let Some(card) = selected
-            && (routes.windows.waiters() == 1 || card.blocked)
+            && card.accepts(routes.windows.waiters())
             && eligible()
         {
             process
@@ -236,12 +284,26 @@ impl Managed {
         let launch = loop {
             if request.reply.is_closed()
                 || routes.swap_stop_requested()
-                || (routes.windows.waiters() != 1 && !card.blocked)
+                || !card.accepts(routes.windows.waiters())
                 || !routes.gpus.window_allowed(&self.plan)
             {
                 break None;
             }
-            match plan.launch_single(paths, &mut card).await {
+            let previous = match &card {
+                Placement::One(worker) => Some(worker.card.clone()),
+                Placement::Many(_) => None,
+            };
+            let result = match card {
+                Placement::Many(group) => plan
+                    .launch_copies(paths, *group)
+                    .await
+                    .map(|pair| (pair, None)),
+                Placement::One(mut single) => plan
+                    .launch_single(paths, &mut single)
+                    .await
+                    .map(|pair| (pair, Some(single))),
+            };
+            match result {
                 Ok(pair) => break Some(pair),
                 Err(SingleFailure::Pressure) if !retried => {
                     let Some(ordinary) = routes.gpus.ordinary() else {
@@ -250,11 +312,11 @@ impl Managed {
                     let Some(next) = plan.single_card(&ordinary).await else {
                         break None;
                     };
-                    if card.card == next.card {
+                    if previous.as_ref() == Some(&next.card) {
                         break None;
                     }
                     retried = true;
-                    card = next;
+                    card = Placement::One(next);
                 }
                 Err(SingleFailure::Unavailable | SingleFailure::Pressure) => break None,
                 Err(SingleFailure::Cleanup(error)) => {
@@ -263,7 +325,7 @@ impl Managed {
                 }
             }
         };
-        if let Some((mut config, engine)) = launch {
+        if let Some(((mut config, engine), single)) = launch {
             self.process = Some(ManagedEngine::Llama(Box::new(engine)));
             let capacity = Arc::new(GenerationCapacity::new(&config));
             let publish = {
@@ -271,20 +333,34 @@ impl Managed {
                 if !*stopped
                     && !request.reply.is_closed()
                     && routes.gpus.window_allowed(&self.plan)
-                    && (routes.windows.waiters() == 1 || card.blocked)
-                    && routes.accepts_single(&request.model, request.requested)
-                    && capacity.of(&request.model).1.effective(None) == SMALL
+                    && routes.single_model(&request.model)
+                    && if let Some(card) = &single {
+                        (routes.windows.waiters() == 1 || card.blocked)
+                            && routes.accepts_single(&request.model, request.requested)
+                            && capacity.of(&request.model).1.effective(None) == SMALL
+                    } else {
+                        capacity.of(&request.model).1.effective(None)
+                            == routes
+                                .capacity()
+                                .of(&request.model)
+                                .1
+                                .effective(request.requested)
+                    }
                 {
-                    let pressure = card.pressure();
+                    let pressure = single.as_ref().and_then(SingleCard::pressure);
                     *routes.current.lock().expect("engine routes mutex") = Some(Generation {
-                        profile: Profile::SingleCard,
+                        profile: if single.is_some() {
+                            Profile::SingleCard
+                        } else {
+                            Profile::Copies
+                        },
                         capacity,
                         inference: config
                             .managed_inference
                             .take()
                             .expect("single managed inference"),
                         activity: Arc::new(GenerationActivity {
-                            peers: Some(plan.peer_check(card)),
+                            peers: single.map(|card| plan.peer_check(card)),
                             ..Default::default()
                         }),
                     });

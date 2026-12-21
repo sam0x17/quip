@@ -122,6 +122,26 @@ mod tests {
     }
 
     #[test]
+    fn placement_checks_effective_limits_even_if_the_selection_format_changes() {
+        let used = [FIRST.to_owned(), SECOND.to_owned()];
+        let same = GpuChoice::listed(&used);
+        let allows = |choice, original| {
+            GpuChoiceReader::new(None, choice).permits_placement(&used, &original)
+        };
+        assert!(allows(same.clone(), GpuChoice::All));
+        assert!(allows(
+            same.with_reserve(20),
+            GpuChoice::All.with_reserve(20)
+        ));
+        assert!(allows(GpuChoice::All, same.with_reserve(20)));
+        assert!(!allows(
+            same.with_reserve(25),
+            GpuChoice::All.with_reserve(20)
+        ));
+        assert!(!allows(GpuChoice::listed([FIRST]), GpuChoice::All));
+    }
+
+    #[test]
     fn budgets_use_physical_totals_and_keep_a_pending_change_separate() {
         let mut cards = cards();
         let live = LaunchedGpus::selected(&cards);

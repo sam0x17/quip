@@ -1333,7 +1333,10 @@ pub(crate) mod linux {
                             "stages": ["text_model"], "current": "text_model", "value": 0.0,
                         }}),
                     );
-                    let child = if models.len() == 1 && slot.is_none() {
+                    let child = if models.len() == 1
+                        && slot.is_none()
+                        && !Path::new("independent-worker").exists()
+                    {
                         std::process::Command::new("/bin/sleep").arg("600").spawn()
                     } else {
                         // Exit on pipe closure even if a switch assertion fails.
@@ -1615,21 +1618,8 @@ pub(crate) mod linux {
         launch_fixture_worker(first, others, stores, runtime, LinuxLayout::default()).await
     }
 
-    pub(in crate::engine) async fn launch_fixture_worker(
-        mut first: LlamaConfig,
-        mut others: Vec<LlamaConfig>,
-        stores: BTreeMap<String, crate::engine::weight_removal::Serving>,
-        runtime: PathBuf,
-        layout: LinuxLayout,
-    ) -> Result<LlamaEngine, LlamaError> {
-        let generation = first.working_directory.clone();
-        let mut paths = Vec::new();
-        for worker in std::iter::once(&mut first).chain(&mut others) {
-            paths.push(worker.weights.parent().unwrap().canonicalize()?);
-            worker.executable = runtime.join("llama-server");
-            worker.library_directory = runtime.clone();
-        }
-        write_fixture_router(&first);
+    fn fixture_inventory_gpu(first: &LlamaConfig) -> Result<GpuSet, LlamaError> {
+        let generation = &first.working_directory;
         let foreign = generation.join("foreign-job");
         let idle = idle_gpu();
         let selected = first
@@ -1641,9 +1631,8 @@ pub(crate) mod linux {
             .iter()
             .map(|g| g.device.uuid.clone())
             .collect::<Vec<_>>();
-        let single = selected.len() == 1;
         let devices = listing(&selected.iter().map(String::as_str).collect::<Vec<_>>());
-        let gpu = GpuSet::of(
+        GpuSet::of(
             first.gpu_reading.as_deref().unwrap(),
             "595.91.07".into(),
             Arc::new(move |devices| {
@@ -1671,7 +1660,64 @@ pub(crate) mod linux {
                 Ok(state)
             }),
             devices,
-        )?;
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::engine) async fn launch_fixture_copies(
+        mut configs: Vec<LlamaConfig>,
+        runtime: PathBuf,
+    ) -> Result<LlamaEngine, LlamaError> {
+        let mut paths = Vec::new();
+        for config in &mut configs {
+            config.executable = runtime.join("llama-server");
+            config.library_directory = runtime.clone();
+            paths.push((
+                config.working_directory.clone(),
+                config.weights.parent().unwrap().canonicalize()?,
+            ));
+        }
+        write_fixture_router(&configs[0]);
+        let engine = LlamaEngine::start_copies_with(configs, fixture_inventory_gpu).await?;
+        for (router, (generation, model)) in engine.copies().zip(paths) {
+            inherited_stores(router.pid(), &[model]);
+            fs::write(generation.join("independent-worker"), [])?;
+            fs::write(
+                generation.join("metrics"),
+                "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+            )?;
+            fs::write(
+                generation.join("memory"),
+                memory(17_157_376_512, 12_060_602_368).to_string(),
+            )?;
+        }
+        Ok(engine)
+    }
+
+    pub(in crate::engine) async fn launch_fixture_worker(
+        mut first: LlamaConfig,
+        mut others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, crate::engine::weight_removal::Serving>,
+        runtime: PathBuf,
+        layout: LinuxLayout,
+    ) -> Result<LlamaEngine, LlamaError> {
+        let generation = first.working_directory.clone();
+        let mut paths = Vec::new();
+        for worker in std::iter::once(&mut first).chain(&mut others) {
+            paths.push(worker.weights.parent().unwrap().canonicalize()?);
+            worker.executable = runtime.join("llama-server");
+            worker.library_directory = runtime.clone();
+        }
+        write_fixture_router(&first);
+        let single = first
+            .gpu_reading
+            .as_ref()
+            .unwrap()
+            .selection
+            .launched()
+            .len()
+            == 1;
+        let gpu = fixture_inventory_gpu(&first)?;
         let engine =
             LlamaEngine::launch_inventory(first, Some(gpu), others, stores, layout).await?;
         inherited_stores(engine.pid(), &paths);

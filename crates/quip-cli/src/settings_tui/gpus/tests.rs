@@ -71,6 +71,24 @@ fn devices(choice: GpuChoice, extra: bool) -> DetectedGpus {
 }
 
 #[test]
+fn the_reserve_limits_the_all_devices_preview_without_changing_the_slider_totals() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.os_reserve_percent = 20;
+    let model = managed.model.clone();
+    let read = devices(settings.effective_gpus(), false);
+    let inventory = view(paths, settings, host(), read, None);
+    assert_eq!(inventory.rows[0].memory_total_mib, Some(24_564));
+    let all = (inventory.capacity)(&GpuDraft::All, &model).note;
+    let explicit = GpuDraft::Budgets([(FIRST.into(), 80), (SECOND.into(), 80)].into());
+    assert!(all.contains("at most 80%"));
+    assert_eq!(all, (inventory.capacity)(&explicit, &model).note);
+}
+
+#[test]
 fn the_picker_orders_by_device_index_and_never_prints_full_ids() {
     let read = devices(GpuChoice::listed([FIRST, MISSING]), true);
     let rows = rows(&read);

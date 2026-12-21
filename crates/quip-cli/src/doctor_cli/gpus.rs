@@ -40,7 +40,7 @@ pub(super) async fn check(
         paths.state.clone(),
         paths.config.clone(),
         managed.gpu_options(),
-        settings.capacity.gpus.clone(),
+        settings.effective_gpus(),
     );
     let installed = settings.clone();
     let read = tokio::task::spawn_blocking(move || {
@@ -63,6 +63,12 @@ pub(super) async fn check(
         Err(error) => (Err(error), None),
     };
     let (mut status, mut detail) = describe(read, &settings.capacity.gpus, holdings.as_deref());
+    if managed.os_reserve_percent > 0 {
+        detail.push_str(&format!(
+            " Quip reserves {}% of each selected GPU’s VRAM for the OS and other apps.",
+            managed.os_reserve_percent
+        ));
+    }
     if let Some(engine) = engine
         && (engine.next_gpus.is_some() || engine.gpu_switch_error.is_some())
         && let Some(line) = crate::capacity_view::engine_gpus(engine)
@@ -107,10 +113,13 @@ pub(super) fn describe(
             .and_then(|row| row.index)
     };
     let chosen = match choice {
-        GpuChoice::All => "capacity.gpus = all".to_owned(),
+        GpuChoice::All | GpuChoice::AllCapped(_) => "capacity.gpus = all".to_owned(),
         GpuChoice::Listed(uuids) => format!("capacity.gpus lists {}", uuids.len()),
         GpuChoice::Budgets(limits) => format!("capacity.gpus sets {} VRAM limits", limits.len()),
     };
+    // Describe the saved selection above and the limits used for planning
+    // below. A global reserve never rewrites per-card settings.
+    let choice = &inventory.choice;
     let listed = match selection.listed {
         0 => "The NVIDIA driver lists no GPU".to_owned(),
         1 => "1 GPU listed".to_owned(),
@@ -145,7 +154,7 @@ pub(super) fn describe(
             || "memory unknown".to_owned(),
             |mib| format!("{} MiB", grouped(mib)),
         );
-        if matches!(choice, GpuChoice::Budgets(_)) {
+        if matches!(choice, GpuChoice::Budgets(_) | GpuChoice::AllCapped(_)) {
             let percent = choice.percent(&device.uuid);
             memory.push_str(&format!(", VRAM limit {percent}%"));
             if let Some(total) = device.memory_total_mib {

@@ -41,8 +41,8 @@ impl Tab {
         self == Self::All
             || self
                 == match row {
-                    Model | Instances | Memory | Probe | Gpus | IdleUnload | Backend | Context
-                    | Thinking | ModelThinking => Self::Model,
+                    Model | Instances | Memory | Probe | Gpus | IdleUnload | OsReserve
+                    | Backend | Context | Thinking | ModelThinking => Self::Model,
                     Prompt | InspectPrompt | AdvertisedSkills | RefreshPrompt | SkillDiscovery
                     | CodexSkills | ClaudeSkills | UserSkills | ProjectSkills
                     | SkillDirectories => Self::Prompt,

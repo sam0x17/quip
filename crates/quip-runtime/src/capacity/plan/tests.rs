@@ -441,36 +441,35 @@ fn mac(memory_gib: u64, pinned: Option<u32>) -> InstancePlan {
 
 #[test]
 fn mac_instances_follow_the_memory_table() {
-    assert_eq!(mac_budget(128 * GIB), 128 * GIB - 16 * GIB - 128 * GIB / 20);
+    assert_eq!(mac_budget(128 * GIB), 96 * GIB);
     // 128 GiB: the 64 GiB-per-instance bound allows one.
     let plan = mac(128, None);
     assert_eq!((plan.recommended, plan.instances, plan.maximum), (1, 1, 1));
     assert_eq!(plan.alternatives.len(), 2);
-    assert_eq!(plan.alternatives[0].context_tokens, Some(1_048_576));
+    assert_eq!(plan.alternatives[0].context_tokens, Some(884_736));
     assert!(!plan.alternatives[1].available);
     assert_eq!(
         plan.alternatives[1].reason.as_deref(),
-        Some("this Mac's 128 GiB allow at most 1 (a 16 GiB OS reserve and 64 GiB per instance)")
+        Some("this Mac's 128 GiB allow at most 1 (25% OS reserve and 64 GiB per instance)")
     );
-    // 192 GiB: two, each about 573K tokens with both busy.
+    // 192 GiB: two copies retain the 256K window even below half the single-copy ceiling.
     let plan = mac(192, None);
     assert_eq!((plan.recommended, plan.maximum), (2, 2));
     let two = instance_context(2, mac_budget(192 * GIB), COST, 1_048_576).unwrap();
-    assert!((570_000..590_000).contains(&two), "{two}");
+    assert_eq!(two, 323_584);
     assert_eq!(plan.alternatives[1].context_tokens, Some(two));
-    // 256 GiB: two at the model limit; three would keep about 403K, below
-    // half of C_1.
+    // 256 GiB: a third resident copy would bring each window below 256K.
     let plan = mac(256, None);
     assert_eq!((plan.recommended, plan.maximum), (2, 3));
-    assert_eq!(plan.alternatives[1].context_tokens, Some(1_048_576));
+    assert_eq!(plan.alternatives[1].context_tokens, Some(884_736));
     let three = plan.alternatives[2].context_tokens.unwrap();
-    assert!((400_000..420_000).contains(&three), "{three}");
+    assert_eq!(three, 139_264);
     assert!(
         plan.alternatives[2]
             .reason
             .as_deref()
             .unwrap()
-            .contains("below 262,144 or half of 1,048,576")
+            .contains("below 262,144")
     );
 }
 
@@ -1180,6 +1179,102 @@ fn mac_host(memory_gib: u64) -> HostFacts {
 }
 
 #[test]
+fn mac_automatic_alias_count_uses_the_selected_window_and_custom_reserve() {
+    let host = mac_host(384);
+    let mut managed = ManagedOmlxSettings::new("/opt/python".into());
+    let unmeasured = |settings: &ManagedOmlxSettings| {
+        CapacityTarget::omlx(settings, &host)
+            .unwrap()
+            .resolve_lookup(crate::capacity::ReceiptLookup::Missing)
+    };
+    let automatic = unmeasured(&managed);
+    assert_eq!((automatic.instances, automatic.limit), (4, 262_144));
+    managed.context_tokens = Some(524_288);
+    assert_eq!(unmeasured(&managed).instances, 3);
+    let state = tempfile::tempdir().unwrap();
+    let preview = build(
+        &Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Default::default()
+        },
+        &host,
+        &FakeGpus::default(),
+        state.path(),
+    );
+    assert_eq!(preview.prediction.instances, 3);
+    assert_eq!(preview.prediction.context_tokens, Some(524_288));
+    let original = CapacityTarget::omlx(&managed, &host).unwrap();
+    managed.os_reserve_percent = 50;
+    let smaller = CapacityTarget::omlx(&managed, &host).unwrap();
+    assert_ne!(
+        original.profile.backend_revision,
+        smaller.profile.backend_revision
+    );
+    assert_eq!(unmeasured(&managed).instances, 2);
+    managed.instances = NonZeroU32::new(1);
+    assert_eq!(unmeasured(&managed).instances, 1);
+}
+
+#[test]
+fn mac_legacy_instance_pins_keep_the_setting_but_use_the_new_limit() {
+    for (gib, saved, limit, window) in [(512, 7, 6, 65_536), (384, 5, 4, 262_144)] {
+        let host = mac_host(gib);
+        let mut managed = ManagedOmlxSettings::new("/opt/python".into());
+        managed.instances = NonZeroU32::new(saved);
+        let target = CapacityTarget::omlx(&managed, &host).unwrap();
+        assert_eq!(
+            target.instances,
+            crate::capacity::InstancePolicy::Pinned(limit)
+        );
+        assert_eq!(target.profile.instances, limit);
+        let state = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Default::default()
+        };
+        let plan = build(&settings, &host, &FakeGpus::default(), state.path());
+        assert_eq!(plan.prediction.instances, limit);
+        assert_eq!(plan.pins.instances, Some(saved));
+        assert_eq!(plan.fallback.current, window);
+        assert_eq!(plan.fallback.planned, window);
+        assert!(
+            plan.prediction
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("keeps the saved count"))
+        );
+
+        let mut profile = target.profile.clone();
+        profile.instances = saved;
+        write_receipt(
+            state.path(),
+            &CapacityReceipt::new(profile, 524_288, 1_765_324_800_000, "old"),
+        )
+        .unwrap();
+        let resolved = target.resolve(state.path());
+        assert_eq!((resolved.instances, resolved.limit), (limit, window));
+        assert!(resolved.ignored.is_some());
+        write_receipt(
+            state.path(),
+            &CapacityReceipt::new(target.profile.clone(), 65_536, 1_765_324_800_001, "new"),
+        )
+        .unwrap();
+        let resolved = target.resolve(state.path());
+        assert_eq!(resolved.instances, limit);
+        assert_eq!(resolved.measured.unwrap().tokens, 65_536);
+
+        managed.os_reserve_percent = 10;
+        assert_eq!(
+            CapacityTarget::omlx(&managed, &host)
+                .unwrap()
+                .profile
+                .instances,
+            saved
+        );
+    }
+}
+
+#[test]
 fn mac_plan_reports_the_memory_limit_when_a_saved_pin_is_too_large() {
     let directory = tempfile::tempdir().unwrap();
     let mut managed = ManagedOmlxSettings::new("/opt/python".into());
@@ -1195,13 +1290,13 @@ fn mac_plan_reports_the_memory_limit_when_a_saved_pin_is_too_large() {
         directory.path(),
     );
     assert_eq!(plan.pins.context_tokens, Some(786_432));
-    assert_eq!(plan.receipt.effective_context_tokens, Some(389_120));
-    assert_eq!(plan.fallback.current, 389_120);
+    assert_eq!(plan.receipt.effective_context_tokens, Some(315_392));
+    assert_eq!(plan.fallback.current, 315_392);
     assert_lines(
         &plan.render(),
         &[
             "Fallback without a matching receipt: 262,144 tokens for an automatic context. \
-           The memory estimate limits the saved context to 389,120 tokens.",
+           The memory estimate limits the saved context to 315,392 tokens.",
         ],
     );
 }
@@ -1218,18 +1313,19 @@ fn mac_external_and_unsupported_plans() {
     assert!(plan.eligibility.eligible);
     assert_eq!(plan.prediction.instances, 1);
     assert_eq!(plan.prediction.output_tokens, Some(32_768));
-    // The model limit at the estimates, an upper bound that the probe's own
-    // budget lowers by what other applications use.
-    assert_eq!(plan.prediction.context_tokens, Some(1_048_576));
+    // With 25% of memory withheld, the estimate is below the model limit.
+    assert_eq!(plan.prediction.context_tokens, Some(872_448));
     assert_eq!(
         plan.prediction.limited_by.as_deref(),
-        Some("the model limit; the probe's 12% host reserve can lower it")
+        Some(
+            "the memory budget at the estimated cost per token; the probe's 12% host reserve can lower it"
+        )
     );
-    assert!(plan.prediction.upper_bound);
-    assert!(plan.render().contains(
-        "\n  Context: at most 1,048,576 tokens, limited by the model limit; the probe's 12% \
-         host reserve can lower it\n"
-    ));
+    assert!(!plan.prediction.upper_bound);
+    assert!(
+        plan.render()
+            .contains("reserves 25% of unified memory for macOS")
+    );
     assert!(
         plan.prediction
             .reasons
@@ -1311,7 +1407,7 @@ fn mac_external_and_unsupported_plans() {
     let smaller = mac_host(96);
     let plan = build(&Settings::default(), &smaller, &gpus, directory.path());
     let tokens = plan.prediction.context_tokens.unwrap();
-    assert!((380_000..400_000).contains(&tokens), "{tokens}");
+    assert_eq!(tokens, 315_392);
     assert_eq!(
         plan.prediction.limited_by.as_deref(),
         Some(

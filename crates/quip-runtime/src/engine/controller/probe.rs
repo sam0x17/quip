@@ -865,8 +865,8 @@ fn matches_saved_gpus(
         return false;
     };
     snapshot.stamp == *saved
+        && snapshot.settings.effective_gpus() == reading.choice
         && matches!(snapshot.settings.execution, crate::ExecutionSettings::ManagedLlamaCpp(managed) if managed.model == model)
-        && snapshot.settings.capacity.gpus == reading.choice
 }
 
 /// A choice the user confirmed before the daemon acquired the controller.
@@ -1236,7 +1236,7 @@ impl ProbeHost for DaemonHost {
                 .show_probe_capacity(&paths, expected.as_ref())
                 .await?;
             managed.relaunch_pending = Some(Relaunch::Probe {
-                devices: expected,
+                devices: expected.map(Box::new),
                 models,
             });
             self.left_stopped = true;

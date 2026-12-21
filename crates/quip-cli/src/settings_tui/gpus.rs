@@ -31,7 +31,7 @@ pub(super) fn draft(settings: &Settings) -> Option<GpuDraft> {
 
 pub(crate) fn from_choice(choice: &GpuChoice) -> GpuDraft {
     match choice {
-        GpuChoice::All => GpuDraft::All,
+        GpuChoice::All | GpuChoice::AllCapped(_) => GpuDraft::All,
         GpuChoice::Listed(ids) => {
             let mut sorted = ids.clone();
             sorted.sort_unstable();
@@ -71,7 +71,7 @@ async fn detect(
     };
     let state = paths.state.clone();
     let options = managed.gpu_options();
-    let choice = settings.capacity.gpus.clone();
+    let choice = settings.effective_gpus();
     tokio::task::spawn_blocking(move || {
         let host = HostFacts::detect();
         let read = GpuSetFacts::detect(&state, &host, &NvidiaSmi::system(), options, &choice)
@@ -264,13 +264,12 @@ fn view(
                 unreachable!()
             };
             managed.model = model.to_owned();
+            let options = managed.gpu_options();
+            let reserve = managed.os_reserve_percent;
             desired.capacity.gpus = choice(edit);
-            let selection = LLAMA_GPU.select_all(
-                &read.devices,
-                read.details.as_deref(),
-                managed.gpu_options(),
-                &desired.capacity.gpus,
-            );
+            let limits = desired.effective_gpus();
+            let selection =
+                LLAMA_GPU.select_all(&read.devices, read.details.as_deref(), options, &limits);
             if selection.launched().is_empty() {
                 return GpuCapacity {
                     note: "Select a GPU this host can use.".into(),
@@ -280,7 +279,7 @@ fn view(
                 &paths,
                 &desired,
                 &host,
-                GpuSetFacts::for_choice(&selection, &desired.capacity.gpus),
+                GpuSetFacts::for_choice(&selection, &limits),
             );
             // The memory estimate alone does not establish that the
             // selected cards support a shared worker.
@@ -290,8 +289,15 @@ fn view(
                 *packing = None;
             }
             let mut estimate = estimate(limit);
-            if let Some(note) = skipped_gpu_note(&selection, &desired.capacity.gpus) {
+            if let Some(note) = skipped_gpu_note(&selection, &limits) {
                 estimate.note = format!("{note} {}", estimate.note);
+            }
+            if reserve > 0 {
+                let cap = 100u8.saturating_sub(reserve);
+                estimate.note = format!(
+                    "With {reserve}% reserved, Quip can use at most {cap}% of each GPU’s VRAM. {}",
+                    estimate.note
+                );
             }
             estimate
         }),

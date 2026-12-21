@@ -1,7 +1,10 @@
 //! The conservative ceiling of an automatic profile without a matching
 //! receipt.
 
-use super::{InstanceCost, MINIMUM_CONTEXT, QWEN4_SSD_PLE_ESTIMATE, instance_context, mac_budget};
+use super::{
+    InstanceCost, MINIMUM_CONTEXT, QWEN4_SSD_PLE_ESTIMATE, instance_context,
+    instances::mac_budget_with_reserve,
+};
 
 /// The kind of host a fallback is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,7 @@ pub fn conservative_fallback(host: FallbackHost, configured: u64) -> u64 {
         FallbackHost::Mac { memory_bytes } => mac_default(
             quip_models::catalog::DEFAULT_MODEL_ID,
             memory_bytes,
+            crate::settings::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT,
             1,
             false,
             configured,
@@ -44,6 +48,7 @@ pub(crate) fn automatic_window(estimate: Option<u64>, limit: u64) -> u64 {
 pub(crate) fn mac_default(
     model: &str,
     memory: Option<u64>,
+    reserve: u8,
     instances: u32,
     ssd: bool,
     limit: u64,
@@ -51,7 +56,10 @@ pub(crate) fn mac_default(
     let Some(memory) = memory else {
         return 131_072.min(limit);
     };
-    automatic_window(mac_fit(model, memory, instances, ssd, limit), limit)
+    automatic_window(
+        mac_fit(model, memory, reserve, instances, ssd, limit),
+        limit,
+    )
 }
 
 /// Estimate the physical limit separately from automatic sizing so that
@@ -59,6 +67,7 @@ pub(crate) fn mac_default(
 pub(crate) fn mac_fit(
     model: &str,
     memory: u64,
+    reserve: u8,
     instances: u32,
     ssd: bool,
     limit: u64,
@@ -68,5 +77,10 @@ pub(crate) fn mac_fit(
     } else {
         InstanceCost::mac_estimate(model)
     };
-    instance_context(instances, mac_budget(memory), cost, limit)
+    instance_context(
+        instances,
+        mac_budget_with_reserve(memory, reserve),
+        cost,
+        limit,
+    )
 }

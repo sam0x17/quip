@@ -158,6 +158,8 @@ impl DaemonMeasurement {
                 );
                 let inputs = MacProbeInputs {
                     memory_bytes: omlx.host_memory_bytes(),
+                    os_reserve_percent: omlx.os_reserve_percent(),
+                    context_pin: (!target.automatic).then_some(target.configured),
                     model_limit: omlx.model_limit(),
                     instances,
                     estimate,

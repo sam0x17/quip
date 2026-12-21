@@ -746,10 +746,12 @@ async fn a_dry_run_candidate_applies_later_without_measuring() {
 #[tokio::test]
 async fn a_measured_offload_alternative_applies_after_the_memory_mode_switch() {
     let mut harness = Harness::new(None);
-    let offloaded = Harness::plan_in(&harness.paths, &harness.python, None, true)
+    let mut offloaded = Harness::plan_in(&harness.paths, &harness.python, None, true)
         .capacity_target()
         .unwrap()
         .profile;
+    // This candidate validated a single alias at a larger window.
+    offloaded.instances = 1;
     assert!(offloaded.ple_ssd_offload);
     let candidate_id = crate::capacity::alternative_candidate_id("resident-run", true);
     let apply = ClientAction::Capacity(Box::new(CapacityCommand::Apply(CapacityApplyRequest {

@@ -100,7 +100,7 @@ impl EngineRoutes {
             .activity
             .gpu_wait
             .store(waiting, Ordering::Release);
-        if waiting && generation.profile == Profile::SingleCard {
+        if waiting && matches!(generation.profile, Profile::SingleCard | Profile::Copies) {
             // The device used by a previously idle worker is now busy.
             drop(current);
             self.retire_single(true);

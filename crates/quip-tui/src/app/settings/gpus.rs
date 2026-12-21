@@ -63,17 +63,23 @@ fn checked(row: &GpuRow, choice: &GpuDraft) -> bool {
     percent(row, choice) > 0
 }
 
-fn control(row: &GpuRow, value: u8) -> String {
+fn control(row: &GpuRow, value: u8, reserve: u8) -> String {
+    let effective = value.min(100u8.saturating_sub(reserve));
     let memory = row.memory_total_mib.map_or_else(
         || "VRAM unknown".to_owned(),
         |mib| {
             let total = mib as f64 / 1024.0;
-            let cap = total * f64::from(value) / 100.0;
+            let cap = total * f64::from(effective) / 100.0;
             format!("{cap:.1} of {total:.1} GiB")
         },
     );
+    let limit = if effective < value {
+        format!("capped at {effective}% · ")
+    } else {
+        String::new()
+    };
     format!(
-        "{}  {}  {value:>3}%  {memory}\n     {}",
+        "{}  {}  {value:>3}%  {limit}{memory}\n     {}",
         row.label,
         slider(value),
         row.description
@@ -251,7 +257,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn page(&self, allocation: bool) -> ListPage {
+    pub(super) fn page(&self, allocation: bool, reserve: u8) -> ListPage {
         let mut page = ListPage {
             title: TITLE.into(),
             context: Vec::new(),
@@ -308,7 +314,7 @@ impl Panel {
                             format!("{} · {value}% — not present. Space removes it", row.label)
                         }
                         GpuAvailability::Missing => format!("{} — not present", row.label),
-                        GpuAvailability::Eligible => control(row, value),
+                        GpuAvailability::Eligible => control(row, value, reserve),
                     };
                     checkbox(&text, on)
                 }));

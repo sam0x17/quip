@@ -142,6 +142,8 @@ async fn streaming_status(reply: bool) {
         MacSampler(world.clone()),
         clock,
         MacProbeInputs {
+            os_reserve_percent: 25,
+            context_pin: None,
             memory_bytes: lock(&world).script.memory_bytes,
             model_limit: MODEL_LIMIT,
             instances,

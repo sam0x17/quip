@@ -1079,7 +1079,7 @@ mod tests {
                 .receipt
                 .profile
                 .backend_revision
-                .contains("preset:8a2b39e4 plan:")
+                .contains("preset:d725988f plan:")
         );
         assert!(checked.hold >= Duration::from_millis(7100));
         assert!(rows.resolve(state, &lookup, true).is_err());

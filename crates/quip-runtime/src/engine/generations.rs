@@ -283,6 +283,24 @@ pub(crate) fn prune_previous(parent: &Path, current: &Path, keep_previous: usize
     }
 }
 
+/// Exclude every router in a generation by identity, independent of modification order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn prune_others(parent: &Path, active: &[PathBuf]) {
+    let Some(first) = active.first() else { return };
+    for (path, error) in prune_with(parent, first, 0, |path| {
+        if active.iter().any(|dir| dir == path) {
+            Ok(())
+        } else {
+            fs::remove_dir_all(path)
+        }
+    }) {
+        eprintln!(
+            "quip: could not remove previous llama.cpp generation {}: {error}",
+            path.display()
+        );
+    }
+}
+
 /// Returns the paths that could not be removed.
 fn prune_with(
     parent: &Path,

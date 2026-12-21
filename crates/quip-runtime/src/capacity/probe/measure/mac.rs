@@ -11,13 +11,14 @@ use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
     ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome, grouped,
     plan::{
-        GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context, plan_mac_instances,
+        GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context,
+        instances::plan_mac_with_reserve,
     },
     probe::{
         Abort, Answer, Clock, GuardRejection, MacContract, MacSample, MacWatch, OracleError,
         TimeBudget,
-        contract::{GATE_WINDOW, MAC_ABORT_FREE_PERCENT},
-        mac_probe_budget, mac_start_gate,
+        contract::{GATE_WINDOW, MAC_ABORT_FREE_PERCENT, mac_probe_with_reserve},
+        mac_start_gate,
         search::{
             MAC_CALIBRATION_TOKENS, MAC_DECODE_FLOOR, MAC_EXTRA_CALIBRATION_TOKENS, MacResult,
             MacSearch, MacSearchInputs, MacValidation, VALIDATION_MARGIN_TOKENS,
@@ -60,6 +61,9 @@ fn timed_context(steps: &[ProbeStep], remaining: Duration) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacProbeInputs {
     pub memory_bytes: u64,
+    pub os_reserve_percent: u8,
+    /// The window each automatic instance must leave room for, if pinned.
+    pub context_pin: Option<u64>,
     /// The model limit `L`.
     pub model_limit: u64,
     pub instances: InstancePolicy,
@@ -72,26 +76,30 @@ pub struct MacProbeInputs {
 
 impl MacProbeInputs {
     fn planned(self, cost: InstanceCost) -> InstancePlan {
-        plan_mac_instances(&MacInstanceInputs {
-            memory_bytes: self.memory_bytes,
-            cost,
-            model_limit: self.model_limit,
-            pinned: match self.instances {
-                InstancePolicy::Pinned(count) => Some(count),
-                InstancePolicy::Automatic { .. } => None,
+        plan_mac_with_reserve(
+            &MacInstanceInputs {
+                memory_bytes: self.memory_bytes,
+                cost,
+                model_limit: self.model_limit,
+                pinned: match self.instances {
+                    InstancePolicy::Pinned(count) => Some(count),
+                    InstancePolicy::Automatic { .. } => None,
+                },
             },
-        })
+            self.os_reserve_percent,
+            self.context_pin,
+        )
     }
 
-    fn choose(self, recommended: u32) -> u32 {
+    fn choose(self, plan: &InstancePlan) -> u32 {
         match self.instances {
-            InstancePolicy::Pinned(count) => count.max(1),
-            InstancePolicy::Automatic { max } => recommended.clamp(1, max.max(1)),
+            InstancePolicy::Pinned(_) => plan.instances.max(1),
+            InstancePolicy::Automatic { max } => plan.recommended.clamp(1, max.max(1)),
         }
     }
 
     fn initial_count(self) -> u32 {
-        self.choose(self.planned(self.estimate).recommended)
+        self.choose(&self.planned(self.estimate))
     }
 }
 
@@ -838,7 +846,13 @@ where
             .await
             .footprint
             .map_or(0, |footprint| footprint.current_bytes);
-        let budget = mac_probe_budget(inputs.memory_bytes, free_start.unwrap_or(0), unloaded);
+        let budget = mac_probe_with_reserve(
+            inputs.memory_bytes,
+            free_start.unwrap_or(0),
+            unloaded,
+            inputs.os_reserve_percent,
+        );
+        self.state.conditions.os_reserve_percent = Some(inputs.os_reserve_percent);
         self.state.budget_bytes = budget.bytes;
         self.state.conditions.others_bytes = Some(budget.others_bytes);
         let initial = if cx.full_context {
@@ -940,7 +954,7 @@ where
             measured: measured_slope.is_some(),
         };
         let plan = inputs.planned(measured(resident_one));
-        let instances = inputs.choose(plan.recommended);
+        let instances = inputs.choose(&plan);
         if instances != self.state.instances {
             self.launch(stepper, cx, instances, offload).await?;
             self.ensure_loaded(stepper, cx, None).await?;
@@ -1207,16 +1221,20 @@ where
         alternative.instances = Some(instances);
         alternative.resident_bytes = Some(resident);
         // Every other count, predicted from the measured offload footprint.
-        let plan = plan_mac_instances(&MacInstanceInputs {
-            memory_bytes: self.inputs.memory_bytes,
-            cost: InstanceCost {
-                resident_bytes: resident,
-                bytes_per_token,
-                measured: true,
+        let plan = plan_mac_with_reserve(
+            &MacInstanceInputs {
+                memory_bytes: self.inputs.memory_bytes,
+                cost: InstanceCost {
+                    resident_bytes: resident,
+                    bytes_per_token,
+                    measured: true,
+                },
+                model_limit: self.inputs.model_limit,
+                pinned: None,
             },
-            model_limit: self.inputs.model_limit,
-            pinned: None,
-        });
+            self.inputs.os_reserve_percent,
+            self.inputs.context_pin,
+        );
         Ok(plan
             .alternatives
             .into_iter()

@@ -254,6 +254,8 @@ async fn probe_with_rows(
         },
         clock,
         MacProbeInputs {
+            os_reserve_percent: 25,
+            context_pin: None,
             memory_bytes: MEMORY,
             model_limit: MODEL_LIMIT,
             instances: InstancePolicy::Automatic { max: 1 },

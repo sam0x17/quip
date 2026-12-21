@@ -4,6 +4,14 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+On a cold llama.cpp start, compatible chats can load independent copies
+on disjoint groups of GPUs. A fixture with five concurrent 256K requests
+checks that four workers accept one each and the oldest waiter gets the
+first worker released. This test uses simulated GPU readings.
+On macOS, several aliases can use a single oMLX process. The default OS reserve is 25% of unified
+memory on macOS and 0% of each selected GPU's VRAM on Linux. Individual
+GPU limits can further restrict that budget.
+
 A chat can include a side-agent capacity estimate alongside the current
 time. The estimate uses the same limits as spawning and prices the default
 child window against the current model reservations. Tests cover overlapping

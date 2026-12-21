@@ -108,6 +108,7 @@ enum MainRow {
     Probe,
     Gpus,
     IdleUnload,
+    OsReserve,
     Backend,
     Lightpanda,
     Prompt,
@@ -137,13 +138,14 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 29] = [
+const MAIN_ROWS: [MainRow; 30] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
     MainRow::Probe,
     MainRow::Gpus,
     MainRow::IdleUnload,
+    MainRow::OsReserve,
     MainRow::Backend,
     MainRow::Lightpanda,
     MainRow::Prompt,
@@ -380,6 +382,7 @@ enum Field {
     Directories,
     ModelAlias,
     IdleTimeout,
+    OsReserve,
     AgentLimit(agents::Limit),
     Budget(context::Budget),
     Reasoning(context::ReasoningLimit),
@@ -400,6 +403,7 @@ impl Field {
             Self::Directories => "Additional skill directories, one absolute path per line",
             Self::ModelAlias => "Model alias served by the external inference backend",
             Self::IdleTimeout => IDLE_TITLE,
+            Self::OsReserve => "Memory for the OS and other apps (0–99%)",
             Self::AgentLimit(limit) => return limit.title(),
             Self::Budget(budget) => budget.title(),
             Self::Reasoning(limit) => limit.title(),
@@ -412,6 +416,7 @@ impl Field {
             self,
             Self::ModelAlias
                 | Self::IdleTimeout
+                | Self::OsReserve
                 | Self::AgentLimit(_)
                 | Self::Budget(_)
                 | Self::Reasoning(_)
@@ -561,6 +566,7 @@ impl Modal {
                 MainRow::Memory => managed && self.memory.is_some(),
                 MainRow::Probe => managed && self.hardware_probe.is_some(),
                 MainRow::Gpus => managed && self.gpus.is_some(),
+                MainRow::OsReserve => managed,
                 _ => true,
             })
             .collect()
@@ -1044,6 +1050,7 @@ impl Modal {
                 }
                 MainRow::Probe => return Effect::Probe,
                 MainRow::Gpus => self.open_gpus(),
+                MainRow::OsReserve => self.edit(Field::OsReserve),
                 MainRow::IdleUnload if self.draft.managed_omlx.is_some() => {
                     self.edit(Field::IdleTimeout)
                 }
@@ -1198,6 +1205,7 @@ impl Modal {
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
                     Field::IdleTimeout
+                    | Field::OsReserve
                     | Field::AgentLimit(_)
                     | Field::Budget(_)
                     | Field::Reasoning(_) => "Enter a number on one line.".into(),
@@ -1286,6 +1294,10 @@ impl Modal {
                     "Separate model copies are controlled by the external inference backend.",
                 ),
             ),
+            (true, _) if self.overview.backend.mode == crate::settings::BackendMode::ManagedLlamaCpp => Mode::Note(
+                INSTANCE_TITLE,
+                "Quip chooses the number of model copies automatically as chats request them. Available memory and the selected context window limit how many fit.".into(),
+            ),
             // Automatic needs no manual RAM limit.
             (true, _) if self.draft.fixed_rows.is_some() => Mode::Instances,
             (true, None) => Mode::Unavailable(
@@ -1294,15 +1306,14 @@ impl Modal {
             ),
             (true, Some(0)) => Mode::Unavailable(
                 INSTANCE_TITLE,
-                "The managed oMLX profile requires at least 96 GiB of RAM.",
+                "Managed oMLX needs at least 96 GiB RAM total and 64 GiB after the macOS reserve.",
             ),
             (true, Some(_)) => Mode::Instances,
         };
         self.show(mode);
     }
 
-    /// A fixed plan can always return to Automatic, even before the
-    /// first measurement. Otherwise keep the ordinary RAM-only list.
+    /// Keep Automatic available even before the first measurement.
     fn instance_options(&self) -> Vec<String> {
         let mut options = Vec::new();
         if let Some(plan) = self.draft.fixed_rows {
@@ -1316,9 +1327,7 @@ impl Modal {
                     .map(|row| format!("{}: {}", row.count, row.detail)),
             );
         } else {
-            if self.draft.fixed_rows.is_some() {
-                options.push("Automatic".into());
-            }
+            options.push("Automatic".into());
             options.extend((1..=self.max_instances.unwrap_or_default()).map(|n| n.to_string()));
         }
         options
@@ -1332,18 +1341,16 @@ impl Modal {
         let Some(managed) = self.draft.managed_omlx else {
             return 0;
         };
-        match &self.instance_report {
-            Some(_) if self.instance_rows().is_empty() => (managed.instances.get() as usize - 1)
-                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
-            Some(_) if managed.automatic => 0,
-            Some(_) => self
-                .instance_rows()
-                .iter()
-                .position(|row| row.count == managed.instances.get())
-                .map_or(0, |index| index + 1),
-            None => (managed.instances.get() as usize - 1)
-                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+        if managed.automatic {
+            return 0;
         }
+        let rows = self.instance_rows();
+        if rows.is_empty() {
+            return managed.instances.get().min(self.max_instances.unwrap_or(0)) as usize;
+        }
+        rows.iter()
+            .position(|row| row.count == managed.instances.get())
+            .map_or(0, |index| index + 1)
     }
 
     /// The instance editor's rows for the draft's memory mode: the same
@@ -1372,11 +1379,9 @@ impl Modal {
         let managed = candidate.managed_omlx.as_mut().unwrap();
         let rows: Vec<InstanceRow> = self.instance_rows().into_iter().cloned().collect();
         let Some(report) = self.instance_report.as_ref().filter(|_| !rows.is_empty()) else {
-            // An unchanged count keeps an automatic count automatic.
-            let count = NonZeroU32::new(self.selected as u32 + 1).unwrap();
-            if count != managed.instances {
+            managed.automatic = self.selected == 0;
+            if let Some(count) = NonZeroU32::new(self.selected as u32) {
                 managed.instances = count;
-                managed.automatic = false;
             }
             self.accept_edit(candidate);
             return;
@@ -1613,7 +1618,7 @@ impl Modal {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Field::ModelAlias => self.model_alias().unwrap_or_default().to_owned(),
-            Field::IdleTimeout | Field::AgentLimit(_) => String::new(),
+            Field::IdleTimeout | Field::OsReserve | Field::AgentLimit(_) => String::new(),
             Field::Budget(budget) => budget
                 .get(&self.draft.context)
                 .map_or_else(String::new, |tokens| tokens.to_string()),
@@ -1674,6 +1679,17 @@ impl Modal {
                     return;
                 }
             }
+            Field::OsReserve => {
+                let value = value.trim();
+                let value = value.strip_suffix('%').unwrap_or(value);
+                let Some(percent) = value.parse::<u8>().ok().filter(|percent| {
+                    *percent < 100 && value.bytes().all(|byte| byte.is_ascii_digit())
+                }) else {
+                    self.error = Some("Enter a whole percentage from 0 to 99.".into());
+                    return;
+                };
+                candidate.managed_omlx.as_mut().unwrap().os_reserve_percent = percent;
+            }
             Field::IdleTimeout => {
                 let value = value.trim();
                 let Some(seconds) = value
@@ -1694,10 +1710,33 @@ impl Modal {
         self.accept_edit(candidate);
     }
 
-    fn accept_edit(&mut self, candidate: Draft) {
+    fn accept_edit(&mut self, mut candidate: Draft) {
         if let Err(error) = self.session.validate(&candidate) {
             self.error = Some(error);
             return;
+        }
+        if self.overview.backend.mode == crate::settings::BackendMode::ManagedLlamaCpp
+            && let (Some(old), Some(new)) = (self.draft.managed_omlx, candidate.managed_omlx)
+            && old.os_reserve_percent != new.os_reserve_percent
+            && let Some(choice) = &candidate.gpus
+            && let Some(read) = self.session.gpus_for_draft(&candidate)
+        {
+            self.gpus = Some(gpus::Panel::new(choice.clone(), read));
+            self.hardware_probe = Some("checking GPUs…".into());
+        }
+        if let (Some(old), Some(mac)) = (self.draft.managed_omlx, candidate.managed_omlx)
+            && self.overview.backend.mode == crate::settings::BackendMode::ManagedOmlx
+            && (old.os_reserve_percent != mac.os_reserve_percent
+                || (!old.automatic && mac.automatic && self.instance_report.is_none()))
+            && let Some(capacity) = self.session.mac_capacity(&candidate)
+        {
+            self.max_instances = Some(capacity.maximum);
+            self.instance_report = capacity.report;
+            self.memory = capacity.memory;
+            self.hardware_probe = capacity.hardware_probe;
+            if mac.automatic && candidate.fixed_rows.is_none() {
+                candidate.managed_omlx.as_mut().unwrap().instances = capacity.automatic;
+            }
         }
         self.draft = candidate;
         self.back();
@@ -1794,6 +1833,11 @@ impl Modal {
                 format!("External model: {model}{active}")
             }
             MainRow::Model => "Model: none".into(),
+            MainRow::Instances
+                if self.overview.backend.mode == crate::settings::BackendMode::ManagedLlamaCpp =>
+            {
+                "Separate model instances: Automatic".into()
+            }
             MainRow::Instances => match self.draft.managed_omlx {
                 Some(managed) => {
                     if let Some(plan) = self.draft.fixed_rows {
@@ -1808,6 +1852,9 @@ impl Modal {
                             "{} (saved; recommended {})",
                             managed.instances, report.recommended
                         ),
+                        None if managed.automatic => {
+                            format!("Automatic (up to {}, RAM limit {limit})", managed.instances)
+                        }
                         None => format!("{} (RAM limit {limit})", managed.instances),
                     };
                     format!("Separate model instances: {instances}")
@@ -1832,6 +1879,21 @@ impl Modal {
                 } else {
                     format!("Hardware probe: {measurement} · Re-run")
                 }
+            }
+            MainRow::OsReserve => {
+                let percent = self
+                    .draft
+                    .managed_omlx
+                    .expect("managed memory reserve")
+                    .os_reserve_percent;
+                let kind = if self.overview.backend.mode
+                    == crate::settings::BackendMode::ManagedLlamaCpp
+                {
+                    "each GPU’s VRAM"
+                } else {
+                    "unified memory"
+                };
+                format!("Memory for the OS and other apps: {percent}% of {kind}")
             }
             MainRow::IdleUnload => match self.draft.managed_omlx {
                 Some(managed) if managed.idle_timeout_seconds == 0 => {
@@ -2001,7 +2063,8 @@ impl Modal {
                 note: None,
             },
             Mode::Gpus => {
-                let mut page = self.gpu_panel().page(self.allocation);
+                let reserve = self.draft.managed_omlx.map_or(0, |managed| managed.os_reserve_percent);
+                let mut page = self.gpu_panel().page(self.allocation, reserve);
                 if self.allocation
                     && let Some(model) = &self.draft.model_alias
                 {
@@ -2540,6 +2603,9 @@ impl Draft {
             if (edit.automatic, edit.instances) == (old.automatic, old.instances) {
                 edit.automatic = new.automatic;
                 edit.instances = new.instances;
+            }
+            if edit.os_reserve_percent == old.os_reserve_percent {
+                edit.os_reserve_percent = new.os_reserve_percent;
             }
             if edit.idle_timeout_seconds == old.idle_timeout_seconds {
                 edit.idle_timeout_seconds = new.idle_timeout_seconds;
@@ -3111,6 +3177,10 @@ mod tests {
             self.inventory.lock().unwrap().take()
         }
 
+        fn gpus_for_draft(&self, _draft: &Draft) -> Option<crate::settings::GpuFuture> {
+            self.gpus()
+        }
+
         fn validate(&self, draft: &Draft) -> Result<(), String> {
             if draft
                 .additional_skill_dirs
@@ -3360,6 +3430,30 @@ mod tests {
     }
 
     #[test]
+    fn mac_ram_reserve_is_editable_on_the_model_tab() {
+        let (_, mut modal) = measured_modal();
+        modal.tab = Tab::Model;
+        assert!(modal.main_rows().contains(&MainRow::OsReserve));
+        assert_eq!(
+            option(&modal, MainRow::OsReserve),
+            "Memory for the OS and other apps: 25% of unified memory"
+        );
+        for invalid in ["100", "1.5", "-2", "5%%"] {
+            select_row(&mut modal, MainRow::OsReserve);
+            modal.paste(invalid);
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.error.is_some());
+            modal.key(key(KeyCode::Esc));
+            assert_eq!(modal.draft.managed_omlx.unwrap().os_reserve_percent, 25);
+        }
+        select_row(&mut modal, MainRow::OsReserve);
+        modal.paste("30%");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.managed_omlx.unwrap().os_reserve_percent, 30);
+        assert_eq!(modal.original.managed_omlx.unwrap().os_reserve_percent, 25);
+    }
+
+    #[test]
     fn managed_picker_edits_the_catalog_ram_slots_and_idle_input() {
         let (mut host, _) = fixture(false);
         host.initial.model_alias = Some("qwen4-abliterated".into());
@@ -3367,6 +3461,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: true,
             idle_timeout_seconds: 900,
+            os_reserve_percent: 25,
             memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
@@ -3374,7 +3469,7 @@ mod tests {
         let mut modal = Modal::open(&host, &paths, None).unwrap();
         assert_eq!(
             option(&modal, MainRow::Instances),
-            "Separate model instances: 1 (RAM limit 3)"
+            "Separate model instances: Automatic (up to 1, RAM limit 3)"
         );
         assert_eq!(
             option(&modal, MainRow::IdleUnload),
@@ -3392,8 +3487,11 @@ mod tests {
         select_row(&mut modal, MainRow::Instances);
         let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
         let labels: Vec<_> = rows.into_iter().map(|line| line.to_string()).collect();
-        assert_eq!(&labels[3..8], [" ▸ 1", "", "   2", "", "   3"]);
-        select(&mut modal, 8);
+        assert_eq!(
+            &labels[3..10],
+            [" ▸ Automatic", "", "   1", "", "   2", "", "   3"]
+        );
+        select(&mut modal, 3);
         assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 3);
 
         select_row(&mut modal, MainRow::IdleUnload);
@@ -3430,6 +3528,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: true,
             idle_timeout_seconds: 900,
+            os_reserve_percent: 25,
             memory: MemoryMode::Resident,
         });
         host.standard_installed = false;
@@ -4232,6 +4331,7 @@ mod tests {
             instances: NonZeroU32::new(2).unwrap(),
             automatic: true,
             idle_timeout_seconds: 900,
+            os_reserve_percent: 25,
             memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
@@ -4579,6 +4679,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: true,
             idle_timeout_seconds: 900,
+            os_reserve_percent: 25,
             memory: MemoryMode::Resident,
         });
         let modal = Modal::open(&host, &paths, None).unwrap();
@@ -4592,6 +4693,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: false,
             idle_timeout_seconds: 900,
+            os_reserve_percent: 25,
             memory: MemoryMode::Resident,
         });
         for choice in INSTANCE_CHANGE_CHOICES {
@@ -4671,19 +4773,22 @@ mod tests {
         let mut modal = Modal::open(&host, &paths, None).unwrap();
         assert_eq!(
             modal.main_options()[1],
-            "Separate model instances: 2 (RAM limit 3)"
+            "Separate model instances: Automatic (up to 2, RAM limit 3)"
         );
         select(&mut modal, 1);
-        assert_eq!(modal.instance_options(), ["1", "2", "3"]);
-        assert_eq!(modal.selected, 1);
-        // The unchanged count keeps automatic, and another count saves it.
-        select(&mut modal, 1);
+        assert_eq!(modal.instance_options(), ["Automatic", "1", "2", "3"]);
+        assert_eq!(modal.selected, 0);
+        select(&mut modal, 0);
         assert!(modal.draft == host.initial);
         select(&mut modal, 1);
-        select(&mut modal, 2);
+        select(&mut modal, 3);
         let managed = modal.draft.managed_omlx.unwrap();
         assert_eq!((managed.instances.get(), managed.automatic), (3, false));
         assert!(matches!(modal.mode, Mode::Main));
+        select_row(&mut modal, MainRow::Instances);
+        assert_eq!(modal.selected, 3);
+        select(&mut modal, 0);
+        assert!(modal.draft.managed_omlx.unwrap().automatic);
     }
 
     #[tokio::test]
@@ -5045,6 +5150,12 @@ mod tests {
     fn the_linux_memory_row_is_read_only() {
         let (mut host, _) = memory_modal(&[], &[]);
         host.initial.managed_omlx.as_mut().unwrap().memory = MemoryMode::SsdPle;
+        host.initial
+            .managed_omlx
+            .as_mut()
+            .unwrap()
+            .os_reserve_percent = 0;
+        host.overview.backend.mode = BackendMode::ManagedLlamaCpp;
         host.memory = Some(MemoryChoices {
             fixed: Some(
                 "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
@@ -5057,6 +5168,22 @@ mod tests {
         });
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            option(&modal, MainRow::OsReserve),
+            "Memory for the OS and other apps: 0% of each GPU’s VRAM"
+        );
+        assert_eq!(
+            option(&modal, MainRow::Instances),
+            "Separate model instances: Automatic"
+        );
+        select_row(&mut modal, MainRow::OsReserve);
+        modal.paste("8");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.managed_omlx.unwrap().os_reserve_percent, 8);
+        select_row(&mut modal, MainRow::OsReserve);
+        modal.paste("0");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.managed_omlx.unwrap().os_reserve_percent, 0);
         assert_eq!(
             modal.main_options()[2],
             "Model memory: SSD-backed embeddings (always on with llama.cpp)"

@@ -381,6 +381,8 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
         MacSampler(Arc::clone(&world)),
         clock,
         MacProbeInputs {
+            os_reserve_percent: 25,
+            context_pin: None,
             memory_bytes: script.memory_bytes,
             model_limit: MODEL_LIMIT,
             instances,

@@ -1,4 +1,5 @@
 use super::OmlxError;
+use crate::{capacity::plan::instances::mac_budget_with_reserve, settings::ManagedOmlxSettings};
 use quip_models::catalog::{
     CASCADE_FAMILY, CatalogEntry, QWEN4_FAMILY, catalog_entry, mac_remote_code_pins,
 };
@@ -18,7 +19,7 @@ const GIB: u64 = 1 << 30;
 /// The smallest context Quip offers, as for a context pin.
 const MINIMUM_CONTEXT_TOKENS: u32 = quip_agent::compaction::MINIMUM_CONTEXT_CEILING as u32;
 const MINIMUM_MEMORY_GIB: u64 = 96;
-const OS_RESERVE_GIB: u64 = 16;
+const DEFAULT_RESERVE: u8 = ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT;
 const INSTANCE_BUDGET_GIB: u64 = 64;
 const MAX_INSTANCES: u32 = 16;
 
@@ -423,7 +424,7 @@ impl OmlxConfig {
     ) -> Result<PreparedOmlx, OmlxError> {
         self.stage_generation(
             base,
-            host_memory_bytes,
+            (host_memory_bytes, DEFAULT_RESERVE),
             staging,
             qwen4_ple_ssd_offload,
             (reviewed, others_reviewed),
@@ -434,7 +435,7 @@ impl OmlxConfig {
     pub(super) fn stage_generation(
         &self,
         base: &Path,
-        host_memory_bytes: u64,
+        (host_memory_bytes, reserve): (u64, u8),
         staging: Staging<'_>,
         qwen4_ple_ssd_offload: bool,
         reviews: (&ReviewedCode, &[ReviewedCode]),
@@ -458,7 +459,7 @@ impl OmlxConfig {
             ));
         }
         validate_preferences(self.instances, self.idle_timeout_seconds)?;
-        check_capacity(self.instances, host_memory_bytes)?;
+        check_capacity(self.instances, host_memory_bytes, reserve)?;
         let mut profile = model.mac_profile;
         if let Some(rows) = rows {
             // The scheduler setting is server-wide. Never raise it for an
@@ -608,7 +609,12 @@ impl OmlxConfig {
                     .map_err(io::Error::from)?,
             );
 
-            let capacity = capacity_settings(&profile);
+            // oMLX 0.8.5 expresses its process-wide custom ceiling in GiB.
+            // Keep the prefill guard and its lower Metal limit in effect.
+            let mut capacity = capacity_settings(&profile);
+            let budget = mac_budget_with_reserve(host_memory_bytes, reserve);
+            capacity["memory"]["memory_guard_custom_ceiling_gb"] =
+                json!(budget as f64 / GIB as f64);
             let mut options = serde_json::Map::new();
             let (mut aliases, mut served, mut directories) = (Vec::new(), Vec::new(), Vec::new());
             for (staged, weights) in &models {
@@ -696,7 +702,7 @@ pub(crate) fn output_tokens(max_output_tokens: u32, context_tokens: u32) -> u32 
 fn capacity_settings(profile: &quip_models::catalog::MacProfile) -> Value {
     json!({
         "scheduler": {"max_concurrent_requests": profile.inference_slots, "prefill_priority": "context"},
-        "memory": {"prefill_memory_guard": true, "memory_guard_tier": "aggressive"},
+        "memory": {"prefill_memory_guard": true, "memory_guard_tier": "custom"},
         "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB"},
         "model": {"mtp_enabled": profile.mtp_enabled, "mtp_adaptive_max_depth": 3, "turboquant_kv_enabled": false},
     })
@@ -737,23 +743,28 @@ pub(crate) fn validate_preferences(
 pub(super) fn check_capacity(
     instances: NonZeroU32,
     host_memory_bytes: u64,
+    reserve: u8,
 ) -> Result<(), OmlxError> {
-    if instances.get() > maximum_instances_for_memory(host_memory_bytes) {
+    if instances.get() > maximum_instances_for_reserve(host_memory_bytes, reserve) {
         return Err(OmlxError::Invalid(
-            "the oMLX configuration requires at least 96 GiB RAM, including a 16 GiB OS reserve and 64 GiB per instance",
+            "oMLX needs at least 96 GiB RAM and 64 GiB per instance after the macOS reserve. Lower execution.os_reserve_percent or execution.instances",
         ));
     }
     Ok(())
 }
 
-/// The most instances `host_memory_bytes` of unified memory allow: a 16 GiB
-/// OS reserve and 64 GiB per instance, at most 16, and none below 96 GiB.
+/// The most instances this Mac permits with the default OS reserve.
 pub fn maximum_instances_for_memory(host_memory_bytes: u64) -> u32 {
-    let gib = host_memory_bytes / GIB;
-    if gib < MINIMUM_MEMORY_GIB {
+    maximum_instances_for_reserve(host_memory_bytes, DEFAULT_RESERVE)
+}
+
+/// The backend's hard bound. Planning also checks the full context cost.
+pub fn maximum_instances_for_reserve(host_memory_bytes: u64, reserve: u8) -> u32 {
+    if host_memory_bytes < MINIMUM_MEMORY_GIB * GIB {
         return 0;
     }
-    ((gib - OS_RESERVE_GIB) / INSTANCE_BUDGET_GIB).min(u64::from(MAX_INSTANCES)) as u32
+    (mac_budget_with_reserve(host_memory_bytes, reserve) / (INSTANCE_BUDGET_GIB * GIB))
+        .min(u64::from(MAX_INSTANCES)) as u32
 }
 
 fn write_json(parent: &File, name: &str, value: &Value) -> Result<(), OmlxError> {
@@ -880,7 +891,7 @@ mod tests {
         assert_eq!(settings["auth"]["allow_unauthenticated_inference"], false);
         assert_eq!(settings["idle_timeout"]["idle_timeout_seconds"], 900);
         assert_eq!(settings["memory"]["prefill_memory_guard"], true);
-        assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
+        assert_eq!(settings["memory"]["memory_guard_tier"], "custom");
         assert_eq!(settings["scheduler"]["max_concurrent_requests"], 1);
         assert_eq!(settings["cache"]["ssd_cache_max_size"], "64GB");
         assert_eq!(settings["huggingface"]["hf_cache_enabled"], false);
@@ -1113,7 +1124,8 @@ mod tests {
         let state = private_state(root.path());
         let prepared = stage(&fixture(root.path()), &state.join("digest"), 256 * GIB).unwrap();
         let entry = catalog_entry(DEFAULT_MODEL_ID).unwrap();
-        let capacity = capacity_settings(&entry.mac_profile);
+        let mut capacity = capacity_settings(&entry.mac_profile);
+        capacity["memory"]["memory_guard_custom_ceiling_gb"] = json!(192.0);
 
         // The stager writes exactly the digested values, in the same order.
         let settings = read_json(prepared.base.join("settings.json"));
@@ -1153,7 +1165,7 @@ mod tests {
         let digest = capacity_preset_digest(entry);
         assert_eq!(
             digest,
-            "sha256:57e043fb19a9a7cbf67d492982cf742801049832992908cc569a85cfe32af181"
+            "sha256:d2e1e6972b740935196b41a42fe2e5a24fe674058bdd8381066a416a63059f0d"
         );
         // The context and output limits are not digested.
         let mut limits = *entry;
@@ -1167,6 +1179,33 @@ mod tests {
         for changed in [slots, mtp] {
             assert_ne!(capacity_preset_digest(&changed), digest);
         }
+    }
+
+    #[test]
+    fn the_configured_mac_reserve_limits_the_entire_process_including_probes() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(2).unwrap();
+        let stage = |name: &str, kind, reserve| {
+            config.stage_generation(
+                &state.join(name),
+                (256 * GIB, reserve),
+                kind,
+                false,
+                (&reviewed(&config), &[]),
+                None,
+            )
+        };
+        for (name, kind) in [
+            ("production", Staging::Production { cache: None }),
+            ("probe", Staging::Probe),
+        ] {
+            let prepared = stage(name, kind, 50).unwrap();
+            let settings = read_json(prepared.base.join("settings.json"));
+            assert_eq!(settings["memory"]["memory_guard_custom_ceiling_gb"], 128.0);
+        }
+        assert!(stage("too-many", Staging::Probe, 51).is_err());
     }
 
     #[test]
@@ -1185,7 +1224,7 @@ mod tests {
             let prepared = config
                 .stage_generation(
                     &state.join(name),
-                    128 * GIB,
+                    (128 * GIB, DEFAULT_RESERVE),
                     kind,
                     false,
                     (&reviewed(&config), &[]),
@@ -1211,14 +1250,14 @@ mod tests {
         }
         assert_eq!(
             capacity_preset_digest(&entry),
-            "sha256:8a2b39e4a894e75cc89a38c2860ea994f235f1c326eb9a0292cfa1219d3a84b4"
+            "sha256:d725988f157773b6294781833cd888355213e864fd19ffcfbdcac06de282d840"
         );
         config.instances = NonZeroU32::new(2).unwrap();
         assert!(
             config
                 .stage_generation(
                     &state.join("multi"),
-                    256 * GIB,
+                    (256 * GIB, DEFAULT_RESERVE),
                     Staging::Probe,
                     false,
                     (&reviewed(&config), &[]),
@@ -1407,7 +1446,7 @@ mod tests {
         // production's.
         assert_eq!(
             probe_settings["memory"],
-            json!({"prefill_memory_guard": true, "memory_guard_tier": "aggressive"})
+            json!({"prefill_memory_guard": true, "memory_guard_tier": "custom", "memory_guard_custom_ceiling_gb": 96.0})
         );
         for key in ["memory", "scheduler", "sampling", "huggingface"] {
             assert_eq!(probe_settings[key], production_settings[key], "{key}");

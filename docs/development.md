@@ -466,6 +466,25 @@ against the backend: `capacity.auto_probe` takes `prompt`, `idle` or `off`,
 only. Every edit keeps comments and rejects concurrent changes to the
 underlying file.
 
+Managed models set aside memory for the OS and other apps. The default
+reserve is 25% of unified memory on macOS and 0% of each selected GPU’s
+VRAM on Linux. In `/settings`, choose **Model** → **Memory for the OS and
+other apps** and enter a whole percentage from 0 to 99. To reserve 30%
+from the shell, run `quip settings set execution.os_reserve_percent 30`.
+The new budget applies at the next daemon start. A larger reserve can
+reduce the number of copies or the context that fits. If a saved Mac
+instance count exceeds the new limit after an upgrade or migration,
+Quip keeps the saved count and starts only as many copies as the budget
+allows. Restore the default with
+`quip settings set execution.os_reserve_percent --unset` before switching
+to a build that predates this setting.
+
+On Linux the smaller of the per-card limit and the remaining percentage
+wins. A 20% reserve with `capacity.gpus` set to `0:60%,1:100%` lets Quip
+use up to 60% of GPU 0 and 80% of GPU 1. The saved sliders stay at 60%
+and 100%. The driver safety margin still applies. Partial offload requires
+unrestricted VRAM and a 0% reserve.
+
 The custom prompt may be up to 1 MiB (1,048,576 bytes of UTF-8) and cannot
 contain NUL. A longer one is refused by its exact size, and nothing is saved:
 "The custom prompt is 1,048,577 bytes; the limit is 1,048,576 bytes (1 MiB)."
@@ -729,6 +748,7 @@ a separate file.
 |---|---|---|---|
 | Model | `execution.model` | **Model**, or **External model** | `next_turn` while both versions use the same managed engine, else `next_daemon_start` |
 | Instances | `execution.instances` | **Separate model instances** | `next_daemon_start` |
+| OS memory reserve | `execution.os_reserve_percent` | **Memory for the OS and other apps** | `next_daemon_start` |
 | Idle unload | `execution.idle_timeout_seconds` | **Unload after idle** | `next_daemon_start` |
 | Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
 | Browser | `lightpanda` | **Lightpanda browsing** | `immediate` |
@@ -779,12 +799,13 @@ uses. `live` is null when no daemon answers. `quip doctor` prints the saved
 revision and the one the daemon loaded.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
-instance count, and sets the idle unload interval in seconds. Without a capacity measurement
-for this Mac and profile, the instance picker offers the counts the RAM limit
-allows; a changed count is saved as a pin, and saving an automatic count
-unchanged keeps it automatic. With one, the row reads `Automatic (2)` or `2
-(saved; recommended 2)`, and the picker lists **Automatic** and each count up
-to the RAM limit with what the measurement's report says of it: `2: 1,048,576
+instance count, and sets the idle unload interval in seconds. The picker
+offers **Automatic** and each count that fits after the macOS reserve.
+Choosing a number pins that count, even when it matches the current
+automatic count. Without a matching measurement, **Automatic** uses as many
+copies as fit with the requested context and loads them on demand. With a
+measurement, the row reads `Automatic (2)` or `2 (saved; recommended 2)`.
+The picker shows the measurement report for each count, such as `2: 1,048,576
 measured`, `1: 1,048,576 predicted`, or `3: unavailable, …` with the reason,
 which the picker refuses. The RAM limit stays the upper bound even when the
 report predicts more. **Automatic** removes a saved count and runs the count
@@ -1136,16 +1157,16 @@ compatible build recover the pending transaction before downgrading.
 Capacity values in the settings file are pins, and a missing value is
 automatic:
 
-- Managed oMLX `instances`: without it, one instance runs until a matching
-  receipt names another count. A launch stages one model alias per instance,
-  each limited to one concurrent request, and Quip routes each request to an
-  alias through its own slot. Earlier releases always saved this key, so an
-  existing file keeps its count as a pin, which ignores a receipt measured
-  with another count. Remove the line to make the count automatic; earlier
-  builds read a missing count as one instance.
+- Managed oMLX `instances` pins the number of copies. Without a pin or a
+  matching measurement, Quip stages as many model aliases as fit the chosen
+  context window after the macOS reserve. Each alias loads on demand and
+  serves one request at a time. A matching measurement supplies the automatic
+  count. Changing the reserve changes which measurements apply. Earlier
+  releases saved an explicit count, often one. Remove that pin using
+  `quip settings set execution.instances --unset` to enable automatic sizing.
 - Managed oMLX `context_tokens` accepts a pin from 16,384 tokens to the
   model's limit. Automatic sizing uses a matching measurement first.
-  Otherwise the planner reserves 16 GiB and 5% of unified memory, subtracts
+  Otherwise the planner sets aside the configured macOS reserve, subtracts
   the resident footprint for every instance and accounts for concurrent
   context memory. SSD-backed embeddings have a smaller resident footprint.
   A manual ceiling can exceed the automatic default. Until a matching
@@ -1620,8 +1641,8 @@ excludes that card. Keep at least one usable card enabled. The page
 shows the corresponding memory budget and whether new cards will join
 automatically.
 
-The preview estimates the largest mix of concurrent 256K and 128K
-windows at those limits. It fills 256K windows first, then adds 128K
+The preview applies the OS reserve and estimates the largest mix of
+concurrent 256K and 128K windows at those limits. It fills 256K windows first, then adds 128K
 windows where they fit. The second estimate uses only 128K windows.
 For a per-chat ceiling below 256K, only the smaller windows count.
 If you pinned the context size, the preview labels it as a pin.
@@ -1660,9 +1681,25 @@ A changed limit can change the layer split and the estimated context.
 A measurement for a larger budget cannot authorize that load on a
 smaller one. If the estimate says the model is unlikely to fit, raise
 the limit or add another GPU. Partial CPU offload and the dedicated 1M
-window require unrestricted memory on participating cards. To remove
-all limits and include newly added cards, run
-`quip settings set capacity.gpus all`.
+window require unrestricted memory on participating cards. To include
+newly added cards and clear per-card limits, run
+`quip settings set capacity.gpus all`. To clear a Linux reserve too, run
+`quip settings set execution.os_reserve_percent --unset`.
+
+#### Independent model copies
+
+Before the ordinary router loads weights, managed llama.cpp can place
+the primary model on several disjoint groups of eligible GPUs. Quip tries
+single cards first, then larger groups of the remaining cards. Each group
+must fit a complete copy and the requested window under its memory limits.
+The number of workers is also bounded by `execution.max_active_runs`.
+Workers load their weights only when they receive a request. With five
+chats asking for 256K and four groups that each fit 256K, four copies can
+answer in parallel. The fifth chat takes the next free worker. A larger
+window or a different model can require a return to the ordinary layout.
+Active answers finish before changing the layout. When the available
+memory fits extra context slots but no additional copy of the weights,
+chats can still share the ordinary worker.
 
 #### Placement for small chats
 
@@ -1773,12 +1810,12 @@ The prediction does not change any limit.
   memory mode and probe algorithm match. The saved count must be allowed
   by the current settings and any count fixed for this run. If the probe
   could not fit a slope, the plan still describes the cost as estimated.
-  The memory budget is total memory less 16 GiB and 5%.
+  The budget excludes the configured macOS reserve (25% by default).
   Each instance's context is what the budget holds with every instance running
-  a request, up to the model limit. The instance count is the largest, within
-  the existing bound of one instance per 64 GiB above a 16 GiB reserve, at
-  which each instance still holds 262,144 tokens and half the context of one
-  instance. On a 128 GiB Mac that is one instance at up to 1,048,576 tokens.
+  a request, up to the model limit. The planner recommends as many copies
+  as can each serve 262,144 tokens or the model limit if lower. It allows
+  at most one copy per 64 GiB after the reserve, up to 16 copies. At the
+  default reserve a 128 GiB Mac leaves 96 GiB for one copy.
   The probe's budget also keeps 12% of memory free beside what other
   applications use when it starts, which the plan cannot know, so the
   measured ceiling is lower on a busy desktop. At the model limit or a
@@ -1816,9 +1853,10 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   does not allow is refused before anything is staged. It keeps production's
   SSD cache settings, so it allocates the prefix cache and recurrent-state
   snapshots production does, but caches in `ssd-cache` inside the probe
-  generation. It keeps production's prefill memory guard at the `aggressive`
-  tier, and listens on its own ephemeral port with its own key, even when the
-  settings pin a port.
+  generation. Like production, it uses the `custom` prefill memory guard
+  with a process-wide ceiling equal to unified memory less the macOS
+  reserve. A lower Metal limit still applies. The probe listens on its
+  own ephemeral port with its own key, even when the settings pin a port.
 - A probe llama.cpp router runs the production preset and placement keys at
   the candidate context, adds `--models-memory-margin 1024` so
   `GET /v1/models` reports llama.cpp's own memory estimate (`memory.min`) and
@@ -1893,7 +1931,7 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
 - Abort rules for each new sample. A Mac step stops when the free level
   falls under 12%, the footprint peak passes the budget `B`, swap grows by
   more than 1 GiB, or the other backend loads a model. `B` is the smaller of
-  total memory less 16 GiB and 5%, and 88% of total memory less what other
+  the configured memory budget and 88% of total memory less what other
   processes used when the probe started. The peak is the kernel's lifetime
   maximum when it rose during the step, which also catches a spike between
   two samples, and otherwise the largest sampled footprint. A Linux step
@@ -4931,8 +4969,9 @@ same way.
 
 On Linux the managed llama.cpp router stages a private preset section for
 each verified GGUF pair. Each model has its own context, output limit,
-placement check and VRAM estimates. All workers use the same GPU selection.
-The primary model can serve multiple chats on a shared KV cache when
+placement check and VRAM estimates. Independent copies of the primary
+model can use separate subsets of the selected GPUs. On the ordinary
+router the primary model can serve multiple chats on a shared KV cache when
 the installed model and GPU budgets support it. Other models keep one
 slot each. A request reserves its chat's context window until it finishes.
 For example, a pool with 512K usable tokens fits two 256K requests or a

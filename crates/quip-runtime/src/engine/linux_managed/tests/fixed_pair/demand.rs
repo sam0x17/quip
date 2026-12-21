@@ -905,3 +905,99 @@ async fn concurrent_small_chats_share_a_free_card_while_another_program_blocks_t
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() {
+    timeout(Duration::from_secs(35), async {
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, paths) = fixture(root.path());
+        let mut host = (plan.host)();
+        let PlatformFacts::Linux(linux) = &mut host.platform else {
+            unreachable!()
+        };
+        let mut inventory = two_rtx_4090s();
+        for id in [
+            "GPU-33333333-3333-3333-3333-333333333333",
+            "GPU-44444444-4444-4444-4444-444444444444",
+        ] {
+            let mut device = inventory.devices[0].clone();
+            device.uuid = id.into();
+            inventory.devices.push(device);
+            let mut card = linux.gpus[0].clone();
+            card.uuid = Some(id.into());
+            linux.gpus.push(card);
+        }
+        // Synthetic cards with room for a full independent 256K window.
+        // Keep the ordinary catalog larger so the later request must drain.
+        for (i, device) in inventory.devices.iter_mut().enumerate() {
+            device.memory_total_mib = Some(48 * 1024);
+            inventory
+                .details
+                .as_mut()
+                .unwrap()
+                .push(indexed(&device.uuid, i as u32));
+            inventory.free.push(GpuFreeMemory {
+                uuid: device.uuid.clone(),
+                free_mib: Some(47 * 1024),
+            });
+        }
+        plan = plan
+            .with_host(Arc::new(move || host.clone()))
+            .with_inventory(Arc::new(inventory));
+        plan.copy_runtime = Some(private(root.path().join("copies")));
+        let source = root.path().to_owned();
+        plan.launch = Some(Arc::new(move |first, others, stores, layout| {
+            let runtime = private(source.join(quip_types::CommandId::new().to_string()));
+            Box::pin(launch_fixture_worker(
+                first, others, stores, runtime, layout,
+            ))
+        }));
+        let (mut controller, _) =
+            EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+                .await
+                .unwrap();
+        let routes = controller.routes().unwrap();
+        let initial = routes.choices_of(PRIMARY).effective(None);
+        assert!(initial >= LARGE);
+        let mut requests = Vec::new();
+        for _ in 0..5 {
+            requests.push(request(&routes, Some(LARGE)));
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::WindowChanged
+        ));
+        let overflow = requests.pop().unwrap();
+        let mut held: Vec<InferenceRoute> = Vec::new();
+        for pending in requests {
+            let route = pending.await.unwrap();
+            assert_eq!(route.context_tokens, Some(LARGE));
+            assert!(held.iter().all(|r| !Arc::ptr_eq(&r.permit, &route.permit)));
+            held.push(route);
+        }
+        assert_eq!(routes.agent_sequences(), 4);
+        assert_eq!(routes.choices_of(PRIMARY).effective(None), initial);
+        assert!(!overflow.is_finished());
+        // A cancellation releases the actual worker even if the route
+        // never started its HTTP request. Older tickets keep priority.
+        let younger = request(&routes, Some(SMALL));
+        tokio::task::yield_now().await;
+        let permit = held.remove(2).permit;
+        let next = overflow.await.unwrap();
+        assert!(Arc::ptr_eq(&permit, &next.permit));
+        assert!(!younger.is_finished());
+        drop(next);
+        let last = younger.await.unwrap();
+        assert_eq!(last.context_tokens, Some(SMALL));
+        assert!(Arc::ptr_eq(&permit, &last.permit));
+        drop(last);
+        drop(held);
+        controller
+            .command(&paths, EngineCommand::Stop { force: false })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}

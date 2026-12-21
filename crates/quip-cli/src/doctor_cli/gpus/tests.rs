@@ -52,6 +52,18 @@ fn read(
     })
 }
 
+#[test]
+fn doctor_shows_the_saved_selection_and_the_effective_vram_limit() {
+    let capped = GpuChoice::AllCapped(80);
+    let (_, detail) = describe(
+        read(vec![rtx_4090(E97)], vec![row(E97, 0, false)], &capped),
+        &GpuChoice::All,
+        None,
+    );
+    assert!(detail.contains("capacity.gpus = all"));
+    assert!(detail.contains("VRAM limit 80% (19.2 GiB)"));
+}
+
 /// One GPU: the model uses it, with everything on it.
 #[test]
 fn one_gpu_carries_the_whole_model() {

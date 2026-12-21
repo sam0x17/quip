@@ -490,6 +490,9 @@ pub enum ExecutionSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct ManagedLlamaSettings {
     pub model: String,
+    /// Percentage of each selected GPU’s VRAM kept for the OS and other apps.
+    #[serde(skip_serializing_if = "ManagedLlamaSettings::is_default_os_reserve")]
+    pub os_reserve_percent: u8,
     pub idle_timeout_seconds: u32,
     /// Context pin in tokens. `None` is automatic: a matching capacity
     /// receipt sets the ceiling. Otherwise Quip estimates it from GPU
@@ -513,6 +516,7 @@ impl Default for ManagedLlamaSettings {
     fn default() -> Self {
         Self {
             model: default_managed_model(),
+            os_reserve_percent: Self::DEFAULT_OS_RESERVE_PERCENT,
             idle_timeout_seconds: default_idle_timeout(),
             context_tokens: None,
             output_tokens: None,
@@ -524,6 +528,12 @@ impl Default for ManagedLlamaSettings {
 }
 
 impl ManagedLlamaSettings {
+    pub const DEFAULT_OS_RESERVE_PERCENT: u8 = 0;
+
+    fn is_default_os_reserve(percent: &u8) -> bool {
+        *percent == Self::DEFAULT_OS_RESERVE_PERCENT
+    }
+
     pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
     /// The largest output limit derived from a context ceiling, the most
     /// output a request reserves.
@@ -620,6 +630,7 @@ impl ManagedLlamaSettings {
                 "active-run limit must be between 1 and 64",
             ));
         }
+        validate_os_reserve(self.os_reserve_percent)?;
         let context = self.configured_context_tokens();
         if !(2..=1_048_576).contains(&context)
             || self
@@ -646,13 +657,19 @@ pub struct ManagedOmlxSettings {
     pub python: PathBuf,
     #[serde(default = "default_managed_model")]
     pub model: String,
-    /// Instance pin. `None` is automatic: one instance until a capacity
-    /// measurement chooses the count. Earlier releases always saved this
+    /// Instance pin. `None` uses the measured count, or as many lazy
+    /// copies as fit before a measurement. Earlier releases always saved this
     /// key, so an existing file keeps its count as a pin, and a new file
     /// omits it. A build from before automatic counts reads a missing key
     /// as one instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instances: Option<NonZeroU32>,
+    /// Percentage of unified memory kept for macOS and other apps.
+    #[serde(
+        default = "ManagedOmlxSettings::default_os_reserve",
+        skip_serializing_if = "ManagedOmlxSettings::is_default_os_reserve"
+    )]
+    pub os_reserve_percent: u8,
     /// Context pin in tokens, from 16,384 to the model's limit. `None` is
     /// automatic: a capacity measurement for this host sets the ceiling.
     /// Builds from before this key refuse a file that sets it, so remove the
@@ -673,11 +690,22 @@ pub struct ManagedOmlxSettings {
 }
 
 impl ManagedOmlxSettings {
+    pub const DEFAULT_OS_RESERVE_PERCENT: u8 = 25;
+
+    fn default_os_reserve() -> u8 {
+        Self::DEFAULT_OS_RESERVE_PERCENT
+    }
+
+    fn is_default_os_reserve(percent: &u8) -> bool {
+        *percent == Self::DEFAULT_OS_RESERVE_PERCENT
+    }
+
     pub fn new(python: PathBuf) -> Self {
         Self {
             python,
             model: default_managed_model(),
             instances: None,
+            os_reserve_percent: Self::DEFAULT_OS_RESERVE_PERCENT,
             context_tokens: None,
             idle_timeout_seconds: default_idle_timeout(),
             port: None,
@@ -714,12 +742,22 @@ impl ManagedOmlxSettings {
                 "active-run limit must be between 1 and 64",
             ));
         }
+        validate_os_reserve(self.os_reserve_percent)?;
         crate::engine::omlx::validate_preferences(
             self.instance_count(),
             self.idle_timeout_seconds,
         )?;
         Ok(())
     }
+}
+
+fn validate_os_reserve(percent: u8) -> SettingsResult<()> {
+    if percent > 99 {
+        return Err(SettingsError::Invalid(
+            "execution.os_reserve_percent must be a whole percentage from 0 to 99",
+        ));
+    }
+    Ok(())
 }
 
 fn default_managed_model() -> String {
@@ -1032,6 +1070,17 @@ impl Settings {
         Ok(document)
     }
 
+    /// The Linux launcher, probes and capacity views use the same VRAM ceiling.
+    /// The settings editor retains each card's original percentage independently.
+    pub fn effective_gpus(&self) -> crate::capacity::host::GpuChoice {
+        match &self.execution {
+            ExecutionSettings::ManagedLlamaCpp(managed) => {
+                self.capacity.gpus.with_reserve(managed.os_reserve_percent)
+            }
+            _ => self.capacity.gpus.clone(),
+        }
+    }
+
     /// Validation does not read credentials, skill bodies, or contact a model.
     pub fn validate(&self) -> SettingsResult<()> {
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
@@ -1076,6 +1125,13 @@ impl Settings {
         self.appearance.validate().map_err(SettingsError::Invalid)?;
         self.model_storage.validate()?;
         self.capacity.validate()?;
+        if self.capacity.allow_partial_offload
+            && matches!(&self.execution, ExecutionSettings::ManagedLlamaCpp(managed) if managed.os_reserve_percent > 0)
+        {
+            return Err(SettingsError::Invalid(
+                "partial offload requires unrestricted VRAM. Turn off capacity.allow_partial_offload or set execution.os_reserve_percent to 0",
+            ));
+        }
         if let Some(plan) = &self.capacity.plan {
             plan.validate_rows(&self.execution)
                 .map_err(SettingsError::Invalid)?;

@@ -190,6 +190,9 @@ pub struct ProbeConditions {
     /// Memory other processes used at the start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub others_bytes: Option<u64>,
+    /// Share of total unified memory withheld from the Mac engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_reserve_percent: Option<u8>,
     /// GPU `memory.free` with no Quip worker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_free_bytes: Option<u64>,

@@ -17,7 +17,7 @@ use quip_runtime::{
         alternative_candidate_id, grouped, plan::memory_mode_costs, read_candidate, read_report,
         utc_date,
     },
-    engine::omlx::maximum_instances,
+    engine::omlx::maximum_instances_with_reserve,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
@@ -187,7 +187,9 @@ impl Source for SettingsSource {
             Err(error) => return Err(error.to_string()),
         };
         let max_instances = match &original.execution {
-            ExecutionSettings::ManagedOmlx(_) => maximum_instances().ok(),
+            ExecutionSettings::ManagedOmlx(mac) => {
+                maximum_instances_with_reserve(mac.os_reserve_percent).ok()
+            }
             ExecutionSettings::ManagedLlamaCpp(_) => Some(1),
             ExecutionSettings::ExternalQwen(_) | ExecutionSettings::JournalOnly => None,
         };
@@ -196,14 +198,17 @@ impl Source for SettingsSource {
         let target = CapacityTarget::for_installation(&original, paths);
         let hardware_probe = hardware_probe(&original, paths, target.as_ref());
         let mut draft = draft(&original);
-        // Automatic shows the count it runs: the matching measurement's, until
-        // a probe measures the recommended one.
+        // Show the measured count or, before a matching measurement, the
+        // lazy copies that fit the automatic or pinned window.
         if let Some(managed) = &mut draft.managed_omlx
+            && matches!(original.execution, ExecutionSettings::ManagedOmlx(_))
             && managed.automatic
             && draft.fixed_rows.is_none()
             && let Some(count) = instance_report
                 .as_ref()
-                .and_then(|report| std::num::NonZeroU32::new(report.measured))
+                .map(|report| report.measured)
+                .or_else(|| target.as_ref().map(|target| target.profile.instances))
+                .and_then(std::num::NonZeroU32::new)
         {
             managed.instances = count;
         }
@@ -454,6 +459,7 @@ fn draft(settings: &Settings) -> Draft {
             Some(ManagedOmlxDraft {
                 instances: managed.instance_count(),
                 automatic: managed.instances.is_none(),
+                os_reserve_percent: managed.os_reserve_percent,
                 idle_timeout_seconds: managed.idle_timeout_seconds,
                 memory: memory_mode(managed.qwen4_ple_ssd_offload),
             }),
@@ -463,6 +469,7 @@ fn draft(settings: &Settings) -> Draft {
             Some(ManagedOmlxDraft {
                 instances: std::num::NonZeroU32::MIN,
                 automatic: true,
+                os_reserve_percent: managed.os_reserve_percent,
                 idle_timeout_seconds: managed.idle_timeout_seconds,
                 memory: MemoryMode::SsdPle,
             }),
@@ -528,6 +535,28 @@ impl Session for EditSession {
         gpus::inventory(self.paths.clone(), self.baseline().1)
     }
 
+    fn gpus_for_draft(&self, draft: &Draft) -> Option<quip_tui::settings::GpuFuture> {
+        gpus::inventory(self.paths.clone(), self.candidate(draft).ok()?)
+    }
+
+    fn mac_capacity(&self, draft: &Draft) -> Option<quip_tui::settings::MacCapacity> {
+        let settings = self.candidate(draft).ok()?;
+        let target = CapacityTarget::for_installation(&settings, &self.paths)?;
+        let mac = draft.managed_omlx?;
+        let maximum = maximum_instances_with_reserve(mac.os_reserve_percent).ok()?;
+        let report = instance_report(&settings, &self.paths, Some(maximum));
+        let copies = report
+            .as_ref()
+            .map_or(target.profile.instances, |value| value.measured);
+        Some(quip_tui::settings::MacCapacity {
+            maximum,
+            automatic: std::num::NonZeroU32::new(copies)?,
+            report,
+            memory: memory_choices(&settings, &self.paths),
+            hardware_probe: hardware_probe(&settings, &self.paths, Some(&target)),
+        })
+    }
+
     fn validate(&self, draft: &Draft) -> Result<(), String> {
         self.candidate(draft).map(|_| ())
     }
@@ -588,10 +617,13 @@ impl EditSession {
             .as_ref()
             .map(|draft| self.candidate(draft))
             .transpose()?;
-        if let Some(desired) = &settings
-            && desired.capacity.gpus != self.baseline().1.capacity.gpus
-        {
-            gpus::validate(&self.paths, desired).await?;
+        if let Some(desired) = &settings {
+            let (_, saved) = self.baseline();
+            if desired.capacity.gpus != saved.capacity.gpus
+                || (gpus::supported(desired) && desired.effective_gpus() != saved.effective_gpus())
+            {
+                gpus::validate(&self.paths, desired).await?;
+            }
         }
         self.save_candidate(settings, &control, |session, settings, control| {
             Box::pin(session.save_rest(settings, control))
@@ -807,19 +839,24 @@ impl EditSession {
                 external.model.clone_from(alias);
             }
             (ExecutionSettings::ManagedOmlx(managed), Some(model), Some(preferences)) => {
-                if preferences.automatic {
-                    managed.instances = None;
-                } else if managed.instances != Some(preferences.instances) {
+                let reserve = preferences.os_reserve_percent;
+                let proposed = (!preferences.automatic).then_some(preferences.instances);
+                if reserve != managed.os_reserve_percent {
+                    crate::settings_cli::check_mac_reserve(reserve, proposed)?;
+                } else if proposed != managed.instances
+                    && let Some(count) = proposed
+                {
                     let limit = self
                         .max_instances
                         .ok_or("Could not determine the RAM limit for separate model instances.")?;
-                    if preferences.instances.get() > limit {
+                    if count.get() > limit {
                         return Err(format!(
                             "This Mac supports at most {limit} separate model instances."
                         ));
                     }
-                    managed.instances = Some(preferences.instances);
                 }
+                managed.instances = proposed;
+                managed.os_reserve_percent = reserve;
                 managed.model.clone_from(model);
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
                 match preferences.memory {
@@ -830,8 +867,9 @@ impl EditSession {
             }
             (ExecutionSettings::ManagedLlamaCpp(managed), Some(model), Some(preferences)) => {
                 if preferences.instances.get() != 1 {
-                    return Err("The Linux CUDA candidate supports one model instance.".into());
+                    return Err("Linux chooses model copies automatically. Remove the manual instance count.".into());
                 }
+                managed.os_reserve_percent = preferences.os_reserve_percent;
                 managed.model.clone_from(model);
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
             }
@@ -2795,6 +2833,7 @@ url = "https://example.invalid/mcp"
             managed_omlx: Some(ManagedOmlxDraft {
                 instances: NonZeroU32::new(3).unwrap(),
                 automatic: false,
+                os_reserve_percent: 25,
                 idle_timeout_seconds: 60,
                 memory: MemoryMode::Resident,
             }),
@@ -2825,6 +2864,19 @@ url = "https://example.invalid/mcp"
             panic!("expected managed oMLX");
         };
         assert_eq!(saved.instances, None);
+        draft.managed_omlx.as_mut().unwrap().os_reserve_percent = 20;
+        let candidate = session.candidate(&draft).unwrap();
+        let ExecutionSettings::ManagedOmlx(mac) = &candidate.execution else {
+            panic!("expected managed oMLX");
+        };
+        assert_eq!(mac.os_reserve_percent, 20);
+        assert_eq!(
+            super::draft(&candidate)
+                .managed_omlx
+                .unwrap()
+                .os_reserve_percent,
+            20
+        );
     }
 
     #[tokio::test]
@@ -2878,13 +2930,15 @@ url = "https://example.invalid/mcp"
         assert_eq!(opened.max_instances, Some(1));
         let mut draft = opened.draft;
         let fields = draft.managed_omlx.as_mut().unwrap();
+        assert_eq!(fields.os_reserve_percent, 0);
+        fields.os_reserve_percent = 15;
         fields.instances = NonZeroU32::new(2).unwrap();
         assert!(
             opened
                 .session
                 .validate(&draft)
                 .unwrap_err()
-                .contains("one model instance")
+                .contains("automatically")
         );
         draft.managed_omlx.as_mut().unwrap().instances = NonZeroU32::MIN;
         draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 15;
@@ -2896,6 +2950,7 @@ url = "https://example.invalid/mcp"
             ExecutionSettings::ManagedLlamaCpp(quip_runtime::settings::ManagedLlamaSettings {
                 model: "qwen4-standard".into(),
                 idle_timeout_seconds: 15,
+                os_reserve_percent: 15,
                 ..managed
             })
         );
@@ -3960,6 +4015,7 @@ enabled = true
             managed_omlx: Some(ManagedOmlxDraft {
                 instances: NonZeroU32::MIN,
                 automatic: false,
+                os_reserve_percent: 25,
                 idle_timeout_seconds: 900,
                 memory: MemoryMode::SsdPle,
             }),

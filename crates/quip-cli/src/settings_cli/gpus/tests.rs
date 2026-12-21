@@ -74,6 +74,26 @@ fn prepared(value: &str, gpus: impl FnOnce() -> HostGpus) -> Result<Prepared, St
     prepare(&llama(), Some(value), gpus)
 }
 
+#[test]
+fn the_memory_reserve_caps_the_engine_without_overwriting_the_saved_limits() {
+    let mut settings = llama();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.os_reserve_percent = 20;
+    let prepared = prepare(&settings, Some("0:60%,1:100%"), two).unwrap();
+    assert_eq!(
+        prepared.value,
+        Some(format!(r#"{{ "{E97}" = 60, "{F3A}" = 100 }}"#))
+    );
+    let engine = prepared.engine.unwrap();
+    let GpuFacts::Known(set) = engine.gpus else {
+        unreachable!()
+    };
+    let limits = set.limits.unwrap();
+    assert_eq!((limits.percent(E97), limits.percent(F3A)), (60, 80));
+}
+
 fn unread() -> HostGpus {
     panic!("the GPUs must not be read")
 }

@@ -106,7 +106,7 @@ impl From<crate::RuntimeError> for SingleFailure {
     }
 }
 
-async fn unoccupied(inventory: Arc<dyn GpuInventory>) -> Option<Vec<GpuFreeMemory>> {
+pub(super) async fn unoccupied(inventory: Arc<dyn GpuInventory>) -> Option<Vec<GpuFreeMemory>> {
     tokio::task::spawn_blocking(move || {
         if inventory.available_ram_kib()? < llama::MINIMUM_POOL_RAM_KIB {
             return None;
@@ -401,9 +401,7 @@ impl ManagedLlamaPlan {
         let original = single.choice.clone();
         let card = single.card.clone();
         engine.guard_loads(Arc::new(move || {
-            let current = reader.read();
-            current.percent(&card) >= original.percent(&card)
-                && !reader.reserve_tightened(std::slice::from_ref(&card), &original, &current)
+            reader.permits_placement(std::slice::from_ref(&card), &original)
         }));
         actual.limit = Some(ROOT_WINDOW);
         actual.profile = single

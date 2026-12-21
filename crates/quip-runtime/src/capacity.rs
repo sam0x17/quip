@@ -510,7 +510,16 @@ impl CapacityTarget {
 
     pub(crate) fn omlx(managed: &ManagedOmlxSettings, host: &HostFacts) -> Option<Self> {
         // Hosts whose memory Quip cannot read run at most one instance.
-        let maximum = crate::engine::omlx::maximum_instances().unwrap_or(1).max(1);
+        let maximum = host
+            .mac()
+            .and_then(|mac| mac.memory_bytes)
+            .map_or(1, |bytes| {
+                crate::engine::omlx::maximum_instances_for_reserve(
+                    bytes,
+                    managed.os_reserve_percent,
+                )
+                .max(1)
+            });
         Self::omlx_with_maximum(managed, maximum, host)
     }
 
@@ -529,13 +538,17 @@ impl CapacityTarget {
         let automatic = managed.context_tokens.is_none();
         let offload =
             managed.qwen4_ple_ssd_offload && entry.family == quip_models::catalog::QWEN4_FAMILY;
+        // Keep the saved pin in settings. Launch, probe and receipt identity
+        // all use the same attainable count after an upgrade or migration.
+        let pinned = managed.instances.map(|count| count.get().min(maximum));
         // Leave headroom until the probe measures this model on this Mac.
         let memory = host.mac().and_then(|mac| mac.memory_bytes);
         let fallback = if automatic {
             plan::mac_default(
                 entry.id,
                 memory,
-                managed.instance_count().get(),
+                managed.os_reserve_percent,
+                pinned.unwrap_or(1),
                 offload,
                 configured,
             )
@@ -544,7 +557,8 @@ impl CapacityTarget {
             let fit = plan::mac_fit(
                 entry.id,
                 memory,
-                managed.instance_count().get(),
+                managed.os_reserve_percent,
+                pinned.unwrap_or(1),
                 offload,
                 model_limit,
             );
@@ -552,6 +566,32 @@ impl CapacityTarget {
         } else {
             configured
         };
+        // Aliases are lazy. Offer every copy that fits the chosen window
+        // without shortening it, and load each only on concurrent demand.
+        let instances = match (pinned, memory) {
+            (Some(count), _) => count,
+            (None, Some(bytes)) => (2..=maximum.min(16))
+                .rev()
+                .find(|&count| {
+                    plan::mac_fit(
+                        entry.id,
+                        bytes,
+                        managed.os_reserve_percent,
+                        count,
+                        offload,
+                        model_limit,
+                    )
+                    .is_some_and(|tokens| tokens >= fallback)
+                })
+                .unwrap_or(1),
+            (None, None) => 1,
+        };
+        // The host fingerprint includes total RAM. Changing the percentage
+        // changes the guard ceiling, so prior receipts cannot raise it.
+        let preset = digest(&[
+            &crate::engine::omlx::capacity_preset_digest(entry),
+            &managed.os_reserve_percent.to_string(),
+        ]);
         Some(Self {
             profile: CapacityProfile {
                 host: fingerprint(&host.fingerprint_facts()),
@@ -560,19 +600,19 @@ impl CapacityTarget {
                     "{} {} preset:{}",
                     crate::engine::omlx::OMLX_VERSION,
                     &environment[..environment.len().min(16)],
-                    short_digest(&crate::engine::omlx::capacity_preset_digest(entry)),
+                    short_digest(&preset),
                 ),
                 model: entry.id.into(),
                 weights: format!("{}@{}", artifact.repository, artifact.revision),
-                instances: managed.instance_count().get(),
+                instances,
                 ple_ssd_offload: offload,
             },
             configured,
             model_limit: Some(model_limit),
             automatic,
             fallback,
-            instances: match managed.instances {
-                Some(count) => InstancePolicy::Pinned(count.get()),
+            instances: match pinned {
+                Some(count) => InstancePolicy::Pinned(count),
                 None => InstancePolicy::Automatic { max: maximum },
             },
             allow_partial_offload: false,
@@ -861,7 +901,7 @@ impl CapacityTarget {
         floor: Option<SubsetFloor>,
     ) -> ContextCapacity {
         let (_, token) = host::inventory::split_gpu_token(&self.profile.backend_revision);
-        ContextCapacity::build(
+        let mut capacity = ContextCapacity::build(
             Limits {
                 configured: self.configured,
                 model_limit: self.model_limit,
@@ -873,7 +913,14 @@ impl CapacityTarget {
                 floor,
             },
             lookup,
-        )
+        );
+        if self.profile.backend == "omlx"
+            && capacity.measured.is_none()
+            && let InstancePolicy::Automatic { max } = self.instances
+        {
+            capacity.instances = self.profile.instances.clamp(1, max.max(1));
+        }
+        capacity
     }
 
     /// The receipt lookup and the limits a launch of this target resolves

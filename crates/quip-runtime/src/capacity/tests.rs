@@ -845,7 +845,9 @@ fn an_external_endpoint_keeps_its_configured_limit_and_slot_count() {
 #[test]
 fn an_automatic_instance_match_adopts_the_receipts_count_and_a_pin_requires_equality() {
     let (_root, state) = state();
-    let automatic = omlx_target(None, None, 2);
+    // Keep this exact-receipt comparison independent of the test Mac's memory.
+    let mut automatic = omlx_target(None, None, 2);
+    automatic.profile.instances = 1;
     assert_eq!(automatic.instances, InstancePolicy::Automatic { max: 2 });
     assert_eq!(automatic.profile.instances, 1);
     let measured_with = |count| {
@@ -1169,7 +1171,7 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
         CapacityTarget::omlx_with_maximum(&pair, 2, &mac(Some(128)))
             .unwrap()
             .fallback,
-        262_144
+        131_072
     );
     let llama = llama_target(None);
     assert_eq!(llama.fallback, 131_072);

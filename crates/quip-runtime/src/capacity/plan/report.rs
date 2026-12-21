@@ -4,7 +4,8 @@
 use super::{
     DeviceFree, FallbackHost, GpuHolding, InstanceCost, MacInstanceInputs, PIPELINE_MODE,
     PipelineMode, ProjectorPlacement, QuantizationInputs, conservative_fallback, instance_context,
-    mib_floor, plan_linux_instances, plan_mac_instances,
+    instances::plan_mac_with_reserve,
+    mib_floor, plan_linux_instances,
     quantization::plan_for_tier,
     vram::{OverheadEstimate, available_vram, free_for_limit},
 };
@@ -21,7 +22,7 @@ use crate::{
         utc_date,
         validations::{self, Earlier},
     },
-    engine::omlx::maximum_instances_for_memory,
+    engine::omlx::maximum_instances_for_reserve,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
         Settings,
@@ -1016,7 +1017,8 @@ fn limit(predicted: u64, pin: Option<u64>, model_limit: u64, predicted_by: &str)
 fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option<ProbePlan> {
     let entry = catalog_entry(&managed.model)?;
     let memory = context.facts.mac().and_then(|mac| mac.memory_bytes);
-    let maximum = maximum_instances_for_memory(memory.unwrap_or(0)).max(1);
+    let maximum =
+        maximum_instances_for_reserve(memory.unwrap_or(0), managed.os_reserve_percent).max(1);
     // The plan shows `context.facts`, so the receipt lookup and the
     // staleness diff use them instead of a second detection.
     let target = CapacityTarget::omlx_with_maximum(managed, maximum, context.facts)?;
@@ -1037,13 +1039,17 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         memory.unwrap_or(0),
         report.as_ref(),
     );
-    let instances = plan_mac_instances(&MacInstanceInputs {
-        memory_bytes: memory.unwrap_or(0),
-        cost,
-        model_limit,
-        pinned: managed.instances.map(|count| count.get()),
-    });
     let pin = managed.context_tokens.map(u64::from);
+    let instances = plan_mac_with_reserve(
+        &MacInstanceInputs {
+            memory_bytes: memory.unwrap_or(0),
+            cost,
+            model_limit,
+            pinned: managed.instances.map(|count| count.get()),
+        },
+        managed.os_reserve_percent,
+        pin,
+    );
     let mut prediction = empty_prediction();
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;
@@ -1067,12 +1073,10 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             }
             prediction.context_tokens = Some(tokens);
             prediction.limited_by = Some(limited_by);
-            prediction.reasons.push(
-                "The plan's memory budget keeps only the 16 GiB OS reserve and a 5% margin. \
-                 The probe also keeps 12% of memory free beside what other applications use \
-                 when it starts, so its measured ceiling is lower on a busy desktop."
-                    .into(),
-            );
+            prediction.reasons.push(format!(
+                "The plan reserves {}% of unified memory for macOS. The probe also keeps 12% of memory free beside what other applications use when it starts.",
+                managed.os_reserve_percent,
+            ));
         }
         None if instances.instances == 0 => {
             prediction.error = Some("no instance of the model fits this Mac's memory".into());
@@ -1120,7 +1124,8 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             planned: super::mac_default(
                 entry.id,
                 memory,
-                managed.instance_count().get(),
+                managed.os_reserve_percent,
+                managed.instance_count().get().min(maximum),
                 target.profile.ple_ssd_offload,
                 u64::from(entry.mac_profile.context_tokens),
             ),
@@ -1163,7 +1168,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         context.facts,
         context.gpus,
         context.options,
-        &context.settings.capacity.gpus,
+        &context.settings.effective_gpus(),
     );
     if let Some(reading) = &detected {
         reading.cache(context.state_dir, context.facts);
@@ -1172,7 +1177,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         .as_ref()
         .map_or(GpuFacts::Unknown, DetectedGpus::receipt_facts);
     let pinned_gpus = (context.facts.os == "linux")
-        .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
+        .then(|| PlanGpus::of(&context.settings.effective_gpus(), detected.as_ref()));
     let for_profile = |profile: &ManagedLlamaSettings| {
         CapacityTarget::llama_preview(
             profile,
@@ -1512,7 +1517,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     {
         eligibility_view.gpus = listed_gpus(
             selection,
-            &context.settings.capacity.gpus,
+            &context.settings.effective_gpus(),
             &holdings,
             &free_of,
         );

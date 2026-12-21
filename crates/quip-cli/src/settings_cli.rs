@@ -38,6 +38,10 @@ pub enum SettingsAction {
     Update(Update),
     /// Set one setting by its dotted path, such as `ui.tui_mode regular`,
     /// `capacity.gpus 0,1`, `capacity.gpus 0:75%,1:100%` or `capacity.gpus all`.
+    ///
+    /// `execution.os_reserve_percent 30` leaves 30% of unified memory on macOS
+    /// or 30% of each selected GPU’s VRAM on Linux for the OS and other apps.
+    /// Enter 0 to 99, or use --unset for the default (macOS 25%, Linux 0%).
     Set(SetSetting),
     /// Report whether the running daemon has applied the saved settings.
     Apply,
@@ -101,6 +105,9 @@ fn check_set(settings: &Settings, path: &str, value: Option<&str>) -> Result<()>
                 .into());
             }
         }
+        "execution.os_reserve_percent" if settings.execution.managed_model().is_none() => {
+            return Err(format!("{path} applies only to a managed model").into());
+        }
         "execution.qwen4_ple_ssd_offload" => {
             boolean(path, value)?;
             match &settings.execution {
@@ -116,6 +123,49 @@ fn check_set(settings: &Settings, path: &str, value: Option<&str>) -> Result<()>
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Reject a reserve that would make the next daemon launch impossible.
+/// A settings file for another platform still has its static validation.
+pub(crate) fn check_mac_reserve(
+    percent: u8,
+    instances: Option<std::num::NonZeroU32>,
+) -> std::result::Result<(), String> {
+    if let Some(bytes) = HostFacts::detect().mac().and_then(|mac| mac.memory_bytes) {
+        check_mac_limit(
+            bytes,
+            percent,
+            instances.map_or(1, std::num::NonZeroU32::get),
+        )?;
+    }
+    Ok(())
+}
+
+fn check_mac_limit(bytes: u64, percent: u8, copies: u32) -> std::result::Result<(), String> {
+    use quip_runtime::engine::omlx::maximum_instances_for_reserve;
+    let limit = maximum_instances_for_reserve(bytes, percent);
+    // A machine too small at *any* reserve can't run managed oMLX locally.
+    if copies > limit && maximum_instances_for_reserve(bytes, 0) > 0 {
+        if limit == 0 {
+            return Err(format!(
+                "Reserving {percent}% leaves too little RAM for one model. Choose a lower percentage."
+            ));
+        }
+        return Err(format!(
+            "Reserving {percent}% leaves room for at most {limit} model copies. Lower the instance count or the reserve."
+        ));
+    }
+    Ok(())
+}
+
+fn check_reserve_change(before: &Settings, after: &Settings) -> Result<()> {
+    use quip_runtime::ExecutionSettings::ManagedOmlx;
+    if let (ManagedOmlx(old), ManagedOmlx(new)) = (&before.execution, &after.execution)
+        && (old.os_reserve_percent != new.os_reserve_percent || old.instances != new.instances)
+    {
+        check_mac_reserve(new.os_reserve_percent, new.instances)?;
     }
     Ok(())
 }
@@ -179,6 +229,7 @@ fn update_document(
     document: &str,
 ) -> Result<SettingsSnapshot> {
     let after = Settings::from_toml(document)?;
+    check_reserve_change(before, &after)?;
     let _guard = check_default_model(&paths.config, before, &after, model_host)?;
     Ok(store.update_document(expected, document)?)
 }
@@ -352,6 +403,13 @@ async fn run_with(
                     } else {
                         None
                     };
+                if quip_runtime::settings::apply::same_path(
+                    &options.path,
+                    "execution.os_reserve_percent",
+                ) {
+                    let after = current.preview_set(&options.path, value)?;
+                    check_reserve_change(&current.settings, &after)?;
+                }
                 store.set(&expected, &options.path, value)?
             };
             let mut receipt = receipt_json(&paths, &current.settings, &updated).await?;
@@ -705,6 +763,89 @@ mod tests {
             .write_all(script.as_bytes())
             .unwrap();
         assert!(writer.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_changed_reserve_must_leave_space_for_the_pinned_copy_count() {
+        assert!(check_mac_limit(256 << 30, 25, 3).is_ok());
+        assert!(
+            check_mac_limit(256 << 30, 26, 3)
+                .unwrap_err()
+                .contains("at most 2")
+        );
+        assert!(
+            check_mac_limit(96 << 30, 50, 1)
+                .unwrap_err()
+                .contains("one model")
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_os_reserve_is_optional_and_zero_restores_the_default() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store
+            .initialize(Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedLlamaCpp(Default::default()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let set = |value: &str| {
+            SettingsAction::Set(SetSetting {
+                path: "execution.os_reserve_percent".into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            })
+        };
+        run(paths.clone(), set("17")).await.unwrap();
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .toml
+                .contains("os_reserve_percent = 17")
+        );
+        run(paths, set("0")).await.unwrap();
+        assert!(!store.load().unwrap().toml.contains("os_reserve_percent"));
+    }
+
+    #[tokio::test]
+    async fn macos_reserve_defaults_to_a_quarter_and_resets_without_writing_a_new_key() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let path = "execution.os_reserve_percent";
+        let managed = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        let original = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedOmlx(managed),
+            ..Settings::default()
+        };
+        let initial = store.initialize(original).unwrap();
+        let set = |value: Option<&str>| {
+            SettingsAction::Set(SetSetting {
+                path: path.into(),
+                value: value.map(str::to_owned),
+                unset: value.is_none(),
+                expected: Expected::default(),
+            })
+        };
+        run(paths.clone(), set(Some("20"))).await.unwrap();
+        let saved = store.load().unwrap();
+        assert!(saved.toml.contains("os_reserve_percent = 20"));
+        let diff = changes(&initial.settings, &saved.settings).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].path, path);
+        assert_eq!(diff[0].class, ApplyClass::DaemonStart);
+        run(paths.clone(), set(Some("100"))).await.unwrap_err();
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+        run(paths, set(None)).await.unwrap();
+        let reset = store.load().unwrap();
+        assert!(!reset.toml.contains("os_reserve_percent"));
+        let quip_runtime::ExecutionSettings::ManagedOmlx(mac) = reset.settings.execution else {
+            panic!("managed oMLX");
+        };
+        assert_eq!(mac.os_reserve_percent, 25);
+        assert!(check_set(&Settings::default(), path, Some("20")).is_err());
     }
 
     /// `quip settings set execution.qwen4_ple_ssd_offload` is the CLI

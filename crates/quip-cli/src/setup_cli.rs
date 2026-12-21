@@ -201,7 +201,7 @@ pub(crate) async fn preflight(paths: &RuntimePaths, args: &SetupArgs) -> Result<
             .model_storage
             .destination(&paths.config, model.id)?;
         let (config, state) = (paths.config.clone(), paths.state.clone());
-        let choice = settings.capacity.gpus.clone();
+        let choice = settings.effective_gpus();
         let plan = tokio::task::spawn_blocking(move || {
             let tier = quip_runtime::engine::llama_weights::verified_weights(
                 &config,
@@ -1012,10 +1012,20 @@ fn validate_instances(
     if let Some(instances) = instances {
         if cfg!(target_os = "linux") {
             if instances.get() > 1 {
-                return Err("the RTX 4090 candidate supports one model instance".into());
+                return Err("Linux chooses model copies automatically. Remove the saved oMLX instance count before importing".into());
             }
-        } else if instances.get() > quip_runtime::engine::omlx::maximum_instances()? {
-            return Err("the saved oMLX instance count exceeds this Mac's memory budget".into());
+        } else {
+            let reserve = match execution {
+                ExecutionSettings::ManagedOmlx(mac) => mac.os_reserve_percent,
+                _ => quip_runtime::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT,
+            };
+            if instances.get()
+                > quip_runtime::engine::omlx::maximum_instances_with_reserve(reserve)?
+            {
+                return Err(
+                    "the saved oMLX instance count exceeds this Mac's memory budget".into(),
+                );
+            }
         }
     }
     Ok(())

@@ -707,6 +707,9 @@ enum Profile {
     /// Reusable while the primary is serving a single small request.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     SingleCard,
+    /// Independent routers sharing the ordinary catalog and the request queue.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Copies,
     /// Closed to new assignments. Restore the ordinary catalog on drain.
     Draining,
 }
@@ -724,6 +727,7 @@ struct Generation {
 struct GenerationActivity {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     peers: Option<super::linux_managed::single::PeerCheck>,
+    available: Arc<tokio::sync::Notify>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     small: Arc<()>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -732,6 +736,16 @@ struct GenerationActivity {
     // Unlike revocation, retirement only redirects unsent work.
     retiring: Cancellation,
     runs: Mutex<RouteActivity>,
+}
+
+// Dropped after the slot assignment. Wake the head of the ordinary
+// FIFO even on cancellation before the backend permit was acquired.
+struct CopyRelease(Arc<tokio::sync::Notify>);
+
+impl Drop for CopyRelease {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1682,6 +1696,30 @@ impl EngineRoutes {
                     }
                     self.check_single_demand(model, requested, competing);
                 }
+                let capacity_wait = {
+                    let active = self.current.lock().expect("engine routes mutex");
+                    active
+                        .as_ref()
+                        .filter(|g| g.profile != Profile::Draining)
+                        .and_then(|g| {
+                            // Subscribe before reading the counts. A release on a
+                            // different thread can race this routing decision.
+                            let wake = g.activity.available.clone().notified_owned();
+                            g.inference.copies_full(model).then_some(wake)
+                        })
+                };
+                if let Some(available) = capacity_wait {
+                    // Keep the FIFO ticket, but let a model switch or
+                    // shutdown proceed while all copies are busy.
+                    drop(transition);
+                    name_route_wait(TurnWait::Queued { ahead: 0 });
+                    tokio::select! {
+                        () = queued.revoked.cancelled() => return None.into(),
+                        result = generations.changed() => if result.is_err() { return None.into() },
+                        () = available => {}
+                    }
+                    continue;
+                }
                 if !self.temporary_window() && !self.retiring_fixed() {
                     break transition;
                 }
@@ -1848,6 +1886,8 @@ impl EngineRoutes {
             .min();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let small = self.accepts_single(model, requested);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let ordinary_window = self.capacity().of(model).1.effective(requested);
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
@@ -1870,6 +1910,17 @@ impl EngineRoutes {
         if promised.is_some_and(|window| window > limit) {
             return None;
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let requested = if generation.profile == Profile::Copies {
+            // A smaller Auto window keeps its original size even on a
+            // worker staged for a larger explicit choice.
+            if ordinary_window > limit {
+                return None;
+            }
+            Some(ordinary_window)
+        } else {
+            requested
+        };
         let window = choices.effective(requested).min(limit);
         let route = select(generation, window)?;
         // Publish the handoff under the same lock used by request_snapshot.
@@ -1949,6 +2000,7 @@ impl EngineRoutes {
                 // Only a live small assignment can justify recalling a blocked split.
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 small.then(|| generation.activity.small.clone()),
+                CopyRelease(generation.activity.available.clone()),
             )),
             notices: Vec::new(),
         })
@@ -1973,7 +2025,7 @@ pub(crate) struct EngineController {
 enum Relaunch {
     Saved,
     Probe {
-        devices: Option<super::linux_managed::LaunchedGpus>,
+        devices: Option<Box<super::linux_managed::LaunchedGpus>>,
         models: Option<Vec<String>>,
     },
 }
@@ -2571,7 +2623,7 @@ impl Managed {
             _ => (None, None),
         };
         let (config, process) = self
-            .launch_selected_inventory(paths, models.as_deref(), devices.as_ref())
+            .launch_selected_inventory(paths, models.as_deref(), devices.as_deref())
             .await?;
         self.process = Some(process);
         if let Err(error) = self.record_intent(false) {
@@ -3034,7 +3086,7 @@ mod tests {
             /// A Mac with room for three instances whose instance count is
             /// `instances`, or automatic.
             fn new(instances: Option<u32>) -> (Self, EnginePlan) {
-                Self::on_host(instances, Arc::new(HostFacts::detect))
+                Self::on_host(instances, Arc::new(|| m5_max(0)))
             }
 
             /// [`Self::new`] on a Mac whose facts `host` reads.
@@ -3276,7 +3328,10 @@ mod tests {
             assert_eq!(error.code, ErrorCode::Internal);
             assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
             assert!(controller.has_process() && routes.is_available());
-            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
             assert_eq!(
                 read_engine_intent(&paths.state).unwrap(),
                 EngineIntent::Unrecorded
@@ -3309,7 +3364,7 @@ mod tests {
             let (fixture, plan) = Fixture::new(None);
             let paths = &fixture.paths;
 
-            // Without a receipt, one instance at the conservative fallback.
+            // Without a receipt, two aliases fit the conservative 256K window.
             let ((mut controller, config), first) = fixture
                 .launch(async || {
                     EngineController::initialize(paths, Some(plan), None)
@@ -3319,18 +3374,21 @@ mod tests {
                 .await;
             let config = config.unwrap();
             let routes = config.engine_routes.clone().unwrap();
-            assert_eq!(config.capacity.instances, 1);
+            assert_eq!(config.capacity.instances, 2);
             assert!(fixture.fallback < MODEL_LIMIT);
             assert_eq!(
                 staged(&first),
                 (
-                    aliases(&["local-qwen4"]),
+                    aliases(&["local-qwen4", "local-qwen4-2"]),
                     [fixture.fallback].into(),
                     (fixture.fallback, output(fixture.fallback))
                 )
             );
             assert_eq!(routes.capacity().capacity.limit, fixture.fallback);
-            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
 
             // A measurement of two instances stages two aliases at its limit,
             // each with its own slot.
@@ -3595,7 +3653,7 @@ mod tests {
             assert!(matches!(end, SwapEnd::Swapped), "{end:?}");
             assert_eq!(
                 staged(&second).0,
-                aliases(&["local-qwen4", "local-qwen4-standard"])
+                aliases(&["local-qwen4", "local-qwen4-2", "local-qwen4-standard"])
             );
             assert_eq!(
                 waiting.await.unwrap().as_deref(),
@@ -3603,7 +3661,10 @@ mod tests {
             );
             assert_eq!(routes.swap_check(), SwapCheck::None);
             assert_eq!(listed(&routes), ["qwen4-abliterated", "qwen4-standard"]);
-            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
 
             // With nothing more installed, there is nothing to swap.
             controller.refresh_inventory(paths).await;
@@ -3823,9 +3884,12 @@ mod tests {
             let launched: Vec<_> = fixture.generations().difference(&before).cloned().collect();
             assert_eq!(launched.len(), 2);
             let newest = launched.iter().max().unwrap();
-            assert_eq!(staged(newest).0, aliases(&["local-qwen4"]));
+            assert_eq!(staged(newest).0, aliases(&["local-qwen4", "local-qwen4-2"]));
             assert_eq!(listed(&routes), ["qwen4-abliterated", "qwen4-standard"]);
-            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
             let Routing::Blocked(reason) = routes
                 .routing(SessionId::new(), None, false, "qwen4-standard", None)
                 .await
@@ -3850,7 +3914,7 @@ mod tests {
             assert!(matches!(end, SwapEnd::Swapped), "{end:?}");
             assert_eq!(
                 staged(&generation).0,
-                aliases(&["local-qwen4", "local-qwen4-standard"])
+                aliases(&["local-qwen4", "local-qwen4-2", "local-qwen4-standard"])
             );
             assert!(
                 routes
@@ -3899,7 +3963,7 @@ mod tests {
                 .await;
             assert_eq!(
                 staged(&generation).0,
-                aliases(&["local-qwen4", "local-qwen4-standard"])
+                aliases(&["local-qwen4", "local-qwen4-2", "local-qwen4-standard"])
             );
             assert_eq!(routes.swap_check(), SwapCheck::None);
             controller

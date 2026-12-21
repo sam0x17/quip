@@ -9,7 +9,7 @@
 
 use super::{
     GIB, INSTANCE_CONTEXT_FLOOR, InstanceCost, QWEN4_MAC_INSTANCE_ESTIMATE, instance_context,
-    mac_budget,
+    instances::mac_budget_with_reserve,
 };
 use crate::capacity::{CapacityProbeReport, ProbeAlternative, grouped};
 use quip_types::MemoryMode;
@@ -176,7 +176,11 @@ pub fn ssd_ple_suggestion(
             model.bytes_per_token
         });
     let instances = report.decision.instances;
-    let budget = memory_bytes.map(mac_budget);
+    let reserve = report
+        .conditions
+        .os_reserve_percent
+        .unwrap_or(crate::settings::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT);
+    let budget = memory_bytes.map(|bytes| mac_budget_with_reserve(bytes, reserve));
     let predicted = |count: u32| {
         budget.and_then(|budget| {
             instance_context(count, budget, offload.cost(bytes_per_token), model_limit)
@@ -219,7 +223,12 @@ pub fn ssd_ple_suggestion(
         ));
     }
     // Another instance that fits only with offload.
-    let next = instances + 1;
+    let next = instances.checked_add(1)?;
+    if memory_bytes.is_some_and(|bytes| {
+        next > crate::engine::omlx::maximum_instances_for_reserve(bytes, reserve)
+    }) {
+        return None;
+    }
     let resident_fits = report
         .alternatives
         .iter()
@@ -231,9 +240,10 @@ pub fn ssd_ple_suggestion(
         .iter()
         .filter(|alternative| alternative.ple_ssd_offload == Some(true))
         .find(|alternative| alternative.instances == Some(next))
-        .and_then(|alternative| alternative.available.then_some(alternative.context_tokens))
-        .flatten()
-        .or_else(|| predicted(next));
+        .map_or_else(
+            || predicted(next),
+            |alternative| alternative.context_tokens.filter(|_| alternative.available),
+        );
     if !resident_fits
         && let Some(tokens) = offload_next.filter(|tokens| *tokens >= INSTANCE_CONTEXT_FLOOR)
     {
@@ -342,6 +352,22 @@ mod tests {
         let [_, ssd] = memory_mode_costs(Some(&resident_only), Some(589_824));
         assert!(!ssd.measured && ssd.validated.is_none());
         assert_eq!(ssd.describe(), "36.9 GiB, ~10% slower (benchmark)");
+    }
+
+    #[test]
+    fn doctor_never_suggests_an_unavailable_or_over_budget_ssd_copy() {
+        let suggestion = |report: &CapacityProbeReport| {
+            ssd_ple_suggestion(report, 1_048_576, Some(160 * GIB), 1_048_576, false)
+        };
+        let mut measured = report(Vec::new());
+        measured.decision.context_tokens = 1_048_576;
+        // The footprint estimate fits two SSD copies in 120 GiB, but the
+        // engine requires 64 GiB per copy even with embeddings offloaded.
+        assert_eq!(suggestion(&measured), None);
+        measured.conditions.os_reserve_percent = Some(20);
+        assert!(suggestion(&measured).is_some());
+        measured.alternatives.push(offload(2, None, false));
+        assert_eq!(suggestion(&measured), None);
     }
 
     #[test]

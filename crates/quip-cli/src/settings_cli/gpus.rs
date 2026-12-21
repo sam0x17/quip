@@ -135,7 +135,10 @@ pub(crate) fn prepare(
             });
         }
     };
-    let choice = resolve_choice(&entries, |entry| resolve(entry, &inventory))?;
+    let saved = resolve_choice(&entries, |entry| resolve(entry, &inventory))?;
+    let mut desired = settings.clone();
+    desired.capacity.gpus = saved.clone();
+    let choice = desired.effective_gpus();
     let selection = LLAMA_GPU.select_all(
         &inventory.devices,
         inventory.details.as_deref(),
@@ -152,11 +155,12 @@ pub(crate) fn prepare(
         ));
     }
     if selection.used.is_empty() {
+        desired.capacity.gpus = GpuChoice::All;
         let usable = LLAMA_GPU.select_all(
             &inventory.devices,
             inventory.details.as_deref(),
             managed.gpu_options(),
-            &GpuChoice::All,
+            &desired.effective_gpus(),
         );
         let labels: Vec<String> = usable.used.iter().map(|gpu| gpu.label()).collect();
         return Err(if labels.is_empty() {
@@ -196,7 +200,7 @@ pub(crate) fn prepare(
         .iter()
         .map(|gpu| {
             let mut label = gpu.label();
-            if matches!(choice, GpuChoice::Budgets(_)) {
+            if matches!(choice, GpuChoice::Budgets(_) | GpuChoice::AllCapped(_)) {
                 label.push_str(&format!(" at {}% VRAM", choice.percent(&gpu.device.uuid)));
             }
             label
@@ -204,7 +208,7 @@ pub(crate) fn prepare(
         .collect();
     let engine = join(&labels, "and");
     Ok(Prepared {
-        value: Some(toml_value(&choice)),
+        value: Some(toml_value(&saved)),
         notes,
         engine: Some(EngineChoice {
             label: engine,
@@ -433,7 +437,7 @@ fn short_label(inventory: &DetectedGpus, uuid: &str) -> String {
 /// The identifiers are full, validated UUIDs before formatting TOML.
 fn toml_value(choice: &GpuChoice) -> String {
     match choice {
-        GpuChoice::All => "\"all\"".into(),
+        GpuChoice::All | GpuChoice::AllCapped(_) => "\"all\"".into(),
         GpuChoice::Listed(uuids) => {
             let quoted: Vec<_> = uuids.iter().map(|uuid| format!("\"{uuid}\"")).collect();
             format!("[{}]", quoted.join(", "))

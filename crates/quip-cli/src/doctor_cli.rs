@@ -153,7 +153,7 @@ pub(crate) async fn run(
         .map(|snapshot| {
             (
                 snapshot.settings.execution.gpu_options(),
-                snapshot.settings.capacity.gpus.clone(),
+                snapshot.settings.effective_gpus(),
             )
         })
         .unwrap_or_default();
@@ -1306,9 +1306,12 @@ fn check_backend(
                 Ok(_) => (
                     Status::Ok,
                     format!(
-                        "Managed oMLX preflight passed for {} ({} instances). Weights match the local verification receipt.",
+                        "Managed oMLX preflight passed for {} (model copies: {}, {}% reserved for macOS). Weights match the local verification receipt.",
                         managed.model,
-                        managed.instance_count()
+                        managed
+                            .instances
+                            .map_or_else(|| "automatic".into(), |count| count.to_string()),
+                        managed.os_reserve_percent
                     ),
                 ),
                 Err(SettingsError::ManagedOmlx(OmlxError::Io(error)))

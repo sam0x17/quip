@@ -28,7 +28,7 @@ use super::sample::{
 use crate::capacity::{
     ProbeGpuUsage, ProbeLinuxUsage, ProbeStep, ProbeStepOutcome, grouped,
     host::linux::ResidencyUnknown,
-    plan::{GPU_RESERVE_BYTES, mac_budget},
+    plan::{GPU_RESERVE_BYTES, instances::mac_budget_with_reserve},
 };
 use std::{fmt, time::Duration};
 
@@ -567,20 +567,31 @@ pub struct MacBudget {
     pub others_bytes: u64,
 }
 
-/// `B = min(total - 16 GiB - 5% of total, total × 88% - others_at_start)`,
-/// where `others_at_start = total × (100% - free level at start) -` the
-/// probe engine's footprint with no model loaded. The first term is the OS
-/// reserve and a margin; the second keeps 12% of memory free beside what
-/// was already in use when the probe started.
+/// The smaller of the default oMLX budget and the memory left after
+/// other applications and 12% free space.
 pub fn mac_probe_budget(
     total_bytes: u64,
     free_percent_at_start: u8,
     engine_unloaded_bytes: u64,
 ) -> MacBudget {
+    mac_probe_with_reserve(
+        total_bytes,
+        free_percent_at_start,
+        engine_unloaded_bytes,
+        crate::settings::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT,
+    )
+}
+
+pub(super) fn mac_probe_with_reserve(
+    total_bytes: u64,
+    free_percent_at_start: u8,
+    engine_unloaded_bytes: u64,
+    reserve: u8,
+) -> MacBudget {
     let used = share_of_memory(total_bytes, 100 - free_percent_at_start.min(100));
     let others_bytes = used.saturating_sub(engine_unloaded_bytes);
     MacBudget {
-        bytes: budget_from_others(total_bytes, others_bytes),
+        bytes: budget_from_others(total_bytes, others_bytes, reserve),
         others_bytes,
     }
 }
@@ -591,9 +602,9 @@ fn share_of_memory(total: u64, share: u8) -> u64 {
 
 /// Use the same reserve when checking a previous validation against its
 /// recorded starting conditions.
-pub(in crate::capacity) fn budget_from_others(total: u64, others: u64) -> u64 {
+pub(in crate::capacity) fn budget_from_others(total: u64, others: u64, reserve: u8) -> u64 {
     let keep_free = share_of_memory(total, 100 - MAC_ABORT_FREE_PERCENT).saturating_sub(others);
-    mac_budget(total).min(keep_free)
+    mac_budget_with_reserve(total, reserve).min(keep_free)
 }
 
 /// The Mac contract during a step.

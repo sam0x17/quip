@@ -1280,7 +1280,7 @@ fn a_cancelled_linux_load_that_keeps_reading_weights_stops_the_router_and_a_quie
 fn the_mac_budget_keeps_the_os_reserve_and_12_percent_beside_other_use() {
     let total = 128 * GIB;
     let engine = 600 * MIB;
-    let os_term = total - 16 * GIB - total / 20;
+    let os_term = 96 * GIB;
     // A busy desktop: 19% in use at the start, so the 12% reserve binds.
     let busy = mac_probe_budget(total, 81, engine);
     let used = total * 19 / 100;
@@ -1288,9 +1288,14 @@ fn the_mac_budget_keeps_the_os_reserve_and_12_percent_beside_other_use() {
     assert_eq!(busy.bytes, total * 88 / 100 - (used - engine));
     assert_eq!(busy.bytes, 95_462_023_496);
     assert!(busy.bytes < os_term);
-    // A quiet desktop: the OS reserve and the 5% margin bind.
+    // A quiet desktop keeps the configured share for macOS.
     let quiet = mac_probe_budget(total, 96, engine);
     assert_eq!(quiet.bytes, os_term);
+    assert_eq!(
+        mac_probe_with_reserve(total, 96, engine, 50).bytes,
+        64 * GIB
+    );
+    assert_eq!(mac_probe_with_reserve(total, 81, engine, 10), busy);
     // Other use above 88% leaves no budget, and an engine larger than the
     // memory in use leaves no others.
     assert_eq!(mac_probe_budget(total, 5, 0).bytes, 0);

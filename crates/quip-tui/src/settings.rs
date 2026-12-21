@@ -126,11 +126,22 @@ pub struct ManagedOmlxDraft {
     /// No count is saved: the matching measurement's count applies, and a
     /// full probe measures the count it recommends.
     pub automatic: bool,
+    /// Memory kept for the OS and other apps, as a whole percentage.
+    pub os_reserve_percent: u8,
     pub idle_timeout_seconds: u32,
     /// How every instance holds the model's per-layer embeddings. One
     /// mode for the engine today; the capacity status reports one per
     /// instance so a later plan can mix them.
     pub memory: MemoryMode,
+}
+
+/// Counts and measurements after editing the macOS RAM reserve.
+pub struct MacCapacity {
+    pub maximum: u32,
+    pub automatic: NonZeroU32,
+    pub report: Option<InstanceReport>,
+    pub memory: Option<MemoryChoices>,
+    pub hardware_probe: Option<String>,
 }
 
 /// The Model memory row's choices for managed oMLX, annotated from the
@@ -552,6 +563,16 @@ pub trait Session: Send + Sync {
     /// Begin the editor's inventory read against this exact saved
     /// revision. Opening the startup snapshot alone makes no request.
     fn gpus(&self) -> Option<GpuFuture> {
+        None
+    }
+
+    /// Replace GPU estimates when the editor changes the memory reserve.
+    fn gpus_for_draft(&self, _draft: &Draft) -> Option<GpuFuture> {
+        None
+    }
+
+    /// Recompute the count and applicable measurements under a new reserve.
+    fn mac_capacity(&self, _draft: &Draft) -> Option<MacCapacity> {
         None
     }
 

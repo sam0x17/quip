@@ -14,13 +14,18 @@ mod verified_model;
 pub(crate) mod tests;
 
 pub(crate) use config::validate_preferences;
-pub use config::{OmlxConfig, PreparedOmlx, maximum_instances_for_memory};
+pub use config::{
+    OmlxConfig, PreparedOmlx, maximum_instances_for_memory, maximum_instances_for_reserve,
+};
 pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::clean_cache;
 #[cfg(target_os = "macos")]
 pub use managed::exclude_existing_caches;
 pub(crate) use managed::{ChildLoad, ManagedInference, ManagedRoute, installed_models};
-pub use managed::{ManagedOmlxPlan, clean_offline_cache, has_cache, maximum_instances};
+pub use managed::{
+    ManagedOmlxPlan, clean_offline_cache, has_cache, maximum_instances,
+    maximum_instances_with_reserve,
+};
 pub use probe::{OmlxLoad, OmlxOracle};
 #[cfg(any(
     all(test, target_os = "macos", target_arch = "aarch64"),

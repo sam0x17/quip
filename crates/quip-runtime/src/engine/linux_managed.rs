@@ -60,6 +60,9 @@ const ENVIRONMENTS: &str = "llama-environments";
 pub(crate) struct GpuChoiceReader {
     store: Option<SettingsStore>,
     last: Mutex<(GpuChoice, bool)>,
+    // Allocation percentages are hot. The OS reserve belongs to the
+    // daemon's settings generation, like the macOS engine budget.
+    reserve: u8,
     inventory: Mutex<Option<Arc<DetectedGpus>>>,
 }
 
@@ -70,8 +73,19 @@ impl GpuChoiceReader {
         Self {
             store,
             last: Mutex::new((initial, false)),
+            reserve: 0,
             inventory: Mutex::default(),
         }
+    }
+
+    // A switch between "all" and an equivalent list need not restart
+    // the generation. Compare the actual devices before loading weights.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    fn permits_placement(&self, used: &[String], original: &GpuChoice) -> bool {
+        let current = self.read();
+        used.iter()
+            .all(|id| current.percent(id) >= original.percent(id))
+            && !self.reserve_tightened(used, original, &current)
     }
 
     // A save can precede the watcher. Re-evaluate just this candidate
@@ -112,7 +126,12 @@ impl GpuChoiceReader {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(store) = &self.store {
             match store.load_cached() {
-                Ok(snapshot) => *last = (snapshot.settings.capacity.gpus.clone(), false),
+                Ok(snapshot) => {
+                    *last = (
+                        snapshot.settings.capacity.gpus.with_reserve(self.reserve),
+                        false,
+                    )
+                }
                 Err(SettingsError::Missing) => {}
                 Err(_) if last.1 => {}
                 Err(error) => {
@@ -204,6 +223,8 @@ pub(super) struct LaunchedGpus {
     pub reviewed: Option<Arc<crate::capacity::elastic::pair_check::Reviewed>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     recovery: Option<Box<Recovery>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    copy_cost: Option<Arc<crate::capacity::plan::vram::VramModel>>,
     /// Set only on an actual launch. A candidate has no measured limits yet.
     pub limit: Option<u64>,
     /// The host and inventory used by this generation. A pending GPU
@@ -231,6 +252,8 @@ impl LaunchedGpus {
             reviewed: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             recovery: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            copy_cost: None,
             limit: None,
             snapshot: None,
         }
@@ -282,6 +305,8 @@ impl LaunchedGpus {
 }
 
 mod budgets;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod copies;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod paired;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -354,6 +379,8 @@ pub struct ManagedLlamaPlan {
     // Only the isolated fake-router tests can supply a trusted replay.
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     reviewed_pair: Option<String>,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    copy_runtime: Option<PathBuf>,
 }
 
 /// How a test starts a production router from its staged configuration.
@@ -403,15 +430,20 @@ impl ManagedLlamaPlan {
             host_notices: host.notices,
             host: std::sync::Arc::new(HostFacts::detect),
             health: None,
-            gpu_choice: Arc::new(GpuChoiceReader::new(
-                SettingsStore::open(&paths.config).ok(),
-                settings.capacity.gpus.clone(),
-            )),
+            gpu_choice: Arc::new(GpuChoiceReader {
+                reserve: managed.os_reserve_percent,
+                ..GpuChoiceReader::new(
+                    SettingsStore::open(&paths.config).ok(),
+                    settings.effective_gpus(),
+                )
+            }),
             inventory: Arc::new(NvidiaSmi::system()),
             #[cfg(test)]
             launch: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             reviewed_pair: None,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            copy_runtime: None,
         };
         plan.tier = plan.verified_inputs()?.1.tier;
         Ok(Some(plan))
@@ -1353,6 +1385,9 @@ impl ManagedLlamaPlan {
                 actual.reviewed = reviewed.and_then(|c| c.review.clone()).map(Arc::new);
             }
             actual.recovery = recovery.map(Box::new);
+            if !partial {
+                actual.copy_cost = self.copy_cost().map(Arc::new);
+            }
         }
         if let Some(actual) = &mut devices {
             actual.snapshot = Some(Arc::new(gpus));
@@ -1619,6 +1654,8 @@ impl ManagedLlamaPlan {
             launch: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             reviewed_pair: None,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            copy_runtime: None,
         };
         (plan, settings)
     }

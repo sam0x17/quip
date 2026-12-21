@@ -476,6 +476,45 @@ fn omitted_agent_defaults_survive_unrelated_edits_and_accept_a_permission_change
 }
 
 #[test]
+fn managed_os_reserve_defaults_and_overrides_follow_the_backend() {
+    for (execution, default) in [
+        (ExecutionSettings::ManagedLlamaCpp(Default::default()), 0),
+        (
+            ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new("/python".into())),
+            25,
+        ),
+    ] {
+        let mut settings = Settings {
+            execution,
+            ..Settings::default()
+        };
+        let base = settings.to_toml().unwrap();
+        assert!(!base.contains("os_reserve_percent"));
+        settings = Settings::from_toml(&base).unwrap();
+        let reserve = |settings: &Settings| match &settings.execution {
+            ExecutionSettings::ManagedLlamaCpp(linux) => linux.os_reserve_percent,
+            ExecutionSettings::ManagedOmlx(mac) => mac.os_reserve_percent,
+            _ => unreachable!(),
+        };
+        assert_eq!(reserve(&settings), default);
+        for value in [0, 10, 25, 99, 100] {
+            match &mut settings.execution {
+                ExecutionSettings::ManagedLlamaCpp(linux) => linux.os_reserve_percent = value,
+                ExecutionSettings::ManagedOmlx(mac) => mac.os_reserve_percent = value,
+                _ => unreachable!(),
+            }
+            if value == 100 {
+                assert!(settings.validate().is_err());
+                continue;
+            }
+            let encoded = settings.to_toml().unwrap();
+            assert_eq!(encoded.contains("os_reserve_percent"), value != default);
+            assert_eq!(reserve(&Settings::from_toml(&encoded).unwrap()), value);
+        }
+    }
+}
+
+#[test]
 fn the_linux_output_limit_follows_the_launched_context_unless_pinned() {
     use quip_runtime::settings::ManagedLlamaSettings;
     let automatic = ManagedLlamaSettings::default();
@@ -1793,6 +1832,7 @@ python = '/private/runtime with spaces/venv/bin/python'
     assert_eq!(managed.model, "qwen4-abliterated");
     assert_eq!(managed.instances, None);
     assert_eq!(managed.instance_count().get(), 1);
+    assert_eq!(managed.os_reserve_percent, 25);
     assert_eq!(managed.context_tokens, None);
     assert_eq!(managed.idle_timeout_seconds, 900);
     assert_eq!(managed.port, None);
@@ -1800,6 +1840,7 @@ python = '/private/runtime with spaces/venv/bin/python'
     assert!(!managed.qwen4_ple_ssd_offload);
     let encoded = settings.to_toml().unwrap();
     assert!(!encoded.contains("qwen4_ple_ssd_offload"));
+    assert!(!encoded.contains("os_reserve_percent"));
     assert!(!encoded.contains("instances"));
     assert!(!encoded.contains("context_tokens"));
     assert_eq!(Settings::from_toml(&encoded).unwrap(), settings);
@@ -1898,6 +1939,9 @@ fn managed_omlx_settings_reject_invalid_models_paths_and_bounds() {
         "python = '/python'\nmodel = 'not-in-catalog'\n",
         "python = '/python'\ninstances = 0\n",
         "python = '/python'\ninstances = 17\n",
+        "python = '/python'\nos_reserve_percent = -1\n",
+        "python = '/python'\nos_reserve_percent = 100\n",
+        "python = '/python'\nos_reserve_percent = 22.5\n",
         "python = '/python'\ncontext_tokens = 16383\n",
         "python = '/python'\ncontext_tokens = 1048577\n",
         "python = '/python'\ncontext_pin = 65536\n",

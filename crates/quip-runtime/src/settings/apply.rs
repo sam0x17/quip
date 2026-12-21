@@ -79,6 +79,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
+    ("execution.os_reserve_percent", ApplyClass::DaemonStart),
     // The engine plan, the probe and the idle probe timer read it when the
     // daemon starts.
     ("capacity", ApplyClass::DaemonStart),
@@ -578,9 +579,9 @@ enabled = "off"
 untrusted_content = "prompt"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
-        settings.execution = crate::settings::ExecutionSettings::ManagedOmlx(
-            crate::settings::ManagedOmlxSettings::new("/bin/python".into()),
-        );
+        let mut managed = crate::settings::ManagedOmlxSettings::new("/bin/python".into());
+        managed.os_reserve_percent = 30;
+        settings.execution = crate::settings::ExecutionSettings::ManagedOmlx(managed);
         settings.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
             4, 131_072,
         ));
@@ -664,6 +665,7 @@ untrusted_content = "prompt"
         ("capacity.plan", ApplyClass::NextUse),
         ("context.reconstruction_tokens", ApplyClass::NextTurn),
         ("context.recent_tool_tokens", ApplyClass::NextTurn),
+        ("execution.os_reserve_percent", ApplyClass::DaemonStart),
         ("images.auto_resize", ApplyClass::Unused),
     ];
 

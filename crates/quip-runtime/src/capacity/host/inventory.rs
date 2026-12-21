@@ -183,7 +183,7 @@ impl GpuSetFacts {
         }
         // A missing cache cannot recover the cap in MiB, even on a
         // single-card host. Do not fall through to its untagged receipt.
-        let unread = if matches!(choice, GpuChoice::Budgets(_)) {
+        let unread = if choice.has_limits() || matches!(choice, GpuChoice::Budgets(_)) {
             GpuFacts::Unknown
         } else {
             GpuFacts::unread(host)
@@ -271,7 +271,7 @@ impl GpuFacts {
                 state_dir,
                 host,
                 managed.gpu_options(),
-                &settings.capacity.gpus,
+                &settings.effective_gpus(),
             ),
             _ => Self::default(),
         }

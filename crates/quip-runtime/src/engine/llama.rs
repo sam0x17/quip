@@ -4,6 +4,11 @@
 //! On several GPUs the router splits one copy of the model by layers: each
 //! GPU holds a contiguous run of llama.cpp's layer slots, in the counts the
 //! split planner gives for the GPUs' total memory (design section 2.5).
+//! Independent copies can also run on disjoint GPU sets. A generation
+//! owns all their routers and stops them under a single shutdown permit.
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod copies;
 
 #[cfg(test)]
 mod fake_router;
@@ -696,6 +701,11 @@ pub enum LlamaError {
 }
 
 pub struct LlamaEngine {
+    // Only the primary owns peers. A view of a peer is never another group.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    peers: Vec<Self>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    copy_lease: Option<Arc<copies::GroupLease>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     primary_digest: String,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -727,7 +737,7 @@ impl Drop for IdleTask {
 
 pub struct LlamaShutdownPermit {
     gate: Arc<LlamaGate>,
-    _guard: OwnedRwLockWriteGuard<()>,
+    _guards: Vec<OwnedRwLockWriteGuard<()>>,
 }
 
 struct LlamaGate {
@@ -861,10 +871,20 @@ impl Router {
 }
 
 impl LlamaEngine {
+    /// All routers in placement order, including the primary.
+    pub(super) fn copies(&self) -> impl Iterator<Item = &Self> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            std::iter::once(self).chain(&self.peers)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        std::iter::once(self)
+    }
+
     /// A managed router can outlive its original GPU settings. Every
     /// worker checks the saved limits immediately before a cold load.
     pub(super) fn guard_loads(&self, allowed: Arc<dyn Fn() -> bool + Send + Sync>) {
-        for gate in self.gates.values() {
+        for gate in self.copies().flat_map(|router| router.gates.values()) {
             assert!(gate.loader.load_allowed.set(allowed.clone()).is_ok());
         }
     }
@@ -1048,6 +1068,10 @@ impl LlamaEngine {
         }
         let mut engine = Self {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            peers: Vec::new(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            copy_lease: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             primary_digest,
             child,
             gate: gates[&config.model_id].clone(),
@@ -1119,8 +1143,8 @@ impl LlamaEngine {
 
     /// Why a dispatch is waiting for the GPU, while one is.
     pub fn gpu_wait(&self) -> Option<String> {
-        self.gates
-            .values()
+        self.copies()
+            .flat_map(|router| router.gates.values())
             .find_map(|gate| gate.loader.wait_status())
     }
 
@@ -1149,6 +1173,10 @@ impl LlamaEngine {
     }
 
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !self.peers.is_empty() {
+            return self.wait_for_copy_exit().await;
+        }
         let result = self.child.wait().await;
         self.close_gates();
         self.idle.clear();
@@ -1161,13 +1189,29 @@ impl LlamaEngine {
     pub(crate) async fn status(
         &mut self,
     ) -> Result<Option<quip_types::EngineActivity>, LlamaError> {
-        if !self.running()? {
+        let mut total = model_activity(ModelState::Unloaded, (0, 0));
+        if !self.add_activity(&mut total).await? {
             return Ok(None);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for router in &mut self.peers {
+            if !router.add_activity(&mut total).await? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(total))
+    }
+
+    async fn add_activity(
+        &mut self,
+        total: &mut quip_types::EngineActivity,
+    ) -> Result<bool, LlamaError> {
+        if !self.running()? {
+            return Ok(false);
         }
         if !self.control.owns_listener(self.gate.pid)? {
             return Err(LlamaError::ListenerUnverified);
         }
-        let mut total = model_activity(ModelState::Unloaded, (0, 0));
         for (id, state) in self.control.states(&self.model_id).await? {
             let requests = if state == ModelState::Loaded {
                 if !(self.gate.owned)() {
@@ -1188,15 +1232,30 @@ impl LlamaEngine {
                 .queued_requests
                 .saturating_add(activity.queued_requests);
         }
-        Ok(Some(total))
+        Ok(true)
     }
 
     pub(crate) async fn stop_owned(&mut self) -> Result<(), LlamaError> {
-        self.close_gates();
         self.terminate(true).await
     }
 
     pub async fn prepare_stop(&mut self) -> Result<LlamaShutdownPermit, LlamaError> {
+        let guards = vec![self.prepare_router_stop().await?];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let guards = {
+            let mut guards = guards;
+            for router in &mut self.peers {
+                guards.push(router.prepare_router_stop().await?);
+            }
+            guards
+        };
+        Ok(LlamaShutdownPermit {
+            gate: self.gate.clone(),
+            _guards: guards,
+        })
+    }
+
+    async fn prepare_router_stop(&mut self) -> Result<OwnedRwLockWriteGuard<()>, LlamaError> {
         let gate = self.gate.clone();
         // Let an idle unload finish instead of reporting it as busy work.
         for worker in self.gates.values() {
@@ -1219,10 +1278,7 @@ impl LlamaEngine {
                 }
             }
         }
-        Ok(LlamaShutdownPermit {
-            gate,
-            _guard: guard,
-        })
+        Ok(guard)
     }
 
     pub async fn stop_prepared(&mut self, permit: LlamaShutdownPermit) -> Result<(), LlamaError> {
@@ -1240,6 +1296,26 @@ impl LlamaEngine {
     }
 
     async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
+        for router in self.copies() {
+            router.close_gates();
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut result = self.terminate_router(force).await;
+            for router in &mut self.peers {
+                // Even a stop timeout must not strand the other processes.
+                result = result.and(router.terminate_router(force).await);
+            }
+            if result.is_ok() {
+                drop(self.copy_lease.take());
+            }
+            result
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        self.terminate_router(force).await
+    }
+
+    async fn terminate_router(&mut self, force: bool) -> Result<(), LlamaError> {
         // Stopping the router stops its model child, so idle release ends here.
         self.idle.clear();
         self.reports.clear();

@@ -9,13 +9,12 @@ use crate::{
         CapacityProbeReport, CapacityTarget, InstancePolicy, ProbeAlternative, grouped,
         probe::search::PROBE_VERSION,
     },
-    engine::omlx::maximum_instances_for_memory,
+    engine::omlx::maximum_instances_for_reserve,
+    settings::ManagedOmlxSettings,
 };
 
 /// Each instance must keep this many tokens with every instance busy.
 pub const INSTANCE_CONTEXT_FLOOR: u64 = 262_144;
-/// The Mac's OS reserve, before the 5% margin.
-pub const MAC_OS_RESERVE_BYTES: u64 = 16 * GIB;
 
 /// The memory cost of one loaded instance: `R`, its resident bytes, and
 /// `s`, its real bytes per context token.
@@ -64,7 +63,11 @@ impl InstanceCost {
         memory: u64,
         report: Option<&CapacityProbeReport>,
     ) -> Self {
-        let estimate = Self::mac_estimate(&target.profile.model);
+        let estimate = if target.profile.ple_ssd_offload {
+            super::QWEN4_SSD_PLE_ESTIMATE
+        } else {
+            Self::mac_estimate(&target.profile.model)
+        };
         let Some(report) = report else {
             return estimate;
         };
@@ -109,12 +112,17 @@ impl InstanceCost {
     }
 }
 
-/// The memory budget of the oMLX process: total memory less the 16 GiB OS
-/// reserve and a 5% margin.
+/// Shared by every alias in the managed oMLX process.
 pub fn mac_budget(memory_bytes: u64) -> u64 {
-    memory_bytes
-        .saturating_sub(MAC_OS_RESERVE_BYTES)
-        .saturating_sub(memory_bytes / 20)
+    mac_budget_with_reserve(
+        memory_bytes,
+        ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT,
+    )
+}
+
+/// Round down so even an odd-sized host keeps the full requested OS reserve.
+pub(crate) fn mac_budget_with_reserve(memory_bytes: u64, os_reserve_percent: u8) -> u64 {
+    (u128::from(memory_bytes) * u128::from(100u8.saturating_sub(os_reserve_percent)) / 100) as u64
 }
 
 /// `C_k`: the context each of `instances` instances keeps with all of them
@@ -141,7 +149,7 @@ pub fn instance_context(
 pub struct InstancePlan {
     /// The count the rules recommend.
     pub recommended: u32,
-    /// The count the profile runs: a pin, or the recommendation.
+    /// The count the profile runs, bounded by the host maximum.
     pub instances: u32,
     /// Concurrent requests within one instance.
     pub parallel: u32,
@@ -164,14 +172,27 @@ pub struct MacInstanceInputs {
     pub pinned: Option<u32>,
 }
 
-/// The recommended count is the largest `k` up to the 64 GiB-per-instance
-/// bound whose `C_k` keeps 262,144 tokens and half of `C_1`.
+/// The largest number of instances that can all serve the default window.
 pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
-    let maximum = maximum_instances_for_memory(inputs.memory_bytes);
-    let budget = mac_budget(inputs.memory_bytes);
+    plan_mac_with_reserve(
+        inputs,
+        ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT,
+        None,
+    )
+}
+
+pub(crate) fn plan_mac_with_reserve(
+    inputs: &MacInstanceInputs,
+    reserve: u8,
+    context_pin: Option<u64>,
+) -> InstancePlan {
+    let maximum = maximum_instances_for_reserve(inputs.memory_bytes, reserve);
+    let budget = mac_budget_with_reserve(inputs.memory_bytes, reserve);
     let context = |k: u32| instance_context(k, budget, inputs.cost, inputs.model_limit);
-    let single = context(1).unwrap_or(0);
-    let passes = |tokens: u64| tokens >= INSTANCE_CONTEXT_FLOOR && tokens >= single / 2;
+    let window = context_pin
+        .unwrap_or(INSTANCE_CONTEXT_FLOOR)
+        .min(inputs.model_limit);
+    let passes = |tokens: u64| tokens >= window;
     let recommended = (1..=maximum)
         .rev()
         .find(|&k| context(k).is_some_and(passes))
@@ -183,21 +204,20 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
             let tokens = context(k);
             let reason = if k > maximum {
                 Some(format!(
-                    "this Mac's {memory_gib} GiB allow at most {maximum} (a 16 GiB OS reserve \
+                    "this Mac's {memory_gib} GiB allow at most {maximum} ({reserve}% OS reserve \
                      and 64 GiB per instance)"
                 ))
             } else if tokens.is_none() {
                 Some(format!(
                     "{k} resident copies need {} GiB of the {} GiB budget",
-                    tenths_gib(u64::from(k) * inputs.cost.resident_bytes),
+                    tenths_gib(u64::from(k).saturating_mul(inputs.cost.resident_bytes)),
                     tenths_gib(budget)
                 ))
             } else if k != recommended && !tokens.is_some_and(passes) {
                 Some(format!(
-                    "{} tokens each with every instance busy, below {} or half of {}",
+                    "{} tokens each with every instance busy, below {}",
                     grouped(tokens.unwrap_or(0)),
-                    grouped(INSTANCE_CONTEXT_FLOOR),
-                    grouped(single)
+                    grouped(window)
                 ))
             } else {
                 None
@@ -216,14 +236,18 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
         .collect();
 
     let mut reasons = Vec::new();
-    if maximum == 0 {
+    if inputs.memory_bytes < 96 * GIB {
         reasons.push(format!(
             "Managed oMLX needs at least 96 GiB of unified memory; this Mac has {memory_gib} GiB."
         ));
+    } else if maximum == 0 {
+        reasons.push(format!(
+            "Reserving {reserve}% for macOS leaves less than 64 GiB for oMLX."
+        ));
     } else if maximum == 1 {
         reasons.push(format!(
-            "This Mac's {memory_gib} GiB allow one instance: a 16 GiB OS reserve and 64 GiB per \
-             instance."
+            "With {reserve}% reserved for macOS, this Mac has {} GiB for oMLX and allows at most {maximum} instance.",
+            tenths_gib(budget)
         ));
     } else {
         reasons.push(format!(
@@ -232,13 +256,18 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
             grouped(context(recommended).unwrap_or(0))
         ));
     }
-    if let Some(pin) = inputs.pinned
-        && pin != recommended
-    {
-        reasons.push(format!(
-            "Instances are pinned to {pin}, so the probe measures {pin}; the plan recommends \
-             {recommended}."
-        ));
+    if let Some(pin) = inputs.pinned {
+        if pin > maximum {
+            reasons.push(format!(
+                "The saved count of {pin} exceeds the limit of {maximum} with {reserve}% reserved for macOS. \
+                 Quip limits the engine and probe to {maximum} and keeps the saved count."
+            ));
+        } else if pin != recommended {
+            reasons.push(format!(
+                "Instances are pinned to {pin}, so the probe measures {pin}; the plan recommends \
+                 {recommended}."
+            ));
+        }
     }
     if !inputs.cost.measured {
         reasons.push(format!(
@@ -250,7 +279,7 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
     }
     InstancePlan {
         recommended,
-        instances: inputs.pinned.unwrap_or(recommended),
+        instances: inputs.pinned.unwrap_or(recommended).min(maximum),
         parallel: 1,
         maximum,
         budget_bytes: Some(budget),

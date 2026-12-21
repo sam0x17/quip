@@ -9,7 +9,10 @@ use rows::{Row, StoreGate};
 
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, check_python,
-    config::{OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
+    config::{
+        OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory,
+        maximum_instances_for_reserve,
+    },
     verified_model::ready_model_path_for,
 };
 use crate::engine::{llama::FixedPool, weight_removal::Serving};
@@ -228,7 +231,11 @@ impl ManagedOmlxPlan {
         exec_helper: PathBuf,
     ) -> SettingsResult<Self> {
         let memory = host_memory()?;
-        check_capacity(managed.instance_count(), memory)?;
+        // A saved count can predate the current reserve or this Mac. The
+        // target caps it at launch and probe time, leaving the pin intact.
+        // Refuse only when even one copy cannot run. Staging still checks
+        // every actual count against the process budget.
+        check_capacity(NonZeroU32::MIN, memory, managed.os_reserve_percent)?;
         check_python(&managed.python)?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
             return Err(SettingsError::Invalid(
@@ -270,7 +277,8 @@ impl ManagedOmlxPlan {
     pub(crate) fn capacity_target(&self) -> Option<CapacityTarget> {
         CapacityTarget::omlx_with_maximum(
             &self.managed,
-            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            maximum_instances_for_reserve(self.host_memory_bytes, self.managed.os_reserve_percent)
+                .max(1),
             &(self.host)(),
         )
     }
@@ -286,7 +294,8 @@ impl ManagedOmlxPlan {
         let facts = (self.host)();
         let target = CapacityTarget::omlx_with_maximum(
             &self.managed,
-            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            maximum_instances_for_reserve(self.host_memory_bytes, self.managed.os_reserve_percent)
+                .max(1),
             &facts,
         )?;
         Some((target, facts))
@@ -295,6 +304,10 @@ impl ManagedOmlxPlan {
     /// This Mac's unified memory, as the plan read it.
     pub(crate) fn host_memory_bytes(&self) -> u64 {
         self.host_memory_bytes
+    }
+
+    pub(crate) fn os_reserve_percent(&self) -> u8 {
+        self.managed.os_reserve_percent
     }
 
     /// The model's own context limit.
@@ -512,7 +525,7 @@ impl ManagedOmlxPlan {
             let generation = root.join(format!("generation-{}", CommandId::new()));
             let staged = config.stage_generation(
                 &generation,
-                self.host_memory_bytes,
+                (self.host_memory_bytes, self.os_reserve_percent()),
                 Staging::Production {
                     cache: Some(&cache),
                 },
@@ -645,7 +658,8 @@ impl ManagedOmlxPlan {
         ple_ssd_offload: bool,
         rows: Option<Rows>,
     ) -> RuntimeResult<OmlxEngine> {
-        check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
+        check_capacity(instances, self.host_memory_bytes, self.os_reserve_percent())
+            .map_err(engine_error)?;
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
         let claim = probe.claim_engine().map_err(engine_error)?;
@@ -667,7 +681,7 @@ impl ManagedOmlxPlan {
             let prepared = config
                 .stage_generation(
                     &generation,
-                    self.host_memory_bytes,
+                    (self.host_memory_bytes, self.os_reserve_percent()),
                     Staging::Probe,
                     ple_ssd_offload,
                     (&self.reviewed, &[]),
@@ -827,6 +841,11 @@ impl ManagedOmlxPlan {
 /// Maximum number of resident slots supported by the Mac profile's RAM budget.
 pub fn maximum_instances() -> Result<u32, OmlxError> {
     Ok(maximum_instances_for_memory(host_memory()?))
+}
+
+/// This Mac's hard instance limit after the user's OS reserve.
+pub fn maximum_instances_with_reserve(reserve: u8) -> Result<u32, OmlxError> {
+    Ok(maximum_instances_for_reserve(host_memory()?, reserve))
 }
 
 /// This Mac's unified memory, from the host facts.
@@ -1113,7 +1132,7 @@ impl ManagedRoute {
 
 impl Drop for SlotAssignment {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1219,6 +1238,23 @@ impl ManagedInference {
             }]),
             residency: Residency::new(Arc::new(NoUnload), idle),
         }
+    }
+
+    /// An assigned route already owns a worker while its request is
+    /// being prepared, including before it takes the backend permit.
+    pub(in crate::engine) fn copies_full(&self, model: &str) -> bool {
+        let mut count = 0;
+        for slot in self.slots.iter().filter(|s| s.model_id == model) {
+            // Fixed slots and variable rows have their own admission queue.
+            if slot.fixed.is_some()
+                || slot.stores.is_some()
+                || slot.assigned.load(Ordering::Acquire) == 0
+            {
+                return false;
+            }
+            count += 1;
+        }
+        count > 1
     }
 
     /// A tokenizer query must never request a route, load a model, or
@@ -1633,6 +1669,48 @@ mod tests {
                 .model,
             "local-qwen4"
         );
+    }
+
+    #[test]
+    fn five_chats_share_four_mac_instances_and_reuse_the_first_free_one() {
+        let (mut admission, provider) = row_fixture();
+        let state = Arc::get_mut(&mut admission.0).unwrap();
+        for index in 2..=4 {
+            state.aliases.push(format!("local-qwen4-{index}"));
+            state.models.push("qwen4-abliterated".to_string());
+            state
+                .directories
+                .push(format!("qwen4-abliterated-instance-{index}"));
+        }
+        let routes = ManagedInference::new(admission, provider, None, None).unwrap();
+        let assign = || {
+            routes
+                .route_model(SessionId::new(), "qwen4-abliterated")
+                .unwrap()
+        };
+        let mut live: Vec<_> = (0..5).map(|_| assign()).collect();
+        let loads = || {
+            let mut counts: Vec<_> = routes
+                .slots
+                .iter()
+                .map(|s| s.assigned.load(Ordering::Relaxed))
+                .collect();
+            counts.sort_unstable();
+            counts
+        };
+        assert_eq!(loads(), [1, 1, 1, 2]);
+        assert!(routes.copies_full("qwen4-abliterated"));
+        let release = live
+            .iter()
+            .position(|route| route.assignment.0.load(Ordering::Relaxed) == 1)
+            .unwrap();
+        let alias = live.swap_remove(release).provider.profile().model.clone();
+        assert!(!routes.copies_full("qwen4-abliterated"));
+        let replacement = assign();
+        assert_eq!(replacement.provider.profile().model, alias);
+        assert_eq!(loads(), [1, 1, 1, 2]);
+        drop((live, replacement));
+        assert_eq!(loads(), [0; 4]);
     }
 
     #[test]
@@ -2074,7 +2152,7 @@ mod tests {
             probe_cache.to_str().unwrap()
         );
         assert!(probe_cache.is_dir());
-        assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
+        assert_eq!(settings["memory"]["memory_guard_tier"], "custom");
         assert_eq!(settings["sampling"]["max_context_window"], 262_144);
         let models = read("model_settings.json");
         let models = models["models"].as_object().unwrap();
@@ -2203,7 +2281,12 @@ mod tests {
 
         // 128 GiB holds one instance.
         let paths = RuntimePaths::new(private("small state"), private("small config")).unwrap();
-        let small = ManagedOmlxPlan::fixture(managed.clone(), &paths.config, 128 << 30);
+        let mut pinned = managed.clone();
+        pinned.instances = Some(two);
+        let small = ManagedOmlxPlan::fixture(pinned, &paths.config, 128 << 30);
+        assert_eq!(small.capacity_target().unwrap().profile.instances, 1);
+        assert_eq!(small.probe_target().unwrap().0.profile.instances, 1);
+        assert_eq!(small.managed.instances, Some(two));
         let probe = small.begin_probe(&paths, "small").await.unwrap();
         assert!(small.start_probe(&probe, two, 262_144).await.is_err());
         assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
