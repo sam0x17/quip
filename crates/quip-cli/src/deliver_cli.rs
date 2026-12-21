@@ -59,7 +59,8 @@ the exit status alone.
 
 While no daemon answers, quip deliver waits as long as the user service says
 it is updating (up to 150 seconds), restarting (150) or starting (90) the
-daemon. Without a service it waits 2 seconds for a socket to appear, or 20
+daemon. A Mac verifying migrated models gets up to 10 extra minutes.
+Without a service it waits 2 seconds for a socket to appear, or 20
 once a daemon was seen during the command. A daemon that is busy, older than
 this client, or accepts the connection without answering gets 20 seconds.
 
@@ -262,7 +263,7 @@ async fn deliver(
             Err(error) => error,
         };
         let trouble = trouble(&error);
-        match wait.next(trouble, || daemon_state::daemon_transition(paths)) {
+        match wait.next(trouble, paths) {
             Some(delay) => tokio::time::sleep(delay).await,
             None => return Err(failure(paths, error, trouble, wait.transition)),
         }
@@ -371,35 +372,40 @@ struct Wait {
     seen: bool,
     backoff: Backoff,
     transition: Option<DaemonTransition>,
+    verification: daemon_state::VerificationWait,
 }
 
 impl Wait {
     /// The delay before the next attempt after `trouble`, or `None` once
     /// the wait for it is over. The waits run from the first failure, not
-    /// from the start of the command. `transition` reads what the user
-    /// service is doing.
-    fn next(
-        &mut self,
-        trouble: Trouble,
-        transition: impl FnOnce() -> DaemonTransition,
-    ) -> Option<Duration> {
+    /// from the start of the command.
+    fn next(&mut self, trouble: Trouble, paths: &RuntimePaths) -> Option<Duration> {
         let since = *self.since.get_or_insert_with(Instant::now);
-        self.next_after(trouble, since.elapsed(), transition)
+        let waited = since.elapsed();
+        self.next_after(trouble, waited, |verification| {
+            let state = daemon_state::daemon_transition(paths);
+            if matches!(trouble, Trouble::Absent { .. }) {
+                verification.observe(paths, &state, waited);
+            }
+            state
+        })
     }
 
     fn next_after(
         &mut self,
         trouble: Trouble,
         waited: Duration,
-        transition: impl FnOnce() -> DaemonTransition,
+        transition: impl FnOnce(&mut daemon_state::VerificationWait) -> DaemonTransition,
     ) -> Option<Duration> {
         if !matches!(trouble, Trouble::Absent { stale: false } | Trouble::Other) {
             self.seen = true;
         }
         let service = |wait: &mut Self, floor: Duration| {
-            let state = transition();
+            let state = transition(&mut wait.verification);
             let patience = if state == DaemonTransition::AwaitingActivation {
                 Duration::ZERO
+            } else if matches!(trouble, Trouble::Absent { .. }) {
+                wait.verification.patience(&state).max(floor)
             } else {
                 state.patience().max(floor)
             };
@@ -615,8 +621,10 @@ mod tests {
     }
 
     /// The service's state, read once per judged failure.
-    fn state(transition: DaemonTransition) -> impl FnOnce() -> DaemonTransition {
-        move || transition
+    fn state(
+        transition: DaemonTransition,
+    ) -> impl FnOnce(&mut daemon_state::VerificationWait) -> DaemonTransition {
+        move |_| transition
     }
 
     #[test]
@@ -683,6 +691,36 @@ mod tests {
                 assert_eq!(wait.transition, Some(transition.clone()));
             }
         }
+    }
+
+    #[test]
+    fn only_a_missing_socket_on_a_mac_gets_time_for_model_verification() {
+        use std::{fs::File, os::unix::fs::OpenOptionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(root.path(), root.path()).unwrap();
+        let lock = File::options()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(paths.config.join("model-startup-verification.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let elapsed = Duration::from_secs(100);
+        let absent = Trouble::Absent { stale: false };
+        let mut wait = Wait::default();
+        let retry = wait.next_after(absent, elapsed, |verification| {
+            verification.observe(&paths, &DaemonTransition::Starting, elapsed);
+            DaemonTransition::Starting
+        });
+        assert_eq!(retry.is_some(), cfg!(target_os = "macos"));
+        assert!(
+            wait.next_after(
+                Trouble::Outdated,
+                elapsed,
+                state(DaemonTransition::Starting)
+            )
+            .is_none()
+        );
     }
 
     #[test]

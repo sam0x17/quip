@@ -443,7 +443,17 @@ fn state(manifest: &ArtifactManifest, location: &Path, earlier: bool) -> ModelSt
     }
     match manifest.present_bytes(location) {
         Ok(0) => ModelState::NotDownloaded,
-        Ok(bytes) if bytes >= manifest.total_bytes() => ModelState::Unverified,
+        // An HTTP staging file may have reached full length just before
+        // a restart. Only finalized files can be verified in place.
+        Ok(bytes)
+            if bytes >= manifest.total_bytes()
+                && manifest.artifacts().iter().all(|file| {
+                    fs::symlink_metadata(location.join(file.path()))
+                        .is_ok_and(|entry| entry.is_file() && entry.len() == file.size())
+                }) =>
+        {
+            ModelState::Unverified
+        }
         Ok(bytes) => ModelState::Partial(bytes),
         Err(error) => ModelState::Unknown(error.kind().to_string()),
     }
@@ -618,6 +628,81 @@ impl Inventory {
         }
     }
 
+    /// Show each model once. Complete local copies with stale or missing
+    /// receipts belong beside verified copies, with the offline repair step.
+    pub(crate) fn write_overview(&self, json: bool, mut output: impl Write) -> io::Result<()> {
+        let mut models = self.models.clone();
+        if self.platform == Some(Platform::LinuxGguf) {
+            for model in &mut models {
+                show_unverified_tier(model);
+            }
+        }
+        let (installed, available): (Vec<_>, Vec<_>) = models.iter().partition(|model| {
+            matches!(model.state, ModelState::Installed | ModelState::Unverified)
+        });
+        if json {
+            return write_json(
+                &json!({
+                    "platform": self.platform.map(Platform::label),
+                    "external_endpoint": self.backend == Backend::ExternalEndpoint,
+                    "service": self.jobs.source.as_str(),
+                    "installed": installed.iter().map(|model| self.installed_record(model)).collect::<Vec<_>>(),
+                    "available": available.iter().map(|model| self.available_record(model)).collect::<Vec<_>>(),
+                }),
+                output,
+            );
+        }
+        if self.platform.is_none() {
+            return writeln!(output, "{UNSUPPORTED}");
+        }
+        if let Some(line) = self.unreadable_line() {
+            writeln!(output, "{line}\n")?;
+        }
+        writeln!(output, "Installed models")?;
+        if installed.is_empty() {
+            writeln!(output, "No installed models found.")?;
+        } else {
+            self.write_installed_table(&installed, &mut output)?;
+            writeln!(
+                output,
+                "\nRun `quip models verify{}` to verify local files offline.",
+                crate::terminal_safe(&self.config_flag)
+            )?;
+        }
+        writeln!(output, "\nAvailable to download")?;
+        if available.is_empty() {
+            writeln!(output, "All catalog models are present.")?;
+        } else {
+            self.write_available_table(&available, &mut output)?;
+        }
+        let jobs = self.job_lines(&self.models.iter().collect::<Vec<_>>());
+        if !jobs.is_empty() {
+            writeln!(output, "\n{}", jobs.join("\n"))?;
+        }
+        Ok(())
+    }
+
+    fn installed_record(&self, model: &ModelRecord) -> Value {
+        let mut record = json!({
+            "id": model.entry.id,
+            "name": model.name,
+            "size_bytes": model.size_bytes,
+            "location": model.location,
+            "verification": "verified",
+            "in_use": self.in_use(model.entry.id),
+            "job": self.job(model),
+        });
+        match &model.state {
+            ModelState::Unverified => record["verification"] = json!("unverified"),
+            ModelState::Unknown(reason) => {
+                record["verification"] = json!("unknown");
+                record["reason"] = json!(reason);
+            }
+            _ => {}
+        }
+        record
+    }
+
     /// `quip model list`: the installed curated models, and those whose
     /// files could not be checked, which may be installed.
     pub(crate) fn write_list(&self, json: bool, mut output: impl Write) -> io::Result<()> {
@@ -629,22 +714,7 @@ impl Inventory {
         if json {
             let models: Vec<Value> = listed
                 .iter()
-                .map(|model| {
-                    let mut record = json!({
-                        "id": model.entry.id,
-                        "name": model.name,
-                        "size_bytes": model.size_bytes,
-                        "location": model.location,
-                        "verification": "verified",
-                        "in_use": self.in_use(model.entry.id),
-                        "job": self.job(model),
-                    });
-                    if let ModelState::Unknown(reason) = &model.state {
-                        record["verification"] = json!("unknown");
-                        record["reason"] = json!(reason);
-                    }
-                    record
-                })
+                .map(|model| self.installed_record(model))
                 .collect();
             return write_json(
                 &json!({
@@ -664,6 +734,22 @@ impl Inventory {
                 "No curated models are installed. `quip model available` lists the models to download."
             );
         }
+        self.write_installed_table(&listed, &mut output)?;
+        let jobs = self.job_lines(&listed);
+        if !jobs.is_empty() {
+            writeln!(output, "\n{}", jobs.join("\n"))?;
+        }
+        if let Some(line) = self.unreadable_line() {
+            writeln!(output, "\n{line}")?;
+        }
+        Ok(())
+    }
+
+    fn write_installed_table(
+        &self,
+        listed: &[&ModelRecord],
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         let rows = listed
             .iter()
             .map(|model| {
@@ -671,6 +757,7 @@ impl Inventory {
                     (ModelState::Unknown(reason), _) => {
                         format!("could not check: {}", crate::terminal_safe(reason))
                     }
+                    (ModelState::Unverified, _) => "needs verification".to_owned(),
                     (_, true) => "verified, in use".to_owned(),
                     (_, false) => "verified".to_owned(),
                 };
@@ -690,19 +777,33 @@ impl Inventory {
                 ]
             })
             .collect();
-        write_table(
-            ["id", "name", "size", "state", "location"],
-            rows,
-            &mut output,
-        )?;
-        let jobs = self.job_lines(&listed);
-        if !jobs.is_empty() {
-            writeln!(output, "\n{}", jobs.join("\n"))?;
+        write_table(["id", "name", "size", "state", "location"], rows, output)
+    }
+
+    fn available_record(&self, model: &ModelRecord) -> Value {
+        let (state, present) = match &model.state {
+            ModelState::Installed => unreachable!("installed models are left out"),
+            ModelState::NotDownloaded => ("not_downloaded", json!(0)),
+            ModelState::Partial(bytes) => ("partial", json!(bytes)),
+            ModelState::Unverified => ("unverified", json!(model.size_bytes)),
+            ModelState::EarlierInstall => ("earlier_install", json!(0)),
+            ModelState::Unknown(_) => ("unknown", Value::Null),
+        };
+        let mut record = json!({
+            "id": model.entry.id,
+            "name": model.name,
+            "size_bytes": model.size_bytes,
+            "state": state,
+            "present_bytes": present,
+            "location": model.location,
+            "in_use": self.in_use(model.entry.id),
+            "command": self.download_command(model.entry),
+            "job": self.job(model),
+        });
+        if let ModelState::Unknown(reason) = &model.state {
+            record["reason"] = json!(reason);
         }
-        if let Some(line) = self.unreadable_line() {
-            writeln!(output, "\n{line}")?;
-        }
-        Ok(())
+        record
     }
 
     /// `quip model available`: the curated models not installed, with the
@@ -717,31 +818,7 @@ impl Inventory {
         if json {
             let models: Vec<Value> = available
                 .iter()
-                .map(|model| {
-                    let (state, present) = match &model.state {
-                        ModelState::Installed => unreachable!("installed models are left out"),
-                        ModelState::NotDownloaded => ("not_downloaded", json!(0)),
-                        ModelState::Partial(bytes) => ("partial", json!(bytes)),
-                        ModelState::Unverified => ("unverified", json!(model.size_bytes)),
-                        ModelState::EarlierInstall => ("earlier_install", json!(0)),
-                        ModelState::Unknown(_) => ("unknown", Value::Null),
-                    };
-                    let mut record = json!({
-                        "id": model.entry.id,
-                        "name": model.name,
-                        "size_bytes": model.size_bytes,
-                        "state": state,
-                        "present_bytes": present,
-                        "location": model.location,
-                        "in_use": self.in_use(model.entry.id),
-                        "command": self.download_command(model.entry),
-                        "job": self.job(model),
-                    });
-                    if let ModelState::Unknown(reason) = &model.state {
-                        record["reason"] = json!(reason);
-                    }
-                    record
-                })
+                .map(|model| self.available_record(model))
                 .collect();
             return write_json(
                 &json!({
@@ -772,53 +849,7 @@ impl Inventory {
                 "Every curated model for this platform is installed. `quip model list` shows where."
             );
         }
-        let rows = available
-            .iter()
-            .map(|model| {
-                let state = match &model.state {
-                    ModelState::Installed => unreachable!("installed models are left out"),
-                    ModelState::NotDownloaded => "not downloaded".to_owned(),
-                    ModelState::Partial(bytes) => {
-                        format!("partial, {} present", human_bytes(*bytes))
-                    }
-                    ModelState::Unverified => "downloaded, not verified".to_owned(),
-                    ModelState::EarlierInstall => "in the earlier install".to_owned(),
-                    ModelState::Unknown(reason) => {
-                        format!("could not check: {}", crate::terminal_safe(reason))
-                    }
-                };
-                // A job that downloads or verifies says how far it is; the
-                // files of a queued, checking or paused one are as found.
-                let state = match self.job(model) {
-                    Some(job)
-                        if matches!(
-                            job.phase,
-                            ModelJobPhase::Downloading | ModelJobPhase::Verifying
-                        ) =>
-                    {
-                        crate::terminal_safe(&format!(
-                            "{}, {}",
-                            job.short_state(),
-                            job.progress_line()
-                        ))
-                    }
-                    Some(job) => format!("{}, {state}", job.phase.as_str()),
-                    None => state,
-                };
-                [
-                    model.entry.id.to_owned(),
-                    model.name.to_owned(),
-                    human_bytes(model.size_bytes),
-                    state,
-                    crate::terminal_safe(&self.download_command(model.entry)),
-                ]
-            })
-            .collect();
-        write_table(
-            ["id", "name", "size", "state", "install with"],
-            rows,
-            &mut output,
-        )?;
+        self.write_available_table(&available, &mut output)?;
         let jobs = self.job_lines(&available);
         if !jobs.is_empty() {
             writeln!(output, "\n{}", jobs.join("\n"))?;
@@ -868,6 +899,102 @@ impl Inventory {
             )?;
         }
         Ok(())
+    }
+
+    fn write_available_table(
+        &self,
+        available: &[&ModelRecord],
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let rows = available
+            .iter()
+            .map(|model| {
+                let state = match &model.state {
+                    ModelState::Installed => unreachable!("installed models are left out"),
+                    ModelState::NotDownloaded => "not downloaded".to_owned(),
+                    ModelState::Partial(bytes) => {
+                        format!("partial, {} present", human_bytes(*bytes))
+                    }
+                    ModelState::Unverified => "downloaded, not verified".to_owned(),
+                    ModelState::EarlierInstall => "in the earlier install".to_owned(),
+                    ModelState::Unknown(reason) => {
+                        format!("could not check: {}", crate::terminal_safe(reason))
+                    }
+                };
+                // A job that downloads or verifies says how far it is; the
+                // files of a queued, checking or paused one are as found.
+                let state = match self.job(model) {
+                    Some(job)
+                        if matches!(
+                            job.phase,
+                            ModelJobPhase::Downloading | ModelJobPhase::Verifying
+                        ) =>
+                    {
+                        crate::terminal_safe(&format!(
+                            "{}, {}",
+                            job.short_state(),
+                            job.progress_line()
+                        ))
+                    }
+                    Some(job) => format!("{}, {state}", job.phase.as_str()),
+                    None => state,
+                };
+                [
+                    model.entry.id.to_owned(),
+                    model.name.to_owned(),
+                    human_bytes(model.size_bytes),
+                    state,
+                    crate::terminal_safe(&self.download_command(model.entry)),
+                ]
+            })
+            .collect();
+        write_table(
+            ["id", "name", "size", "state", "install with"],
+            rows,
+            output,
+        )
+    }
+}
+
+/// The download catalog describes the default tier until a receipt matches.
+/// For the local overview only, show a complete alternate pair after a move.
+/// This filename and size check never authorizes serving the model.
+fn show_unverified_tier(model: &mut ModelRecord) {
+    use quip_models::catalog::linux_ladder;
+    if !matches!(
+        model.state,
+        ModelState::Partial(_) | ModelState::NotDownloaded
+    ) {
+        return;
+    }
+    let Some(directory) = &model.location else {
+        return;
+    };
+    let mut found = None;
+    for tier in linux_ladder(model.entry)
+        .iter()
+        .filter(|tier| tier.downloadable())
+    {
+        let Some(files) = tier.linux_files() else {
+            continue;
+        };
+        if directory.join(files.weights).exists() && found.replace((tier, files)).is_some() {
+            return;
+        }
+    }
+    let Some((tier, files)) = found else { return };
+    let present = |name: &str, size| {
+        fs::symlink_metadata(directory.join(name))
+            .is_ok_and(|file| file.is_file() && file.len() == size)
+    };
+    if tier.id != LINUX_WEIGHTS_QUANTIZATION
+        && present(files.weights, files.weights_bytes.size)
+        && present(files.projector, files.projector_bytes.size)
+    {
+        model.name = linux_tier_name(model.entry, tier.id);
+        model.size_bytes = files.weights_bytes.size + files.projector_bytes.size;
+        model.quantization = Some(tier.id);
+        model.state = ModelState::Unverified;
     }
 }
 

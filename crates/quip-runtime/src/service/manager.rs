@@ -552,6 +552,20 @@ pub(super) fn parse_launchd_view(
         .filter(|pid| *pid != 0);
     let state = match (field("state = "), pid) {
         (Some("running"), Some(_)) => ManagerState::Running,
+        (Some("spawn scheduled"), None) => {
+            // Include only the numeric top-level exit status. Other fields
+            // in launchctl output can contain private launch arguments.
+            let code = field("last exit code = ")
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|code| *code != 0);
+            let mut reason = "launchd has scheduled a daemon start".to_owned();
+            if let Some(code) = code {
+                reason.push_str(&format!(
+                    " after the previous process exited with code {code}"
+                ));
+            }
+            return Err(ServiceError::ManagerTransition(reason));
+        }
         (Some("not running" | "waiting" | "exited"), None) => ManagerState::Stopped,
         (
             Some(

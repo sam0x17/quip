@@ -33,6 +33,109 @@ pub fn verify_model_for_setup(
     )?)
 }
 
+/// Rehash all pinned files for an explicit local verification.
+pub fn reverify_model_for_setup(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+    cancellation: &DownloadCancellation,
+    progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, OmlxError> {
+    let (pin, manifest) = model_manifest(model)?;
+    Ok(verified_model::reverify_model_for_setup(
+        config,
+        weights,
+        pin,
+        &manifest,
+        &verified_model::no_content_check,
+        cancellation,
+        progress,
+    )?)
+}
+
+/// Look for a prior installation at this location, including a missing directory.
+pub fn has_model_receipt(config: &Path, model: &str, weights: &Path) -> bool {
+    catalog_entry(model).is_some()
+        && verified_model::receipt_at_path(config, model, weights, "omlx")
+}
+
+/// Recheck copied model installations before a managed Mac startup.
+/// Never run a downloader or adopt a directory with no matching receipt.
+/// Diagnostic reads and ordinary generation changes remain metadata-only.
+pub fn recover_migrated_models(
+    config: &Path,
+    settings: &crate::settings::Settings,
+) -> crate::settings::SettingsResult<()> {
+    use crate::settings::{ExecutionSettings, SettingsStore, filesystem::Directory};
+    let ExecutionSettings::ManagedOmlx(managed) = &settings.execution else {
+        return Ok(());
+    };
+    settings.validate()?;
+    let config = config.canonicalize()?;
+    let Some(directory) = Directory::open(&config)? else {
+        return Ok(());
+    };
+    let store = SettingsStore::open(&config)?;
+    let mut notice = None;
+    let others = quip_models::catalog::MODEL_CATALOG
+        .iter()
+        .map(|entry| entry.id)
+        .filter(|id| *id != managed.model);
+    for id in std::iter::once(managed.model.as_str()).chain(others) {
+        let is_default = id == managed.model;
+        let mut restore = || -> crate::settings::SettingsResult<()> {
+            let weights = settings.model_storage.destination(&config, id)?;
+            if !matches!(
+                ready_model_path(&config, id, &weights),
+                Err(OmlxError::StaleReceipt { .. })
+            ) {
+                return Ok(());
+            }
+            if notice.is_none() {
+                // Serialize concurrent launches before taking any model lease.
+                // A completed peer leaves a current receipt, so the second
+                // launch skips the hash. Never wait on an active download.
+                let started = std::time::Instant::now();
+                notice = Some(loop {
+                    match directory.try_lock(crate::paths::MODEL_VERIFICATION_LOCK) {
+                        Err(crate::settings::SettingsError::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && started.elapsed() < crate::paths::VerificationWait::LIMIT =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                        result => break result?,
+                    }
+                });
+            }
+            let _lease = store.lock_model_download(id)?;
+            let (pin, manifest) = model_manifest(id)?;
+            let mut started = false;
+            let refreshed =
+                verified_model::refresh_after_copy(&config, &weights, pin, &manifest, &mut |_| {
+                    if !started {
+                        eprintln!(
+                            "quip: verifying local files for {id} after the installation changed"
+                        );
+                        started = true;
+                    }
+                })
+                .map_err(OmlxError::from)?;
+            if refreshed {
+                eprintln!("quip: verified {id} and refreshed its receipt");
+            }
+            Ok(())
+        };
+        if let Err(error) = restore() {
+            if is_default {
+                return Err(error);
+            }
+            eprintln!("quip: could not verify optional model {id}. {error}");
+        }
+    }
+    Ok(())
+}
+
 /// Check that a previously verified directory still matches the current pin.
 /// Startup checks file metadata without reading model tensors.
 pub fn verified_model_path(
@@ -151,6 +254,7 @@ impl From<ModelVerificationError> for OmlxError {
     fn from(error: ModelVerificationError) -> Self {
         match error {
             ModelVerificationError::Invalid(message) => Self::Invalid(message),
+            ModelVerificationError::Stale { model } => Self::StaleReceipt { model },
             ModelVerificationError::Io(error) => Self::Io(error),
             ModelVerificationError::Json(error) => Self::Json(error),
             // oMLX snapshots have no content facts beyond their digests.
@@ -200,8 +304,7 @@ mod tests {
     fn a_reviewed_file_changed_after_verification_names_the_repair() {
         const STATE: &str = "qwen4-standard's reviewed tokenizer code changed on disk; run quip \
                              model download qwen4-standard to repair it";
-        const STALE: &str =
-            "the verification receipt is stale; verify the model before starting it";
+        const STALE: &str = "the verification receipt is stale for qwen4-standard. Run `quip models verify qwen4-standard` to recheck local files. Use `quip model download qwen4-standard` to repair missing or damaged files.";
         let root = tempfile::tempdir().unwrap();
         let config = root.path().canonicalize().unwrap().join("config");
         DirBuilder::new().mode(0o700).create(&config).unwrap();

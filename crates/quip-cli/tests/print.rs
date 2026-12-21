@@ -2176,7 +2176,7 @@ fn a_removed_process_directory_stops_a_chat_before_it_starts() {
     for arguments in [
         vec!["--print".to_owned(), "hello".into()],
         vec!["resume".to_owned(), fixture.session.id.to_string()],
-        vec!["--model".to_owned(), "unknown".into(), "hello".into()],
+        vec!["--model".to_owned(), "unknown".into()],
     ] {
         std::fs::create_dir(&gone).unwrap();
         // The shell enters the directory and removes it before quip starts there.

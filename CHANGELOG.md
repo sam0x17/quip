@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- `quip models` lists installed models and available downloads in separate
+  tables with a command for each download. Use `quip models verify` to
+  check local files offline or `quip models verify ID` to check one model.
+- Interactive setup offers tab completion for `quip model download` in
+  Bash, Zsh and Fish. Press Enter to accept. To get the script separately,
+  run `quip completions bash`, `quip completions zsh` or `quip completions fish`.
 - `quip clean` now clears the managed oMLX inference cache as well as
   cached source builds. On macOS, Quip excludes both cache directories
   from Time Machine backups. Installed models and chats stay in place.
@@ -888,6 +894,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- Bare text such as `quip hello` now shows help. Run `quip` to open a chat
+  or `quip --print 'Hello'` for one reply.
 - Managed oMLX lets a curated model run the tokenizer code its repository
   ships only while each file the catalog reviewed for it is a regular file
   whose length and SHA-256 match the model's pinned snapshot, checked again
@@ -1182,6 +1190,13 @@ journal format or the library APIs.
 
 ### Fixed
 
+- After a move to a new Mac, Quip can automatically verify copied oMLX
+  models against their pinned hashes at startup and refresh stale receipts
+  without downloading the weights again.
+- On macOS, Quip retries brief launchd transitions before reporting a
+  service error. A scheduled restart can show the previous exit code
+  and the path to the startup log. When an update finds stale oMLX
+  verification data it names the command to recheck that model.
 - In **GPU Allocation**, press Space to remove a saved GPU that can no
   longer run the model. Quip keeps the other cards’ limits.
 - If you hide a model installation before the service replies, Quip

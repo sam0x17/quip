@@ -342,11 +342,71 @@ impl ServiceManager {
     }
 
     pub async fn status(&self) -> ServiceResult<ServiceStatus> {
+        // During a launchd handoff, the reported PID and state can briefly
+        // disagree. Re-read ownership on every observation. Only retry this
+        // read-only preflight, never a service mutation.
+        let mut delays = [100, 250, 500].into_iter();
+        let started = tokio::time::Instant::now();
+        let mut verification = crate::paths::VerificationWait::default();
+        loop {
+            match self.status_once(started, &mut verification).await {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
+                Err(ServiceError::ManagerTransition(detail))
+                    if self.spec.platform == ServicePlatform::Launchd =>
+                {
+                    let Some(delay) = delays.next() else {
+                        let log = self.spec.paths.state.join("logs/service.stderr.log");
+                        return Err(ServiceError::ManagerTransition(format!(
+                            "{detail}. Check {log:?} for startup errors."
+                        )));
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    const DAEMON_UNAVAILABLE: &str =
+        "manager reports a running service but its owned daemon is unavailable";
+
+    fn waiting_for_socket(error: &ServiceError) -> bool {
+        match error {
+            ServiceError::ManagerTransition(_) => true,
+            ServiceError::Degraded(message) => message == Self::DAEMON_UNAVAILABLE,
+            _ => false,
+        }
+    }
+
+    /// Only an enabled launchd job can be starting a verifier. Keep checking
+    /// its registration and identity on each pass. Once hashing finishes,
+    /// allow the usual startup time for the engine and socket to come up.
+    async fn status_once(
+        &self,
+        started: tokio::time::Instant,
+        verification: &mut crate::paths::VerificationWait,
+    ) -> ServiceResult<Option<ServiceStatus>> {
         let layout = ownership::paths(&self.spec, false)?;
         let mut status = match ownership::read(&layout)? {
-            Some(manifest) => self.status_from(&layout, &manifest).await,
-            None => Ok(empty_status(&layout)),
-        }?;
+            Some(manifest) => match self.status_from(&layout, &manifest).await {
+                Err(error)
+                    if self.spec.platform == ServicePlatform::Launchd
+                        && manifest.current.enabled
+                        && !manifest.current.inhibited
+                        && Self::waiting_for_socket(&error)
+                        && verification.extends(
+                            &self.spec.paths,
+                            started.elapsed(),
+                            lifecycle::OPERATION_TIMEOUT,
+                        ) =>
+                {
+                    return Ok(None);
+                }
+                result => result?,
+            },
+            None => empty_status(&layout),
+        };
         if status.pending.is_none()
             && let Some(update) = ownership::read_update(&layout)?
         {
@@ -361,7 +421,7 @@ impl ServiceManager {
         if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
             status.pending = Some("rolling_back_previous_setup".into());
         }
-        Ok(status)
+        Ok(Some(status))
     }
 
     /// Restore the prior owned registration, or remove a fresh installation.
@@ -490,9 +550,7 @@ impl ServiceManager {
             require_manager_pid(&manager, identity)?;
         }
         if manager.state == ManagerState::Running && daemon.is_none() {
-            return Err(ServiceError::Degraded(
-                "manager reports a running service but its owned daemon is unavailable".into(),
-            ));
+            return Err(ServiceError::Degraded(Self::DAEMON_UNAVAILABLE.into()));
         }
         Ok(Self::observed_status(
             layout, manifest, manager, executable, daemon,

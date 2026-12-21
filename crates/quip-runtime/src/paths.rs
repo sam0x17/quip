@@ -1,3 +1,5 @@
+#[cfg(feature = "client")]
+use std::time::Duration;
 use std::{
     env, io,
     path::{Path, PathBuf},
@@ -75,6 +77,81 @@ impl RuntimePaths {
     }
 }
 
+#[cfg(feature = "client")]
+pub(crate) const MODEL_VERIFICATION_LOCK: &str = "model-startup-verification.lock";
+
+/// During Mac migration the daemon can spend minutes rehashing installed
+/// models before it opens its socket. Only a live verifier earns extra time.
+/// A file left behind by a previous start is normal.
+#[cfg(feature = "client")]
+pub(crate) fn model_verification_running(paths: &RuntimePaths) -> bool {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::unix::fs::MetadataExt;
+
+    if paths.is_remote() || !cfg!(any(target_os = "macos", test)) {
+        return false;
+    }
+    let Ok(fd) = open(
+        paths.config.join(MODEL_VERIFICATION_LOCK),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let file = std::fs::File::from(fd);
+    file.metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0
+            && meta.nlink() == 1
+    }) && matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+/// Last time a single startup wait saw verification in progress. Allow
+/// the daemon its usual startup time after verification, but cap the extra
+/// wait even if a verifier stalls or the service keeps restarting.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerificationWait {
+    last: Option<Duration>,
+    active: bool,
+}
+
+#[cfg(feature = "client")]
+impl VerificationWait {
+    pub(crate) const LIMIT: Duration = Duration::from_secs(10 * 60);
+
+    pub(crate) fn sample(&mut self, paths: &RuntimePaths, elapsed: Duration) {
+        self.active = model_verification_running(paths);
+        if self.active {
+            self.last = Some(elapsed.min(Self::LIMIT));
+        }
+    }
+
+    /// The most recent observation saw an active model check.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn extra(&self) -> Duration {
+        self.last.unwrap_or_default()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn extends(
+        &mut self,
+        paths: &RuntimePaths,
+        elapsed: Duration,
+        grace: Duration,
+    ) -> bool {
+        self.sample(paths, elapsed);
+        self.last.is_some_and(|last| elapsed < last + grace)
+    }
+}
+
 fn absolute(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -97,6 +174,43 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn only_a_private_single_link_verification_file_with_an_exclusive_lock_counts() {
+        use std::{
+            fs,
+            os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(root.path(), root.path()).unwrap();
+        let notice = paths.config.join(MODEL_VERIFICATION_LOCK);
+        assert!(!model_verification_running(&paths));
+        assert!(!notice.exists());
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&notice)
+            .unwrap();
+        file.try_lock_shared().unwrap();
+        assert!(!model_verification_running(&paths));
+        file.unlock().unwrap();
+        file.try_lock().unwrap();
+        assert!(model_verification_running(&paths));
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(!model_verification_running(&paths));
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let other = paths.config.join("other");
+        fs::hard_link(&notice, &other).unwrap();
+        assert!(!model_verification_running(&paths));
+        fs::remove_file(&notice).unwrap();
+        symlink(other, notice).unwrap();
+        assert!(!model_verification_running(&paths));
+    }
 
     #[test]
     fn renamed_client_preserves_the_legacy_pair_until_a_new_journal_is_bound() {

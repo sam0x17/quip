@@ -29,7 +29,8 @@ pub use probe::{OmlxLoad, OmlxOracle};
 #[doc(hidden)]
 pub use verified_model::sparse_verified_fixture;
 pub use verified_model::{
-    ready_model_path, record_verified_model, verified_model_path, verify_model_for_setup,
+    has_model_receipt, ready_model_path, record_verified_model, recover_migrated_models,
+    reverify_model_for_setup, verified_model_path, verify_model_for_setup,
 };
 
 use super::residency::UnloadError;
@@ -79,6 +80,10 @@ pub enum OmlxError {
          repair it"
     )]
     ReviewedCodeChanged { model: &'static str },
+    #[error(
+        "the verification receipt is stale for {model}. Run `quip models verify {model}` to recheck local files. Use `quip model download {model}` to repair missing or damaged files."
+    )]
+    StaleReceipt { model: &'static str },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("could not encode the managed oMLX profile")]

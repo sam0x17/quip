@@ -2302,6 +2302,7 @@ fn a_click_on_the_trust_row_toggles_the_listing_beside_a_progress_row() {
         transition: quip_runtime::daemon_state::DaemonTransition::Restarting,
         since_ms: NOW,
         draining: false,
+        verification: Default::default(),
     });
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     let left = MouseButton::Left;

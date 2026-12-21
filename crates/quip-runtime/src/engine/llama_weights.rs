@@ -42,6 +42,32 @@ pub fn verify_model_for_setup(
     )
 }
 
+/// Rehash all pinned files for an explicit local verification.
+pub fn reverify_model_for_setup(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+    cancellation: &DownloadCancellation,
+    progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, LlamaWeightsError> {
+    let (pin, manifest, files) = model_manifest(model, weights)?;
+    verified_model::reverify_model_for_setup(
+        config,
+        weights,
+        pin,
+        &manifest,
+        &|artifact, file| check_layout(&files, artifact, file),
+        cancellation,
+        progress,
+    )
+}
+
+/// Look for a prior installation at this location, including a missing directory.
+pub fn has_model_receipt(config: &Path, model: &str, weights: &Path) -> bool {
+    catalog_entry(model).is_some()
+        && verified_model::receipt_at_path(config, model, weights, "llama-gguf")
+}
+
 /// Check a verified directory against its receipt without rehashing it,
 /// and read each file's header again, as setup does when it reuses
 /// verified files.

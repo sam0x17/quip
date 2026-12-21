@@ -58,7 +58,7 @@ impl App {
         }
         let elapsed = self.since(view.since_ms);
         let waited = Duration::from_millis(self.clock.now_ms().saturating_sub(view.since_ms));
-        if !view.draining && waited >= view.transition.patience() {
+        if !view.draining && waited >= view.verification.patience(&view.transition) {
             return Some((
                 "error",
                 format!("The Quip daemon is unavailable ({elapsed} · reconnecting)"),
@@ -213,6 +213,7 @@ mod tests {
             transition,
             since_ms: NOW - seconds * 1000,
             draining: false,
+            verification: Default::default(),
         }))
     }
 
@@ -314,6 +315,7 @@ mod tests {
             transition: DaemonTransition::NoService,
             since_ms: NOW - 2_000,
             draining: true,
+            verification: Default::default(),
         })));
         assert_eq!(
             app.connection_progress().unwrap().1,
@@ -330,6 +332,43 @@ mod tests {
         );
         app.update(Update::Connection(None));
         assert_eq!(app.connection_progress(), None);
+    }
+
+    #[test]
+    fn model_verification_and_the_following_launch_keep_the_progress_row_alive_on_mac() {
+        use std::{fs::File, os::unix::fs::OpenOptionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let paths = quip_runtime::RuntimePaths::new(root.path(), root.path()).unwrap();
+        let lock = File::options()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(paths.config.join("model-startup-verification.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let mut app = app();
+        let Update::Connection(Some(mut view)) = outage(DaemonTransition::Starting, 120) else {
+            unreachable!()
+        };
+        view.verification
+            .observe(&paths, &view.transition, Duration::from_secs(119));
+        app.update(Update::Connection(Some(view.clone())));
+        drop(lock);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                app.connection_progress().unwrap().1,
+                "Verifying local models… (2m 0s)"
+            );
+            view.verification
+                .observe(&paths, &view.transition, Duration::from_secs(120));
+            app.update(Update::Connection(Some(view)));
+            assert_eq!(
+                app.connection_progress().unwrap().1,
+                "Starting the daemon… (2m 0s)"
+            );
+        } else {
+            assert_eq!(app.connection_progress().unwrap().0, "error");
+        }
     }
 
     #[test]

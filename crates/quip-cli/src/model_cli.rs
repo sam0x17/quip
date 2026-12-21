@@ -19,6 +19,7 @@ use std::{
 mod inventory;
 pub(crate) mod jobs;
 mod settings_transfer;
+mod verify;
 pub(crate) use inventory::{Host, ModelState, Platform, catalog_commands, inventory};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
@@ -41,6 +42,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) enum ModelAction {
     /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
+    /// Rehash local files against the catalog and refresh valid receipts offline.
+    Verify(ModelVerify),
     /// List the curated models installed on this host, where they are, whether their files match
     /// their verification receipt, and any unfinished install job.
     List(ModelListing),
@@ -117,6 +120,13 @@ pub(crate) struct ModelListing {
 }
 
 #[derive(Args)]
+pub(crate) struct ModelVerify {
+    /// Catalog ID to verify. By default, check every model with local files.
+    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
+    model: Option<String>,
+}
+
+#[derive(Args)]
 pub(crate) struct ModelDownload {
     /// Model variant to download. Defaults to qwen4-abliterated.
     #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
@@ -137,17 +147,21 @@ pub(crate) struct ModelDownload {
 pub(crate) async fn run(
     config: &Path,
     service: Option<&RuntimePaths>,
-    action: &ModelAction,
+    action: Option<&ModelAction>,
+    overview_json: bool,
 ) -> Result<()> {
     let args = match action {
-        ModelAction::Download(args) => args,
-        ModelAction::Install(_)
-        | ModelAction::Jobs(_)
-        | ModelAction::Cancel(_)
-        | ModelAction::Pause(_)
-        | ModelAction::Remove(_)
-        | ModelAction::Resume(_) => unreachable!("model jobs need the state directory"),
-        ModelAction::List(listing) | ModelAction::Available(listing) => {
+        Some(ModelAction::Download(args)) => args,
+        Some(ModelAction::Verify(args)) => return verify::run(config, args.model.as_deref()).await,
+        Some(
+            ModelAction::Install(_)
+            | ModelAction::Jobs(_)
+            | ModelAction::Cancel(_)
+            | ModelAction::Pause(_)
+            | ModelAction::Remove(_)
+            | ModelAction::Resume(_),
+        ) => unreachable!("model jobs need the state directory"),
+        _ => {
             // The service's jobs when it answers, its records otherwise.
             let jobs = match service {
                 Some(paths) => jobs::listing_jobs(paths).await,
@@ -155,10 +169,13 @@ pub(crate) async fn run(
             };
             let inventory = inventory(config, &Host::current()).with_jobs(jobs);
             let output = io::stdout().lock();
-            let written = if matches!(action, ModelAction::List(_)) {
-                inventory.write_list(listing.json, output)
-            } else {
-                inventory.write_available(listing.json, output)
+            let written = match action {
+                None => inventory.write_overview(overview_json, output),
+                Some(ModelAction::List(listing)) => inventory.write_list(listing.json, output),
+                Some(ModelAction::Available(listing)) => {
+                    inventory.write_available(listing.json, output)
+                }
+                _ => unreachable!("expected a listing"),
             };
             // A reader that hangs up early, such as `head`, is not an error.
             return match written {
@@ -350,11 +367,69 @@ mod tests {
     use quip_runtime::settings::{ModelStorage, Settings};
 
     #[test]
+    fn model_and_models_allow_an_overview_and_offline_verification() {
+        for spelling in ["model", "models"] {
+            let args = Arguments::try_parse_from(["quip", spelling]).unwrap();
+            assert!(matches!(
+                args.command,
+                Some(Action::Model {
+                    command: None,
+                    json: false
+                })
+            ));
+            let args = Arguments::try_parse_from(["quip", spelling, "--json"]).unwrap();
+            assert!(matches!(
+                args.command,
+                Some(Action::Model {
+                    command: None,
+                    json: true
+                })
+            ));
+            let args = Arguments::try_parse_from(["quip", spelling, "verify"]).unwrap();
+            let Some(Action::Model {
+                command: Some(command),
+                ..
+            }) = args.command
+            else {
+                panic!("expected a model command");
+            };
+            assert!(!command.uses_service());
+            assert!(matches!(
+                command,
+                ModelAction::Verify(ModelVerify { model: None })
+            ));
+            let args = Arguments::try_parse_from([
+                "quip",
+                spelling,
+                "--config-dir",
+                "/test",
+                "verify",
+                DEFAULT_MODEL_ID,
+            ])
+            .unwrap();
+            assert!(matches!(args.command, Some(Action::Model {
+                command: Some(ModelAction::Verify(ModelVerify { model: Some(id) })), ..
+            }) if id == DEFAULT_MODEL_ID));
+            assert!(Arguments::try_parse_from(["quip", spelling, "verify", "unknown"]).is_err());
+            for command in ["download", "install", "list", "available", "jobs"] {
+                let mut args = vec!["quip", spelling, command];
+                if matches!(command, "download" | "install") {
+                    args.push(DEFAULT_MODEL_ID);
+                } else {
+                    args.push("--json");
+                }
+                assert!(Arguments::try_parse_from(args).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn accepts_the_positional_model_without_a_destination() {
         let arguments =
             Arguments::try_parse_from(["quip", "model", "download", "qwen4-standard"]).unwrap();
         let Some(Action::Model {
-            command: ModelAction::Download(args),
+            command: Some(ModelAction::Download(args)),
+            ..
         }) = arguments.command
         else {
             panic!("expected a model download");

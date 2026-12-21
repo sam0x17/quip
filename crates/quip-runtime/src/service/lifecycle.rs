@@ -94,7 +94,7 @@ impl LifecycleControl for SocketLifecycle {
 fn lifecycle_error(error: crate::RuntimeError) -> ServiceError {
     ServiceError::Lifecycle(error.to_string())
 }
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 impl ServiceManager {
@@ -164,7 +164,8 @@ impl ServiceManager {
                 self.enable_manager(layout, manifest).await?;
             }
             self.activate_manager(layout, manifest).await?;
-            let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+            let started = tokio::time::Instant::now();
+            let mut verification = crate::paths::VerificationWait::default();
             loop {
                 if let Some(status) = self.live(layout, Some(manifest)).await? {
                     if !status.admission_open {
@@ -193,7 +194,10 @@ impl ServiceManager {
                         Err(error) => return Err(error),
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let elapsed = started.elapsed();
+                let verifying = self.spec.platform == ServicePlatform::Launchd
+                    && verification.extends(&self.spec.paths, elapsed, OPERATION_TIMEOUT);
+                if elapsed >= OPERATION_TIMEOUT && !verifying {
                     return Err(ServiceError::Lifecycle(
                         "started daemon did not become ready".into(),
                     ));

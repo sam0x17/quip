@@ -89,7 +89,10 @@ pub(crate) async fn run(paths: &RuntimePaths, action: &ModelAction) -> Result<()
         ModelAction::Pause(args) => pause(paths, args).await,
         ModelAction::Resume(args) => resume(paths, args).await,
         ModelAction::Remove(args) => remove(&mut Service::new(paths), args).await,
-        ModelAction::Download(_) | ModelAction::List(_) | ModelAction::Available(_) => {
+        ModelAction::Download(_)
+        | ModelAction::List(_)
+        | ModelAction::Available(_)
+        | ModelAction::Verify(_) => {
             unreachable!("handled without the service")
         }
     }
@@ -734,7 +737,7 @@ async fn install(paths: &RuntimePaths, args: &ModelInstall) -> Result<()> {
                 model_flag: None,
                 destination,
             });
-            return super::run(&paths.config, Some(paths), &download).await;
+            return super::run(&paths.config, Some(paths), Some(&download), false).await;
         }
     };
     if job.phase == ModelJobPhase::Paused {

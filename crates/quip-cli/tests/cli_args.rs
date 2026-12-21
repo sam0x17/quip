@@ -362,6 +362,37 @@ fn other_commands_and_conflicts_keep_the_parsers_error() {
     }
 }
 
+#[test]
+fn bare_words_and_attachments_print_exactly_the_long_help_without_opening_a_chat() {
+    let fixture = Fixture::new();
+    let directory = fixture.directory.path();
+    let help = fixture.run(&["--help"]);
+    assert!(help.status.success() && !help.stdout.is_empty());
+    std::fs::write(directory.join("file"), "private attachment").unwrap();
+    for arguments in [
+        &["random", "text"][..],
+        &["random text"],
+        &["please", "clean"],
+        &["@file"],
+        &["@missing-file", "read this"],
+    ] {
+        let output = fixture.run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert_eq!(output.stdout, help.stdout, "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
+        assert_eq!(
+            fixture.listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{arguments:?}"
+        );
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read(directory.join("file")).unwrap(),
+            b"private attachment"
+        );
+    }
+}
+
 /// The help and the version still print when the chat flags are valid.
 #[test]
 fn the_help_and_the_version_print_without_a_refused_option() {

@@ -1313,23 +1313,71 @@ fn summary_text(summary: &CapacitySummary) -> String {
 }
 
 fn confirm(question: &str) -> io::Result<bool> {
-    eprint!("{question} [y/N] ");
-    io::stderr().flush()?;
+    confirm_with(question, false, io::stdin().lock(), io::stderr().lock())
+}
+
+fn confirm_with(
+    question: &str,
+    default_yes: bool,
+    mut input: impl io::BufRead,
+    mut output: impl Write,
+) -> io::Result<bool> {
+    let choice = if default_yes { "[Y/n]" } else { "[y/N]" };
+    write!(output, "{question} {choice} ")?;
+    output.flush()?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+    if input.read_line(&mut answer)? == 0 {
+        return Ok(false);
+    }
+    Ok((default_yes && matches!(answer.as_str(), "\n" | "\r\n"))
+        || answer.trim().eq_ignore_ascii_case("yes")
+        || answer.trim().eq_ignore_ascii_case("y"))
+}
+
+#[test]
+fn default_yes_requires_an_answer_or_an_explicit_enter() {
+    for (answer, yes) in [
+        ("", false),
+        ("\n", true),
+        ("\r\n", true),
+        ("y\n", true),
+        ("YES\n", true),
+        ("n\n", false),
+        ("no\n", false),
+        ("maybe\n", false),
+    ] {
+        let mut output = Vec::new();
+        assert_eq!(
+            confirm_with("Install?", true, answer.as_bytes(), &mut output).unwrap(),
+            yes
+        );
+        assert_eq!(output, b"Install? [Y/n] ");
+    }
+    assert!(!confirm_with("Unpin?", false, &b"\n"[..], io::sink()).unwrap());
 }
 
 /// [`confirm`] on a thread of its own, so an interrupt can stop the wait
 /// for the answer. That thread is not joined: after an interrupt it waits
 /// for a line on standard input until the process exits.
 fn confirm_aside(question: &str) -> impl Future<Output = io::Result<bool>> + Send + use<> {
+    confirm_background(question, false)
+}
+
+pub(crate) fn confirm_background(
+    question: &str,
+    default_yes: bool,
+) -> impl Future<Output = io::Result<bool>> + Send + use<> {
     let question = question.to_owned();
     let (answer, answered) = tokio::sync::oneshot::channel();
     let asked = std::thread::Builder::new()
         .name("quip-confirm".into())
         .spawn(move || {
-            let _ = answer.send(confirm(&question));
+            let _ = answer.send(confirm_with(
+                &question,
+                default_yes,
+                io::stdin().lock(),
+                io::stderr(),
+            ));
         });
     async move {
         asked?;

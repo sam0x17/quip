@@ -322,13 +322,15 @@ In a second terminal, set `QUIP_DEV_BIN`, `STRAPON_HOME`, and
 ```sh
 cd /absolute/project/path
 "$QUIP_DEV_BIN"
-"$QUIP_DEV_BIN" 'Inspect the failing tests'
+"$QUIP_DEV_BIN" --print 'Inspect the failing tests'
 "$QUIP_DEV_BIN" resume
 "$QUIP_DEV_BIN" resume SESSION_ID
 "$QUIP_DEV_BIN" continue
 ```
 
-Each line is a separate way to open a chat. `resume` opens the cross-project
+Run the binary alone for an interactive chat or use `--print` for one
+answer. Bare text or an `@file` by itself shows `quip --help` and exits
+without opening a chat. `resume` opens the cross-project
 picker or attaches directly by ID. `continue` selects the most recently updated,
 nonarchived root chat for the current directory. `--resume` (or `-r`),
 `--continue` (or `-c`), and `--session SESSION_ID` provide equivalent
@@ -384,6 +386,25 @@ user lingering is on. `quip setup` and `quip doctor` check it with
 Quip never enables it. The service starts the Quip daemon and connects to the
 configured endpoint.
 Engine installation and ownership are separate milestones.
+
+On macOS, a service status check repeats three times if launchd is
+changing the process. A persistent transition reports the daemon error
+log under the state directory, normally
+`~/.local/share/quip/logs/service.stderr.log`. For a scheduled start,
+Quip includes the last nonzero exit code when launchd reports one.
+Status checks do not stop the daemon or repeat service changes.
+
+After a move to another Mac, even unchanged weights can have new file
+identities. At startup the managed oMLX daemon checks the default model
+first, then the other installed models. If a stale receipt still names
+the same directory, model revision and pinned hashes, Quip rehashes the
+files offline. It replaces the receipt only if every file matches. A
+failed check on an optional model leaves that model out of the engine.
+
+If startup still reports a stale receipt, run `quip models verify ID`
+for the model named in the error. This works while the daemon is down.
+Use `quip model download ID` to repair missing or damaged files. Check
+`quip daemon status` after launchd retries, then retry `quip update`.
 
 For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
@@ -3221,7 +3242,7 @@ continue`, where `-nt`, `-nbt` and `-xt` also stand for `--no-tools`,
 `--no-builtin-tools` and `--exclude-tools`:
 
 ```sh
-quip --tools read,grep 'Review the parser'     # Only read and grep
+quip --tools read,grep -p 'Review the parser'  # Only read and grep
 quip -t -bash -p 'Summarize the README'        # The defaults without bash
 quip -nt -p 'Answer from what you know'        # No tools at all
 quip -nbt                                       # Agent, Git, MCP and extension tools only
@@ -4255,6 +4276,35 @@ is not sandboxed.
 
 ### Prepare model files
 
+Run `quip models` or `quip model` for an overview. **Installed models**
+shows local copies, including complete downloads that need verification.
+**Available to download** shows the remaining catalog entries with the
+exact command for each download. `quip models --json` returns separate
+`installed` and `available` arrays. The singular and plural spellings
+also accept the same subcommands.
+
+`quip models verify` checks all local catalog models at their configured
+locations. Use `quip models verify qwen4-standard` to check just one.
+Verification reads every file against its pinned digest, even when the
+receipt is current. It refreshes each successful model's receipt and
+reports failures with a nonzero exit status. It needs no running daemon
+or network access. It leaves the model files and saved locations alone.
+
+Interactive setup offers tab completion for model IDs in `download`,
+`install` and `verify`. Press Enter at `[Y/n]` to accept. Setup shows
+the target path and preserves existing profile content. The script uses
+the catalog from the installed build and runs without contacting Quip.
+
+| Shell | Standard setup location | Load in this shell |
+| --- | --- | --- |
+| Bash | `~/.bashrc` | `source <(quip completions bash)` |
+| Zsh | `~/.zshrc` | `source <(quip completions zsh)` |
+| Fish | `~/.config/fish/completions/quip.fish` | `quip completions fish \| source` |
+
+Open a new shell to use the installed script. If you manage your own
+profile, `quip completions zsh` prints the script for inspection. Replace
+`zsh` with `bash` or `fish` for those shells.
+
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 `quip setup` prepares the pinned oMLX environment and starts the owned Quip
 daemon. It installs Lightpanda when enabled. It ends with `Quip is ready`
@@ -4466,8 +4516,8 @@ platform offers that are not installed, with their size, a state and the
 command that downloads each, `quip model download ID`. The states are `not
 downloaded`; `partial, 12.3 GB present` for a stopped download; `downloaded,
 not verified` when every file is present at its pinned size but no receipt
-matches, as after a restore from a backup, which the same command verifies
-without downloading. On a Mac, `in the earlier install` means the model
+matches, as after a restore from a backup. Run `quip models verify ID`
+to check that copy offline. On a Mac, `in the earlier install` means the model
 exists at its old location, its new location is empty and no override is
 saved. Use `quip setup --model ID` to verify and reuse it. The state
 `could not check: REASON` covers errors such as `permission denied`,
@@ -11035,11 +11085,13 @@ turn can return its partial assistant text with a nonzero exit status.
 "$QUIP_DEV_BIN" --print --session SESSION_ID 'Check the latest change'
 "$QUIP_DEV_BIN" --print --model ID --thinking low 'Explain this project'
 "$QUIP_DEV_BIN" --json 'Explain this project'
-printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
+printf 'A failing test log\n' | "$QUIP_DEV_BIN" --print 'Find the cause'
 ```
 
-Redirected stdin or stdout selects print mode automatically. Piped input must be
-UTF-8 and precedes the explicit prompt without an inserted separator.
+Redirected stdin or stdout selects print mode automatically when you run
+Quip without arguments. Include `--print` to add a prompt on the command
+line. Piped input must be UTF-8 and precedes the explicit prompt without
+an inserted separator.
 Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.

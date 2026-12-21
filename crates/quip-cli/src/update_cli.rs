@@ -299,6 +299,37 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     Ok(())
 }
 
+// A copied model can prevent service startup before an update even
+// checks for a new build. Only report a verified local preflight error.
+// Never display launchd output, log contents or arbitrary settings errors.
+fn explain_startup(
+    mut error: ServiceError,
+    check: impl FnOnce() -> Option<quip_runtime::settings::SettingsError>,
+) -> ServiceError {
+    use quip_runtime::{engine::omlx::OmlxError, settings::SettingsError};
+    if let ServiceError::ManagerTransition(detail) = &mut error
+        && let Some(SettingsError::ManagedOmlx(
+            problem @ (OmlxError::StaleReceipt { .. } | OmlxError::ReviewedCodeChanged { .. }),
+        )) = check()
+    {
+        detail.push_str(&format!(" Model check failed. {problem}"));
+    }
+    error
+}
+
+pub(crate) fn explain_service_startup(paths: &RuntimePaths, error: ServiceError) -> ServiceError {
+    explain_startup(error, || {
+        let snapshot = quip_runtime::settings::SettingsStore::open(&paths.config)
+            .ok()?
+            .load()
+            .ok()?;
+        snapshot
+            .settings
+            .managed_omlx_plan(&paths.config, std::env::current_exe().ok()?)
+            .err()
+    })
+}
+
 async fn update(
     paths: RuntimePaths,
     options: UpdateArgs,
@@ -321,7 +352,12 @@ async fn update(
         .ok_or("HOME is unset; a user service needs its home directory")?;
     let queue = UpdateQueue::open(&paths)?.ok_or("install a Quip user service before updating")?;
     let running_cli = manager(&paths, &home, std::env::current_exe()?)?;
-    let before = running_cli.status().await?;
+    let before = running_cli.status().await.map_err(|error| {
+        if options.automatic || queued_only {
+            return error;
+        }
+        explain_service_startup(&paths, error)
+    })?;
     if !before.installed {
         return Err("install a Quip user service before updating".into());
     }
@@ -664,6 +700,31 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_updates_show_only_confirmed_model_repairs() {
+        use quip_runtime::{engine::omlx::OmlxError, settings::SettingsError};
+        let transition = || ServiceError::ManagerTransition("waiting".into());
+        let error = explain_startup(transition(), || {
+            Some(SettingsError::ManagedOmlx(OmlxError::StaleReceipt {
+                model: "qwen4-abliterated",
+            }))
+        });
+        assert!(
+            error
+                .to_string()
+                .contains("quip models verify qwen4-abliterated")
+        );
+        assert_eq!(
+            explain_startup(transition(), || Some(SettingsError::Invalid("private"))).to_string(),
+            transition().to_string()
+        );
+        let busy = ServiceError::Busy("busy".into());
+        assert!(matches!(
+            explain_startup(busy, || panic!()),
+            ServiceError::Busy(_)
+        ));
+    }
 
     #[tokio::test]
     async fn the_drain_decision_precedes_execution_checks() {

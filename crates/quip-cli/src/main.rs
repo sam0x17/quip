@@ -17,6 +17,7 @@ mod cargo_install;
 mod chat_flags;
 mod clean_cli;
 mod companion;
+mod completions;
 mod connect_cli;
 mod daemon_cli;
 mod dashboard;
@@ -94,7 +95,7 @@ struct Arguments {
     /// saved ui.tui_mode setting, which defaults to fullscreen.
     #[arg(long, global = true, value_enum, overrides_with = "tui_mode")]
     tui_mode: Option<TuiMode>,
-    /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
+    /// Prompt and @file attachments for --print. Bare text shows help.
     #[arg(value_name = "PROMPT_OR_@FILE")]
     prompt: Vec<String>,
     // A repeated chat option is not an error: its last occurrence wins.
@@ -192,6 +193,20 @@ impl SelectionArgs {
 }
 
 impl Arguments {
+    fn bare_prompt(&self) -> bool {
+        // Clap can also parse a subcommand after a free word. Never run
+        // that command for a typo such as "quip please clean".
+        !self.prompt.is_empty()
+            && !self.print
+            && self.mode.is_none()
+            && !self.json
+            && self.export.is_none()
+            && self.selection.target().is_none()
+            && self.chat.session_id.is_none()
+            && self.chat.fork.is_none()
+            && self.chat.list_models.is_none()
+    }
+
     fn rpc(&self) -> bool {
         self.mode == Some(ChatMode::Rpc)
             || matches!(self.command, Some(Action::Rpc { raw_ipc: false, .. }))
@@ -299,6 +314,11 @@ impl From<TuiMode> for quip_tui::TerminalMode {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Print shell completion instructions for model commands.
+    Completions {
+        #[arg(value_enum)]
+        shell: completions::Shell,
+    },
     /// Open a remote Quip chat over SSH, keeping this terminal and clipboard local.
     Connect(connect_cli::Options),
     /// Resolve the remote endpoint and chat before starting a local terminal client.
@@ -393,10 +413,14 @@ enum Action {
         #[command(subcommand)]
         command: migration_cli::MigrationAction,
     },
-    /// List and download the curated models for a local inference backend.
+    /// Show installed models and available downloads, or manage a local model.
+    #[command(visible_alias = "models")]
     Model {
+        /// Print the model inventory as a single JSON object.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
-        command: model_cli::ModelAction,
+        command: Option<model_cli::ModelAction>,
     },
     /// Watch GPU use, running chats and agents. Redirect output for a JSON snapshot.
     Status {
@@ -744,6 +768,15 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
             parsed.unwrap_or_else(|error| error.exit())
         }
     };
+    if arguments.bare_prompt() {
+        diagnostics::report(arguments.chat.setup().1)?;
+        Arguments::command().print_long_help()?;
+        return Ok(());
+    }
+    if let Some(Action::Completions { shell }) = arguments.command {
+        completions::run(shell)?;
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let Some(Action::ClipboardRead { name }) = &arguments.command {
         quip_tui::write_macos_clipboard(name.as_deref())?;
@@ -967,8 +1000,16 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         return listing.await;
     }
-    if let Some(Action::Model { command }) = &arguments.command {
-        if command.uses_service() {
+    if let Some(Action::Model { command, json }) = &arguments.command {
+        if *json && command.is_some() {
+            return Err(
+                "For a model subcommand that supports --json, put the flag after the subcommand."
+                    .into(),
+            );
+        }
+        if let Some(command) = command
+            && command.uses_service()
+        {
             let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
             return model_cli::jobs::run(&paths, command).await;
         }
@@ -979,7 +1020,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             Some(config) => config,
             None => RuntimePaths::from_environment()?.config,
         };
-        return model_cli::run(&config, service.as_ref(), command).await;
+        return model_cli::run(&config, service.as_ref(), command.as_ref(), *json).await;
     }
     let paths = runtime_paths(arguments.state_dir, arguments.config_dir)?;
     // The models are listed before piped input is read or a chat opens, and
@@ -1065,6 +1106,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Extension { command } => extension_cli::run(paths, command).await?,
         Action::Trust { command } => trust_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
+        Action::Completions { .. } => unreachable!("completed before runtime startup"),
         Action::Clean => clean_cli::run(&paths).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
@@ -1204,6 +1246,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
                 | Action::Trust { .. }
+                | Action::Completions { .. }
                 | Action::Clean
                 | Action::Update(_)
                 | Action::Goal(_)
@@ -2073,6 +2116,40 @@ async fn fork_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_prompts_show_help_without_changing_explicit_launch_modes() {
+        for line in [
+            "quip typo",
+            "quip verify models",
+            "quip please clean",
+            "quip hello",
+            "quip @file",
+        ] {
+            assert!(
+                Arguments::try_parse_from(line.split_whitespace())
+                    .unwrap()
+                    .bare_prompt(),
+                "{line}"
+            );
+        }
+        for line in [
+            "quip",
+            "quip resume",
+            "quip --print hello",
+            "quip -p hello",
+            "quip --mode=rpc hello",
+            "quip model download qwen4-standard",
+            "quip completions zsh",
+        ] {
+            assert!(
+                !Arguments::try_parse_from(line.split_whitespace())
+                    .unwrap()
+                    .bare_prompt(),
+                "{line}"
+            );
+        }
+    }
 
     /// Clap checks a command's definition only when it first parses one in a
     /// debug build, so a clash, such as a chat flag that takes the ID of

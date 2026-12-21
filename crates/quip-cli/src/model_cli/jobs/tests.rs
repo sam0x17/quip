@@ -183,7 +183,10 @@ fn exit_code(error: &(dyn Error + 'static)) -> ExitCode {
 fn the_job_commands_parse() {
     let parsed = |args: &[&str]| -> ModelAction {
         match Arguments::try_parse_from(args).unwrap().command {
-            Some(Action::Model { command }) => command,
+            Some(Action::Model {
+                command: Some(command),
+                ..
+            }) => command,
             _ => panic!("expected a model command"),
         }
     };

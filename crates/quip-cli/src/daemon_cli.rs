@@ -129,6 +129,21 @@ pub(crate) fn preflight_start(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
+/// Run only on a real launch, never for a diagnostic read. The model
+/// locks and file hashes are blocking and may cover tens of gigabytes.
+async fn recover_copied_models(paths: &RuntimePaths, settings: &Settings) -> Result<()> {
+    if cfg!(target_os = "macos") && matches!(settings.execution, ExecutionSettings::ManagedOmlx(_))
+    {
+        let config = paths.config.clone();
+        let settings = settings.clone();
+        tokio::task::spawn_blocking(move || {
+            quip_runtime::engine::omlx::recover_migrated_models(&config, &settings)
+        })
+        .await??;
+    }
+    Ok(())
+}
+
 pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
     match action {
         DaemonAction::Run(options) => {
@@ -155,6 +170,9 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                 action,
                 DaemonAction::Install | DaemonAction::Start | DaemonAction::Restart { .. }
             ) {
+                if let (_, Some(saved)) = load_settings(&paths)? {
+                    recover_copied_models(&paths, &saved.settings).await?;
+                }
                 preflight_start(&paths)?;
             }
             // Settings this build reads may hold a table the build a
@@ -414,6 +432,7 @@ async fn foreground(
     // Resolve credentials and validate the full profile before the daemon
     // acquires its state directory or starts accepting any work.
     let executable = std::env::current_exe()?;
+    recover_copied_models(&paths, &effective).await?;
     let options = prepare_execution(&paths, &effective, executable.clone(), mode)?;
     if let Some(plan) = &options.managed_llama {
         for notice in plan.host_notices() {

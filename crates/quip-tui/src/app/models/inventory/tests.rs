@@ -151,6 +151,7 @@ async fn reconnect_discards_prior_inventory_and_rereads_the_open_picker() {
         transition: DaemonTransition::NoService,
         since_ms: 0,
         draining: false,
+        verification: Default::default(),
     })));
     assert!(late.send(None).is_err());
     assert!(app.models.catalog.latest.is_none());

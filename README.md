@@ -49,6 +49,8 @@ Building Quip needs Rust 1.89 or later with Cargo, and a C compiler and linker. 
 
 ## Setup
 
+Interactive setup offers tab completion for `quip model download` in standard Bash, Zsh and Fish profiles. Press Enter at `[Y/n]` to accept, then open a new shell. For Bash login shells, make sure your login profile loads `~/.bashrc`. To load completions in your current shell, run `source <(quip completions zsh)`, `source <(quip completions bash)` or `quip completions fish | source`.
+
 ### Mac
 
 On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and Cargo on your PATH, install Quip and start its user service:
@@ -73,6 +75,8 @@ Setup installs a private llama.cpp CUDA environment and a systemd user service. 
 
 ### Other models
 
+Run `quip models` for separate tables of installed models and available downloads. Each download has a command you can copy, such as `quip model download qwen4-standard`. Use `quip models verify` to check all local models offline, or `quip models verify qwen4-standard` to check just one.
+
 Open `/model` to see which models are installed and which you can download. With `quip connect`, the list and download progress come from the remote machine. You can switch this chat to a model it serves. To install or remove files or change the default, open Quip on that machine.
 
 In a local chat, choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
@@ -81,7 +85,7 @@ After verification, **Switch this chat** uses the model for this chat when the e
 
 To review the files that would be removed, use `/model remove ID`. The initial selection is **Cancel**. To unregister a model and keep its files, run `quip model remove ID --keep-files`.
 
-In a shell, `quip model available` lists downloads and `quip model list` shows installed locations. Run `quip model install ID` to follow a service job, or add `--detach` to leave it running. `quip model jobs` shows job IDs for `quip model pause JOB`, `quip model resume JOB` and `quip model cancel JOB`. Cancel keeps downloaded files. With no running service, an interactive install can download in the terminal. A detached install requires the service.
+Run `quip model install ID` to follow a service job, or add `--detach` to leave it running. `quip model jobs` shows job IDs for `quip model pause JOB`, `quip model resume JOB` and `quip model cancel JOB`. Cancel keeps downloaded files. With no running service, an interactive install can download in the terminal. A detached install requires the service.
 
 [Prepare model files](https://github.com/sam0x17/quip/blob/main/docs/development.md#prepare-model-files) · [Model install jobs](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-install-jobs)
 
@@ -109,9 +113,13 @@ The Git install checks for updates when you open a terminal chat and every five 
 
 Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
+Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
+
+### Moving to a new machine
+
 Run `quip clean` before a migration to clear cached builds in `~/.quip/target` and the managed oMLX inference cache. Quip keeps your models, chats and settings. On macOS, Quip marks both caches for exclusion from Time Machine. The next update and the first prompt after cleanup can take longer.
 
-Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
+After a move to another Mac, Quip automatically rechecks copied oMLX models at startup if their verification receipts still match the paths and catalog entries. If a receipt is still stale, run `quip models verify ID` even if the daemon is down. Use `quip model download ID` to repair missing or damaged files.
 
 ## Quick start
 
@@ -127,7 +135,7 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Type `/hotkeys` in a chat for the keyboard shortcuts.
+Bare text such as `quip hello` shows the same help as `quip --help`. Type `/hotkeys` in a chat for the keyboard shortcuts.
 
 ## Using Quip
 
@@ -137,7 +145,7 @@ A plain `quip` launch starts with a blank draft. Quip saves the chat when you se
 
 Use `/anon` to keep a conversation in memory. In an existing conversation you can start empty or copy the current context. The original stays saved. An empty chat goes straight into anonymous mode. Closing or disconnecting discards the private conversation. Changes to files and other tool effects persist. External tools and model providers may retain data.
 
-Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In the terminal, drop files into the editor or press Ctrl-V to paste. Quip captures the contents when you paste, including when you queue the message for later. In a remote chat, transfer starts before you press Enter.
+Attach files in print mode with `quip --print "@notes for review.md" @screenshot.png "Compare these"`. In the terminal, drop files into the editor or press Ctrl-V to paste. Quip captures the contents when you paste, including when you queue the message for later. In a remote chat, transfer starts before you press Enter.
 
 Quip accepts PNG, JPEG, GIF and WebP images. You can attach up to 16 files totaling 32 MiB. Quip keeps images that fit and shrinks larger pastes locally to fit both the 16 MiB per-image limit and the space left in the draft. It reserves space for documents first, then shares the rest among the new images. Resizing is limited to 40 megapixels. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
 

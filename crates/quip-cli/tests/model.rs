@@ -1,5 +1,5 @@
-//! `quip model list` and `quip model available` in a throwaway home: what
-//! a fresh install has, as text and JSON, without a daemon or a download.
+//! Model inventory, verification and completions in a throwaway home
+//! without a daemon or a download.
 
 use serde_json::Value;
 use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
@@ -38,6 +38,54 @@ fn private_home() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     root
+}
+
+#[test]
+fn both_model_spellings_show_the_inventory_and_verify_an_empty_home_offline() {
+    let root = private_home();
+    let home = root.path();
+    let available: Value =
+        serde_json::from_str(&quip(home, &["model", "available", "--json"])).unwrap();
+    for name in ["model", "models"] {
+        let shown = quip(home, &[name]);
+        let inventory: Value = serde_json::from_str(&quip(home, &[name, "--json"])).unwrap();
+        assert_eq!(inventory["installed"], serde_json::json!([]));
+        assert_eq!(inventory["available"], available["models"]);
+        if SUPPORTED {
+            let (installed, downloads) = shown.split_once("Available to download\n").unwrap();
+            assert!(installed.starts_with("Installed models\n"), "{shown}");
+            assert!(installed.contains("No installed models"), "{shown}");
+            for entry in quip_models::catalog::MODEL_CATALOG {
+                let command = format!("quip model download {}", entry.id);
+                assert!(
+                    downloads.lines().any(|line| line.ends_with(&command)),
+                    "{shown}"
+                );
+            }
+        }
+        let verified = quip(home, &[name, "verify"]);
+        assert!(verified.contains("No local models to verify"), "{verified}");
+        assert!(!home.join(".quip").exists());
+    }
+}
+
+#[test]
+fn explicit_completions_print_shell_scripts_without_installing_them() {
+    let root = private_home();
+    for (shell, registration) in [
+        ("bash", "complete -o"),
+        ("zsh", "compdef _quip_models quip"),
+        ("fish", "complete -c quip"),
+    ] {
+        let script = quip(root.path(), &["completions", shell]);
+        assert!(script.contains(registration), "{shell}: {script}");
+        assert!(script.contains("download") && script.contains("verify"));
+        assert!(!script.contains("@models@"));
+        for entry in quip_models::catalog::MODEL_CATALOG {
+            assert!(script.contains(entry.id), "{shell}: {}", entry.id);
+        }
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
 }
 
 #[test]

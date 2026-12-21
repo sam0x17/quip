@@ -30,6 +30,16 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 #[error("the model directory contains an unpinned entry")]
 struct UnpinnedEntry;
 
+#[derive(Debug, thiserror::Error)]
+#[error("a model file differs from its pinned content")]
+struct DigestMismatch;
+
+fn digest_mismatch(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<DigestMismatch>())
+}
+
 pub(crate) fn is_unpinned_entry(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -40,6 +50,8 @@ pub(crate) fn is_unpinned_entry(error: &io::Error) -> bool {
 pub enum ModelVerificationError {
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("the verification receipt is stale; verify the model before starting it")]
+    Stale { model: &'static str },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("could not encode the model verification receipt")]
@@ -208,6 +220,140 @@ pub(super) fn verify_model_for_setup(
         &mut progress,
     )?;
     Ok(directory.canonical)
+}
+
+/// Explicit verification always reads the bytes, even for a current receipt.
+pub(super) fn reverify_model_for_setup(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+    check: ContentCheck<'_>,
+    cancellation: &DownloadCancellation,
+    mut progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, ModelVerificationError> {
+    let directory = ModelDirectory::open(weights, pin, manifest)?;
+    let config = config_directory(config)?;
+    let before = directory.snapshot(false)?;
+    let result = directory.hash_and_record(&config, check, cancellation, &mut progress);
+    if matches!(&result, Err(ModelVerificationError::Io(error)) if digest_mismatch(error))
+        && directory.check_receipt(&config).is_ok()
+    {
+        // Silent corruption can leave every file stamp unchanged. Retire
+        // only a receipt that would still authorize this exact snapshot.
+        // A stale receipt, cancellation or read error needs no such action.
+        let name = directory.receipt_name();
+        config
+            .remove(&name, || {
+                if directory.snapshot(false)? != before || directory.check_receipt(&config).is_err()
+                {
+                    return Err(SettingsError::Conflict);
+                }
+                Ok(())
+            })
+            .map_err(receipt_error)?;
+    }
+    result?;
+    Ok(directory.canonical)
+}
+
+/// A receipt at the configured location is evidence of a previously
+/// installed model even if its directory has since disappeared.
+pub(super) fn receipt_at_path(config: &Path, model: &str, weights: &Path, format: &str) -> bool {
+    let path = fs::canonicalize(weights).unwrap_or_else(|_| weights.to_owned());
+    let name = receipt_name(format, model, &path);
+    config_directory(config)
+        .is_ok_and(|config| matches!(config.read(&name, MAX_RECEIPT_BYTES), Ok(Some(_))))
+}
+
+/// Only an existing receipt for these pins may trigger automatic repair.
+/// The metadata comparison decides whether to attempt a full hash. It
+/// cannot authorize the files. Callers hold the model installation lock.
+pub(super) fn refresh_after_copy(
+    config: &Path,
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+    progress: &mut impl FnMut(DownloadProgress),
+) -> Result<bool, ModelVerificationError> {
+    let source = ModelDirectory::open(weights, pin, manifest)?;
+    let config = config_directory(config)?;
+    let Some(bytes) = config
+        .read(&source.receipt_name(), MAX_RECEIPT_BYTES)
+        .map_err(receipt_error)?
+    else {
+        return Ok(false);
+    };
+    let saved: Receipt = serde_json::from_slice(&bytes)?;
+    let now = source.snapshot(false)?;
+    if saved == now
+        || saved.version != now.version
+        || saved.canonical_path != now.canonical_path
+        || saved.format != now.format
+        || saved.model != now.model
+        || saved.repository != now.repository
+        || saved.revision != now.revision
+        || saved.artifacts.len() != now.artifacts.len()
+        || !now.artifacts.iter().all(|(name, file)| {
+            saved
+                .artifacts
+                .get(name)
+                .is_some_and(|old| old.sha256 == file.sha256)
+        })
+    {
+        return Ok(false);
+    }
+
+    // launchd retries failed starts. Do not repeatedly hash a corrupt
+    // snapshot on every retry. A changed file or explicit verification
+    // always gets a fresh chance. This marker can only suppress a retry.
+    let rejected = format!("{}.rejected", source.receipt_name());
+    let digest = Sha256::digest(serde_json::to_vec(&now)?);
+    const MARKER: &[u8] = b"Quip rejected model v1\n";
+    let marker = [MARKER, &digest[..]].concat();
+    let prior = config
+        .read(&rejected, marker.len())
+        .map_err(receipt_error)?;
+    if prior.as_ref() == Some(&marker) {
+        return Err(ModelVerificationError::Stale { model: pin.model });
+    }
+    match source.hash_and_record(
+        &config,
+        &no_content_check,
+        &DownloadCancellation::new(),
+        progress,
+    ) {
+        Ok(()) => {
+            if prior
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() == marker.len() && bytes.starts_with(MARKER))
+            {
+                let _ = config.remove(&rejected, || {
+                    if config.read(&rejected, marker.len())? != prior {
+                        return Err(SettingsError::Invalid("the model rejection marker changed"));
+                    }
+                    Ok(())
+                });
+            }
+            Ok(true)
+        }
+        Err(ModelVerificationError::Io(error)) if digest_mismatch(&error) => {
+            if source.snapshot(false).is_ok_and(|after| after == now) {
+                let _ = config.write(&rejected, &marker, || {
+                    if config.read(&rejected, marker.len())?.is_some_and(|bytes| {
+                        bytes.len() != marker.len() || !bytes.starts_with(MARKER)
+                    }) {
+                        return Err(SettingsError::Invalid(
+                            "unrecognized model rejection marker",
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+            Err(ModelVerificationError::Stale { model: pin.model })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Check a directory against its receipt without rehashing, then run
@@ -432,12 +578,13 @@ impl<'a> ModelDirectory<'a> {
                         last_report = now;
                     }
                 }
-                if hex(&hash.finalize()) != artifact.sha256()
-                    || FileStamp::checked(&file.metadata()?, artifact.size())? != identity
-                {
+                if FileStamp::checked(&file.metadata()?, artifact.size())? != identity {
                     return Err(invalid_weights(
-                        "a model file differs from its pinned content",
+                        "a model file changed while it was being verified",
                     ));
+                }
+                if hex(&hash.finalize()) != artifact.sha256() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, DigestMismatch));
                 }
                 sample.verified_files += 1;
                 sample.verified_bytes += artifact.size();
@@ -488,9 +635,9 @@ impl<'a> ModelDirectory<'a> {
             ModelVerificationError::Invalid("the model verification receipt is invalid")
         })?;
         if self.snapshot(false)? != saved {
-            return Err(ModelVerificationError::Invalid(
-                "the verification receipt is stale; verify the model before starting it",
-            ));
+            return Err(ModelVerificationError::Stale {
+                model: self.pin.model,
+            });
         }
         Ok(())
     }
@@ -526,6 +673,17 @@ impl<'a> ModelDirectory<'a> {
         if self.check_receipt(config).is_ok() {
             return self.check_contents(check);
         }
+        self.hash_and_record(config, check, cancel, progress)
+    }
+
+    fn hash_and_record(
+        &self,
+        config: &Directory,
+        check: ContentCheck<'_>,
+        cancel: &DownloadCancellation,
+        progress: &mut impl FnMut(DownloadProgress),
+    ) -> Result<(), ModelVerificationError> {
+        check_cancelled(cancel)?;
         // Hash the same descriptors whose identities are recorded. The
         // downloader's completion alone does not bind this later path lookup.
         let receipt = self.snapshot_with_progress(true, cancel, progress)?;
@@ -632,6 +790,135 @@ mod tests {
         let manifest =
             ArtifactManifest::new(MODEL_CATALOG[0].mac_artifact.revision, vec![artifact]).unwrap();
         (config, weights, manifest)
+    }
+
+    #[test]
+    fn migrated_files_require_fresh_hashes_before_the_receipt_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights, manifest) = fixture(root.path());
+        let config = config_directory(&config).unwrap();
+        let model = mac_pin();
+        let original = ModelDirectory::open(&weights, model, &manifest).unwrap();
+        original.record(&config).unwrap();
+        let prior = root.path().join("prior");
+        fs::rename(&weights, &prior).unwrap();
+        fs::create_dir(&weights).unwrap();
+        let migrated = weights.join("config.json");
+        fs::copy(prior.join("config.json"), &migrated).unwrap();
+        let copied = ModelDirectory::open(&weights, model, &manifest).unwrap();
+        let stale = copied.check_receipt(&config).unwrap_err();
+        assert!(matches!(stale, ModelVerificationError::Stale { .. }));
+        let repair = crate::engine::omlx::OmlxError::from(stale);
+        assert!(
+            repair
+                .to_string()
+                .contains(&format!("quip model download {}", model.model))
+        );
+        let saved = || {
+            config
+                .read(&copied.receipt_name(), MAX_RECEIPT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let before = saved();
+        fs::write(&migrated, b"pinned bytez").unwrap();
+        let recover = |progress: &mut dyn FnMut(DownloadProgress)| {
+            refresh_after_copy(config.path(), &weights, model, &manifest, &mut |sample| {
+                progress(sample)
+            })
+        };
+        assert!(recover(&mut |_| {}).is_err());
+        let marker = format!("{}.rejected", copied.receipt_name());
+        assert!(config.read(&marker, 128).unwrap().is_some());
+        assert!(recover(&mut |_| panic!("retry rehashed the same rejected snapshot")).is_err());
+        assert_eq!(before, saved());
+        fs::copy(prior.join("config.json"), &migrated).unwrap();
+        let mut verified = 0;
+        assert!(recover(&mut |sample| verified = sample.verified_bytes).unwrap());
+        assert_eq!(verified, manifest.total_bytes());
+        assert_ne!(before, saved());
+        assert!(config.read(&marker, 128).unwrap().is_none());
+        copied.check_receipt(&config).unwrap();
+        assert!(!recover(&mut |_| panic!("rehashed a current receipt")).unwrap());
+    }
+
+    #[test]
+    fn automatic_verification_requires_a_prior_receipt_for_the_same_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights, manifest) = fixture(root.path());
+        let model = mac_pin();
+        let refresh = |pin| {
+            refresh_after_copy(&config, &weights, pin, &manifest, &mut |_| {
+                panic!("unrecognized snapshot must not be adopted")
+            })
+        };
+        assert!(!refresh(model).unwrap());
+        let dir = config_directory(&config).unwrap();
+        let source = ModelDirectory::open(&weights, model, &manifest).unwrap();
+        source.record(&dir).unwrap();
+        let original = dir
+            .read(&source.receipt_name(), MAX_RECEIPT_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut wrong: Receipt = serde_json::from_slice(&original).unwrap();
+        wrong.revision.push('a');
+        dir.write(
+            &source.receipt_name(),
+            &serde_json::to_vec(&wrong).unwrap(),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!refresh(model).unwrap());
+        dir.write(&source.receipt_name(), b"invalid", || Ok(()))
+            .unwrap();
+        assert!(refresh(model).is_err());
+        assert_eq!(
+            dir.read(&source.receipt_name(), MAX_RECEIPT_BYTES)
+                .unwrap()
+                .unwrap(),
+            b"invalid"
+        );
+    }
+
+    #[test]
+    fn explicit_verification_reads_bytes_even_when_the_receipt_is_current() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights, manifest) = fixture(root.path());
+        let model = mac_pin();
+        fs::write(weights.join("config.json"), b"pinned bytez").unwrap();
+        record_identities_for_test(&config, &weights, model, &manifest).unwrap();
+        verified_model_path(&config, &weights, model, &manifest).unwrap();
+        let verify = || {
+            reverify_model_for_setup(
+                &config,
+                &weights,
+                model,
+                &manifest,
+                &no_content_check,
+                &DownloadCancellation::new(),
+                |_| {},
+            )
+        };
+        let cancel = DownloadCancellation::new();
+        cancel.cancel();
+        assert!(
+            reverify_model_for_setup(
+                &config,
+                &weights,
+                model,
+                &manifest,
+                &no_content_check,
+                &cancel,
+                |_| {}
+            )
+            .is_err()
+        );
+        verified_model_path(&config, &weights, model, &manifest).unwrap();
+        assert!(verify().is_err());
+        assert!(verified_model_path(&config, &weights, model, &manifest).is_err());
+        fs::write(weights.join("config.json"), b"pinned bytes").unwrap();
+        verify().unwrap();
+        verified_model_path(&config, &weights, model, &manifest).unwrap();
     }
 
     #[test]

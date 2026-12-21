@@ -416,6 +416,7 @@ impl Update<'_> {
             .status()
             .await
             .map_err(|error| {
+                let error = update_cli::explain_service_startup(paths, error);
                 self.unchanged(format_args!("could not read the Quip service ({error})"))
             })?;
         let digest = source_update::sha256(launcher).map_err(|error| {

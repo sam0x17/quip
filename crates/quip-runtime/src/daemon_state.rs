@@ -9,11 +9,12 @@
 //! so a client reads them to tell an update, a restart and a start from a
 //! daemon that nobody will start, and waits for the first three.
 //!
-//! The reads take no lock and never write, so they cannot delay the service.
+//! The reads never write and only probe lock files nonblocking.
 //! They read the records as JSON values rather than the service's own types,
 //! which a client-only build does not have; the service's tests pin the
 //! fields read here.
 
+pub use crate::paths::VerificationWait;
 use crate::{Client, RuntimeError, RuntimePaths};
 use quip_types::rpc::DaemonActivity;
 use serde_json::Value;
@@ -119,6 +120,31 @@ impl DaemonTransition {
             Self::AwaitingActivation | Self::Stopped => (Some(DaemonActivity::Stopped), None),
             Self::NoService => (None, None),
         }
+    }
+}
+
+impl VerificationWait {
+    /// On a missing socket, check for a managed Mac startup that is
+    /// verifying migrated models. Stop counting as soon as the service is
+    /// stopped or the operator must act.
+    pub fn observe(&mut self, paths: &RuntimePaths, state: &DaemonTransition, elapsed: Duration) {
+        if matches!(
+            state,
+            DaemonTransition::Starting
+                | DaemonTransition::Restarting
+                | DaemonTransition::Updating { .. }
+        ) && !paths.is_remote()
+        {
+            self.sample(paths, elapsed);
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    /// How long to wait for the observed state, including startup after
+    /// the latest model check. This is safe to call while rendering.
+    pub fn patience(&self, state: &DaemonTransition) -> Duration {
+        state.patience() + self.extra()
     }
 }
 
@@ -295,6 +321,7 @@ pub struct DaemonWait {
     backoff: Backoff,
     shown: Option<DaemonTransition>,
     dropped: bool,
+    verification: VerificationWait,
 }
 
 impl Default for DaemonWait {
@@ -304,6 +331,7 @@ impl Default for DaemonWait {
             backoff: Backoff::default(),
             shown: None,
             dropped: false,
+            verification: Default::default(),
         }
     }
 }
@@ -329,6 +357,15 @@ impl DaemonWait {
         paths: &RuntimePaths,
         error: RuntimeError,
     ) -> Result<WaitStep, Box<DaemonUnavailableOr>> {
+        self.failed_after(paths, error, self.started.elapsed())
+    }
+
+    fn failed_after(
+        &mut self,
+        paths: &RuntimePaths,
+        error: RuntimeError,
+        waited: Duration,
+    ) -> Result<WaitStep, Box<DaemonUnavailableOr>> {
         if is_connection_dropped(&error) && !self.dropped && self.shown.is_none() {
             self.dropped = true;
             return Ok(WaitStep {
@@ -351,7 +388,6 @@ impl DaemonWait {
         {
             transition = DaemonTransition::Restarting;
         }
-        let waited = self.started.elapsed();
         // A daemon that keeps closing connections while its service is not
         // replacing it is running and refusing this client, as a daemon too
         // old to read the request does: waiting would not help.
@@ -361,7 +397,13 @@ impl DaemonWait {
                 transition,
                 DaemonTransition::Updating { .. } | DaemonTransition::Restarting
             );
-        if refusing || waited >= transition.patience() {
+        let patience = if is_daemon_absent(&error) {
+            self.verification.observe(paths, &transition, waited);
+            self.verification.patience(&transition)
+        } else {
+            transition.patience()
+        };
+        if refusing || waited >= patience {
             return Err(Box::new(DaemonUnavailableOr::Unavailable(
                 DaemonUnavailable {
                     error,
@@ -408,7 +450,8 @@ pub async fn connect_once(paths: &RuntimePaths) -> Result<Client, RuntimeError> 
 /// attempt that takes more than two seconds, returns at once. A missing
 /// daemon returns [`DaemonUnavailable`] once it has been missing for the
 /// [`patience`](DaemonTransition::patience) of the state last read, which
-/// without a service is at once.
+/// without a service is at once. While a managed Mac daemon verifies
+/// migrated model files, this wait can extend by up to ten minutes.
 pub async fn connect_waiting(
     paths: &RuntimePaths,
     mut observe: impl FnMut(&DaemonTransition),
@@ -809,6 +852,39 @@ mod tests {
                 .ends_with("; the Quip daemon is stopped; run `quip start`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_live_model_check_extends_only_an_expected_local_start_and_leaves_bounded_grace() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (_root, paths) = directories();
+        let file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(paths.config.join(crate::paths::MODEL_VERIFICATION_LOCK))
+            .unwrap();
+        let missing = || RuntimeError::Io(io::ErrorKind::NotFound.into());
+        let elapsed = Duration::from_secs;
+        let mut wait = DaemonWait::default();
+        owner(&paths, Value::Null, true, false);
+        assert!(wait.failed_after(&paths, missing(), elapsed(100)).is_err());
+        file.try_lock().unwrap();
+        let mut remote = paths.clone();
+        remote.remote = true;
+        assert!(wait.failed_after(&remote, missing(), elapsed(100)).is_err());
+        let step = wait.failed_after(&paths, missing(), elapsed(100)).unwrap();
+        assert_eq!(step.show, Some(DaemonTransition::Starting));
+        let mut stuck = DaemonWait::default();
+        assert!(stuck.failed_after(&paths, missing(), elapsed(600)).is_ok());
+        assert!(stuck.failed_after(&paths, missing(), elapsed(690)).is_err());
+        owner(&paths, Value::Null, false, true);
+        assert!(stuck.failed_after(&paths, missing(), elapsed(101)).is_err());
+        owner(&paths, Value::Null, true, false);
+        drop(file);
+        assert!(wait.failed_after(&paths, missing(), elapsed(110)).is_ok());
+        assert!(wait.failed_after(&paths, missing(), elapsed(190)).is_err());
     }
 
     #[test]

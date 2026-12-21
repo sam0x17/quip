@@ -43,7 +43,7 @@ use serde::Serialize;
 use std::{
     ffi::OsString,
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -653,17 +653,20 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         allow_unqualified_gpu: args.allow_unqualified_gpu,
     };
     let result = run_setup(paths.clone(), choices, &source, imported, &token).await;
-    // From here Ctrl-C cancels only the probe and then the pin offer. The
-    // download's listener keeps the default action away for good, so the
-    // next one listens before it stops and no press goes unheard.
-    let interrupts = args.reprobe.then(probe_cli::CtrlC::listening);
+    // Listen before the download listener stops. A cancelled offer must
+    // never leave another prompt competing for the same standard input.
+    let mut interrupts = probe_cli::CtrlC::listening();
     signal.abort();
     let end = result?;
     crate::companion::refresh(&paths);
     if let SetupEnd::Imported(report) = &end {
         finish_chat_import(report)?;
     }
-    if let Some(interrupts) = interrupts {
+    if matches!(end, SetupEnd::Activated) && !offer_completions(&mut interrupts).await {
+        println!("{}", finish_line(read_engine_intent(&paths.state)));
+        return Ok(());
+    }
+    if args.reprobe {
         probe_cli::after_setup(
             &paths,
             probe_cli::SetupProbe {
@@ -678,6 +681,57 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         println!("{}", finish_line(read_engine_intent(&paths.state)));
     }
     Ok(())
+}
+
+/// Only offer a standard profile on a terminal. A false return means
+/// Ctrl-C ended the remaining interactive steps.
+async fn offer_completions(interrupts: &mut probe_cli::CtrlC) -> bool {
+    use crate::completions::Shell;
+    use std::env::var_os;
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || !io::stdout().is_terminal() {
+        return true;
+    }
+    let (Some(home), Some(shell)) = (
+        var_os("HOME").map(PathBuf::from),
+        var_os("SHELL").and_then(|path| Shell::detect(Path::new(&path))),
+    ) else {
+        return true;
+    };
+    if !home.is_absolute()
+        || (shell == Shell::Zsh && var_os("ZDOTDIR").is_some_and(|p| Path::new(&p) != home))
+        || (shell == Shell::Fish
+            && var_os("XDG_CONFIG_HOME").is_some_and(|p| Path::new(&p) != home.join(".config")))
+    {
+        return true;
+    }
+    let path = crate::terminal_safe(&shell.profile(&home).display().to_string());
+    let question = format!("Enable tab completion for `quip model download` in {path}?");
+    let response = probe_cli::ask_unless_interrupted(
+        |question| probe_cli::confirm_background(question, true),
+        &question,
+        interrupts,
+    )
+    .await;
+    match response {
+        Ok(None) => {
+            eprintln!();
+            return false;
+        }
+        Ok(Some(false)) => return true,
+        Ok(Some(true)) => match shell.install(&home) {
+            Ok(true) if shell == Shell::Bash => eprintln!(
+                "Tab completion installed. Run `source ~/.bashrc` to load it. Bash login shells must source ~/.bashrc from their login profile."
+            ),
+            Ok(true) => eprintln!("Tab completion will be available in new shells."),
+            Ok(false) => eprintln!("Tab completion is already installed."),
+            Err(error) => eprintln!(
+                "Could not install tab completion. {error}. Print the script with `quip completions {}`.",
+                shell.name()
+            ),
+        },
+        Err(error) => eprintln!("Skipping tab completion. {error}"),
+    }
+    true
 }
 
 /// How setup ended once the new daemon runs.

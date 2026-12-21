@@ -105,6 +105,97 @@ fn managed_catalog(inventory: &Inventory) -> CuratedModels {
     catalog
 }
 
+#[test]
+fn overview_separates_installed_models_from_copyable_download_commands() {
+    for platform in PLATFORMS {
+        let (_root, config) = home();
+        install(platform, &config, "qwen4-standard");
+        let inventory = inventory(&config, &host(platform, &config));
+        let shown = text(|output| inventory.write_overview(false, output));
+        let (installed, available) = shown.split_once("Available to download\n").unwrap();
+        assert!(installed.starts_with("Installed models\n"));
+        assert!(installed.contains("qwen4-standard"));
+        assert!(installed.contains("quip models verify"));
+        assert!(!installed.contains("qwen4-abliterated"));
+        assert!(available.contains("quip model download qwen4-abliterated"));
+        assert!(!available.contains("qwen4-standard"));
+        let overview = json(|output| inventory.write_overview(true, output));
+        assert_eq!(
+            overview["installed"],
+            json(|output| inventory.write_list(true, output))["models"]
+        );
+        assert_eq!(
+            overview["available"],
+            json(|output| inventory.write_available(true, output))["models"]
+        );
+    }
+}
+
+#[test]
+fn a_full_length_staging_file_keeps_the_download_command_available() {
+    use sha2::{Digest, Sha256};
+    for platform in PLATFORMS {
+        let entry = &quip_models::catalog::MODEL_CATALOG[0];
+        let (_root, config) = home();
+        install(platform, &config, entry.id);
+        let location = config.join("models").join(entry.id);
+        let manifest = platform.manifest(entry).unwrap();
+        let name = manifest.artifacts()[0].path();
+        let staging = location.join(".quip-download");
+        fs::create_dir_all(&staging).unwrap();
+        let mut digest = Sha256::new();
+        for part in [b"quip-artifact-path-v1".as_slice(), name.as_bytes()] {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part);
+        }
+        let key: String = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::rename(location.join(name), staging.join(format!("{key}.part"))).unwrap();
+        assert_eq!(
+            manifest.present_bytes(&location).unwrap(),
+            manifest.total_bytes()
+        );
+        let inventory = inventory(&config, &host(platform, &config));
+        let overview = json(|output| inventory.write_overview(true, output));
+        assert_eq!(overview["installed"], json!([]));
+        assert_eq!(overview["available"][0]["state"], "partial");
+        assert_eq!(
+            overview["available"][0]["command"],
+            format!("quip model download {}", entry.id)
+        );
+    }
+}
+
+#[test]
+fn overview_marks_stale_local_files_and_quotes_the_config_path() {
+    let (_root, default_config) = home();
+    let config = default_config.join("private config");
+    fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
+    let platform = Platform::LinuxGguf;
+    let weights = config.join("models/qwen4-standard");
+    llama_weights::sparse_tier_fixture(&config, "qwen4-standard", &weights, "Q4_K_M");
+    let moved = weights.with_extension("old");
+    fs::rename(&weights, &moved).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&weights).unwrap();
+    for file in fs::read_dir(moved).unwrap() {
+        let file = file.unwrap();
+        fs::rename(file.path(), weights.join(file.file_name())).unwrap();
+    }
+    let inventory = inventory(&config, &host(platform, &default_config));
+    let shown = text(|output| inventory.write_overview(false, output));
+    assert!(shown.contains("needs verification"));
+    assert!(shown.contains("Q4_K_M"));
+    let flag = format!("--config-dir '{}'", config.display());
+    assert!(shown.contains(&format!("quip models verify {flag}")));
+    assert!(shown.contains(&format!("quip model download qwen4-abliterated {flag}")));
+    let overview = json(|output| inventory.write_overview(true, output));
+    assert_eq!(overview["installed"][0]["verification"], "unverified");
+    assert_eq!(overview["available"][0]["id"], "qwen4-abliterated");
+}
+
 /// A fresh home has nothing installed and offers both curated models, each
 /// with its size and the command that downloads it, and writes no file to
 /// find that out. With no engine set up, setup is what switches to one.

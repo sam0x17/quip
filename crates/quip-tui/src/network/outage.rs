@@ -12,8 +12,8 @@
 
 use super::*;
 use quip_runtime::daemon_state::{
-    Backoff, DaemonTransition, daemon_transition, is_connection_dropped, is_daemon_absent,
-    is_draining, queued_update,
+    Backoff, DaemonTransition, VerificationWait, daemon_transition, is_connection_dropped,
+    is_daemon_absent, is_draining, queued_update,
 };
 
 /// How often an outage reads the service's records again.
@@ -30,12 +30,17 @@ pub(crate) struct ConnectionView {
     pub since_ms: u64,
     /// The daemon still answers but refuses new work while it drains to stop.
     pub draining: bool,
+    /// Sampled by the worker so drawing progress never reads the lock.
+    pub verification: VerificationWait,
 }
 
 impl ConnectionView {
     /// The state as the progress row names it. A daemon that drains to stop
     /// is restarting, whatever else the records say.
     pub(crate) fn label(&self) -> String {
+        if self.verification.active() {
+            return "Verifying local models".into();
+        }
         match &self.transition {
             DaemonTransition::Starting
             | DaemonTransition::Stopped
@@ -83,6 +88,7 @@ pub(super) fn away_from(paths: &RuntimePaths, error: &RuntimeError) -> Option<St
         transition: daemon_transition(paths),
         since_ms: 0,
         draining,
+        verification: VerificationWait::default(),
     };
     Some(view.away(&error.to_string()))
 }
@@ -245,6 +251,7 @@ impl Worker {
                     transition: transition.clone().unwrap_or(DaemonTransition::NoService),
                     since_ms: quip_runtime::now_ms(),
                     draining,
+                    verification: VerificationWait::default(),
                 },
                 read: now,
                 error: String::new(),
@@ -273,15 +280,25 @@ impl Worker {
         }
         let waited =
             Duration::from_millis(quip_runtime::now_ms().saturating_sub(outage.view.since_ms));
+        let verification = &mut outage.view.verification;
+        let previous = *verification;
+        if !matches!(error, TuiError::Runtime(error) if is_daemon_absent(error)) {
+            *verification = VerificationWait::default();
+        } else if reread {
+            verification.observe(&self.paths, &outage.view.transition, waited);
+        }
+        changed |= previous != *verification;
+        let expired = waited >= verification.patience(&outage.view.transition);
         // The progress row carries the operator instruction throughout
         // publication. Keep a socket error out of the status line.
         let awaiting = outage.view.transition == DaemonTransition::AwaitingActivation;
-        let clear = awaiting && std::mem::take(&mut outage.announced);
+        let clear = (awaiting || (verification.active() && !expired))
+            && std::mem::take(&mut outage.announced);
         let announce = !self.paths.is_remote()
             && !awaiting
             && !outage.announced
             && !outage.error.is_empty()
-            && waited >= outage.view.transition.patience();
+            && expired;
         if announce {
             outage.announced = true;
         }

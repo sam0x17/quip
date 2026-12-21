@@ -11,6 +11,7 @@ use std::{
 #[derive(Default)]
 struct FakeLaunchd {
     mutations: Mutex<Vec<String>>,
+    scheduled: Mutex<Vec<String>>,
     live: Mutex<Option<(PathBuf, DaemonIdentity)>>,
 }
 
@@ -28,7 +29,11 @@ impl CommandRunner for FakeLaunchd {
                     output.stdout = b"disabled services = {\n}\n".to_vec();
                 }
                 "print" => {
-                    if let Some((registration, identity)) = self.live.lock().unwrap().as_ref() {
+                    if let Some(snapshot) = self.scheduled.lock().unwrap().pop() {
+                        output.stdout = snapshot.into_bytes();
+                    } else if let Some((registration, identity)) =
+                        self.live.lock().unwrap().as_ref()
+                    {
                         output.stdout = format!(
                             "\tpath = {}\n\tstate = running\n\tprogram = {}\n\tpid = {}\n",
                             registration.display(),
@@ -114,6 +119,48 @@ impl Fixture {
         ownership::save(&self.layout, &manifest).unwrap();
         manifest
     }
+}
+
+fn scheduled(fixture: &Fixture, code: &str) -> String {
+    let owner = ownership::read(&fixture.layout).unwrap().unwrap();
+    format!(
+        "\tpath = {}\n\tstate = spawn scheduled\n\tprogram = {}\n\t\tlast exit code = 73\n\tlast exit code = {code}\n",
+        fixture.layout.identity.registration.display(),
+        owner.current.executable.display()
+    )
+}
+
+#[tokio::test]
+async fn launchd_status_rechecks_a_brief_transition_without_mutating_the_service() {
+    let fixture = Fixture::new();
+    fixture.manager.install().await.unwrap();
+    fixture.runner.mutations.lock().unwrap().clear();
+    fixture
+        .runner
+        .scheduled
+        .lock()
+        .unwrap()
+        .push(scheduled(&fixture, "1"));
+    let status = fixture.manager.status().await.unwrap();
+    assert_eq!(status.manager_state, ManagerState::Unloaded);
+    assert!(fixture.runner.mutations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn launchd_retry_reports_the_last_exit_and_private_log_path_without_reading_it() {
+    let fixture = Fixture::new();
+    fixture.manager.install().await.unwrap();
+    fixture.runner.mutations.lock().unwrap().clear();
+    let snapshot = scheduled(&fixture, "78");
+    *fixture.runner.scheduled.lock().unwrap() = vec![snapshot; 5];
+    let error = fixture.manager.status().await.unwrap_err();
+    let ServiceError::ManagerTransition(message) = error else {
+        panic!("expected a transition");
+    };
+    assert!(message.contains("exited with code 78"), "{message}");
+    assert!(message.contains(fixture.layout.stderr.to_str().unwrap()));
+    assert_eq!(fixture.runner.scheduled.lock().unwrap().len(), 1);
+    assert!(fixture.runner.mutations.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -501,4 +548,122 @@ async fn a_busy_daemon_leaves_the_settings_its_activation_would_replace() {
     let status = manager.status().await.unwrap();
     assert_eq!(status.daemon, Some(daemon));
     assert!(status.pending.is_none());
+}
+
+#[tokio::test]
+async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without_mutations() {
+    use crate::{paths::MODEL_VERIFICATION_LOCK, settings::filesystem::Directory};
+
+    let fixture = Fixture::new();
+    fixture.manager.install().await.unwrap();
+    fixture.runner.mutations.lock().unwrap().clear();
+    let mut owner = ownership::read(&fixture.layout).unwrap().unwrap();
+    let waiting = format!(
+        "\tpath = {}\n\tstate = running\n\tprogram = {}\n\tpid = 1234\n",
+        fixture.layout.identity.registration.display(),
+        owner.current.executable.display(),
+    );
+    let directory = Directory::open(&fixture.layout.identity.config)
+        .unwrap()
+        .unwrap();
+    let lock = directory.try_lock(MODEL_VERIFICATION_LOCK).unwrap();
+    let snapshot = |view: &str| {
+        fixture
+            .runner
+            .scheduled
+            .lock()
+            .unwrap()
+            .push(view.to_owned())
+    };
+    let started = tokio::time::Instant::now();
+    let mut verification = crate::paths::VerificationWait::default();
+
+    // An inhibited service gets no extension, even with a verifier.
+    snapshot(&waiting);
+    assert!(matches!(
+        fixture
+            .manager
+            .status_once(started, &mut verification)
+            .await,
+        Err(ServiceError::Degraded(_))
+    ));
+    owner.current.enabled = true;
+    owner.current.inhibited = false;
+    ownership::save(&fixture.layout, &owner).unwrap();
+
+    for view in [scheduled(&fixture, "1"), waiting.clone()] {
+        snapshot(&view);
+        assert!(
+            fixture
+                .manager
+                .status_once(started, &mut verification)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(verification.active());
+    }
+    snapshot(&waiting.replace("state = running", "state = unexpected"));
+    assert!(matches!(
+        fixture
+            .manager
+            .status_once(started, &mut verification)
+            .await,
+        Err(ServiceError::Degraded(_))
+    ));
+    snapshot(&waiting.replace("path = ", "path = /foreign/"));
+    assert!(matches!(
+        fixture
+            .manager
+            .status_once(started, &mut verification)
+            .await,
+        Err(ServiceError::Ownership(_))
+    ));
+    drop(lock);
+    snapshot(&waiting);
+    assert!(
+        fixture
+            .manager
+            .status_once(started, &mut verification)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!verification.active());
+    assert!(
+        fixture
+            .manager
+            .status_once(started, &mut verification)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A fresh command ignores the old, unlocked file.
+    snapshot(&waiting);
+    assert!(matches!(
+        fixture.manager.status().await,
+        Err(ServiceError::Degraded(_))
+    ));
+    assert!(fixture.runner.mutations.lock().unwrap().is_empty());
+}
+
+#[test]
+fn startup_time_after_model_verification_is_finite_even_if_hashing_never_stops() {
+    use crate::{paths::MODEL_VERIFICATION_LOCK, settings::filesystem::Directory};
+    let fixture = Fixture::new();
+    let paths = &fixture.manager.spec.paths;
+    let directory = Directory::open(&fixture.layout.identity.config)
+        .unwrap()
+        .unwrap();
+    let lock = directory.try_lock(MODEL_VERIFICATION_LOCK).unwrap();
+    let mut wait = crate::paths::VerificationWait::default();
+    let grace = lifecycle::OPERATION_TIMEOUT;
+    let elapsed = Duration::from_secs(600);
+    assert!(wait.extends(paths, elapsed, grace));
+    assert!(!wait.extends(paths, elapsed + grace, grace));
+    let mut wait = crate::paths::VerificationWait::default();
+    assert!(wait.extends(paths, grace * 2, grace));
+    drop(lock);
+    assert!(wait.extends(paths, grace * 2 + Duration::from_secs(1), grace));
+    assert!(!wait.extends(paths, grace * 3, grace));
 }
