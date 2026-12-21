@@ -434,7 +434,11 @@ impl Update<'_> {
         if interrupts.take_pending() {
             return Err(Failure::Cancelled);
         }
-        let found = self.find_service().await?;
+        let found = tokio::select! {
+            biased;
+            () = interrupts.recv() => return Err(Failure::Cancelled),
+            found = self.find_service() => found?,
+        };
         let build = self
             .request
             .store

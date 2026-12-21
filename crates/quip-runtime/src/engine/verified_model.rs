@@ -222,6 +222,25 @@ pub(super) fn verify_model_for_setup(
     Ok(directory.canonical)
 }
 
+/// Verify retained optional files without restoring their registration.
+/// A bulk check must respect a previous removal with --keep-files.
+pub(super) fn verify_unregistered_model(
+    weights: &Path,
+    pin: ModelPin,
+    manifest: &ArtifactManifest,
+    check: ContentCheck<'_>,
+    cancellation: &DownloadCancellation,
+    mut progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, ModelVerificationError> {
+    let directory = ModelDirectory::open(weights, pin, manifest)?;
+    let snapshot = directory.hash_and_check(check, cancellation, &mut progress)?;
+    check_cancelled(cancellation)?;
+    if directory.snapshot(false)? != snapshot {
+        return Err(invalid_weights("the model changed during verification").into());
+    }
+    Ok(directory.canonical)
+}
+
 /// Explicit verification always reads the bytes, even for a current receipt.
 pub(super) fn reverify_model_for_setup(
     config: &Path,
@@ -676,6 +695,23 @@ impl<'a> ModelDirectory<'a> {
         self.hash_and_record(config, check, cancel, progress)
     }
 
+    fn hash_and_check(
+        &self,
+        check: ContentCheck<'_>,
+        cancel: &DownloadCancellation,
+        progress: &mut impl FnMut(DownloadProgress),
+    ) -> Result<Receipt, ModelVerificationError> {
+        check_cancelled(cancel)?;
+        // Hash the same descriptors whose identities are recorded. The
+        // downloader's completion alone does not bind this later path lookup.
+        let receipt = self.snapshot_with_progress(true, cancel, progress)?;
+        check_cancelled(cancel)?;
+        // The content facts are checked on verified bytes, and a file that
+        // fails them gets no receipt. Callers check the snapshot again.
+        self.check_contents(check)?;
+        Ok(receipt)
+    }
+
     fn hash_and_record(
         &self,
         config: &Directory,
@@ -683,15 +719,7 @@ impl<'a> ModelDirectory<'a> {
         cancel: &DownloadCancellation,
         progress: &mut impl FnMut(DownloadProgress),
     ) -> Result<(), ModelVerificationError> {
-        check_cancelled(cancel)?;
-        // Hash the same descriptors whose identities are recorded. The
-        // downloader's completion alone does not bind this later path lookup.
-        let receipt = self.snapshot_with_progress(true, cancel, progress)?;
-        check_cancelled(cancel)?;
-        // The content facts are checked on verified bytes, and a file that
-        // fails them gets no receipt. The publication below still refuses a
-        // file that changed since it was hashed.
-        self.check_contents(check)?;
+        let receipt = self.hash_and_check(check, cancel, progress)?;
         let bytes = serde_json::to_vec(&receipt)?;
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(ModelVerificationError::Invalid(
@@ -878,6 +906,53 @@ mod tests {
                 .unwrap(),
             b"invalid"
         );
+    }
+
+    #[test]
+    fn checking_retained_files_does_not_undo_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, weights, manifest) = fixture(root.path());
+        let directory = config_directory(&config).unwrap();
+        let model = if cfg!(target_os = "linux") {
+            gguf_pin()
+        } else {
+            mac_pin()
+        };
+        let weights = weights.canonicalize().unwrap();
+        let registered = || removal::registered(&directory, model.model, &weights).unwrap();
+        let verify = || {
+            verify_unregistered_model(
+                &weights,
+                model,
+                &manifest,
+                &no_content_check,
+                &DownloadCancellation::new(),
+                |_| {},
+            )
+        };
+        let register = || {
+            reverify_model_for_setup(
+                &config,
+                &weights,
+                model,
+                &manifest,
+                &no_content_check,
+                &DownloadCancellation::new(),
+                |_| {},
+            )
+        };
+        register().unwrap();
+        assert!(registered());
+        assert!(removal::forget(&directory, model.model, &weights).unwrap());
+        assert_eq!(verify().unwrap(), weights);
+        assert!(!registered());
+        let file = weights.join("config.json");
+        fs::write(&file, b"pinned bytez").unwrap();
+        assert!(verify().is_err());
+        assert!(!registered());
+        fs::write(file, b"pinned bytes").unwrap();
+        register().unwrap();
+        assert!(registered());
     }
 
     #[test]

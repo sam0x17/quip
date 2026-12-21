@@ -501,32 +501,22 @@ fn launchd_view(
     manifest: Option<&Manifest>,
     enabled: bool,
 ) -> ServiceResult<ManagerView> {
-    let view = parse_launchd_view(output, &layout.identity.registration, enabled)?;
-    if let Some(program) = &view.program
-        && let Some(manifest) = manifest
-    {
-        let recovering = matches!(
-            manifest.pending.as_deref(),
-            Some("installing" | "rolling_back")
-        );
-        let previous = recovering
-            && manifest
-                .previous
-                .as_ref()
-                .is_some_and(|prior| prior.executable == *program);
-        if manifest.current.executable != *program && !previous {
-            return Err(ServiceError::Ownership(
-                "launchd program differs from the owned executable generation".into(),
-            ));
-        }
-    }
-    Ok(view)
+    parse_launchd_registration(output, &layout.identity.registration, enabled, manifest)
 }
 
 pub(super) fn parse_launchd_view(
     output: &str,
     registered_path: &Path,
     enabled: bool,
+) -> ServiceResult<ManagerView> {
+    parse_launchd_registration(output, registered_path, enabled, None)
+}
+
+fn parse_launchd_registration(
+    output: &str,
+    registered_path: &Path,
+    enabled: bool,
+    manifest: Option<&Manifest>,
 ) -> ServiceResult<ManagerView> {
     // Top-level fields use one tab; service dependencies have nested states.
     let field = |prefix: &str| {
@@ -546,6 +536,24 @@ pub(super) fn parse_launchd_view(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| ServiceError::Ownership("launchd did not identify its program".into()))?;
+    // A scheduled launch is eligible for extra time only after we
+    // establish which generation launchd is about to run.
+    if let Some(manifest) = manifest {
+        let recovering = matches!(
+            manifest.pending.as_deref(),
+            Some("installing" | "rolling_back")
+        );
+        let previous = recovering
+            && manifest
+                .previous
+                .as_ref()
+                .is_some_and(|prior| prior.executable == program);
+        if manifest.current.executable != program && !previous {
+            return Err(ServiceError::Ownership(
+                "launchd program differs from the owned executable generation".into(),
+            ));
+        }
+    }
     let pid = field("pid = ")
         .map(|value| manager_pid(value, "launchd"))
         .transpose()?
@@ -797,6 +805,11 @@ mod tests {
         assert!(matches!(
             launchd_view(&exiting, &layout, Some(&manifest), false),
             Err(ServiceError::ManagerTransition(_))
+        ));
+        let foreign = exiting.replace("/current/", "/foreign/");
+        assert!(matches!(
+            launchd_view(&foreign, &layout, Some(&manifest), true),
+            Err(ServiceError::Ownership(_))
         ));
         let missing_state = output.replace("\tstate = running\n", "");
         assert!(matches!(

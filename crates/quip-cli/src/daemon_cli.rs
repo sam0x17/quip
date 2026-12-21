@@ -144,6 +144,15 @@ async fn recover_copied_models(paths: &RuntimePaths, settings: &Settings) -> Res
     Ok(())
 }
 
+fn service_manager(paths: RuntimePaths) -> Result<ServiceManager> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is unset; per-user service commands need the user's home directory")?;
+    let spec = ServiceSpec::for_current_user(paths, std::env::current_exe()?, home)?;
+    let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
+    Ok(manager)
+}
+
 pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
     match action {
         DaemonAction::Run(options) => {
@@ -171,6 +180,17 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                 DaemonAction::Install | DaemonAction::Start | DaemonAction::Restart { .. }
             ) {
                 if let (_, Some(saved)) = load_settings(&paths)? {
+                    // Only a managed Mac login can be verifying a copy.
+                    // For other routes, report configuration and authentication
+                    // errors before requiring a home or a service manager.
+                    if cfg!(target_os = "macos")
+                        && matches!(action, DaemonAction::Start | DaemonAction::Restart { .. })
+                        && matches!(saved.settings.execution, ExecutionSettings::ManagedOmlx(_))
+                    {
+                        service_manager(paths.clone())?
+                            .wait_for_model_startup()
+                            .await?;
+                    }
                     recover_copied_models(&paths, &saved.settings).await?;
                 }
                 preflight_start(&paths)?;
@@ -181,11 +201,7 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                 .then(|| load_settings(&paths).ok()?.1)
                 .flatten()
                 .and_then(|snapshot| rollback_notice(&snapshot.settings));
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or("HOME is unset; per-user service commands need the user's home directory")?;
-            let spec = ServiceSpec::for_current_user(paths, std::env::current_exe()?, home)?;
-            let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
+            let manager = service_manager(paths)?;
             service_action(&manager, action).await?;
             if let Some(notice) = rollback_notice {
                 eprintln!("quip: {notice}");

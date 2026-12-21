@@ -31,6 +31,7 @@ pub use verified_model::sparse_verified_fixture;
 pub use verified_model::{
     has_model_receipt, ready_model_path, record_verified_model, recover_migrated_models,
     reverify_model_for_setup, verified_model_path, verify_model_for_setup,
+    verify_unregistered_model,
 };
 
 use super::residency::UnloadError;

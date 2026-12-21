@@ -131,16 +131,29 @@ fn verify_one(
     // Linux may have a different GGUF tier than the default download.
     // Use the selected manifest's total from the first progress event.
     let mut display = None;
-    let result =
-        platform_weights::reverify_model_for_setup(config, model.id, &directory, token, |sample| {
-            display
-                .get_or_insert_with(|| ProgressDisplay::new("Verify", sample.total_bytes))
-                .update(sample);
-        });
+    let progress = |sample: quip_models::download::DownloadProgress| {
+        display
+            .get_or_insert_with(|| ProgressDisplay::new("Verify", sample.total_bytes))
+            .update(sample);
+    };
+    let result = if required {
+        platform_weights::reverify_model_for_setup(config, model.id, &directory, token, progress)
+    } else {
+        // This may be a model removed with --keep-files. Only an explicit
+        // ID or the configured default can create a missing registration.
+        platform_weights::verify_unregistered_model(model.id, &directory, token, progress)
+    };
     if let Some(display) = display {
         display.finish(result.is_ok());
     }
-    Ok(Some(result?))
+    let verified = result?;
+    if !required {
+        eprintln!(
+            "{} remains unregistered. Run `quip models verify {}` to register it.",
+            model.id, model.id
+        );
+    }
+    Ok(Some(verified))
 }
 
 /// A removed model can leave an empty download cache behind. Count staged

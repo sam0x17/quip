@@ -107,9 +107,8 @@ pub struct Settings {
     pub prompt_paths: Vec<PathBuf>,
     /// Additional theme files or directories for the terminal. Relative
     /// entries start at the config directory, and a leading `~` names the
-    /// home directory. Only the terminal reads them. Each entry is a plain
-    /// path: the upstream glob entries and its `!`, `+` and `-` overrides are kept as
-    /// written but not supported yet.
+    /// home directory. Globs filter configured paths. The terminal also
+    /// applies exclusions and exact overrides to automatic discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub theme_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

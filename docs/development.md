@@ -2276,13 +2276,10 @@ Fell back to the system theme.
 ```
 
 The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more
-theme files or directories in the reference agent's theme format. Unlike the
-reference agent's `themes` setting, each entry is a plain path: glob entries
-(with `*` or `?`) and `!pattern`, `+path` and `-path` overrides are not
-supported yet. Such an entry still loads and is kept as written, so a list
-copied from the reference agent never makes the settings unreadable. A
-relative entry starts at the config directory, not at the chat's working
-directory as `prompt_paths` does, and a leading `~` names the home directory.
+theme files or directories in the reference agent's theme format.
+The terminal searches configured directories recursively. A relative path
+starts at the config directory, and a leading `~` names the home directory.
+Use [theme filters](#theme-files) to select among the files it finds.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
 NUL. The terminal reads both keys when it starts and at `/reload`; when the
 settings cannot be read at `/reload`, it keeps the theme setting and the
@@ -4286,8 +4283,11 @@ also accept the same subcommands.
 `quip models verify` checks all local catalog models at their configured
 locations. Use `quip models verify qwen4-standard` to check just one.
 Verification reads every file against its pinned digest, even when the
-receipt is current. It refreshes each successful model's receipt and
-reports failures with a nonzero exit status. It needs no running daemon
+receipt is current. It refreshes receipts for registered
+models and the configured default. It checks optional copies kept with
+`--keep-files` without registering them again. Use `quip models verify ID`
+to register a specific copy after it passes. A failed check sets a nonzero
+exit status. It needs no running daemon
 or network access. It leaves the model files and saved locations alone.
 
 Interactive setup offers tab completion for model IDs in `download`,
@@ -10969,7 +10969,7 @@ check`, below, after each change.
 When it starts, the terminal gathers theme files in the reference agent's order, and the
 first file to claim a name keeps it:
 
-1. each `theme_paths` entry, in order. An entry that does not exist is skipped
+1. each file or directory in `theme_paths`, in order. A missing path is skipped
    without a note;
 2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
    by default;
@@ -11006,8 +11006,33 @@ applies them only to its terminal. Like the model flags, they may also follow
 `resume` or `continue`, the last `--use-theme` wins, `--theme` paths add up,
 and other subcommands refuse them.
 
-A directory loads its `.json` files in name order. It follows symlinks to
-files and skips subdirectories and names that start with a dot. A `themes`
+Use `theme_paths` to choose a set of themes from a directory. This example
+loads the JSON files under `collections` whose filenames start with `blue`.
+It excludes draft files, then restores one specific draft.
+
+```toml
+theme_paths = ["collections", "blue*.json", "!*.draft.json", "+collections/blue.draft.json"]
+```
+
+Patterns with `*` or `?` filter files from configured paths. A pattern
+alone discovers no files. Patterns can match the filename, the path
+relative to the config directory or the absolute path. A leading `!`
+excludes matches from both configured paths and automatic discovery.
+Use `+path` to restore an exact relative or absolute path and `-path` to
+remove one. Removal wins regardless of list order.
+
+Quip searches configured directories in filename order, descending into
+each subdirectory before continuing. It follows symlinks and skips cycles.
+The automatic `themes` directories are shallow. Both searches skip dot
+entries and `node_modules` and apply `.gitignore`, `.ignore` and `.fdignore`
+in that order. Each configured root allows up to 32 directory levels,
+4,096 entries and 256 KiB of ignore rules. A directory that exceeds the
+remaining entry allowance is skipped as a unit.
+
+An explicit `--theme` directory loads its immediate JSON files, including
+dot files, regardless of filters and ignore rules. A file excluded during
+discovery can still be selected explicitly or by filename in a `themes`
+directory. A `themes`
 directory that cannot be read, or is a file, is skipped without a note, as the reference agent
 skips its own. A file reached twice loads once. A theme named `system` is ignored, because `system` always
 means the reference agent's generated theme, and a theme named `dark` or `light` replaces the reference agent's
@@ -13549,12 +13574,9 @@ labels and diagnostic text. It differs in these ways:
 - Quip also reads `themes` under its own config directory, between
   `theme_paths` and the compatible agent directory, and looks up a theme by
   name there as well as in that directory.
-- `theme_paths` entries are plain paths, without the reference agent's
-  patterns and overrides.
-- The reference agent searches a directory named in its `themes` setting
-  recursively, skipping `node_modules`. It also honours `.gitignore`, `.ignore`
-  and `.fdignore` files there and in its own `themes` directory. Quip reads
-  only a directory's top level and ignores those files.
+- Theme filters use the wildcard syntax of the Rust `ignore` crate.
+  Advanced shell pattern extensions can differ from the reference agent.
+  The [theme file limits](#theme-files) bound recursive searches.
 - The reference agent reads a directory in the order the file system returns.
   Quip sorts by file name, so which file wins a collision does not depend on
   the file system.

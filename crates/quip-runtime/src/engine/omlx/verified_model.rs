@@ -53,6 +53,24 @@ pub fn reverify_model_for_setup(
     )?)
 }
 
+/// Rehash optional local files without registering them for serving.
+pub fn verify_unregistered_model(
+    model: &str,
+    weights: &Path,
+    cancellation: &DownloadCancellation,
+    progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, OmlxError> {
+    let (pin, manifest) = model_manifest(model)?;
+    Ok(verified_model::verify_unregistered_model(
+        weights,
+        pin,
+        &manifest,
+        &verified_model::no_content_check,
+        cancellation,
+        progress,
+    )?)
+}
+
 /// Look for a prior installation at this location, including a missing directory.
 pub fn has_model_receipt(config: &Path, model: &str, weights: &Path) -> bool {
     catalog_entry(model).is_some()

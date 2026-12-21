@@ -445,18 +445,45 @@ fn state(manifest: &ArtifactManifest, location: &Path, earlier: bool) -> ModelSt
         Ok(0) => ModelState::NotDownloaded,
         // An HTTP staging file may have reached full length just before
         // a restart. Only finalized files can be verified in place.
-        Ok(bytes)
-            if bytes >= manifest.total_bytes()
-                && manifest.artifacts().iter().all(|file| {
-                    fs::symlink_metadata(location.join(file.path()))
-                        .is_ok_and(|entry| entry.is_file() && entry.len() == file.size())
-                }) =>
-        {
+        Ok(bytes) if bytes >= manifest.total_bytes() && complete_copy(manifest, location) => {
             ModelState::Unverified
         }
         Ok(bytes) => ModelState::Partial(bytes),
         Err(error) => ModelState::Unknown(error.kind().to_string()),
     }
+}
+
+/// Offline verification accepts older, readable copies if only the owner
+/// can change them. Match the verifier's flat file inventory without reading
+/// any weights. Only the receipt check can mark a model as installed.
+fn complete_copy(manifest: &ArtifactManifest, directory: &Path) -> bool {
+    let owner_controlled = |entry: &fs::Metadata| {
+        entry.uid() == rustix::process::geteuid().as_raw() && entry.mode() & 0o022 == 0
+    };
+    if !fs::symlink_metadata(directory).is_ok_and(|dir| dir.is_dir() && owner_controlled(&dir))
+        || !manifest.artifacts().iter().all(|file| {
+            fs::symlink_metadata(directory.join(file.path())).is_ok_and(|entry| {
+                entry.is_file()
+                    && entry.nlink() == 1
+                    && owner_controlled(&entry)
+                    && entry.len() == file.size()
+            })
+        })
+    {
+        return false;
+    }
+    let Ok(mut entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries.all(|entry| {
+        entry.is_ok_and(|entry| {
+            let name = entry.file_name();
+            matches!(
+                name.to_str(),
+                Some(".cache" | ".quip-download" | ".DS_Store")
+            ) || manifest.artifacts().iter().any(|file| name == file.path())
+        })
+    })
 }
 
 /// Whether `a` and `b` name the same directory, links resolved where both
@@ -632,9 +659,9 @@ impl Inventory {
     /// receipts belong beside verified copies, with the offline repair step.
     pub(crate) fn write_overview(&self, json: bool, mut output: impl Write) -> io::Result<()> {
         let mut models = self.models.clone();
-        if self.platform == Some(Platform::LinuxGguf) {
+        if let Some(platform) = self.platform {
             for model in &mut models {
-                show_unverified_tier(model);
+                show_unverified_copy(platform, model);
             }
         }
         let (installed, available): (Vec<_>, Vec<_>) = models.iter().partition(|model| {
@@ -956,45 +983,44 @@ impl Inventory {
     }
 }
 
-/// The download catalog describes the default tier until a receipt matches.
-/// For the local overview only, show a complete alternate pair after a move.
-/// This filename and size check never authorizes serving the model.
-fn show_unverified_tier(model: &mut ModelRecord) {
-    use quip_models::catalog::linux_ladder;
-    if !matches!(
-        model.state,
-        ModelState::Partial(_) | ModelState::NotDownloaded
-    ) {
-        return;
-    }
+/// Only the overview treats a complete earlier copy or an alternate GGUF
+/// tier as local. The download catalog still requires a private destination
+/// and describes the default tier until a receipt matches.
+fn show_unverified_copy(platform: Platform, model: &mut ModelRecord) {
+    use quip_models::catalog::{linux_ladder, linux_tier_manifest};
     let Some(directory) = &model.location else {
         return;
     };
-    let mut found = None;
+    if matches!(model.state, ModelState::Unknown(_))
+        && platform
+            .manifest(model.entry)
+            .is_some_and(|manifest| complete_copy(&manifest, directory))
+    {
+        model.state = ModelState::Unverified;
+        return;
+    }
+    if platform != Platform::LinuxGguf
+        || !matches!(
+            model.state,
+            ModelState::Partial(_) | ModelState::NotDownloaded | ModelState::Unknown(_)
+        )
+    {
+        return;
+    }
     for tier in linux_ladder(model.entry)
         .iter()
-        .filter(|tier| tier.downloadable())
+        .filter(|tier| tier.downloadable() && tier.id != LINUX_WEIGHTS_QUANTIZATION)
     {
-        let Some(files) = tier.linux_files() else {
+        let Ok(manifest) = linux_tier_manifest(model.entry, tier) else {
             continue;
         };
-        if directory.join(files.weights).exists() && found.replace((tier, files)).is_some() {
+        if complete_copy(&manifest, directory) {
+            model.name = linux_tier_name(model.entry, tier.id);
+            model.size_bytes = manifest.total_bytes();
+            model.quantization = Some(tier.id);
+            model.state = ModelState::Unverified;
             return;
         }
-    }
-    let Some((tier, files)) = found else { return };
-    let present = |name: &str, size| {
-        fs::symlink_metadata(directory.join(name))
-            .is_ok_and(|file| file.is_file() && file.len() == size)
-    };
-    if tier.id != LINUX_WEIGHTS_QUANTIZATION
-        && present(files.weights, files.weights_bytes.size)
-        && present(files.projector, files.projector_bytes.size)
-    {
-        model.name = linux_tier_name(model.entry, tier.id);
-        model.size_bytes = files.weights_bytes.size + files.projector_bytes.size;
-        model.quantization = Some(tier.id);
-        model.state = ModelState::Unverified;
     }
 }
 
@@ -1039,6 +1065,64 @@ fn write_table<const N: usize>(
         writeln!(output, "{}", cells.join("  ").trim_end())?;
     }
     output.flush()
+}
+
+#[test]
+fn overview_offers_offline_verification_for_complete_owner_controlled_copies() {
+    use quip_runtime::models::storage::prepare_destination;
+    use std::os::unix::fs::PermissionsExt;
+
+    for platform in [Platform::MacMlx, Platform::LinuxGguf] {
+        let root = tempfile::tempdir().unwrap();
+        let config = prepare_destination(&root.path().join(".quip")).unwrap();
+        let host = Host {
+            platform: Some(platform),
+            legacy: None,
+            default_config: Some(config.clone()),
+        };
+        let entry = &MODEL_CATALOG[0];
+        let directory = config.join("models").join(entry.id);
+        match platform {
+            Platform::MacMlx => omlx::sparse_verified_fixture(&config, entry.id, &directory),
+            Platform::LinuxGguf => {
+                llama_weights::sparse_verified_fixture(&config, entry.id, &directory)
+            }
+        }
+        let manifest = platform.manifest(entry).unwrap();
+        let file = directory.join(manifest.artifacts()[0].path());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        // Changing a file's mode invalidates the receipt while leaving all bytes in place.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let overview = || {
+            let inventory = inventory(&config, &host);
+            let mut output = Vec::new();
+            inventory.write_overview(true, &mut output).unwrap();
+            serde_json::from_slice::<Value>(&output).unwrap()
+        };
+        let shown = overview();
+        assert_eq!(shown["installed"][0]["id"], entry.id);
+        assert_eq!(shown["installed"][0]["verification"], "unverified");
+        assert!(
+            shown["available"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != entry.id)
+        );
+        assert!(prepare_destination(&directory).is_err());
+        assert_eq!(
+            inventory(&config, &host).models[0].state,
+            ModelState::Unknown("not a private directory".into())
+        );
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(overview()["installed"], json!([]));
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(overview()["installed"], json!([]));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(overview()["installed"], json!([]));
+    }
 }
 
 #[cfg(test)]

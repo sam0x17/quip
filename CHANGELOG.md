@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- `theme_paths` searches directories recursively and supports wildcard
+  filters, `!` exclusions and exact `+` and `-` overrides. Discovery
+  respects `.gitignore`, `.ignore` and `.fdignore`.
 - `quip models` lists installed models and available downloads in separate
   tables with a command for each download. Use `quip models verify` to
   check local files offline or `quip models verify ID` to check one model.
@@ -1190,6 +1193,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- `quip models verify` checks optional models removed with `--keep-files`
+  without restoring them. Specify a model ID to register it again.
+- On macOS, `quip start` can wait for a login launch to finish checking
+  copied models. Ctrl+C cancels this wait during setup and package updates.
 - After a move to a new Mac, Quip can automatically verify copied oMLX
   models against their pinned hashes at startup and refresh stale receipts
   without downloading the weights again.

@@ -6,6 +6,8 @@
 //! The first file to define a name wins, and later ones are reported as collisions. Reads are
 //! blocking and bounded: 256 KiB per file, 256 theme files per directory and 4 MiB per load.
 
+mod discovery;
+
 use super::{BUILTINS, ResolvedTheme, builtin, file, js_trim};
 use quip_types::compat::PROJECT_DIR;
 use std::{
@@ -358,9 +360,8 @@ impl Loader {
     }
 
     /// The `.json` regular files of a directory, symlinks followed, sorted by name, at most
-    /// [`MAX_DIRECTORY_FILES`]. `skip_dot` leaves out names starting with `.`, as the upstream resource
-    /// discovery does.
-    fn directory(&mut self, dir: &Path, skip_dot: bool, report: Report) -> Vec<PathBuf> {
+    /// [`MAX_DIRECTORY_FILES`]. Automatic discovery skips hidden and ignored files.
+    fn directory(&mut self, dir: &Path, automatic: bool, report: Report) -> Vec<PathBuf> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -378,14 +379,22 @@ impl Loader {
             .map(|entry| entry.file_name())
             .filter(|name| {
                 let name = name.as_encoded_bytes();
-                name.ends_with(b".json") && !(skip_dot && name.starts_with(b"."))
+                name.ends_with(b".json") && !(automatic && name.starts_with(b"."))
             })
             .collect();
         names.sort();
+        let rules = automatic.then(|| {
+            let mut remaining = file::MAX_FILE_BYTES;
+            discovery::ignores(dir, &mut remaining)
+        });
         let mut files = Vec::new();
         for name in names {
             let path = dir.join(name);
-            if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            if rules
+                .as_ref()
+                .is_some_and(|rules| rules.matched(&path, false).is_ignore())
+                || !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+            {
                 continue;
             }
             if files.len() == MAX_DIRECTORY_FILES {
@@ -418,14 +427,15 @@ pub(crate) fn build(sources: &Sources) -> Registry {
     // (rank 3), each file once. Upstream resolves them under `--no-themes` too, where they load
     // nothing but still label `--theme` files.
     let mut resolved = Vec::new();
-    for entry in sources.settings {
+    let (filters, roots) = discovery::Filters::split(sources.settings);
+    for entry in roots {
         let path = resolve(entry, sources.config, sources.home);
         let Ok(metadata) = fs::metadata(&path) else {
             // Upstream skips settings entries that do not exist.
             continue;
         };
         if metadata.is_dir() {
-            for path in loader.directory(&path, true, Report::Nothing) {
+            for path in discovery::configured(&path) {
                 resolved.push(candidate(path, Some(LABEL_USER), false));
             }
         } else if metadata.is_file() {
@@ -455,12 +465,17 @@ pub(crate) fn build(sources: &Sources) -> Registry {
             .map(|dir| sources.cwd.join(dir).join("themes"))
             .collect(),
     };
-    let mut candidates = if sources.no_themes {
-        seen.clear();
-        Vec::new()
-    } else {
-        resolved
-    };
+    // Keep the labels and precedence of disabled files, but let a
+    // subsequent explicit flag load one that discovery filtered out.
+    let mut candidates = resolved;
+    candidates.retain(|candidate| {
+        let enabled =
+            !sources.no_themes && filters.enabled(&candidate.path, sources.config, candidate.label);
+        if !enabled {
+            seen.remove(&identity(&candidate.path));
+        }
+        enabled
+    });
     // `--theme` paths load last, except one already loaded.
     for entry in sources.cli {
         let path = resolve(entry, sources.cwd, sources.home);
@@ -946,17 +961,213 @@ mod tests {
             .unwrap();
         }
         fixture.write("cwd/flags/.dot.json", &theme("dot"));
+        fixture.write("cwd/flags/.ignore", "*.json\n");
+        fixture.write("cwd/flags/nested/other.json", &theme("other"));
         fixture.settings = vec!["~/set".into()];
         fixture.cli = vec!["flags".into()];
         let registry = fixture.build();
         let names: Vec<_> = registry.themes().iter().map(|e| e.name.as_str()).collect();
-        // `theme_paths` directories skip dot files as the upstream discovery does; `--theme`
-        // directories load them, as the upstream `loadThemesFromDir` does.
+        // The linked directory sorts before the linked file. The flag scans only its
+        // immediate files, including dot files, without consulting ignore files.
         #[cfg(unix)]
-        assert_eq!(names, ["a", "b", "linked", "dot"]);
+        assert_eq!(names, ["a", "b", "c", "linked", "dot"]);
         #[cfg(not(unix))]
-        assert_eq!(names, ["a", "b", "dot"]);
-        assert!(registry.warnings().is_empty(), "{:?}", registry.warnings());
+        assert_eq!(names, ["a", "b", "c", "dot"]);
+        assert!(!registry.has_diagnostics(), "{:?}", registry.diagnostics());
+    }
+
+    #[test]
+    fn patterns_filter_plain_entries_without_discovering_files_or_reordering_roots() {
+        let mut fixture = Fixture::new();
+        fixture.write("config/set/deep/sun.json", &theme("sun"));
+        fixture.write("config/set/deep/sunset.json", &theme("sunset"));
+        fixture.write("config/set/deep/blue-1.json", &theme("blue"));
+        fixture.write("config/set/deep/blue-2.json", "broken");
+        fixture.write("home/mine/sky.json", &theme("sky"));
+        fixture.write("home/mine/other.json", &theme("other"));
+        fixture.settings = vec!["set/**/*.json".into(), "+set/deep/sun.json".into()];
+        let registry = fixture.build();
+        assert!(registry.themes().is_empty());
+        assert!(!registry.has_diagnostics());
+
+        fixture.settings = vec![
+            "~/mine".into(),
+            "set/**/su?.json".into(),
+            "set".into(),
+            "blue-*.json".into(),
+            "!blue-2.json".into(),
+            fixture.path("home/mine/sk*.json"),
+        ];
+        let registry = fixture.build();
+        let names: Vec<_> = registry.themes().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["sky", "blue", "sun"]);
+        assert!(!registry.has_diagnostics());
+    }
+
+    #[test]
+    fn relative_filters_reach_outside_the_config_and_recursive_walks_are_bounded() {
+        let mut fixture = Fixture::new();
+        fixture.write("home/extra/a.json", &theme("first"));
+        fixture.write("home/extra/b.json", &theme("second"));
+        fixture.write("home/extra/c.json", &theme("third"));
+        let deep = "sub/".repeat(31);
+        fixture.write(&format!("home/extra/{deep}limit.json"), &theme("limit"));
+        fixture.write(
+            &format!("home/extra/{deep}sub/beyond.json"),
+            &theme("beyond"),
+        );
+        fixture.settings = vec![
+            "~/extra".into(),
+            "../home/extra/**/*.json".into(),
+            "!../home/extra/b.json".into(),
+            "-../home/extra/c.json".into(),
+        ];
+        let registry = fixture.build();
+        let names: Vec<_> = registry
+            .themes()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["first", "limit"]);
+    }
+
+    #[test]
+    fn exact_overrides_restore_exclusions_in_place_and_minus_always_wins() {
+        let mut fixture = Fixture::new();
+        let first = fixture.write("config/set/a.json", &theme("solar"));
+        let second = fixture.write("config/set/b.json", &theme("solar"));
+        fixture.write("config/set/c.json", &theme("third"));
+        fixture.write("config/set/d.json", &theme("fourth"));
+        fixture.settings = vec![
+            "set".into(),
+            "-./set/c.json".into(),
+            "+set/c.json".into(),
+            format!("+{}", second.display()).into(),
+            r"+.\set/a.json".into(),
+            "+d.json".into(),
+            "+set/*.json".into(),
+            "-b.json".into(),
+            "-set/*.json".into(),
+            "!*.json".into(),
+        ];
+        let registry = fixture.build();
+        assert_eq!(registry.themes().len(), 1);
+        assert_eq!(label(&registry, &first), Some("user"));
+        assert_eq!(
+            registry.collisions(),
+            [Collision {
+                name: "solar".into(),
+                winner: first,
+                losers: vec![second],
+            }]
+        );
+        assert!(registry.warnings().is_empty());
+    }
+
+    #[test]
+    fn recursive_discovery_inherits_ignore_rules_and_reads_local_rules_in_order() {
+        let mut fixture = Fixture::new();
+        fixture.write("config/set/.gitignore", "vendor/\n*.draft.json\n");
+        fixture.write("config/set/sub/.gitignore", "/local.json\n");
+        fixture.write(
+            "config/set/sub/.ignore",
+            "!keep.draft.json\n!drop.draft.json\n",
+        );
+        fixture.write("config/set/sub/.fdignore", "drop.draft.json\n");
+        for path in [
+            ".cache/a.json",
+            "sub/node_modules/b.json",
+            "vendor/c.json",
+            "sub/local.json",
+            "sub/old.draft.json",
+            "sub/drop.draft.json",
+        ] {
+            fixture.write(&format!("config/set/{path}"), "broken");
+        }
+        fixture.write("config/set/sub/keep.draft.json", &theme("keep"));
+        fixture.write("config/set/local.json", &theme("local"));
+        fixture.settings = vec!["set".into()];
+        let registry = fixture.build();
+        let names: Vec<_> = registry.themes().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["local", "keep"]);
+        assert!(!registry.has_diagnostics(), "{:?}", registry.diagnostics());
+    }
+
+    #[test]
+    fn automatic_scans_are_shallow_and_apply_ignores_and_overrides_but_no_positive_globs() {
+        let mut fixture = Fixture::new();
+        let auto = fixture.write("config/themes/auto.json", &theme("auto"));
+        let kept = fixture.write("config/themes/keep.json", &theme("keep"));
+        let dropped = fixture.write("config/themes/drop.json", &theme("drop"));
+        fixture.write("config/themes/.ignore", "ignored.json\n");
+        fixture.write("config/themes/ignored.json", &theme("Ignored"));
+        fixture.write("config/themes/sub/other.json", &theme("other"));
+        fixture.write("agent/themes/skip.json", &theme("skip"));
+        fixture.settings = vec![
+            "missing/*.json".into(),
+            "!k*.json".into(),
+            "+./themes/keep.json".into(),
+            format!("-{}", dropped.display()).into(),
+            "!skip.json".into(),
+        ];
+        let registry = fixture.build();
+        assert_eq!(registry.themes().len(), 2);
+        assert_eq!(label(&registry, &auto), Some("auto (user)"));
+        assert_eq!(label(&registry, &kept), Some("auto (user)"));
+        assert!(matches!(registry.find("ignored"), Ok(Found::Theme(t)) if t.name == "Ignored"));
+        assert!(!registry.has_diagnostics());
+    }
+
+    #[test]
+    fn disabled_files_keep_their_labels_for_flags_and_remain_available_by_filename() {
+        let mut fixture = Fixture::new();
+        let listed = fixture.write("config/themes/listed.json", &theme("Listed"));
+        let auto = fixture.write("config/themes/auto.json", &theme("Auto"));
+        fixture.settings = vec![
+            "themes/listed.json".into(),
+            "unmatched/*.json".into(),
+            "!auto.json".into(),
+        ];
+        let registry = fixture.build();
+        assert!(registry.themes().is_empty());
+        assert!(registry.find("Listed").is_err());
+        assert!(matches!(registry.find("listed"), Ok(Found::Theme(t)) if t.name == "Listed"));
+        assert!(registry.names().contains(&"Listed"));
+        fixture.cli = vec![listed.clone(), auto.clone()];
+        for no_themes in [false, true] {
+            fixture.no_themes = no_themes;
+            let registry = fixture.build();
+            assert_eq!(label(&registry, &listed), Some("user"));
+            assert_eq!(label(&registry, &auto), Some("auto (user)"));
+            assert!(!registry.has_diagnostics());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_skips_cycles_and_its_disabled_alias_still_beats_the_automatic_scan() {
+        use std::os::unix::fs::symlink;
+        let mut fixture = Fixture::new();
+        let original = fixture.write("config/themes/original.json", &theme("original"));
+        fixture.write("home/set/sub/z.json", &theme("last"));
+        symlink(fixture.path("home/set"), fixture.path("config/link")).unwrap();
+        symlink(fixture.path("home/set"), fixture.path("home/set/sub/back")).unwrap();
+        symlink(&original, fixture.path("home/set/alias.json")).unwrap();
+        fixture.settings = vec!["link".into(), "!link/alias.json".into()];
+        let registry = fixture.build();
+        assert_eq!(registry.themes().len(), 1);
+        assert_eq!(
+            source(&registry, "last"),
+            Some(fixture.path("config/link/sub/z.json"))
+        );
+        assert!(!registry.has_diagnostics());
+
+        let alias = fixture.path("config/link/alias.json");
+        fixture.cli = vec![alias.clone(), original];
+        fixture.no_themes = true;
+        let registry = fixture.build();
+        assert_eq!(label(&registry, &alias), Some("user"));
+        assert!(!registry.has_diagnostics());
     }
 
     #[test]
@@ -1074,6 +1285,8 @@ mod tests {
                 &theme(&format!("t{index:03}")),
             );
         }
+        // The configured root shares its file cap across subdirectories.
+        fixture.write("home/many/extra/nested.json", &theme("extra"));
         fixture.settings = vec!["~/many".into()];
         let registry = fixture.build();
         assert_eq!(registry.themes().len(), MAX_DIRECTORY_FILES);
@@ -1124,7 +1337,7 @@ mod tests {
         let count = (MAX_LOAD_BYTES / file::MAX_FILE_BYTES) as usize;
         for index in 0..count + 2 {
             fixture.write(
-                &format!("home/big/{index:02}.json"),
+                &format!("home/big/nested/{index:02}.json"),
                 &padded(&format!("t{index:02}")),
             );
         }
@@ -1134,10 +1347,20 @@ mod tests {
         assert_eq!(
             registry.warnings(),
             [Warning {
-                path: fixture.path(&format!("home/big/{count:02}.json")),
+                path: fixture.path(&format!("home/big/nested/{count:02}.json")),
                 message: LOAD_FULL.into(),
             }]
         );
+        // Disabled candidates consume none of the byte budget.
+        fixture.settings.push("!00.json".into());
+        fixture.settings.push("!01.json".into());
+        let registry = fixture.build();
+        assert_eq!(registry.themes().len(), count);
+        assert_eq!(
+            registry.themes().last().unwrap().name,
+            format!("t{:02}", count + 1)
+        );
+        assert!(!registry.has_diagnostics());
     }
 
     #[test]

@@ -839,7 +839,11 @@ async fn run_setup(
     )?;
     validate_instances(&settings.execution, imported)?;
     let _model = busy_lock(store.lock_model_download(model.id))?;
-    let existing = service.status().await?;
+    let existing = tokio::select! {
+        biased;
+        () = token.cancelled() => return Err(DownloadError::Cancelled.into()),
+        status = service.status() => status?,
+    };
     let environment = prepare_environment(&paths.state.join(ENVIRONMENT_DIRECTORY), token).await?;
     #[cfg(target_os = "linux")]
     environment.check_host_libraries().await?;

@@ -121,7 +121,8 @@ pub(crate) struct ModelListing {
 
 #[derive(Args)]
 pub(crate) struct ModelVerify {
-    /// Catalog ID to verify. By default, check every model with local files.
+    /// Catalog ID to verify and register. Without an ID, check all local
+    /// models and leave unregistered optional copies unregistered.
     #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.iter().map(|entry| entry.id)))]
     model: Option<String>,
 }

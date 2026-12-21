@@ -148,8 +148,17 @@ async fn launchd_status_rechecks_a_brief_transition_without_mutating_the_service
 
 #[tokio::test]
 async fn launchd_retry_reports_the_last_exit_and_private_log_path_without_reading_it() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     fixture.manager.install().await.unwrap();
+    // On macOS the system temporary directory already has an alias.
+    // Exercise that difference on every host, including Linux.
+    let alias = fixture._root.path().join("alias");
+    std::os::unix::fs::symlink(".", &alias).unwrap();
+    fixture.manager.spec.paths.state = alias.join("state");
+    assert_ne!(
+        fixture.manager.spec.paths.state,
+        fixture.layout.identity.state
+    );
     fixture.runner.mutations.lock().unwrap().clear();
     let snapshot = scheduled(&fixture, "78");
     *fixture.runner.scheduled.lock().unwrap() = vec![snapshot; 5];
@@ -158,7 +167,10 @@ async fn launchd_retry_reports_the_last_exit_and_private_log_path_without_readin
         panic!("expected a transition");
     };
     assert!(message.contains("exited with code 78"), "{message}");
-    assert!(message.contains(fixture.layout.stderr.to_str().unwrap()));
+    assert!(
+        message.contains(fixture.layout.stderr.to_str().unwrap()),
+        "{message}"
+    );
     assert_eq!(fixture.runner.scheduled.lock().unwrap().len(), 1);
     assert!(fixture.runner.mutations.lock().unwrap().is_empty());
 }
@@ -583,7 +595,7 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
     assert!(matches!(
         fixture
             .manager
-            .status_once(started, &mut verification)
+            .status_once(&fixture.layout, started, &mut verification)
             .await,
         Err(ServiceError::Degraded(_))
     ));
@@ -596,7 +608,7 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
         assert!(
             fixture
                 .manager
-                .status_once(started, &mut verification)
+                .status_once(&fixture.layout, started, &mut verification)
                 .await
                 .unwrap()
                 .is_none()
@@ -607,7 +619,7 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
     assert!(matches!(
         fixture
             .manager
-            .status_once(started, &mut verification)
+            .status_once(&fixture.layout, started, &mut verification)
             .await,
         Err(ServiceError::Degraded(_))
     ));
@@ -615,7 +627,7 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
     assert!(matches!(
         fixture
             .manager
-            .status_once(started, &mut verification)
+            .status_once(&fixture.layout, started, &mut verification)
             .await,
         Err(ServiceError::Ownership(_))
     ));
@@ -624,7 +636,7 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
     assert!(
         fixture
             .manager
-            .status_once(started, &mut verification)
+            .status_once(&fixture.layout, started, &mut verification)
             .await
             .unwrap()
             .is_none()
@@ -633,13 +645,22 @@ async fn launchd_preflight_waits_for_migrated_models_then_for_the_socket_without
     assert!(
         fixture
             .manager
-            .status_once(started, &mut verification)
+            .status_once(&fixture.layout, started, &mut verification)
             .await
             .unwrap()
             .is_some()
     );
+    // A start issued during verification waits through the handoff to
+    // the socket without issuing a second launch.
+    let notice = directory.try_lock(MODEL_VERIFICATION_LOCK).unwrap();
+    snapshot(&waiting);
+    fixture.manager.wait_for_model_startup().await.unwrap();
+    assert!(fixture.runner.scheduled.lock().unwrap().is_empty());
+    drop(notice);
+
     // A fresh command ignores the old, unlocked file.
     snapshot(&waiting);
+    fixture.manager.wait_for_model_startup().await.unwrap();
     assert!(matches!(
         fixture.manager.status().await,
         Err(ServiceError::Degraded(_))

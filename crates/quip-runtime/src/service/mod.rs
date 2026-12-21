@@ -341,24 +341,46 @@ impl ServiceManager {
         self.stop(false).await
     }
 
+    /// When a login launch is already verifying weights, wait for its
+    /// socket before a second CLI competes for the same model lease.
+    /// Do not hold a service lock or repeat any change while waiting.
+    pub async fn wait_for_model_startup(&self) -> ServiceResult<()> {
+        if self.spec.platform == ServicePlatform::Launchd {
+            let mut verification = crate::paths::VerificationWait::default();
+            verification.sample(&self.spec.paths, Duration::ZERO);
+            if verification.active() {
+                self.status_with_wait(verification).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> ServiceResult<ServiceStatus> {
+        self.status_with_wait(crate::paths::VerificationWait::default())
+            .await
+    }
+
+    async fn status_with_wait(
+        &self,
+        mut verification: crate::paths::VerificationWait,
+    ) -> ServiceResult<ServiceStatus> {
         // During a launchd handoff, the reported PID and state can briefly
         // disagree. Re-read ownership on every observation. Only retry this
         // read-only preflight, never a service mutation.
         let mut delays = [100, 250, 500].into_iter();
         let started = tokio::time::Instant::now();
-        let mut verification = crate::paths::VerificationWait::default();
         loop {
-            match self.status_once(started, &mut verification).await {
+            let layout = ownership::paths(&self.spec, false)?;
+            match self.status_once(&layout, started, &mut verification).await {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
                 Err(ServiceError::ManagerTransition(detail))
                     if self.spec.platform == ServicePlatform::Launchd =>
                 {
                     let Some(delay) = delays.next() else {
-                        let log = self.spec.paths.state.join("logs/service.stderr.log");
                         return Err(ServiceError::ManagerTransition(format!(
-                            "{detail}. Check {log:?} for startup errors."
+                            "{detail}. Check {:?} for startup errors.",
+                            layout.stderr
                         )));
                     };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -384,12 +406,12 @@ impl ServiceManager {
     /// allow the usual startup time for the engine and socket to come up.
     async fn status_once(
         &self,
+        layout: &Layout,
         started: tokio::time::Instant,
         verification: &mut crate::paths::VerificationWait,
     ) -> ServiceResult<Option<ServiceStatus>> {
-        let layout = ownership::paths(&self.spec, false)?;
-        let mut status = match ownership::read(&layout)? {
-            Some(manifest) => match self.status_from(&layout, &manifest).await {
+        let mut status = match ownership::read(layout)? {
+            Some(manifest) => match self.status_from(layout, &manifest).await {
                 Err(error)
                     if self.spec.platform == ServicePlatform::Launchd
                         && manifest.current.enabled
@@ -405,20 +427,20 @@ impl ServiceManager {
                 }
                 result => result?,
             },
-            None => empty_status(&layout),
+            None => empty_status(layout),
         };
         if status.pending.is_none()
-            && let Some(update) = ownership::read_update(&layout)?
+            && let Some(update) = ownership::read_update(layout)?
         {
             status.pending = Some(update.activity().into());
         }
-        if status.pending.is_none() && ownership::setup_pending(&layout)? {
+        if status.pending.is_none() && ownership::setup_pending(layout)? {
             status.pending = Some("setting_up".into());
         }
-        if status.pending.is_none() && ownership::read_chat_import(&layout)?.is_some() {
+        if status.pending.is_none() && ownership::read_chat_import(layout)?.is_some() {
             status.pending = Some("importing_chats".into());
         }
-        if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
+        if status.pending.is_none() && cutover::is_rolling_back(layout)? {
             status.pending = Some("rolling_back_previous_setup".into());
         }
         Ok(Some(status))

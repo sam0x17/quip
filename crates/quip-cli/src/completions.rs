@@ -77,21 +77,37 @@ const ZSH: &str = r#"if (( ! $+functions[compdef] )); then
     autoload -Uz compinit && compinit -i -D
 fi
 _quip_models() {
-    if (( CURRENT < 4 )) || [[ $words[2] != model && $words[2] != models ]]; then
+    local -i i=2 group=0
+    while (( i < CURRENT )); do
+        case $words[i] in
+            --config-dir|--state-dir|--tui-mode) (( i += 2 )) ;;
+            --config-dir=*|--state-dir=*|--tui-mode=*) (( ++i )) ;;
+            model|models)
+                (( group == 0 )) || break
+                group=1
+                (( ++i )) ;;
+            *) break ;;
+        esac
+    done
+    if (( ! group || i >= CURRENT )); then
         _files
         return
     fi
-    shift 2 words
-    (( CURRENT -= 2 ))
+    shift $(( i - 1 )) words
+    (( CURRENT -= i - 1 ))
+    local -a globals=(
+        '--config-dir=:directory:_files -/' '--state-dir=:directory:_files -/'
+        '*--tui-mode=:mode:(fullscreen regular)'
+    )
     case $words[1] in
         download)
-            _arguments '(1)--model=:model:(@models@)' \
+            _arguments "${globals[@]}" '(1)--model=:model:(@models@)' \
                 '--destination=:directory:_files -/' \
                 '(--model)1:model:(@models@)' ;;
         install)
-            _arguments '--destination=:directory:_files -/' '--detach' \
+            _arguments "${globals[@]}" '--destination=:directory:_files -/' '--detach' \
                 '1:model:(@models@)' ;;
-        verify) _arguments '1:model:(@models@)' ;;
+        verify) _arguments "${globals[@]}" '1:model:(@models@)' ;;
         *) _files ;;
     esac
 }
@@ -103,13 +119,24 @@ compdef _quip_models quip
 const BASH: &str = r#"_quip_models() {
     COMPREPLY=()
     (( COMP_CWORD >= 3 )) || return 0
-    case "${COMP_WORDS[1]}" in model|models) ;; *) return 0 ;; esac
-    case "${COMP_WORDS[2]}" in download|install|verify) ;; *) return 0 ;; esac
-    local i arg choice want= prefix= used= cur="${COMP_WORDS[COMP_CWORD]}"
-    for (( i=3; i<COMP_CWORD; i++ )); do
+    local i arg choice group= action= want= prefix= used= cur="${COMP_WORDS[COMP_CWORD]}"
+    for (( i=1; i<COMP_CWORD; i++ )); do
         arg="${COMP_WORDS[i]}"
         if [[ -n $want ]]; then
             [[ $arg == '=' ]] || want=
+            continue
+        fi
+        case "$arg" in
+            --config-dir|--state-dir) want=dir; continue ;;
+            --tui-mode) want=mode; continue ;;
+            --config-dir=*|--state-dir=*|--tui-mode=*) continue ;;
+        esac
+        if [[ -z $group ]]; then
+            case "$arg" in model|models) group=$arg ;; *) return 0 ;; esac
+            continue
+        fi
+        if [[ -z $action ]]; then
+            case "$arg" in download|install|verify) action=$arg ;; *) return 0 ;; esac
             continue
         fi
         case "$arg" in
@@ -119,8 +146,9 @@ const BASH: &str = r#"_quip_models() {
             --model=*|[!-]*) used=1 ;;
         esac
     done
+    [[ -n $action ]] || return 0
     case "$cur" in
-        --destination=*) want=dir; prefix=--destination=; cur=${cur#*=} ;;
+        --destination=*|--config-dir=*|--state-dir=*) want=dir; prefix=${cur%%=*}=; cur=${cur#*=} ;;
         --model=*) want=model; prefix=--model=; cur=${cur#*=} ;;
         '=') cur= ;;
     esac
@@ -128,7 +156,7 @@ const BASH: &str = r#"_quip_models() {
         while IFS= read -r choice; do
             COMPREPLY+=("$prefix$choice")
         done < <(compgen -d -- "$cur")
-    elif [[ $want == model && ${COMP_WORDS[2]} == download || -z $want && -z $used ]]; then
+    elif [[ $want == model && $action == download || -z $want && -z $used ]]; then
         for choice in @models@; do
             [[ $choice == "$cur"* ]] && COMPREPLY+=("$prefix$choice")
         done
@@ -140,28 +168,29 @@ complete -o default -o filenames -F _quip_models quip
 
 const FISH: &str = r#"function __quip_model_action
     set -l words (commandline -opc)
-    test (count $words) -ge 3; and contains -- "$words[2]" model models; and contains -- "$words[3]" $argv
-end
-function __quip_model_positional
-    __quip_model_action download install verify; or return 1
-    set -l words (commandline -opc)
+    set -l operands
     set -l skip 0
-    for arg in $words[4..-1]
+    for arg in $words[2..-1]
         if test $skip = 1
             set skip 0
         else
             switch "$arg"
-                case --destination
+                case --config-dir --state-dir --tui-mode --destination
                     set skip 1
-                case '--destination=*' --detach
+                case '--config-dir=*' '--state-dir=*' '--tui-mode=*' '--destination=*' --detach
                 case '*'
-                    return 1
+                    set -a operands "$arg"
             end
         end
     end
-    test $skip = 0
+    test (count $operands) -ge 2; and contains -- "$operands[1]" model models; or return 1
+    if set -q argv[1]
+        contains -- "$operands[2]" $argv
+    else
+        test $skip = 0; and test (count $operands) -eq 2; and contains -- "$operands[2]" download install verify
+    end
 end
-complete -c quip -n __quip_model_positional -f -a '@models@'
+complete -c quip -n __quip_model_action -f -a '@models@'
 complete -c quip -n '__quip_model_action download' -l model -x -a '@models@'
 complete -c quip -n '__quip_model_action download install' -l destination -x -a '(__fish_complete_directories)'
 "#;
@@ -201,11 +230,28 @@ fn install(home: &Path, shell: Shell) -> io::Result<bool> {
         Err(rustix::io::Errno::NOENT) => flags |= OFlags::CREATE | OFlags::EXCL,
         Err(error) => return Err(error.into()),
     }
-    let mut file = File::from(openat(&dir, name, flags, Mode::from_raw_mode(0o600))?);
+    let file = File::from(openat(&dir, name, flags, Mode::from_raw_mode(0o600))?);
+    with_profile_lock(&file, || append_script(&file, &dir, name, shell))
+}
+
+fn with_profile_lock(file: &File, edit: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
     file.try_lock().map_err(|err| match err {
         TryLockError::WouldBlock => io::Error::other("shell profile is in use"),
         TryLockError::Error(err) => err,
     })?;
+    let result = edit();
+    // A concurrent fork can retain this open description until exec.
+    // Release the lock even when setup finds the script already installed.
+    file.unlock()?;
+    result
+}
+
+fn append_script(
+    mut file: &File,
+    dir: &File,
+    name: &std::ffi::OsStr,
+    shell: Shell,
+) -> io::Result<bool> {
     let meta = file.metadata()?;
     check_owner(&meta)?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PROFILE {
@@ -224,8 +270,8 @@ fn install(home: &Path, shell: Shell) -> io::Result<bool> {
     if body.lines().any(|line| line == MARKER) || (shell == Shell::Fish && !body.is_empty()) {
         return Err(io::Error::other("preserving existing Quip completions"));
     }
-    let current = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    let opened = rustix::fs::fstat(&file)?;
+    let current = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let opened = rustix::fs::fstat(file)?;
     if current.st_dev != opened.st_dev
         || current.st_ino != opened.st_ino
         || meta.len() != body.len() as u64
@@ -242,7 +288,7 @@ fn install(home: &Path, shell: Shell) -> io::Result<bool> {
         .write_all(block.as_bytes())
         .and_then(|()| file.sync_all())
     {
-        rollback_append(&file, body.as_bytes(), block.as_bytes())?;
+        rollback_append(file, body.as_bytes(), block.as_bytes())?;
         return Err(error);
     }
     Ok(true)
@@ -303,6 +349,99 @@ mod tests {
             }
         }
         assert_eq!(Shell::detect(Path::new("/bin/sh")), None);
+    }
+
+    #[test]
+    fn installed_shells_find_model_ids_around_global_options() {
+        // No profile or Quip executable is needed. Bash exposes the function's
+        // replies directly, and Fish has a noninteractive completion command.
+        // For Zsh, capture the arguments handed to the interactive completer.
+        let home = tempfile::tempdir().unwrap();
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut program = String::new();
+            let options: &[&str] = match shell {
+                Shell::Bash => &["--noprofile", "--norc"],
+                Shell::Zsh => {
+                    program.push_str("compdef() { :; }\n_files() { :; }\n");
+                    &["-f"]
+                }
+                Shell::Fish => &["--no-config"],
+            };
+            program.push_str(&script(shell));
+            for (line, action) in [
+                ("quip model download", "download"),
+                (
+                    "quip --config-dir config models download --model",
+                    "download",
+                ),
+                ("quip --config-dir=config model install --detach", "install"),
+                ("quip models --config-dir config verify", "verify"),
+                ("quip model --config-dir=config download", "download"),
+                ("quip models install --config-dir config", "install"),
+                ("quip model verify --config-dir=config", "verify"),
+                (
+                    "quip --state-dir state models --tui-mode regular download --destination dir",
+                    "download",
+                ),
+            ] {
+                let example = match shell {
+                    Shell::Bash => {
+                        // Cover Bash's default word break at '=' as well as
+                        // a single joined option when it is disabled.
+                        let words = line
+                            .replace("verify --config-dir=config", "verify --config-dir = config");
+                        format!(
+                            "COMP_WORDS=({words} '')\nCOMP_CWORD=$((${{#COMP_WORDS[@]}}-1))\n\
+                             _quip_models\nprintf '%s\\n' \"${{COMPREPLY[@]}}\"\n"
+                        )
+                    }
+                    Shell::Zsh => format!(
+                        "_arguments() {{\n\
+                            [[ $words[1] == {action} && $CURRENT == $#words ]] || return 1\n\
+                            [[ \"$*\" == *'--config-dir='* ]] || return 1\n\
+                            print -r -- \"$@\"\n\
+                         }}\nwords=({line} '')\nCURRENT=$#words\n_quip_models\n"
+                    ),
+                    Shell::Fish => format!("complete -C '{line} '\n"),
+                };
+                let result = std::process::Command::new(shell.name())
+                    .env_clear()
+                    .env("HOME", home.path())
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .current_dir(home.path())
+                    .args(options)
+                    .arg("-c")
+                    .arg(format!("{program}{example}"))
+                    .output();
+                let output = match result {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    result => result.unwrap(),
+                };
+                assert!(output.status.success(), "{shell:?} {line}: {output:?}");
+                let replies = String::from_utf8(output.stdout).unwrap();
+                for model in MODEL_CATALOG {
+                    assert!(replies.contains(model.id), "{shell:?} {line}: {replies:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_file_descriptors_do_not_keep_shell_profiles_busy() {
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        let other = profile.reopen().unwrap();
+        for changed in [true, false] {
+            let mut inherited = None;
+            let result = with_profile_lock(profile.as_file(), || {
+                inherited = Some(profile.as_file().try_clone()?);
+                assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+                Ok(changed)
+            });
+            assert_eq!(result.unwrap(), changed);
+            other.try_lock().unwrap();
+            other.unlock().unwrap();
+            drop(inherited);
+        }
     }
 
     #[test]
