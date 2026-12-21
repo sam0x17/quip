@@ -106,6 +106,17 @@ impl Attachments {
             .is_some_and(|files| UserPrompt::starts_with_attachment(input, files))
     }
 
+    // Erased labels stay selectable until the next paste. During a
+    // directory retry a snapshot can exist only in the pending submission.
+    fn staged_and_submitted(&self, id: SessionId) -> impl Iterator<Item = &Attachment> {
+        self.drafts.get(&id).into_iter().flatten().chain(
+            self.submitted
+                .iter()
+                .filter(move |(owner, _)| *owner == id)
+                .flat_map(|(_, files)| files),
+        )
+    }
+
     pub(super) fn selected(&self, id: SessionId, text: &str) -> Vec<Attachment> {
         self.selected_by_any(id, &[Some(text)])
     }
@@ -159,16 +170,49 @@ impl Attachments {
         }
     }
 
-    // Keep attachments still named on either side of the insertion. Pasting
-    // labels adds whitespace around them and replaces any editor selection.
-    fn draft(&self, id: SessionId, editor: &Editor) -> Draft {
+    // The editor and the drafts displaced by an update share one set of
+    // snapshots. Keep the originals in order and count each file once.
+    pub(super) fn editor_files(
+        &self,
+        id: SessionId,
+        editor: &Editor,
+        replacing: Option<std::ops::Range<usize>>,
+    ) -> Vec<Attachment> {
         let text = editor.text();
+        self.drafts
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|file| {
+                let named = |text: &str| file.item.selected_by(text);
+                // The label must already be present in full. Splitting
+                // a longer filename at the cursor cannot select a prefix.
+                (named(text)
+                    && replacing.as_ref().is_none_or(|range| {
+                        named(&text[..range.start]) || named(&text[range.end..])
+                    }))
+                    || editor.history_draft().is_some_and(|(t, ..)| named(t))
+                    || editor.unsent_for(id).any(|(t, _)| named(t))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn draft(&self, id: SessionId, editor: &Editor) -> Draft {
         let cursor = editor.cursor();
         let range = editor.selection().unwrap_or(cursor..cursor);
-        let mut files = self.selected(id, text);
-        files.retain(|file| {
-            file.item.selected_by(&text[..range.start]) || file.item.selected_by(&text[range.end..])
-        });
+        let mut files = self.editor_files(id, editor, Some(range));
+        // An unanswered submission can still come back as an editable
+        // draft. A second paste must not reuse its label for new bytes.
+        if let Some((owner, sent)) = &self.submitted
+            && *owner == id
+        {
+            for file in sent {
+                if !files.iter().any(|other| other.item == file.item) {
+                    files.push(file.clone());
+                }
+            }
+        }
         let elsewhere = self
             .drafts
             .iter()
@@ -315,7 +359,6 @@ fn capture(paths: Vec<PathBuf>, mut draft: Draft) -> Result<(String, Vec<Attachm
     if paths.len() > MAX_PROMPT_IMAGES {
         return Err("A draft can attach at most 16 files.".into());
     }
-    let start = draft.files.len();
     let mut labels = Vec::new();
     let mut images = Vec::new();
     for path in paths {
@@ -344,6 +387,8 @@ fn capture(paths: Vec<PathBuf>, mut draft: Draft) -> Result<(String, Vec<Attachm
             }
             if !prompt.text.is_empty() {
                 draft.add(Attachment::text(label, prompt.text))?;
+            } else if draft.previous(&label).is_some() {
+                return Err("The draft already contains an earlier version of this file.".into());
             }
         }
     }
@@ -363,7 +408,10 @@ fn capture(paths: Vec<PathBuf>, mut draft: Draft) -> Result<(String, Vec<Attachm
         };
         draft.add(image.fit(label, room)?)?;
     }
-    let mut files = draft.files.split_off(start);
+    // Carry one snapshot per pasted file, including repeats. A receipt
+    // can release the earlier draft while this read is in progress.
+    let mut files = draft.files;
+    files.retain(|file| labels.contains(&file.item.label));
     files.sort_by_key(|file| labels.iter().position(|label| *label == file.item.label));
     Ok((labels.join("\n"), files))
 }
@@ -545,7 +593,15 @@ impl Read {
         });
         attachments.progress = progress.clone();
         let dropped_text = match &paste {
-            Paste::Drop { text, .. } if editor.selection().is_none() => Some(text.clone()),
+            Paste::Drop { text, paths }
+                if editor.selection().is_none()
+                    && !attachments.staged_and_submitted(target).any(|file| {
+                        file.item.selected_by(text)
+                            || paths.iter().any(|path| path == Path::new(&file.item.label))
+                    }) =>
+            {
+                Some(text.clone())
+            }
             _ => None,
         };
         Self {
@@ -625,6 +681,31 @@ impl App {
             }
         }
         self.attachments.cancel();
+    }
+
+    /// A failed drop can complete a partially erased label on either
+    /// side of the cursor. Check the actual edit only on the error path.
+    pub(super) fn restore_drop_text(&mut self, id: SessionId, text: &str) {
+        if self.editor.selection().is_some() {
+            return;
+        }
+        if self.attachments.staged_and_submitted(id).next().is_some() {
+            let current = self.editor.text();
+            let room = crate::editor::MAX_INPUT_BYTES - current.len();
+            let Ok(inserted) = crate::editor::normalize(text, room) else {
+                return;
+            };
+            let mut proposed = current.to_owned();
+            proposed.insert_str(self.editor.cursor(), &inserted);
+            if self
+                .attachments
+                .staged_and_submitted(id)
+                .any(|file| file.item.selected_by(&proposed) && !file.item.selected_by(current))
+            {
+                return;
+            }
+        }
+        self.insert(text);
     }
 
     pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {

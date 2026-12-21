@@ -465,7 +465,7 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
     else {
         return Ok(Vec::new());
     };
-    use crate::capacity::validations::{Stored, read_validations};
+    use crate::capacity::validations::{MAX_VALIDATIONS_BYTES, Stored, read_validations};
 
     let mut profiles = full_profile_files(&directory, backend, model)?;
     let stem = profile_file_stem(backend, model);
@@ -482,12 +482,12 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
     // Leave files a later build may own in place, even when they are
     // larger than this build's report limit. Recovery uses the same check.
     match read_validations(state, backend, model) {
-        Stored::Missing | Stored::Newer(_) | Stored::Oversize => {}
+        Stored::Missing | Stored::Newer(_) | Stored::Oversize | Stored::Ambiguous => {}
         Stored::Read(_) => profiles.push(format!("{stem}.validations.json")),
         Stored::Unreadable(_) => {
             let name = format!("{stem}.validations.json");
             if directory
-                .read(&name, MAX_CAPACITY_REPORT_BYTES)
+                .read(&name, MAX_VALIDATIONS_BYTES)
                 .map_err(io::Error::other)?
                 .is_some()
             {

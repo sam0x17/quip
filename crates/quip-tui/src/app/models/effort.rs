@@ -50,7 +50,7 @@ impl Shortcuts<'_> {
                 "A 1M context may queue other requests."
             }
         } else if view.full_requested {
-            "This chat needs 1M. The current engine offers less."
+            "The saved 1M pin exceeds this model's limit."
         } else if view.maximum() > view.default && self.edits(KeyCode::End) {
             "End selects the largest available context."
         } else {
@@ -252,7 +252,7 @@ impl Modal {
                 && let Some((id, requested)) = &panel.context
                 && model.is_some_and(|model| model.id == *id)
             {
-                view.full_requested = *requested == Some(FULL_CONTEXT_TOKENS);
+                view.full_requested = view.resolve_draft(*requested) == Some(FULL_CONTEXT_TOKENS);
             }
             let mut slider = vec![
                 Span::styled(if focused { "→ " } else { "  " }, accent),
@@ -304,6 +304,13 @@ impl Modal {
             Some(view) => {
                 // The chat-level fields describe the chat's current model.
                 let current = model.is_none_or(|model| model.id == state.display.model);
+                if panel.replaces_full_pin(state) {
+                    notes.push(if probing {
+                        "Wait for the hardware probe to finish before replacing the 1M pin.".into()
+                    } else {
+                        "Switching replaces the 1M pin with the size shown above.".into()
+                    });
+                }
                 let (limit, reason) = if current {
                     (state.context_limit, state.context_reason.as_str())
                 } else {
@@ -371,7 +378,11 @@ impl Modal {
         };
         let binding = |key: &str, label: &str| (!key.is_empty()).then(|| format!("{key} {label}"));
         let up = binding(&navigation, label);
-        let apply = binding(&confirm, "apply");
+        let apply = if probing && panel.replaces_full_pin(state) {
+            None
+        } else {
+            binding(&confirm, "apply")
+        };
         let back = binding(&keys.binding(TuiSelectCancel), cancel);
         // Keep whole key bindings. Drop probe guidance first, then shorten
         // the navigation hints before sacrificing confirmation or cancel.

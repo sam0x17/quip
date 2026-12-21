@@ -96,7 +96,7 @@ pub fn decide(
         ),
     );
     let skipped = result.steps.len().saturating_sub(MAX_REPORT_STEPS);
-    let report = CapacityProbeReport {
+    let mut report = CapacityProbeReport {
         schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
         run_id: run_id.into(),
         probe_version: PROBE_VERSION,
@@ -144,6 +144,7 @@ pub fn decide(
             .map_or_else(Vec::new, |split| split.tensor_split.clone()),
         pipeline: result.split.as_ref().map(|split| split.pipeline),
     };
+    report.finish_usage();
     let alternatives = result
         .alternatives
         .iter()

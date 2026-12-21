@@ -51,13 +51,22 @@ pub(crate) fn mac_default(
     let Some(memory) = memory else {
         return 131_072.min(limit);
     };
+    automatic_window(mac_fit(model, memory, instances, ssd, limit), limit)
+}
+
+/// Estimate the physical limit separately from automatic sizing so that
+/// a manual ceiling can use the space above the automatic default.
+pub(crate) fn mac_fit(
+    model: &str,
+    memory: u64,
+    instances: u32,
+    ssd: bool,
+    limit: u64,
+) -> Option<u64> {
     let cost = if ssd {
         QWEN4_SSD_PLE_ESTIMATE
     } else {
         InstanceCost::mac_estimate(model)
     };
-    automatic_window(
-        instance_context(instances, mac_budget(memory), cost, limit),
-        limit,
-    )
+    instance_context(instances, mac_budget(memory), cost, limit)
 }

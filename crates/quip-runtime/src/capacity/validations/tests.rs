@@ -188,11 +188,11 @@ fn file(state: &Path) -> PathBuf {
 }
 
 /// Entries round-trip privately, newest first and one per profile; the
-/// file keeps the 8 most recently recorded. A receipt being replaced keeps
+/// file keeps the 32 most recently recorded. A receipt being replaced keeps
 /// its entry, and the newest measurement of a profile replaces it. A host
 /// that lists one GPU records nothing for a receipt without a set token.
 #[test]
-fn validations_round_trip_privately_and_keep_the_eight_most_recent() {
+fn validations_round_trip_privately_and_keep_the_32_most_recent() {
     let (_root, state) = temp_state();
     let one = launch(&[FIRST], &[FIRST]);
     one.record(&state, &one.receipt(184_320));
@@ -201,8 +201,8 @@ fn validations_round_trip_privately_and_keep_the_eight_most_recent() {
         Stored::Missing
     ));
 
-    // Nine hosts with other drivers, so nine profiles.
-    let launches: Vec<Launch> = (0..9)
+    // One distinct driver profile beyond the count limit.
+    let launches: Vec<Launch> = (0..33)
         .map(|n| {
             let listed = [FIRST, SECOND];
             let driver = format!("595.91.{n:02}");
@@ -217,12 +217,15 @@ fn validations_round_trip_privately_and_keep_the_eight_most_recent() {
     let tokens: Vec<u64> = kept.iter().map(|entry| entry.context_tokens).collect();
     assert_eq!(
         tokens,
-        (1..9).rev().map(|n| 500_000 + n).collect::<Vec<_>>()
+        (1..33).rev().map(|n| 500_000 + n).collect::<Vec<_>>()
     );
     let newest = &kept[0];
-    assert_eq!(newest.receipt(), launches[8].receipt(500_008));
-    assert_eq!(newest.receipt_digest, launches[8].receipt(500_008).digest());
-    assert_eq!(newest.host_facts, launches[8].facts);
+    assert_eq!(newest.receipt(), launches[32].receipt(500_032));
+    assert_eq!(
+        newest.receipt_digest,
+        launches[32].receipt(500_032).digest()
+    );
+    assert_eq!(newest.host_facts, launches[32].facts);
     assert_eq!(newest.used_gpus, [FIRST, SECOND]);
     assert_eq!(
         std::fs::metadata(file(&state)).unwrap().mode() & 0o777,
@@ -263,13 +266,13 @@ fn a_newer_validations_file_is_left_alone_and_an_unreadable_one_is_replaced() {
     let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
     pair.record(&state, &pair.receipt(765_952));
     let mut value: Value = serde_json::from_slice(&std::fs::read(file(&state)).unwrap()).unwrap();
-    value["schema_version"] = 2.into();
+    value["schema_version"] = 3.into();
     value["pools"] = serde_json::json!([]);
     let newer = serde_json::to_vec(&value).unwrap();
     std::fs::write(file(&state), &newer).unwrap();
     assert!(matches!(
         read_validations(&state, "llama.cpp", "qwen4-abliterated"),
-        Stored::Newer(2)
+        Stored::Newer(3)
     ));
     pair.record(&state, &pair.receipt(700_000));
     assert_eq!(std::fs::read(file(&state)).unwrap(), newer);
@@ -472,22 +475,22 @@ fn a_later_format_is_left_alone_whatever_its_size_or_lists() {
         assert_eq!(earlier.restored(), None);
     };
 
-    // Larger than this format's 32 KiB.
+    // Larger than this format's 256 KiB.
     let mut larger = recorded.clone();
-    larger["schema_version"] = 2.into();
-    larger["entries"][0]["memory"] = serde_json::json!(vec!["x".repeat(4_000); 9]);
+    larger["schema_version"] = 3.into();
+    larger["entries"][0]["memory"] = serde_json::json!(vec!["x".repeat(4_000); 66]);
     let larger = serde_json::to_vec(&larger).unwrap();
     assert!(larger.len() > MAX_VALIDATIONS_BYTES);
-    left_alone(&larger, "Newer(2)");
+    left_alone(&larger, "Newer(3)");
     // A list longer than records keep.
     let mut long = recorded.clone();
-    long["schema_version"] = 2.into();
+    long["schema_version"] = 3.into();
     long["entries"][0]["pools"] = serde_json::json!(vec![1; 65]);
     let long = serde_json::to_vec(&long).unwrap();
     assert!(long.len() < MAX_VALIDATIONS_BYTES);
-    left_alone(&long, "Newer(2)");
+    left_alone(&long, "Newer(3)");
     // Too large to read its version.
-    let mut unread = br#"{"schema_version": 2, "pad": ""#.to_vec();
+    let mut unread = br#"{"schema_version": 3, "pad": ""#.to_vec();
     unread.resize(MAX_LATER_VALIDATIONS_BYTES + 1, b'x');
     left_alone(&unread, "Oversize");
     // Larger than this format allows, with a version that cannot be read.
@@ -1050,4 +1053,81 @@ fn a_subset_floor_requires_the_same_pinned_weights_tier_and_revision() {
     let (_other, state) = temp_state();
     launch(&[FIRST], &[FIRST]).measure(&state, 327_680);
     assert!(q4(&[FIRST, SECOND]).earlier(&state).floor.is_none());
+}
+
+mod plans;
+
+#[test]
+fn schema_one_keeps_its_original_limits_and_upgrades_on_write() {
+    let (_root, state) = temp_state();
+    let listed = [FIRST, SECOND];
+    let make = |n| {
+        let l = launch_on(
+            &host_on(&listed, &format!("driver-{n}")),
+            &listed,
+            &listed,
+            None,
+        );
+        Validation::new(
+            &l.receipt(196_608),
+            &l.facts,
+            vec![FIRST.into(), SECOND.into()],
+        )
+    };
+    let old: Vec<_> = (0..OLD_ENTRIES).map(make).collect();
+    let mut value = serde_json::json!({"schema_version":1,"entries":old});
+    let mut previous = serde_json::to_vec(&value).unwrap();
+    assert!(previous.len() < OLD_BYTES);
+    previous.resize(OLD_BYTES, b' ');
+    let pair = launch(&listed, &listed);
+    pair.record(&state, &pair.receipt(196_608));
+    let path = file(&state);
+    std::fs::write(&path, &previous).unwrap();
+    assert_eq!(entries(&state), old);
+    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    pair.record(&state, &pair.receipt(262_144));
+    assert_eq!(entries(&state)[1..], old);
+    let current: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(current["schema_version"], 2);
+    let refused = |bytes: &[u8]| decode_history(bytes, "llama.cpp", "qwen4-abliterated").is_err();
+    previous.push(b' ');
+    assert!(refused(&previous));
+    value["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(make(9)));
+    assert!(refused(&serde_json::to_vec(&value).unwrap()));
+    assert!(refused(
+        br#"{"schema_version":1,"entries":[],"other":true}"#
+    ));
+    assert!(refused(
+        br#"{"schema_version":2,"entries":[],"entries":[]}"#
+    ));
+}
+
+#[test]
+fn conflicting_versions_and_unreadable_private_files_survive_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, state) = temp_state();
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let receipt = pair.receipt(196_608);
+    pair.record(&state, &receipt);
+    let path = file(&state);
+    for bytes in [
+        r#"{"schema_version":3,"schema_version":2,"entries":[]}"#,
+        r#"{"schema_version":2,"schema_version":3,"entries":[]}"#,
+        r#"{"schema_version":"future","entries":[]}"#,
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            read_validations(&state, "llama.cpp", "qwen4-abliterated"),
+            Stored::Ambiguous
+        ));
+        pair.record(&state, &receipt);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(record_validation(&state, &pair.facts, &receipt, &pair.facts, None, true).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

@@ -1829,6 +1829,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 delivery = fetched.delivery;
                 fetched.preview
             })))
+        } else if let ClientAction::InspectTurnPreview { lease, stream_id } = &request.action {
+            let preview = inspection_session
+                .and_then(|session_id| previews?.inspect(session_id, *lease, stream_id));
+            Ok(ServerResult::TurnPreview(preview))
         } else if let ClientAction::GetTurnPhase { run_id } = &request.action {
             Ok(ServerResult::TurnPhase(
                 previews.and_then(|previews| previews.phase(*run_id)),
@@ -2857,6 +2861,7 @@ fn dispatch(
         }
         ClientAction::SteerTurn(_)
         | ClientAction::GetTurnPreview { .. }
+        | ClientAction::InspectTurnPreview { .. }
         | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }

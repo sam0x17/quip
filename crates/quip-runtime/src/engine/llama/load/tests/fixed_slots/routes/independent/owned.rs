@@ -1071,6 +1071,7 @@ async fn refused_count(ordered: bool, fence: Fence) {
             backend: "llama.cpp".into(),
             model: MODEL.into(),
             receipt_digest: None,
+            worker: None,
             context_tokens: u64::from(SLOT),
             instances: 2,
             automatic: true,

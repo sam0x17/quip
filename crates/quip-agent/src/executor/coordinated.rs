@@ -236,7 +236,7 @@ impl ModelTool {
                 &["objective"],
             ),
             Self::List => schema(
-                "List direct children, paging with after. Use models=true for model IDs, efforts and windows, or capacity=true alone for your model's windows and current demand. Capacity can change. Never search private settings.",
+                "List direct children, paging with after. Use models=true for model IDs, efforts and windows, or capacity=true alone for your model's windows and current demand. On a shared worker, parallel_children estimates how many children can generate alongside you or while you wait. Capacity can change. Never search private settings.",
                 json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
                 &[],
             ),

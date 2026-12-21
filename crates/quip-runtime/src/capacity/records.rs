@@ -22,7 +22,13 @@ use super::{
     MAX_CAPACITY_RECEIPT_BYTES, MeasuredCapacity, ProfileChanges, RECEIPT_DIRECTORY, ReceiptLookup,
     fingerprint, profile_file_stem, settings_io,
 };
-use crate::{capacity::plan::split::PipelineMode, settings::filesystem::Directory};
+use crate::{
+    capacity::{
+        elastic::{KvCache, Layout},
+        plan::{LinuxLayout, split::PipelineMode},
+    },
+    settings::filesystem::Directory,
+};
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -32,8 +38,10 @@ use std::{
 };
 
 pub const CAPACITY_RECORD_SCHEMA_VERSION: u32 = 1;
-/// Schema 2 names the GPUs or additional models of a generation. Without
-/// either field, a record keeps schema 1 for earlier readers.
+/// Version 2 adds optional per-device Linux observations to probe steps.
+pub const CAPACITY_REPORT_SCHEMA_VERSION: u32 = 2;
+/// Schema 2 names the GPUs, workers or additional models of a generation.
+/// Without these fields, a record keeps schema 1 for earlier readers.
 pub const APPLIED_CAPACITY_SCHEMA_VERSION: u32 = 2;
 /// The other models one `applied.json` records at most.
 pub const MAX_APPLIED_MODELS: usize = 32;
@@ -119,6 +127,37 @@ pub struct ProbeDevice {
     pub projector: bool,
     /// The GPU holds the output layer.
     pub output: bool,
+}
+
+/// Observations over a Linux step. Keep one row per card in CUDA order,
+/// including cards with missing sensors. These are diagnostic readings,
+/// never a substitute for checking the step's placement and reserve.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeLinuxUsage {
+    pub samples: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_rss_anon_peak_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_in_pages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_out_pages: Option<u64>,
+    pub devices: Vec<ProbeGpuUsage>,
+}
+
+/// Extrema of the actual readings. Missing readings do not count as zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeGpuUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_mib: Option<u64>,
+    /// Usage attributed to the probe's process group at the first sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_owned_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_owned_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_temperature_c: Option<u16>,
 }
 
 /// One GPU's memory after a load of a split: the router's memory report
@@ -237,6 +276,8 @@ pub struct ProbeStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_usage: Option<ProbeLinuxUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tokens_per_second: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_tokens_per_second: Option<u32>,
@@ -294,6 +335,7 @@ impl ProbeStep {
             min_free_percent: None,
             min_gpu_free_bytes: None,
             min_host_available_bytes: None,
+            linux_usage: None,
             prefill_tokens_per_second: None,
             decode_tokens_per_second: None,
             estimated_bytes: None,
@@ -630,9 +672,52 @@ impl CapacityProbeReport {
             })
     }
 
+    /// Keep the ordinary evidence within the original file budget even
+    /// when a long search produced many sets of optional diagnostics.
+    pub(crate) fn finish_usage(&mut self) {
+        if !self.steps.iter().any(|step| step.linux_usage.is_some()) {
+            return;
+        }
+        // Both copies of a full-window report authorize use of that window.
+        // Older clients and a rolled-back daemon must still recognize it.
+        if self.steps.iter().any(|step| step.full_context.is_some()) {
+            for step in &mut self.steps {
+                step.linux_usage = None;
+            }
+            self.schema_version = CAPACITY_RECORD_SCHEMA_VERSION;
+            return;
+        }
+        self.schema_version = CAPACITY_REPORT_SCHEMA_VERSION;
+        let mut start = 0;
+        // Drop older diagnostics first. Never shorten or change the steps,
+        // decision, placement or full-context evidence.
+        while serde_json::to_vec_pretty(self)
+            .is_ok_and(|bytes| bytes.len() > MAX_CAPACITY_REPORT_BYTES)
+        {
+            let end = start + (self.steps.len() - start).div_ceil(2);
+            for step in &mut self.steps[start..end] {
+                step.linux_usage = None;
+            }
+            start = end;
+            if !self.steps[start..]
+                .iter()
+                .any(|step| step.linux_usage.is_some())
+            {
+                self.schema_version = CAPACITY_RECORD_SCHEMA_VERSION;
+                break;
+            }
+        }
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
+        if !matches!(
+            self.schema_version,
+            CAPACITY_RECORD_SCHEMA_VERSION | CAPACITY_REPORT_SCHEMA_VERSION
+        ) {
             return Err("unsupported capacity report schema");
+        }
+        if self.steps.iter().any(|step| step.linux_usage.is_some()) {
+            self.validate_usage()?;
         }
         if self.probe_version == 0 {
             return Err("capacity report has no probe version");
@@ -641,6 +726,46 @@ impl CapacityProbeReport {
         self.profile.validate()?;
         if !super::fingerprint::valid_facts(&self.host_facts) {
             return Err("capacity report host facts are malformed");
+        }
+        Ok(())
+    }
+
+    fn validate_usage(&self) -> Result<(), &'static str> {
+        use super::host::inventory::{split_gpu_token, token_gpu_count};
+        // A fitted worker can have several cards but no fixed tensor split.
+        // Use all the available counts, skipping unreadable samples.
+        let (_, token) = split_gpu_token(&self.profile.backend_revision);
+        let mut expected = token
+            .and_then(|t| token_gpu_count(Some(t)))
+            .map(|n| n as usize);
+        let counts =
+            std::iter::once(self.devices.len()).chain(self.steps.iter().flat_map(|step| {
+                [
+                    step.device_memory.len(),
+                    step.linux_usage
+                        .as_ref()
+                        .map_or(0, |usage| usage.devices.len()),
+                ]
+            }));
+        for count in counts.filter(|&n| n != 0) {
+            if count > 16 || count != *expected.get_or_insert(count) {
+                return Err("inconsistent GPU count in Linux probe observations");
+            }
+        }
+        for step in &self.steps {
+            let Some(usage) = &step.linux_usage else {
+                continue;
+            };
+            if self.schema_version != CAPACITY_REPORT_SCHEMA_VERSION
+                || !matches!(self.profile.backend.as_str(), "llama.cpp" | "llama")
+                || usage.samples == 0
+                || usage.devices.iter().any(|gpu| {
+                    gpu.initial_owned_mib
+                        .is_some_and(|start| gpu.peak_owned_mib.is_none_or(|peak| start > peak))
+                })
+            {
+                return Err("invalid Linux probe observations");
+            }
         }
         Ok(())
     }
@@ -942,6 +1067,9 @@ pub struct AppliedCapacity {
     /// [`CapacityReceipt::digest`] of the receipt whose measurement set the
     /// generation's limits, or `None` when a pin or the fallback did.
     pub receipt_digest: Option<String>,
+    /// The staged worker, independent of the ordinary per-chat receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<AppliedWorker>,
     pub context_tokens: u64,
     /// The engine instances the generation launched.
     pub instances: u32,
@@ -967,10 +1095,53 @@ pub struct AppliedModel {
     pub model: String,
     /// As [`AppliedCapacity::receipt_digest`], for this model's receipt.
     pub receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<AppliedWorker>,
     pub context_tokens: u64,
     pub instances: u32,
     pub automatic: bool,
     pub reason: String,
+}
+
+/// Physical allocation of one verified llama.cpp worker. A shared pool
+/// includes its safety margin. It is never a per-chat context limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedWorker {
+    pub sequences: u8,
+    pub layout: Layout,
+    pub kv_cache: KvCache,
+    pub pool_tokens: u64,
+    /// Identity of the actual staged preset, including devices and limits.
+    pub preset_digest: String,
+    /// Only a measured plan can name a validation in the GPU history.
+    /// A dynamically sized worker has a preset but no such measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_digest: Option<String>,
+}
+
+impl AppliedWorker {
+    fn valid(&self, backend: &str, instances: u32, context: u64) -> bool {
+        if backend != "llama.cpp"
+            || instances != 1
+            || !(1..=16).contains(&self.sequences)
+            || !(super::plan::MINIMUM_CONTEXT..=quip_types::FULL_CONTEXT_TOKENS).contains(&context)
+            || !self.pool_tokens.is_multiple_of(super::plan::GRANULARITY)
+            || !valid_receipt_digest(Some(&self.preset_digest))
+            || !valid_receipt_digest(self.allocation_digest.as_deref())
+        {
+            return false;
+        }
+        if self.layout == Layout::Shared && self.sequences > 1 {
+            u32::try_from(self.pool_tokens)
+                .ok()
+                .and_then(|size| LinuxLayout::shared(self.sequences, self.kv_cache, size).ok())
+                .and_then(LinuxLayout::usable_pool)
+                .is_some_and(|usable| context <= usable)
+        } else {
+            context.is_multiple_of(256) && self.pool_tokens == context * u64::from(self.sequences)
+        }
+    }
 }
 
 /// The digest of the receipt `lookup` matched, when `capacity` used its
@@ -1018,6 +1189,7 @@ impl AppliedCapacity {
             backend: profile.backend.clone(),
             model: profile.model.clone(),
             receipt_digest: applied_receipt(lookup, capacity),
+            worker: None,
             context_tokens: capacity.limit,
             instances,
             automatic: capacity.automatic,
@@ -1033,6 +1205,27 @@ impl AppliedCapacity {
         self.with_schema()
     }
 
+    /// Call after matching the staged preset to the exact selected worker.
+    /// Neither this check nor sizing the pool constitutes a measured probe.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn on_worker(mut self, worker: LinuxLayout, preset_digest: String) -> Self {
+        self.worker = Some(AppliedWorker {
+            sequences: worker.sequences(),
+            layout: worker.layout,
+            kv_cache: worker.kv_cache,
+            pool_tokens: worker.shared_pool().map_or_else(
+                || {
+                    self.context_tokens
+                        .saturating_mul(u64::from(worker.sequences()))
+                },
+                u64::from,
+            ),
+            preset_digest,
+            allocation_digest: None,
+        });
+        self.with_schema()
+    }
+
     /// Record the other models the generation served.
     pub fn serving(mut self, models: Vec<AppliedModel>) -> Self {
         self.models = models;
@@ -1040,18 +1233,19 @@ impl AppliedCapacity {
     }
 
     fn with_schema(mut self) -> Self {
-        self.schema_version = if self.models.is_empty() && self.gpus.is_empty() {
-            CAPACITY_RECORD_SCHEMA_VERSION
-        } else {
-            APPLIED_CAPACITY_SCHEMA_VERSION
-        };
+        self.schema_version =
+            if self.models.is_empty() && self.gpus.is_empty() && self.worker.is_none() {
+                CAPACITY_RECORD_SCHEMA_VERSION
+            } else {
+                APPLIED_CAPACITY_SCHEMA_VERSION
+            };
         self
     }
 
     fn validate(&self) -> Result<(), &'static str> {
         match self.schema_version {
             // Early split builds already wrote GPU lists under schema 1.
-            CAPACITY_RECORD_SCHEMA_VERSION if self.models.is_empty() => {}
+            CAPACITY_RECORD_SCHEMA_VERSION if self.models.is_empty() && self.worker.is_none() => {}
             APPLIED_CAPACITY_SCHEMA_VERSION => {}
             _ => return Err("unsupported applied capacity schema"),
         }
@@ -1060,6 +1254,10 @@ impl AppliedCapacity {
             || self.instances == 0
             || self.context_tokens < 2
             || !valid_receipt_digest(self.receipt_digest.as_deref())
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|w| !w.valid(&self.backend, self.instances, self.context_tokens))
             || self.models.len() > MAX_APPLIED_MODELS
             || self.models.iter().any(|model| {
                 model.model.is_empty()
@@ -1067,6 +1265,9 @@ impl AppliedCapacity {
                     || model.instances == 0
                     || model.context_tokens < 2
                     || !valid_receipt_digest(model.receipt_digest.as_deref())
+                    || model.worker.as_ref().is_some_and(|w| {
+                        !w.valid(&self.backend, model.instances, model.context_tokens)
+                    })
             })
             || self.gpus.len() > 16
             || !self
@@ -1093,6 +1294,7 @@ impl AppliedModel {
         Self {
             model: profile.model.clone(),
             receipt_digest: applied_receipt(lookup, capacity),
+            worker: None,
             context_tokens: capacity.limit,
             instances,
             automatic: capacity.automatic,
@@ -1927,6 +2129,143 @@ mod tests {
     }
 
     #[test]
+    fn linux_usage_matches_the_same_cards_throughout_a_probe() {
+        let mut report = linux_full_report();
+        report.profile.backend_revision.push_str(" gpus:2-01234567");
+        report.steps[0].device_memory = (0..2)
+            .map(|cuda_index| ProbeDeviceMemory {
+                cuda_index,
+                model: None,
+                context: None,
+                compute: None,
+                worker_mib: Some(22_000),
+                free_mib: Some(1_200),
+            })
+            .collect();
+        let original = report.clone();
+        report.schema_version = CAPACITY_REPORT_SCHEMA_VERSION;
+        for step in &mut report.steps {
+            step.linux_usage = Some(ProbeLinuxUsage {
+                samples: 2,
+                devices: vec![ProbeGpuUsage::default(); 2],
+                ..Default::default()
+            });
+        }
+        assert!(report.validate().is_ok());
+        let mut changed = report.clone();
+        changed.profile.backend_revision = "revision gpus:1-01234567".into();
+        assert!(changed.validate().is_err());
+        changed.profile.backend_revision = "revision".into();
+        changed.steps[1].linux_usage.as_mut().unwrap().devices.pop();
+        assert!(changed.validate().is_err());
+        changed.steps[1]
+            .linux_usage
+            .as_mut()
+            .unwrap()
+            .devices
+            .clear();
+        assert!(changed.validate().is_ok());
+        report.finish_usage();
+        assert_eq!(report, original);
+        assert!(report.full_context_passed());
+    }
+
+    #[test]
+    fn removing_all_optional_readings_preserves_a_nearly_full_report() {
+        let (_root, state) = super::super::tests::state();
+        let mut report = report();
+        report.profile.backend = "llama.cpp".into();
+        report.profile.ple_ssd_offload = false;
+        report.decision.reasons = vec!["x".repeat(3000); 18];
+        while serde_json::to_vec_pretty(&report).unwrap().len() < MAX_CAPACITY_REPORT_BYTES - 2000 {
+            report.decision.reasons.push("x".repeat(1500));
+        }
+        let original = report.clone();
+        report.steps.last_mut().unwrap().linux_usage = Some(ProbeLinuxUsage {
+            samples: 3,
+            devices: vec![
+                ProbeGpuUsage {
+                    min_free_mib: Some(1_234),
+                    initial_owned_mib: Some(0),
+                    peak_owned_mib: Some(22_999),
+                    peak_temperature_c: Some(73),
+                };
+                16
+            ],
+            ..Default::default()
+        });
+        assert!(serde_json::to_vec_pretty(&report).unwrap().len() > MAX_CAPACITY_REPORT_BYTES);
+        report.finish_usage();
+        assert_eq!(report, original);
+        write_report(&state, &report).unwrap();
+    }
+
+    #[test]
+    fn linux_signals_stay_with_their_step_and_do_not_crowd_out_decisions() {
+        let (_root, state) = super::super::tests::state();
+        let mut report = report();
+        report.profile.backend = "llama.cpp".into();
+        report.profile.ple_ssd_offload = false;
+        let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+        step.linux_usage = Some(ProbeLinuxUsage {
+            samples: 12,
+            worker_rss_anon_peak_bytes: Some(64_000_000),
+            swap_in_pages: Some(0),
+            swap_out_pages: None,
+            devices: vec![
+                ProbeGpuUsage {
+                    min_free_mib: Some(1_260),
+                    initial_owned_mib: Some(21_800),
+                    peak_owned_mib: Some(21_865),
+                    peak_temperature_c: Some(72),
+                };
+                8
+            ],
+        });
+        report.steps = (0..64)
+            .map(|i| ProbeStep {
+                duration_ms: Some(i),
+                ..step.clone()
+            })
+            .collect();
+        let original = report.clone();
+        assert!(report.validate().is_err());
+        report.finish_usage();
+        assert_eq!(report.schema_version, CAPACITY_REPORT_SCHEMA_VERSION);
+        assert!(report.steps[0].linux_usage.is_none());
+        assert_eq!(report.steps.last(), original.steps.last());
+        assert_eq!(report.steps.len(), original.steps.len());
+        for (new, old) in report.steps.iter().zip(&original.steps) {
+            assert_eq!(new.duration_ms, old.duration_ms);
+        }
+        let path = write_report(&state, &report).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() <= MAX_CAPACITY_REPORT_BYTES as u64);
+        assert_eq!(
+            read_report(&state, &report.profile.backend, &report.profile.model)
+                .unwrap()
+                .as_ref(),
+            Some(&report)
+        );
+        for issue in 0..4 {
+            let mut broken = report.clone();
+            let usage = broken
+                .steps
+                .last_mut()
+                .unwrap()
+                .linux_usage
+                .as_mut()
+                .unwrap();
+            match issue {
+                0 => usage.samples = 0,
+                1 => usage.devices[0].peak_owned_mib = Some(1),
+                2 => usage.devices.resize(17, ProbeGpuUsage::default()),
+                _ => broken.schema_version = CAPACITY_REPORT_SCHEMA_VERSION + 1,
+            }
+            assert!(write_report(&state, &broken).is_err());
+        }
+    }
+
+    #[test]
     fn records_over_their_size_limit_are_refused_both_ways() {
         let (_root, state) = super::super::tests::state();
         let mut large = report();
@@ -2203,6 +2542,73 @@ mod tests {
                 ..split.clone()
             };
             assert!(write_applied(&state, &malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn verified_worker_preserves_the_chat_window_and_requires_a_valid_pool() {
+        let (_root, state) = super::super::tests::state();
+        let mut single = applied();
+        single.backend = "llama.cpp".into();
+        single.context_tokens = 131_072;
+        assert!(
+            serde_json::to_value(&single)
+                .unwrap()
+                .get("worker")
+                .is_none()
+        );
+        let digest = super::super::digest(&["staged"]);
+        let layout = LinuxLayout::shared(2, KvCache::F16, 327_680).unwrap();
+        let launch = single.clone().on_worker(layout, digest.clone());
+        let worker = launch.worker.as_ref().unwrap();
+        assert_eq!(worker.pool_tokens, 327_680);
+        assert_eq!(worker.preset_digest, digest);
+        assert!(worker.allocation_digest.is_none());
+        assert_eq!(launch.schema_version, APPLIED_CAPACITY_SCHEMA_VERSION);
+        assert_eq!(launch.receipt_digest, single.receipt_digest);
+        assert_eq!(launch.context_tokens, single.context_tokens);
+        write_applied(&state, &launch).unwrap();
+        for change in 0..11 {
+            let mut bad = launch.clone();
+            let w = bad.worker.as_mut().unwrap();
+            match change {
+                0 => bad.schema_version = CAPACITY_RECORD_SCHEMA_VERSION,
+                1 => bad.backend = "omlx".into(),
+                2 => bad.instances = 2,
+                3 => w.sequences = 0,
+                4 => w.sequences = 17,
+                5 => w.pool_tokens += 1,
+                6 => w.pool_tokens = u64::MAX,
+                7 => bad.context_tokens = layout.usable_pool().unwrap() + 1,
+                8 => w.layout = Layout::Fixed,
+                9 => w.preset_digest.clear(),
+                _ => w.allocation_digest = Some("bad".into()),
+            }
+            assert!(write_applied(&state, &bad).is_err(), "change {change}");
+        }
+        assert_eq!(read_applied(&state).unwrap(), Some(launch));
+        let fixed = single.on_worker(
+            LinuxLayout::new(3, Layout::Fixed, KvCache::Q8).unwrap(),
+            digest,
+        );
+        assert_eq!(fixed.worker.as_ref().unwrap().pool_tokens, 393_216);
+        write_applied(&state, &fixed).unwrap();
+        assert_eq!(read_applied(&state).unwrap(), Some(fixed.clone()));
+        for context_tokens in [2, 131_073] {
+            let mut small = fixed.clone();
+            small.context_tokens = context_tokens;
+            small.worker.as_mut().unwrap().pool_tokens = context_tokens * 3;
+            assert!(write_applied(&state, &small).is_err());
+            let other = AppliedModel {
+                model: "qwen4-standard".into(),
+                receipt_digest: None,
+                worker: small.worker,
+                context_tokens,
+                instances: 1,
+                automatic: false,
+                reason: "pinned".into(),
+            };
+            assert!(write_applied(&state, &fixed.clone().serving(vec![other])).is_err());
         }
     }
 

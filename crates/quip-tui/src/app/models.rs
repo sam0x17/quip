@@ -1557,6 +1557,17 @@ impl Panel {
         }
     }
 
+    /// Switching models must not silently turn a dedicated pin into an
+    /// ordinary ceiling. The user confirms the replacement on the slider.
+    fn replaces_full_pin(&self, state: &ChatModelState) -> bool {
+        state.preferences.context_tokens == Some(FULL_CONTEXT_TOKENS)
+            && self.target(state).is_some_and(|model| {
+                model.id != state.display.model
+                    && context_view(state, Some(model))
+                        .is_some_and(|view| !view.external && !view.full_available())
+            })
+    }
+
     /// The rows the user changed, in an order the daemon can validate: the
     /// model before the effort and context that depend on it. Untouched rows
     /// send nothing, so they keep following the daemon's defaults.
@@ -1636,8 +1647,8 @@ impl ContextView {
     /// same choice, leaving saved ceilings between ticks untouched.
     fn resolve_draft(&self, requested: Option<u64>) -> Option<u64> {
         let requested = requested?;
-        // Never substitute a smaller window for an explicit local 1M pin.
-        if !self.external && requested == FULL_CONTEXT_TOKENS {
+        // A dedicated window remains explicit only while it is offered.
+        if self.full_available() && requested == FULL_CONTEXT_TOKENS {
             return Some(requested);
         }
         let index = self.choices.partition_point(|&tick| tick <= requested);
@@ -2363,6 +2374,19 @@ impl Modal {
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("applying model choices requires the panel");
         };
+        if panel.replaces_full_pin(state) {
+            // Save can be invoked on the list, and the slider is hidden
+            // while probing. Neither action confirms a replacement size.
+            if probing || panel.focus == Focus::List {
+                panel.focus = Focus::Context;
+                return Effect::Stay;
+            }
+            if let Some(model) = panel.target(state)
+                && panel.context.as_ref().is_none_or(|(id, _)| *id != model.id)
+            {
+                panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
+            }
+        }
         if probing
             && panel
                 .target(state)

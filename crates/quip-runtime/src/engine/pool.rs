@@ -501,7 +501,11 @@ impl State {
                 let same = cache.session == Some(request.session);
                 // If concurrent requests left more than one prefix for
                 // this session, try the newest first. Otherwise evict LRU.
-                let age = if same {
+                // Even an empty slot keeps its ticket to fence late
+                // samples. Its age must not override the purge order.
+                let age = if !cache.occupied() {
+                    0
+                } else if same {
                     u64::MAX - cache.last_used
                 } else {
                     cache.last_used

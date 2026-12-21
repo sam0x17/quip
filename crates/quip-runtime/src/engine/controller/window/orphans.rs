@@ -65,6 +65,7 @@ async fn fixture(
             backend: "omlx".into(),
             model: MODEL.into(),
             receipt_digest: None,
+            worker: None,
             context_tokens: rows.window,
             instances: 1,
             automatic: false,

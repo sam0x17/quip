@@ -5,6 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod inspection;
+use inspection::Capture;
+pub use inspection::PreviewInspection;
+
 pub const PREVIEW_TEXT_BYTES: usize = 16 * 1024;
 pub const PREVIEW_THINKING_BYTES: usize = 16 * 1024;
 pub const PREVIEW_ARGUMENT_BYTES: usize = 2 * 1024;
@@ -20,6 +24,12 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// Durable journal/run state remains authoritative, including terminal state.
 pub trait TurnObserver: Send + Sync {
     fn observe(&self, preview: &TurnPreview);
+
+    /// A truncated generation also carries a cheap handle to a wider
+    /// snapshot. Only expand it on request, outside the observer.
+    fn observe_truncated(&self, preview: &TurnPreview, _inspection: PreviewInspection) {
+        self.observe(preview);
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +71,7 @@ pub(super) struct Progress {
 struct Live {
     observer: Arc<dyn TurnObserver>,
     preview: TurnPreview,
+    capture: Option<Capture>,
     published: Option<Instant>,
     dirty: bool,
     prompt_timer: quip_models::PromptTimer,
@@ -97,6 +108,7 @@ impl Progress {
                     wait: None,
                 },
                 published: None,
+                capture: None,
                 dirty: false,
                 prompt_timer: Default::default(),
                 unread: None,
@@ -133,6 +145,7 @@ impl Progress {
             return;
         };
         state.preview.stream_id = NodeId::new().to_string();
+        state.capture = None;
         state.preview.text.clear();
         state.preview.thinking.clear();
         state.preview.tools.clear();
@@ -183,6 +196,9 @@ impl Progress {
         let Some(state) = &mut self.state else {
             return;
         };
+        if phase != TurnPhase::Generating {
+            state.capture = None;
+        }
         // The hold's keys go with it, back to what the last read could not.
         if phase != TurnPhase::WaitingForSettings {
             state.preview.settings_keys.clone_from(&state.unread);
@@ -281,6 +297,9 @@ impl Progress {
             return;
         };
         let preview = &mut state.preview;
+        if preview.phase == TurnPhase::Generating {
+            state.capture.get_or_insert_default().record(event);
+        }
         if !matches!(event, ModelEvent::Usage(_)) && preview.prefill.take().is_some() {
             state.prompt_timer = Default::default();
         }
@@ -444,7 +463,15 @@ impl Progress {
         state.dirty = false;
         // A failed preview consumer must not interrupt model/tool ownership.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.observer.observe(&state.preview)
+            if state.preview.truncated
+                && let Some(capture) = &state.capture
+            {
+                state
+                    .observer
+                    .observe_truncated(&state.preview, capture.snapshot(&state.preview));
+            } else {
+                state.observer.observe(&state.preview);
+            }
         }))
         .is_err()
         {

@@ -10,6 +10,19 @@ journal format or the library APIs.
 
 ### Added
 
+- Click **Show earlier output** or press Ctrl+O to inspect a long reply
+  while it streams. **Show saved text** expands long messages already in
+  history. Long previews have collapse controls at both ends.
+- While you select text in fullscreen, the footer shows whether releasing
+  the mouse will copy it or which shortcut to use.
+- Quip can retain up to 32 recent GPU measurements per model. When space
+  runs low, it keeps the all-card defaults and the measurements used by
+  the installed and running configurations.
+- `quip doctor --json` shows the last parallel
+  llama.cpp worker's cache size and number of slots separately from
+  the chat's context limit.
+- Ordinary Linux capacity probes record memory and temperature per GPU, plus
+  the worker's peak anonymous memory and swap activity when available.
 - The managed model catalog includes NVIDIA Nemotron Labs Cascade 3
   30B A3B as an experimental text-only option on Mac and Linux. Choose
   it in `/model` or run `quip model download nemotron-cascade-3`.
@@ -1203,9 +1216,20 @@ journal format or the library APIs.
 
 ### Fixed
 
+- During a required update, Enter keeps your draft editable until the
+  chat reopens. Unsent edits displaced by newer typing stay available
+  through Up across repeated updates, including their attachments.
+- After the model server clears its prompt cache, Quip again gives
+  parent chats the slots the server is least likely to clear first.
+- Capacity estimates for a Q8 cache stay provisional until the exact
+  layout passes its recall check and has measured rates for every
+  supported number of simultaneous requests.
 - On Mac, `/settings` shows how many requests share a copy and the
   context per request in a saved plan. Quip asks before removing the
   plan to use Automatic, separate copies or SSD-backed embeddings.
+- The context picker now saves the size it shows after a refresh or a
+  switch from a dedicated 1M window to a smaller local model. On a Mac,
+  manual limits respect the available memory estimate until measured.
 - If another terminal deletes a remote chat while you browse history,
   F7 copies your unfinished draft, including an edited queued message.
 - The background terminal hint and `/ps` now explain that `/close` leaves

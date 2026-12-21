@@ -1,6 +1,6 @@
 //! Bounded ephemeral previews. The journal remains the source of truth.
 
-use quip_agent::executor::TurnObserver;
+use quip_agent::executor::{PreviewInspection, TurnObserver};
 use quip_types::*;
 use std::{
     collections::HashMap,
@@ -25,8 +25,10 @@ struct State {
 }
 
 struct Slot {
+    session_id: SessionId,
     lease: RunLease,
     preview: Option<TurnPreview>,
+    inspection: Option<PreviewInspection>,
     steering: Option<mpsc::Sender<SteeringRequest>>,
     completed_at: Option<u64>,
     receipt: Option<NoticeReceipt>,
@@ -68,10 +70,20 @@ impl LivePreviews {
         self.begin_with(lease, None)
     }
 
-    /// The observer of `lease`'s run; `receipt` hears the notices of each
-    /// of its previews a client is handed.
+    #[cfg(test)]
     pub fn begin_with(
         &self,
+        lease: RunLease,
+        receipt: Option<NoticeReceipt>,
+    ) -> Arc<dyn TurnObserver> {
+        self.begin_for(SessionId::new(), lease, receipt)
+    }
+
+    /// Keep the session with its lease. Persistent sessions share this
+    /// registry, but a bound inspector can only read its own generation.
+    pub fn begin_for(
+        &self,
+        session_id: SessionId,
         lease: RunLease,
         receipt: Option<NoticeReceipt>,
     ) -> Arc<dyn TurnObserver> {
@@ -79,8 +91,10 @@ impl LivePreviews {
             state.slots.insert(
                 lease.run_id,
                 Slot {
+                    session_id,
                     lease,
                     preview: None,
+                    inspection: None,
                     steering: None,
                     completed_at: None,
                     receipt,
@@ -140,6 +154,7 @@ impl LivePreviews {
             .filter(|slot| slot.lease == lease)
         {
             slot.completed_at = Some(sequence);
+            slot.inspection = None;
         }
         state.watches.retain(|_, watch| watch.receiver_count() != 0);
         let mut completed: Vec<_> = state
@@ -198,6 +213,29 @@ impl LivePreviews {
         })
     }
 
+    /// Like a phase poll, this neither acknowledges notices nor advances
+    /// any cursor. Only retain the small tail and shared chunks under lock.
+    pub fn inspect(
+        &self,
+        session_id: SessionId,
+        lease: RunLease,
+        stream_id: &str,
+    ) -> Option<TurnPreview> {
+        let (preview, inspection) = {
+            let state = self.0.lock().ok()?;
+            let slot = state.slots.get(&lease.run_id)?;
+            if slot.session_id != session_id || slot.lease != lease || slot.completed_at.is_some() {
+                return None;
+            }
+            let preview = slot.preview.as_ref()?;
+            if preview.phase != TurnPhase::Generating || preview.stream_id != stream_id {
+                return None;
+            }
+            (preview.clone(), slot.inspection.clone()?)
+        };
+        inspection.expand(preview)
+    }
+
     /// The phase of the run's newest preview. Nothing is handed over, so its
     /// notices stay due.
     pub fn phase(&self, run: RunId) -> Option<TurnPhase> {
@@ -251,6 +289,16 @@ struct Observer {
 
 impl TurnObserver for Observer {
     fn observe(&self, preview: &TurnPreview) {
+        self.store(preview, None);
+    }
+
+    fn observe_truncated(&self, preview: &TurnPreview, inspection: PreviewInspection) {
+        self.store(preview, Some(inspection));
+    }
+}
+
+impl Observer {
+    fn store(&self, preview: &TurnPreview, inspection: Option<PreviewInspection>) {
         // A preview consumer must never delay inference. Dropped snapshots are
         // harmless because the next update contains complete bounded tails.
         if preview.lease != self.lease || !bounded(preview) {
@@ -274,6 +322,7 @@ impl TurnObserver for Observer {
             return;
         }
         slot.preview = Some(preview.clone());
+        slot.inspection = inspection;
         // Only `borrow` contends for a watch's own short lock, so this never
         // waits on a watcher.
         if let Some(watch) = watches.get(&self.lease.run_id) {

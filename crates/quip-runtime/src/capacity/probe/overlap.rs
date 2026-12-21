@@ -1,0 +1,293 @@
+//! A single simultaneous recall trial on one dedicated Linux worker.
+//! Sample the worker around each /slots read. Only its counters establish
+//! overlap. Streaming timestamps and queue residence cannot qualify a run.
+
+use super::{
+    Calibration, Markers, OracleError, RecallMode, RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
+    collect,
+};
+use crate::capacity::{
+    elastic::{CopySpec, KvCache, Layout},
+    plan::{LinuxLayout, MINIMUM_CONTEXT},
+    records::{check_run_id, valid_receipt_digest},
+};
+use quip_models::{LlamaSlot, ModelError, OpenAiProvider, ProviderProtocol};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, sync::Arc};
+
+mod slots;
+#[cfg(test)]
+pub(in crate::capacity) mod tests;
+
+pub(super) const OUTPUT: u64 = 768;
+const MIN_JOINT: u64 = 256;
+
+fn invalid() -> OracleError {
+    OracleError::Backend("inconsistent simultaneous recall measurement".into())
+}
+
+/// A shared worker reports its physical pool. A fixed one reports each slot's window.
+pub struct Target<'a> {
+    pub shape: LinuxLayout,
+    pub backend_window: u64,
+    pub run_id: &'a str,
+    pub allocation_digest: &'a str,
+    pub primary_digest: &'a str,
+}
+
+fn targets(layout: Layout, cache: KvCache, slots: u8, window: u64) -> Option<Vec<u64>> {
+    if !(2..=16).contains(&slots)
+        || !(MINIMUM_CONTEXT..=quip_types::FULL_CONTEXT_TOKENS).contains(&window)
+    {
+        return None;
+    }
+    let n = u64::from(slots);
+    let usable = match layout {
+        Layout::Fixed => window * n,
+        Layout::Shared => LinuxLayout::shared(slots, cache, window.try_into().ok()?)
+            .ok()?
+            .usable_pool()?,
+    };
+    if usable / n < MINIMUM_CONTEXT {
+        return None;
+    }
+    let mut depths = vec![usable / n; usize::from(slots)];
+    if layout == Layout::Shared && slots == 2 {
+        depths[0] = usable * 55 / 100;
+        depths[1] = usable * 40 / 100;
+    }
+    Some(depths.into_iter().map(|depth| depth - OUTPUT).collect())
+}
+
+/// Store the exact worker shape and one pair of counters per slot. The
+/// prompt sizing tolerance applies only to input counts, never to the
+/// worker window. No prompts, replies, task IDs or marker values survive.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::capacity) struct Evidence {
+    layout: Layout,
+    kv_cache: KvCache,
+    backend_window: u64,
+    input: Vec<u64>,
+    joint: Vec<u64>,
+}
+
+impl Evidence {
+    pub(in crate::capacity) fn valid(&self, slots: u8, window: u64) -> bool {
+        let Some(depths) = targets(self.layout, self.kv_cache, slots, window) else {
+            return false;
+        };
+        self.backend_window == window
+            && self.input.len() == depths.len()
+            && self.joint.len() == depths.len()
+            && self
+                .input
+                .iter()
+                .zip(depths)
+                .all(|(&actual, target)| (target - SIZING_WINDOW_TOKENS..=target).contains(&actual))
+            && self
+                .joint
+                .iter()
+                .all(|count| (MIN_JOINT..OUTPUT).contains(count))
+    }
+
+    pub(in crate::capacity) fn matches(&self, copy: &CopySpec, window: u64) -> bool {
+        self.layout == copy.layout
+            && self.kv_cache == copy.kv_cache
+            && self.valid(copy.sequences, window)
+    }
+}
+
+/// Only a completed, checked trial can supply this one-use proof. Reading a
+/// saved measurement never creates a new proof.
+pub struct Proof {
+    run_id: String,
+    allocation_digest: String,
+    primary_digest: String,
+    evidence: Evidence,
+}
+
+impl Proof {
+    pub(in crate::capacity) fn checked(
+        self,
+        run: &str,
+        allocation: &str,
+        primary: &str,
+    ) -> Option<Evidence> {
+        (self.run_id == run
+            && self.allocation_digest == allocation
+            && self.primary_digest == primary)
+            .then_some(self.evidence)
+    }
+}
+
+pub struct Trial<'a> {
+    target: Target<'a>,
+    monitor: slots::Monitor,
+    id: Arc<()>,
+}
+
+/// One pinned stream. The caller owns the ledger reservation until drain.
+pub struct Request {
+    id: Arc<()>,
+    slot: u32,
+    provider: OpenAiProvider,
+    prompt: RecallPrompt,
+}
+
+pub struct Reply {
+    id: Arc<()>,
+    slot: u32,
+    input: u64,
+}
+
+impl Request {
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+    pub fn reservation_tokens(&self) -> u64 {
+        self.prompt.counted_tokens() + OUTPUT
+    }
+
+    /// Attach the ledger's final dispatch check to the exact counted
+    /// request. The provider retains its worker and device guards.
+    pub async fn send(
+        self,
+        dispatch: impl Fn(u32) -> Result<(), ModelError> + Sync + Send + 'static,
+    ) -> Result<Reply, OracleError> {
+        let slot = self.slot;
+        let dispatch = Arc::new(dispatch);
+        let provider = self.provider.with_llama_slot_dispatch(move || {
+            let dispatch = dispatch.clone();
+            Ok(LlamaSlot::new(slot, OUTPUT as u32, move || dispatch(slot)))
+        });
+        let answer = collect(&provider, &self.prompt).await?;
+        if !answer.passed() || answer.output_tokens != Some(OUTPUT) {
+            return Err(invalid());
+        }
+        Ok(Reply {
+            id: self.id,
+            slot,
+            input: answer.counted_tokens,
+        })
+    }
+}
+
+impl<'a> Trial<'a> {
+    fn start(target: Target<'a>, worker: (u32, u64)) -> Result<(Self, Vec<u64>), OracleError> {
+        let n = target.shape.sequences();
+        let window = target.backend_window;
+        if check_run_id(target.run_id).is_err()
+            || !valid_receipt_digest(Some(target.primary_digest))
+            || !valid_receipt_digest(Some(target.allocation_digest))
+            || target.shape.shared_pool().map(u64::from)
+                != (target.shape.layout == Layout::Shared).then_some(window)
+        {
+            return Err(invalid());
+        }
+        let depths =
+            targets(target.shape.layout, target.shape.kv_cache, n, window).ok_or_else(invalid)?;
+        let monitor = slots::Monitor::new(n, window, worker).ok_or_else(invalid)?;
+        Ok((
+            Self {
+                target,
+                monitor,
+                id: Arc::new(()),
+            },
+            depths,
+        ))
+    }
+
+    /// Size before dispatch. Every retry gets fresh marker sets and a new
+    /// trial identity, including a retry after insufficient overlap.
+    pub async fn prepare<F>(
+        target: Target<'a>,
+        worker: (u32, u64),
+        provider: &OpenAiProvider,
+        spec: &RecallSpec,
+        check: impl Fn() -> F,
+    ) -> Result<(Self, Vec<Request>), OracleError>
+    where
+        F: Future<Output = Result<(), OracleError>>,
+    {
+        // Each trial installs its own dispatch callback on a dedicated
+        // route. Never replace a live reservation or its worker checks.
+        if provider.profile().protocol != ProviderProtocol::LlamaCpp
+            || provider.has_llama_slot_dispatch()
+        {
+            return Err(invalid());
+        }
+        let (trial, depths) = Self::start(target, worker)?;
+        let mut text = RecallSpec {
+            image: None,
+            ..spec.clone()
+        };
+        let calibration =
+            Calibration::measure_checked(provider, &text, RecallMode::Overlap, &check).await?;
+        let mut codes = HashSet::new();
+        let mut requests = Vec::with_capacity(depths.len());
+        for (slot, depth) in depths.into_iter().enumerate() {
+            let markers = Markers::random().map_err(|_| invalid())?;
+            if !markers
+                .codes()
+                .iter()
+                .all(|code| codes.insert(code.clone()))
+            {
+                return Err(invalid());
+            }
+            text.seed = spec.seed.wrapping_add(slot as u64);
+            let prompt =
+                RecallPrompt::build_checked(provider, &text, &calibration, markers, depth, &check)
+                    .await?;
+            requests.push(Request {
+                id: trial.id.clone(),
+                slot: slot as u32,
+                provider: provider.clone(),
+                prompt,
+            });
+        }
+        Ok((trial, requests))
+    }
+
+    /// Returns whether slot zero is decoding, the signal to start its neighbours.
+    pub fn observe(&mut self, worker: (u32, u64), slots_json: &[u8]) -> Result<bool, OracleError> {
+        self.monitor
+            .observe(worker, slots_json)
+            .map_err(|error| OracleError::Backend(error.into()))?;
+        Ok(self.monitor.first_decoding())
+    }
+
+    /// Insufficient overlap alone is retryable. Bad recall, a changed
+    /// worker, or an incomplete set of replies fails the run outright.
+    pub fn finish(self, mut replies: Vec<Reply>) -> Result<Option<Proof>, OracleError> {
+        let slots = self.target.shape.sequences();
+        replies.sort_unstable_by_key(|reply| reply.slot);
+        if replies.len() != usize::from(slots)
+            || replies.iter().enumerate().any(|(index, reply)| {
+                reply.slot as usize != index || !Arc::ptr_eq(&self.id, &reply.id)
+            })
+            || self.monitor.failed()
+        {
+            return Err(invalid());
+        }
+        let Some(joint) = self.monitor.joint() else {
+            return Ok(None);
+        };
+        let evidence = Evidence {
+            layout: self.target.shape.layout,
+            kv_cache: self.target.shape.kv_cache,
+            backend_window: self.target.backend_window,
+            input: replies.into_iter().map(|r| r.input).collect(),
+            joint,
+        };
+        if !evidence.valid(slots, self.target.backend_window) {
+            return Err(invalid());
+        }
+        Ok(Some(Proof {
+            run_id: self.target.run_id.into(),
+            allocation_digest: self.target.allocation_digest.into(),
+            primary_digest: self.target.primary_digest.into(),
+            evidence,
+        }))
+    }
+}

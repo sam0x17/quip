@@ -625,6 +625,7 @@ where
                 self.state.processes.worker = loaded.worker_pid;
                 stepper.watch(self.state.processes);
                 let after = stepper.sample().await;
+                watch.record_usage(&after);
                 let cost = meter.finish(&after);
                 cost.record(&mut step);
                 self.state.costs.record(&cost);
@@ -683,6 +684,7 @@ where
                         )));
                     }
                 }
+                step.linux_usage = Some(watch.into_usage());
                 if partial
                     && cx.full_context
                     && readings
@@ -793,6 +795,7 @@ where
                 Ok(LinuxLoad::Measured(measured))
             }
             Stepped::Done(Err(error)) => {
+                step.linux_usage = Some(watch.into_usage());
                 step.detail = Some(error.to_string());
                 // A split that fit only without pipeline parallelism did not
                 // fit: the search fails the load and never refits from it.
@@ -834,6 +837,7 @@ where
                 end.map_or(Ok(LinuxLoad::Failed), Err)
             }
             Stepped::Aborted { abort, .. } => {
+                step.linux_usage = Some(watch.into_usage());
                 step.outcome = abort.outcome();
                 step.detail = Some(abort.to_string());
                 self.state.steps.push(step);
@@ -990,11 +994,14 @@ where
         step.context_tokens = Some(context);
         step.prompt_tokens = (prompt != 0).then_some(prompt);
         step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
+        if cx.full_context && matches!(&stepped, Stepped::Done(Ok(_))) {
+            record_headroom(&mut step, &watch);
+        }
+        step.linux_usage = Some(watch.into_usage());
         match stepped {
             Stepped::Done(Ok(answer)) => {
                 record_answer(&mut step, &answer);
                 if cx.full_context {
-                    record_headroom(&mut step, &watch);
                     step.full_context = Some(super::full_context_usage(&answer)?);
                 }
                 Ok(Some((step, answer)))

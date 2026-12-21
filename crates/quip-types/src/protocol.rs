@@ -934,6 +934,14 @@ pub enum ClientAction {
         run_id: RunId,
         after: Option<PreviewCursor>,
     },
+    /// A larger snapshot of a generating stream in the bound chat, on
+    /// demand. Returns `TurnPreview(None)` if that exact stream has ended
+    /// or changed. The byte offsets still describe any clipped prefix.
+    /// This read carries no notices. Older daemons answer InvalidRequest.
+    InspectTurnPreview {
+        lease: RunLease,
+        stream_id: String,
+    },
     ListRuns {
         session_id: Option<SessionId>,
         after: Option<RunId>,

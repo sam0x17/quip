@@ -82,7 +82,7 @@ fn refreshed_context_drafts_show_the_choice_enter_saves() {
     for (initial, maximum, expected) in [
         (657_152, 722_688, 524_288),
         (657_152, 589_824, 589_824),
-        (FULL_CONTEXT_TOKENS, 722_688, FULL_CONTEXT_TOKENS),
+        (FULL_CONTEXT_TOKENS, 722_688, 722_688),
     ] {
         let (mut app, mut state) = fixture();
         refresh_context(&mut app, &mut state, initial);
@@ -104,6 +104,93 @@ fn refreshed_context_drafts_show_the_choice_enter_saves() {
             ChatModelChange::Context(Some(expected))
         );
     }
+}
+
+fn smaller_target() -> App {
+    let (mut app, mut state) = fixture();
+    state.display.model = "qwen4-standard".into();
+    state.preferences.context_tokens = Some(FULL_CONTEXT_TOKENS);
+    state.display.context_tokens = FULL_CONTEXT_TOKENS;
+    let target = state.models[0].context.as_mut().unwrap();
+    target.default = 262_144;
+    target.choices = vec![131_072, 262_144, 524_288, 657_152];
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_err());
+    app
+}
+
+#[test]
+fn switching_to_a_smaller_model_saves_its_displayed_ceiling_with_the_switch() {
+    let mut app = smaller_target();
+    let (tx, mut rx) = mpsc::channel(4);
+    choose_model(&mut app, &tx, "qwen4-abliterated");
+    assert!(panel_text(&app, 120).contains("●657152"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen4-abliterated".into()),
+            ChatModelChange::Context(Some(657_152)),
+        ])
+    );
+}
+
+#[test]
+fn a_smaller_window_is_confirmed_only_after_the_probe_shows_the_ceiling() {
+    let mut app = smaller_target();
+    let (tx, mut rx) = mpsc::channel(4);
+    choose_model(&mut app, &tx, "qwen4-abliterated");
+    app.models.probing = true;
+    for confirm in [key(KeyCode::Enter, KeyModifiers::NONE), ctrl_s()] {
+        app.key(confirm, &tx);
+        assert!(rx.try_recv().is_err());
+        let text = panel_text(&app, 120);
+        assert!(text.contains("Wait for the hardware probe"), "{text}");
+        assert!(!text.contains("size shown above"), "{text}");
+    }
+    app.models.probing = false;
+    let mut state = app.models.state().unwrap().clone();
+    *state.models[0]
+        .context
+        .as_mut()
+        .unwrap()
+        .choices
+        .last_mut()
+        .unwrap() = 589_824;
+    chat_model_update(&mut app, &state, None);
+    assert!(panel_text(&app, 120).contains("●576K"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen4-abliterated".into()),
+            ChatModelChange::Context(Some(589_824)),
+        ])
+    );
+}
+
+#[test]
+fn saving_from_the_model_list_shows_a_replacement_window_before_applying_it() {
+    let mut app = smaller_target();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(ctrl_s(), &tx);
+    assert!(rx.try_recv().is_err());
+    let text = panel_text(&app, 120);
+    assert!(
+        text.contains("●657152") && text.contains("size shown above"),
+        "{text}"
+    );
+    app.key(ctrl_s(), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen4-abliterated".into()),
+            ChatModelChange::Context(Some(657_152)),
+        ])
+    );
 }
 
 #[test]

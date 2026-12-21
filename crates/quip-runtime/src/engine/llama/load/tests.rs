@@ -1704,6 +1704,7 @@ fn measured_health(measured: Option<u64>) -> Arc<HealthMonitor> {
             backend: "llama.cpp".into(),
             model: MODEL.into(),
             receipt_digest: measured.map(|_| format!("sha256:{}", "a".repeat(64))),
+            worker: None,
             context_tokens: u64::from(CONTEXT),
             instances: 1,
             automatic: false,

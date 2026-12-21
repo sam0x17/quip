@@ -91,6 +91,8 @@ pub struct GpuSample {
     pub free_mib: Option<u64>,
     /// `utilization.gpu`.
     pub utilization_percent: Option<u8>,
+    /// Optional die temperature from the same usage query.
+    pub temperature_c: Option<u16>,
     /// Compute processes in the probe router's process group.
     pub owned: Vec<GpuProcess>,
     /// Every other compute process on the GPU, including one whose process
@@ -104,7 +106,7 @@ impl GpuSample {
     pub fn owned_mib(&self) -> Option<u64> {
         self.owned
             .iter()
-            .try_fold(0_u64, |total, process| Some(total + process.used_mib?))
+            .try_fold(0_u64, |total, process| total.checked_add(process.used_mib?))
     }
 }
 
@@ -290,14 +292,22 @@ impl LinuxSampler {
         let usage = self.gpus.usage().ok();
         let group = self.own_group_now();
         let sample = |watched: &SampledGpu| {
-            let usage = usage.iter().flatten().find(|row| row.uuid == watched.uuid);
+            let mut matching = usage
+                .iter()
+                .flatten()
+                .filter(|row| row.uuid.eq_ignore_ascii_case(&watched.uuid));
+            let usage = matching.next().filter(|_| matching.next().is_none());
             let mut sample = GpuSample {
                 label: watched.label.clone(),
                 free_mib: usage.and_then(|row| row.free_mib),
                 utilization_percent: usage.and_then(|row| row.utilization_percent),
+                temperature_c: usage.and_then(|row| row.temperature_c),
                 ..GpuSample::default()
             };
-            for app in apps.iter().filter(|app| app.gpu_uuid == watched.uuid) {
+            for app in apps
+                .iter()
+                .filter(|app| app.gpu_uuid.eq_ignore_ascii_case(&watched.uuid))
+            {
                 // A process whose group cannot be read counts as foreign.
                 let owned = group.is_some_and(|group| {
                     self.root

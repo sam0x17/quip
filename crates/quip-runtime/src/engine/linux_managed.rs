@@ -1224,6 +1224,15 @@ impl ManagedLlamaPlan {
                 })));
             }
         }
+        // Only a successful preset match and the post-launch inventory
+        // check above establish which parallel worker actually started.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let launched = launched.map(|primary| match reviewed {
+            Some(review) if worker.sequences() > 1 => {
+                primary.on_worker(worker, review.primary_digest.clone())
+            }
+            _ => primary,
+        });
         if let Some(snapshot) = &devices {
             engine.profiles.insert(
                 self.catalog.id.into(),

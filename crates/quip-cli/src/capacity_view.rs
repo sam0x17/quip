@@ -66,6 +66,7 @@ impl AppliedProfile {
             AppliedModel {
                 model: launch.model,
                 receipt_digest: launch.receipt_digest,
+                worker: launch.worker,
                 context_tokens: launch.context_tokens,
                 instances: launch.instances,
                 automatic: launch.automatic,
@@ -560,6 +561,7 @@ impl CapacityView {
                     "launched_at": launch.launched_at,
                     "context_tokens": applied.context_tokens,
                     "instances": applied.instances,
+                    "worker": applied.worker,
                     "receipt_applied": receipt_digest.is_some()
                         && applied.receipt_digest == receipt_digest,
                     "reason": applied.reason,

@@ -29,6 +29,10 @@ pub struct Drafts {
     rejected: Option<(String, Option<QueuedText>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_draft: Option<(String, usize, Option<QueuedText>)>,
+    /// Earlier drafts displaced by typing while a client was opening.
+    /// The editor bounds these alongside ordinary history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsent: Vec<(String, Option<QueuedText>)>,
     /// Typing in intermediate clients that were replaced before they
     /// could attach. No attachment or queue edits are available then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -243,6 +247,14 @@ pub(super) fn opening_resume(launch: &Launch, rebind: Option<SessionId>) -> Opti
 }
 
 impl App {
+    pub(super) fn reset_upgrade(&mut self) {
+        self.upgrade_required = false;
+        self.prompt_in_transit = None;
+        if self.rejected_for_update.take().is_some() {
+            self.attachments.submitted = None;
+        }
+    }
+
     // A never-sent preview has a temporary ID. An intentionally
     // ephemeral chat has no corresponding Fresh update.
     fn blank_for_update(&self) -> Option<&String> {
@@ -351,12 +363,17 @@ impl App {
         let active = self.session.as_ref().map(|s| s.id).or(self.opening_resume);
         let mut text = self.drafts.clone();
         let mut sources = self.saved_queue_sources.clone();
-        let rejected = self
+        let mut rejected = self
             .rejected_for_update
             .as_ref()
             .filter(|(id, _, _)| Some(*id) == active)
             .map(|(_, text, source)| (text.clone(), *source));
         let mut history_draft = None;
+        let mut unsent = Vec::new();
+        let mut recovered_cursor = None;
+        let in_transit = self.prompt_in_transit.as_ref().filter(|(id, _)| {
+            self.upgrade_required && self.screen == Screen::Chat && Some(*id) == active
+        });
         // The picker reuses the editor for queries and renames. The chat
         // draft was already cached by the switch.
         if self.screen == Screen::Chat
@@ -368,16 +385,48 @@ impl App {
             if let Some(source) = self.editor.queued {
                 sources.insert(id, source);
             }
+            unsent.extend(
+                self.editor
+                    .unsent_for(id)
+                    .map(|(t, source)| (t.to_owned(), source)),
+            );
+            // An incompatible daemon can reject a background read before
+            // the worker returns the prompt. Never replay that action.
+            if let Some((_, prompt)) = in_transit {
+                if self.editor.is_empty() && history_draft.is_none() {
+                    text.insert(id, prompt.clone());
+                    recovered_cursor = Some(prompt.len());
+                    if let Some(source) = self.submitted_queue_source {
+                        sources.insert(id, source);
+                    }
+                } else {
+                    rejected = Some((prompt.clone(), self.submitted_queue_source));
+                }
+            }
         }
         let files = text
             .iter()
             .filter_map(|(&id, draft)| {
-                let mut texts = [Some(draft.as_str()), None, None];
+                let mut texts = vec![Some(draft.as_str())];
                 if Some(id) == active {
-                    texts[1] = rejected.as_ref().map(|(text, _)| text.as_str());
-                    texts[2] = history_draft.as_ref().map(|(text, ..)| text.as_str());
+                    texts.push(rejected.as_ref().map(|(text, _)| text.as_str()));
+                    texts.push(history_draft.as_ref().map(|(text, ..)| text.as_str()));
+                    texts.extend(unsent.iter().map(|(text, _)| Some(text.as_str())));
                 }
-                let selected = self.attachments.selected_by_any(id, &texts);
+                let mut selected = self.attachments.selected_by_any(id, &texts);
+                // A directory retry can keep the submitted files separate
+                // from a newer edit. Carry both until its receipt arrives.
+                if Some(id) == active
+                    && in_transit.is_some()
+                    && let Some((owner, files)) = &self.attachments.submitted
+                    && *owner == id
+                {
+                    for file in files {
+                        if !selected.iter().any(|item| item.item == file.item) {
+                            selected.push(file.clone());
+                        }
+                    }
+                }
                 (!selected.is_empty()).then(|| {
                     (
                         id,
@@ -392,7 +441,9 @@ impl App {
                 })
             })
             .collect();
-        let (cursor, anchor) = if self.screen == Screen::Picker {
+        let (cursor, anchor) = if let Some(end) = recovered_cursor {
+            (end, end)
+        } else if self.screen == Screen::Picker {
             let end = active.and_then(|id| text.get(&id)).map_or(0, String::len);
             (end, end)
         } else {
@@ -405,6 +456,7 @@ impl App {
             blank: self.blank_for_update().cloned(),
             rejected,
             history_draft,
+            unsent,
             opening_input: Vec::new(),
             cursor,
             anchor,
@@ -425,6 +477,7 @@ impl App {
             self.status = "The chat changed. Its draft was not applied here.".into();
             return;
         }
+        self.reset_upgrade();
         let mut restored = Vec::new();
         for (target, files) in std::mem::take(&mut drafts.files) {
             let Some(files) = files
@@ -467,6 +520,10 @@ impl App {
         drafts.bound_opening_input(false);
         let mut text = drafts.text.remove(&previous).unwrap_or_default();
         let mut source = drafts.sources.remove(&previous);
+        let owner = active.unwrap_or(previous);
+        for (earlier, queued) in drafts.unsent {
+            self.editor.remember_unsent(owner, &earlier, queued);
+        }
         // Fresh typing takes precedence. Keep the recalled entry behind
         // both unsent drafts in the bounded history.
         if !self.editor.is_empty()
@@ -478,7 +535,7 @@ impl App {
             source = queued;
         }
         if let Some((earlier, source)) = drafts.rejected {
-            self.editor.record_prompt(&earlier, source);
+            self.editor.remember_unsent(owner, &earlier, source);
             self.status = "Quip updated. Press Up to recover the previous prompt.".into();
         }
         self.drafts.extend(drafts.text);
@@ -496,11 +553,11 @@ impl App {
             }
             self.editor.select(drafts.anchor, drafts.cursor);
         } else if !text.is_empty() {
-            self.editor.record_prompt(&text, source);
+            self.editor.remember_unsent(owner, &text, source);
             self.status = "Quip updated. Press Up to recover your earlier draft.".into();
         }
         for (typed, ..) in drafts.opening_input {
-            self.editor.record_history(&typed);
+            self.editor.remember_unsent(owner, &typed, None);
             self.status = "Quip updated. Press Up to recover your earlier draft.".into();
         }
     }
@@ -942,6 +999,208 @@ mod tests {
         assert_eq!(app.editor.text(), "a 🦀");
         assert_eq!(app.editor.cursor(), "a 🦀".len());
         assert_eq!(app.editing_queued(), Some(borrow));
+    }
+
+    #[test]
+    fn enter_while_reopening_leaves_the_draft_editable_and_never_replays_it() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.update(Update::Upgrade { draft: None });
+        let file = Attachment::text("[note]".into(), "draft".into());
+        app.attachments.restore(id, vec![file.clone()]);
+        app.editor
+            .set_draft("!send [note]", Some(QueuedText::Literal))
+            .unwrap();
+        for kind in [QueuedInputKind::Steering, QueuedInputKind::FollowUp] {
+            assert!(!app.submit(&tx, kind));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.editor.text(), "!send [note]");
+            assert!(app.status.contains("Enter"));
+        }
+        app.editor.insert(" later").unwrap();
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.attachments.forget(id);
+        app.restore_after_update(saved);
+        assert_eq!(app.editor.text(), "!send [note] later");
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![file]);
+        assert!(!app.pending);
+        app.editor.set_text("/close").unwrap();
+        assert!(app.submit(&tx, QueuedInputKind::Steering));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_background_refusal_can_overtake_a_submitted_prompt() {
+        for next in ["", "new typing"] {
+            let mut app = attached();
+            let id = app.session.as_ref().unwrap().id;
+            let (tx, mut rx) = mpsc::channel(4);
+            let file = Attachment::text("[note]".into(), "contents".into());
+            app.attachments.restore(id, vec![file.clone()]);
+            app.editor
+                .set_draft("/pending [note]", Some(QueuedText::Literal))
+                .unwrap();
+            assert!(!app.submit(&tx, QueuedInputKind::Steering));
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+            assert!(app.editor.is_empty());
+            if !next.is_empty() {
+                // During a retry only the submission owns this snapshot.
+                app.attachments.forget(id);
+            }
+            app.editor.insert(next).unwrap();
+            // The worker's refresh was refused before it read the action.
+            app.update(Update::Upgrade { draft: None });
+            let saved = transfer(&app);
+            app.editor = Editor::new();
+            app.attachments.forget(id);
+            app.restore_after_update(saved);
+            if !next.is_empty() {
+                assert_eq!(app.editor.text(), next);
+                app.editor.history_previous();
+            }
+            assert_eq!(app.editor.text(), "/pending [note]");
+            assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+            assert!(app.attachments.selected(id, app.editor.text()) == vec![file]);
+        }
+    }
+
+    #[test]
+    fn agent_mail_overtaken_by_an_update_is_editable_until_accepted() {
+        for command in [
+            "/agents follow-up Scout investigate the regression",
+            "/agents reply the new test passes",
+        ] {
+            for accepted in [false, true] {
+                let mut app = attached();
+                let (tx, mut rx) = mpsc::channel(4);
+                app.editor.set_text(command).unwrap();
+                assert!(!app.submit(&tx, QueuedInputKind::Steering));
+                assert!(matches!(rx.try_recv(), Ok(Action::AgentActivity { .. })));
+                assert!(app.editor.is_empty());
+                if accepted {
+                    app.update(Update::Accepted);
+                }
+                app.update(Update::Upgrade { draft: None });
+                let saved = transfer(&app);
+                app.editor = Editor::new();
+                app.restore_after_update(saved);
+                assert_eq!(app.editor.text(), if accepted { "" } else { command });
+                assert_eq!(app.editor.queued, None);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_paste_preserves_the_displaced_drafts_file_across_updates() {
+        use super::attachments::Pasted;
+
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let original = Attachment::text("/one".into(), "original".into());
+        let changed = Attachment::text("/one".into(), "changed".into());
+        let other = Attachment::text("/two".into(), "another".into());
+        app.attachments.restore(id, vec![original.clone()]);
+        app.editor.set_text("review /one").unwrap();
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.editor.insert("next").unwrap();
+        app.restore_after_update(saved);
+        assert!(!app.finish_paste(id, Pasted::Files("/one".into(), vec![changed])));
+        assert!(app.status.contains("earlier version"));
+        assert_eq!(app.editor.text(), "next");
+        assert!(app.finish_paste(id, Pasted::Files("/two".into(), vec![other.clone()])));
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.attachments.forget(id);
+        app.restore_after_update(saved);
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![other]);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "review /one");
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![original]);
+    }
+
+    #[test]
+    fn pasting_during_a_refusal_cannot_replace_an_earlier_snapshot() {
+        use super::attachments::Pasted;
+
+        for returned in [false, true] {
+            let mut app = attached();
+            let id = app.session.as_ref().unwrap().id;
+            let (tx, mut rx) = mpsc::channel(4);
+            let original = Attachment::text("/one".into(), "original".into());
+            let changed = Attachment::text("/one".into(), "changed".into());
+            app.attachments.restore(id, vec![original.clone()]);
+            app.editor.set_text("review /one").unwrap();
+            assert!(!app.submit(&tx, QueuedInputKind::Steering));
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+            app.editor.insert("next").unwrap();
+            app.update(Update::Upgrade {
+                draft: returned.then(|| "review /one".to_owned()),
+            });
+            assert!(!app.finish_paste(id, Pasted::Files("/one".into(), vec![changed])));
+            assert!(app.status.contains("earlier version"));
+            let saved = transfer(&app);
+            app.editor = Editor::new();
+            app.attachments = Default::default();
+            app.restore_after_update(saved);
+            assert_eq!(app.editor.text(), "next");
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), "review /one");
+            assert!(app.attachments.selected(id, app.editor.text()) == vec![original]);
+        }
+    }
+
+    #[test]
+    fn an_accepted_prompt_is_never_carried_as_an_unsent_edit() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("sent").unwrap();
+        assert!(!app.submit(&tx, QueuedInputKind::Steering));
+        assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+        app.update(Update::Accepted);
+        app.editor.insert("later").unwrap();
+        app.update(Update::Upgrade { draft: None });
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.restore_after_update(saved);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "later");
+        assert!(app.editor.history_draft().is_none());
+    }
+
+    #[test]
+    fn a_second_update_keeps_only_unclaimed_drafts_in_input_history() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(id, vec![file.clone()]);
+        app.editor
+            .set_draft("!unsent [note]", Some(QueuedText::Literal))
+            .unwrap();
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.editor.insert("new draft").unwrap();
+        app.restore_after_update(saved);
+        app.editor.record_history("ordinary history");
+        app.editor
+            .remember_unsent(SessionId::new(), "other chat", None);
+        app.update(Update::Accepted);
+        let saved = transfer(&app);
+        app.editor = Editor::new();
+        app.attachments.forget(id);
+        app.restore_after_update(saved);
+        assert_eq!(app.editor.text(), "new draft");
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "!unsent [note]");
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![file]);
+        app.editor.history_next();
+        assert_eq!(app.editor.text(), "new draft");
+        assert!(transfer(&app).unsent.is_empty());
     }
 
     #[test]

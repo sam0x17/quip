@@ -144,6 +144,7 @@ impl App {
         }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
+            self.sync_saved(actions);
             return false;
         }
         if self.fullscreen
@@ -371,6 +372,8 @@ impl App {
                 self.input.menu.close();
                 return false;
             }
+            AppInterrupt if self.saved.open() => self.close_saved(),
+            AppInterrupt if self.stream.open() => self.close_stream(),
             AppInterrupt if self.is_working() => self.interrupt_or_steer(actions),
             AppInterrupt if self.standalone_timer().is_some() => self.interrupt(actions),
             AppInterrupt if self.running_shell().is_some() => self.cancel_shell(actions),
@@ -435,6 +438,7 @@ impl App {
                 self.start_focus();
                 return false;
             }
+            AppToolsExpand if self.toggle_stream(actions) => {}
             AppToolsExpand => self.toggle_tool_output(),
             AppMessageDequeue => self.restore_queued_inputs(actions, None),
             AppEditQueued => self.edit_queued(actions),

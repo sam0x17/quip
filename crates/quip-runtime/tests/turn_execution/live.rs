@@ -141,6 +141,118 @@ async fn activity_shows_a_live_run_without_preview_text_or_journal_writes() {
 }
 
 #[tokio::test]
+async fn inspecting_a_bound_live_stream_is_read_only_and_expires() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let (mut stream, _) = request(&listener).await;
+    // A single event exceeds the usual preview. Watching cannot reconstruct
+    // the prefix, even if every publication reaches the first terminal.
+    let full = "🦊思".repeat(5400);
+    chunked(&mut stream, &delta(json!({"content":full}), Value::Null)).await;
+    let first = preview_matching(&mut client, run.id, None, |p| p.truncated).await;
+    assert_eq!(&full[first.text_offset as usize..], first.text);
+
+    // A second terminal can attach mid-stream and inspect the prefix,
+    // without changing the regular watcher or the durable journal.
+    let mut reader = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let inspect = ClientAction::InspectTurnPreview {
+        lease: first.lease,
+        stream_id: first.stream_id.clone(),
+    };
+    assert!(matches!(
+        ask(&mut reader, inspect.clone()).await,
+        ServerResult::TurnPreview(None)
+    ));
+    let other = fixture.session(&mut reader).await;
+    ask(
+        &mut reader,
+        ClientAction::BindSession {
+            session_id: other.id,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ask(&mut reader, inspect.clone()).await,
+        ServerResult::TurnPreview(None)
+    ));
+    ask(
+        &mut reader,
+        ClientAction::BindSession {
+            session_id: session.id,
+        },
+    )
+    .await;
+    let before = last_event(&mut client).await;
+    for stale in [
+        ClientAction::InspectTurnPreview {
+            lease: RunLease {
+                epoch: first.lease.epoch + 1,
+                ..first.lease
+            },
+            stream_id: first.stream_id.clone(),
+        },
+        ClientAction::InspectTurnPreview {
+            lease: first.lease,
+            stream_id: "expired".into(),
+        },
+    ] {
+        assert!(matches!(
+            ask(&mut reader, stale).await,
+            ServerResult::TurnPreview(None)
+        ));
+    }
+    let ServerResult::TurnPreview(Some(expanded)) = ask(&mut reader, inspect.clone()).await else {
+        panic!("expected a live inspection");
+    };
+    assert_eq!(expanded.text, full);
+    assert_eq!(expanded.text_offset, 0);
+    assert!(!expanded.truncated && expanded.notices.is_empty());
+    assert_eq!(last_event(&mut client).await, before);
+    assert!(
+        preview(&mut client, run.id, Some(position(&first)))
+            .await
+            .is_none()
+    );
+    let tail = preview(&mut client, run.id, None).await.unwrap();
+    assert_eq!(tail.revision, expanded.revision);
+    assert!(tail.truncated && tail.text_offset > 0);
+    chunk(
+        &mut stream,
+        &(delta(json!({}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    bounded(stream.write_all(b"0\r\n\r\n")).await.unwrap();
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    // An executor can still be publishing its final phase after the last
+    // journal write. The completed tail may remain, the expansion cannot.
+    bounded(async {
+        while let ServerResult::TurnPreview(Some(_)) = ask(&mut reader, inspect.clone()).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(matches!(
+        ask(&mut reader, inspect).await,
+        ServerResult::TurnPreview(None)
+    ));
+    drop(reader);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn steering_a_live_generation_closes_its_stream_and_reuses_its_lease() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();

@@ -366,6 +366,11 @@ impl OpenAiProvider {
         self
     }
 
+    /// Whether the caller has already assigned a managed slot reservation.
+    pub fn has_llama_slot_dispatch(&self) -> bool {
+        self.slot.is_some()
+    }
+
     /// Use only on a route with checked llama.cpp slots. Each generation
     /// and summary consumes its own prepared slot from the route's gate.
     /// Token counts never bind a slot. Keep single-sequence routes unbound.
@@ -982,6 +987,16 @@ impl CompletionStream {
             StreamInner::Responses(stream) => stream.partial(),
             StreamInner::CodexPipe(stream) => stream.partial(),
             StreamInner::ClaudeSession(stream) => stream.partial(),
+        }
+    }
+
+    /// Highest explicit cache-read count seen on a chat-completions stream.
+    /// A cold probe needs `Some(0)`. Unknown counts and other protocols
+    /// return `None` even when ordinary usage accounting defaults to zero.
+    pub fn reported_chat_cache_read_peak(&self) -> Option<u64> {
+        match &self.inner {
+            StreamInner::Chat(stream) => stream.assembler.peak_cache_read,
+            _ => None,
         }
     }
 

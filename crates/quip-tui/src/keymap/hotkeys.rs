@@ -124,7 +124,13 @@ impl Keymap {
         out.push_str("\n| `/close` | Exit and leave saved work running |");
         write!(
             out,
-            "\n| {} | Inspect items: {}/{} select one, {}/Space show more of it, {} leaves |",
+            "\n| {} | Show earlier output or collapse a long streaming reply |",
+            self.shortcut(AppToolsExpand),
+        )
+        .unwrap();
+        write!(
+            out,
+            "\n| {} | Inspect items and saved text. {}/{} select one, {}/Space show more of it, {} leaves |",
             self.shortcut(AppItemsInspect),
             self.shortcut(TuiSelectUp),
             self.shortcut(TuiSelectDown),
@@ -246,6 +252,7 @@ mod tests {
         assert!(fullscreen.contains("`F2` / `PageDown` | Scroll transcript"));
         assert!(fullscreen.contains("`F3` | Scroll viewport up half a page"));
         assert!(fullscreen.contains("expand or collapse it as `F4` does"));
+        assert!(fullscreen.contains("`F4` | Show earlier output"));
         assert!(!fullscreen.contains("Ctrl+Shift+F"));
         let windows = Keymap::defaults(Platform {
             wsl: true,

@@ -3,8 +3,8 @@
 //! automatic context to the conservative fallback.
 //!
 //! `<state>/capacity/<backend>-<model>.validations.json` keeps up to
-//! [`VALIDATION_ENTRIES`] receipts, most recently recorded first, one per
-//! profile digest, each with the host facts its profile's fingerprint
+//! [`VALIDATION_ENTRIES`] measurements, most recently recorded first, one per
+//! ordinary profile or explicit plan, each with the host facts its profile's fingerprint
 //! digests and the GPUs it used. A probe that applies a receipt records it,
 //! and the receipt it replaces if that is not there yet, on a host that
 //! lists more than one GPU or for a receipt with a GPU-set token; a host
@@ -34,7 +34,7 @@
 //! earlier builds never open it. A later format keeps `schema_version` a
 //! top-level number, which this build reads in a file of up to
 //! [`MAX_LATER_VALIDATIONS_BYTES`]; it leaves a larger file alone, and one
-//! larger than [`MAX_VALIDATIONS_BYTES`] whose version it cannot read.
+//! larger than the original 32 KiB whose version it cannot read.
 
 use super::{
     CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, HostFact,
@@ -59,18 +59,22 @@ use std::{collections::BTreeSet, io, path::Path};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod inventory;
+mod plans;
+use plans::Entry;
+pub use plans::{PlanMeasurement, PlanProbe, PlanSample, read_plan, record_plan};
 
 /// The validations file's format version.
-pub const VALIDATIONS_SCHEMA_VERSION: u32 = 1;
+pub const VALIDATIONS_SCHEMA_VERSION: u32 = 2;
 /// The validations file is never larger than this.
-pub const MAX_VALIDATIONS_BYTES: usize = 32 * 1024;
+pub const MAX_VALIDATIONS_BYTES: usize = 256 * 1024;
+const OLD_BYTES: usize = 32 * 1024;
+const OLD_ENTRIES: usize = 8;
 /// A reader learns the version of a file up to this size before this
 /// format's limits apply, so a later format, which may hold more, is left
 /// alone; a larger file is left alone unread.
 pub const MAX_LATER_VALIDATIONS_BYTES: usize = 1024 * 1024;
-/// Entries the validations file keeps; the least recently recorded go
-/// first.
-pub const VALIDATION_ENTRIES: usize = 8;
+/// Entries shared between ordinary measurements and checked plans.
+pub const VALIDATION_ENTRIES: usize = 32;
 /// A GPU set names at most this many GPUs, as `capacity.gpus` does.
 const MAX_SET_GPUS: usize = 16;
 const RESTORED: &str = " (restored from the measurement of ";
@@ -153,26 +157,30 @@ impl Validation {
 #[serde(deny_unknown_fields)]
 struct ValidationsFile {
     schema_version: u32,
-    entries: Vec<Validation>,
+    entries: Vec<Entry>,
 }
 
 impl ValidationsFile {
     fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != VALIDATIONS_SCHEMA_VERSION {
-            return Err("unsupported capacity validations schema");
-        }
-        if self.entries.len() > VALIDATION_ENTRIES {
+        let limit = match self.schema_version {
+            1 if self
+                .entries
+                .iter()
+                .all(|entry| matches!(entry, Entry::Profile(_))) =>
+            {
+                OLD_ENTRIES
+            }
+            VALIDATIONS_SCHEMA_VERSION => VALIDATION_ENTRIES,
+            _ => return Err("unsupported capacity validations schema"),
+        };
+        if self.entries.len() > limit {
             return Err("capacity validations have too many entries");
         }
-        let digests: BTreeSet<&str> = self
-            .entries
-            .iter()
-            .map(|entry| entry.profile_digest.as_str())
-            .collect();
+        let digests: BTreeSet<_> = self.entries.iter().map(Entry::key).collect();
         if digests.len() != self.entries.len() {
             return Err("capacity validations name a profile twice");
         }
-        self.entries.iter().try_for_each(Validation::validate)
+        self.entries.iter().try_for_each(Entry::validate)
     }
 }
 
@@ -186,7 +194,9 @@ pub enum Stored {
     /// cannot read, which it neither uses nor rewrites: this build never
     /// writes one, so it may be a later build's.
     Oversize,
-    /// A file this build cannot read, which the next record replaces.
+    /// A conflicting or invalid version cannot authorize replacement.
+    Ambiguous,
+    /// An ordinary record may replace malformed data after a successful read.
     Unreadable(io::Error),
     Read(Vec<Validation>),
 }
@@ -195,7 +205,7 @@ impl Stored {
     fn entries(self) -> Vec<Validation> {
         match self {
             Self::Read(entries) => entries,
-            Self::Missing | Self::Newer(_) | Self::Oversize | Self::Unreadable(_) => Vec::new(),
+            _ => Vec::new(),
         }
     }
 }
@@ -204,88 +214,76 @@ fn file_name(backend: &str, model: &str) -> String {
     format!("{}.validations.json", profile_file_stem(backend, model))
 }
 
-/// Read the validations of `backend` and `model` under `state_dir`.
+/// Read ordinary validations of `backend` and `model` under `state_dir`.
+/// Explicit plans need an exact allocation match through [`read_plan`].
 ///
 /// The version comes first, so a later format is left alone whatever its
-/// size or lists; only then do this format's limits apply. A file larger
-/// than this format allows whose version cannot be read is left alone too,
-/// since this build never writes one.
+/// size or lists. Conflicting versions and large files with no readable
+/// version are also left alone.
 pub fn read_validations(state_dir: &Path, backend: &str, model: &str) -> Stored {
+    match read_entries(state_dir, backend, model) {
+        Ok(entries) => Stored::Read(entries.into_iter().filter_map(Entry::ordinary).collect()),
+        Err(status) => status,
+    }
+}
+
+fn read_entries(state_dir: &Path, backend: &str, model: &str) -> Result<Vec<Entry>, Stored> {
     let bytes = match read_record_bytes(
         &state_dir.join(RECEIPT_DIRECTORY),
         &file_name(backend, model),
         MAX_LATER_VALIDATIONS_BYTES,
     ) {
         Ok(RecordBytes::Read(bytes)) => bytes,
-        Ok(RecordBytes::Missing) => return Stored::Missing,
-        Ok(RecordBytes::Oversize) => return Stored::Oversize,
-        Err(error) => return Stored::Unreadable(error),
+        Ok(RecordBytes::Missing) => return Err(Stored::Missing),
+        Ok(RecordBytes::Oversize) => return Err(Stored::Oversize),
+        Err(error) => return Err(Stored::Unreadable(error)),
     };
     #[derive(Deserialize)]
     struct Version {
+        #[serde(default)]
         schema_version: u64,
     }
     match serde_json::from_slice::<Version>(&bytes) {
         Ok(Version { schema_version })
             if schema_version > u64::from(VALIDATIONS_SCHEMA_VERSION) =>
         {
-            return Stored::Newer(u32::try_from(schema_version).unwrap_or(u32::MAX));
-        }
-        Ok(_) if bytes.len() > MAX_VALIDATIONS_BYTES => {
-            return Stored::Unreadable(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "capacity validations exceed their size limit",
+            return Err(Stored::Newer(
+                u32::try_from(schema_version).unwrap_or(u32::MAX),
             ));
         }
-        Ok(_) => {}
-        Err(_) if bytes.len() > MAX_VALIDATIONS_BYTES => return Stored::Oversize,
-        Err(_) => {}
+        Err(_) if bytes.len() > OLD_BYTES => return Err(Stored::Oversize),
+        Err(error) if error.is_data() => return Err(Stored::Ambiguous),
+        Ok(Version { schema_version: 0 }) if bytes.len() > OLD_BYTES => {
+            return Err(Stored::Oversize);
+        }
+        _ => {}
     }
-    let value = match decode_record::<Value>(&bytes, |_| Ok(())) {
-        Ok(value) => value,
-        Err(error) => return Stored::Unreadable(error),
-    };
-    let file: ValidationsFile = match serde_json::from_value(value) {
-        Ok(file) => file,
-        Err(_) => {
-            return Stored::Unreadable(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "capacity validations have missing, unknown or invalid fields",
-            ));
-        }
-    };
-    if file
-        .entries
-        .iter()
-        .any(|entry| entry.profile.backend != backend || entry.profile.model != model)
-    {
-        return Stored::Unreadable(io::Error::new(
-            io::ErrorKind::InvalidData,
+    decode_history(&bytes, backend, model).map_err(Stored::Unreadable)
+}
+
+fn decode_history(bytes: &[u8], backend: &str, model: &str) -> io::Result<Vec<Entry>> {
+    let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
+    if bytes.len() > MAX_VALIDATIONS_BYTES {
+        return Err(invalid("capacity validations exceed their size limit"));
+    }
+    // Apply the common text, list and depth limits. Decode the original
+    // bytes so duplicate fields are also rejected during undo recovery.
+    decode_record::<Value>(bytes, |_| Ok(()))?;
+    let file: ValidationsFile = serde_json::from_slice(bytes)
+        .map_err(|_| invalid("capacity validations have missing, unknown or invalid fields"))?;
+    if file.schema_version == 1 && bytes.len() > OLD_BYTES {
+        return Err(invalid("capacity validations exceed their size limit"));
+    }
+    if file.entries.iter().any(|entry| {
+        let profile = &entry.measurement().profile;
+        profile.backend != backend || profile.model != model
+    }) {
+        return Err(invalid(
             "capacity validations name another backend or model",
         ));
     }
-    match file.validate() {
-        Ok(()) => Stored::Read(file.entries),
-        Err(error) => Stored::Unreadable(io::Error::new(io::ErrorKind::InvalidData, error)),
-    }
-}
-
-/// Drop the least recently recorded while the entries exceed the size limit.
-fn encode_validations(mut entries: Vec<Validation>) -> io::Result<Vec<u8>> {
-    entries.truncate(VALIDATION_ENTRIES);
-    loop {
-        let file = ValidationsFile {
-            schema_version: VALIDATIONS_SCHEMA_VERSION,
-            entries,
-        };
-        match record_bytes(&file, MAX_VALIDATIONS_BYTES, ValidationsFile::validate) {
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput && file.entries.len() > 1 => {
-                entries = file.entries;
-                entries.pop();
-            }
-            result => return result,
-        }
-    }
+    file.validate().map_err(invalid)?;
+    Ok(file.entries)
 }
 
 /// On a host whose facts are `current`, record `receipt`, measured on a
@@ -309,7 +307,7 @@ pub fn record_validation(
     let Some(entry) = measurement(current, receipt, host_facts, used) else {
         return Ok(());
     };
-    ReceiptGuard::acquire(state_dir)?.record(entry, newest)
+    ReceiptGuard::acquire(state_dir)?.record(entry, newest, current)
 }
 
 fn measurement(
@@ -350,28 +348,54 @@ impl ReceiptGuard {
     }
 
     // Keep the read, merge and replacement under one inventory lock.
-    fn record(&self, entry: Validation, newest: bool) -> io::Result<()> {
+    fn record(
+        &self,
+        entry: impl Into<Entry>,
+        newest: bool,
+        current: &[HostFact],
+    ) -> io::Result<()> {
         let state_dir = self.validation_state();
-        let (backend, model) = (&entry.profile.backend, &entry.profile.model);
-        let mut entries = match read_validations(state_dir, backend, model) {
-            Stored::Newer(_) | Stored::Oversize => return Ok(()),
-            stored => stored.entries(),
+        let entry = entry.into();
+        let profile = &entry.measurement().profile;
+        let (backend, model) = (&profile.backend, &profile.model);
+        let mut entries = match read_entries(state_dir, backend, model) {
+            Err(Stored::Newer(_) | Stored::Oversize | Stored::Ambiguous) => {
+                if matches!(entry, Entry::Plan(_)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cannot save a plan over an unsupported capacity history",
+                    ));
+                }
+                return Ok(());
+            }
+            Err(Stored::Unreadable(error)) => {
+                if matches!(entry, Entry::Plan(_)) || error.kind() != io::ErrorKind::InvalidData {
+                    return Err(error);
+                }
+                Vec::new()
+            }
+            Err(Stored::Missing) => Vec::new(),
+            Err(Stored::Read(_)) => unreachable!(),
+            Ok(entries) => entries,
         };
         let name = file_name(backend, model);
         if !merge(&mut entries, entry, newest) {
             return Ok(());
         }
-        let bytes = encode_validations(entries)?;
+        let Some(bytes) = plans::encode(state_dir, entries, current)? else {
+            return Ok(());
+        };
         self.directory
             .write(&name, &bytes, || Ok(()))
             .map_err(super::settings_io)
     }
 }
 
-fn merge(entries: &mut Vec<Validation>, entry: Validation, newest: bool) -> bool {
+fn merge(entries: &mut Vec<Entry>, entry: impl Into<Entry>, newest: bool) -> bool {
+    let entry = entry.into();
     if let Some(index) = entries
         .iter()
-        .position(|stored| stored.profile_digest == entry.profile_digest)
+        .position(|stored| stored.key() == entry.key())
     {
         if !newest {
             return false;
@@ -803,13 +827,13 @@ impl ReceiptGuard {
         if let Some((receipt, facts, used)) = &earlier.keep
             && let Some(entry) = measurement(host_facts, receipt, facts, Some(used))
         {
-            self.record(entry, false)?;
+            self.record(entry, false, host_facts)?;
         }
         if let Some(receipt) = earlier.restored() {
             self.write_receipt(receipt)?;
             let used = target.gpus.known().map(|set| set.used.as_slice());
             if let Some(entry) = measurement(host_facts, receipt, host_facts, used) {
-                self.record(entry, true)?;
+                self.record(entry, true, host_facts)?;
             }
         }
         Ok(())

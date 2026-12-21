@@ -11,6 +11,8 @@ const MAX_TOOL_METADATA_BYTES: usize = 256;
 pub(crate) struct Assembler {
     limits: StreamLimits,
     partial: PartialResponse,
+    /// Keep missing reports distinct from a measured zero for cold probes.
+    pub(crate) peak_cache_read: Option<u64>,
     retained_bytes: usize,
     failure: Option<ModelError>,
 }
@@ -20,6 +22,7 @@ impl Assembler {
         Self {
             limits,
             partial: PartialResponse::default(),
+            peak_cache_read: None,
             retained_bytes: 0,
             failure: None,
         }
@@ -240,6 +243,7 @@ impl Assembler {
             counters.output = output;
         }
         if let Some(cache_read) = cache_read.or(cached) {
+            self.peak_cache_read = Some(cache_read.max(self.peak_cache_read.unwrap_or(0)));
             counters.cache_read = cache_read;
         }
         if let Some(cache_write) = cache_write {
@@ -512,6 +516,28 @@ mod tests {
             .push(json!({"usage": {"completion_tokens": 3}}))
             .unwrap();
         assert_eq!(assembler.finish().unwrap().usage, expected);
+    }
+
+    #[test]
+    fn cache_evidence_requires_a_counter_and_keeps_prior_hits() {
+        let mut assembler = Assembler::new(StreamLimits::default());
+        for (usage, expected) in [
+            (json!({"prompt_tokens": 100}), None),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": null}}),
+                None,
+            ),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": 0}}),
+                Some(0),
+            ),
+            (json!({"cache_read_input_tokens": 12}), Some(12)),
+            (json!({"cache_read_input_tokens": 0}), Some(12)),
+        ] {
+            assembler.push(json!({"usage": usage})).unwrap();
+            assert_eq!(assembler.peak_cache_read, expected);
+        }
+        assert_eq!(assembler.partial().usage.cache_read, 0);
     }
 
     #[test]

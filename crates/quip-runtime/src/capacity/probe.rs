@@ -35,6 +35,7 @@ pub mod cost;
 pub mod decision;
 mod image;
 pub mod measure;
+pub mod overlap;
 mod recall;
 pub mod recovery;
 pub mod sample;
@@ -451,7 +452,11 @@ pub(crate) async fn collect_observed(
     let response = stream.partial();
     let reported = |tokens: u64| (tokens > 0).then_some(tokens);
     Ok(Answer {
-        recalled: prompt.recalled(&response.text),
+        recalled: prompt.recalled(&response.text)
+            && (!prompt.overlap()
+                || (response.tool_calls.is_empty()
+                    && stream.reported_chat_cache_read_peak() == Some(0)
+                    && response.finish_reason == Some(FinishReason::Length))),
         complete: response.finish_reason == Some(FinishReason::Stop)
             || (!prompt.full_context() && response.finish_reason == Some(FinishReason::Length)),
         prompt_tokens: reported(response.usage.input),

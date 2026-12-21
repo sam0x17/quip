@@ -812,14 +812,22 @@ fn removal_and_recovery_preserve_newer_and_unidentifiable_large_validations() {
     let profile = profile_file_stem(backend, ID);
     let name = format!("{profile}.validations.json");
     let full = format!("full-report-{profile}.json");
-    let newer = br#"{"schema_version":2}"#;
+    let newer = br#"{"schema_version":3}"#;
     let mut large = newer.to_vec();
     large.resize(MAX_CAPACITY_REPORT_BYTES + 1, b' ');
     let unknown = vec![b'x'; MAX_CAPACITY_REPORT_BYTES + 1];
+    let mut malformed = br#"{"schema_version":2}"#.to_vec();
+    malformed.resize(MAX_CAPACITY_REPORT_BYTES + 1, b' ');
     for (bytes, preserve) in [
         (newer.as_slice(), true),
         (large.as_slice(), true),
         (unknown.as_slice(), true),
+        (
+            br#"{"schema_version":3,"schema_version":2,"entries":[]}"#.as_slice(),
+            true,
+        ),
+        (malformed.as_slice(), false),
+        (br#"{"schema_version":2,"entries":[]}"#.as_slice(), false),
         (br#"{"schema_version":1,"entries":[]}"#.as_slice(), false),
     ] {
         for interrupted in [false, true] {

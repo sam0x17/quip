@@ -14,6 +14,9 @@ pub(in crate::app) struct DocumentView<T = Line<'static>> {
     history: Arc<Vec<T>>,
     at: usize,
     live: Vec<T>,
+    /// An inspected stream's stable prefix. Only the new tail is drawn
+    /// from the ordinary watch on each redraw.
+    pub(super) inspected: Option<Arc<Vec<T>>>,
     pub(super) tail: Vec<T>,
 }
 
@@ -30,12 +33,17 @@ impl<T> DocumentView<T> {
             history,
             at,
             live,
+            inspected: None,
             tail: Vec::new(),
         }
     }
 
     pub(in crate::app) fn len(&self) -> usize {
-        self.header.len() + self.history.len() + self.live.len() + self.tail.len()
+        self.header.len()
+            + self.history.len()
+            + self.live.len()
+            + self.inspected.as_ref().map_or(0, |rows| rows.len())
+            + self.tail.len()
     }
 
     pub(in crate::app) fn get(&self, row: usize) -> Option<&T> {
@@ -52,7 +60,15 @@ impl<T> DocumentView<T> {
         if row < self.history.len() {
             self.history.get(row)
         } else {
-            self.tail.get(row - self.history.len())
+            let row = row - self.history.len();
+            if let Some(rows) = &self.inspected {
+                return if row < rows.len() {
+                    rows.get(row)
+                } else {
+                    self.tail.get(row - rows.len())
+                };
+            }
+            self.tail.get(row)
         }
     }
 
@@ -92,6 +108,11 @@ impl DocumentView {
             && self.at == previous.at
             && self.header == previous.header
             && self.live == previous.live
+            && match (&self.inspected, &previous.inspected) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
             && self.tail == previous.tail
     }
 
@@ -102,6 +123,9 @@ impl DocumentView {
         lines.extend_from_slice(&self.history[..self.at]);
         lines.extend(self.live);
         lines.extend_from_slice(&self.history[self.at..]);
+        if let Some(rows) = self.inspected {
+            lines.extend_from_slice(&rows);
+        }
         lines.extend(self.tail);
         lines
     }

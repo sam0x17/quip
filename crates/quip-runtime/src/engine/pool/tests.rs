@@ -1303,6 +1303,32 @@ async fn fixed_cache_hints_survive_an_unsent_request_but_not_a_failed_send() {
 }
 
 #[tokio::test]
+async fn empty_slots_recover_root_and_child_order_after_eviction() {
+    let ledger = llama(2, 4096);
+    let child = || Request {
+        root: SessionId::new(),
+        ..request(1024)
+    };
+    // The worker purges low slots first. Empty slots must regain their
+    // ordinary order regardless of which one was most recently used.
+    for (first, last) in [(child(), request(1024)), (request(1024), child())] {
+        let mut a = ledger.acquire(first).await.unwrap();
+        let mut b = ledger.acquire(last).await.unwrap();
+        for held in [&mut a, &mut b] {
+            held.dispatched();
+            held.stream_ended(None);
+        }
+        drop((a, b));
+        let idle = ledger.idle_prefixes();
+        assert_eq!(idle.len(), 2);
+        ledger.refresh_prefixes(&idle, &[Some(0), Some(0)]);
+        assert!(ledger.idle_prefixes().is_empty());
+        assert_eq!(ledger.acquire(request(1024)).await.unwrap().slot(), 1);
+        assert_eq!(ledger.acquire(child()).await.unwrap().slot(), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_late_empty_slot_sample_cannot_erase_a_newer_prefix_of_the_same_chat() {
     let ledger = Ledger::new(Plan::Llama {
         devices: vec![2048],

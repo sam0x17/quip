@@ -1045,6 +1045,77 @@ async fn the_probe_waits_for_memory_measurement_without_retrying_the_load() {
 }
 
 #[tokio::test]
+async fn simultaneous_recall_sizes_cold_prompts_and_binds_their_slots() {
+    use crate::capacity::{
+        elastic::{KvCache, Layout},
+        plan::LinuxLayout,
+        probe::overlap::{Target, Trial},
+    };
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
+    harness.oracle.load(&warmup).await.unwrap();
+    let key = crate::capacity::digest(&["trial"]);
+    let target = || Target {
+        run_id: "trial",
+        primary_digest: &key,
+        allocation_digest: &key,
+        shape: LinuxLayout::new(2, Layout::Fixed, KvCache::F16).unwrap(),
+        backend_window: 40_960,
+    };
+    let worker = (140, 101);
+    let provider = harness.oracle.provider();
+    let reserved = provider
+        .clone()
+        .with_llama_slot_dispatch(|| panic!("the trial must leave the slot alone"));
+    assert!(
+        Trial::prepare(target(), worker, &reserved, &spec(), || async { Ok(()) })
+            .await
+            .is_err()
+    );
+    for script in [
+        RecallScript::Echo,
+        RecallScript::Reorder,
+        RecallScript::Truncate,
+        RecallScript::MissingCacheUsage,
+        RecallScript::WarmCache,
+    ] {
+        harness.fake.with(|state| state.recall = script);
+        let (trial, mut requests) =
+            Trial::prepare(target(), worker, provider, &spec(), || async { Ok(()) })
+                .await
+                .unwrap();
+        assert_eq!(requests.len(), 2);
+        let b = requests.pop().unwrap();
+        let a = requests.pop().unwrap();
+        assert_eq!((a.slot(), b.slot()), (0, 1));
+        assert!((40_896..=40_960).contains(&a.reservation_tokens()));
+        let (a, b) = tokio::join!(a.send(|_| Ok(())), b.send(|_| Ok(())));
+        if script == RecallScript::Echo {
+            // Even two successful HTTP streams cannot prove joint decode.
+            assert!(
+                trial
+                    .finish(vec![b.unwrap(), a.unwrap()])
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(a.is_err() && b.is_err());
+        }
+    }
+    harness.fake.with(|state| {
+        assert_eq!(state.chats[1..], [(Some(true), Some(768)); 10]);
+        let (pairs, remainder) = state.chat_slots[1..].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert_eq!(pairs.len(), 5);
+        for pair in pairs {
+            assert!(pair.contains(&Some(0)) && pair.contains(&Some(1)));
+        }
+    });
+    harness.oracle.unload().await;
+}
+
+#[tokio::test]
 async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
     harness.oracle.ready_to_count().await.unwrap();

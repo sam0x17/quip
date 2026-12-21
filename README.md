@@ -149,6 +149,12 @@ Bare text such as `quip hello` shows the same help as `quip --help`. Type `/hotk
 
 ### Chats and attachments
 
+When a long reply is streaming, press **Ctrl+O** or click **Show earlier output** to inspect it. Quip keeps up to 1 MiB of live content and tells you when an earlier part is unavailable. Once the reply is saved, choose **Show saved text** to read beyond the preview. This also works for long messages you sent. From the keyboard, press **Alt+O**, select the item with the arrow keys and press **Enter**.
+
+Press **Esc** or use the collapse control at the top to return. If the expanded message is taller than the chat area, there's another collapse control at the bottom.
+
+While you drag to select text in fullscreen, the footer tells you when releasing the mouse will copy the selection. With automatic copying off, it shows your configured copy shortcut when available.
+
 A plain `quip` launch starts with a blank draft. Quip saves the chat when you send a message, start a goal or take an action that needs a saved chat, such as naming it. Terminals attached to the same saved chat share its timeline. Your unsent draft stays in your terminal.
 
 Use `/anon` to keep a conversation in memory. In an existing conversation you can start empty or copy the current context. The original stays saved. An empty chat goes straight into anonymous mode. Closing or disconnecting discards the private conversation. Changes to files and other tool effects persist. External tools and model providers may retain data.
@@ -203,7 +209,11 @@ Press **Down** with an empty draft or click **[+]** in fullscreen to see each ag
 
 To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 
-Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
+Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell. **Agent permissions and coordination** in `/settings` sets file, shell, browser and subagent access individually. Changes take effect at the next tool call and model request. A tool already running can finish.
+
+The same panel sets the workspace, nesting depth (default 2) and active child limits. By default, a root chat can start two children per inference slot, with a minimum of 4 and a maximum of 32. Each child can start up to 4 children of its own within the depth limit. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
+
+On a shared local model, the number of agents that can generate together depends on their context sizes. Each request reserves its full window until it finishes. Ask Quip to check capacity before starting parallel work. For example, a parent using the largest window can wait for several smaller review agents to run together. Give writers separate worktrees for parallel edits.
 
 ### Models and context
 

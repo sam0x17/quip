@@ -40,18 +40,19 @@ pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };
 pub use records::{
-    APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, CANDIDATE_LIFETIME_MS,
-    CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate,
-    CapacityEvent, CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
-    FullContextUsage, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
+    APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, AppliedWorker,
+    CANDIDATE_LIFETIME_MS, CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION,
+    CAPACITY_REPORT_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate, CapacityEvent,
+    CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport, FullContextUsage,
+    MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
     ProbeAlternative, ProbeConditions, ProbeDecision, ProbeDevice, ProbeDeviceMemory, ProbeEngine,
-    ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
-    QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id,
-    append_capacity_event, read_applied, read_candidate, read_capacity_history,
-    read_full_context_report, read_probe_run, read_report, report_path, write_applied,
-    write_candidate, write_probe_run, write_report,
+    ProbeGpuUsage, ProbeLinuxUsage, ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep,
+    ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint,
+    alternative_candidate_id, append_capacity_event, read_applied, read_candidate,
+    read_capacity_history, read_full_context_report, read_probe_run, read_report, report_path,
+    write_applied, write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
@@ -243,7 +244,7 @@ pub struct CapacityTarget {
     /// `fallback` applies.
     pub automatic: bool,
     /// The estimated automatic window without a matching measurement.
-    /// A pinned context's fallback is its pin.
+    /// On a Mac a pin without a measurement is limited by known memory.
     pub fallback: u64,
     pub instances: InstancePolicy,
     /// `[capacity] allow_partial_offload` on managed llama.cpp: a context
@@ -529,14 +530,25 @@ impl CapacityTarget {
         let offload =
             managed.qwen4_ple_ssd_offload && entry.family == quip_models::catalog::QWEN4_FAMILY;
         // Leave headroom until the probe measures this model on this Mac.
+        let memory = host.mac().and_then(|mac| mac.memory_bytes);
         let fallback = if automatic {
             plan::mac_default(
                 entry.id,
-                host.mac().and_then(|mac| mac.memory_bytes),
+                memory,
                 managed.instance_count().get(),
                 offload,
                 configured,
             )
+        } else if let Some(memory) = memory {
+            // Round the physical estimate, never an in-budget user pin.
+            let fit = plan::mac_fit(
+                entry.id,
+                memory,
+                managed.instance_count().get(),
+                offload,
+                model_limit,
+            );
+            configured.min(fit.unwrap_or_default().max(plan::MINIMUM_CONTEXT))
         } else {
             configured
         };
@@ -793,6 +805,11 @@ impl CapacityTarget {
     /// another backend, for weights of a tier whose files this build does
     /// not pin, or for a set whose split cannot be planned.
     pub(crate) fn llama_set(&self, gpus: &GpuSetFacts) -> Option<LlamaSet> {
+        self.llama_worker(gpus, plan::LinuxLayout::default())
+    }
+
+    /// Reconstruct the preset with the worker that the probe actually ran.
+    fn llama_worker(&self, gpus: &GpuSetFacts, worker: plan::LinuxLayout) -> Option<LlamaSet> {
         let entry = quip_models::catalog::catalog_entry(&self.profile.model)?;
         if entry.linux_candidate.backend != self.profile.backend {
             return None;
@@ -811,7 +828,7 @@ impl CapacityTarget {
             id: matched.id,
             files: matched.linux_files()?,
         };
-        LlamaSet::plan(entry, tier, &GpuFacts::Known(gpus.clone()))
+        LlamaSet::for_worker(entry, tier, &GpuFacts::Known(gpus.clone()), worker)
     }
 
     /// Read and classify this profile's receipt under its instance policy.
@@ -952,6 +969,15 @@ impl LlamaSet {
         tier: GgufTier,
         gpus: &GpuFacts,
     ) -> Option<Self> {
+        Self::for_worker(entry, tier, gpus, plan::LinuxLayout::default())
+    }
+
+    fn for_worker(
+        entry: &quip_models::catalog::CatalogEntry,
+        tier: GgufTier,
+        gpus: &GpuFacts,
+        worker: plan::LinuxLayout,
+    ) -> Option<Self> {
         let layout = match gpus.known().filter(|set| set.used.len() > 1) {
             Some(set) => {
                 crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
@@ -959,13 +985,7 @@ impl LlamaSet {
             }
             None => crate::engine::llama::GpuLayout::one(),
         };
-        Some(Self::for_layout(
-            entry,
-            tier,
-            gpus,
-            &layout,
-            plan::LinuxLayout::default(),
-        ))
+        Some(Self::for_layout(entry, tier, gpus, &layout, worker))
     }
 
     /// Both the worker and the GPU mapping must belong to this load.
@@ -1327,7 +1347,7 @@ impl ContextCapacity {
         let floor = limits.floor.filter(|floor| {
             limits.automatic && measured.is_none() && floor.tokens > limits.fallback
         });
-        let base = if limits.automatic && measured.is_none() {
+        let base = if measured.is_none() {
             floor
                 .map_or(limits.fallback, |floor| floor.tokens)
                 .min(limits.configured)
@@ -1445,6 +1465,8 @@ impl ContextCapacity {
             "clamped by the model limit"
         } else if self.conservative() {
             "conservative automatic limit"
+        } else if !self.automatic && self.limit == self.fallback && self.limit < self.configured {
+            "limited by estimated memory"
         } else {
             "configured backend limit"
         };
@@ -1476,7 +1498,9 @@ impl ContextCapacity {
             .is_some_and(|measured| measured.tokens == self.limit);
         if self.model_limit == Some(self.limit) {
             "This is the largest context the model supports."
-        } else if measured && self.limit < self.configured {
+        } else if (measured || (!self.automatic && self.limit == self.fallback))
+            && self.limit < self.configured
+        {
             "Raising it requires a new capacity measurement."
         } else if measured {
             "Raising it requires a larger context_tokens in the backend settings and a new \

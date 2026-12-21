@@ -29,7 +29,7 @@ pub mod vram;
 mod tests;
 
 pub use fallback::{FallbackHost, conservative_fallback};
-pub(crate) use fallback::{automatic_window, mac_default};
+pub(crate) use fallback::{automatic_window, mac_default, mac_fit};
 pub use instances::{
     INSTANCE_CONTEXT_FLOOR, InstanceCost, InstancePlan, MacInstanceInputs,
     QWEN4_MAC_INSTANCE_ESTIMATE, instance_context, mac_budget, plan_linux_instances,

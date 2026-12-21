@@ -307,6 +307,7 @@ async fn lower_health_ceiling_refuses_pending_and_prepared_worker_windows() {
                 backend: "llama.cpp".into(),
                 model: MODEL.into(),
                 receipt_digest: None,
+                worker: None,
                 context_tokens: u64::from(SLOT),
                 instances: 2,
                 automatic: true,

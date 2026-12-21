@@ -26,7 +26,7 @@ use super::sample::{
     Timed, gpu_name,
 };
 use crate::capacity::{
-    ProbeStep, ProbeStepOutcome, grouped,
+    ProbeGpuUsage, ProbeLinuxUsage, ProbeStep, ProbeStepOutcome, grouped,
     host::linux::ResidencyUnknown,
     plan::{GPU_RESERVE_BYTES, mac_budget},
 };
@@ -972,6 +972,7 @@ pub struct LinuxWatch {
     recent: Recent<LinuxSample>,
     gpu_free_mib: Option<Summary>,
     min_device_free_mib: Option<u64>,
+    usage: ProbeLinuxUsage,
     available_kib: Option<Summary>,
     some_avg10_max: Option<f64>,
     full_avg10_max: Option<f64>,
@@ -1010,6 +1011,7 @@ impl LinuxWatch {
             recent: Recent::new(),
             gpu_free_mib: None,
             min_device_free_mib: None,
+            usage: ProbeLinuxUsage::default(),
             available_kib: None,
             some_avg10_max: None,
             full_avg10_max: None,
@@ -1041,6 +1043,7 @@ impl LinuxWatch {
     }
 
     fn record(&mut self, sample: LinuxSample) {
+        self.record_usage(&sample);
         self.min_device_free_mib = sample
             .gpu_samples()
             .iter()
@@ -1056,10 +1059,6 @@ impl LinuxWatch {
                 self.full_avg10_max = max(self.full_avg10_max, full.avg10);
             }
         }
-        if let Some(vmstat) = sample.vmstat {
-            self.first_vmstat.get_or_insert(vmstat);
-            self.last_vmstat = Some(vmstat);
-        }
         if let Some(worker) = sample.worker {
             Summary::track(&mut self.worker_rss_file, worker.rss_file_bytes);
             self.worker_read_bytes = worker.read_bytes.or(self.worker_read_bytes);
@@ -1069,6 +1068,55 @@ impl LinuxWatch {
             self.cancelled = Some(cancelled);
         }
         self.recent.push(sample);
+    }
+
+    /// A load's last sample after resolving the worker PID contributes
+    /// observations without changing the already completed step's outcome.
+    pub(super) fn record_usage(&mut self, sample: &LinuxSample) {
+        // Include the post-load counters even if that sample lost its GPU
+        // readings. One observation alone establishes no swap interval.
+        if let Some(vmstat) = sample.vmstat {
+            if self.first_vmstat.is_some() {
+                self.last_vmstat = Some(vmstat);
+            } else {
+                self.first_vmstat = Some(vmstat);
+            }
+        }
+        let usage = &mut self.usage;
+        usage.samples = usage.samples.saturating_add(1);
+        usage.worker_rss_anon_peak_bytes = usage
+            .worker_rss_anon_peak_bytes
+            .max(sample.worker.and_then(|worker| worker.rss_anon_bytes));
+        let cards = sample.gpu_samples();
+        if cards.is_empty() {
+            return;
+        }
+        if usage.devices.is_empty() {
+            usage
+                .devices
+                .resize_with(cards.len(), ProbeGpuUsage::default);
+        }
+        // The sampler supplies a fixed, UUID-matched list in CUDA order.
+        // A partial list cannot be assigned to those positions reliably.
+        if cards.len() != usage.devices.len() {
+            return;
+        }
+        for (device, card) in usage.devices.iter_mut().zip(cards) {
+            device.min_free_mib = device.min_free_mib.into_iter().chain(card.free_mib).min();
+            let owned = card.owned_mib();
+            if usage.samples == 1 {
+                device.initial_owned_mib = owned;
+            }
+            device.peak_owned_mib = device.peak_owned_mib.max(owned);
+            device.peak_temperature_c = device.peak_temperature_c.max(card.temperature_c);
+        }
+    }
+
+    pub(super) fn into_usage(mut self) -> ProbeLinuxUsage {
+        let summary = self.summary();
+        self.usage.swap_in_pages = summary.swap_in_pages;
+        self.usage.swap_out_pages = summary.swap_out_pages;
+        self.usage
     }
 
     /// The memory a cancel watches: GPU memory the probe's processes hold,
@@ -1090,7 +1138,7 @@ impl LinuxWatch {
 
     pub fn summary(&self) -> LinuxSummary {
         let delta = |counter: fn(&crate::capacity::host::linux::VmStat) -> u64| {
-            Some(counter(&self.last_vmstat?).saturating_sub(counter(&self.first_vmstat?)))
+            counter(&self.last_vmstat?).checked_sub(counter(&self.first_vmstat?))
         };
         LinuxSummary {
             gpu_free_mib: self.gpu_free_mib,

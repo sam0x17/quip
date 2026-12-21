@@ -7,6 +7,7 @@ mod follow;
 mod goal_report;
 mod group;
 mod notices;
+mod saved;
 mod session;
 mod shell;
 mod skill;
@@ -42,6 +43,7 @@ use tool::{BoxState, call_details, call_path, render_tool, tool_argument_preview
 pub(crate) use agent::{AgentNames, names_in};
 pub(crate) use diff::{DiffView, EditFile};
 pub(crate) use group::Live;
+pub(crate) use saved::{INSPECTION_ROWS, wrap_inspection};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -244,13 +246,20 @@ pub(crate) struct Drawn<'a> {
 impl<'a> Drawn<'a> {
     /// `region` drawn `by` rows further down than it was rendered.
     fn at(region: &'a Region, by: usize) -> Self {
-        let covers = if region.inner {
-            region.rows.start.saturating_sub(1)..region.rows.end + 1
+        // A saved message also records the preview it replaces. Only the
+        // last row, the actual button, takes a click or keyboard focus.
+        let rows = if matches!(region.item, Item::Saved { .. }) {
+            region.rows.end - 1..region.rows.end
         } else {
             region.rows.clone()
         };
+        let covers = if region.inner {
+            region.rows.start.saturating_sub(1)..region.rows.end + 1
+        } else {
+            rows.clone()
+        };
         Self {
-            rows: region.rows.start + by..region.rows.end + by,
+            rows: rows.start + by..rows.end + by,
             covers: covers.start + by..covers.end + by,
             region,
         }
@@ -272,6 +281,8 @@ pub(crate) enum Item {
     Skill { node: NodeId, section: usize },
     /// A compaction, branch summary or goal report.
     Card(NodeId),
+    /// Inspect the visible text of a long saved message.
+    Saved { node: NodeId, bottom: bool },
     /// The `item`th message of a mail node: its row, or its card.
     Mail { node: NodeId, item: usize },
 }
@@ -284,6 +295,7 @@ impl Item {
             | Self::Thinking { node, .. }
             | Self::Skill { node, .. }
             | Self::Card(node)
+            | Self::Saved { node, .. }
             | Self::Mail { node, .. } => Some(*node),
         }
     }
@@ -329,6 +341,7 @@ enum Tone {
 #[derive(Debug)]
 enum Kind {
     Plain,
+    Saved,
     Markdown,
     GoalReport,
     Reasoning,
@@ -674,6 +687,7 @@ pub(crate) struct Transcript {
     cached_sources: Arc<Vec<RowSource>>,
     cached_prompts: Vec<usize>,
     cached_regions: Vec<Region>,
+    saved: saved::Inspection,
     /// What each edit's box shows, by call ID.
     diffs: HashMap<String, EditDiff>,
     /// Items a click expanded or collapsed against Ctrl+T or Ctrl+O, which
@@ -746,6 +760,7 @@ impl Default for Transcript {
             cached_sources: Arc::default(),
             cached_prompts: Vec::new(),
             cached_regions: Vec::new(),
+            saved: Default::default(),
             diffs: HashMap::new(),
             overrides: HashMap::new(),
             // The full transcript until the app applies the appearance.
@@ -1059,6 +1074,10 @@ impl Transcript {
     /// A box with no levels left folds back into its row when it can.
     /// Any other item toggles.
     fn open_one_more(&mut self, region: &Region) {
+        if let Item::Saved { node, .. } = region.item {
+            self.saved.toggle = Some(node);
+            return;
+        }
         match &region.closes {
             Some(row) => {
                 self.overrides.remove(&region.item);
@@ -1254,11 +1273,18 @@ impl Transcript {
         show_thinking: bool,
         elapsed: Option<Duration>,
         width: u16,
-    ) -> (Vec<Line<'static>>, Vec<RowSource>) {
+    ) -> (Vec<Line<'static>>, Vec<RowSource>, bool) {
         let mut rows = self.new_rows();
-        let mut builder = Builder::new();
-        builder.reasoning("", thinking, 2048, 0);
+        // Live thinking and text arrive as separately bounded tails. Don't
+        // crop them a second time to a saved node's combined byte budget.
+        // Sanitizing a tab can expand each scanned byte to four spaces.
+        let mut builder = Builder {
+            body_budget: 4 * MAX_SCAN_BYTES,
+            ..Builder::new()
+        };
+        builder.section("", thinking, Kind::Reasoning, Tone::Thinking);
         builder.streaming_text(text);
+        let clipped = std::mem::take(&mut builder.omitted);
         let mut entry = builder.finish(NodeId::new(), EntryKind::Assistant);
         entry.step_time = elapsed.filter(|d| d.as_secs() > 0);
         let display = Display {
@@ -1273,8 +1299,10 @@ impl Transcript {
             false,
             Some(&mut self.preview_blocks.borrow_mut()),
         );
+        // The live control replaces the generic row-limit notice too.
+        let clipped = std::mem::take(&mut rows.omitted) || clipped;
         let finished = rows.finish_with_marks(width);
-        (finished.rows, finished.sources)
+        (finished.rows, finished.sources, clipped)
     }
 
     /// A call the model is still streaming, or one the window does not
@@ -1695,7 +1723,9 @@ impl Transcript {
             let pieces = self.group();
             self.assemble(&pieces, width, &mut rows);
             self.cache.last = pieces;
-            let finished = rows.finish_with_marks(width);
+            let mut finished = rows.finish_with_marks(width);
+            self.saved
+                .apply(&mut finished, width, self.theme, &self.hints);
             self.cached_rows = Arc::new(finished.rows);
             self.cached_sources = Arc::new(finished.sources);
             self.cached_prompts = finished.marks;
@@ -1912,7 +1942,11 @@ impl Entry {
                 rows.blank(style);
                 rows.mark(first);
                 for section in sections {
-                    rows.markdown(&section.body, width, style, true);
+                    if matches!(section.kind, Kind::Saved) {
+                        rows.saved_button(self.id, first + 1, width);
+                    } else {
+                        rows.markdown(&section.body, width, style, true);
+                    }
                 }
                 rows.blank(style);
             }
@@ -1920,6 +1954,7 @@ impl Entry {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
                 let mut run = 0;
+                let mut text_start = None;
                 let mut sections = self.sections.iter().enumerate().peekable();
                 while let Some((index, section)) = sections.next() {
                     match &section.kind {
@@ -2005,6 +2040,9 @@ impl Entry {
                             rows.region(start..rows.pushed, false, item, expanded);
                             needs_spacer = true;
                         }
+                        Kind::Saved => {
+                            rows.saved_button(self.id, text_start.unwrap_or(rows.pushed), width);
+                        }
                         Kind::Markdown | Kind::Plain => {
                             if section.title.is_empty() && section.body.trim().is_empty() {
                                 continue;
@@ -2013,6 +2051,7 @@ impl Entry {
                                 rows.blank(base);
                             }
                             needs_spacer = false;
+                            text_start.get_or_insert(rows.pushed);
                             let style = rows.theme.tone(section.tone);
                             if !section.title.is_empty() {
                                 rows.padded(
@@ -2390,7 +2429,21 @@ impl Rows {
         let pad = width >= 4;
         let content_width = if pad { width - 2 } else { width };
         let options = options.hyperlinks(self.links.hyperlinks);
+        let live = cache.is_some();
+        // Tabs can expand a bounded live tail past the Markdown reader's
+        // input limit. This source has already been sanitized.
+        if live && text.len() > MAX_NODE_BYTES {
+            self.padded(text, width, style, style, false);
+            return;
+        }
         let (lines, sources) = render_cached(text, content_width, style, options, cache);
+        // Markdown keeps the first rows of an oversized block. For the
+        // live preview, wrap the sanitized source instead so the bounded
+        // row queue keeps the newest output and offers inspection.
+        if live && lines.len() == crate::markdown::MAX_ROWS {
+            self.padded(text, width, style, style, false);
+            return;
+        }
         for (mut line, source) in lines.into_iter().zip(sources) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
@@ -2627,12 +2680,14 @@ fn clip_columns(text: &str, width: usize) -> String {
 struct Builder {
     sections: Vec<Section>,
     bytes: usize,
+    body_budget: usize,
     /// What is left for the paths of file tools' calls that their details do not show whole.
     path_bytes: usize,
     scan_remaining: usize,
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
     omitted: bool,
+    omitted_text: bool,
     /// Draw images as the tool-result fallback lines rather than Quip's blob marker.
     tool_result: bool,
 }
@@ -2642,17 +2697,19 @@ impl Builder {
         Self {
             sections: Vec::new(),
             bytes: 0,
+            body_budget: MAX_NODE_BYTES - TRUNCATED.len(),
             path_bytes: MAX_NODE_BYTES,
             scan_remaining: MAX_SCAN_BYTES,
             reasoning_remaining: 4 * 1024,
             reasoning_scan_remaining: 16 * 1024,
             omitted: false,
+            omitted_text: false,
             tool_result: false,
         }
     }
 
     fn remaining(&self) -> usize {
-        (MAX_NODE_BYTES - TRUNCATED.len()).saturating_sub(self.bytes)
+        self.body_budget.saturating_sub(self.bytes)
     }
 
     fn section(&mut self, title: &str, body: &str, kind: Kind, tone: Tone) {
@@ -2679,6 +2736,7 @@ impl Builder {
         self.scan_remaining -= initial_scan - scan;
         self.bytes += body.len();
         self.omitted |= title_cut || body_cut;
+        self.omitted_text |= body_cut && matches!(kind, Kind::Markdown);
         self.sections.push(Section {
             title,
             body,
@@ -2737,10 +2795,11 @@ impl Builder {
             })
             .collect();
         let mut text_end = self.sections.len();
-        for block in blocks.iter().take(MAX_BLOCKS) {
+        for (index, block) in blocks.iter().take(MAX_BLOCKS).enumerate() {
             let kind = text_kind();
             if self.remaining() < 64 || self.scan_remaining == 0 {
                 self.omitted = true;
+                self.omitted_text |= blocks[index..].iter().take(MAX_BLOCKS).any(saved::visible);
                 break;
             }
             // Retain request metadata and image lines even when a preceding answer is large.
@@ -2776,6 +2835,7 @@ impl Builder {
                         );
                         self.reasoning("", &reference, reserved, 0);
                     } else {
+                        self.omitted_text |= source.byte_length > preview.len() as u64;
                         self.limited_section(
                             "",
                             preview,
@@ -3243,7 +3303,12 @@ fn entry(node: &ConversationNode) -> Entry {
             Tone::Dim,
         ),
     }
+    let inspectable = builder.omitted_text && saved::ordinary(node, &builder.sections);
+    builder.omitted |= inspectable;
     let mut entry = builder.finish(node.id, kind);
+    if inspectable && let Some(last) = entry.sections.last_mut() {
+        last.kind = Kind::Saved;
+    }
     entry.model = model;
     entry
 }
@@ -3623,7 +3688,7 @@ mod tests {
                 .replace("quip-goal", fence)
                 .replace(r#"["cargo test"]"#, &format!(r#"{{"last":{last}}}"#));
             let mut transcript = Transcript::new();
-            let (rows, _) = transcript.assistant_preview_rows(&report, "", false, None, 80);
+            let (rows, _, _) = transcript.assistant_preview_rows(&report, "", false, None, 80);
             let live = rows.iter().map(ToString::to_string).collect::<String>();
             transcript.append(&node(NodePayload::Message(Message::text(
                 Role::Assistant,
@@ -3676,7 +3741,8 @@ mod tests {
         let transcript = Transcript::new();
         for end in "```quip-goal\n".len()..=GOAL_REPORT.len() {
             let partial = format!("Verified code.\n{}", &GOAL_REPORT[..end]);
-            let (rows, sources) = transcript.assistant_preview_rows(&partial, "", false, None, 80);
+            let (rows, sources, _) =
+                transcript.assistant_preview_rows(&partial, "", false, None, 80);
             assert_eq!(rows.len(), sources.len());
             let visible = rows.iter().map(ToString::to_string).collect::<String>();
             assert!(visible.contains("Verified code."));
@@ -5668,7 +5734,10 @@ mod tests {
         assert!(rows.len() <= MAX_ROWS);
         assert_eq!(rows[0].to_string(), "[");
         let output = lines(&mut transcript, 120);
-        assert!(output.contains("Preview truncated; full content remains in saved history."));
+        assert!(output.contains("Show saved text"));
+        assert!(transcript.drawn().any(|drawn| {
+            matches!(drawn.region.item, Item::Saved { node, bottom: false } if Some(node) == latest)
+        }));
         assert!(!transcript.is_empty());
     }
 
@@ -5894,6 +5963,35 @@ mod tests {
 #[cfg(test)]
 mod streaming {
     use super::*;
+
+    #[test]
+    fn live_tails_keep_the_latest_text_and_report_visual_clipping() {
+        let transcript = Transcript::new();
+        let thought = format!("{}\nPRIVATE", "plan ".repeat(1500));
+        for size in [16_360, 16_384] {
+            let answer = format!("{}\nLATEST", "a".repeat(size - 7));
+            for show in [true, false] {
+                let (rows, sources, clipped) =
+                    transcript.assistant_preview_rows(&answer, &thought, show, None, 80);
+                assert!(!clipped);
+                assert_eq!(rows.len(), sources.len());
+                let visible: String = rows.iter().map(ToString::to_string).collect();
+                assert!(visible.contains("LATEST"));
+                assert_eq!(visible.contains("PRIVATE"), show);
+                assert!(!visible.contains("Preview truncated"));
+            }
+        }
+        let expanded_tabs = format!("{}\nLATEST", "a\t".repeat(5000));
+        let (rows, _, clipped) =
+            transcript.assistant_preview_rows(&expanded_tabs, "", false, None, 80);
+        assert!(!clipped);
+        assert!(rows.iter().any(|row| row.to_string().contains("LATEST")));
+        let answer = format!("~~~\n{}LATEST\n~~~", "a\n".repeat(MAX_ROWS + 10));
+        let (rows, _, clipped) = transcript.assistant_preview_rows(&answer, "", false, None, 80);
+        assert!(clipped);
+        assert!(rows.iter().any(|row| row.to_string().contains("LATEST")));
+        assert!(!rows.iter().any(|row| row.to_string().contains(ROW_NOTICE)));
+    }
 
     #[test]
     fn preview_cache_and_fresh_replies_agree_as_thinking_and_text_stream() {

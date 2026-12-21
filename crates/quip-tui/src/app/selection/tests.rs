@@ -117,6 +117,27 @@ fn words_join_across_iterm2_word_characters() {
 }
 
 #[test]
+fn a_long_inspected_path_selects_across_thousands_of_soft_wraps() {
+    let mut document = Vec::new();
+    let mut sources = Vec::new();
+    let path = "ab/cd-".repeat(4096);
+    let text = format!("界 {path}end, next");
+    assert!(crate::transcript::wrap_inspection(
+        &text,
+        7,
+        Default::default(),
+        &mut document,
+        &mut sources,
+    ));
+    assert!(document.len() > 3000);
+    let rows = Rows::sourced(&document, &sources, 7);
+    let selection = clicked(&rows, point(document.len() / 2, 2), 2);
+    assert_eq!(selection.text(&rows).unwrap(), format!("{path}end"));
+    let comma = text.find(',').unwrap();
+    assert_eq!(word_bytes(&text, comma), Some(comma..comma + 1));
+}
+
+#[test]
 fn double_and_triple_clicks_select_a_word_then_a_line() {
     let document = lines(&["open a/b-c.d now", "next"]);
     let rows = Rows::new(&document, 20);
@@ -240,14 +261,14 @@ fn losing_focus_ends_a_drag_and_keeps_every_selection() {
     let document = lines(&["some text"]);
     let rows = Rows::new(&document, 20);
     let mut selection = dragged(&rows, point(0, 0), point(0, 3));
-    assert!(!selection.focus_lost());
+    selection.focus_lost();
     assert_eq!(selection.text(&rows).as_deref(), Some("some"));
     selection.press(point(0, 5), &rows, Instant::now());
-    assert!(!selection.focus_lost());
+    selection.focus_lost();
     assert_eq!(selection.bounds(), None);
     selection.press(point(0, 5), &rows, Instant::now());
     assert!(selection.drag(point(0, 8), &rows));
-    assert!(!selection.focus_lost());
+    selection.focus_lost();
     assert_eq!(selection.text(&rows).as_deref(), Some("text"));
     assert!(!selection.drag(point(0, 2), &rows));
     assert_eq!(selection.release(point(0, 2), &rows), None);
@@ -485,6 +506,108 @@ fn a_new_transcript_a_suspend_or_a_new_width_drops_the_selection() {
         names: Default::default(),
     });
     assert_eq!(app.selection.bounds(), None);
+}
+
+#[test]
+fn selecting_transcript_text_shows_the_release_hint_without_moving_the_document() {
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    let (tx, mut rx) = mpsc::channel(4);
+    let row = find_row(&terminal, "Reply 02 line one");
+    let column = screen(&terminal)[usize::from(row)]
+        .find("Reply 02")
+        .unwrap() as u16;
+    let footer = |terminal: &Terminal<TestBackend>| screen(terminal)[18].trim_end().to_owned();
+    let original = footer(&terminal);
+    let area = app.view.area;
+    app.event(mouse(DOWN, column, row), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(footer(&terminal), original);
+    app.event(mouse(DRAG, column + 4, row), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(footer(&terminal), "Release to copy to clipboard");
+    assert_eq!(app.view.area, area);
+    assert_eq!(find_row(&terminal, "Reply 02 line one"), row);
+    assert!(app.flashes.is_empty() && rx.try_recv().is_err());
+    app.event(mouse(UP, column + 4, row), &tx);
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply"));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(footer(&terminal), original);
+    assert_eq!(flash_rows(&terminal, 1), [" Copying… "]);
+    assert_eq!(reversed(&terminal, row), "Reply");
+    // A range consisting only of right padding has no clipboard payload.
+    app.event(mouse(DOWN, 45, row), &tx);
+    app.event(mouse(DRAG, 49, row), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(footer(&terminal), original);
+    app.event(mouse(DRAG, column, row), &tx);
+    assert!(app.selection_hint(60).is_some());
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.selection_hint(60).is_none());
+    app.event(mouse(UP, column, row), &tx);
+    assert!(app.selection.bounds().is_none());
+    assert!(app.copying.next.is_none());
+}
+
+#[test]
+fn dragging_across_controls_and_padding_neither_offers_nor_dispatches_a_copy() {
+    let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+    app.view.document = DocumentView::new(
+        lines(&["Expand", "Collapse", "", "    ", "│ text"]),
+        Arc::default(),
+        0,
+        Vec::new(),
+    );
+    app.view.sources = DocumentView::new(
+        vec![
+            RowSource::SYNTHETIC,
+            RowSource::SYNTHETIC,
+            RowSource::default(),
+            RowSource::default(),
+            RowSource::from(2),
+        ],
+        Arc::default(),
+        0,
+        Vec::new(),
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    for end in [point(1, 6), point(3, 2), point(4, 1)] {
+        let rows = app.selection_rows();
+        let mut selection = Selection::default();
+        selection.press(point(0, 0), &rows, Instant::now());
+        assert!(selection.drag(end, &rows));
+        assert!(selection.text(&rows).is_none());
+        app.selection = selection;
+        for automatic in [true, false] {
+            app.preferences.ui.copy_on_select = automatic;
+            assert!(app.selection_hint(60).is_none());
+        }
+        // An empty selection must not fall through to copying the last reply.
+        app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(rx.try_recv().is_err());
+    }
+    let rows = app.selection_rows();
+    let real = dragged(&rows, point(0, 0), point(4, 5));
+    assert!(real.has_text(&rows));
+    assert_eq!(real.text(&rows).as_deref(), Some("\n\ntext"));
+}
+
+#[test]
+fn manual_copy_shows_the_bound_key_during_a_drag() {
+    use crate::keymap::{Action::AppMessageCopy, Keymap};
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    app.preferences.ui.copy_on_select = false;
+    app.set_keymap(Keymap::test_bindings(&[(AppMessageCopy, "ctrl+y")]));
+    let (tx, mut rx) = mpsc::channel(4);
+    let row = find_row(&terminal, "Reply 02 line one");
+    app.event(mouse(DOWN, 1, row), &tx);
+    app.event(mouse(DRAG, 9, row), &tx);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(screen(&terminal)[18].trim_end(), "Ctrl+Y to copy selection");
+    app.set_keymap(Keymap::test_bindings(&[(AppMessageCopy, "")]));
+    redraw(&mut app, &mut terminal);
+    assert!(!screen(&terminal)[18].contains("copy"));
+    app.event(mouse(UP, 9, row), &tx);
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -863,19 +986,21 @@ fn focus_loss_ends_a_drag_and_keeps_what_it_selected_without_copying() {
     use crossterm::event::Event;
     let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
     let (tx, mut rx) = mpsc::channel(4);
-    app.event(mouse(DOWN, 2, 3), &tx);
-    app.event(mouse(DRAG, 9, 4), &tx);
+    let row = find_row(&terminal, "Reply 02 line one");
+    app.event(mouse(DOWN, 2, row), &tx);
+    app.event(mouse(DRAG, 9, row), &tx);
     let selected = app.selection.bounds();
     assert!(selected.is_some());
-    assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, true));
+    assert!(app.selection_hint(60).is_none());
     assert_eq!(app.selection.bounds(), selected);
     assert!(rx.try_recv().is_err());
     // The release that follows refocusing is not the drag's, so it copies nothing.
     assert_eq!(app.event(Event::FocusGained, &tx), (false, false));
-    assert_eq!(app.event(mouse(UP, 9, 4), &tx), (false, false));
+    assert_eq!(app.event(mouse(UP, 9, row), &tx), (false, false));
     assert!(rx.try_recv().is_err());
     redraw(&mut app, &mut terminal);
-    assert!(!reversed(&terminal, 3).is_empty());
+    assert!(!reversed(&terminal, row).is_empty());
     // A press that selected nothing is dropped.
     app.event(mouse(DOWN, 2, 3), &tx);
     app.event(Event::FocusLost, &tx);

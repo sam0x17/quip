@@ -635,6 +635,7 @@ impl Sampler for LinuxSampler {
                                 / MIB,
                         )),
                         utilization_percent: Some(0),
+                        temperature_c: Some(if index == 0 { 54 } else { 67 }),
                         owned: share
                             .map(|vram| {
                                 vec![GpuProcess {
@@ -660,6 +661,7 @@ impl Sampler for LinuxSampler {
                 label: None,
                 free_mib: Some(warmup.unwrap_or(idle.saturating_sub(used) / MIB)),
                 utilization_percent: Some(0),
+                temperature_c: Some(63),
                 owned: world
                     .worker_vram
                     .map(|vram| {
@@ -2518,7 +2520,7 @@ async fn a_probe_records_the_receipt_it_applies_and_the_one_it_replaces() {
     });
     let mut request = request("linux-gpus", target.clone());
     request.host_facts = two.clone();
-    let mut probe = linux_probe(LinuxScript::default());
+    let mut probe = linux_probe(two_gpus([1_000, 1_000]));
     let run = probe_run(
         &state,
         Production::default(),
@@ -3768,6 +3770,21 @@ async fn a_linux_probe_split_across_two_gpus_loads_once_at_933_888() {
         ]
     );
     assert!(load.device_memory.iter().all(|row| row.model.is_some()));
+    assert_eq!(
+        report.schema_version,
+        crate::capacity::CAPACITY_REPORT_SCHEMA_VERSION
+    );
+    let usage = load.linux_usage.as_ref().unwrap();
+    assert_eq!(usage.devices.len(), 2);
+    assert_eq!(usage.devices[0].peak_temperature_c, Some(54));
+    assert_eq!(usage.devices[1].peak_temperature_c, Some(67));
+    assert!(usage.samples >= 2);
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|s| s.kind != ProbeStepKind::Load && s.linux_usage.is_some())
+    );
     assert_eq!(load.host_compute, Some(410 * MIB));
     assert!(!load.pipeline_fell_back);
 }
@@ -5578,6 +5595,7 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
         backend: "omlx".into(),
         model: "qwen4-abliterated".into(),
         receipt_digest: digest,
+        worker: None,
         context_tokens: 581_632,
         instances: 1,
         automatic: true,
@@ -5772,6 +5790,16 @@ async fn full_context_reports_the_weakest_gpu_and_rejects_one_short_reserve() {
                 .unwrap();
             assert_eq!(load.min_gpu_free_bytes, Some(1_024 * MIB));
             assert_eq!(load.device_memory.len(), 2);
+            assert_eq!(
+                report.schema_version,
+                crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION
+            );
+            assert!(report.steps.iter().all(|step| step.linux_usage.is_none()));
+            let saved =
+                crate::capacity::records::read_full_context_profile(&state, &report.profile)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(saved, report);
         }
     }
 }

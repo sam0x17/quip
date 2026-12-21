@@ -43,6 +43,7 @@ mod queued_draft;
 pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
+mod saved;
 mod schedule;
 mod scroll;
 mod search;
@@ -52,6 +53,7 @@ mod settings;
 mod shell;
 mod step_time;
 mod steps;
+mod stream;
 mod supersede;
 mod title;
 mod totals;
@@ -363,6 +365,16 @@ async fn run_client(
                 app.input.disarm_close();
                 dirty = true;
             }
+            result = app.stream.read(), if app.stream.loading() => {
+                frames.receive(Cause::Update, dirty);
+                app.received_stream(result);
+                dirty = true;
+            }
+            result = app.saved.read(), if app.saved.loading() => {
+                frames.receive(Cause::Update, dirty);
+                app.received_saved(result);
+                dirty = true;
+            }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
                 frames.receive(Cause::Paste, dirty);
                 let read = paste_read.take().expect("completed paste");
@@ -376,7 +388,7 @@ async fn run_client(
                         }
                         Err(error) => {
                             app.attachments.discard_submits(&app.keymap);
-                            if let Some(text) = read.dropped_text { app.insert(&text); }
+                            if let Some(text) = read.dropped_text { app.restore_drop_text(read.target, &text); }
                             app.status = safe_text(&error);
                         }
                     }
@@ -527,7 +539,6 @@ async fn run_client(
                         upgrade.check(options.updated_client.as_ref(), &mut app);
                     } else if attached {
                         upgrade.cancel();
-                        app.rejected_for_update = None;
                         if let Some(drafts) = options.drafts.take() {
                             app.restore_after_update(drafts);
                         }
@@ -839,6 +850,8 @@ struct App {
     mailbox: Option<Box<MailboxSummary>>,
     agent_panel: live_agents::Panel,
     preview: Option<TurnPreview>,
+    stream: stream::Inspection,
+    saved: saved::Inspection,
     /// For older daemons, keep the first observed model's accounting.
     preview_cache_apart: Option<bool>,
     /// Only a preview still ahead of the same history can be an unsaved reply.
@@ -885,6 +898,8 @@ struct App {
     orphaned_draft: Option<String>,
     saved_queue_sources: HashMap<SessionId, QueuedText>,
     submitted_queue_source: Option<QueuedText>,
+    prompt_in_transit: Option<(SessionId, String)>,
+    upgrade_required: bool,
     rejected_for_update: Option<(SessionId, String, Option<QueuedText>)>,
     switching: bool,
     model: Option<String>,
@@ -1057,6 +1072,8 @@ impl Default for App {
             mailbox: None,
             agent_panel: Default::default(),
             preview: None,
+            stream: stream::Inspection::default(),
+            saved: saved::Inspection::default(),
             preview_cache_apart: None,
             preview_head: None,
             preview_notices: (None, Vec::new()),
@@ -1085,6 +1102,8 @@ impl Default for App {
             orphaned_draft: None,
             saved_queue_sources: HashMap::new(),
             submitted_queue_source: None,
+            prompt_in_transit: None,
+            upgrade_required: false,
             rejected_for_update: None,
             switching: false,
             model: None,
@@ -1617,6 +1636,7 @@ impl App {
                     return (false, true);
                 }
                 let redraw = self.mouse(mouse, actions) || hover;
+                self.sync_saved(actions);
                 // A click on the settings probe row opens the plan.
                 self.send_probe_requests(actions);
                 (false, redraw)
@@ -1774,6 +1794,12 @@ impl App {
     }
 
     fn update(&mut self, update: Update) {
+        if matches!(
+            update,
+            Update::Attached { .. } | Update::Picker(_) | Update::AnonymousOpened(_)
+        ) {
+            self.reset_upgrade();
+        }
         match update {
             Update::Fresh { id, .. } => self.fresh.id = Some(id),
             Update::ConfirmFirstTurn {
@@ -1917,6 +1943,8 @@ impl App {
                 self.nodes = nodes;
                 self.steps = step_time::Steps::default();
                 self.preview = None;
+                self.stream = stream::Inspection::default();
+                self.reset_saved();
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
                 self.older = false;
@@ -1977,7 +2005,13 @@ impl App {
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;
+                if live {
+                    self.retain_saved();
+                } else {
+                    self.reset_saved();
+                }
                 if !live {
+                    self.stream = stream::Inspection::default();
                     self.scroll.scroll_to_end();
                     self.reset_selection();
                 }
@@ -2108,11 +2142,16 @@ impl App {
                 self.observe_interruption(run.as_ref());
                 self.observe_retry_end(run.as_ref());
                 self.permissions_after_run(run.as_ref());
+                if self.preview.as_ref().is_some_and(|preview| {
+                    run.as_ref().is_none_or(|run| run.lease() != preview.lease)
+                }) {
+                    self.clear_stream();
+                }
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
-                    self.preview = None;
+                    self.clear_stream();
                     self.steps = step_time::Steps::default();
                     self.gpu_wait = None;
                 }
@@ -2185,6 +2224,13 @@ impl App {
                         });
                     }
                     self.preview_head = self.transcript.latest_id();
+                    if preview.phase != TurnPhase::Generating
+                        || self.preview.as_ref().is_none_or(|before| {
+                            before.stream_id != preview.stream_id || before.lease != preview.lease
+                        })
+                    {
+                        self.end_stream();
+                    }
                     self.preview = Some(preview);
                 }
             }
@@ -2353,6 +2399,7 @@ impl App {
                 self.attachments.submitted = Some((id, files));
             }
             Update::Accepted | Update::SteeringAccepted { .. } => {
+                self.prompt_in_transit = None;
                 if let Update::SteeringAccepted {
                     branch_id,
                     input_id,
@@ -2363,11 +2410,12 @@ impl App {
                 }
                 self.attachments.submitted = None;
                 self.submitted_queue_source = None;
-                if let Some(session) = &self.session {
-                    let hidden = self.editor.history_draft().map(|(text, ..)| text.as_str());
+                if !self.attachments.is_empty()
+                    && let Some(session) = &self.session
+                {
                     let keep = self
                         .attachments
-                        .selected_by_any(session.id, &[Some(self.editor.text()), hidden]);
+                        .editor_files(session.id, &self.editor, None);
                     self.attachments.forget(session.id);
                     if !keep.is_empty() {
                         self.attachments.restore(session.id, keep);
@@ -2507,6 +2555,14 @@ impl App {
                 }
             }
             Update::Upgrade { draft } => {
+                self.upgrade_required = true;
+                // A background refresh can lose the connection after Enter
+                // but before the worker reads the queued prompt. Preserve
+                // its receipt state until the worker replies or we reopen.
+                if draft.is_none() && self.prompt_in_transit.is_some() {
+                    self.status = "Quip updated. Reopening this chat…".into();
+                    return;
+                }
                 // A refused prompt and a newly typed draft can coexist. Only
                 // the latter fits in the live editor during replacement.
                 if !self.editor.is_empty()
@@ -2527,6 +2583,7 @@ impl App {
                 self.status = safe_text(&message);
             }
             Update::Error { message, draft } => {
+                self.prompt_in_transit = None;
                 self.directory_resend = None;
                 let draft = self.reject_first().or(draft);
                 self.compaction = None;
@@ -2546,7 +2603,14 @@ impl App {
                 if draft.is_some()
                     && let Some((id, files)) = self.attachments.submitted.take()
                 {
-                    self.attachments.restore(id, files);
+                    if self.rejected_for_update.is_some() {
+                        // The refused text is held outside the editor until
+                        // reopening. Keep its labels reserved during pastes.
+                        self.attachments.restore(id, files.clone());
+                        self.attachments.submitted = Some((id, files));
+                    } else {
+                        self.attachments.restore(id, files);
+                    }
                 }
                 self.pending = false;
                 self.restoring_inputs = false;
@@ -2597,7 +2661,10 @@ impl App {
             }
             Update::Copied(result) => self.copied(result),
             Update::LinkFailed(error) => self.link_failed(error),
-            Update::DirectoryMissing(question) => self.ask_directory(question),
+            Update::DirectoryMissing(question) => {
+                self.prompt_in_transit = None;
+                self.ask_directory(question);
+            }
             Update::DirectoryFailed { message, startup } => {
                 self.directory_failed(message, startup);
             }
@@ -2700,6 +2767,8 @@ impl App {
             self.mailbox = None;
             self.agent_panel = Default::default();
             self.preview = None;
+            self.stream = stream::Inspection::default();
+            self.reset_saved();
             self.input_queue = None;
             self.input.queue_picker = None;
             self.restoring_inputs = false;
@@ -2983,6 +3052,16 @@ impl App {
             (attachment || (follow_up && (input.starts_with('!') || debug::is_command(input))))
                 .then_some(QueuedText::Literal)
         });
+        // A required replacement cannot accept input on the old protocol.
+        // Leave the editor live, including literal commands from the queue.
+        if self.upgrade_required {
+            if !follow_up && queued.is_none() && matches!(input.trim_end(), "/close" | "/quit") {
+                return true;
+            }
+            self.status =
+                "Quip updated. Press Enter after the chat reopens to send your draft.".into();
+            return false;
+        }
         if queued.is_some() && self.pending {
             self.status = "Waiting for the command receipt. Your draft is preserved.".into();
             return false;
@@ -3066,7 +3145,8 @@ impl App {
             self.status = error.to_string();
             return false;
         }
-        let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
+        let id = session.id;
+        let submitted = (!files.is_empty()).then(|| (id, files.clone()));
         let action = match self.prompt_action(session, branch, kind, text, files, queued) {
             Ok(action) => action,
             Err(status) => {
@@ -3078,7 +3158,10 @@ impl App {
         if self.send(actions, action) {
             self.submitted_queue_source = queued;
             self.attachments.submitted = submitted;
-            self.editor.take_prompt(queued);
+            let text = self.editor.take_prompt(queued);
+            if !self.ephemeral {
+                self.prompt_in_transit = Some((id, text));
+            }
             self.pending = true;
             self.scroll.scroll_to_end();
             self.status = if queueing {
@@ -3192,6 +3275,13 @@ impl App {
                     agents::Action::List(_) => self.agent_permissions(),
                     _ => None,
                 };
+                // Agent mail uses the same acceptance receipt as a prompt.
+                // Keep the whole command until that receipt arrives.
+                let mail = matches!(
+                    action,
+                    agents::Action::Mail { .. } | agents::Action::Reply(_)
+                );
+                let id = session.id;
                 if !self.send_with_command(
                     actions,
                     Action::AgentActivity {
@@ -3203,6 +3293,9 @@ impl App {
                     Some(text),
                 ) {
                     return false;
+                }
+                if mail && !self.ephemeral {
+                    self.prompt_in_transit = Some((id, self.editor.text().to_owned()));
                 }
                 self.pending = true;
                 self.status = match command {

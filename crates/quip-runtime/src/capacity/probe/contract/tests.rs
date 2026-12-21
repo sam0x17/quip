@@ -62,6 +62,7 @@ fn linux_sample(at: f64) -> LinuxSample {
             label: None,
             free_mib: Some(24_066),
             utilization_percent: Some(0),
+            temperature_c: None,
             owned: Vec::new(),
             foreign: Vec::new(),
         }]),
@@ -1381,4 +1382,85 @@ fn step_summaries_keep_minima_maxima_and_swap_for_the_report() {
         summary.worker_rss_file.map(|rss| rss.max),
         Some(576_716 * 1024)
     );
+    let usage = watch.into_usage();
+    assert_eq!(usage.samples, 2);
+    assert_eq!(usage.worker_rss_anon_peak_bytes, Some(390_484 * 1024));
+    assert_eq!(
+        (usage.swap_in_pages, usage.swap_out_pages),
+        (Some(120), Some(1_310_720))
+    );
+    assert_eq!(usage.devices[0].initial_owned_mib, Some(0));
+    assert_eq!(usage.devices[0].peak_owned_mib, Some(22_944));
+    assert_eq!(usage.devices[0].peak_temperature_c, Some(65));
+}
+
+#[test]
+fn post_load_counters_cover_the_last_sample_even_when_gpu_readings_are_missing() {
+    let mut first = linux_sample(0.0);
+    first.vmstat = Some(VmStat {
+        pswpin: 10,
+        pswpout: 20,
+    });
+    let mut watch = LinuxWatch::new(LinuxContract::V1, first.clone());
+    let mut during = linux_sample(0.5);
+    during.vmstat = Some(VmStat {
+        pswpin: 11,
+        pswpout: 21,
+    });
+    assert_eq!(watch.observe(during), None);
+    let mut after = linux_sample(1.0);
+    after.gpus = None;
+    after.vmstat = Some(VmStat {
+        pswpin: 17,
+        pswpout: 31,
+    });
+    watch.record_usage(&after);
+    let usage = watch.into_usage();
+    assert_eq!(usage.samples, 3);
+    assert_eq!(
+        (usage.swap_in_pages, usage.swap_out_pages),
+        (Some(7), Some(11))
+    );
+    assert_eq!(usage.devices[0].min_free_mib, Some(24_066));
+
+    let mut watch = LinuxWatch::new(LinuxContract::V1, first.clone());
+    after.vmstat = None;
+    watch.record_usage(&after);
+    let unknown = watch.into_usage();
+    assert_eq!(
+        (unknown.swap_in_pages, unknown.swap_out_pages),
+        (None, None)
+    );
+    let mut watch = LinuxWatch::new(LinuxContract::V1, first);
+    watch.record_usage(&linux_sample(1.0));
+    let reset = watch.into_usage();
+    assert_eq!((reset.swap_in_pages, reset.swap_out_pages), (None, None));
+}
+
+#[test]
+fn a_sensor_gap_does_not_shift_or_zero_per_card_extrema() {
+    let mut first = split_sample(0.0);
+    let cards = first.gpus.as_mut().unwrap();
+    cards[0].temperature_c = Some(81);
+    cards[1].temperature_c = None;
+    cards[1].free_mib = Some(1_202);
+    let mut watch = LinuxWatch::new(LinuxContract::V1, first);
+    let mut gap = split_sample(1.0);
+    gap.gpus = None;
+    watch.observe(gap);
+    let mut latest = split_sample(2.0);
+    let cards = latest.gpus.as_mut().unwrap();
+    cards[0].temperature_c = None;
+    cards[0].free_mib = Some(1_317);
+    cards[1].temperature_c = Some(74);
+    cards[1].free_mib = None;
+    watch.observe(latest);
+    let usage = watch.into_usage();
+    assert_eq!(usage.samples, 3);
+    assert_eq!(usage.worker_rss_anon_peak_bytes, None);
+    assert_eq!(usage.devices.len(), 2);
+    assert_eq!(usage.devices[0].peak_temperature_c, Some(81));
+    assert_eq!(usage.devices[1].peak_temperature_c, Some(74));
+    assert_eq!(usage.devices[0].min_free_mib, Some(1_317));
+    assert_eq!(usage.devices[1].min_free_mib, Some(1_202));
 }

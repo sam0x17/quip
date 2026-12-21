@@ -1816,7 +1816,7 @@ impl Supervisor {
             // `untrusted_data` section, before each request.
             delegated: child.is_some(),
             project_instructions: Default::default(),
-            observer: Some(previews.begin_with(lease, Some(self.notice_receipt()))),
+            observer: Some(previews.begin_for(run.session_id, lease, Some(self.notice_receipt()))),
             skill_catalog: None,
             permissions: Some(permissions),
             research_workspace,

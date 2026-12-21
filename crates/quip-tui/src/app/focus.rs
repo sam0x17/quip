@@ -232,6 +232,10 @@ impl App {
         };
         focus.reveal = Reveal::when(self.fullscreen, Reveal::Start);
         let item = focus.item.clone();
+        if matches!(item, Item::Saved { .. }) {
+            self.transcript.toggle(&item);
+            return;
+        }
         self.change_display(Change::Item(item));
     }
 

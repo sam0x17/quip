@@ -8,6 +8,21 @@ gates. The reference agent is Earendil's TypeScript coding agent, version
 1.8.0, whose terminal interface and v3 session format Quip follows. Code
 comments and file names, such as `UPSTREAM-LICENSE`, call it upstream.
 
+## Grouping changes
+
+Hosted Linux CI takes about 50 minutes per push. Collect several ready
+features and fixes into one candidate. Keep the tests and review notes for
+each change, run focused checks during development, then review the combined
+diff and run the precommit checks below. Push the reviewed candidate once.
+While CI runs, keep new work separate so the tested commit stays unchanged.
+
+After all required checks pass on that commit, fast-forward `main` to it,
+deploy the batch together and verify the affected workflows. Monitor the
+automatic checks on `main`. Document the reason for any separate rollout,
+such as an urgent fix or a change that needs its own rollback.
+
+## Toolchains and checks
+
 Use Rust 1.100.0 for development, as pinned in `rust-toolchain.toml`. The minimum
 supported Rust version (MSRV) is 1.89.0, and every crate uses edition 2024. Install
 Rust through rustup, plus the platform's C compiler and linker. The store builds
@@ -910,8 +925,8 @@ user, or, for a root chat, is not a snapshot this build can read, with the `quip
 session refresh-env CHAT_ID` command that binds it again (ten at most, then a
 count), and a line with the number of snapshot files and how many of them no
 chat names and were last modified over an hour ago, the ones `quip env purge`
-deletes. The `mcp_credentials` check uses the snapshots of root chats that
-loaded, root chats being the ones that connect to MCP servers, and gives a
+deletes. The `mcp_credentials` check uses the root chat snapshots that
+loaded and gives a
 notice for each enabled MCP server whose bearer token variable they do not set,
 with the number of chats, the IDs of the first five and `/env refresh` as the
 fix. Both name snapshots and chats by ID, and servers and variables by the names
@@ -941,6 +956,27 @@ embeddings keep 36.9 GiB per instance resident instead of 58.4 GiB and allow
 receipt's state, size, date and method, the pins, the fallback and whether it
 applies, the stale fields, the last run, and `health`, the limits the last
 engine launch recorded in `applied.json` and whether it used this receipt.
+For a verified parallel llama.cpp worker, `health.worker` shows the number
+of sequences, cache format, layout, physical pool size and preset digest.
+The pool includes any shared safety margin. The chat limit stays in
+`health.context_tokens`. Growing the cache can change the preset without
+changing that limit. Sizing a worker at launch does not qualify it as a
+measured allocation.
+
+Ordinary Linux probe reports with device readings use schema 2. Each step's
+`linux_usage` summarizes the samples in CUDA order. A row gives the
+lowest free memory, the probe's initial and highest attributed usage in
+MiB, and the highest available die temperature in degrees Celsius. The
+step also records peak worker anonymous RSS in bytes and host swap
+counter changes in pages between the first and last readable counters.
+A missing sensor, single counter reading or counter reset leaves the
+affected field absent. These are sampled values. They can miss peaks between
+readings and do not establish that parallel requests fit. If the report
+would exceed 64 KiB, Quip drops older optional summaries first. Readers
+still accept schema 1. Older builds cannot display schema 2 reports.
+Receipts and both copies of the separate 1M trial report keep their
+existing format so a downgrade preserves eligibility for the measured window.
+
 On a host whose driver lists more than one GPU, `applied.json` also names
 the UUIDs of the GPUs the launch used, in CUDA order; a one-GPU host's
 record leaves the field out.
@@ -1042,12 +1078,12 @@ the conservative fallback applies, unless an earlier measurement stands in.
 Earlier measurements keep a change of GPUs from costing a probe. On a host
 whose driver lists more than one GPU, or for a receipt with a set token, a
 probe that applies a receipt records it in
-`capacity/<backend>-<model>.validations.json`, and the receipt it replaces
-too when that is not there yet: owner-only, at most 32 KiB, schema 1, at
-most 8 entries, most recently recorded first and one per profile, each with
-the host facts its profile digests and the GPUs it used. A host that lists
-one GPU writes nothing new. When an engine launch finds no receipt for its
-profile, or a stale one, the first of these applies:
+`capacity/<backend>-<model>.validations.json`. It also saves the receipt it
+replaces if that measurement is missing. The private history holds up to
+32 entries or 256 KiB, newest first. Each ordinary measurement records the
+host facts and GPU order for one profile. A single GPU with no set token
+needs no ordinary history. When a launch finds a missing or stale receipt,
+it considers ordinary measurements in this order.
 
 - **Exact.** An entry for the profile is written back as its receipt, with
   ` (restored from the measurement of 2026-12-09)` after the method, so
@@ -1075,13 +1111,25 @@ profile, or a stale one, the first of these applies:
 The launch records the stale receipt it carries over or floors from, so a
 later choice can restore it. The doctor, `quip status`, `quip update` and
 `quip settings set capacity.gpus` resolve the same way from the files and
-write nothing; the next launch writes. A file from a later schema is neither
-used nor rewritten, whatever its size or lists: the reader takes
-`schema_version` from a file of up to 1 MiB before the 32 KiB and record
-bounds apply, and leaves alone a larger file and one over 32 KiB whose
-version it cannot read, since this build writes neither. Any other file
-this build cannot read is replaced by the next record, and older builds
-never open the file.
+write nothing. The next launch writes.
+
+Schema 2 reserves separate entries for measured Linux plans. Each binds
+the profile and plan to the allocation, pools, concurrency, per-card
+memory samples and probe run. Only a lookup for that exact allocation can
+retrieve it. Ordinary restore, carry-over and floor selection ignore these
+rows. Recording a measurement does not activate a plan. Eviction removes
+the oldest unprotected measurement first. It keeps the current host's
+all-card defaults per weight tier, installed receipts and receipts used by
+the running generation, including companion models.
+
+The reader accepts schema 1 within its original limits of 8 ordinary entries
+and 32 KiB. The next write upgrades the file. It checks the version before
+applying the record limits and leaves future or conflicting versions alone,
+as well as files over 1 MiB and files over 32 KiB with an unreadable version.
+An ordinary measurement can replace a malformed current file. An explicit
+plan write reports an error if it cannot preserve the previous history.
+Older builds skip schema 2. After an interrupted inventory update, let a
+compatible build recover the pending transaction before downgrading.
 
 Capacity values in the settings file are pins, and a missing value is
 automatic:
@@ -1098,6 +1146,9 @@ automatic:
   Otherwise the planner reserves 16 GiB and 5% of unified memory, subtracts
   the resident footprint for every instance and accounts for concurrent
   context memory. SSD-backed embeddings have a smaller resident footprint.
+  A manual ceiling can exceed the automatic default. Until a matching
+  measurement is available, Quip also bounds that ceiling by the memory
+  estimate when it knows the Mac's memory size. The saved pin stays intact.
   One instance on a 96 GiB or larger Mac normally starts at 262,144 tokens.
   Unknown memory falls back to 131,072. Other workloads still affect live
   admission. Each alias uses the resolved window with at most one eighth
@@ -2783,6 +2834,14 @@ What a terminal chat shows:
   starts the installed client on the same saved chat. An unsaved local
   draft stays unsaved. The private handoff includes the cursor, attachment
   data and any borrowed queue ID. It sends no prompt, approval or command.
+  When the daemon has refused the old client, you can keep typing.
+  Press Enter after the chat reopens to send. If you type a new draft
+  during reopening, Up recalls the earlier unsent edit. It stays in
+  the chat's bounded input history across another update until recalled.
+  A prompt or agent message still waiting for a receipt can return as
+  editable text. Check delivery before sending it again. Quip keeps
+  each draft's attached files and refuses a different version of the
+  same path while the earlier draft still needs it.
   Remote sessions use the same SSH destination and exact chat ID, even if
   the first invocation asked for a new chat. SSH may require sign-in again.
   Anonymous and explicitly ephemeral sessions cannot resume after their owner
@@ -3876,9 +3935,10 @@ the same definition and files: a child that works in the root chat's folder
 has the same resources, and a worktree child is scanned in the folder of its
 checkout that matches the root chat's folder in the project, so an unchanged
 checkout has identical resources, while one the child added or changed does
-not start, also under `"always"`. Child agents get no MCP servers or
-extensions yet, so for now this decides only what a child chat's trust view
-shows and whether its folder counts as trusted for project skills.
+not start, also under `"always"`. Trust determines which project skills a
+child can use. Project MCP servers and extensions are available only to
+root chats. A child with full access can connect to [global MCP servers
+configured for each chat](#configured-mcp-servers).
 
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
@@ -4200,9 +4260,9 @@ other extensions are not delayed; a call to the busy extension waits for the
 command to finish. An extension enabled while a chat's turn runs is offered
 from that turn's next model request.
 
-Extension tools appear to the model as `ext__<extension>__<tool>`. Like MCP
-tools, they require full agent permissions and are not available to child
-agents. Each call is journaled before dispatch. A call that times out, crashes
+Extension tools appear to the model as `ext__<extension>__<tool>`. They
+require a root chat with full agent permissions. Each call is journaled
+before dispatch. A call that times out, crashes
 the process, or gets a malformed reply after dispatch is recorded as
 `outcome_unknown`, and the turn blocks for reconciliation instead of retrying.
 Disabling an extension refuses later calls, including calls to tools already
@@ -8121,7 +8181,16 @@ windows on the parent's model. A stopped engine defers sizing until the
 first request. A managed engine reports running and waiting requests for
 that model. When a shared pool is loaded, the report includes its usable
 token budget and how many full windows can fit at once. A chat that uses
-a smaller window can leave room for another request. The numbers can
+a smaller window can leave room for another request. On a shared worker,
+`parallel_children` reports the parent's effective window and the number of
+children that fit at each offered size. The worker reserves a slot and the
+whole selected window while the parent generates or compacts. It releases
+both during tools and waits. With 726,784 usable tokens and five slots, a
+parent using that whole budget can wait for five 128K children to generate
+together. A 256K parent can generate alongside three 128K children. To
+request 128K, pass `context="131072"` to `agent_spawn`. These are upper
+bounds for independent requests. Other work and agent limits can reduce
+them. Writers in the same shared checkout run one at a time. The numbers can
 change between listing and starting an agent. External providers report
 their own windows and omit local GPU counts.
 
@@ -9016,9 +9085,23 @@ compacts after a call, or the run has completed, paused or blocked, the saved
 message holds the preview's text, thinking and calls, and the preview draws
 none of them; it draws only its latest call, and only when the transcript
 window lacks that call. Calls are matched by their durable ID, which the
-preview carries once the generation ends. Oversized saved text shows a
-bounded preview and its blob reference. Full text remains stored for model
-replay and print output.
+preview carries once the generation ends.
+
+When the streamed reply exceeds the ordinary preview, **Show earlier
+output** or Ctrl-O requests a larger snapshot. The daemon retains up to
+1 MiB across the reply, thinking and tool arguments. This read only works
+for the active generation in the attached chat. It doesn't consume notices
+or advance the watch cursor. The terminal appends new output by byte offset
+and marks gaps. Reopen the preview to refresh it. Ctrl-T still controls
+thinking visibility. Ctrl-O keeps its usual tool behavior when you're
+reading history away from the stream.
+
+On a long saved user or assistant message, choose **Show saved text** or
+press Alt-O, select the item and press Enter. Quip reads up to 4 MiB of
+visible message text on demand. The display stops at 32,768 rows. Saved
+text stays intact. In either view, Esc closes the preview before it can
+interrupt the turn. In fullscreen you can also click the collapse control
+at the top, or at the bottom when the text exceeds the viewport.
 
 While a managed local model reads a prompt, the progress row can show
 `Reading prompt 25% · ETA 2:20 · 60,000 / 240,000 tokens`. The percentage
@@ -9181,7 +9264,7 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: on a link, where the terminal shows links, open its target with `open` on macOS or `xdg-open` elsewhere, as the only argument, without a shell; a failure flashes why for five seconds. A link is the one under the press, and a click on it opens nothing else. Otherwise show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. A click on a row of the startup listing expands or collapses it as Ctrl-O does. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
-| Mouse drag | Fullscreen only: select transcript or editor text and copy it, joined into its logical lines, when the button comes up, unless `[ui] copy_on_select` is `false` |
+| Mouse drag | In fullscreen, select transcript or editor text. The footer says “Release to copy to clipboard” while dragging. If `[ui] copy_on_select` is `false`, releasing keeps the selection and the hint shows your configured copy shortcut when available. |
 | Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it as a drag does. Keep the button down and drag to extend by words or lines |
 | Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or past a row's text to the end of that row, and close the completion menu |
 | Shift-click | Fullscreen only: extend the transcript selection from its anchor, in terminals that pass Shift-click on, such as iTerm2 and Terminal.app |
@@ -10603,8 +10686,9 @@ Warning: MCP servers need attention:
 Run /mcp to fix.
 ```
 
-Child chats and chats without full agent permissions connect nothing and get
-no warning. While the chat stays open, the terminal asks the daemon every 20
+Chats without full agent permissions connect nothing and get no warning.
+Children with full access can connect to global servers with
+`connection_scope = "chat"`. While the chat stays open, the terminal asks the daemon every 20
 seconds to keep its MCP sessions open, also with the manager closed. Opening
 the same chat again, as a tree change does, connects nothing new.
 
@@ -10950,8 +11034,9 @@ Use `tui.select.up`, `tui.select.down`, `tui.select.pageUp`,
 selectors. The chat picker uses `tui.input.tab` for scope. In `/model`,
 Tab switches to GPU Allocation where available. The confirmation key
 chooses the model and then applies the selected level. On the Context
-slider, bare Left and Right adjust the value, Home restores automatic
-sizing and End pins an available local 1M window. These keys take precedence over
+slider, bare Left and Right adjust the value. Home restores automatic
+sizing. End selects the largest local window when it exceeds the automatic
+size or a full window is available. These keys take precedence over
 selector navigation and confirmation while the slider has focus. A
 modified key such as Ctrl-End can still confirm a choice if bound to
 that action. Deleting a chat requires a literal Y.

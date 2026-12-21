@@ -144,6 +144,17 @@ pub(crate) enum Action {
     /// Reads the attached chat's inventory again, as after a `/settings`
     /// save, without a status. It arrives as [`Update::Resources`].
     ReadResources(SessionId),
+    InspectTurnPreview {
+        session_id: SessionId,
+        lease: RunLease,
+        stream_id: String,
+        reply: tokio::sync::oneshot::Sender<Option<TurnPreview>>,
+    },
+    InspectSaved {
+        session_id: SessionId,
+        node_id: NodeId,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
     InspectPrompt {
         session_id: SessionId,
         reply: tokio::sync::oneshot::Sender<Result<quip_types::PromptInspection, String>>,
@@ -1346,6 +1357,22 @@ async fn open_chat_reader(
     Ok(client)
 }
 
+/// Like a watch read, inspection must be bound even for saved sessions.
+async fn inspection_reader(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    binding: SideBinding,
+) -> Option<Client> {
+    let mut client = open_chat_reader(paths, session_id, binding).await.ok()?;
+    if binding == SideBinding::Saved
+        && !matches!(exchange(&mut client, ClientAction::BindSession { session_id }).await,
+            Ok(ServerResult::BoundSession {session, ephemeral: false}) if session.id == session_id)
+    {
+        return None;
+    }
+    Some(client)
+}
+
 /// How long the worker's connection waits for most replies. A reply that
 /// takes longer drops the connection, and with it an ephemeral chat that no
 /// running work holds. An anonymous owner cannot reconnect, so its normal
@@ -1945,7 +1972,93 @@ impl Worker {
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
         // The dispatcher includes every command's state machine. Keeping
         // it out of callers also bounds stack use on the minimum compiler.
-        Box::pin(self.dispatch(action)).await
+        match action {
+            Action::InspectSaved { .. } | Action::InspectTurnPreview { .. } => {
+                Box::pin(self.inspect(action)).await
+            }
+            _ => Box::pin(self.dispatch(action)).await,
+        }
+    }
+
+    // Inspection has no command receipt. Keep its read futures separate
+    // from dispatch, especially when an agent switch nests another bind.
+    async fn inspect(&mut self, action: Action) -> Result<(), TuiError> {
+        if let Action::InspectSaved {
+            session_id,
+            node_id,
+            mut reply,
+        } = action
+        {
+            if reply.is_closed()
+                || self.pending_attach.is_some()
+                || self.attached.as_ref().is_none_or(|s| s.id != session_id)
+            {
+                return Ok(());
+            }
+            if self.anonymous.is_some() {
+                // Preserve the unique owner socket. Cancel only between
+                // exchanges so a late chunk cannot become the next reply.
+                let text = tree::saved_text(session_id, node_id, &mut (&mut *self, &reply)).await;
+                let _ = reply.send(text);
+                return Ok(());
+            }
+            let binding = self.side_binding(session_id);
+            let paths = self.paths.clone();
+            tokio::spawn(async move {
+                let read = async move {
+                    let mut client = inspection_reader(&paths, session_id, binding).await?;
+                    tree::saved_text(session_id, node_id, &mut client).await
+                };
+                tokio::select! {
+                    _ = reply.closed() => {}
+                    text = read => { let _ = reply.send(text); }
+                }
+            });
+            return Ok(());
+        }
+        if let Action::InspectTurnPreview {
+            session_id,
+            lease,
+            stream_id,
+            mut reply,
+        } = action
+        {
+            if reply.is_closed()
+                || self.pending_attach.is_some()
+                || self.attached.as_ref().is_none_or(|s| s.id != session_id)
+                || self.run.as_ref().is_none_or(|run| run.lease() != lease)
+            {
+                return Ok(());
+            }
+            let inspect = ClientAction::InspectTurnPreview { lease, stream_id };
+            // An anonymous chat has exactly one owner socket. It cannot
+            // rebind, or cancel an exchange once a request was written.
+            if self.anonymous.is_some() {
+                if let Ok(ServerResult::TurnPreview(view)) = self.ask(inspect).await {
+                    let _ = reply.send(view);
+                }
+                return Ok(());
+            }
+            // A larger reply should never delay a steer, pause or the
+            // watch cursor. Closing the view cancels only this reader.
+            let binding = self.side_binding(session_id);
+            let paths = self.paths.clone();
+            tokio::spawn(async move {
+                let read = async {
+                    let mut client = inspection_reader(&paths, session_id, binding).await?;
+                    match exchange(&mut client, inspect).await {
+                        Ok(ServerResult::TurnPreview(view)) => view,
+                        _ => None,
+                    }
+                };
+                tokio::select! {
+                    _ = reply.closed() => {}
+                    view = read => { let _ = reply.send(view); }
+                }
+            });
+            return Ok(());
+        }
+        unreachable!("only inspection actions reach this reader")
     }
 
     async fn dispatch(&mut self, action: Action) -> Result<(), TuiError> {
@@ -2435,6 +2548,8 @@ impl Worker {
             | Action::McpCommand { .. }
             | Action::McpReconnect(_)
             | Action::McpReloaded(_)
+            | Action::InspectTurnPreview { .. }
+            | Action::InspectSaved { .. }
             | Action::InspectPrompt { .. }
             | Action::ReadResources(_)
             | Action::Reload(_)
@@ -2755,7 +2870,7 @@ impl Worker {
                     )
                     .await;
                 } else if let Err(error) =
-                    self.agent_activity(session, action, &draft, ceiling).await
+                    Box::pin(self.agent_activity(session, action, &draft, ceiling)).await
                 {
                     // Once a bind is retrying or the destination is already
                     // shown, use the normal attach error path. Restoring the

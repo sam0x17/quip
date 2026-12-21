@@ -344,62 +344,200 @@ impl Worker {
         &mut self,
         blocks: Vec<ContentBlock>,
     ) -> Result<Option<String>, TuiError> {
-        let mut draft = String::new();
-        let too_large = || TuiError::Message("selected message exceeds the text limit".into());
-        for block in blocks {
-            match block {
-                ContentBlock::Text { text, .. } => {
-                    if draft.len().saturating_add(text.len()) > MAX_STORED_TEXT_BYTES {
-                        return Err(too_large());
-                    }
-                    draft.push_str(&text);
+        visible_text(blocks, self).await
+    }
+}
+
+/// A tree read uses the current worker. A cancellable inspection of a
+/// saved chat gets its own client and cannot delay the worker's commands.
+pub(super) trait Reader {
+    async fn read(&mut self, request: ClientAction) -> Result<ServerResult, TuiError>;
+}
+
+impl Reader for Worker {
+    async fn read(&mut self, request: ClientAction) -> Result<ServerResult, TuiError> {
+        self.ask(request).await
+    }
+}
+
+impl Reader for Client {
+    async fn read(&mut self, request: ClientAction) -> Result<ServerResult, TuiError> {
+        exchange(self, request).await
+    }
+}
+
+impl Reader for (&mut Worker, &tokio::sync::oneshot::Sender<Option<String>>) {
+    async fn read(&mut self, request: ClientAction) -> Result<ServerResult, TuiError> {
+        if self.1.is_closed() {
+            return Err(TuiError::Message("Inspection closed".into()));
+        }
+        self.0.ask(request).await
+    }
+}
+
+/// Resolve only the visible text of the named immutable message. Thinking,
+/// tool calls, files, skills and other attachments stay out of this read.
+pub(super) async fn saved_text(
+    session_id: SessionId,
+    node_id: NodeId,
+    reader: &mut impl Reader,
+) -> Option<String> {
+    let ServerResult::SessionNode(node) = reader
+        .read(ClientAction::GetSessionNode {
+            session_id,
+            node_id,
+        })
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    if node.id != node_id || node.session_id != session_id {
+        return None;
+    }
+    let NodePayload::Message(message) = node.payload else {
+        return None;
+    };
+    if !matches!(message.role, Role::Assistant | Role::User) {
+        return None;
+    }
+    visible_text(message.content, reader).await.ok().flatten()
+}
+
+async fn visible_text(
+    blocks: Vec<ContentBlock>,
+    reader: &mut impl Reader,
+) -> Result<Option<String>, TuiError> {
+    let mut draft = String::new();
+    let too_large = || TuiError::Message("selected message exceeds the text limit".into());
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text, .. } => {
+                if draft.len().saturating_add(text.len()) > MAX_STORED_TEXT_BYTES {
+                    return Err(too_large());
                 }
-                ContentBlock::TextBlob {
-                    source,
-                    kind: TextBlobKind::Text,
-                    ..
-                } => {
-                    let cap = MAX_STORED_TEXT_BYTES.saturating_sub(draft.len()) as u64;
-                    if source.byte_length > cap {
-                        return Err(too_large());
-                    }
-                    let mut bytes = Vec::with_capacity(source.byte_length as usize);
-                    while (bytes.len() as u64) < source.byte_length {
-                        let offset = bytes.len() as u64;
-                        let length = (source.byte_length - offset)
-                            .min(u64::from(MAX_BLOB_CHUNK_BYTES))
-                            as u32;
-                        let ServerResult::BlobChunk {
-                            reference,
-                            offset: actual_offset,
-                            bytes: chunk,
-                        } = self
-                            .ask(ClientAction::ReadBlob {
-                                reference: source.clone(),
-                                offset,
-                                length,
-                            })
-                            .await?
-                        else {
-                            return Err(TuiError::Message("unexpected draft blob response".into()));
-                        };
-                        if reference != source
-                            || actual_offset != offset
-                            || chunk.len() != length as usize
-                        {
-                            return Err(TuiError::Message(
-                                "draft blob did not match the selected message".into(),
-                            ));
-                        }
-                        bytes.extend(chunk);
-                    }
-                    let text = std::str::from_utf8(&bytes)
-                        .map_err(|_| TuiError::Message("selected message is not UTF-8".into()))?;
-                    draft.push_str(text);
+                draft.push_str(&text);
+            }
+            ContentBlock::TextBlob {
+                source,
+                kind: TextBlobKind::Text,
+                ..
+            } => {
+                let cap = MAX_STORED_TEXT_BYTES.saturating_sub(draft.len()) as u64;
+                if source.byte_length > cap {
+                    return Err(too_large());
                 }
-                _ => {}
+                let mut bytes = Vec::with_capacity(source.byte_length as usize);
+                while (bytes.len() as u64) < source.byte_length {
+                    let offset = bytes.len() as u64;
+                    let length =
+                        (source.byte_length - offset).min(u64::from(MAX_BLOB_CHUNK_BYTES)) as u32;
+                    let ServerResult::BlobChunk {
+                        reference,
+                        offset: actual_offset,
+                        bytes: chunk,
+                    } = reader
+                        .read(ClientAction::ReadBlob {
+                            reference: source.clone(),
+                            offset,
+                            length,
+                        })
+                        .await?
+                    else {
+                        return Err(TuiError::Message("unexpected draft blob response".into()));
+                    };
+                    if reference != source
+                        || actual_offset != offset
+                        || chunk.len() != length as usize
+                    {
+                        return Err(TuiError::Message(
+                            "draft blob did not match the selected message".into(),
+                        ));
+                    }
+                    bytes.extend(chunk);
+                }
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| TuiError::Message("selected message is not UTF-8".into()))?;
+                draft.push_str(text);
+            }
+            _ => {}
+        }
+    }
+    Ok((!draft.is_empty()).then_some(draft))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Replies {
+        node: ConversationNode,
+        session_id: SessionId,
+        offset: u64,
+    }
+
+    impl Reader for Replies {
+        async fn read(&mut self, request: ClientAction) -> Result<ServerResult, TuiError> {
+            match request {
+                ClientAction::GetSessionNode { .. } => {
+                    Ok(ServerResult::SessionNode(Box::new(self.node.clone())))
+                }
+                ClientAction::ReadBlob { reference, .. } => {
+                    assert_eq!(self.session_id, self.node.session_id);
+                    assert_eq!(reference.sha256, "a".repeat(64));
+                    Ok(ServerResult::BlobChunk {
+                        reference,
+                        offset: self.offset,
+                        bytes: b"abcd".to_vec(),
+                    })
+                }
+                _ => panic!("unexpected request"),
             }
         }
-        Ok((!draft.is_empty()).then_some(draft))
+    }
+
+    #[tokio::test]
+    async fn saved_inspection_reads_only_visible_blobs_and_rejects_stale_or_mismatched_replies() {
+        let session_id = SessionId::new();
+        let node_id = NodeId::new();
+        let mut msg = Message::text(Role::Assistant, "");
+        let blob = |name: &str, kind| ContentBlock::TextBlob {
+            source: BlobRef {
+                sha256: name.repeat(64),
+                byte_length: 4,
+                media_type: "text/plain".into(),
+            },
+            preview: "a".into(),
+            kind,
+            item: None,
+            seal: None,
+        };
+        msg.content = vec![
+            blob("b", TextBlobKind::Thinking),
+            ContentBlock::text("first "),
+            blob("a", TextBlobKind::Text),
+        ];
+        let node = ConversationNode {
+            id: node_id,
+            session_id,
+            branch_id: BranchId::new(),
+            parent: None,
+            created_at: 1,
+            step_ms: None,
+            payload: NodePayload::Message(msg),
+        };
+        for (id, offset, expected) in [
+            (session_id, 0, Some("first abcd")),
+            (session_id, 1, None),
+            (SessionId::new(), 0, None),
+        ] {
+            let mut replies = Replies {
+                node: node.clone(),
+                session_id: id,
+                offset,
+            };
+            let result = saved_text(id, node_id, &mut replies).await;
+            assert_eq!(result.as_deref(), expected);
+        }
     }
 }

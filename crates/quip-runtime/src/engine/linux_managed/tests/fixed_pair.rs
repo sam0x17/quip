@@ -112,6 +112,15 @@ async fn replacement_rechecks_the_pair_and_preserves_the_ordinary_measurement() 
             config.launched.as_ref().unwrap().receipt_digest,
             Some(single.digest())
         );
+        let active = config.launched.as_ref().unwrap();
+        assert_eq!(active.worker.is_some(), paired);
+        if let Some(worker) = &active.worker {
+            assert_eq!(worker.sequences, 2);
+            assert_eq!(worker.layout, Layout::Fixed);
+            assert_eq!(worker.pool_tokens, active.context_tokens * 2);
+            assert!(worker.allocation_digest.is_none());
+        }
+        assert!(active.models.iter().all(|other| other.worker.is_none()));
         if generation == 3 {
             let next = plan.replacing(PRIMARY, Some(OTHER)).unwrap().unwrap();
             assert!(next.reviewed_pair.is_none());
@@ -1136,6 +1145,7 @@ async fn early_parallel_exit_retries_once_on_the_same_cards_and_context() {
         .await
         .unwrap();
     assert_eq!(attempts, [5, 1]);
+    assert!(config.launched.as_ref().unwrap().worker.is_none());
     let devices = engine.launched_on.as_mut().unwrap();
     assert_eq!(devices.used.len(), 2);
     assert!(devices.retry_at().is_none());

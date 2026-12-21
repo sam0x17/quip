@@ -116,6 +116,38 @@ async fn mixed_drop_fits_pending_images_after_text_and_restored_files_in_drop_or
 }
 
 #[test]
+fn displaced_and_pending_files_share_the_chat_budget_until_released() {
+    let id = SessionId::new();
+    let mut registry = Attachments::default();
+    let mut editor = Editor::new();
+    let files = nearly_full(0);
+    registry.restore(id, files.clone());
+    registry.submitted = Some((id, files));
+    editor.remember_unsent(id, "first second", None);
+    editor.set_text("other").unwrap();
+    let draft = registry.draft(id, &editor);
+    assert_eq!(draft.files.len(), 2);
+    assert_eq!(draft.remaining, 0);
+    let changed = Attachment::text("first".into(), "different".into());
+    registry.submitted = None;
+    assert_eq!(registry.draft(id, &editor).remaining, 0);
+    assert!(
+        registry
+            .stage(id, vec![stored("third", 1)], &editor)
+            .is_err()
+    );
+    editor.history_previous();
+    editor.history_next();
+    registry.submitted = Some((id, nearly_full(0)));
+    assert!(registry.stage(id, vec![changed], &editor).is_err());
+    registry.submitted = None;
+    registry
+        .stage(id, vec![stored("third", 1)], &editor)
+        .unwrap();
+    assert!(registry.selected(id, "first second").is_empty());
+}
+
+#[test]
 fn clipboard_respects_other_chats_and_only_reclaims_a_fully_replaced_label() {
     let id = SessionId::new();
     let mut registry = Attachments::default();
@@ -173,12 +205,145 @@ fn exact_fit_repeated_path_consumes_room_once_and_never_replaces_a_snapshot() {
     editor.insert(&labels).unwrap();
     assert_eq!(registry.draft(id, &editor).remaining, 0);
     let (_, again) = capture(vec![large.clone()], registry.draft(id, &editor)).unwrap();
-    assert!(again.is_empty());
+    assert_eq!(again.len(), 1);
+    registry.stage(id, again, &editor).unwrap();
+    assert_eq!(registry.selected(id, editor.text()).len(), 4);
     fs::write(&large, little).unwrap();
     assert!(
         matches!(capture(vec![large],registry.draft(id,&editor)),Err(e) if e.contains("earlier version"))
     );
     assert_eq!(registry.selected(id, editor.text()).len(), 4);
+}
+
+#[tokio::test]
+async fn failed_drop_cannot_select_an_older_drafts_file_by_path() {
+    use crate::app::{Action, tests::attached};
+    use quip_types::QueuedInputKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("note.txt");
+    let label = path.to_str().unwrap().to_owned();
+    fs::write(&path, "old").unwrap();
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let paste = || Paste::Drop {
+        text: label.clone(),
+        paths: vec![path.clone()],
+    };
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    assert_eq!(read.dropped_text.as_ref(), Some(&label));
+    assert!(app.finish_paste(id, read.future.await.unwrap()));
+    app.editor.remember_unsent(id, &label, None);
+    app.editor.set_text("next ").unwrap();
+    fs::write(&path, "new").unwrap();
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    assert!(matches!(read.future.await, Err(e) if e.contains("earlier version")));
+    assert!(read.dropped_text.is_none());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    assert!(!app.submit(&tx, QueuedInputKind::Steering));
+    assert!(matches!(
+        rx.try_recv(), Ok(Action::Submit { text, attachments, .. })
+            if text == "next " && attachments.is_empty()
+    ));
+}
+
+#[tokio::test]
+async fn failed_drop_cannot_restore_an_erased_attachment_by_path() {
+    use crate::app::tests::attached;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("note.txt");
+    let label = path.to_str().unwrap().to_owned();
+    let paste = || Paste::Drop {
+        text: label.clone(),
+        paths: vec![path.clone()],
+    };
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    fs::write(&path, "original contents").unwrap();
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    assert!(app.finish_paste(id, read.future.await.unwrap()));
+    let old = app.attachments.selected(id, &label);
+    assert_eq!(old.len(), 1);
+    app.editor.set_text("next ").unwrap();
+    assert!(app.attachments.draft(id, &app.editor).files.is_empty());
+
+    // The file disappeared between the drop and the asynchronous read.
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    fs::remove_file(&path).unwrap();
+    assert!(read.future.await.is_err());
+    assert!(read.dropped_text.is_none());
+    assert!(app.attachments.selected(id, app.editor.text()).is_empty());
+
+    // The erased snapshot must not block a later successful read.
+    fs::write(&path, "replacement contents").unwrap();
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    assert!(app.finish_paste(id, read.future.await.unwrap()));
+    let current = app.attachments.selected(id, app.editor.text());
+    assert_eq!(current.len(), 1);
+    assert!(current != old);
+}
+
+#[test]
+fn failed_drop_text_cannot_complete_a_partly_erased_attachment() {
+    let mut app = crate::app::tests::attached();
+    let id = app.session.as_ref().unwrap().id;
+    let label = "/data/tmp/note.txt";
+    app.attachments.drafts.insert(id, vec![stored(label, 8)]);
+    app.editor.set_text("next /data").unwrap();
+    app.restore_drop_text(id, "/tmp/note.txt");
+    assert_eq!(app.editor.text(), "next /data");
+    app.restore_drop_text(id, "/tmp/other.txt");
+    assert_eq!(app.editor.text(), "next /data/tmp/other.txt");
+    app.editor.set_text("next /data/tmp/note.txt").unwrap();
+    app.restore_drop_text(id, " /another.txt");
+    assert_eq!(app.editor.text(), "next /data/tmp/note.txt /another.txt");
+}
+
+#[test]
+fn failed_drop_checks_pending_snapshots_only_in_this_chat() {
+    let mut app = crate::app::tests::attached();
+    let id = app.session.as_ref().unwrap().id;
+    let label = "/data/tmp/note.txt";
+    app.editor.set_text("next /data").unwrap();
+    assert!(!app.attachments.drafts.contains_key(&id));
+    app.attachments.submitted = Some((id, vec![stored(label, 8)]));
+    app.restore_drop_text(id, "/tmp/note.txt");
+    assert_eq!(app.editor.text(), "next /data");
+    app.attachments.submitted = Some((SessionId::new(), vec![stored(label, 8)]));
+    app.restore_drop_text(id, "/tmp/note.txt");
+    assert_eq!(app.editor.text(), "next /data/tmp/note.txt");
+}
+
+#[tokio::test]
+async fn a_repeat_drop_keeps_the_file_when_an_acceptance_overtakes_the_read() {
+    use crate::app::{Action, Update, tests::attached};
+    use quip_types::QueuedInputKind;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("note.txt");
+    let label = path.to_str().unwrap().to_owned();
+    fs::write(&path, "contents").unwrap();
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let paste = || Paste::Drop {
+        text: label.clone(),
+        paths: vec![path.clone()],
+    };
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    assert!(app.finish_paste(id, read.future.await.unwrap()));
+    assert!(!app.submit(&tx, QueuedInputKind::Steering));
+    let Ok(Action::Submit { attachments, .. }) = rx.try_recv() else {
+        panic!()
+    };
+    assert_eq!(attachments.len(), 1);
+    app.editor.insert("next ").unwrap();
+    let read = Read::start(id, paste(), None, &app.editor, &mut app.attachments);
+    app.update(Update::Accepted);
+    assert!(app.attachments.selected(id, &label).is_empty());
+    assert!(app.finish_paste(id, read.future.await.unwrap()));
+    assert!(app.attachments.selected(id, app.editor.text()) == attachments);
 }
 
 #[tokio::test]

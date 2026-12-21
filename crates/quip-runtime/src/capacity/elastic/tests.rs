@@ -627,6 +627,71 @@ fn linux_layout_unqualified_splits_are_forecasts_only_and_rank_by_useful_concurr
 }
 
 #[test]
+fn a_single_card_q8_layout_requires_measured_overlap_at_its_own_capacity() {
+    let host = profile("llama.cpp");
+    let mut spec = plan(4, Memory::SsdPle);
+    let mut memory = gpu_memory(4);
+    let MemoryBudget::Gpu(card) = &mut memory else {
+        unreachable!()
+    };
+    card.kv_cache = KvCache::Q8;
+    card.kv_per_token = 17_696;
+    spec.copies[0].kv_cache = KvCache::Q8;
+    let mut data = measurements(&host, &spec);
+    data.validated_window = evaluate(&spec, &memory).unwrap().largest_routable;
+    data.validated_plan = Some(spec.validation_digest(&host, &memory));
+    data.full_context = None;
+    let check = |data: &Measurements, eligible| {
+        let candidates = [Candidate::new(&host, spec.clone(), &memory, data).unwrap()];
+        let selected = select(&host, &candidates, &Default::default(), None);
+        assert_eq!(selected.recommended.is_some(), eligible);
+        assert_eq!(selected.would_suggest.is_none(), eligible);
+    };
+    check(&data, true);
+    data.basis = Basis::Derived;
+    check(&data, false);
+    data.basis = Basis::Measured;
+    let three = data.aggregate.remove(&3).unwrap();
+    check(&data, false);
+    data.aggregate.insert(3, f64::NAN);
+    check(&data, false);
+    data.aggregate.insert(3, 119.);
+    check(&data, true);
+    data.aggregate.insert(3, three);
+    data.validated_window -= 1;
+    check(&data, false);
+    data.validated_window += 1;
+    data.validated_plan = Some(plan(4, Memory::SsdPle).validation_digest(&host, &gpu_memory(4)));
+    check(&data, false);
+}
+
+#[test]
+fn a_dedicated_q8_window_still_uses_its_measured_full_context_check() {
+    let host = profile("llama.cpp");
+    let mut spec = plan(1, Memory::SsdPle);
+    spec.copies[0].kv_cache = KvCache::Q8;
+    let mut memory = gpu_memory(1);
+    let MemoryBudget::Gpu(card) = &mut memory else {
+        unreachable!()
+    };
+    card.available = 48 * 1024 * MIB;
+    card.kv_cache = KvCache::Q8;
+    card.kv_per_token = 17_696;
+    let digest = spec.validation_digest(&host, &memory);
+    let mut data = measurements(&host, &spec);
+    data.validated_plan = Some(digest.clone());
+    data.full_context.as_mut().unwrap().validation_digest = digest;
+    data.aggregate.clear();
+    for basis in [Basis::Derived, Basis::Measured] {
+        data.basis = basis;
+        let candidates = [Candidate::new(&host, spec.clone(), &memory, &data).unwrap()];
+        let selected = select(&host, &candidates, &Default::default(), None);
+        assert_eq!(selected.recommended.is_some(), basis == Basis::Measured);
+        assert_eq!(selected.full_context.is_some(), basis == Basis::Measured);
+    }
+}
+
+#[test]
 fn linux_layout_limits_the_split_to_its_weakest_member_and_binds_device_order() {
     let host = profile("llama.cpp");
     let (mut spec, budget) = split_projection(4, Layout::Shared, false, KvCache::F16);

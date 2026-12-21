@@ -748,7 +748,8 @@ async fn finish(
     case: Demand,
 ) {
     // Reloading the ordinary router records its new activation time.
-    // Everything else, including the measured configuration, must agree.
+    // Growing a shared cache also changes the exact preset, independently
+    // of the unchanged per-chat measurement.
     let mut restored = crate::capacity::read_applied(&paths.state)
         .unwrap()
         .unwrap();
@@ -759,6 +760,18 @@ async fn finish(
         assert_eq!(restored.model, expected.model);
     } else {
         restored.applied_at_ms = expected.applied_at_ms;
+        if case == Demand::Growth {
+            let old = expected.worker.as_ref().unwrap();
+            let new = restored.worker.as_mut().unwrap();
+            assert_eq!(old.layout, Layout::Shared);
+            assert_eq!(old.sequences, 5);
+            assert!(old.pool_tokens > expected.context_tokens);
+            assert!(old.allocation_digest.is_none());
+            assert!(new.pool_tokens > old.pool_tokens);
+            assert_ne!(new.preset_digest, old.preset_digest);
+            new.pool_tokens = old.pool_tokens;
+            new.preset_digest.clone_from(&old.preset_digest);
+        }
         assert_eq!(restored, expected);
     }
     controller

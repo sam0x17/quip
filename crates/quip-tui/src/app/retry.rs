@@ -252,7 +252,7 @@ impl App {
                 NodePayload::InterruptedAssistant { run_id, .. } if run_id == run
             )
         }) {
-            self.preview = None;
+            self.clear_stream();
         }
     }
 

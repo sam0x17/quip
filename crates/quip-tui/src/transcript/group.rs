@@ -478,7 +478,7 @@ impl Entry {
             self.sections.iter().any(|section| match section.kind {
                 Kind::Tool(_) => false,
                 Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                Kind::Skill(_) | Kind::GoalReport => true,
+                Kind::Skill(_) | Kind::GoalReport | Kind::Saved => true,
                 Kind::Markdown | Kind::Plain => {
                     !(section.title.is_empty() && section.body.trim().is_empty())
                 }
@@ -502,7 +502,7 @@ impl Entry {
     /// Whether the message holds text a reader sees whatever thinking does.
     fn has_text(&self) -> bool {
         self.sections.iter().any(|section| match section.kind {
-            Kind::Skill(_) | Kind::GoalReport => true,
+            Kind::Skill(_) | Kind::GoalReport | Kind::Saved => true,
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }

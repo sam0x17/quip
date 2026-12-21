@@ -47,6 +47,9 @@ const INSTRUCTION: &str = "On the first line, write the codes of markers A, B, C
                            upward, one per line. Answer in text; do not call a tool.";
 const FULL_INSTRUCTION: &str = "Write the codes of markers A, B, C and D in that order, \
     separated by single spaces. Stop after the fourth code. Answer in text without calling a tool.";
+const OVERLAP_INSTRUCTION: &str = "Count from 1 to 180, one number per line. Only after 180, \
+    write the codes of markers A, B, C and D in that order, separated by single spaces. \
+    Then continue counting from 181. Answer in text without calling a tool.";
 
 /// The ordinary benchmark counts until the output limit. The full-window
 /// trial reserves production's output budget and asks for a natural stop.
@@ -54,6 +57,8 @@ const FULL_INSTRUCTION: &str = "Write the codes of markers A, B, C and D in that
 pub enum RecallMode {
     Benchmark,
     FullContext,
+    /// Delay recall until deep in the simultaneous generation.
+    Overlap,
 }
 
 /// Common words, mixed so the filler exercises attention on varied
@@ -344,6 +349,10 @@ impl RecallPrompt {
         self.mode == RecallMode::FullContext
     }
 
+    pub(super) fn overlap(&self) -> bool {
+        self.mode == RecallMode::Overlap
+    }
+
     /// A copy of the request, to send.
     pub fn request(&self) -> CompletionRequest {
         self.request.clone()
@@ -383,6 +392,16 @@ impl RecallPrompt {
     /// Whether the first four codes in `response` are this prompt's markers
     /// in order.
     pub fn recalled(&self, response: &str) -> bool {
+        if self.overlap() {
+            // Do not credit a marker dump at the start of the answer.
+            // Allow labels and punctuation, as in the ordinary recall test.
+            let Some(index) = response.find(&self.markers.0[0]) else {
+                return false;
+            };
+            if response[..index].split_whitespace().count() < 180 {
+                return false;
+            }
+        }
         self.markers.recalled(response)
     }
 }
@@ -456,6 +475,7 @@ impl Composed {
         let (instruction, output) = match mode {
             RecallMode::Benchmark => (INSTRUCTION, RECALL_OUTPUT_TOKENS),
             RecallMode::FullContext => (FULL_INSTRUCTION, quip_types::FULL_CONTEXT_OUTPUT),
+            RecallMode::Overlap => (OVERLAP_INSTRUCTION, super::overlap::OUTPUT as u32),
         };
         content.push(UserContent::Text(instruction.into()));
         let mut messages = Vec::with_capacity(2);
@@ -477,7 +497,7 @@ impl Composed {
                 }),
                 max_output_tokens: Some(output),
                 id_slot: None,
-                ignore_eos: mode == RecallMode::Benchmark
+                ignore_eos: mode != RecallMode::FullContext
                     && provider.profile().protocol == ProviderProtocol::LlamaCpp,
             },
             filler_chars: filler.len(),

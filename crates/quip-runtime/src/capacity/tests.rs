@@ -751,7 +751,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
         "measured on 2026-12-09; configured 1,048,576"
     );
 
-    // A lower fallback applies only to automatic targets without a match.
+    // Without a measurement, a lower fallback can also bound a manual pin.
     let conservative = CapacityTarget {
         fallback: 262_144,
         ..automatic.clone()
@@ -776,11 +776,12 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
         automatic: false,
         ..automatic
     };
-    assert_eq!(
-        pinned.resolve_lookup(ReceiptLookup::Missing).limit,
-        1_048_576
-    );
-    assert!(!pinned.resolve_lookup(ReceiptLookup::Missing).conservative());
+    let limited = pinned.resolve_lookup(ReceiptLookup::Missing);
+    assert_eq!(limited.limit, 262_144);
+    assert_eq!(limited.configured, 1_048_576);
+    assert!(!limited.conservative());
+    assert!(limited.reason().contains("limited by estimated memory"));
+    assert_eq!(pinned.resolve(&state).limit, 622_592);
 
     // Automatic llama.cpp requests the model limit, and without a receipt
     // estimates a window from the installed model and VRAM. Each launch stages
@@ -1132,12 +1133,27 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
             );
         }
     }
-    // A context pin is its own fallback on every Mac.
+    // Pins bypass the ordinary 256K default within estimated headroom.
     let mut pinned = automatic.clone();
     pinned.context_tokens = Some(524_288);
     let target = CapacityTarget::omlx_with_maximum(&pinned, 1, &mac(Some(128))).unwrap();
     assert_eq!((target.configured, target.fallback), (524_288, 524_288));
     assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 524_288);
+
+    pinned.context_tokens = Some(786_432);
+    let target = CapacityTarget::omlx_with_maximum(&pinned, 1, &mac(Some(96))).unwrap();
+    let fallback = target.resolve_lookup(ReceiptLookup::Missing);
+    assert!((262_145..524_288).contains(&fallback.limit));
+    assert_eq!(fallback.configured, 786_432);
+    assert!(fallback.reason().contains("estimated memory"));
+    assert!(fallback.raise_hint().contains("measurement"));
+    assert_eq!(
+        target.resolve_lookup(matched(&target, 557_056)).limit,
+        557_056
+    );
+    pinned.qwen4_ple_ssd_offload = true;
+    let ssd = CapacityTarget::omlx_with_maximum(&pinned, 1, &mac(Some(96))).unwrap();
+    assert!(ssd.resolve_lookup(ReceiptLookup::Missing).limit > fallback.limit);
 
     // Two resident copies need more memory than two SSD-backed copies.
     let mut pair = automatic.clone();

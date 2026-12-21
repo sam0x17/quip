@@ -83,6 +83,35 @@ fn a_click_in_the_editor_moves_its_cursor_over_wraps_wide_characters_and_padding
 }
 
 #[test]
+fn a_draft_drag_shows_a_short_copy_hint_until_release_or_focus_loss() {
+    let (mut app, mut terminal) = chat("alpha beta gamma", 20, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    let (column, row) = cell(&terminal, "beta");
+    let original = screen(&terminal)[18].clone();
+    let drag = |app: &mut App, terminal: &mut Terminal<TestBackend>, x| {
+        app.event(mouse(DOWN, x, row), &tx);
+        app.event(mouse(DRAG, x + 4, row), &tx);
+        redraw(app, terminal);
+        assert_eq!(screen(terminal)[18].trim_end(), "Release to copy");
+        assert_eq!(cell(terminal, "beta"), (column, row));
+    };
+    drag(&mut app, &mut terminal, column);
+    assert!(rx.try_recv().is_err());
+    app.event(mouse(UP, column + 4, row), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "beta"));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(screen(&terminal)[18], original);
+    assert_eq!(app.editor.selected_text(), Some("beta"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    drag(&mut app, &mut terminal, 0);
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, true));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(screen(&terminal)[18], original);
+    app.event(mouse(UP, 4, row), &tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn with_copy_on_select_off_an_editor_selection_is_copied_by_ctrl_x_and_kept() {
     let (mut app, terminal) = chat("one two/three four", 60, 0);
     app.preferences.ui.copy_on_select = false;

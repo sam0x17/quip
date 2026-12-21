@@ -18,6 +18,7 @@ fn applied(receipt: Option<String>, context_tokens: u64) -> AppliedCapacity {
         backend: "llama.cpp".into(),
         model: "qwen4-abliterated".into(),
         receipt_digest: receipt,
+        worker: None,
         context_tokens,
         instances: 1,
         automatic: true,
@@ -395,6 +396,7 @@ fn a_second_model_keeps_only_its_own_receipt_history() {
         applied(Some(digest('a')), 589_824).serving(vec![crate::capacity::AppliedModel {
             model: model.into(),
             receipt_digest: Some(digest('b')),
+            worker: None,
             context_tokens: limits.limit,
             instances: 1,
             automatic: true,

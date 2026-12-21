@@ -5052,6 +5052,7 @@ mod tests {
                     backend: "omlx".into(),
                     model: "qwen4-abliterated".into(),
                     receipt_digest: None,
+                    worker: None,
                     context_tokens: FULL_CONTEXT_TOKENS,
                     instances: 1,
                     automatic: true,

@@ -46,6 +46,8 @@ pub struct Measurements {
     /// The allocation digest from the measured run. For variable Mac
     /// rows this requires recall at the long window, a mixed batch and
     /// complete memory readings through the burst and sequential checks.
+    /// A Q8 cache requires recall at depth on the exact allocation,
+    /// with overlapping requests when the layout admits multiple streams.
     pub validated_plan: Option<String>,
     pub validated_window: u64,
     /// A load or a short recall probe alone cannot authorize 1M.
@@ -80,6 +82,29 @@ fn positive(rate: f64) -> bool {
     rate.is_finite() && rate > 0.
 }
 
+impl Measurements {
+    fn decode_at(&self, count: u8) -> Option<f64> {
+        if count <= 1 {
+            Some(self.single_decode)
+        } else {
+            self.aggregate.get(&count).copied()
+        }
+        .filter(|rate| positive(*rate))
+    }
+
+    /// Slow results still describe the measured allocation. Eligibility
+    /// for additional root windows is a separate throughput decision.
+    pub(in crate::capacity) fn complete_gpu_sample(&self, slots: u32) -> bool {
+        self.basis == Basis::Measured
+            && !self.static_rows
+            && positive(self.prefill)
+            && positive(self.baseline_decode)
+            && self.baseline_window != 0
+            && u8::try_from(slots)
+                .is_ok_and(|n| n > 0 && (1..=n).all(|count| self.decode_at(count).is_some()))
+    }
+}
+
 impl Candidate {
     pub fn new(
         profile: &CapacityProfile,
@@ -100,14 +125,7 @@ impl Candidate {
         }
         let evaluation = evaluate(&plan, memory)?;
         let n = evaluation.agent_sequences;
-        let aggregate = |count: u8| {
-            if count <= 1 {
-                Some(data.single_decode)
-            } else {
-                data.aggregate.get(&count).copied()
-            }
-            .filter(|rate| positive(*rate))
-        };
+        let aggregate = |count| data.decode_at(count);
         let two = aggregate(n.min(2));
         let four = aggregate(n.min(4));
         let validation_digest = plan.allocation_digest(profile, memory, Some(&evaluation));
@@ -211,6 +229,14 @@ impl Candidate {
                     .is_some_and(|(full, half)| full >= half)
             })
         });
+        // Derived rates from a different cache layout cannot establish
+        // that Q8 preserved the overlapping prompts on this allocation.
+        // A slow measurement is still evidence. The separate throughput
+        // check above decides whether to admit additional root windows.
+        let cache_checked = plan.copies.iter().all(|copy| copy.kv_cache != KvCache::Q8)
+            || (data.basis == Basis::Measured
+                && u8::try_from(rows)
+                    .is_ok_and(|n| (1..=n).all(|count| aggregate(count).is_some())));
         Ok(Self {
             root_rates: if data.basis == Basis::Measured && measured {
                 (1..=roots)
@@ -226,7 +252,7 @@ impl Candidate {
             plan,
             evaluation,
             profile: profile.digest(),
-            validation,
+            validation: validation && cache_checked,
             static_rows: data.static_rows,
             concurrent,
             score: if score.is_finite() { score } else { 0. },
@@ -332,6 +358,10 @@ impl Candidate {
 
     pub fn plan(&self) -> &CapacityPlan {
         &self.plan
+    }
+
+    pub(in crate::capacity) fn validated(&self) -> bool {
+        self.validation
     }
 
     pub fn evaluation(&self) -> &Evaluation {

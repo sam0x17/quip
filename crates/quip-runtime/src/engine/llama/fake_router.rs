@@ -69,6 +69,10 @@ pub(super) enum RecallScript {
     Reorder,
     /// Even the short, bounded reply hits the generation limit.
     Truncate,
+    /// No cache-read counter in the reply.
+    MissingCacheUsage,
+    /// The worker reused a prefix of the prompt.
+    WarmCache,
 }
 
 /// Prompt tokens the fake charges: a token per four characters of message
@@ -123,8 +127,11 @@ pub(super) fn recall_stream(body: &Value, script: RecallScript) -> String {
             json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         )
     };
+    let delay = body["messages"].to_string().contains("Only after 180,")
+        && script != RecallScript::Truncate;
+    let marker_line = format!("{}\n", markers.join(" "));
     let mut stream = chunk(
-        json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
+        json!({"role": "assistant", "content": if delay { "" } else { &marker_line }}),
         Value::Null,
     );
     let bounded = body["messages"]
@@ -136,6 +143,9 @@ pub(super) fn recall_stream(body: &Value, script: RecallScript) -> String {
             json!({"content": format!("{number}\n")}),
             Value::Null,
         ));
+        if delay && number == 180 {
+            stream.push_str(&chunk(json!({"content": marker_line}), Value::Null));
+        }
     }
     let finish = if bounded && script != RecallScript::Truncate {
         "stop"
@@ -143,12 +153,17 @@ pub(super) fn recall_stream(body: &Value, script: RecallScript) -> String {
         "length"
     };
     stream.push_str(&chunk(json!({}), json!(finish)));
+    let mut usage = json!({
+        "prompt_tokens": prompt_tokens(body),
+        "completion_tokens": generated,
+    });
+    if script != RecallScript::MissingCacheUsage {
+        usage["prompt_tokens_details"] =
+            json!({"cached_tokens": if script == RecallScript::WarmCache { 64 } else { 0 }});
+    }
     stream.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices": [], "usage": {
-            "prompt_tokens": prompt_tokens(body),
-            "completion_tokens": generated,
-        }})
+        json!({"choices": [], "usage": usage})
     ));
     stream
 }

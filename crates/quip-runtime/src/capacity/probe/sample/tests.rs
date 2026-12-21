@@ -239,11 +239,13 @@ impl GpuInventory for ScriptedGpus {
                 uuid: OTHER_GPU.into(),
                 free_mib: frame.other_free_mib,
                 utilization_percent: frame.other_utilization_percent,
+                temperature_c: None,
             },
             GpuUsage {
                 uuid: SELECTED.into(),
                 free_mib: frame.free_mib,
                 utilization_percent: frame.utilization_percent,
+                temperature_c: Some(65),
             },
         ])
     }
@@ -579,6 +581,7 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
             label: None,
             free_mib: Some(1_104),
             utilization_percent: Some(97),
+            temperature_c: Some(65),
             owned: vec![GpuProcess {
                 pid: WORKER,
                 name: None,
@@ -718,6 +721,7 @@ fn a_linux_sample_reads_every_gpu_of_a_split_from_one_query_of_each_kind() {
                 label: Some(FIRST.into()),
                 free_mib: Some(1_130),
                 utilization_percent: Some(3),
+                temperature_c: Some(65),
                 owned: vec![worker(22_880, FIRST)],
                 foreign: Vec::new(),
             },
@@ -725,6 +729,7 @@ fn a_linux_sample_reads_every_gpu_of_a_split_from_one_query_of_each_kind() {
                 label: Some(SECOND.into()),
                 free_mib: Some(2_060),
                 utilization_percent: Some(4),
+                temperature_c: None,
                 owned: vec![worker(22_150, SECOND)],
                 foreign: vec![GpuProcess {
                     pid: FOREIGN,
@@ -861,6 +866,26 @@ pub(crate) fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
+fn usage_joins_case_insensitively_and_overflow_is_unknown() {
+    let clock = Arc::new(ManualClock::default());
+    let frame = GpuFrame::idle()
+        .with_app(SELECTED, WORKER, Some(u64::MAX))
+        .with_app(SELECTED, ROUTER, Some(1));
+    let gpus = ScriptedGpus::new(&clock, frame);
+    let proc = FakeProc::new();
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
+    proc.process(WORKER, ROUTER, 1000, "llama-server");
+    let mut sampler = LinuxSampler::new(gpus, proc.root(), clock, SELECTED.to_ascii_uppercase());
+    sampler.own_group(Some(ROUTER));
+    let sample = sampler.sample();
+    let card = &sample.gpu_samples()[0];
+    assert_eq!(card.temperature_c, Some(65));
+    assert_eq!(card.free_mib, Some(24_066));
+    assert_eq!(card.owned.len(), 2);
+    assert_eq!(card.owned_mib(), None);
+}
+
+#[test]
 fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
     let directory = tempfile::tempdir().unwrap();
     let smi = NvidiaSmi::new(script(
@@ -898,6 +923,7 @@ fn a_linux_sample_reads_nvidia_smi_at_its_fixed_queries() {
             label: None,
             free_mib: Some(1_104),
             utilization_percent: Some(97),
+            temperature_c: None,
             owned: Vec::new(),
             foreign: vec![GpuProcess {
                 pid: FOREIGN,

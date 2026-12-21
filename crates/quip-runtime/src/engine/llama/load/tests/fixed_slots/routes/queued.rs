@@ -619,6 +619,135 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
 }
 
 #[tokio::test]
+async fn abandoning_a_shared_stream_keeps_the_sibling_and_redirects_only_the_waiter() {
+    let harness = shared().await;
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    let ledger = worker.ledger();
+    let a = route(&routes).await;
+    let first = admit(&a).await;
+    pool(&a).begin(128, 64).unwrap();
+    let stream = a.provider.stream(chat(A)).await.unwrap();
+
+    // Hold the sibling's response at the router until after cancellation.
+    let session = SessionId::new();
+    let b = routes
+        .route_model(session, None, false, MODEL, Some(u64::from(SMALL)))
+        .await
+        .unwrap();
+    pool(&b).prepare(session, false);
+    let other = admit(&b).await;
+    pool(&b).begin(128, 64).unwrap();
+    let (hold, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    harness.fake.with(|s| s.hold_chats = Some(hold));
+    let mut sibling = Box::pin(b.provider.complete(chat(B)));
+    let pending = tokio::select! {
+        _ = &mut sibling => panic!("the router has not replied yet"),
+        chat = timeout(Duration::from_secs(5), requests.recv()) => chat.unwrap().unwrap(),
+    };
+    harness.fake.with(|s| s.hold_chats = None);
+
+    // Two slots are free, but a third window would exceed the shared cache.
+    let session = SessionId::new();
+    let run = Some(RunId::new());
+    let c = route_for(&routes, session, run).await;
+    assert_eq!(c.context_tokens, Some(u64::from(LARGE)));
+    let waiting = c.gate.as_ref().unwrap();
+    let lease = waiting.acquire().unwrap();
+    let mut grant = waiting.check_dispatch();
+    tokio::select! {
+        result = &mut grant => panic!("expected a cache wait, got {result:?}"),
+        () = eventually("third request queued", || ledger.activity().queued == 1) => {}
+    }
+    let mut snapshot = Default::default();
+    ledger.snapshot(&mut snapshot);
+    let usage = snapshot.pool.unwrap();
+    assert_eq!((usage.slots, usage.occupied), (4, 2));
+    assert_eq!(usage.reserved_tokens, Some(u64::from(LARGE + SMALL)));
+
+    drop((stream, first));
+    assert!(!ledger.admission_status().0);
+    assert_eq!(ledger.activity().queued, 0);
+    timeout(Duration::from_secs(3), grant)
+        .await
+        .unwrap()
+        .unwrap_err();
+    let ticket = waiting.reassign_before_send().unwrap();
+    for sent in [&a, &b] {
+        let admission = sent.gate.as_ref().unwrap();
+        assert!(admission.reassign_before_send().is_none());
+        assert!(admission.reassign_refused().is_none());
+    }
+    drop((lease, c));
+
+    // Even with the sibling still at the router, priority reads look idle.
+    let control = harness.fake.control();
+    for _ in 0..2 {
+        let bytes = control
+            .get(&format!("/slots?model={MODEL}&autoload=false"))
+            .await
+            .unwrap();
+        let slots: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(slots[3]["is_processing"], false);
+        assert_eq!(control.requests(MODEL).await.unwrap(), (0, 0));
+        assert_eq!(ledger.drains()[0].slot, 3);
+    }
+    ledger.expire_orphans();
+    let activity = ledger.activity();
+    assert_eq!((activity.orphaned, activity.in_flight), (1, 1));
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    pending.respond.send(None).unwrap();
+    let reply = timeout(Duration::from_secs(5), sibling)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.text.contains("987654321"));
+    pool(&b).end(None);
+    drop((other, b, a));
+    assert_eq!(ledger.activity().orphaned, 1);
+    assert!(worker.reserve(request()).await.is_err());
+    assert!(FixedSlots::bind(gate.clone()).await.is_err());
+
+    gate.slots.confirm_exit();
+    eventually("released drain lease", || gate.activity.leases() == 0).await;
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    assert!(ledger.activity().drained());
+    assert_eq!(ledger.activity().orphaned, 0);
+    let replacement = shared().await;
+    let fresh_gate = Arc::new(replacement.gate);
+    let (inference, capacity) = generation(&fresh_gate, &replacement.fake);
+    routes.relaunch(inference, capacity);
+    let fresh = timeout(Duration::from_secs(5), route_for(&routes, session, run))
+        .await
+        .unwrap();
+    drop(ticket);
+    let held = admit(&fresh).await;
+    let current = FixedSlots::bind(fresh_gate).await.unwrap();
+    // A repeated exit notice for the old generation cannot release this grant.
+    gate.slots.confirm_exit();
+    let mut snapshot = Default::default();
+    current.ledger().snapshot(&mut snapshot);
+    assert_eq!(
+        snapshot.pool.unwrap().reserved_tokens,
+        Some(u64::from(LARGE))
+    );
+    pool(&fresh).begin(128, 64).unwrap();
+    let reply = fresh.provider.complete(chat(C)).await.unwrap();
+    assert!(reply.text.contains("222222222"));
+    pool(&fresh).end(None);
+    drop((held, fresh));
+    assert!(routes.is_idle());
+    harness.fake.with(|s| {
+        assert_eq!(s.chat_markers, ["123456789", "987654321"]);
+        assert_eq!(s.chat_slots, [Some(3), Some(2)]);
+    });
+    replacement
+        .fake
+        .with(|s| assert_eq!(s.chat_markers, ["222222222"]));
+}
+
+#[tokio::test]
 async fn a_slot_waiting_on_foreign_compute_yields_only_after_the_last_sibling_goes_idle() {
     for harness in [loaded().await, shared().await] {
         yield_idle(harness).await;

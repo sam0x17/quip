@@ -32,7 +32,7 @@ pub(in crate::app) struct ComposerArea {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) struct ComposerPointer {
     /// The left button went down in the editor and has not come up.
-    pressed: bool,
+    pub(super) pressed: bool,
     unit: Unit,
     /// The word or line a double or triple click selected, which a drag keeps selected.
     initial: Option<Range<usize>>,

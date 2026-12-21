@@ -491,6 +491,7 @@ mod tests {
             backend: "omlx".into(),
             model: FIRST.into(),
             receipt_digest: Some(digest.clone()),
+            worker: None,
             context_tokens: 262_144,
             instances: 1,
             automatic: true,
@@ -499,6 +500,7 @@ mod tests {
             models: vec![AppliedModel {
                 model: SECOND.into(),
                 receipt_digest: Some(digest),
+                worker: None,
                 context_tokens: 262_144,
                 instances: 1,
                 automatic: true,

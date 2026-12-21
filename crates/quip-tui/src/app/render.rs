@@ -41,6 +41,7 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Default)]
 struct Preview {
     lines: Vec<Line<'static>>,
+    inspect: bool,
     mark: Option<usize>,
     calls: Vec<(String, usize)>,
     sources: Vec<RowSource>,
@@ -85,6 +86,7 @@ pub(super) struct TranscriptView {
     /// header, collapsed or expanded, its blank rows included. A click on
     /// one of them that holds text expands or collapses it, as Ctrl+O does.
     pub listing: std::ops::Range<usize>,
+    pub stream: Option<super::stream::Controls>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -169,6 +171,14 @@ impl App {
         let rows = surface.document.len();
         let height = usize::from(document_height);
         self.scroll.layout(rows, height);
+        if height > 0
+            && self.focus_allowed()
+            && let Some(hit) = &self.view.stream
+            && self.stream.reveal()
+        {
+            self.scroll.scroll_to(hit.rows.start, true);
+        }
+        self.reveal_saved(height);
         self.reveal_focus(height);
         if let Some(search) = &mut self.search {
             if !surface.document.same_generation(&self.view.document) {
@@ -398,6 +408,34 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        self.view.stream = None;
+        let mut surface = self.layout_surface(width, height);
+        // Decide after the dock is laid out. Its exact height depends on
+        // the draft, menus and footer, and can change between frames.
+        let available =
+            usize::from(height).saturating_sub(surface.dock.len() + usize::from(!self.fullscreen));
+        if surface.document.get(0).is_some() && self.transcript.saved_height(available) {
+            (surface.document, surface.prompts) = self.document_view(width);
+        }
+        if let Some(hit) = &mut self.view.stream
+            && hit.rows.len() > available
+            && let Some(button) = surface.document.get(hit.rows.start).cloned()
+        {
+            let at = hit.rows.end - (surface.document.len() - surface.document.tail.len());
+            surface.document.tail.insert(at, button);
+            self.view.sources.tail.insert(at, RowSource::SYNTHETIC);
+            for row in [&mut self.view.notice_start, &mut self.view.removal_start]
+                .into_iter()
+                .flatten()
+            {
+                *row += 1;
+            }
+            hit.bottom = true;
+        }
+        surface
+    }
+
+    fn layout_surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.model_tab = None;
         self.view.composer = None;
         self.view.composer_dock = None;
@@ -870,6 +908,7 @@ impl App {
                 .map(|(id, (_, time))| (id.clone(), *time))
                 .collect()
         };
+        let expanded = self.stream_rows(width);
         let time = |id: Option<&str>| id.and_then(|id| still.get(id).copied()).unwrap_or(now);
         let elapsed = |id: &str| self.steps.tool(id, time(Some(id)));
         let live = Live { elapsed: &elapsed };
@@ -917,21 +956,38 @@ impl App {
             elapsed => elapsed,
         };
         if !self.older {
-            let Preview {
-                lines: preview,
-                mark,
-                calls,
-                sources: preview_sources,
-            } = self.preview_rows(width, &live);
-            sources.tail.resize(lines.len(), RowSource::default());
-            sources.tail.extend(preview_sources);
-            prompts.extend(mark.map(|row| row + tail_start));
-            drawn.extend(
-                calls
-                    .into_iter()
-                    .map(|(id, row)| (id.clone(), (tail_start + row, time(Some(&id))))),
-            );
-            lines.extend(preview);
+            if let Some((earlier, tail)) = expanded {
+                let after = tail_start + earlier.lines.len();
+                document.inspected = Some(earlier.lines);
+                sources.inspected = Some(earlier.sources);
+                lines.extend(tail.lines);
+                sources.tail.extend(tail.sources);
+                self.view.stream = self.stream_controls(tail_start..after + lines.len());
+                if self.streaming_reply() == Some(0) {
+                    prompts.push(tail_start + 1);
+                }
+                lines.extend(self.transcript.streaming_notice_rows(width, ..));
+            } else {
+                let Preview {
+                    lines: preview,
+                    inspect,
+                    mark,
+                    calls,
+                    sources: preview_sources,
+                } = self.preview_rows(width, &live);
+                sources.tail.resize(lines.len(), RowSource::default());
+                sources.tail.extend(preview_sources);
+                prompts.extend(mark.map(|row| row + tail_start));
+                drawn.extend(
+                    calls
+                        .into_iter()
+                        .map(|(id, row)| (id.clone(), (tail_start + row, time(Some(&id))))),
+                );
+                lines.extend(preview);
+                if inspect {
+                    self.view.stream = self.stream_controls(tail_start..tail_start + lines.len());
+                }
+            }
             for shell in &self.shells {
                 let (rows, shell_sources) =
                     self.transcript
@@ -993,8 +1049,8 @@ impl App {
             }
         }
         self.live_drawn = drawn;
-        self.draw_focus(tail_start + lines.len(), offset);
         sources.tail.resize(lines.len(), RowSource::default());
+        self.draw_focus(document.len(), offset);
         self.view.sources = sources;
         (document, prompts)
     }
@@ -1489,6 +1545,9 @@ impl App {
                 ),
                 role("accent"),
             )
+        } else if let Some(hint) = self.selection_hint(width) {
+            // Reuse a footer row so the text under the pointer stays put.
+            Line::styled(hint, role("accent"))
         } else {
             let cwd = if self.anonymous.active() {
                 format!("[anonymous · RAM only] {cwd}")
@@ -1589,21 +1648,22 @@ impl App {
                 ..Preview::default()
             };
         }
-        if preview.truncated {
-            lines.push(Line::styled(
-                " [Earlier stream content omitted from preview; saved output follows when complete.]",
-                role("dim"),
-            ));
-        }
-        let first = lines.len();
-        let (reply, reply_sources) = self.transcript.assistant_preview_rows(
+        let (reply, reply_sources, clipped) = self.transcript.assistant_preview_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             self.thinking_drawn,
             width,
         );
+        let inspect = preview.truncated || clipped || self.stream.open();
+        if inspect {
+            lines.push(self.stream_button(width));
+        }
+        let first = lines.len();
         sources.resize(first, RowSource::default());
+        if first != 0 {
+            sources[0] = RowSource::SYNTHETIC;
+        }
         sources.extend(reply_sources);
         lines.extend(reply);
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
@@ -1635,6 +1695,7 @@ impl App {
         sources.resize(lines.len(), RowSource::default());
         Preview {
             lines,
+            inspect,
             mark,
             calls,
             sources,

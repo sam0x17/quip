@@ -19,7 +19,7 @@ const MAX_DEPTH: usize = 32;
 // The parser pads sparse tables with empty cells. Bound the whole tree
 // before copying any of it into the streaming cache.
 const MAX_PREVIEW_NODES: usize = 16 * 1024;
-const MAX_ROWS: usize = 4096;
+pub(crate) const MAX_ROWS: usize = 4096;
 const MAX_TABLE_CELLS: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

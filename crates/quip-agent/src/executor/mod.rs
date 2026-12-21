@@ -42,7 +42,7 @@ pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
-    TurnObserver,
+    PreviewInspection, TurnObserver,
 };
 pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
 pub use refusal::{Cause, permission_refusal, permission_refusal_with};

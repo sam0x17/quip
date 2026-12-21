@@ -75,8 +75,8 @@ impl Kind {
                 receipt.validate().is_ok() && matches(&receipt.profile)
             }
             Self::History => {
-                let file = decode_record(bytes, ValidationsFile::validate)?;
-                file.entries.iter().all(|entry| matches(&entry.profile))
+                decode_history(bytes, BACKEND, model)?;
+                true
             }
         };
         valid.then_some(()).ok_or_else(invalid)
@@ -296,20 +296,18 @@ impl ReceiptGuard {
             if keep.is_none() && current.is_none() {
                 continue;
             }
-            let mut entries = match read_validations(self.validation_state(), BACKEND, model) {
-                Stored::Newer(_) | Stored::Oversize => continue,
-                Stored::Unreadable(error) => return Err(error),
-                stored => stored.entries(),
+            let mut entries = match read_entries(self.validation_state(), BACKEND, model) {
+                Err(Stored::Newer(_) | Stored::Oversize | Stored::Ambiguous) => continue,
+                Err(Stored::Unreadable(error)) => return Err(error),
+                Err(_) => Vec::new(),
+                Ok(entries) => entries,
             };
             let kept = keep.is_some_and(|entry| merge(&mut entries, entry, false));
             let saved = current.is_some_and(|entry| merge(&mut entries, entry, true));
-            if kept || saved {
-                undo.add(
-                    &self.directory,
-                    model,
-                    Kind::History,
-                    encode_validations(entries)?,
-                )?;
+            if (kept || saved)
+                && let Some(bytes) = plans::encode(self.validation_state(), entries, facts)?
+            {
+                undo.add(&self.directory, model, Kind::History, bytes)?;
             }
         }
         undo.apply(self)

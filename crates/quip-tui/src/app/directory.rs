@@ -429,7 +429,8 @@ impl App {
             return false;
         }
         let text = self.editor.text().to_owned();
-        let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
+        let id = session.id;
+        let submitted = (!files.is_empty()).then(|| (id, files.clone()));
         let action = match self.prompt_action(
             session,
             branch,
@@ -448,7 +449,8 @@ impl App {
         if self.send(actions, action) {
             self.submitted_queue_source = self.editor.queued;
             self.attachments.submitted = submitted;
-            self.editor.take_prompt(self.editor.queued);
+            let text = self.editor.take_prompt(self.editor.queued);
+            self.prompt_in_transit = Some((id, text));
             self.pending = true;
             self.scroll.scroll_to_end();
             self.status = if queueing {

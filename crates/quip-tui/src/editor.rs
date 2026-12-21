@@ -1,6 +1,6 @@
 //! Bounded plain-text editing. Byte offsets always refer to grapheme boundaries.
 
-use quip_types::{QueuedDraftId, QueuedInput};
+use quip_types::{QueuedDraftId, QueuedInput, SessionId};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -64,6 +64,9 @@ impl QueuedText {
 struct HistoryEntry {
     text: String,
     queued: Option<QueuedText>,
+    // An edit displaced by newer typing during a terminal replacement.
+    // Only these unsent entries may cross another update.
+    unsent: Option<SessionId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -464,7 +467,7 @@ impl Editor {
         if self.text.len() - removed + entry.text.len() > MAX_INPUT_BYTES {
             return Err(EditError::TooLong);
         }
-        let HistoryEntry { text, queued } = entry.clone();
+        let HistoryEntry { text, queued, .. } = entry.clone();
         let target = self.target();
         let start = target.start;
         self.replace(start, target.end, &text, false);
@@ -488,7 +491,7 @@ impl Editor {
         if self.text.len() - (end - start) + next.text.len() > MAX_INPUT_BYTES {
             return Err(EditError::TooLong);
         }
-        let HistoryEntry { text, queued } = next.clone();
+        let HistoryEntry { text, queued, .. } = next.clone();
         self.edits.kills.rotate_right(1);
         self.replace(start, end, &text, false);
         self.queued = self.queued.or(queued);
@@ -535,6 +538,7 @@ impl Editor {
             self.edits.kills.push_back(HistoryEntry {
                 text: killed,
                 queued: self.queued.map(|_| QueuedText::Literal),
+                unsent: None,
             });
         }
         while self.edits.kills.len() > MAX_EDIT_RECORDS || self.edits.kill_bytes > MAX_EDIT_BYTES {
@@ -704,7 +708,7 @@ impl Editor {
         true
     }
 
-    pub(crate) fn take_prompt(&mut self, queued: Option<QueuedText>) {
+    pub(crate) fn take_prompt(&mut self, queued: Option<QueuedText>) -> String {
         // Recalling a submitted draft can never consume the same entry again.
         let history = match queued {
             Some(QueuedText::Borrowed(_)) => Some(QueuedText::Literal),
@@ -712,10 +716,36 @@ impl Editor {
         };
         let text = self.take();
         self.record_prompt(&text, history);
+        text
     }
 
     pub fn record_history(&mut self, text: &str) {
         self.record_prompt(text, None);
+    }
+
+    pub(crate) fn remember_unsent(
+        &mut self,
+        session: SessionId,
+        text: &str,
+        queued: Option<QueuedText>,
+    ) {
+        self.record_prompt(text, queued);
+        if let Some(last) = self.history.back_mut()
+            && last.text == text
+            && last.queued == queued
+        {
+            last.unsent = Some(session);
+        }
+    }
+
+    pub(crate) fn unsent_for(
+        &self,
+        session: SessionId,
+    ) -> impl Iterator<Item = (&str, Option<QueuedText>)> {
+        self.history
+            .iter()
+            .filter(move |entry| entry.unsent == Some(session))
+            .map(|entry| (entry.text.as_str(), entry.queued))
     }
 
     /// A refusal or queue reply can arrive while Up hides the next draft.
@@ -757,7 +787,11 @@ impl Editor {
         // raw paste's allocation for every history slot.
         text.shrink_to_fit();
         self.history_bytes += text.len();
-        self.history.push_back(HistoryEntry { text, queued });
+        self.history.push_back(HistoryEntry {
+            text,
+            queued,
+            unsent: None,
+        });
         while self.history.len() > MAX_HISTORY_ENTRIES || self.history_bytes > MAX_HISTORY_BYTES {
             if let Some(removed) = self.history.pop_front() {
                 self.history_bytes -= removed.text.len();
@@ -792,6 +826,7 @@ impl Editor {
             }
         };
         self.reset_undo();
+        self.history[index].unsent = None;
         self.text.clone_from(&self.history[index].text);
         self.queued = self.history[index].queued;
         self.layout.get_mut().clear();
@@ -825,6 +860,7 @@ impl Editor {
         self.pin.set(None);
         if index < self.history.len() {
             self.history_index = Some(index);
+            self.history[index].unsent = None;
             self.text.clone_from(&self.history[index].text);
             self.queued = self.history[index].queued;
             self.cursor = self.text.len();
@@ -1420,7 +1456,7 @@ enum Escape {
     StringTerminator,
 }
 
-fn normalize(input: &str, limit: usize) -> Result<String, EditError> {
+pub(crate) fn normalize(input: &str, limit: usize) -> Result<String, EditError> {
     // Bound work even for an enormous paste made entirely of discarded controls.
     if input.len() > MAX_INPUT_BYTES * 4 {
         return Err(EditError::TooLong);

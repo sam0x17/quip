@@ -9,7 +9,7 @@ use super::command;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The fixed `nvidia-smi` path, so `PATH` cannot redirect the query.
@@ -28,6 +28,7 @@ const FREE_FIELDS: &str = "--query-gpu=uuid,memory.free";
 /// Free memory and utilization in one query, for a probe's 1 Hz samples.
 /// `utilization.gpu` is as old as the other required fields.
 const USAGE_FIELDS: &str = "--query-gpu=uuid,memory.free,utilization.gpu";
+const USAGE_WITH_TEMPERATURE: &str = "--query-gpu=uuid,memory.free,utilization.gpu,temperature.gpu";
 const APP_FIELDS: &str = "--query-compute-apps=gpu_uuid,pid,used_memory";
 const FORMAT: &str = "--format=csv,noheader,nounits";
 
@@ -110,7 +111,23 @@ impl GpuInventory for NvidiaSmi {
     }
 
     fn usage(&self) -> io::Result<Vec<GpuUsage>> {
-        Ok(parse_usage(&self.query(USAGE_FIELDS)?))
+        // A missing sensor usually produces [N/A]. A driver that rejects
+        // the field altogether must still supply the admission readings.
+        // Both attempts share the original time budget.
+        let started = Instant::now();
+        match self.query(USAGE_WITH_TEMPERATURE) {
+            Ok(output) => Ok(parse_usage(&output)),
+            Err(error) if error.kind() == io::ErrorKind::Other => {
+                let remaining = self.limit.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                let output =
+                    command::run_within(&self.executable, &[USAGE_FIELDS, FORMAT], remaining)?;
+                Ok(parse_usage(&output))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
@@ -195,6 +212,8 @@ pub struct GpuUsage {
     /// GPU, whichever process ran it. `None` when the driver does not report
     /// it.
     pub utilization_percent: Option<u8>,
+    /// Die temperature in degrees Celsius, when the driver reports it.
+    pub temperature_c: Option<u16>,
 }
 
 /// One compute process on a GPU.
@@ -275,7 +294,7 @@ pub fn parse_free_memory(output: &str) -> Vec<GpuFreeMemory> {
         .collect()
 }
 
-/// Rows of `--query-gpu=uuid,memory.free,utilization.gpu` output. Rows
+/// Usage rows, with or without the optional temperature column. Rows
 /// without a valid UUID are left out, and a field that does not parse is
 /// `None`.
 pub fn parse_usage(output: &str) -> Vec<GpuUsage> {
@@ -283,13 +302,19 @@ pub fn parse_usage(output: &str) -> Vec<GpuUsage> {
         .lines()
         .filter_map(|row| {
             let fields: Vec<_> = row.split(',').map(str::trim).collect();
-            let [uuid, free, utilization] = fields.as_slice() else {
+            let [uuid, free, utilization, rest @ ..] = fields.as_slice() else {
                 return None;
+            };
+            let temperature_c = match rest {
+                [] => None,
+                [value] => value.parse().ok(),
+                _ => return None,
             };
             valid_uuid(uuid).then(|| GpuUsage {
                 uuid: (*uuid).to_owned(),
                 free_mib: free.parse().ok(),
                 utilization_percent: utilization.parse().ok().filter(|percent| *percent <= 100),
+                temperature_c,
             })
         })
         .collect()
@@ -446,6 +471,7 @@ pub(crate) mod tests {
                     uuid: row.uuid.clone(),
                     free_mib: row.free_mib,
                     utilization_percent: self.utilization_percent,
+                    temperature_c: None,
                 })
                 .collect())
         }
@@ -644,6 +670,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_missing_thermal_sensor_does_not_cost_a_memory_reading() {
+        let usage = parse_usage(&format!(
+            "{FIRST}, 1104, 97, [N/A]\n{SECOND}, [N/A], 12, 64\n{FIRST}, 1600, 1, nonsense\n{SECOND}, 6400, 0, 60, extra\n"
+        ));
+        assert_eq!(usage.len(), 3);
+        assert_eq!(usage[0].temperature_c, None);
+        assert_eq!(usage[0].free_mib, Some(1104));
+        assert_eq!(usage[1].temperature_c, Some(64));
+        assert_eq!(usage[1].free_mib, None);
+        assert_eq!(usage[2].temperature_c, None);
+        assert_eq!(usage[2].utilization_percent, Some(1));
+    }
+
+    #[test]
     fn nvidia_smi_runs_the_fixture_with_a_cleared_environment() {
         let root = tempfile::tempdir().unwrap();
         let log = root.path().join("arguments");
@@ -660,7 +700,7 @@ pub(crate) mod tests {
                  --query-gpu=uuid,compute_mode,*) echo '{FIRST}, Default, [N/A], Disabled, 0, \
                  00000000:01:00.0' ;;\n\
                  --query-gpu=uuid,memory.free) echo '{FIRST}, 1104' ;;\n\
-                 --query-gpu=uuid,memory.free,utilization.gpu) echo '{FIRST}, 1104, 97' ;;\n\
+                 --query-gpu=uuid,memory.free,utilization.gpu,temperature.gpu) echo '{FIRST}, 1104, 97, 71' ;;\n\
                  --query-compute-apps=*) echo '{FIRST}, 4242, 22944' ;;\n\
                  esac\n",
                 log = log.display()
@@ -688,6 +728,7 @@ pub(crate) mod tests {
                 uuid: FIRST.into(),
                 free_mib: Some(1_104),
                 utilization_percent: Some(97),
+                temperature_c: Some(71),
             }]
         );
         assert_eq!(
@@ -713,7 +754,7 @@ pub(crate) mod tests {
         );
         assert_eq!(lines.len(), 5, "{log}");
         assert!(
-            lines[3].starts_with("--query-gpu=uuid,memory.free,utilization.gpu|"),
+            lines[3].starts_with("--query-gpu=uuid,memory.free,utilization.gpu,temperature.gpu|"),
             "{log}"
         );
         assert!(
@@ -749,9 +790,17 @@ pub(crate) mod tests {
             io::ErrorKind::InvalidData
         );
 
-        let hanging = NvidiaSmi::new(script(root.path(), "hanging", "exec /bin/sleep 30\n"));
+        // The old three-column query would return immediately if the
+        // timeout erroneously triggered a second attempt.
+        let hanging = NvidiaSmi::new(script(
+            root.path(),
+            "hanging",
+            &format!(
+                "if [ \"$1\" = '{USAGE_WITH_TEMPERATURE}' ]; then exec /bin/sleep 30; fi\necho '{FIRST}, 1104, 97'\n"
+            ),
+        ));
         let started = Instant::now();
-        let error = retry_busy(|| hanging.devices()).unwrap_err();
+        let error = retry_busy(|| hanging.usage()).unwrap_err();
         let elapsed = started.elapsed();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
