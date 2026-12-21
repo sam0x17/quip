@@ -68,6 +68,11 @@ pub(super) type Saved<T> = (T, Option<SettingsStamp>);
 pub(super) type RestFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Saved<Rest>, Unapplied>> + Send + 'a>>;
 
+/// Plan leaves belong to the model and sizing change the user reviewed.
+fn plan_change(change: &SettingsChange) -> bool {
+    change.path == "capacity.plan" || change.path.starts_with("capacity.plan.")
+}
+
 impl EditSession {
     /// Saves `candidate`, the edited settings. The changes the daemon reads
     /// after it starts are written first in their own write; `rest` then
@@ -111,8 +116,11 @@ impl EditSession {
                 && change.class == ApplyClass::NextTurn
                 && Platform::managed(&candidate.execution) != Platform::current()
         };
-        let live =
-            |change: &SettingsChange| applies_live(change, reads_turn) && !foreign_model(change);
+        // When copies or memory need a restart, keep the plan removal in
+        // that transaction. A busy daemon must leave the old plan intact.
+        let live = |change: &SettingsChange| {
+            applies_live(change, reads_turn) && !foreign_model(change) && !plan_change(change)
+        };
         let restart = changed
             .iter()
             .any(|change| change.class == ApplyClass::DaemonStart || foreign_model(change));
@@ -120,6 +128,9 @@ impl EditSession {
             let message = match turn {
                 None | Some(Ok(true)) => {
                     let mut message = LiveChanges::new(&baseline, &candidate, &changed).saved();
+                    if baseline.capacity.plan.is_some() && candidate.capacity.plan.is_none() {
+                        message.push_str(" The next engine launch uses Automatic.");
+                    }
                     if baseline.auto_update && !candidate.auto_update {
                         message.push_str(
                             " Automatic updates are off. Run quip update to check manually.",
@@ -267,9 +278,12 @@ impl EditSession {
             match save_model() {
                 Ok(saved) => Ok((saved, None)),
                 Err(error) => {
-                    // A missing model must not hold back live permission
-                    // changes. Keep the editor open for the model retry.
-                    let other = baseline.with_changes(&baseline, &edited, |change| change.path != "execution.model")
+                    // Keep the old model and its plan together on refusal.
+                    // Independent changes such as permissions can still apply.
+                    let other = baseline
+                        .with_changes(&baseline, &edited, |change| {
+                            change.path != "execution.model" && !plan_change(change)
+                        })
                         .map_err(|error| error.to_string())?;
                     let applied = changes(&baseline, &other).map_err(|error| error.to_string())?;
                     if applied.is_empty() {

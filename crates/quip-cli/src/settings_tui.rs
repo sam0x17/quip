@@ -22,10 +22,10 @@ use quip_runtime::{
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Backend, BackendMode, Configured, Draft, InstanceReport, InstanceRow, InstancesCheck,
-    ManagedOmlxDraft, MemoryChoices, MemoryOption, ModelSummary, Overview, PermissionsProblem,
-    PermissionsSaved, PreferenceFuture, PreferenceRefusal, Preferences, ProfileFuture,
-    ReplaceFuture, SaveControl, SaveFuture, Session, Snapshot, Source,
+    Applied, Backend, BackendMode, Configured, Draft, FixedRows, InstanceReport, InstanceRow,
+    InstancesCheck, ManagedOmlxDraft, MemoryChoices, MemoryOption, ModelSummary, Overview,
+    PermissionsProblem, PermissionsSaved, PreferenceFuture, PreferenceRefusal, Preferences,
+    ProfileFuture, ReplaceFuture, SaveControl, SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{
     CapacityApplyRequest, CapacityCommand, CapacityProbeRequest, CapacityScope, CapacityStart,
@@ -200,6 +200,7 @@ impl Source for SettingsSource {
         // a probe measures the recommended one.
         if let Some(managed) = &mut draft.managed_omlx
             && managed.automatic
+            && draft.fixed_rows.is_none()
             && let Some(count) = instance_report
                 .as_ref()
                 .and_then(|report| std::num::NonZeroU32::new(report.measured))
@@ -434,6 +435,16 @@ fn permissions_problem(unread: Option<String>, held: Option<String>) -> Option<P
         .or(unread.map(PermissionsProblem::Unread))
 }
 
+/// Validation requires exactly one resident copy with both limits.
+fn fixed_rows(settings: &Settings) -> Option<FixedRows> {
+    let plan = settings.capacity.plan.as_ref()?;
+    Some(FixedRows {
+        requests: plan.copies.first()?.sequences?,
+        window_tokens: plan.window_tokens?,
+        remove: false,
+    })
+}
+
 /// The editor's view of saved settings.
 fn draft(settings: &Settings) -> Draft {
     let (model_alias, managed_omlx) = match &settings.execution {
@@ -462,6 +473,7 @@ fn draft(settings: &Settings) -> Draft {
         gpus: gpus::draft(settings),
         model_alias,
         managed_omlx,
+        fixed_rows: fixed_rows(settings),
         external_inference_slots: match &settings.execution {
             ExecutionSettings::ExternalQwen(external) => {
                 std::num::NonZeroU32::new(external.inference_slots as u32)
@@ -774,6 +786,18 @@ impl EditSession {
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
         let (_, mut settings) = self.baseline();
         gpus::apply(&mut settings, draft.gpus.as_ref())?;
+        if let Some(rows) = draft.fixed_rows
+            && rows.remove
+        {
+            let expected = FixedRows {
+                remove: false,
+                ..rows
+            };
+            if fixed_rows(&settings) != Some(expected) {
+                return Err("The fixed plan changed. Reopen /settings to review it.".into());
+            }
+            settings.capacity.plan = None;
+        }
         match (
             &mut settings.execution,
             &draft.model_alias,

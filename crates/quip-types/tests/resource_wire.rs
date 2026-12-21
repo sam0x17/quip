@@ -89,6 +89,7 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
     let wire = round_trip(&full);
     assert_eq!(wire["templates"][0]["scope"], "project");
     assert_eq!(wire["skills"][0]["scope"], "user");
+    assert_eq!(wire["skills"][0]["package"], "plugin:writing");
     assert_eq!(wire["skill_diagnostics"][0]["severity"], "warning");
     assert_eq!(wire["context_diagnostics"][0]["severity"], "error");
     for (scope, expected) in [
@@ -100,6 +101,30 @@ fn inventories_read_across_the_added_fields_in_both_directions() {
     }
     let older: OlderInventory = serde_json::from_value(wire).unwrap();
     assert_eq!(older, serde_json::from_value(legacy).unwrap());
+}
+
+#[test]
+fn unpackaged_skills_accept_null_and_omit_the_package_on_attach() {
+    let old = json!({
+        "name": "review",
+        "description": "Review a change",
+        "path": "/skills/review/SKILL.md",
+        "scope": "user",
+        "package": null,
+        "model_invocable": true,
+    });
+    let skill: SkillInfo = serde_json::from_value(old).unwrap();
+    assert!(skill.package.is_none());
+    let wire = round_trip(&skill);
+    assert!(wire.get("package").is_none());
+
+    // The original reader used an ordinary Option without a serde default.
+    #[derive(Deserialize)]
+    struct PreviousSkill {
+        package: Option<String>,
+    }
+    let previous: PreviousSkill = serde_json::from_value(wire).unwrap();
+    assert!(previous.package.is_none());
 }
 
 /// A path of control characters, which JSON writes as six bytes each.

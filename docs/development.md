@@ -1445,6 +1445,14 @@ installed model on the same server prevents activation because oMLX
 shares its scheduler across models. `quip doctor` reports the reason
 when Quip keeps the ordinary limits.
 
+On the Model tab of `/settings`, **Saved plan** shows the requested
+concurrency and context per request. The hardware probe row shows
+ordinary capacity. Open **Saved plan** to select **Automatic** or a
+number of separate copies. Choosing SSD-backed embeddings under
+**Model memory** also requires removing the plan. Quip asks before
+saving the change. **Keep saved plan** returns to the picker.
+The next engine launch reads the saved choice.
+
 After a reply, a slot may remain busy while oMLX saves its prefix
 cache. Quip estimates the wait from the probe because the backend
 does not expose queue completion. If you interrupt a request, Quip

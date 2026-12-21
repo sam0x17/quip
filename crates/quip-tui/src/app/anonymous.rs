@@ -108,6 +108,7 @@ impl App {
         self.anonymous.id = Some(id);
         self.anonymous.prompt = None;
         self.ephemeral = true;
+        self.history_cells = Default::default();
         self.input = Default::default();
         self.editor = Editor::new();
         self.attachments = Default::default();

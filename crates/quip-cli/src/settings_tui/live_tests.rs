@@ -115,6 +115,130 @@ async fn save_scripted(
         .map(|(applied, _)| applied)
 }
 
+fn planned_mac() -> Settings {
+    let mut original = managed(AgentPermissions::FULL);
+    original.capacity.auto_probe = quip_types::AutoProbe::Prompt;
+    original.capacity.plan = Some(quip_runtime::capacity::elastic::CapacityPlanSettings::rows(
+        4, 131_072,
+    ));
+    original
+}
+
+#[tokio::test]
+async fn only_confirmed_automatic_removes_the_saved_plan_and_keeps_other_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.initialize(planned_mac()).unwrap();
+    let (session, mut edited) = session(&paths);
+    assert_eq!(
+        edited.fixed_rows,
+        Some(FixedRows {
+            requests: 4,
+            window_tokens: 131_072,
+            remove: false,
+        })
+    );
+    let mut unrelated = edited.clone();
+    unrelated
+        .managed_omlx
+        .as_mut()
+        .unwrap()
+        .idle_timeout_seconds = 600;
+    assert_eq!(
+        session.candidate(&unrelated).unwrap().capacity,
+        initial.settings.capacity
+    );
+    let mut manual = edited.clone();
+    manual.managed_omlx.as_mut().unwrap().automatic = false;
+    assert!(session.validate(&manual).is_err());
+    let mut stale = edited.clone();
+    let plan = stale.fixed_rows.as_mut().unwrap();
+    plan.requests = 2;
+    plan.remove = true;
+    assert!(session.validate(&stale).unwrap_err().contains("changed"));
+
+    edited.fixed_rows.as_mut().unwrap().remove = true;
+    let seen = Seen::default();
+    let applied = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+        .await
+        .unwrap();
+    assert!(applied.message.contains("next engine launch"));
+    assert!(seen.lock().unwrap().is_empty());
+    let saved = store.load().unwrap();
+    assert!(saved.settings.capacity.plan.is_none());
+    assert!(!saved.toml.contains("capacity.plan"));
+    assert_eq!(
+        saved.settings.capacity.auto_probe,
+        quip_types::AutoProbe::Prompt
+    );
+    assert_eq!(saved.settings.execution, initial.settings.execution);
+}
+
+#[tokio::test]
+async fn a_concurrent_plan_change_needs_another_review() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.initialize(planned_mac()).unwrap();
+    let (session, mut edited) = session(&paths);
+    edited.fixed_rows.as_mut().unwrap().remove = true;
+    let mut concurrent = initial.settings;
+    concurrent.capacity.plan.as_mut().unwrap().window_tokens = Some(65_536);
+    let updated = store.update(&initial.stamp, concurrent).unwrap();
+    let seen = Seen::default();
+    let error = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error, SettingsError::Conflict.to_string());
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(store.load().unwrap().stamp, updated.stamp);
+}
+
+#[tokio::test]
+async fn a_busy_restart_keeps_the_plan_even_when_a_live_edit_succeeds() {
+    for ssd in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(planned_mac()).unwrap();
+        let (session, mut edited) = session(&paths);
+        edited.auto_update = !edited.auto_update;
+        edited.fixed_rows.as_mut().unwrap().remove = true;
+        let mac = edited.managed_omlx.as_mut().unwrap();
+        if ssd {
+            mac.memory = MemoryMode::SsdPle;
+        } else {
+            mac.automatic = false;
+            mac.instances = std::num::NonZeroU32::new(2).unwrap();
+        }
+        let seen = Seen::default();
+        let applied = save_scripted(&session, &edited, &seen, Err(Unapplied::Busy))
+            .await
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.capacity, initial.settings.capacity);
+        assert_eq!(saved.settings.execution, initial.settings.execution);
+        assert_eq!(saved.settings.auto_update, edited.auto_update);
+        assert!(applied.retry.unwrap() == draft(&saved.settings));
+        let seen = seen.lock().unwrap();
+        let [(_, Some(pending))] = seen.as_slice() else {
+            panic!("expected one activation");
+        };
+        assert!(pending.capacity.plan.is_none());
+        assert_eq!(
+            pending.capacity.auto_probe,
+            initial.settings.capacity.auto_probe
+        );
+        let ExecutionSettings::ManagedOmlx(mac) = &pending.execution else {
+            panic!("expected managed oMLX");
+        };
+        assert_eq!(mac.qwen4_ple_ssd_offload, ssd);
+        assert_eq!(mac.instances.map(|n| n.get()), (!ssd).then_some(2));
+    }
+}
+
 #[tokio::test]
 async fn a_refused_restart_after_a_live_write_returns_the_merged_revision() {
     let root = tempfile::tempdir().unwrap();
@@ -359,6 +483,56 @@ impl super::machine::Machine for BusyService {
                 "the daemon has running work".into(),
             )))
         })
+    }
+}
+
+/// Exercise the native Mac live path directly on both test platforms.
+/// Automatic removes a plan without changing any execution fields.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn a_refused_model_change_keeps_its_plan_and_saves_independent_permissions() {
+    for (locked, permissions) in [(true, false), (false, false), (true, true), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(&root.path().canonicalize().unwrap());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(planned_mac()).unwrap();
+        let (mut session, mut edited) = session(&paths);
+        session.machine = Arc::new(BusyService {
+            store: store.clone(),
+            activations: Mutex::default(),
+        });
+        let model = "qwen4-standard";
+        let _download = locked.then(|| store.lock_model_download(model).unwrap());
+        edited.model_alias = Some(model.into());
+        edited.fixed_rows.as_mut().unwrap().remove = true;
+        if permissions {
+            edited.agents.permissions = NO_SHELL;
+        }
+        let desired = session.candidate(&edited).unwrap();
+        assert!(desired.capacity.plan.is_none());
+        let result = session.save_live(&initial.settings, &desired).await;
+        let saved = store.load().unwrap();
+        let reason = if locked {
+            "model download"
+        } else {
+            "Missing model"
+        };
+        if permissions {
+            let (_, Some(partial)) = result.unwrap() else {
+                panic!("expected a partial save");
+            };
+            assert!(partial.message.contains(reason));
+            assert!(partial.retry.unwrap() == draft(&saved.settings));
+            assert_eq!(saved.settings.agents.permissions, NO_SHELL);
+        } else {
+            assert!(matches!(result, Err(error) if error.contains(reason)));
+            assert_eq!(saved.stamp, initial.stamp);
+        }
+        assert_eq!(saved.settings.execution, initial.settings.execution);
+        assert_eq!(saved.settings.capacity, initial.settings.capacity);
     }
 }
 

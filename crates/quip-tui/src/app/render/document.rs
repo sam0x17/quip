@@ -2,8 +2,11 @@
 //! shares the transcript's immutable rows with the item cache and the
 //! preceding frame. Selections can still read rows outside the viewport.
 
-use ratatui::text::Line;
-use std::{ops::Index, sync::Arc};
+use ratatui::{Frame, buffer::Cell, layout::Rect, text::Line};
+use std::{
+    ops::{Index, Range},
+    sync::{Arc, Weak},
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) struct DocumentView<T = Line<'static>> {
@@ -69,6 +72,18 @@ impl<T> Index<usize> for DocumentView<T> {
 }
 
 impl DocumentView {
+    /// Live rows can move the history suffix without changing its contents.
+    fn history_index(&self, row: usize) -> Option<usize> {
+        let offset = row.checked_sub(self.header.len())?;
+        if offset < self.at {
+            return Some(offset);
+        }
+        let index = offset.checked_sub(self.live.len())?;
+        (self.at..self.history.len())
+            .contains(&index)
+            .then_some(index)
+    }
+
     /// Only the rows outside the transcript need comparison. This covers
     /// the logo, listing, live overlay, preview, shells, status, tree,
     /// queued input and mail, including any text derived from clocks.
@@ -92,6 +107,78 @@ impl DocumentView {
     }
 }
 
+/// The last visible slice of immutable history, before any overlays. Holding a weak
+/// reference distinguishes replacements without keeping the transcript alive.
+#[derive(Default)]
+pub(in crate::app) struct HistoryCells {
+    history: Weak<Vec<Line<'static>>>,
+    rows: Range<usize>,
+    width: u16,
+    cells: Vec<Cell>,
+}
+
+impl HistoryCells {
+    const MAX_CELLS: usize = 16_384;
+
+    /// Start caching only when a viewport repeats. A single frame during
+    /// scrolling, resize or initial attach has no cells to copy or allocate.
+    pub(super) fn prepare(
+        &mut self,
+        doc: &DocumentView,
+        visible: Range<usize>,
+        width: u16,
+    ) -> bool {
+        let mut indices = visible.filter_map(|row| doc.history_index(row));
+        let Some(first) = indices.next() else {
+            *self = Self::default();
+            return false;
+        };
+        let rows = first..indices.next_back().unwrap_or(first) + 1;
+        let count = rows.len().saturating_mul(usize::from(width));
+        if count == 0 || count > Self::MAX_CELLS {
+            *self = Self::default();
+            return false;
+        }
+        let history = Arc::downgrade(&doc.history);
+        if self.width != width || self.rows != rows || !self.history.ptr_eq(&history) {
+            self.history = history;
+            self.rows = rows;
+            self.width = width;
+            self.cells.clear();
+            return false;
+        }
+        if self.cells.is_empty() {
+            self.cells.reserve_exact(count);
+        }
+        true
+    }
+
+    pub(super) fn draw(&mut self, frame: &mut Frame, rect: Rect, doc: &DocumentView, row: usize) {
+        let Some(index) = doc.history_index(row).filter(|i| self.rows.contains(i)) else {
+            return frame.render_widget(&doc[row], rect);
+        };
+        let width = usize::from(rect.width);
+        let start = frame.buffer_mut().index_of(rect.x, rect.y);
+        let target = start..start + width;
+        let from = (index - self.rows.start) * width;
+        if let Some(cells) = self.cells.get(from..from + width) {
+            frame.buffer_mut().content[target].clone_from_slice(cells);
+        } else {
+            // Fullscreen draws the document first on a blank frame. Save the
+            // continuation cells of wide glyphs along with their leading cells.
+            frame.render_widget(&doc[row], rect);
+            let cells = &frame.buffer_mut().content[target];
+            if cells.iter().any(|cell| cell.symbol().len() > 24) {
+                // A single grapheme may contain arbitrarily many combining marks.
+                *self = Self::default();
+                return;
+            }
+            debug_assert_eq!(self.cells.len(), from);
+            self.cells.extend_from_slice(cells);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +187,90 @@ mod tests {
         tree,
     };
     use quip_types::*;
+
+    #[test]
+    fn history_cells_match_a_fresh_frame_around_live_rows_and_overlays() {
+        use ratatui::{
+            Terminal,
+            backend::TestBackend,
+            style::{Color, Style},
+        };
+        let mut app = attached();
+        app.fullscreen = true;
+        let history = Arc::new(vec![
+            Line::raw("ab界 e\u{301}"),
+            Line::raw("xxxx界"),
+            Line::styled("after", Style::default().bg(Color::Blue)),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(6, 4)).unwrap();
+        let mut draw = |doc: &DocumentView, top: usize, focus, scrollbar| {
+            app.view.focus = focus;
+            let mut expected = Terminal::new(TestBackend::new(6, 4)).unwrap();
+            let mut cold = attached();
+            cold.view.focus = app.view.focus.clone();
+            cold.fullscreen = true;
+            cold.ephemeral = true;
+            let expected = expected
+                .draw(|frame| cold.visible_document(frame, doc, 4, top, scrollbar))
+                .unwrap();
+            for _ in 0..3 {
+                let frame = terminal
+                    .draw(|frame| app.visible_document(frame, doc, 4, top, scrollbar))
+                    .unwrap();
+                assert_eq!(frame.buffer, expected.buffer);
+            }
+            app.history_cells.cells.len()
+        };
+        let mut doc = DocumentView::new(
+            vec![Line::raw("title")],
+            history,
+            1,
+            vec![Line::raw("live")],
+        );
+        doc.tail.push(Line::raw("tail"));
+        assert_eq!(draw(&doc, 0, Some(1..5), false), 12);
+        doc.live[0] = Line::raw("tick");
+        assert_eq!(draw(&doc, 0, None, false), 12);
+        doc.live.push(Line::raw("next"));
+        doc.header[0] = Line::raw("new");
+        doc.tail[0] = Line::raw("reply");
+        assert_eq!(draw(&doc, 0, None, false), 6);
+        assert_eq!(draw(&doc, 0, None, true), 5);
+        assert_eq!(draw(&doc, 2, None, true), 10);
+        doc.history = Arc::new(vec![Line::raw("1"), Line::raw("2"), Line::raw("3")]);
+        assert_eq!(draw(&doc, 2, None, true), 10);
+        doc.tail[0] = Line::raw("done");
+        assert_eq!(draw(&doc, 3, None, true), 10);
+        assert_eq!(draw(&doc, 6, None, false), 0);
+    }
+
+    #[test]
+    fn private_and_oversized_frames_release_cached_history_cells() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = attached();
+        app.fullscreen = true;
+        let history = Arc::new(vec![Line::raw("hello")]);
+        let mut doc = DocumentView::new(Vec::new(), history.clone(), 1, Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(8, 1)).unwrap();
+        let mut draw = |app: &mut crate::app::App, doc: &DocumentView| {
+            for _ in 0..3 {
+                terminal
+                    .draw(|frame| app.visible_document(frame, doc, 1, 0, false))
+                    .unwrap();
+            }
+            app.history_cells.cells.capacity()
+        };
+        assert!(draw(&mut app, &doc) >= 8);
+        assert_eq!(Arc::strong_count(&history), 2);
+        app.ephemeral = true;
+        assert_eq!(draw(&mut app, &doc), 0);
+        app.ephemeral = false;
+        assert!(draw(&mut app, &doc) >= 8);
+        app.history_cells.prepare(&doc, 0..1, u16::MAX);
+        assert_eq!(app.history_cells.cells.capacity(), 0);
+        doc.history = Arc::new(vec![Line::raw(format!("a{}", "\u{301}".repeat(32)))]);
+        assert_eq!(draw(&mut app, &doc), 0);
+    }
 
     #[test]
     fn cached_rows_are_borrowed_across_both_sides_of_a_live_overlay() {

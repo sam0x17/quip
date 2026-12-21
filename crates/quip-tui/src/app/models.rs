@@ -64,6 +64,13 @@ const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
 const PANEL_CHROME_ROWS: u16 = 15;
 
+pub(super) struct FooterModel<'a> {
+    pub label: &'a str,
+    pub expanded: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub reasoning: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Controls {
     state: Option<Box<ChatModelState>>,
@@ -428,40 +435,33 @@ impl Controls {
         }
     }
 
-    pub(super) fn reasoning_visible(&self) -> bool {
-        self.state.as_ref().is_none_or(|state| {
-            !current_efforts(state).is_empty()
-                || thinking_levels(state)
-                    .iter()
-                    .any(|level| *level != ReasoningLevel::Off)
-        })
-    }
-
-    /// The row label of the chat's model, `claude-opus-5-5` for
-    /// `claude/claude-opus-5-5` (EP §6.1, §6.6).
-    pub(super) fn model_label(&self) -> Option<&str> {
+    /// Read the current row once per frame. Qualify its label only when
+    /// the user's cycle can move between different providers.
+    pub(super) fn footer_model(&self) -> Option<FooterModel<'_>> {
         let state = self.state.as_ref()?;
-        current_model(state).map(ChatModel::label)
-    }
-
-    pub(super) fn full_model_name(&self) -> Option<&str> {
-        let model = current_model(self.state.as_ref()?)?;
+        let model = current_model(state)?;
+        let scope = &state.preferences.scoped_models;
+        let mut pool = state
+            .models
+            .iter()
+            .filter(|row| scope.is_empty() || scope.contains(&row.id));
+        let several = pool
+            .next()
+            .is_some_and(|first| pool.any(|row| row.provider != first.provider));
         let name = picker_name(model);
-        (name != model.label()).then_some(name)
-    }
-
-    pub(super) fn multiple_providers(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| {
-            let models = model_pool(state, !state.preferences.scoped_models.is_empty());
-            models
-                .first()
-                .is_some_and(|first| models.iter().any(|model| model.provider != first.provider))
+        Some(FooterModel {
+            label: model.label(),
+            expanded: (name != model.label()).then_some(name),
+            provider: several.then_some(model.provider.as_str()),
+            reasoning: model
+                .external
+                .as_ref()
+                .is_some_and(|info| !info.efforts.is_empty())
+                || model
+                    .thinking_levels
+                    .iter()
+                    .any(|level| *level != ReasoningLevel::Off),
         })
-    }
-
-    pub(super) fn provider(&self) -> Option<&str> {
-        let state = self.state.as_ref()?;
-        Some(&current_model(state)?.provider)
     }
 }
 

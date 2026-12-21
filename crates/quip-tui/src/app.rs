@@ -946,6 +946,7 @@ struct App {
     screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    history_cells: render::HistoryCells,
     preferences: preferences::Preferences,
     /// Display facts for the window's tool calls, by call ID. They arrive
     /// with the history they describe.
@@ -1124,6 +1125,7 @@ impl Default for App {
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
+            history_cells: render::HistoryCells::default(),
             preferences: preferences::Preferences::default(),
             tool_summaries: HashMap::new(),
             patches: Default::default(),
@@ -1849,6 +1851,7 @@ impl App {
                     self.reload = None;
                 }
                 self.ephemeral = ephemeral;
+                self.history_cells = Default::default();
                 self.transcript.set_ephemeral(ephemeral);
                 if !first {
                     self.shells.clear();
@@ -2687,6 +2690,7 @@ impl App {
         if left {
             self.input.disarm_close();
             self.session = None;
+            self.history_cells = Default::default();
             self.branch = None;
             self.run = None;
             self.goal = None;

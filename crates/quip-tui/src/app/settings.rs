@@ -24,8 +24,8 @@ use crate::{
         Keymap,
     },
     settings::{
-        Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview, ProfileFuture,
-        SaveControl, SaveStatus, Session, Snapshot, Source,
+        Draft, FixedRows, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview,
+        ProfileFuture, SaveControl, SaveStatus, Session, Snapshot, Source,
     },
     theme::{
         Appearance,
@@ -53,6 +53,21 @@ const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply", "Apply and probe", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 const MEMORY_TITLE: &str = "Model memory";
+const PLAN_CHOICES: [&str; 3] = [
+    "Keep saved plan",
+    "Remove plan and save",
+    "Remove plan, save and probe",
+];
+
+impl FixedRows {
+    fn label(self) -> String {
+        format!(
+            "{} concurrent requests at {} tokens each",
+            self.requests,
+            grouped(self.window_tokens)
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -336,6 +351,8 @@ enum Mode {
     Memory,
     /// Confirm a memory mode without a measurement at the draft's count.
     MemoryChange(Box<Draft>),
+    /// The proposed replacement lives only on this confirmation page.
+    ReplaceRows(Box<Draft>),
     Gpus,
     Unavailable(&'static str, &'static str),
     /// A read-only explanation the host wrote.
@@ -829,6 +846,7 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
+            Mode::ReplaceRows(_) => PLAN_CHOICES.len(),
             Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
             Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
@@ -1097,6 +1115,7 @@ impl Modal {
             }
             Mode::Instances => self.select_instances(),
             Mode::InstanceChange(_) => self.confirm_instances(),
+            Mode::ReplaceRows(_) => self.confirm_replacement(),
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
             Mode::Gpus if self.allocation => return self.apply_allocation(),
@@ -1204,7 +1223,14 @@ impl Modal {
                 Mode::Agents(agents::Page::Permissions)
             }
             Mode::Theme(_) => Mode::Appearance,
-            Mode::InstanceChange(_) => Mode::Instances,
+            Mode::ReplaceRows(candidate)
+                if candidate
+                    .managed_omlx
+                    .is_some_and(|m| m.memory == MemoryMode::SsdPle) =>
+            {
+                Mode::Memory
+            }
+            Mode::ReplaceRows(_) | Mode::InstanceChange(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
             Mode::Gpus => return self.leave_gpus(),
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_) | Field::Reasoning(_)) => {
@@ -1260,6 +1286,8 @@ impl Modal {
                     "Separate model copies are controlled by the external inference backend.",
                 ),
             ),
+            // Automatic needs no manual RAM limit.
+            (true, _) if self.draft.fixed_rows.is_some() => Mode::Instances,
             (true, None) => Mode::Unavailable(
                 INSTANCE_TITLE,
                 "Could not determine the RAM limit for separate model instances.",
@@ -1273,31 +1301,34 @@ impl Modal {
         self.show(mode);
     }
 
-    /// The instance picker's choices: with a measurement, automatic and then
-    /// each count with what the report says of it; otherwise the counts the
-    /// RAM limit allows.
+    /// A fixed plan can always return to Automatic, even before the
+    /// first measurement. Otherwise keep the ordinary RAM-only list.
     fn instance_options(&self) -> Vec<String> {
-        match &self.instance_report {
-            Some(report) if !self.instance_rows().is_empty() => {
-                std::iter::once(automatic_label(report))
-                    .chain(
-                        self.instance_rows()
-                            .iter()
-                            .map(|row| format!("{}: {}", row.count, row.detail)),
-                    )
-                    .collect()
-            }
-            Some(_) => (1..=self.max_instances.unwrap_or_default())
-                .map(|count| count.to_string())
-                .collect(),
-            None => (1..=self.max_instances.unwrap_or_default())
-                .map(|count| count.to_string())
-                .collect(),
+        let mut options = Vec::new();
+        if let Some(plan) = self.draft.fixed_rows {
+            options.push(format!("Keep saved plan ({})", plan.label()));
         }
+        let rows = self.instance_rows();
+        if let Some(report) = self.instance_report.as_ref().filter(|_| !rows.is_empty()) {
+            options.push(automatic_label(report));
+            options.extend(
+                rows.iter()
+                    .map(|row| format!("{}: {}", row.count, row.detail)),
+            );
+        } else {
+            if self.draft.fixed_rows.is_some() {
+                options.push("Automatic".into());
+            }
+            options.extend((1..=self.max_instances.unwrap_or_default()).map(|n| n.to_string()));
+        }
+        options
     }
 
     /// The choice the draft holds.
     fn saved_instance_choice(&self) -> usize {
+        if self.draft.fixed_rows.is_some() {
+            return 0;
+        }
         let Some(managed) = self.draft.managed_omlx else {
             return 0;
         };
@@ -1334,6 +1365,9 @@ impl Modal {
     }
 
     fn select_instances(&mut self) {
+        if self.draft.fixed_rows.is_some() {
+            return self.select_replacement();
+        }
         let mut candidate = self.draft.clone();
         let managed = candidate.managed_omlx.as_mut().unwrap();
         let rows: Vec<InstanceRow> = self.instance_rows().into_iter().cloned().collect();
@@ -1386,6 +1420,53 @@ impl Modal {
         } else {
             self.show(Mode::InstanceChange(Box::new(candidate)));
         }
+    }
+
+    /// Keep, Automatic, then the same counts as the ordinary picker.
+    fn select_replacement(&mut self) {
+        if self.selected == 0 {
+            self.back();
+            return;
+        }
+        let mut candidate = self.draft.clone();
+        let managed = candidate.managed_omlx.as_mut().unwrap();
+        managed.automatic = self.selected == 1;
+        if !managed.automatic {
+            let count = match self.instance_rows().get(self.selected - 2) {
+                Some(row) if !row.available => {
+                    self.error = Some(format!("{} instances: {}.", row.count, row.detail));
+                    return;
+                }
+                Some(row) => row.count,
+                None => self.selected as u32 - 1,
+            };
+            managed.instances = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+        }
+        self.offer_replacement(candidate);
+    }
+
+    fn offer_replacement(&mut self, mut candidate: Draft) {
+        candidate.fixed_rows.as_mut().unwrap().remove = true;
+        if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::ReplaceRows(Box::new(candidate)));
+        }
+    }
+
+    fn confirm_replacement(&mut self) {
+        let Mode::ReplaceRows(candidate) = &self.mode else {
+            return;
+        };
+        if self.selected == 0 {
+            self.back();
+            return;
+        }
+        // A failed save must never queue a plan removal for a later edit.
+        let candidate = (**candidate).clone();
+        let probe = self.selected == 2;
+        self.show(Mode::Main);
+        self.submit_save(Some(candidate), probe);
     }
 
     /// Apply, apply and probe, or go back to the counts.
@@ -1482,6 +1563,10 @@ impl Modal {
             return;
         }
         managed.memory = option.mode;
+        if candidate.fixed_rows.is_some() {
+            managed.automatic = true;
+            return self.offer_replacement(candidate);
+        }
         let measured = if managed.automatic {
             !option.measured_counts.is_empty()
         } else {
@@ -1711,6 +1796,9 @@ impl Modal {
             MainRow::Model => "Model: none".into(),
             MainRow::Instances => match self.draft.managed_omlx {
                 Some(managed) => {
+                    if let Some(plan) = self.draft.fixed_rows {
+                        return format!("Saved plan: {} on one copy", plan.label());
+                    }
                     let limit = self
                         .max_instances
                         .map_or_else(|| "unknown".into(), |count| count.to_string());
@@ -1737,10 +1825,14 @@ impl Modal {
                 format!("Model memory: {memory}")
             }
             MainRow::Gpus => self.gpu_label(),
-            MainRow::Probe => format!(
-                "Hardware probe: {} · Re-run",
-                self.hardware_probe.as_deref().unwrap_or("not measured")
-            ),
+            MainRow::Probe => {
+                let measurement = self.hardware_probe.as_deref().unwrap_or("not measured");
+                if self.draft.fixed_rows.is_some() {
+                    format!("Hardware probe: ordinary capacity {measurement} · Re-run")
+                } else {
+                    format!("Hardware probe: {measurement} · Re-run")
+                }
+            }
             MainRow::IdleUnload => match self.draft.managed_omlx {
                 Some(managed) if managed.idle_timeout_seconds == 0 => {
                     "Unload after idle: never".into()
@@ -1845,7 +1937,38 @@ impl Modal {
                 },
                 self.model_options(),
             ),
+            Mode::Instances if self.draft.fixed_rows.is_some() => ListPage {
+                title: "Saved plan or separate model copies".into(),
+                context: vec![
+                    "Quip checks the plan at engine launch. Run quip doctor to check for fallback."
+                        .into(),
+                ],
+                options: self.instance_options(),
+                note: None,
+            },
             Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
+            Mode::ReplaceRows(candidate) => {
+                let plan = candidate.fixed_rows?.label();
+                let managed = candidate.managed_omlx?;
+                let replacement = if managed.memory == MemoryMode::SsdPle {
+                    "Automatic with SSD-backed embeddings".to_owned()
+                } else if managed.automatic {
+                    "Automatic".to_owned()
+                } else {
+                    instance_count(managed.instances.get())
+                };
+                ListPage {
+                    title: "Remove the saved plan?".into(),
+                    context: vec![
+                        format!("Replace {plan} with {replacement}."),
+                        "Saving removes [capacity.plan] and applies your other edits. Without a \
+                         matching measurement, Quip uses the fallback context."
+                            .into(),
+                    ],
+                    options: PLAN_CHOICES.iter().map(|choice| (*choice).into()).collect(),
+                    note: None,
+                }
+            }
             Mode::InstanceChange(candidate) => ListPage {
                 title: INSTANCE_TITLE.into(),
                 context: self
@@ -2068,6 +2191,7 @@ impl Modal {
                 | Mode::Model
                 | Mode::Instances
                 | Mode::InstanceChange(_)
+                | Mode::ReplaceRows(_)
                 | Mode::Memory
                 | Mode::MemoryChange(_)
                 | Mode::Gpus
@@ -2274,9 +2398,21 @@ impl Modal {
     /// Save and apply the draft; with `probe`, then measure the context of
     /// the daemon that applied it.
     fn start_save(&mut self, probe: bool) {
-        let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
+        self.submit_save(draft, probe);
+    }
+
+    fn submit_save(&mut self, draft: Option<Draft>, probe: bool) {
+        let session = Arc::clone(&self.session);
         let applies_saved = draft.is_none();
+        let reviewed = draft
+            .as_ref()
+            .and_then(|edit| edit.fixed_rows)
+            .filter(|rows| rows.remove)
+            .map(|rows| FixedRows {
+                remove: false,
+                ..rows
+            });
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -2310,7 +2446,7 @@ impl Modal {
             } else {
                 session.save_with_progress(draft, control)
             };
-            let outcome = match saved.await {
+            let mut outcome = match saved.await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: applied.retry.is_none(),
@@ -2330,6 +2466,19 @@ impl Modal {
                     reload: false,
                 },
             };
+            // A partial save can return a newer plan, or the revision
+            // already saved before a service activation failed.
+            if !outcome.close
+                && reviewed.is_some()
+                && outcome
+                    .saved
+                    .as_ref()
+                    .is_none_or(|saved| saved.fixed_rows == reviewed)
+            {
+                outcome
+                    .message
+                    .push_str(" Choose the plan change again to retry it.");
+            }
             let _ = sender.send(outcome);
         });
     }
@@ -2355,6 +2504,7 @@ impl Draft {
             extensions,
             auto_update,
             external_inference_slots,
+            fixed_rows,
             gpus,
             agents.permissions,
             agents.max_depth,
@@ -4094,6 +4244,189 @@ mod tests {
     fn text(modal: &mut Modal) -> Vec<String> {
         let (rows, _) = modal.rows(200, 40, Style::default(), Style::default());
         rows.into_iter().map(|line| line.to_string()).collect()
+    }
+
+    fn fixed_modal(measured: bool, limit: Option<u32>) -> (Host, Modal) {
+        let (mut host, _) = memory_modal(&[2], &[1]);
+        host.initial.fixed_rows = Some(FixedRows {
+            requests: 4,
+            window_tokens: 131_072,
+            remove: false,
+        });
+        let mac = host.initial.managed_omlx.as_mut().unwrap();
+        mac.automatic = true;
+        mac.instances = NonZeroU32::MIN;
+        host.max_instances = limit;
+        if !measured {
+            host.instance_report = None;
+        }
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    #[test]
+    fn a_saved_plan_stays_distinct_from_ordinary_capacity_and_defaults_to_keep() {
+        let (host, mut modal) = fixed_modal(true, Some(3));
+        assert_eq!(
+            option(&modal, MainRow::Instances),
+            "Saved plan: 4 concurrent requests at 131,072 tokens each on one copy"
+        );
+        assert!(option(&modal, MainRow::Probe).contains("ordinary capacity"));
+        select_row(&mut modal, MainRow::Instances);
+        assert_eq!(modal.selected, 0);
+        assert!(text(&mut modal).join("\n").contains("quip doctor"));
+        assert_eq!(modal.instance_options()[1], "Automatic (2)");
+        select(&mut modal, 4);
+        assert!(modal.error.as_deref().unwrap().contains("unavailable"));
+        select(&mut modal, 3);
+        assert_eq!(modal.selected, 0);
+        let page = text(&mut modal).join("\n");
+        assert!(page.contains("2 instances") && page.contains("[capacity.plan]"));
+        select(&mut modal, 0);
+        assert!(matches!(modal.mode, Mode::Instances));
+        select(&mut modal, 0);
+        select_row(&mut modal, MainRow::Memory);
+        select(&mut modal, 1);
+        assert!(text(&mut modal).join("\n").contains("SSD-backed"));
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Memory));
+        assert!(modal.draft == host.initial);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+        assert!(host.session.probed.lock().unwrap().is_empty());
+    }
+
+    async fn plan_save(modal: &mut Modal) -> Outcome {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    return outcome;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn automatic_copies_and_ssd_require_a_separate_plan_decision() {
+        for (row, index, limit, probe) in [
+            (MainRow::Instances, 1, None, false),
+            (MainRow::Instances, 2, Some(2), false),
+            (MainRow::Memory, 1, Some(2), true),
+        ] {
+            let (host, mut modal) = fixed_modal(false, limit);
+            select_row(&mut modal, row);
+            select(&mut modal, index);
+            assert!(matches!(modal.mode, Mode::ReplaceRows(_)));
+            assert_eq!(modal.selected, 0);
+            assert!(!modal.pending());
+            select(&mut modal, if probe { 2 } else { 1 });
+            assert!(modal.pending());
+            assert!(plan_save(&mut modal).await.close);
+            assert!(modal.draft == host.initial);
+            let sent = if probe {
+                &host.session.probed
+            } else {
+                &host.session.saved
+            };
+            let sent = sent.lock().unwrap();
+            let [Some(edit)] = sent.as_slice() else {
+                panic!("expected one save");
+            };
+            assert!(edit.fixed_rows.unwrap().remove);
+            let mac = edit.managed_omlx.unwrap();
+            assert_eq!(mac.automatic, index == 1);
+            assert_eq!(mac.instances.get(), 1);
+            assert_eq!(mac.memory == MemoryMode::SsdPle, row == MainRow::Memory);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_replacement_does_not_remove_the_plan_on_the_next_save() {
+        let (mut host, _) = fixed_modal(true, Some(3));
+        host.session = fixture(true).0.session;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select_row(&mut modal, MainRow::Instances);
+        select(&mut modal, 3);
+        select(&mut modal, 1);
+        assert!(!plan_save(&mut modal).await.close);
+        assert!(modal.error.as_deref().unwrap().contains("Choose the plan"));
+        select_row(&mut modal, MainRow::AutoUpdate);
+        select_row(&mut modal, MainRow::Save);
+        assert!(!plan_save(&mut modal).await.close);
+        let saved = host.session.saved.lock().unwrap();
+        let [Some(first), Some(second)] = saved.as_slice() else {
+            panic!("expected two attempted saves");
+        };
+        assert!(first.fixed_rows.unwrap().remove);
+        assert_eq!(first.managed_omlx.unwrap().instances.get(), 2);
+        assert_eq!(second.fixed_rows, host.initial.fixed_rows);
+        assert!(second.managed_omlx == host.initial.managed_omlx);
+        assert_ne!(second.auto_update, host.initial.auto_update);
+    }
+
+    #[tokio::test]
+    async fn a_partial_save_only_suggests_retrying_the_same_saved_plan() {
+        struct Partial(Draft);
+
+        impl Session for Partial {
+            fn validate(&self, _: &Draft) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+                Box::pin(async move {
+                    assert!(draft.unwrap().fixed_rows.unwrap().remove);
+                    Ok(Applied {
+                        message: "Application pending.".into(),
+                        profile: None,
+                        retry: Some(self.0.clone()),
+                    })
+                })
+            }
+        }
+
+        for count in [None, Some(2), Some(4)] {
+            let (_, mut modal) = fixed_modal(true, Some(3));
+            let mut saved = modal.original.clone();
+            saved.fixed_rows = count.map(|requests| FixedRows {
+                requests,
+                window_tokens: 131_072,
+                remove: false,
+            });
+            modal.session = Arc::new(Partial(saved.clone()));
+            select_row(&mut modal, MainRow::Instances);
+            select(&mut modal, 1);
+            select(&mut modal, 1);
+            let outcome = plan_save(&mut modal).await;
+            assert!(!outcome.close);
+            assert_eq!(
+                outcome.message.contains("Choose the plan"),
+                count == Some(4)
+            );
+            assert_eq!(modal.draft.fixed_rows, saved.fixed_rows);
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_without_a_saved_plan_keeps_the_ordinary_retry_message() {
+        let (mut host, _) = measured_modal();
+        host.initial.managed_omlx.as_mut().unwrap().automatic = false;
+        host.instance_report.as_mut().unwrap().measured = 1;
+        host.session = fixture(true).0.session;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select_row(&mut modal, MainRow::Instances);
+        select(&mut modal, 0);
+        assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+        select(&mut modal, 0);
+        let outcome = plan_save(&mut modal).await;
+        assert!(!outcome.close);
+        assert_eq!(outcome.message, "Settings changed elsewhere.");
+        assert!(modal.draft.fixed_rows.is_none());
     }
 
     #[test]

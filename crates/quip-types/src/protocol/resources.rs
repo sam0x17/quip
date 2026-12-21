@@ -171,6 +171,7 @@ pub struct SkillInfo {
     pub path: String,
     pub scope: ResourceScope,
     /// `plugin:<name>` for a Claude plugin skill, drawn as a package group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     /// False when the skill sets `disable-model-invocation`.
     pub model_invocable: bool,

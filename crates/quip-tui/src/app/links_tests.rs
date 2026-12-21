@@ -315,6 +315,52 @@ fn opened(actions: &mut mpsc::Receiver<Action>) -> Vec<String> {
 }
 
 #[test]
+fn cached_history_keeps_link_selection_and_search_overlays_out_of_the_next_frame() {
+    let mut app = chat(true, true);
+    let (tx, _rx) = mpsc::channel(8);
+    let mut terminal = drawn(&mut app);
+    let (column, row) = link_cell(&terminal, "Read ", TARGET);
+    let mut draw = |app: &mut App| {
+        terminal
+            .draw(|frame| app.draw(frame))
+            .unwrap()
+            .buffer
+            .clone()
+    };
+    let clean = draw(&mut app);
+    assert_eq!(draw(&mut app), clean);
+    press(&mut app, &tx, column + 1, row);
+    app.event(
+        wheel(MouseEventKind::Drag(MouseButton::Left), column + 6, row),
+        &tx,
+    );
+    assert!(app.selection.bounds().is_some());
+    let selected = draw(&mut app);
+    assert_ne!(selected, clean);
+    app.history_cells = Default::default();
+    assert_eq!(draw(&mut app), selected);
+    assert_eq!(draw(&mut app), selected);
+    app.reset_selection();
+    assert_eq!(draw(&mut app), clean);
+
+    app.key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::CONTROL.union(crossterm::event::KeyModifiers::SHIFT),
+        ),
+        &tx,
+    );
+    assert!(app.search.is_some());
+    let searched = draw(&mut app);
+    assert_ne!(searched, clean);
+    app.history_cells = Default::default();
+    assert_eq!(draw(&mut app), searched);
+    assert_eq!(draw(&mut app), searched);
+    app.search = None;
+    assert_eq!(draw(&mut app), clean);
+}
+
+#[test]
 fn a_click_on_a_link_opens_its_target() {
     let mut app = chat(true, true);
     let (tx, mut rx) = mpsc::channel(16);

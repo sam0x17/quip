@@ -30,6 +30,8 @@ pub struct Draft {
     /// Configured slots on the external backend, for the automatic child limits.
     pub external_inference_slots: Option<NonZeroU32>,
     pub managed_omlx: Option<ManagedOmlxDraft>,
+    /// Only a saved Mac plan can be removed. No plan is the ordinary default.
+    pub fixed_rows: Option<FixedRows>,
     /// Only managed llama.cpp on an NVIDIA host offers a GPU choice.
     pub gpus: Option<GpuDraft>,
     pub system_prompt: String,
@@ -106,6 +108,16 @@ pub struct GpuInventoryView {
 
 pub type GpuLookup = dyn Fn(&GpuDraft, &str) -> GpuCapacity + Send + Sync;
 pub type GpuFuture = Pin<Box<dyn Future<Output = Result<GpuInventoryView, String>> + Send>>;
+
+/// The saved request limits, independent of the running engine or any
+/// ordinary measurement for separate model copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedRows {
+    pub requests: u8,
+    pub window_tokens: u64,
+    /// Only a replacement proposal carries this flag. Saving it needs confirmation.
+    pub remove: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManagedOmlxDraft {

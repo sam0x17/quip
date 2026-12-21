@@ -807,17 +807,17 @@ pub struct ChatModelState {
     pub context_choices: Vec<u64>,
     /// Why `context_limit` has its value, such as a configured backend limit
     /// or a dated capacity measurement.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context_reason: String,
     /// What raising `context_limit` would take, such as a larger configured
     /// backend limit or a new capacity measurement. Empty from older daemons.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context_hint: String,
     /// `context_limit` is the conservative automatic ceiling of a host
     /// without a capacity measurement, below the configured limit, so a chat
     /// longer than it compacts at its next turn until `quip probe` measures
     /// the host. False from older daemons.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub context_conservative: bool,
     /// The level this chat gets on its current model without a level of its
     /// own: the level saved for that model in `[thinking.models]`, else the
@@ -826,7 +826,7 @@ pub struct ChatModelState {
     /// `None` when the model offers no levels or the daemon is older than
     /// this field. Daemons from before saved thinking levels send their own
     /// default when the model offers it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking: Option<ReasoningLevel>,
     /// The global default level, which the thinking selector marks
     /// ` · default`: the saved `[thinking].default` as a [`ThinkingLevel`] name, as
@@ -977,6 +977,37 @@ mod tests {
         assert!(!wire.contains("thinking_default"));
         assert!(!wire.contains("switch_thinking"));
         assert!(!wire.contains("switch_effort"));
+        let mut wire = serde_json::to_value(&state).unwrap();
+        for key in [
+            "context_reason",
+            "context_hint",
+            "context_conservative",
+            "default_thinking",
+        ] {
+            assert!(wire.get(key).is_none(), "{key}");
+        }
+        wire["context_reason"] = serde_json::json!("");
+        wire["context_hint"] = serde_json::json!("");
+        wire["context_conservative"] = serde_json::json!(false);
+        wire["default_thinking"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<ChatModelState>(wire).unwrap(),
+            state
+        );
+
+        let conservative = ChatModelState {
+            context_reason: "Awaiting a measurement".into(),
+            context_hint: "Run quip probe".into(),
+            context_conservative: true,
+            default_thinking: Some(ReasoningLevel::Off),
+            ..state
+        };
+        let wire = serde_json::to_value(&conservative).unwrap();
+        assert_eq!(wire["context_conservative"], true);
+        assert_eq!(
+            serde_json::from_value::<ChatModelState>(wire).unwrap(),
+            conservative
+        );
     }
 
     #[test]

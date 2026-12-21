@@ -1396,14 +1396,16 @@ impl Transcript {
     /// Draw the calls of the last message that have not settled, which the
     /// last `rows` call left out, for the row it says they go at.
     pub(super) fn render_live(&self, width: u16, live: &Live<'_>) -> (Vec<Line<'static>>, Overlay) {
-        let (Some(at), Some(Piece::Live { calls, spaced })) = (
-            self.cached_live,
-            self.cache
-                .last
-                .iter()
-                .rev()
-                .find(|piece| matches!(piece, Piece::Live { .. })),
-        ) else {
+        let Some(at) = self.cached_live else {
+            return (Vec::new(), Overlay::default());
+        };
+        let Some(Piece::Live { calls, spaced }) = self
+            .cache
+            .last
+            .iter()
+            .rev()
+            .find(|piece| matches!(piece, Piece::Live { .. }))
+        else {
             return (Vec::new(), Overlay::default());
         };
         // The calls are the last message's, and the spawns among them that

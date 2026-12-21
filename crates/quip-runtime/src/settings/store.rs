@@ -1079,6 +1079,13 @@ impl Settings {
             let keys = toml_edit::Key::parse(&change.path)
                 .map_err(|_| SettingsError::Invalid("unreadable settings path"))?;
             copy_leaf(after.as_item_mut(), edited.as_item(), &keys);
+            // A plan is optional, but an empty plan is invalid. Drop its
+            // table once the selected changes remove its final key.
+            if change.path.starts_with("capacity.plan.")
+                && let Some((_, parents)) = keys.split_last()
+            {
+                remove_emptied_tables(&mut after, parents);
+            }
         }
         let mut document = settings_for_merge(self)?;
         merge_changes(

@@ -901,6 +901,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- Fullscreen chats reuse unchanged transcript rows while you type.
+  Live tool output, links and selections still update on every frame.
 - The chat footer shows context usage with a five-character rounded bar
   and a percentage. On narrow screens the bar gives way to the numbers.
 - Saving a new context size in `/model` adds the old and new sizes to the
@@ -1201,6 +1203,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- On Mac, `/settings` shows how many requests share a copy and the
+  context per request in a saved plan. Quip asks before removing the
+  plan to use Automatic, separate copies or SSD-backed embeddings.
 - If another terminal deletes a remote chat while you browse history,
   F7 copies your unfinished draft, including an edited queued message.
 - The background terminal hint and `/ps` now explain that `/close` leaves

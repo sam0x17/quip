@@ -5,7 +5,7 @@ mod queued;
 mod rotating_logo;
 mod working;
 
-pub(super) use document::DocumentView;
+pub(super) use document::{DocumentView, HistoryCells};
 
 pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 
@@ -153,6 +153,7 @@ impl App {
         self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
+            self.history_cells = Default::default();
             return;
         }
         let mut surface = self.surface(area.width, area.height);
@@ -187,6 +188,8 @@ impl App {
         self.logo_visible = document_height > 0 && self.logo_in_view(area.width, top);
         if document_height > 0 {
             self.visible_document(frame, &surface.document, height, top, scrollbar);
+        } else {
+            self.history_cells = Default::default();
         }
         self.view.prompts = std::mem::take(&mut surface.prompts);
         self.view.jump_button = None;
@@ -333,7 +336,7 @@ impl App {
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
-        &self,
+        &mut self,
         frame: &mut Frame,
         document: &DocumentView,
         height: usize,
@@ -351,10 +354,21 @@ impl App {
         } else {
             0..0
         };
-        for (index, row) in (top..(top + height).min(document.len())).enumerate() {
+        let visible = top..(top + height).min(document.len());
+        let cache = if self.fullscreen && !self.ephemeral && !self.anonymous.active() {
+            self.history_cells.prepare(document, visible.clone(), width)
+        } else {
+            self.history_cells = Default::default();
+            false
+        };
+        for (index, row) in visible.enumerate() {
             let rect = Rect::new(area.x, area.y + index as u16, width, 1);
             let line = &document[row];
-            frame.render_widget(line, rect);
+            if cache {
+                self.history_cells.draw(frame, rect, document, row);
+            } else {
+                frame.render_widget(line, rect);
+            }
             let mut style = line.style;
             if self
                 .view
@@ -1025,6 +1039,7 @@ impl App {
     /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
     /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        self.history_cells = Default::default();
         self.note_size(width, height);
         let top_on_screen = self.inline_top_on_screen();
         let mut surface = self.surface(width, height).owned(self.view.focus.clone());
@@ -1390,12 +1405,18 @@ impl App {
         };
         let window = context_window(context);
 
+        let current = self.models.footer_model();
         let mut model = self
             .effective_profile()
             .map(|profile| {
                 // An external model shows its label: `(Claude) claude-opus-5-5`.
-                let name = self.models.model_label().unwrap_or(&profile.model);
-                if !self.models.reasoning_visible() {
+                let name = current
+                    .as_ref()
+                    .map_or(profile.model.as_str(), |row| row.label);
+                if !current
+                    .as_ref()
+                    .map_or(self.models.state().is_none(), |row| row.reasoning)
+                {
                     return name.to_owned();
                 }
                 let thinking = if profile.thinking == "off" {
@@ -1425,21 +1446,18 @@ impl App {
             + 2
             + if window.is_empty() { 0 } else { 3 };
         let fits = |name: &str| reserved + safe_text(name).width() <= width;
-        let expanded = self.models.full_model_name().and_then(|full| {
-            let suffix = model.strip_prefix(self.models.model_label()?)?;
+        let expanded = current.as_ref().and_then(|row| {
+            let full = row.expanded?;
+            let suffix = model.strip_prefix(row.label)?;
             Some(format!("{full}{suffix}"))
         });
-        let qualified = self
-            .models
-            .provider()
-            .filter(|_| self.models.multiple_providers())
-            .and_then(|provider| {
-                expanded
-                    .iter()
-                    .chain([&model])
-                    .map(|name| format!("({provider}) {name}"))
-                    .find(|name| fits(name))
-            });
+        let qualified = current.and_then(|row| row.provider).and_then(|provider| {
+            expanded
+                .iter()
+                .chain([&model])
+                .map(|name| format!("({provider}) {name}"))
+                .find(|name| fits(name))
+        });
         model = qualified
             .or_else(|| expanded.filter(|name| fits(name)))
             .unwrap_or(model);
