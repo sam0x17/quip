@@ -1735,6 +1735,33 @@ fn close_is_a_local_command_even_during_saved_work() {
 }
 
 #[test]
+fn leaving_a_saved_chat_with_jobs_never_sends_a_stop_or_pause() {
+    let (tx, mut rx) = mpsc::channel(4);
+    for active in [false, true] {
+        for shortcut in [false, true] {
+            let mut app = attached();
+            let turn = active.then(|| running(&app));
+            app.run = turn.clone();
+            app.mailbox = Some(Box::new(quip_types::MailboxSummary {
+                running_jobs: 2,
+                ..Default::default()
+            }));
+            let exit = if shortcut {
+                bind(&mut app, &[(AppExit, "f2")]);
+                function(2)
+            } else {
+                app.editor.set_text("/close").unwrap();
+                plain(KeyCode::Enter)
+            };
+            assert!(app.key(exit, &tx));
+            assert_eq!(app.run, turn);
+            assert_eq!(app.mailbox.as_ref().unwrap().running_jobs, 2);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
 fn close_as_an_attached_path_never_detaches() {
     let mut app = attached();
     let id = app.session.as_ref().unwrap().id;

@@ -15,6 +15,7 @@ use crate::{
     goal::{card_status, status_label},
     keymap::{Action::*, Hints},
     links::{self, RowLinks},
+    network::ServiceNotice,
     palette::{editor_border, logo, role},
     row_source::RowSource,
     terminal::RowImage,
@@ -1202,7 +1203,7 @@ impl App {
         }
         // Reserve room before appending the other controls. Their
         // status and any attachment transfer still take priority.
-        if let Some(notice) = &self.service_notice {
+        let notice = self.service_notice.as_ref().map(|notice| {
             let prefix = if self.anonymous.active() {
                 "[anonymous · RAM only] "
             } else if self.fresh.id.is_some() {
@@ -1210,9 +1211,15 @@ impl App {
             } else {
                 ""
             };
-            let available = width.saturating_sub(prefix.width() + 3 + notice.width());
-            cwd = truncate(&safe_text(&cwd), available, "…");
-        }
+            let available = width.saturating_sub(prefix.width() + 3);
+            let label = notice.label(self.background_job_count() > 0, available.saturating_sub(1));
+            cwd = truncate(
+                &safe_text(&cwd),
+                available.saturating_sub(label.width()),
+                "…",
+            );
+            label
+        });
         let controls = jobs && !self.dialog_open() && self.search.is_none();
         let chat = self.keymap.text(TuiInputSubmit);
         let can_chat = controls
@@ -1312,7 +1319,7 @@ impl App {
         if jobs && let Some(models) = self.model_jobs_footer() {
             cwd.push_str(&format!(" • {models}"));
         }
-        if let Some(notice) = &self.service_notice {
+        if let Some(notice) = notice {
             cwd.push_str(&format!(" • {notice}"));
         }
 
@@ -2435,11 +2442,36 @@ fn footer_stats(
     line
 }
 
+impl ServiceNotice {
+    fn label(&self, running_jobs: bool, width: usize) -> String {
+        match self {
+            Self::Building => "building update".into(),
+            Self::Installing(Some(revision)) => format!("installing update {revision}"),
+            Self::Installing(None) => "installing an update".into(),
+            Self::AwaitingActivation => "update awaiting activation".into(),
+            Self::Queued(revision) => {
+                let state = if running_jobs {
+                    "waits for jobs"
+                } else {
+                    "queued"
+                };
+                if let Some(revision) = revision {
+                    let label = format!("update {revision} {state}");
+                    if label.width() <= width {
+                        return label;
+                    }
+                }
+                format!("update {state}")
+            }
+        }
+    }
+}
+
 #[test]
 fn the_build_notice_survives_a_long_project_directory() {
     let mut app = super::fresh::tests::blank();
     app.git_branch = Some("long-branch".repeat(12));
-    app.service_notice = Some("building update".to_owned());
+    app.service_notice = Some(ServiceNotice::Building);
     for width in [40, 80] {
         let line = app.footer_with_jobs(width, true)[0].to_string();
         assert!(line.starts_with("[unsaved] "), "{line}");
@@ -2452,6 +2484,38 @@ fn the_build_notice_survives_a_long_project_directory() {
             .to_string()
             .contains("building update")
     );
+}
+
+#[test]
+fn queued_update_tracks_jobs_without_waiting_for_another_service_poll() {
+    use crate::network::Update;
+    let mut app = super::tests::attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.git_branch = Some("long-branch".repeat(12));
+    let footer = |app: &App, width| app.footer_with_jobs(width, true)[0].to_string();
+    let queued = ServiceNotice::Queued(Some("deadbeef".into()));
+    app.update(Update::ServiceNotice(Some(queued)));
+    assert!(footer(&app, 80).ends_with("update deadbeef queued"));
+    app.update(Update::MailboxSummary {
+        session_id,
+        summary: Some(Box::new(quip_types::MailboxSummary {
+            running_jobs: 1,
+            ..Default::default()
+        })),
+    });
+    assert!(footer(&app, 80).ends_with("update deadbeef waits for jobs"));
+    assert!(footer(&app, 30).ends_with("update waits for jobs"));
+    app.update(Update::ServiceNotice(Some(ServiceNotice::Building)));
+    assert!(footer(&app, 80).ends_with("building update"));
+    app.update(Update::ServiceNotice(Some(ServiceNotice::Queued(None))));
+    assert!(footer(&app, 80).ends_with("update waits for jobs"));
+    app.update(Update::MailboxSummary {
+        session_id,
+        summary: None,
+    });
+    assert!(footer(&app, 80).ends_with("update queued"));
+    app.update(Update::ServiceNotice(None));
+    assert!(!footer(&app, 80).contains("update"));
 }
 
 #[test]

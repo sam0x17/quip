@@ -1201,6 +1201,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The background terminal hint and `/ps` now explain that `/close` leaves
+  saved work running and `/stop` ends all background jobs in this chat.
+  The footer shows when a queued update is waiting for this chat's jobs.
 - `quip models verify` checks optional models removed with `--keep-files`
   without restoring them. Specify a model ID to register it again.
 - On macOS, `quip start` can wait for a login launch to finish checking

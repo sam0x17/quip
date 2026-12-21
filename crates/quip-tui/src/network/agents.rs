@@ -458,6 +458,16 @@ impl Worker {
                         "No background commands are running.".into()
                     });
                 } else if local {
+                    if self.private_scope.is_none() {
+                        let command = if self.paths.is_remote() {
+                            "quip connect"
+                        } else {
+                            "quip resume"
+                        };
+                        rows.push(format!(
+                            "/close leaves these jobs running. Reattach with {command}."
+                        ));
+                    }
                     rows.push("/stop <job-id> stops one. /stop stops all in this chat.".into());
                 } else {
                     rows.push("/jobs kill <job-id> stops one.".into());

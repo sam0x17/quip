@@ -854,7 +854,7 @@ struct App {
     /// The daemon stopped answering, and what its service is doing.
     connection: Option<network::ConnectionView>,
     /// The footer's note on the user service's update queue.
-    service_notice: Option<String>,
+    service_notice: Option<network::ServiceNotice>,
     /// The conservative context ceiling this process last announced, or
     /// found as it attached the chat, so each is said once.
     conservative_context: Option<u64>,

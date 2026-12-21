@@ -42,7 +42,7 @@ pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
 pub(crate) use models::{ModelJobs, ModelJobsUpdate, older_service_note};
 #[cfg(test)]
 pub(crate) use models::{older_build_note, older_pause_note};
-pub(crate) use outage::ConnectionView;
+pub(crate) use outage::{ConnectionView, ServiceNotice};
 use outage::{away_from, away_from_tui};
 pub(crate) use picker::{PickerRow, PickerWatch};
 #[cfg(test)]
@@ -644,7 +644,7 @@ pub(crate) enum Update {
     AnonymousWait(Option<u64>),
     /// The footer's note on the user service's update queue: an update that
     /// is installing or one that waits for the daemon to be free.
-    ServiceNotice(Option<String>),
+    ServiceNotice(Option<ServiceNotice>),
     /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
     /// An export or import failed; upstream reports this as an error line.

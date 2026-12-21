@@ -21,6 +21,16 @@ const REREAD: Duration = Duration::from_secs(1);
 /// How often a connected chat reads the update queue for its footer.
 const SERVICE_POLL: Duration = Duration::from_secs(2);
 
+/// The local service's state. The footer also knows which jobs are still
+/// running in this chat, which can change between service polls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceNotice {
+    Building,
+    Queued(Option<String>),
+    Installing(Option<String>),
+    AwaitingActivation,
+}
+
 /// The daemon has stopped answering. The app draws it in the progress row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionView {
@@ -125,7 +135,7 @@ pub(super) struct Link {
     next_attempt: Option<Instant>,
     backoff: Backoff,
     /// The footer's update notice, and when the queue was read.
-    notice: Option<String>,
+    notice: Option<ServiceNotice>,
     polled: Option<Instant>,
 }
 
@@ -350,19 +360,13 @@ impl Worker {
         }
         self.link.polled = Some(now);
         let notice = match daemon_transition(&self.paths) {
-            DaemonTransition::AwaitingActivation => Some("update awaiting activation".into()),
-            DaemonTransition::Updating { revision } => Some(match revision {
-                Some(revision) => format!("installing update {revision}"),
-                None => "installing an update".into(),
-            }),
+            DaemonTransition::AwaitingActivation => Some(ServiceNotice::AwaitingActivation),
+            DaemonTransition::Updating { revision } => Some(ServiceNotice::Installing(revision)),
             _ => queued_update(&self.paths)
-                .map(|queued| match queued.revision {
-                    Some(revision) => format!("update {revision} queued"),
-                    None => "update queued".into(),
-                })
+                .map(|queued| ServiceNotice::Queued(queued.revision))
                 .or_else(|| {
                     quip_runtime::daemon_state::building_update(&self.paths)
-                        .then(|| "building update".into())
+                        .then_some(ServiceNotice::Building)
                 }),
         };
         if notice != self.link.notice {

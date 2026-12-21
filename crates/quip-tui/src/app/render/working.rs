@@ -98,6 +98,13 @@ impl App {
         status("")
     }
 
+    pub(super) fn background_job_count(&self) -> usize {
+        self.mailbox.as_ref().map_or(0, |summary| {
+            // Legacy daemons return only the first two previews.
+            (summary.running_jobs as usize).max(summary.jobs.len())
+        })
+    }
+
     /// Return a decorated top rule when the status fits on the editor.
     /// Modals without an editor and longer statuses need their own rows.
     pub(super) fn layout_progress(
@@ -106,10 +113,7 @@ impl App {
         progress: Option<(&str, String)>,
         width: u16,
     ) -> Option<Line<'static>> {
-        let count = self.mailbox.as_ref().map_or(0, |summary| {
-            // Legacy daemons return only the first two previews.
-            (summary.running_jobs as usize).max(summary.jobs.len())
-        });
+        let count = self.background_job_count();
         if count == 0 && progress.is_none() {
             return None;
         }
@@ -118,10 +122,18 @@ impl App {
             super::super::tree::summary::progress_row(self.spinner(), spinner, message)
         });
         if count > 0 {
-            let plural = if count == 1 { "" } else { "s" };
-            let label = format!("{count} background terminal{plural} running");
-            let full = format!("{label} · /ps to view · /stop to close");
-            let compact = format!("{count} terminal{plural} · /ps · /stop");
+            // A turn has its own exit shortcut. Once it finishes the jobs
+            // can still be running, and /stop would kill all of them.
+            let detach = line.is_none()
+                && self.session.is_some()
+                && !self.ephemeral
+                && !self.anonymous.active()
+                && !self.switching
+                && !self.dialog_open()
+                && !self.interrupt_blocked()
+                && self.editor.is_empty()
+                && self.attachments.is_empty();
+            let full = job_controls(count, detach, width.saturating_sub(1));
             if let Some(row) = &mut line
                 && row.width() + 3 + full.width() <= width
             {
@@ -131,9 +143,8 @@ impl App {
                 if let Some(row) = line.take() {
                     dock.push(clip_line(row, width));
                 }
-                let text = if full.width() < width { full } else { compact };
                 dock.push(clip_line(
-                    Line::styled(format!(" {text}"), role("dim")),
+                    Line::styled(format!(" {full}"), role("dim")),
                     width,
                 ));
                 dock.push(Line::raw(""));
@@ -157,6 +168,39 @@ impl App {
         dock.push(Line::raw(""));
         None
     }
+}
+
+/// Drop whole hints when space is tight. Never show /stop without its scope.
+fn job_controls(count: usize, detach: bool, width: usize) -> String {
+    let (plural, object) = if count == 1 {
+        ("", "it")
+    } else {
+        ("s", "them")
+    };
+    let label = format!("{count} background terminal{plural}");
+    let full = if detach {
+        format!("{label} · /close keeps {object} running · /ps view · /stop ends all")
+    } else {
+        format!("{label} running · /ps to view · /stop ends all")
+    };
+    if full.width() <= width {
+        return full;
+    }
+    let mut compact = format!("{count} job{plural}");
+    for hint in [
+        detach.then_some("/close to detach"),
+        Some("/ps"),
+        Some("/stop ends all"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if compact.width() + 3 + hint.width() <= width {
+            compact.push_str(" · ");
+            compact.push_str(hint);
+        }
+    }
+    compact
 }
 
 #[cfg(test)]
@@ -265,26 +309,76 @@ mod tests {
             .unwrap();
         assert_eq!(rule.width(), 160);
         assert!(dock.is_empty());
-        assert!(rule.to_string().contains("Working (0s • esc to interrupt, ctrl+d to close without stopping) · 3 background terminals running · /ps to view · /stop to close"));
+        assert!(rule.to_string().contains("Working (0s • esc to interrupt, ctrl+d to close without stopping) · 3 background terminals running · /ps to view · /stop ends all"));
         dock.clear();
         assert!(
             app.layout_progress(&mut dock, Some(("accent", app.working_label(80))), 80)
                 .is_none()
         );
         assert!(dock[0].to_string().contains("esc to interrupt"));
-        assert!(dock[1].to_string().ends_with("/stop to close"));
+        assert!(dock[1].to_string().ends_with("/stop ends all"));
         assert!(dock.iter().all(|row| row.width() <= 80));
         dock.clear();
         app.mailbox.as_mut().unwrap().running_jobs = 1;
         assert!(app.layout_progress(&mut dock, None, 80).is_none());
         assert_eq!(
             dock[0].to_string(),
-            " 1 background terminal running · /ps to view · /stop to close"
+            " 1 background terminal · /close keeps it running · /ps view · /stop ends all"
         );
         dock.clear();
         app.mailbox = None;
         assert!(app.layout_progress(&mut dock, None, 80).is_none());
         assert!(dock.is_empty());
+    }
+
+    #[test]
+    fn saved_jobs_explain_detaching_and_never_clip_a_command() {
+        let mut app = attached();
+        // A legacy summary has only the previews.
+        app.mailbox = Some(Box::new(MailboxSummary {
+            jobs: vec![quip_types::BackgroundJob {
+                id: quip_types::JobId::new(),
+                label: "fixture".into(),
+                started_at: 1,
+            }],
+            ..Default::default()
+        }));
+        let row = |app: &App, width| {
+            let mut dock = Vec::new();
+            assert!(app.layout_progress(&mut dock, None, width).is_none());
+            assert!(dock[0].width() <= usize::from(width));
+            dock[0].to_string()
+        };
+        assert!(row(&app, 80).contains("/close keeps it running"));
+        app.mailbox.as_mut().unwrap().running_jobs = 3;
+        for width in [80, 100, 120] {
+            let text = row(&app, width);
+            assert_eq!(
+                text,
+                " 3 background terminals · /close keeps them running · /ps view · /stop ends all"
+            );
+        }
+        for width in 1..=120 {
+            let text = row(&app, width);
+            for word in text.split_whitespace().filter(|word| word.starts_with('/')) {
+                assert!(
+                    matches!(word, "/close" | "/ps" | "/stop"),
+                    "{width}: {text}"
+                );
+            }
+            if text.contains("/stop") {
+                assert!(text.ends_with("/stop ends all"), "{width}: {text}");
+            }
+        }
+        assert!(row(&app, 40).contains("/close to detach"));
+        app.editor.set_text("unsent").unwrap();
+        assert!(!row(&app, 80).contains("/close"));
+        app.editor.clear();
+        app.ephemeral = true;
+        assert!(!row(&app, 80).contains("/close"));
+        app.ephemeral = false;
+        app.anonymous.id = Some(app.session.as_ref().unwrap().id);
+        assert!(!row(&app, 80).contains("/close"));
     }
 
     #[test]

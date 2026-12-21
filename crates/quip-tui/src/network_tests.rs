@@ -6662,6 +6662,7 @@ async fn chat_jobs_list_and_stop_only_running_commands_in_the_attached_session()
                 parse_ps(""),
                 "Job 3c4d5e6f in this chat, running 3 min: cargo build --release\n\
                  Job ca11ab1e in this chat, running 3 min: cargo build --release\n\
+                 /close leaves these jobs running. Reattach with quip resume.\n\
                  /stop <job-id> stops one. /stop stops all in this chat.",
             ),
             (

@@ -115,7 +115,9 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 The Git install checks for updates when you open a terminal chat and every five minutes while it stays open. All terminals share the same check interval. With `quip connect`, each machine uses its own settings. Quip builds in the background and switches between turns once all active work finishes. An untouched blank tab reopens automatically. Edited unsaved chats and temporary chats hold the update until saved or closed.
 
-Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
+To update without leaving a saved chat, run `quip update --wait` in a second terminal. The new build takes over once all active turns and background jobs across chats finish. Closing a saved chat leaves its jobs running. Use `/ps` to check this chat or `/jobs` to check across chats. The in-chat `/reload` command refreshes settings and resources in the current build.
+
+You can turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
 Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
 
@@ -165,9 +167,11 @@ For a later check, agents can set a one-shot timer with `agent_wait` instead of 
 
 Quip’s `bash` tool uses the chat’s saved `$SHELL`, defaulting to `/bin/sh`. In zsh, an unmatched glob can stop a command. Pass quoted patterns to `find`, as in `find . -name '*.yml'`. Keep commands in the foreground inside that shell and use the tool’s `background=true` for long jobs. When the shell exits Quip stops remaining members of its process group and briefly drains buffered output. Give the program inside a terminal recording its own deadline. A descendant that starts a separate session can survive.
 
-The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs and `/stop` to stop them. Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
+The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs. To leave them running, type `/close` or press Ctrl-D with an empty message box. Return with `quip resume`. To stop just one job, use `/stop <job-id>`. **`/stop` by itself stops every background job in this chat.**
 
-Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Press Ctrl-D with an empty message box or type `/close` to disconnect and leave saved work running. To pause the work and close, press Ctrl-C twice within half a second.
+Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
+
+Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. To pause the work and close, press Ctrl-C twice within half a second.
 
 ### Goals and agents
 
