@@ -21,4 +21,4 @@
  ↑↓ navigate · enter next · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-○ 0.0% (auto)                        (OpenAI-compatible) qwen3.6-35b • high • 1M
+◖░░░◗ 0.0% (auto)                    (OpenAI-compatible) qwen3.6-35b • high • 1M

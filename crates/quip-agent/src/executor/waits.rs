@@ -65,11 +65,20 @@ pub(super) async fn named<F: Future>(
 pub(crate) struct SummaryWait<'a> {
     progress: &'a mut Progress,
     pub(super) stop: &'a Cancellation,
+    pub(super) context_changes: Option<&'a watch::Receiver<()>>,
 }
 
 impl<'a> SummaryWait<'a> {
-    pub(super) fn new(progress: &'a mut Progress, stop: &'a Cancellation) -> Self {
-        Self { progress, stop }
+    pub(super) fn new(
+        progress: &'a mut Progress,
+        stop: &'a Cancellation,
+        context_changes: Option<&'a watch::Receiver<()>>,
+    ) -> Self {
+        Self {
+            progress,
+            stop,
+            context_changes,
+        }
     }
 
     pub(crate) fn summarized(&mut self, bytes: u64) {
@@ -83,6 +92,8 @@ impl<'a> SummaryWait<'a> {
             biased;
             _ = self.stop.cancelled() =>
                 Err(ModelError::new(ErrorKind::Cancelled, "summary cancelled before dispatch")),
+            _ = super::wait_for_resize(self.context_changes) =>
+                Err(ModelError::new(ErrorKind::Cancelled, "context changed before summary dispatch")),
             result = observe(self.progress, TurnWait::Queued { ahead: 0 }, wait, true) => result,
         }
     }

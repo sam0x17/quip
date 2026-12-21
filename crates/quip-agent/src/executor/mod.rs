@@ -86,7 +86,7 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// The reason a run blocks when its context needs compaction and automatic
 /// compaction is off, as upstream stops with `compaction.enabled = false`.
@@ -546,6 +546,9 @@ pub trait InferenceRouter: Send + Sync {
 /// How one execution runs, beyond its lease and cancellation.
 #[derive(Default)]
 pub struct RunOptions<'a> {
+    /// A saved window change invalidates routing and budgeting only until
+    /// the provider starts a request. Never cancel a stream or a tool for it.
+    pub context_changes: Option<watch::Receiver<()>>,
     /// The active goal or agent wake instructions to add to the request.
     pub goal_prompt: Option<&'a str>,
     /// Only a goal controller grants recovery beyond ordinary retry limits.
@@ -902,6 +905,7 @@ impl Executor {
         let mut projection_cache = None;
         let mut priority = None;
         let mut route_turn: Option<RouteTurn> = None;
+        let mut context_changes = options.context_changes;
         'request: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -1174,6 +1178,23 @@ impl Executor {
             if answer.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
                 return self.end_answer(lease).await;
             }
+            // A different window needs its own reservation. An old retry
+            // ticket is tied to the previous size. Keep the retry limits,
+            // but let the new window decide whether it needs compaction.
+            if let Some(changes) = &mut context_changes
+                && changes.has_changed().unwrap_or(false)
+            {
+                changes.mark_unchanged();
+                priority = None;
+                pool_retry = None;
+                retry.recovered_capacity = false;
+                retry.compact_first = false;
+            }
+            let resized = || {
+                context_changes
+                    .as_ref()
+                    .is_some_and(|changes| changes.has_changed().unwrap_or(false))
+            };
             progress.phase(TurnPhase::WaitingForModel);
             let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
@@ -1192,6 +1213,7 @@ impl Executor {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
+                    _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
                     route = waits::routed(
                         progress,
                         router.route_turn(run.session_id, Some(run.id), self.private, turn),
@@ -1264,6 +1286,7 @@ impl Executor {
                     priority = Some(ticket);
                     continue 'request;
                 }
+                _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
                 permit = admission.queued(progress) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let mut permit = (slot, inference_lease);
@@ -1273,6 +1296,9 @@ impl Executor {
             // loop top, outside the admission lease. Tools switched off
             // while waiting are removed by recheck_permissions below.
             let needs_refresh = async || {
+                if resized() {
+                    return true;
+                }
                 let Ok(latest) = self.current_permissions() else {
                     return true;
                 };
@@ -1301,6 +1327,7 @@ impl Executor {
                         priority = Some(ticket);
                         continue 'request;
                     }
+                    _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
                     result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
                 };
                 if let Err(reason) = dispatch {
@@ -1422,6 +1449,11 @@ impl Executor {
                 }
             }
             let attempt = loop {
+                // A summary already in flight can finish and commit. Route
+                // the next request again before using its resulting context.
+                if resized() {
+                    continue 'request;
+                }
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
@@ -1600,6 +1632,9 @@ impl Executor {
                         }
                     }
                 }
+                if resized() {
+                    continue 'request;
+                }
                 policy = policy.with_fixed_costs(costs.fixed);
                 // Before any request or compaction: compaction never removes
                 // these costs, so a chat they leave no room in cannot run.
@@ -1635,7 +1670,10 @@ impl Executor {
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
-                            (signals, SummaryWait::new(progress, &stop)),
+                            (
+                                signals,
+                                SummaryWait::new(progress, &stop, context_changes.as_ref()),
+                            ),
                         )
                         .await
                     {
@@ -1714,7 +1752,10 @@ impl Executor {
                                     policy,
                                     &costs,
                                     CompactionReason::RequestLimit,
-                                    (signals, SummaryWait::new(progress, &stop)),
+                                    (
+                                        signals,
+                                        SummaryWait::new(progress, &stop, context_changes.as_ref()),
+                                    ),
                                 )
                                 .await
                             {
@@ -1779,6 +1820,9 @@ impl Executor {
                             mark_pool_retry(error);
                         }
                     }
+                    if resized() {
+                        continue 'request;
+                    }
                     if count.is_err()
                         && let Some(ticket) = gate.and_then(InferenceGate::reassign_refused)
                     {
@@ -1841,7 +1885,10 @@ impl Executor {
                                     policy,
                                     &costs,
                                     CompactionReason::CapacityRecovery,
-                                    (signals, SummaryWait::new(progress, &stop)),
+                                    (
+                                        signals,
+                                        SummaryWait::new(progress, &stop, context_changes.as_ref()),
+                                    ),
                                 )
                                 .await
                             {
@@ -1940,7 +1987,10 @@ impl Executor {
                             policy,
                             &costs,
                             reason,
-                            (signals, SummaryWait::new(progress, &stop)),
+                            (
+                                signals,
+                                SummaryWait::new(progress, &stop, context_changes.as_ref()),
+                            ),
                         )
                         .await
                     {
@@ -2017,6 +2067,7 @@ impl Executor {
                                 priority = Some(ticket);
                                 continue 'request;
                             }
+                            _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
                             result = waits::named(progress, TurnWait::Queued { ahead: 0 }, wait) => result,
                         };
                         if let Err(mut error) = settled {
@@ -2085,7 +2136,8 @@ impl Executor {
                     // A worker check can finish in the same poll that
                     // requests a pause. Return to the loop before marking
                     // this request sent, even if the worker is ready.
-                    stale = self.current_permissions() != Ok(prepared_permissions)
+                    stale = resized()
+                        || self.current_permissions() != Ok(prepared_permissions)
                         || self.images_blocked() != block_images
                         || self.current_security() != security
                         || self.external_revisions() != external_seen
@@ -2193,7 +2245,10 @@ impl Executor {
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
-                            (signals, SummaryWait::new(progress, &stop)),
+                            (
+                                signals,
+                                SummaryWait::new(progress, &stop, context_changes.as_ref()),
+                            ),
                         )
                         .await
                     {
@@ -2795,6 +2850,17 @@ fn framed_since_reply(projection: &NativeProjection, framing: &str) -> bool {
         }
     }
     false
+}
+
+/// Observe a resize without consuming it. The next routing pass clears
+/// the notification together with the old reservation and retry state.
+async fn wait_for_resize(changes: Option<&watch::Receiver<()>>) {
+    if let Some(mut pending) = changes.cloned()
+        && pending.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 async fn wait_for_engine_revoke(revoked: Option<&Cancellation>) {

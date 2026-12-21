@@ -2476,12 +2476,21 @@ impl Supervisor {
                     .any(|item| matches!(item, ChatModelChange::Model(_))),
                 _ => false,
             };
+            let local = preferences.context_tokens;
+            let external = preferences.context_by_model.clone();
             models.apply(&mut preferences, update.change)?;
-            let turn = self
+            let active = self
                 .active
                 .values()
-                .find(|run| switches_model && run.session_id == session_id)
+                .find(|run| run.session_id == session_id);
+            let turn = active
+                .filter(|_| switches_model)
                 .and_then(|run| run.turn_models.clone());
+            let resize = active
+                .filter(|_| {
+                    local != preferences.context_tokens || external != preferences.context_by_model
+                })
+                .map(|run| run.context_updates.clone());
             preferences = journal
                 .call(move |store| {
                     let saved = store.set_chat_model_preferences(
@@ -2492,6 +2501,11 @@ impl Supervisor {
                     // Publish the switch before another journal read can observe it.
                     if let Some(turn) = turn {
                         let _ = turn.switched.set(saved.revision);
+                    }
+                    // Only a committed edit may invalidate the active run's
+                    // reservation. Its next route reads the saved values.
+                    if let Some(resize) = resize {
+                        resize.send_replace(());
                     }
                     Ok(saved)
                 })

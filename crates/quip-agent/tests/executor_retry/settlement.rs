@@ -12,6 +12,7 @@ enum Step {
     Pressure,
     Redirect,
     Narrow(Arc<AtomicBool>),
+    Resize(tokio::sync::watch::Sender<()>),
     Wait,
 }
 
@@ -38,6 +39,11 @@ impl Script {
             Step::Redirect => {
                 let _guard = DropFlag(&self.dropped);
                 self.redirect.notify_one();
+                std::future::pending().await
+            }
+            Step::Resize(edit) => {
+                let _guard = DropFlag(&self.dropped);
+                edit.send_replace(());
                 std::future::pending().await
             }
             Step::Wait => {
@@ -374,6 +380,47 @@ async fn a_reroute_drops_the_wait_before_admitting_the_unsent_reply_again() {
     assert_eq!(charges(&rows).len(), 2);
     assert_eq!(rows.sizes.lock().unwrap().len(), 1);
     assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_window_edit_releases_a_queued_summary_and_replans_the_unsent_request() {
+    let server = FakeServer::start(vec![capacity_error(), answer("Now fits.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let (edit, changes) = tokio::sync::watch::channel(());
+    let rows = variable([Step::Admit, Step::Resize(edit.clone()), Step::Admit]);
+    fixture.executor.inference_gate = Some(rows.clone());
+    let outcome = tokio::time::timeout(
+        HANG,
+        fixture.executor.execute_with(
+            fixture.run.lease(),
+            Cancellation::new(),
+            RunOptions {
+                context_changes: Some(changes),
+                ..RunOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("the resize must release the summary wait")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        rows.settlement
+            .as_ref()
+            .unwrap()
+            .dropped
+            .load(Ordering::SeqCst)
+    );
+    assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+    assert_eq!(charges(&rows).len(), 3);
+    assert_eq!(rows.sizes.lock().unwrap().len(), 2);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.get("tools").is_some())
+    );
 }
 
 async fn pause_streaming_summary(rows: Arc<SharedRows>) {

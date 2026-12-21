@@ -2453,3 +2453,70 @@ fn pasting_a_model_search_updates_the_choice_even_if_the_row_number_is_unchanged
         ChatModelChange::Model("qwen4-standard".into())
     );
 }
+
+#[test]
+fn context_save_adds_one_timeline_entry_even_when_a_refresh_arrives_first() {
+    let mut app = attached();
+    let run = running(&app);
+    app.run = Some(run.clone());
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    let mut saved_change = |revision| {
+        let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
+            panic!("expected a chat model update");
+        };
+        assert_eq!(update.expected_revision, revision);
+        update.change
+    };
+    let context_lines = |app: &mut App| {
+        app.transcript
+            .rows(120)
+            .iter()
+            .map(|row| row.to_string().trim().to_owned())
+            .filter(|row| row.starts_with("Context window "))
+            .collect::<Vec<_>>()
+    };
+    let change = ChatModelChange::Batch(vec![
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+        ChatModelChange::Context(Some(262_144)),
+    ]);
+    app.set_chat_model(&actions, change.clone());
+    assert_eq!(saved_change(state.preferences.revision), change);
+    state.preferences.revision += 1;
+    state.preferences.context_tokens = Some(262_144);
+    state.display.context_tokens = 262_144;
+    chat_model_update(&mut app, &state, None);
+    assert!(context_lines(&mut app).is_empty());
+    chat_model_update(&mut app, &state, Some(change));
+    chat_model_update(&mut app, &state, None);
+    assert_eq!(
+        context_lines(&mut app),
+        ["Context window 1M → 256K · saved for the next model request"]
+    );
+    assert_eq!(app.run.as_ref().unwrap().lease(), run.lease());
+    assert!(!app.status.contains("next model request"));
+
+    // An unsuccessful save must not claim the refreshed window as its own.
+    app.set_chat_model(&actions, ChatModelChange::Context(None));
+    let change = saved_change(state.preferences.revision);
+    state.preferences.revision += 1;
+    state.preferences.context_tokens = None;
+    state.display.context_tokens = 1_048_576;
+    app.chat_models_update(
+        state.session_id,
+        Some(Box::new(state.clone())),
+        Some(change),
+        Some("Conflict: settings changed".into()),
+    );
+    assert_eq!(context_lines(&mut app).len(), 1);
+
+    app.run = None;
+    app.set_chat_model(&actions, ChatModelChange::Context(Some(524_288)));
+    let change = saved_change(state.preferences.revision);
+    state.preferences.revision += 1;
+    state.preferences.context_tokens = Some(524_288);
+    state.display.context_tokens = 524_288;
+    chat_model_update(&mut app, &state, Some(change));
+    assert_eq!(context_lines(&mut app)[1], "Context window 1M → 512K");
+}

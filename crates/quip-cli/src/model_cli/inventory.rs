@@ -254,7 +254,7 @@ pub(crate) struct ServiceJobs {
     pub(crate) jobs: Vec<ModelJob>,
 }
 
-fn config_flag(config: &Path, host: &Host) -> String {
+pub(super) fn config_flag(config: &Path, host: &Host) -> String {
     if host.default_config.as_deref().map(absolute).as_deref() == Some(config) {
         String::new()
     } else {

@@ -181,6 +181,8 @@ impl Executor {
         // A parent can pause a child without cancelling its tools. Stop
         // summary work even after admission, including on a fixed route.
         let stop = wait.stop;
+        let changes = wait.context_changes;
+        let resized = || changes.is_some_and(|updates| updates.has_changed().unwrap_or(false));
         let mut costs = costs.clone();
         if !costs.system_counted {
             let count = tokio::select! {
@@ -204,6 +206,9 @@ impl Executor {
             .controller_notes(loaded.branch.session_id)
             .await?
             .unwrap_or_default();
+        if resized() {
+            return Ok(Compacted::Refresh);
+        }
         costs.fixed.other = costs
             .fixed
             .other
@@ -238,7 +243,9 @@ impl Executor {
         // The summarizer's input is marked like an agent request, so data
         // cannot forge its turns or pass as the user's request.
         let security = || self.current_security();
-        let cancelled = || cancellation.is_cancelled() || stop.is_cancelled();
+        // This guard runs before each chunk. A resize never interrupts a
+        // summary already streaming, even if the new window is smaller.
+        let cancelled = || cancellation.is_cancelled() || stop.is_cancelled() || resized();
         let mut summarizer =
             LiveSummarizer::new(provider, pool, &security, &cancelled).with_wait(wait);
         let maximum = plan.maximum_summary_tokens;
@@ -260,7 +267,7 @@ impl Executor {
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(CompactionError::Cancelled) if summarizer.marking_changed() => {
+            Err(CompactionError::Cancelled) if summarizer.marking_changed() || resized() => {
                 return Ok(Compacted::Refresh);
             }
             Err(error) => {

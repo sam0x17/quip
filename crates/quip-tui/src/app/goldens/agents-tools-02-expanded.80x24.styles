@@ -36,4 +36,5 @@ cursor hidden
 20 0..1 reversed
 21 0..80 fg=#d51dd4
 22 0..80 fg=#7f7f7f
-23 0..80 fg=#7f7f7f
+23 0..5 fg=#e45be2
+23 5..80 fg=#7f7f7f

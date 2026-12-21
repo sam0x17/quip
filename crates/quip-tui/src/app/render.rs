@@ -1374,15 +1374,12 @@ impl App {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
+        let meter = context_meter(used, context);
         let context_stat = if context == 0 {
             "?/0".to_owned()
         } else {
             let auto = if auto { " (auto)" } else { "" };
-            format!(
-                "{} {:.1}%{auto}",
-                context_wheel(used, context),
-                used as f64 / context as f64 * 100.0
-            )
+            format!("{:.1}%{auto}", used as f64 / context as f64 * 100.0)
         };
         let window = context_window(context);
 
@@ -1412,6 +1409,8 @@ impl App {
             if safe_text(&qualified).width()
                 + counters.width()
                 + usize::from(!counters.is_empty())
+                + meter.width()
+                + usize::from(!meter.is_empty())
                 + context_stat.width()
                 + window.width()
                 + 2
@@ -1465,7 +1464,14 @@ impl App {
         };
         [
             location,
-            footer_stats(&counters, &context_stat, &safe_text(&model), &window, width),
+            footer_stats(
+                &counters,
+                meter,
+                &context_stat,
+                &safe_text(&model),
+                &window,
+                width,
+            ),
         ]
     }
 
@@ -2298,30 +2304,51 @@ fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, fram
     }
 }
 
-fn context_wheel(used: u64, context: u64) -> char {
+/// Two rounded ends and three full-height cells, filled in quarters.
+/// Keep the last quarter open until the window is actually full.
+fn context_meter(used: u64, context: u64) -> &'static str {
     if context == 0 {
-        return '?';
+        return "";
     }
-    // Round to the nearest quarter. Keep the percentage alongside it.
-    let index = (u128::from(used.min(context)) * 4 + u128::from(context / 2)) / u128::from(context);
-    ['○', '◔', '◑', '◕', '●'][index as usize]
+    if used >= context {
+        return "◖███◗";
+    }
+    let steps = (u128::from(used) * 12 + u128::from(context / 2)) / u128::from(context);
+    [
+        "◖░░░◗",
+        "◖▎░░◗",
+        "◖▌░░◗",
+        "◖▊░░◗",
+        "◖█░░◗",
+        "◖█▎░◗",
+        "◖█▌░◗",
+        "◖█▊░◗",
+        "◖██░◗",
+        "◖██▎◗",
+        "◖██▌◗",
+        "◖██▊◗",
+    ][steps.min(11) as usize]
 }
 
-#[cfg(test)]
 #[test]
-fn context_wheel_tracks_usage_even_at_large_or_overfull_windows() {
-    for (used, glyph) in [
-        (0, '○'),
-        (25, '◔'),
-        (50, '◑'),
-        (75, '◕'),
-        (100, '●'),
-        (101, '●'),
+fn context_meter_tracks_usage_even_at_large_or_overfull_windows() {
+    for (used, expected) in [
+        (0, "◖░░░◗"),
+        (8, "◖▎░░◗"),
+        (25, "◖▊░░◗"),
+        (50, "◖█▌░◗"),
+        (75, "◖██▎◗"),
+        (99, "◖██▊◗"),
+        (100, "◖███◗"),
+        (101, "◖███◗"),
     ] {
-        assert_eq!(context_wheel(used, 100), glyph);
+        let meter = context_meter(used, 100);
+        assert_eq!(meter, expected);
+        assert_eq!(meter.width(), 5);
     }
-    assert_eq!(context_wheel(0, 0), '?');
-    assert_eq!(context_wheel(u64::MAX, u64::MAX), '●');
+    assert_eq!(context_meter(0, 0), "");
+    assert_eq!(context_meter(u64::MAX, u64::MAX), "◖███◗");
+    assert_eq!(context_meter(u64::MAX / 2, u64::MAX), "◖█▌░◗");
 }
 
 /// Managed windows use powers of two. Providers also advertise decimal
@@ -2340,6 +2367,7 @@ pub(super) fn context_window(tokens: u64) -> String {
 
 fn footer_stats(
     counters: &str,
+    meter: &'static str,
     gauge: &str,
     model: &str,
     window: &str,
@@ -2349,6 +2377,11 @@ fn footer_stats(
     // window nor half a percentage would be a truthful number.
     let separator = if window.is_empty() { "" } else { " • " };
     let right_width = model.width() + separator.width() + window.width();
+    // If the full bar would displace the model, keep the numeric
+    // reading. On the narrowest terminals show it without the auto label.
+    let show_meter =
+        !meter.is_empty() && meter.width() + 1 + gauge.width() + right_width + 2 <= width;
+    let meter_width = if show_meter { meter.width() + 1 } else { 0 };
     let gauge = if gauge.width() + window.width() + 2 > width {
         gauge.strip_suffix(" (auto)").unwrap_or(gauge)
     } else {
@@ -2356,27 +2389,38 @@ fn footer_stats(
     };
     let mut left = String::new();
     for counter in counters.split_whitespace() {
-        if left.width() + counter.width() + 1 + gauge.width() + 2 + right_width > width {
+        if left.width() + counter.width() + 1 + meter_width + gauge.width() + 2 + right_width
+            > width
+        {
             break;
         }
         left.push_str(counter);
         left.push(' ');
     }
-    if gauge.width() + window.width() + 2 <= width {
-        left.push_str(gauge);
+    let gauge = if gauge.width() + window.width() + 2 <= width {
+        gauge
     } else if window.is_empty() {
         return Line::styled(truncate(gauge, width, ""), role("dim"));
     } else if window.width() > width {
         return Line::default();
-    }
-    let room = width.saturating_sub(left.width() + 2 + separator.width() + window.width());
+    } else {
+        ""
+    };
+    let left_width = left.width() + meter_width + gauge.width();
+    let room = width.saturating_sub(left_width + 2 + separator.width() + window.width());
     let right = if room < 3 && !window.is_empty() {
         window.to_owned()
     } else {
         format!("{}{separator}{window}", truncate(model, room, "…"))
     };
-    let padding = width.saturating_sub(left.width() + right.width());
-    Line::styled(format!("{left}{}{right}", " ".repeat(padding)), role("dim"))
+    let padding = width.saturating_sub(left_width + right.width());
+    let mut line = Line::styled(left, role("dim"));
+    if show_meter {
+        line.push_span(Span::styled(meter, role("accent")));
+        line.push_span(" ");
+    }
+    line.push_span(format!("{gauge}{}{right}", " ".repeat(padding)));
+    line
 }
 
 #[test]
@@ -2414,7 +2458,8 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
     for width in 0..100 {
         let line = footer_stats(
             "↑56 ↓10",
-            "◔ 23.5% (auto)",
+            context_meter(235, 1000),
+            "23.5% (auto)",
             "長いモデル • high",
             "256K",
             width,
@@ -2423,8 +2468,19 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
         if width >= 4 {
             assert!(line.to_string().ends_with("256K"));
         }
-        if width >= 13 {
-            assert!(line.to_string().contains("◔ 23.5%"));
+        let text = line.to_string();
+        if width >= 11 {
+            assert!(text.contains("23.5%"), "{width}: {text}");
+        }
+        if width >= 18 {
+            assert!(text.contains("23.5% (auto)"), "{width}: {text}");
+        }
+        if text.contains(['◖', '◗', '▊', '░']) || width >= 60 {
+            assert!(text.contains("◖▊░░◗ 23.5% (auto)"), "{width}: {text}");
+            assert!(
+                text.ends_with("長いモデル • high • 256K"),
+                "{width}: {text}"
+            );
         }
     }
 }

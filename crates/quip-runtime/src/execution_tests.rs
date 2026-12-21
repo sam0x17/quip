@@ -339,6 +339,7 @@ impl Fixture {
             lease.run_id,
             ActiveRun {
                 turn_models: None,
+                context_updates: tokio::sync::watch::Sender::new(()),
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -550,6 +551,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
             run.id,
             ActiveRun {
                 turn_models: None,
+                context_updates: tokio::sync::watch::Sender::new(()),
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -676,6 +678,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
             run.id,
             ActiveRun {
                 turn_models: None,
+                context_updates: tokio::sync::watch::Sender::new(()),
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -760,6 +763,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
             lease.run_id,
             ActiveRun {
                 turn_models: None,
+                context_updates: tokio::sync::watch::Sender::new(()),
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,

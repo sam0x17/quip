@@ -37,4 +37,4 @@
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-○ 0.0% (auto)                                                                     (oMLX) qwen4-abliterated • high • 256K
+◖░░░◗ 0.0% (auto)                                                                 (oMLX) qwen4-abliterated • high • 256K

@@ -77,4 +77,4 @@
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main) • Surveyor • agent complete
-↑6.1k ↓192 ○ 0.2% (auto)                                                                         local-qwen4 • high • 1M
+↑6.1k ↓192 ◖░░░◗ 0.2% (auto)                                                                     local-qwen4 • high • 1M

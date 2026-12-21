@@ -39,4 +39,6 @@ cursor hidden
 35 94..120 dim
 37 0..120 fg=i5
 38 0..120 dim
-39 0..120 dim
+39 0..10 dim
+39 10..15 fg=i5 dim
+39 15..120 dim

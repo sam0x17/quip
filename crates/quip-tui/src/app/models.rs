@@ -73,6 +73,9 @@ pub(super) struct Controls {
     /// while it waits for a free slot on the worker channel.
     unsent: Option<ChatModelUpdate>,
     saving: bool,
+    /// Keep the original window until the save reply. A background read
+    /// can show the new size before that reply arrives.
+    context_before_save: Option<u64>,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
     /// The pending model change came from Ctrl+P, so report it as a switch.
@@ -881,6 +884,14 @@ impl App {
         let Some(state) = &self.models.state else {
             return;
         };
+        let edits_context = match &change {
+            ChatModelChange::Context(_) => true,
+            ChatModelChange::Batch(changes) => changes
+                .iter()
+                .any(|item| matches!(item, ChatModelChange::Context(_))),
+            _ => false,
+        };
+        self.models.context_before_save = edits_context.then_some(state.display.context_tokens);
         self.models.unsent = Some(ChatModelUpdate {
             session_id: state.session_id,
             expected_revision: state.preferences.revision,
@@ -901,6 +912,7 @@ impl App {
             .is_none_or(|s| s.id != update.session_id)
         {
             self.models.saving = false;
+            self.models.context_before_save = None;
             self.status = "Chat changed. Model edit skipped.".into();
             return true;
         }
@@ -1023,6 +1035,15 @@ impl App {
         let refused = change
             .as_ref()
             .and_then(|_| self.models.default_refused.take());
+        let resized = if change.is_some() {
+            self.models.context_before_save.take().and_then(|before| {
+                let after = self.models.state.as_ref()?.display.context_tokens;
+                (previous.is_some() && before != after && before > 0 && after > 0)
+                    .then_some((before, after))
+            })
+        } else {
+            None
+        };
         let pending_default = if change.is_some() {
             self.models.saving = false;
             self.models
@@ -1113,7 +1134,7 @@ impl App {
             }
             None => {}
         }
-        if for_next_request {
+        if for_next_request && resized.is_none() {
             self.status.push_str(" · applies on the next model request");
         }
         if let Some(model) = pending_default
@@ -1123,6 +1144,21 @@ impl App {
             if !self.open_settings_model(&model) {
                 self.status = format!("{applied} · {}", self.status);
             }
+        }
+        if let Some((before, after)) = resized {
+            let timing = if for_next_request {
+                " · saved for the next model request"
+            } else {
+                ""
+            };
+            let (old, new) = (context_window(before), context_window(after));
+            // Decimal and binary windows can both be labelled 1M.
+            let (old, new) = if old == new {
+                (grouped(before), grouped(after))
+            } else {
+                (old, new)
+            };
+            self.notice(format!("Context window {old} → {new}{timing}"));
         }
     }
 

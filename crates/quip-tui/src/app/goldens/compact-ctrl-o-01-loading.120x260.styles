@@ -687,4 +687,6 @@ cursor hidden
 256 0..1 reversed
 257 0..120 fg=#d51dd4
 258 0..120 fg=#7f7f7f
-259 0..120 fg=#7f7f7f
+259 0..10 fg=#7f7f7f
+259 10..15 fg=#e45be2
+259 15..120 fg=#7f7f7f

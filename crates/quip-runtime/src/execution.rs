@@ -384,6 +384,8 @@ struct ActiveRun {
     /// A managed model chosen when this turn began. The saved default
     /// may change while it runs.
     turn_models: Option<Arc<chat_models::TurnModels>>,
+    /// Rebuild unsent work when a chat saves a different window.
+    context_updates: tokio::sync::watch::Sender<()>,
     ephemeral: Option<Arc<EphemeralChat>>,
     lease: RunLease,
     session_id: SessionId,
@@ -1791,6 +1793,7 @@ impl Supervisor {
             .is_none()
             .then(|| self.agent_tools_for(run.session_id, &tool_context, inference.clone()));
         let turn_models = inference.bind_turn_models();
+        let (context_updates, context_changes) = tokio::sync::watch::channel(());
         let mut executor = Executor {
             journal: journal.shared(),
             provider,
@@ -1937,6 +1940,7 @@ impl Supervisor {
                             goal_attempt: goal_id.is_some(),
                             retry_output,
                             generation_stop: Some(stop),
+                            context_changes: Some(context_changes),
                             stop_after_tool: boundary,
                             steering,
                             answer,
@@ -1953,6 +1957,7 @@ impl Supervisor {
             run.id,
             ActiveRun {
                 turn_models,
+                context_updates,
                 ephemeral,
                 lease,
                 session_id: run.session_id,

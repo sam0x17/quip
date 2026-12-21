@@ -197,11 +197,17 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 ### Models and context
 
+The five-character bar and percentage in the footer compare the latest prompt and reply with the selected context window. `(auto)` means automatic compaction is on. Narrow terminals hide the bar first.
+
+The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/session` for details.
+
 Open `/model`, `/effort` or `/permissions` during a response. Model and effort changes apply to the next model request. Saved permissions apply at the next permission check. An operation already in progress keeps its current settings.
 
 In `/model`, type to search or use **↑** and **↓** to browse. The checkmark marks the active model. Press **Enter** to pick a model. Its name stays above the list of reasoning levels. Choose a level with **↑** or **↓** and press **Enter** to apply both choices. **Esc** goes back to the model list. Press **Esc** again to cancel.
 
 To change only the active model’s reasoning level, open `/effort` or set it directly with `/effort high`. To adjust the context window, press **End** from the level list to reach **Context**, then use **←** or **→**. Where **GPU Allocation** is available, **Tab** switches to it from either step without applying your choices.
+
+Press **Enter** to save a window change. Quip shows the old and new sizes in the chat. A response already streaming or a tool already running can finish. The next model request uses the new window, even after a tool call in the same turn. Quip also resizes requests still waiting for a slot. A smaller window may trigger compaction.
 
 For local Qwen, open **Context policy** in `/settings` to adjust how much of each response can go to thinking. You can keep `/effort xhigh`. By default Quip asks its managed engines to spend at most 75% of the output limit on thinking. With a 32,768-token limit that leaves 8,192 tokens for an answer or tool call. Set the percentage to 0 to remove the thinking cap.
 

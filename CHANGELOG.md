@@ -897,6 +897,10 @@ journal format or the library APIs.
 
 ### Changed
 
+- The chat footer shows context usage with a five-character rounded bar
+  and a percentage. On narrow screens the bar gives way to the numbers.
+- Saving a new context size in `/model` adds the old and new sizes to the
+  chat. The change also reaches requests still waiting for a model slot.
 - Bare text such as `quip hello` now shows help. Run `quip` to open a chat
   or `quip --print 'Hello'` for one reply.
 - Managed oMLX lets a curated model run the tokenizer code its repository

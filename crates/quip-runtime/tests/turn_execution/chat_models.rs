@@ -479,6 +479,50 @@ pub(super) fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtim
         .unwrap()
 }
 
+#[tokio::test]
+async fn a_context_edit_while_queued_reaches_the_first_unsent_request() {
+    use super::permissions_live::{begin, say};
+
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let config = context_config(&endpoint, 200_000);
+    assert_eq!(config.inference_slots, 1);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let busy = fixture.session(&mut client).await;
+    let queued = fixture.session(&mut client).await;
+    let initial = state(&mut client, queued.id).await;
+    let busy_run = begin(&mut client, &busy).await;
+    let (mut held, first) = request(&listener).await;
+    assert_eq!(first["max_tokens"], 25_000);
+
+    let run = begin(&mut client, &queued).await;
+    // WaitingForModel starts before routing. The semaphore queue proves
+    // this chat has already selected the old ceiling and cannot send yet.
+    live::preview_matching(&mut client, run.id, None, |preview| {
+        matches!(preview.wait, Some(TurnWait::Queued { .. }))
+    })
+    .await;
+    let changed = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Context(Some(65_536)),
+    )
+    .await;
+    assert_eq!(changed.display.context_tokens, 65_536);
+    say(&mut held, "Slot released.").await;
+
+    let (mut stream, payload) = request(&listener).await;
+    assert_eq!(payload["max_tokens"], 8_192);
+    say(&mut stream, "Complete.").await;
+    for id in [busy_run.id, run.id] {
+        assert_eq!(
+            finished_run(&mut client, id).await.state,
+            RunState::Completed
+        );
+    }
+    daemon.stop().await;
+}
+
 async fn finish_turn(client: &mut Client, listener: &TcpListener, session: &Session) -> Value {
     finish_turn_with(client, listener, session, "Ceiling fixture.").await
 }
@@ -617,6 +661,79 @@ fn rejected(result: Result<ServerResult, RuntimeError>) -> bool {
             ..
         }))
     )
+}
+
+#[tokio::test]
+async fn context_changes_reach_the_next_tool_follow_up_in_the_same_run() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture
+        .start_config(Some(context_config(&endpoint, 200_000)))
+        .await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    let mut selected = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+    )
+    .await;
+    let receipt = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&receipt);
+    let (mut stream, mut payload) = request(&listener).await;
+    assert_eq!(payload["max_tokens"], 25_000);
+    assert_eq!(payload["reasoning_effort"], "xhigh");
+
+    // Save while the endpoint is holding the previous request open. The
+    // output budget on the wire distinguishes the two context ceilings.
+    for (requested, ceiling, output, proof) in [
+        (Some(65_536), 65_536, 8_192, "first result"),
+        (None, 200_000, 25_000, "second result"),
+    ] {
+        selected = change(&mut client, &selected, ChatModelChange::Context(requested)).await;
+        assert_eq!(selected.display.context_tokens, ceiling);
+        fs::write(fixture.cwd.join("values.txt"), proof).unwrap();
+        reply(
+            &mut stream,
+            &tool("fixture-read", "read", json!({"path":"values.txt"})),
+        )
+        .await;
+        (stream, payload) = request(&listener).await;
+        assert_eq!(payload["max_tokens"], output);
+        assert_eq!(payload["model"], "primary");
+        assert_eq!(payload["reasoning_effort"], "xhigh");
+        assert!(
+            payload["messages"].as_array().unwrap().iter().any(|item| {
+                item["role"] == "tool" && item["content"].to_string().contains(proof)
+            })
+        );
+        let active = get_run(&mut client, run.id).await;
+        assert_eq!(active.state, RunState::Running);
+        assert_eq!(active.epoch, run.epoch);
+    }
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"Complete."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.state == ToolState::Settled && tool.result_node_id.is_some())
+    );
+    daemon.stop().await;
 }
 
 #[tokio::test]

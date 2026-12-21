@@ -4260,6 +4260,10 @@ mod tests {
             app.status,
             "Model: claude-opus-5-5 · effort medium · context 1M"
         );
+        assert!(app.transcript.rows(120).iter().any(|row| {
+            row.to_string()
+                .contains("Context window 1,048,576 → 1,000,000")
+        }));
 
         // A local row keeps its own levels and ceilings.
         app.command("/model", &actions);

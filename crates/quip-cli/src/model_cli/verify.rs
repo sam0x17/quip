@@ -29,6 +29,15 @@ pub(super) async fn run(config: &Path, selected: Option<&str>) -> Result<()> {
     }
 }
 
+fn model_command(config: &Path, register: Option<&str>) -> String {
+    let flag = inventory::config_flag(config, &Host::current());
+    let command = match register {
+        Some(id) => format!("quip models verify {id}{flag}"),
+        None => format!("quip models{flag}"),
+    };
+    crate::terminal_safe(&command)
+}
+
 fn verify_all(
     config: &Path,
     selected: Option<&str>,
@@ -78,7 +87,8 @@ fn verify_all(
     if verified == 0 {
         writeln!(
             output,
-            "No local models to verify. Run `quip models` to see available downloads."
+            "No local models to verify. Run `{}` to see available downloads.",
+            model_command(config, None)
         )?;
     }
     Ok(())
@@ -149,8 +159,9 @@ fn verify_one(
     let verified = result?;
     if !required {
         eprintln!(
-            "{} remains unregistered. Run `quip models verify {}` to register it.",
-            model.id, model.id
+            "{} remains unregistered. Run `{}` to register it.",
+            model.id,
+            model_command(config, Some(model.id))
         );
     }
     Ok(Some(verified))
@@ -196,6 +207,34 @@ mod tests {
                 .contains("No local models")
         );
         assert!(verify_all(&config, Some(DEFAULT_MODEL_ID), &token, io::sink()).is_err());
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn verification_hints_keep_the_selected_profile() {
+        let (root, _) = home();
+        let config = root.path().join("Sam's other profile");
+        let path = config.to_str().unwrap();
+        let mut output = Vec::new();
+        verify_all(&config, None, &DownloadCancellation::new(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let listing = output.split('`').nth(1).unwrap();
+        assert_eq!(
+            shell_words::split(listing).unwrap(),
+            ["quip", "models", "--config-dir", path]
+        );
+        let register = model_command(&config, Some(DEFAULT_MODEL_ID));
+        assert_eq!(
+            shell_words::split(&register).unwrap(),
+            [
+                "quip",
+                "models",
+                "verify",
+                DEFAULT_MODEL_ID,
+                "--config-dir",
+                path
+            ]
+        );
         assert!(!config.exists());
     }
 
