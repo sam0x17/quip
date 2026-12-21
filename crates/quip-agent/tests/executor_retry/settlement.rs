@@ -85,6 +85,42 @@ fn truncated() -> Reply {
 }
 
 #[tokio::test]
+async fn resize_during_the_last_tool_lookup_replans_before_starting_an_unbound_request() {
+    let server = FakeServer::start(vec![answer("Finished.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let rows = variable([Step::Admit, Step::Admit]);
+    fixture.executor.inference_gate = Some(rows.clone());
+    let (edit, changes) = tokio::sync::watch::channel(());
+    let observed = rows.clone();
+    let sent = AtomicBool::new(false);
+    // The image check runs after the journal lookup in still_prepared.
+    // Deliver the edit there, after the first reservation has settled.
+    fixture.executor.image_policy = Some(Arc::new(move || {
+        let script = observed.settlement.as_ref().unwrap();
+        if script.charges.lock().unwrap().len() == 1 && !sent.swap(true, Ordering::SeqCst) {
+            edit.send_replace(());
+        }
+        false
+    }));
+    let outcome = fixture
+        .executor
+        .execute_with(
+            fixture.run.lease(),
+            Cancellation::new(),
+            RunOptions {
+                context_changes: Some(changes),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(server.finish().await.len(), 1);
+    assert_eq!(rows.sizes.lock().unwrap().len(), 1);
+    assert_eq!(charges(&rows).len(), 2);
+}
+
+#[tokio::test]
 async fn settles_staged_mail_at_the_backend_count_and_retries_before_sending() {
     let server = FakeServer::start(vec![counted(), counted(), answer("Noted.")]).await;
     let mut fixture = Fixture::with_storage(counting(&server), true, true);

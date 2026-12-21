@@ -2030,9 +2030,9 @@ impl Executor {
                     // They changed while the request was prepared or counted.
                     continue;
                 }
-                // The system section and data wrappers are built before
-                // admission. A changed marking policy needs both rebuilt.
-                if self.current_security() != security {
+                // The journal lookup can span a window or marking change.
+                // Unbound providers have no later worker check.
+                if resized() || self.current_security() != security {
                     continue 'request;
                 }
                 let mut request = request;
@@ -2092,8 +2092,9 @@ impl Executor {
                                     block_images,
                                 )
                                 .await
-                            // The final tool lookup can outlast the security
-                            // check in needs_refresh.
+                            // The final tool lookup can outlast both checks
+                            // in needs_refresh.
+                            || resized()
                             || self.current_security() != security
                         {
                             continue 'request;
