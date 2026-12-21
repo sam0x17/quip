@@ -7411,7 +7411,7 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
             reply(&mut stream, &summary, ServerResult::MailboxSummary(Box::new(MailboxSummary {
                 active_agents: vec![ActiveAgent {
                     agent_id: active, name: "Turing".into(), state: AgentState::Running, model: Some("fixture".into()),
-                    effort: Some("max".into()), started_at_ms: 3, phase: None, run_id: None
+                    effort: Some("max".into()), started_at_ms: 3, model_wait_started_at_ms: None, phase: None, run_id: None
                 }],
                 ..Default::default()
             }))).await;

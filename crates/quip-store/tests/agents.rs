@@ -108,6 +108,10 @@ impl Fixture {
         *agent
     }
 
+    fn room(&self, parent: SessionId) -> u16 {
+        self.store.agent_spawn_room(parent, &self.policy).unwrap()
+    }
+
     fn run(&mut self, session_id: SessionId, branch_id: BranchId) -> RunLease {
         let receipt = self
             .store
@@ -399,6 +403,7 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
                 agent_route: None,
                 thinking: Some(ReasoningLevel::Low),
                 context_tokens: Some(32_768),
+                encourage_side_agents: Some(false),
                 scoped_models: vec![opus.into(), "fixture-qwen".into()],
                 scoped_thinking: [("fixture-qwen".into(), ThinkingLevel::High)].into(),
                 effort: Some("max".into()),
@@ -412,12 +417,22 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
         )
         .unwrap();
     let child = fixture.spawn(fixture.root);
+    fixture.reopen();
+    assert_eq!(
+        fixture
+            .store
+            .chat_model_preferences(fixture.root)
+            .unwrap()
+            .encourage_side_agents,
+        Some(false)
+    );
     let inherited = ChatModelPreferences {
         revision: 0,
         model: Some(opus.into()),
         agent_route: None,
         thinking: Some(ReasoningLevel::Low),
         context_tokens: Some(32_768),
+        encourage_side_agents: None,
         scoped_models: Vec::new(),
         scoped_thinking: Default::default(),
         effort: Some("max".into()),
@@ -629,6 +644,81 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
 }
 
 #[test]
+fn spawn_room_is_read_only_and_scoped_to_the_current_tree() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.root_fan_out = NonZeroU16::new(5);
+    f.policy.root_descendants = NonZeroU16::new(3).unwrap();
+    f.policy.max_fan_out = NonZeroU16::new(1).unwrap();
+    let head = f.store.session_head(root).unwrap();
+    assert_eq!(f.room(root), 3);
+    assert_eq!(version(&f), 1);
+    assert_eq!(f.store.session_head(root).unwrap(), head);
+
+    let other = SessionId::new();
+    f.store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: other,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/tmp".into(),
+                name: "Other root".into(),
+                environment: Some(f.environment),
+                tools: None,
+            }),
+            2,
+        )
+        .unwrap();
+    f.spawn(other);
+    assert_eq!(f.room(root), 3);
+
+    let first = f.spawn(root);
+    assert_eq!(f.room(first.id), 1);
+    let grandchild = f.spawn(first.id);
+    assert_eq!(f.room(first.id), 0);
+    assert_eq!(f.room(grandchild.id), 0);
+    assert_eq!(f.room(root), 1);
+    let second = f.spawn(root);
+    assert_eq!(f.room(second.id), 0);
+    assert!(matches!(
+        f.operation(AgentActor::User, &child_request(second.id)),
+        Err(StoreError::Busy(reason)) if reason.contains("3 active descendants")
+    ));
+    f.policy.root_descendants = NonZeroU16::new(2).unwrap();
+    assert_eq!(f.room(root), 0);
+    f.policy.root_descendants = NonZeroU16::new(3).unwrap();
+    f.operation(
+        AgentActor::User,
+        &change(&grandchild, AgentState::Cancelled),
+    )
+    .unwrap();
+    assert_eq!(f.room(first.id), 1);
+    assert_eq!(f.room(second.id), 1);
+    assert_eq!(f.room(root), 1);
+    assert_eq!(f.room(other), 2);
+}
+
+#[test]
+fn paused_and_blocked_children_still_count_against_spawn_room() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.max_fan_out = NonZeroU16::new(2).unwrap();
+    let paused = f.spawn(root);
+    f.operation(AgentActor::User, &change(&paused, AgentState::Paused))
+        .unwrap();
+    assert_eq!(f.room(root), 1);
+    let blocked = f.spawn(root);
+    let lease = f.run_agent(&blocked);
+    run_state(&mut f, lease, RunState::Blocked);
+    assert_eq!(f.room(root), 0);
+    assert!(matches!(
+        f.operation(AgentActor::User, &child_request(root)),
+        Err(StoreError::Busy(reason)) if reason.contains("limit 2")
+    ));
+}
+
+#[test]
 fn root_fan_out_and_live_descendants_cover_spawn_and_reopen() {
     let mut f = Fixture::new();
     let root = f.root;
@@ -670,10 +760,13 @@ fn root_fan_out_and_live_descendants_cover_spawn_and_reopen() {
     );
     f.policy.root_descendants = NonZeroU16::new(64).unwrap();
     f.policy.root_fan_out = NonZeroU16::new(28);
+    assert_eq!(f.room(root), 0);
     assert!(matches!(f.operation(AgentActor::User, &reopen),
         Err(StoreError::Busy(reason)) if reason.contains("limit 28")));
     f.policy.root_fan_out = NonZeroU16::new(29);
+    assert_eq!(f.room(root), 1);
     f.operation(AgentActor::User, &reopen).unwrap();
+    assert_eq!(f.room(root), 0);
     assert_eq!(
         f.store.get_agent(finished.id).unwrap().state,
         AgentState::Pending

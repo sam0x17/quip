@@ -90,6 +90,26 @@ fn a_reply_to_the_last_request_anchors_the_next_estimate_plus_the_messages_after
 }
 
 #[test]
+fn changing_the_side_agent_hint_budget_invalidates_a_reply_anchor() {
+    let estimator = ExternalEstimator::new(OPUS, TokenCounter::ClaudeEstimate, Arc::default());
+    let mut messages = vec![Message::text(Role::User, "Check the file.")];
+    for (budget, method) in [
+        (0, EstimateMethod::Counter),
+        (65, EstimateMethod::Counter),
+        (65, EstimateMethod::Anchored),
+        (0, EstimateMethod::Counter),
+    ] {
+        let step = projection(messages.clone());
+        let mut frame = costs(&estimator, &step);
+        frame.reserve_request_clock();
+        frame.fixed.other += budget;
+        assert_eq!(estimator.request_tokens(&step, &frame).method, method);
+        messages.push(reply(OPUS, "Done.", 2_000, 300));
+        messages.push(Message::text(Role::User, "Check again."));
+    }
+}
+
+#[test]
 fn a_model_switch_compaction_edit_or_rejected_seal_drops_the_anchor() {
     let base = vec![
         Message::text(Role::User, "Read the file."),

@@ -139,14 +139,21 @@ fn a_visual_row_limit_alone_offers_live_inspection() {
     assert!(text(&app).contains("last line"));
     assert!(text(&app).contains("Show earlier output"));
     assert!(app.toggle_stream(&tx));
-    let Action::InspectTurnPreview { stream_id, .. } = rx.try_recv().unwrap() else {
-        panic!("expected live inspection")
-    };
-    assert_eq!(stream_id, full.stream_id);
-    app.received_stream(Some(full));
+    assert!(rx.try_recv().is_err());
+    assert!(!app.stream.loading());
     redraw(&mut app, &mut terminal);
     assert!(text(&app).contains("first line"));
     assert!(text(&app).contains("Collapse preview"));
+    full.revision += 1;
+    full.text.push_str("\nStill arriving");
+    app.update(Update::Preview(full));
+    redraw(&mut app, &mut terminal);
+    assert_eq!(text(&app).matches("Still arriving").count(), 1);
+    assert!(app.toggle_stream(&tx));
+    redraw(&mut app, &mut terminal);
+    assert!(!text(&app).contains("first line"));
+    assert!(text(&app).contains("Show earlier output"));
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

@@ -16,6 +16,7 @@ fn child(name: &str) -> ActiveAgent {
         effort: Some("high".into()),
         run_id: Some(RunId::new()),
         started_at_ms: 1_000,
+        model_wait_started_at_ms: None,
         phase: Some(TurnPhase::Generating),
         state: AgentState::Running,
     }
@@ -133,6 +134,38 @@ fn reading_agent_activity_still_allows_typing() {
 }
 
 #[test]
+fn an_agent_model_wait_is_distinct_from_its_total_time() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 110, 24);
+    app.clock = Clock::Fixed {
+        since_start: Duration::ZERO,
+        now_ms: 1_339_000,
+    };
+    let (tx, _) = mpsc::channel(4);
+    let mut agent = child("provision");
+    agent.phase = Some(TurnPhase::WaitingForModel);
+    agent.model_wait_started_at_ms = Some(1_327_000);
+    children(&mut app, vec![agent.clone()]);
+    redraw(&mut app, &mut terminal);
+    press(&mut app, &tx, KeyCode::Down);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(
+        rows.contains("1 sub-agent waiting for model (12s wait, 22m 18s total"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("provision · waiting for model (12s wait, 22m 18s total)"),
+        "{rows}"
+    );
+    agent.model_wait_started_at_ms = None;
+    children(&mut app, vec![agent]);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(rows.contains("waiting for model (22m 18s total"), "{rows}");
+    assert!(!rows.contains("12s wait"));
+}
+
+#[test]
 fn active_children_update_while_the_parent_is_idle_or_working() {
     let (mut app, mut terminal) = fullscreen_chat(0, 96, 24);
     let (tx, mut rx) = mpsc::channel(8);
@@ -147,7 +180,7 @@ fn active_children_update_while_the_parent_is_idle_or_working() {
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal).join("\n");
     assert!(
-        rows.contains("[+] 3 sub-agents thinking (2m 32s, local-qwen4 High)"),
+        rows.contains("[+] 3 sub-agents thinking (oldest 2m 32s, local-qwen4 High)"),
         "{rows}"
     );
     assert!(!rows.contains("Gödel"));
@@ -162,10 +195,10 @@ fn active_children_update_while_the_parent_is_idle_or_working() {
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal).join("\n");
     for label in [
-        "[-] 3 sub-agents working (2m 32s, local-qwen4 High)",
-        "› Gödel · thinking (31s)",
-        "Kant · running a tool (2m 32s)",
-        "Plato · waiting (2m 32s)",
+        "[-] 3 sub-agents working (oldest 2m 32s, local-qwen4 High)",
+        "› Gödel · thinking (31s total)",
+        "Kant · running a tool (2m 32s total)",
+        "Plato · waiting (2m 32s total)",
     ] {
         assert!(rows.contains(label), "missing {label} in {rows}");
     }
@@ -200,7 +233,7 @@ fn live_summary_counts_distinct_model_effort_pairs_and_follows_completion() {
     let rows = screen(&terminal).join("\n");
     assert!(
         rows.contains(
-            "4 sub-agents working (23m 03s, 2x 6.3 Astra High, Fable 5.5 Max, 6.3 Astra Low)"
+            "4 sub-agents working (oldest 23m 03s, 2x 6.3 Astra High, Fable 5.5 Max, 6.3 Astra Low)"
         ),
         "{rows}"
     );
@@ -219,7 +252,7 @@ fn live_summary_counts_distinct_model_effort_pairs_and_follows_completion() {
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal).join("\n");
     assert!(
-        rows.contains("1 sub-agent thinking (23m 03s, Fable 5.5 Max)"),
+        rows.contains("1 sub-agent thinking (23m 03s total, Fable 5.5 Max)"),
         "{rows}"
     );
     assert!(!rows.contains("Astra"));

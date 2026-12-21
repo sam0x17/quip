@@ -1164,21 +1164,52 @@ fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeRepo
     }
 }
 
-#[test]
-fn mac_external_and_unsupported_plans() {
-    let directory = tempfile::tempdir().unwrap();
-    let mac_facts = HostFacts {
+fn mac_host(memory_gib: u64) -> HostFacts {
+    HostFacts {
         os: "macos".into(),
         arch: "aarch64".into(),
         platform: PlatformFacts::Mac(MacFacts {
             model: Some("Mac17,1".into()),
             chip: Some("Apple M5 Max".into()),
-            memory_bytes: Some(128 * GIB),
+            memory_bytes: Some(memory_gib * GIB),
             os_version: Some("26.2".into()),
             wired_limit_mb: Some(0),
             translated: false,
         }),
+    }
+}
+
+#[test]
+fn mac_plan_reports_the_memory_limit_when_a_saved_pin_is_too_large() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut managed = ManagedOmlxSettings::new("/opt/python".into());
+    managed.context_tokens = Some(786_432);
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
     };
+    let plan = build(
+        &settings,
+        &mac_host(96),
+        &FakeGpus::default(),
+        directory.path(),
+    );
+    assert_eq!(plan.pins.context_tokens, Some(786_432));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(389_120));
+    assert_eq!(plan.fallback.current, 389_120);
+    assert_lines(
+        &plan.render(),
+        &[
+            "Fallback without a matching receipt: 262,144 tokens for an automatic context. \
+           The memory estimate limits the saved context to 389,120 tokens.",
+        ],
+    );
+}
+
+#[test]
+fn mac_external_and_unsupported_plans() {
+    let directory = tempfile::tempdir().unwrap();
+    let mac_facts = mac_host(128);
     let gpus = FakeGpus::default();
     // A fresh install plans the profile setup would install.
     let plan = build(&Settings::default(), &mac_facts, &gpus, directory.path());
@@ -1259,6 +1290,10 @@ fn mac_external_and_unsupported_plans() {
     let plan = build(&settings, &mac_facts, &gpus, directory.path());
     assert_eq!(plan.pins.instances, Some(1));
     assert_eq!(plan.prediction.context_tokens, Some(65_536));
+    assert!(
+        plan.render()
+            .contains("the saved context pin sets this profile's ceiling")
+    );
     // A launch at that context stages an eighth of it for output.
     assert_eq!(plan.prediction.output_tokens, Some(8_192));
     assert_eq!(
@@ -1273,13 +1308,7 @@ fn mac_external_and_unsupported_plans() {
 
     // Below the model limit at the estimated cost per token the context is
     // an estimate, which a measured cost can raise.
-    let smaller = HostFacts {
-        platform: PlatformFacts::Mac(MacFacts {
-            memory_bytes: Some(96 * GIB),
-            ..mac_facts.mac().unwrap().clone()
-        }),
-        ..mac_facts.clone()
-    };
+    let smaller = mac_host(96);
     let plan = build(&Settings::default(), &smaller, &gpus, directory.path());
     let tokens = plan.prediction.context_tokens.unwrap();
     assert!((380_000..400_000).contains(&tokens), "{tokens}");

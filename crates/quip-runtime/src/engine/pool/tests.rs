@@ -405,6 +405,7 @@ async fn a_short_mac_row_is_padded_to_the_longest_rows_growth_rung() {
         })
         .unwrap();
         let long = ledger.acquire(request(tokens)).await.unwrap();
+        assert_eq!(long.child_room(1), Some((u16::from(budget == cost), 4)));
         let mut tiny = Box::pin(ledger.acquire(request(1)));
         assert_eq!(poll(&mut tiny).is_ready(), budget == cost);
         drop((long, tiny));
@@ -1577,6 +1578,32 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
 }
 
 #[tokio::test]
+async fn child_room_releases_only_its_ticket_and_preserves_a_siblings_charge_through_drain() {
+    let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
+    let request = request(262_144);
+    let parent = ledger.acquire(request).await.unwrap();
+    // Another request for the same chat, with the same original window.
+    let other = ledger.acquire(request).await.unwrap();
+    assert_eq!(parent.child_room(131_072), Some((0, 2)));
+    let mut other = other.settle(131_072).await.unwrap();
+    assert_eq!(parent.child_room(131_072), Some((1, 3)));
+    assert_eq!(parent.child_room(1), Some((2, 3)));
+    // The 2,048-token margin and the second device give no extra room.
+    assert_eq!(parent.child_room(133_121), Some((0, 2)));
+    assert_eq!(parent.child_room(526_337), None);
+    assert_eq!(parent.child_room(0), None);
+    other.dispatched();
+    let drain = other.abandon();
+    assert_eq!(parent.child_room(131_072), Some((1, 3)));
+    ledger.expire_orphans();
+    assert_eq!(parent.child_room(131_072), Some((1, 3)));
+    ledger.confirm_idle(drain);
+    assert_eq!(parent.child_room(131_072), Some((2, 4)));
+    ledger.close();
+    assert_eq!(parent.child_room(131_072), None);
+}
+
+#[tokio::test]
 async fn shared_admission_keeps_the_margin_and_the_exact_window_on_retry() {
     let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
     let usable = 528_384 - 2_048;
@@ -1618,6 +1645,7 @@ async fn shared_admission_keeps_the_margin_and_the_exact_window_on_retry() {
     assert!(poll(&mut later).is_pending());
     drop((sibling, other));
     let mut alone = granted(&mut retry);
+    assert_eq!(alone.child_room(131_072), Some((0, 4)));
     assert!(poll(&mut later).is_pending());
     assert!(alone.prepare_fixed(original.tokens, 1).is_err());
     drop(alone);
@@ -1634,8 +1662,11 @@ async fn shared_pressure_reduces_new_grants_and_recovers_one_slot_per_clean_chec
     b.dispatched();
     assert!(a.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.pool_status().max_requests, Some(1));
+    assert_eq!(a.child_room(1), Some((0, 0)));
     assert!(b.stream_ended(None));
-    drop((a, b));
+    drop(b);
+    assert_eq!(a.child_room(1), Some((0, 1)));
+    drop(a);
     let mut now = Instant::now() + Duration::from_secs(60);
     for expected in [Some(2), Some(3), None] {
         // Neither a prior sibling's completion nor the preceding level's

@@ -152,6 +152,179 @@ async fn every_invalid_edit_leaves_the_original_unchanged() {
     assert_eq!(fs::read(&path).unwrap(), b"aaa");
 }
 
+async fn refused_edit(original: &str, edits: serde_json::Value) -> String {
+    let fixture = Fixture::new();
+    let name = "sensitive-filename";
+    let path = fixture.root.path().join(name);
+    fs::write(&path, original).unwrap();
+    let result = fixture
+        .call("edit", json!({"path":name,"edits":edits}))
+        .await;
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    let Err(ToolError::Refused(message)) = result else {
+        panic!("expected a preflight refusal")
+    };
+    assert!(
+        message.ends_with(quip_types::EDIT_RETRY_GUIDANCE),
+        "{message}"
+    );
+    assert!(!message.contains(name));
+    assert!(!message.contains("private_"));
+    assert!(message.len() < 600);
+    message
+}
+
+#[tokio::test]
+async fn edit_points_to_the_first_failed_item_and_current_lines_without_echoing_text() {
+    let original = "\u{feff}one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nprivate_header\r\n\tprivate_body\r\nend\r\n";
+    let message = refused_edit(
+        original,
+        json!([
+            {"oldText":"one","newText":"first\nextra"},
+            {"oldText":"two","newText":"second"},
+            {"oldText":"three","newText":"third"},
+            {"oldText":"private_header\n    private_body\nend\n","newText":"private_new"},
+            {"oldText":"also missing","newText":"last"}
+        ]),
+    )
+    .await;
+    for detail in [
+        "Edit 4 of 5",
+        "edits[3].oldText",
+        "file line 7",
+        "oldText line 2",
+        "indentation differs",
+        "offset=3 limit=9",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+    assert!(!message.contains("edits[4]"));
+    let message = refused_edit(
+        original,
+        json!([
+            {"oldText":"missing","newText":"first"},
+            {"oldText":"one","newText":"second"}
+        ]),
+    )
+    .await;
+    assert!(message.contains("Edit 1 of 2"), "{message}");
+    assert!(!message.contains("edits[1]"));
+}
+
+#[tokio::test]
+async fn edit_distinguishes_changed_lines_spacing_and_a_missing_final_newline() {
+    for (old, expected) in [
+        ("private_start\nvalue = 10\nprivate_end", "text differs"),
+        (
+            "private_start\nvalue=20\nprivate_end",
+            "spaces or tabs differ",
+        ),
+        ("private_end\n", "missing final newline"),
+    ] {
+        let message = refused_edit(
+            "private_start\nvalue = 20\nprivate_end",
+            json!([
+                {"oldText":old,"newText":"private_new"}
+            ]),
+        )
+        .await;
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("offset=1 limit=9"));
+    }
+}
+
+#[tokio::test]
+async fn edit_identifies_ambiguity_and_overlap_in_original_coordinates() {
+    let message = refused_edit(
+        "first\r\nprivate_target\r\nx\r\nprivate_target\r\nprivate_target",
+        json!([
+            {"oldText":"private_target","newText":"new"}
+        ]),
+    )
+    .await;
+    assert!(message.contains("lines 2 and 4"), "{message}");
+    let message = refused_edit("ééé", json!([{"oldText":"éé","newText":"x"}])).await;
+    assert!(message.contains("both start on line 1"), "{message}");
+    let message = refused_edit(
+        "alpha beta gamma delta",
+        json!([
+            {"oldText":"beta gamma","newText":"a"},
+            {"oldText":"delta","newText":"b"},
+            {"oldText":"alpha beta","newText":"c"}
+        ]),
+    )
+    .await;
+    assert!(
+        message.contains("overlap") && message.contains("edits[0]") && message.contains("edits[2]"),
+        "{message}"
+    );
+    assert!(!message.contains("edits[1]"));
+}
+
+#[tokio::test]
+async fn edit_never_uses_previous_replacements_as_input_or_treats_a_retry_as_success() {
+    let message = refused_edit(
+        "original\n",
+        json!([
+            {"oldText":"original","newText":"private_generated\r\n"},
+            {"oldText":"private_generated\n","newText":"private_final"}
+        ]),
+    )
+    .await;
+    assert!(
+        message.contains("edits[1].oldText") && message.contains("edits[0].newText"),
+        "{message}"
+    );
+    let message = refused_edit(
+        "header\r\nprivate_final\r\n",
+        json!([
+            {"oldText":"missing","newText":"private_final\n"}
+        ]),
+    )
+    .await;
+    assert!(
+        message.contains("newText already occurs once at line 2"),
+        "{message}"
+    );
+    let message = refused_edit(
+        "private_final\nprivate_header\ncurrent",
+        json!([{"oldText":"private_header\nstale","newText":"private_final"}]),
+    )
+    .await;
+    assert!(message.contains("file line 3"), "{message}");
+    assert!(!message.contains("already occurs"));
+}
+
+#[tokio::test]
+async fn edit_skips_unreliable_or_unbounded_location_guesses() {
+    for (original, old) in [
+        ("if x\nelse\n", "if x\nthen"),
+        ("private_header\nx\nprivate_header\ny", "private_header\nz"),
+        (
+            "private_header\na\nb\nprivate_end",
+            "private_header\ny\nprivate_end",
+        ),
+        ("private_header\nx\ny", "private_header\nchanged\nother"),
+        ("one\rprivate_header\rx", "private_header\ny"),
+        ("private_new\nprivate_new", "private_missing"),
+    ] {
+        let message =
+            refused_edit(original, json!([{"oldText":old,"newText":"private_new"}])).await;
+        assert!(
+            message.contains("grep") && !message.contains("offset="),
+            "{message}"
+        );
+    }
+    let huge = "x".repeat(1024 * 1024);
+    for (original, old) in [
+        (format!("private_header\n{huge}"), "private_header\ny"),
+        ("small".into(), huge.as_str()),
+    ] {
+        let message = refused_edit(&original, json!([{"oldText":old,"newText":""}])).await;
+        assert!(!message.contains("offset="), "{message}");
+    }
+}
+
 #[tokio::test]
 async fn bom_and_untouched_mixed_line_endings_survive_edit() {
     let fixture = Fixture::new();

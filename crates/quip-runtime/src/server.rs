@@ -2370,9 +2370,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             && !quip_tools::is_tool_process(pid)
         {
             for child in &mut summary.active_agents {
-                child.phase = child
+                if let Some((phase, since)) = child
                     .run_id
-                    .and_then(|id| durable_previews.as_ref()?.phase(id));
+                    .and_then(|id| durable_previews.as_ref()?.agent_phase(id))
+                {
+                    child.phase = Some(phase);
+                    child.model_wait_started_at_ms = since;
+                }
             }
             summary.child_model_review = views.poll_review(session);
             offered = summary.child_model_review.as_ref().map(|r| (session, r.id));

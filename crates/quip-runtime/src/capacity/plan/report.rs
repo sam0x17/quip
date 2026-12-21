@@ -364,7 +364,7 @@ pub struct PlanVram {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlanFallback {
-    /// The automatic ceiling without a matching receipt in this release.
+    /// The ceiling with the saved settings and no matching receipt.
     pub current: u64,
     /// The conservative fallback of this host class for an automatic
     /// context, which `current` equals unless the context is pinned.
@@ -728,6 +728,16 @@ impl ProbePlan {
             )
         } else if self.backend.as_deref() == Some("external") {
             format!("{planned} tokens, the endpoint's configured context")
+        } else if self
+            .pins
+            .context_tokens
+            .is_some_and(|pin| pin > self.fallback.current)
+        {
+            format!(
+                "{planned} tokens for an automatic context. The memory estimate limits the \
+                 saved context to {} tokens",
+                grouped(self.fallback.current)
+            )
         } else if self.pins.context_tokens.is_some() {
             format!(
                 "{planned} tokens for an automatic context; the saved context pin sets this \

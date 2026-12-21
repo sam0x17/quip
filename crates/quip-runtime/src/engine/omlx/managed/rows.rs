@@ -436,6 +436,21 @@ impl ResidencyGate {
 }
 
 impl PoolAdmission for ResidencyGate {
+    fn child_room(&self, tokens: u64) -> Option<(u16, u16)> {
+        let lock = self.admission.lock().expect("residency admission mutex");
+        let dispatch = lock.as_ref()?;
+        let row = dispatch.row.as_ref()?;
+        if dispatch.settling.is_some() || !row.gate.open() {
+            return None;
+        }
+        let charge = match row.gate.fixed_rows() {
+            Some(rows) if (1..=rows.window).contains(&tokens) => rows.window,
+            Some(_) => return None,
+            None => tokens,
+        };
+        row.reservation.child_room(charge)
+    }
+
     fn prepare(&self, root: SessionId, exclusive: bool) {
         *self.request.lock().expect("row request mutex") = (root, exclusive, None);
     }

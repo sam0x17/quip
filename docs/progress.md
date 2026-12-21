@@ -4,6 +4,17 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+A chat can include a side-agent capacity estimate alongside the current
+time. The estimate uses the same limits as spawning and prices the default
+child window against the current model reservations. Tests cover overlapping
+requests, the parent releasing its reservation, settings changes between
+tool calls and the case where the model cannot spawn agents.
+
+The agent panel tracks continuous waits for a model separately from total
+run time. When an update interrupts editing, the terminal preserves literal
+follow-ups and files attached to displaced drafts. Inspection also covers
+messages that exceed the preview's row limit while still under its byte limit.
+
 Managed Qwen requests can reserve output for answers and tools at any
 thinking level. On llama.cpp, sustained repetition can also trigger a
 request to close the current thinking block. Loopback tests cover the

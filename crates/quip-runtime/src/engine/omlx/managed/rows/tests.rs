@@ -57,6 +57,22 @@ async fn small(pool: &dyn PoolAdmission) {
 }
 
 #[tokio::test]
+async fn child_room_tracks_the_live_mac_charge_and_ends_with_the_lease() {
+    let routes = routes();
+    let first = routes.route_model(SessionId::new(), MODEL).unwrap();
+    let pool = first.gate.pool().unwrap();
+    assert_eq!(pool.child_room(8_192), None);
+    let lease = enter(&first).await;
+    assert_eq!(pool.child_room(8_192), Some((0, 2)));
+    assert_eq!(pool.child_room(65_536), Some((0, 1)));
+    // After counting, the provisional full window costs only 8,192 tokens.
+    pool.settle(4_096, 4_032).unwrap().await.unwrap();
+    assert_eq!(pool.child_room(8_192), Some((1, 2)));
+    drop(lease);
+    assert_eq!(pool.child_room(8_192), None);
+}
+
+#[tokio::test]
 async fn a_growing_summary_finishes_its_store_then_requeues_without_its_old_charge() {
     let routes = routes();
     assert!(routes.checked_rows(MODEL).is_none());

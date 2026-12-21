@@ -495,6 +495,7 @@ to an apply class:
 | `next_use` | `[reasoning]` | At the next managed Qwen generation, including during a turn |
 | `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | Terminals read these settings at startup. `/settings` applies interface and Show thinking changes in the current terminal. `/reload` reads the theme, `theme_paths`, Show thinking and `[ui]` again, keeping the current layout. Quiet startup affects the resource listing on reload and the header at the next startup |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
+| `next_use` | `agents.encourage_side_agents` | At the next model request in chats that follow the global default |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when both settings use the same managed engine | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in managed engines](#installed-models-in-managed-engines) |
 | `next_daemon_start` | `[execution]` (including `execution.model` for external endpoints or when changing engines), `[capacity]` except `gpus` and `plan`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -746,6 +747,7 @@ a separate file.
 | Inline images | `ui.terminal.show_images`, `ui.terminal.image_width_cells` | **Show images** and **Image width** in **Terminal interface** on supported terminals | `client` |
 | Queue delivery | `steering_mode`, `follow_up_mode` | **Steering mode** and **Follow-up mode** in **Terminal interface** | `next_use` |
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
+| Side agent hints | `agents.encourage_side_agents` | **Agent permissions and coordination**, per-chat override in `/model` | `next_use` |
 | Fan-out, depth, workspace | `agents.max_fan_out`, `agents.root_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
 | Extensions | `[extensions]` | **Extensions** | `next_use` |
@@ -8175,6 +8177,28 @@ build that supports the latest schema the journal reached.
 
 ### Coordinated agents and agent mail
 
+The global `agents.encourage_side_agents` setting defaults to true. Choose
+**Use default**, **On** or **Off** in the second step of `/model`. A chat
+override takes effect on its next model request and survives model changes.
+New side agents use the global default. A fork copies the chat preference.
+An older daemon that omits `default_encourage_side_agents` from the turn
+preferences does not offer this control. Remove the key from `[agents]`
+before rolling back to a build that rejects unknown settings.
+
+When enabled and `agent_spawn` is offered, a short note accompanies the
+request time outside the saved conversation and cached system prompt.
+It reports room under the current depth, direct child and descendant limits.
+For a managed pool, Quip prices another request on the selected model at
+the ordinary child window. It counts live reservations and estimates again
+with just the current reservation released. Both figures respect the agent
+limits. If no default child fits alongside the parent, the note distinguishes
+concurrent tasks from parallel generation. A child can keep details out of
+the parent chat while sharing its model time. Answer-only runs omit the note.
+Other queued work can take the space first. No slot is reserved and
+the hint never grants permission. If a capacity estimate is unavailable,
+the note gives only the agent limit. If the journal is busy, Quip can skip
+the note entirely.
+
 Before spawning a child, the parent can call `agent_list` with
 `capacity=true` alone. The response describes default and full child
 windows on the parent's model. A stopped engine defers sizing until the
@@ -9373,6 +9397,14 @@ call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
 you continue. With every switch off, as in the `full` preset, the call is
 its box alone, with no line.
+
+Each replacement in an edit must match exactly once against the same
+original file. If a match fails, the whole batch stays unapplied. The
+model receives the failed edit number and, where possible, a line range
+to reread. Quip can point out indentation differences, repeated matches
+and edits that depend on an earlier replacement. These hints omit file
+contents and never select a replacement. The model can read the current
+lines and submit a corrected batch within the same turn.
 
 While a run is live, a call that has not settled is a live row at the end of
 the transcript: Quip's spinner, the call's verb in the present tense with its

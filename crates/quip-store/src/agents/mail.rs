@@ -555,7 +555,9 @@ fn follow_up(
             session_label(c, child_id)?
         )));
     }
-    if let Some(reason) = policy.child_limit(c, child.parent_id, child.root_id)? {
+    if let ChildCapacity::Full(reason) =
+        policy.child_capacity(Some(c), child.parent_id, child.root_id)?
+    {
         return Err(StoreError::Busy(format!(
             "Not sent: reopening {} needs a free agent slot, and {reason}.",
             session_label(c, child_id)?

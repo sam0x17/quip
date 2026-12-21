@@ -2511,6 +2511,7 @@ impl Draft {
             agents.max_fan_out,
             agents.root_fan_out,
             agents.default_workspace,
+            agents.encourage_side_agents,
             agents.mail,
             system_prompt,
             appearance,
@@ -3624,6 +3625,26 @@ mod tests {
     }
 
     #[test]
+    fn side_agent_encouragement_toggles_the_default_without_changing_permissions() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Agents);
+        let options = modal.list_page().unwrap().options;
+        assert_eq!(options.len(), agents::Page::Permissions.len());
+        assert!(options[9].starts_with("[✔]  Encourage use of side agents by default"));
+        assert!(options[9].contains("/model"));
+        let before = modal.draft.agents;
+        select(&mut modal, 9);
+        assert!(!modal.draft.agents.encourage_side_agents);
+        assert_eq!(modal.draft.agents.permissions, before.permissions);
+        assert!(modal.list_page().unwrap().options[9].starts_with(UNCHECKED));
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.draft.agents, before);
+        select(&mut modal, 10);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, modal.main_index(MainRow::Agents));
+    }
+
+    #[test]
     fn automatic_root_limits_show_the_external_inference_slots() {
         let (_, mut modal) = fixture(false);
         modal.draft.external_inference_slots = std::num::NonZeroU32::new(8);
@@ -4700,6 +4721,7 @@ mod tests {
         let mut saved = modal.original.clone();
         saved.auto_update = !saved.auto_update;
         saved.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        saved.agents.encourage_side_agents = false;
         saved.system_prompt = "Updated from another terminal".into();
         saved.context.reconstruction_tokens = Some(10_000);
         saved.context.recent_tool_tokens = Some(2_000);
@@ -4735,6 +4757,7 @@ mod tests {
             requests[1].agents.permissions,
             quip_types::AgentPermissions::RESEARCH
         );
+        assert!(!requests[1].agents.encourage_side_agents);
         assert_eq!(requests[1].system_prompt, host.saved.system_prompt);
         assert_eq!(requests[1].context.reconstruction_tokens, Some(10_000));
         assert_eq!(requests[1].context.recent_tool_tokens, Some(3_000));

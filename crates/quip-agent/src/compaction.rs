@@ -347,6 +347,20 @@ impl ContextCosts {
         self.fixed.other = self.fixed.other.saturating_add(REQUEST_CLOCK_TOKENS);
     }
 
+    /// Reserve a conservative byte bound for an optional ASCII note only
+    /// if it fits without changing the user's reserve or crowding out a summary.
+    pub(crate) fn try_reserve_hint(&mut self, policy: CompactionPolicy, bytes: usize) -> bool {
+        let fixed = FixedContextCosts {
+            other: self.fixed.other.saturating_add(bytes as u64),
+            ..self.fixed
+        };
+        if !policy.holds_fixed(fixed.total()) {
+            return false;
+        }
+        self.fixed = fixed;
+        true
+    }
+
     /// Charge the system prompt and tool schemas as the engine counted
     /// them: `tokens` for both together, as
     /// [`FixedContextCosts::with_counted_prompt`] splits them.

@@ -139,6 +139,43 @@ fn switching_to_a_smaller_model_saves_its_displayed_ceiling_with_the_switch() {
 }
 
 #[test]
+fn short_model_panels_show_the_pin_and_its_replacement_before_apply() {
+    use crate::app::tests::drawn_screen;
+
+    for width in [24, 80] {
+        let mut app = smaller_target();
+        let (tx, mut rx) = mpsc::channel(4);
+        choose_model(&mut app, &tx, "qwen4-abliterated");
+        let mut state = app.models.state().unwrap().clone();
+        state.turn_preferences = Some(hint_defaults(Some(false)));
+        chat_model_update(&mut app, &state, None);
+        let screen = drawn_screen(&mut app, width, 12);
+        assert!(screen.contains("Context  1M → ●657152"), "{screen}");
+        assert!(screen.contains("default (Off)"), "{screen}");
+
+        app.models.probing = true;
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        let screen = drawn_screen(&mut app, width, 12);
+        assert!(screen.contains("→ Context  1M → probing…"), "{screen}");
+        assert!(!screen.contains("●657152"), "{screen}");
+
+        app.models.probing = false;
+        app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+        let screen = drawn_screen(&mut app, width, 12);
+        assert!(screen.contains("→ Context  1M → ●512K"), "{screen}");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert_eq!(
+            sent_change(&mut rx),
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-abliterated".into()),
+                ChatModelChange::Context(Some(524_288)),
+            ])
+        );
+    }
+}
+
+#[test]
 fn a_smaller_window_is_confirmed_only_after_the_probe_shows_the_ceiling() {
     let mut app = smaller_target();
     let (tx, mut rx) = mpsc::channel(4);
@@ -463,6 +500,66 @@ fn cascade_and_qwen_keep_their_own_names_and_effort_choices_when_switching() {
         update.change,
         ChatModelChange::Model("qwen4-abliterated".into())
     );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn side_agent_draft_survives_the_gpu_tab() {
+    let (mut app, mut state) = fixture();
+    state.turn_preferences = Some(hint_defaults(Some(false)));
+    chat_model_update(&mut app, &state, None);
+    // A remote allocation screen without an editor is read-only.
+    let mut paths =
+        quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap();
+    paths.remote = true;
+    app.paths = Some(paths);
+    app.probe.status = Some(quip_types::CapacityStatus {
+        backend: quip_types::EngineBackend::LlamaCpp,
+        probe_model: None,
+        current: None,
+        run: None,
+        work: None,
+        other_health: Default::default(),
+        health: None,
+        auto_probe: Default::default(),
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    app.command("/effort", &tx);
+    for code in [KeyCode::End, KeyCode::Down, KeyCode::Right] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(app.allocation_open() && rx.try_recv().is_err());
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(!app.allocation_open());
+    assert!(panel_text(&app, 110).contains("Use default (Off) ─ ●On ─ Off"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::EncourageSideAgents(Some(true))
+    );
+}
+
+#[tokio::test]
+async fn side_agent_override_saves_before_ctrl_s_opens_the_default_picker() {
+    let (mut app, mut state) = fixture();
+    state.turn_preferences = Some(hint_defaults(Some(false)));
+    chat_model_update(&mut app, &state, None);
+    settings(&mut app);
+    let (tx, mut rx) = mpsc::channel(8);
+    app.command("/model", &tx);
+    read_inventory(&mut app, &tx, &mut rx);
+    for code in [KeyCode::Enter, KeyCode::End, KeyCode::Down, KeyCode::Right] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    app.key(ctrl_s(), &tx);
+    let change = sent_change(&mut rx);
+    assert_eq!(change, ChatModelChange::EncourageSideAgents(Some(true)));
+    assert!(app.settings.is_none());
+    state.preferences.encourage_side_agents = Some(true);
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(app.settings.is_some() && app.models.modal.is_none());
     assert!(rx.try_recv().is_err());
 }
 

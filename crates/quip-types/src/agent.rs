@@ -1148,6 +1148,10 @@ pub struct ActiveAgent {
     pub effort: Option<String>,
     pub run_id: Option<RunId>,
     pub started_at_ms: TimestampMs,
+    /// Start of the current uninterrupted model wait, independent of
+    /// the run's age. Absent on older daemons and outside this phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_wait_started_at_ms: Option<TimestampMs>,
     pub phase: Option<TurnPhase>,
     pub state: AgentState,
 }
@@ -1524,6 +1528,9 @@ pub struct AgentSettings {
     pub max_depth: NonZeroU16,
     pub permissions: AgentPermissions,
     pub default_workspace: AgentWorkspaceChoice,
+    /// Show a side-agent capacity hint unless the chat has its own preference.
+    #[serde(skip_serializing_if = "crate::preferences::is_true")]
+    pub encourage_side_agents: bool,
     #[serde(skip_serializing_if = "AgentMailSettings::is_default")]
     pub mail: AgentMailSettings,
 }
@@ -1536,6 +1543,7 @@ impl Default for AgentSettings {
             max_depth: NonZeroU16::new(2).unwrap(),
             permissions: AgentPermissions::FULL,
             default_workspace: AgentWorkspaceChoice::Worktree,
+            encourage_side_agents: true,
             mail: AgentMailSettings::default(),
         }
     }

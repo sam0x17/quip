@@ -190,12 +190,16 @@ impl LiveSettings {
     }
 
     /// Read queue modes and retry state from a single valid revision.
-    pub(crate) fn turn_preferences(&self) -> quip_types::ChatTurnPreferences {
+    pub(crate) fn turn_preferences(
+        &self,
+        encourage_side_agents: bool,
+    ) -> quip_types::ChatTurnPreferences {
         let state = self.refresh();
         quip_types::ChatTurnPreferences {
             steering: state.current.queue.steering,
             follow_up: state.current.queue.follow_up,
             auto_retry: state.retry.enabled,
+            default_encourage_side_agents: Some(encourage_side_agents),
         }
     }
 

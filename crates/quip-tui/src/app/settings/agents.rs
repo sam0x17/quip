@@ -51,7 +51,7 @@ impl Page {
 
     pub(super) fn len(self) -> usize {
         match self {
-            Self::Permissions => 10,
+            Self::Permissions => 11,
             Self::Files => FILE_ACCESS.len(),
             Self::Workspace => WORKSPACES.len(),
         }
@@ -86,6 +86,10 @@ impl Page {
                     settings.mail.paused_root == PausedRootMail::OneTurn,
                 ),
                 root_limits(settings, sequences),
+                checkbox(
+                    "Encourage use of side agents by default (override per chat in /model)",
+                    settings.encourage_side_agents,
+                ),
                 "Back to settings".into(),
             ],
             Self::Files => FILE_ACCESS
@@ -181,6 +185,7 @@ impl Modal {
                     PausedRootMail::OneTurn => PausedRootMail::Hold,
                 };
             }
+            9 => self.draft.agents.encourage_side_agents = !self.draft.agents.encourage_side_agents,
             _ => return false,
         }
         true
@@ -194,7 +199,7 @@ impl Modal {
                 5 => self.edit(Field::AgentLimit(Limit::Depth)),
                 6 => self.show(Mode::Agents(Page::Workspace)),
                 8 => self.edit(Field::AgentLimit(Limit::Root)),
-                9 => self.show(Mode::Main),
+                10 => self.show(Mode::Main),
                 _ => unreachable!(),
             },
             Page::Files => {

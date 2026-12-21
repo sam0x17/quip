@@ -449,6 +449,8 @@ struct Entry {
     step_time: Option<Duration>,
     kind: EntryKind,
     sections: Vec<Section>,
+    /// Saved text can replace this message's contiguous visible text.
+    inspectable: bool,
     bytes: usize,
     /// The model that wrote an assistant message, which an agent it starts
     /// on another model is compared with.
@@ -1454,6 +1456,7 @@ impl Transcript {
             hints: self.hints.clone(),
             links: self.links.clone(),
             images: self.images.clone(),
+            inspecting: self.saved.node(),
             ..Rows::default()
         }
     }
@@ -1942,12 +1945,11 @@ impl Entry {
                 rows.blank(style);
                 rows.mark(first);
                 for section in sections {
-                    if matches!(section.kind, Kind::Saved) {
-                        rows.saved_button(self.id, first + 1, width);
-                    } else {
+                    if !matches!(section.kind, Kind::Saved) {
                         rows.markdown(&section.body, width, style, true);
                     }
                 }
+                rows.saved_button(self, first + 1, width);
                 rows.blank(style);
             }
             EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
@@ -1958,7 +1960,7 @@ impl Entry {
                 let mut sections = self.sections.iter().enumerate().peekable();
                 while let Some((index, section)) = sections.next() {
                     match &section.kind {
-                        Kind::Tool(_) => {}
+                        Kind::Tool(_) | Kind::Saved => {}
                         Kind::Reasoning => {
                             let mut paragraphs: Vec<_> = Some(section.body.trim())
                                 .filter(|body| !body.is_empty())
@@ -2040,9 +2042,6 @@ impl Entry {
                             rows.region(start..rows.pushed, false, item, expanded);
                             needs_spacer = true;
                         }
-                        Kind::Saved => {
-                            rows.saved_button(self.id, text_start.unwrap_or(rows.pushed), width);
-                        }
                         Kind::Markdown | Kind::Plain => {
                             if section.title.is_empty() && section.body.trim().is_empty() {
                                 continue;
@@ -2076,6 +2075,7 @@ impl Entry {
                         }
                     }
                 }
+                rows.saved_button(self, text_start.unwrap_or(rows.pushed), width);
                 // The assistant's whole message renders before its tool cards,
                 // even when the provider interleaves calls and text in one
                 // response. The calls are pieces of their own.
@@ -2204,6 +2204,7 @@ fn failed_result(message: &str) -> Entry {
             image: None,
             size: None,
         }],
+        inspectable: false,
         bytes: 0,
         model: None,
         turn: TurnMark::default(),
@@ -2261,6 +2262,8 @@ struct Rows {
     marks: Vec<usize>,
     /// Items by pushed-row positions.
     regions: Vec<Region>,
+    /// Keep the replacement region if the preview fits after a resize.
+    inspecting: Option<NodeId>,
     /// The pushed-row position where the live overlay goes.
     live: Option<usize>,
 }
@@ -3013,6 +3016,7 @@ impl Builder {
             step_time: None,
             kind,
             sections: self.sections,
+            inspectable: false,
             bytes: self.bytes,
             model: None,
             turn: TurnMark::Other,
@@ -3303,10 +3307,12 @@ fn entry(node: &ConversationNode) -> Entry {
             Tone::Dim,
         ),
     }
-    let inspectable = builder.omitted_text && saved::ordinary(node, &builder.sections);
-    builder.omitted |= inspectable;
+    let inspectable = saved::ordinary(node, &builder.sections);
+    let omitted_text = builder.omitted_text && inspectable;
+    builder.omitted |= omitted_text;
     let mut entry = builder.finish(node.id, kind);
-    if inspectable && let Some(last) = entry.sections.last_mut() {
+    entry.inspectable = inspectable;
+    if omitted_text && let Some(last) = entry.sections.last_mut() {
         last.kind = Kind::Saved;
     }
     entry.model = model;
@@ -5706,6 +5712,22 @@ mod tests {
             "other",
         )))]);
         assert!(transcript.overrides.is_empty());
+    }
+
+    #[test]
+    fn saved_inspection_survives_a_resize_until_closed() {
+        let text = "x".repeat(2 * MAX_ROWS);
+        let saved = node(NodePayload::Message(Message::text(Role::Assistant, &text)));
+        let mut transcript = Transcript::new();
+        transcript.append(&saved);
+        transcript.rows(1);
+        assert!(transcript.begin_saved(saved.id));
+        assert!(lines(&mut transcript, 80).contains("Loading saved text"));
+        transcript.finish_saved(Some(text));
+        assert!(lines(&mut transcript, 80).contains("Collapse saved text"));
+        transcript.clear_saved();
+        assert!(!lines(&mut transcript, 80).contains("saved text"));
+        assert!(!transcript.begin_saved(saved.id));
     }
 
     #[test]

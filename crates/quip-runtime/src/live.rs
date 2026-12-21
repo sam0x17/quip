@@ -28,6 +28,7 @@ struct Slot {
     session_id: SessionId,
     lease: RunLease,
     preview: Option<TurnPreview>,
+    model_wait_started_at_ms: Option<TimestampMs>,
     inspection: Option<PreviewInspection>,
     steering: Option<mpsc::Sender<SteeringRequest>>,
     completed_at: Option<u64>,
@@ -94,6 +95,7 @@ impl LivePreviews {
                     session_id,
                     lease,
                     preview: None,
+                    model_wait_started_at_ms: None,
                     inspection: None,
                     steering: None,
                     completed_at: None,
@@ -239,13 +241,15 @@ impl LivePreviews {
     /// The phase of the run's newest preview. Nothing is handed over, so its
     /// notices stay due.
     pub fn phase(&self, run: RunId) -> Option<TurnPhase> {
+        self.agent_phase(run).map(|(phase, _)| phase)
+    }
+
+    /// Sample the phase and the start of its model wait together. A
+    /// mailbox poll may miss entire generations between two waits.
+    pub fn agent_phase(&self, run: RunId) -> Option<(TurnPhase, Option<TimestampMs>)> {
         let state = self.0.lock().ok()?;
-        state
-            .slots
-            .get(&run)?
-            .preview
-            .as_ref()
-            .map(|preview| preview.phase)
+        let slot = state.slots.get(&run)?;
+        Some((slot.preview.as_ref()?.phase, slot.model_wait_started_at_ms))
     }
 
     /// A status poll needs only the phase and queue state. Skip a contended
@@ -321,6 +325,12 @@ impl Observer {
         {
             return;
         }
+        if preview.phase == TurnPhase::WaitingForModel {
+            slot.model_wait_started_at_ms
+                .get_or_insert_with(crate::now_ms);
+        } else {
+            slot.model_wait_started_at_ms = None;
+        }
         slot.preview = Some(preview.clone());
         slot.inspection = inspection;
         // Only `borrow` contends for a watch's own short lock, so this never
@@ -372,6 +382,46 @@ mod tests {
             prefill: None,
             wait: None,
         }
+    }
+
+    #[test]
+    fn agent_model_wait_survives_queue_updates_and_resets_between_requests() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let observer = previews.begin(lease);
+        let queued = |revision, ahead| TurnPreview {
+            phase: TurnPhase::WaitingForModel,
+            wait: Some(TurnWait::Queued { ahead }),
+            ..preview(lease, revision)
+        };
+        let phase = || previews.agent_phase(lease.run_id);
+        observer.observe(&queued(1, 3));
+        assert!(matches!(
+            phase(),
+            Some((TurnPhase::WaitingForModel, Some(_)))
+        ));
+        // Use a sentinel instead of sleeping to make the time change observable.
+        previews
+            .0
+            .lock()
+            .unwrap()
+            .slots
+            .get_mut(&lease.run_id)
+            .unwrap()
+            .model_wait_started_at_ms = Some(1);
+        observer.observe(&queued(2, 1));
+        observer.observe(&preview(lease, 1));
+        assert_eq!(phase(), Some((TurnPhase::WaitingForModel, Some(1))));
+        observer.observe(&preview(lease, 3));
+        assert_eq!(phase(), Some((TurnPhase::Generating, None)));
+        observer.observe(&queued(4, 0));
+        assert!(matches!(phase(), Some((TurnPhase::WaitingForModel, Some(t))) if t > 1));
+        let _replacement = previews.begin(RunLease { epoch: 2, ..lease });
+        observer.observe(&queued(5, 0));
+        assert_eq!(phase(), None);
     }
 
     #[test]

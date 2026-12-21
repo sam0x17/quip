@@ -408,6 +408,11 @@ pub struct AgentPolicy {
     pub paused_root: PausedRootMail,
 }
 
+enum ChildCapacity {
+    Available(u16),
+    Full(String),
+}
+
 impl AgentPolicy {
     pub fn new(model: String) -> Self {
         Self {
@@ -437,35 +442,47 @@ impl AgentPolicy {
         }
     }
 
-    /// Check the same snapshot for a new child and a reopened assignment.
-    /// Paused and blocked children still own their places in the tree.
-    fn child_limit(
+    fn can_add_depth(&self, parent_depth: u16) -> bool {
+        parent_depth < self.max_depth.get()
+    }
+
+    /// Spawns, reopened assignments and hints share the same counts. A
+    /// journal without the agent schema has no children. Paused and blocked
+    /// children still own their places in the tree.
+    fn child_capacity(
         &self,
-        db: &Connection,
+        agent_db: Option<&Connection>,
         parent: SessionId,
         root: SessionId,
-    ) -> Result<Option<String>> {
+    ) -> Result<ChildCapacity> {
         let limit = if parent == root {
             self.root_fan_out.unwrap_or(self.max_fan_out)
         } else {
             self.max_fan_out
         };
-        let (siblings, descendants): (i64, i64) = db.query_row(
-            "SELECT count(*) FILTER (WHERE parent_id = ?1), count(*)
-               FROM agents WHERE root_id = ?2
-                AND state NOT IN ('complete','failed','cancelled')",
-            params![parent.to_string(), root.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(if siblings >= i64::from(limit.get()) {
-            Some(active_agents(siblings, limit.get()))
-        } else if descendants >= i64::from(self.root_descendants.get()) {
-            Some(format!(
+        let (siblings, descendants): (i64, i64) = match agent_db {
+            Some(db) => db
+                .prepare_cached(
+                    "SELECT count(*) FILTER (WHERE parent_id = ?1), count(*)
+                   FROM agents WHERE root_id = ?2
+                    AND state NOT IN ('complete','failed','cancelled')",
+                )?
+                .query_row(params![parent.to_string(), root.to_string()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?,
+            None => (0, 0),
+        };
+        let direct = i64::from(limit.get()) - siblings;
+        let family = i64::from(self.root_descendants.get()) - descendants;
+        Ok(if direct <= 0 {
+            ChildCapacity::Full(active_agents(siblings, limit.get()))
+        } else if family <= 0 {
+            ChildCapacity::Full(format!(
                 "this chat already has {descendants} active descendants (limit {})",
                 self.root_descendants
             ))
         } else {
-            None
+            ChildCapacity::Available(u16::try_from(direct.min(family)).expect("bounded by fan-out"))
         })
     }
 }
@@ -477,6 +494,36 @@ pub struct AgentExecution {
 }
 
 impl Store {
+    /// Remaining direct children under the tree limits at one snapshot.
+    /// This reserves no slots and does not check permissions or engine capacity.
+    pub fn agent_spawn_room(&self, parent: SessionId, policy: &AgentPolicy) -> Result<u16> {
+        let tx = self.connection.unchecked_transaction()?;
+        let parent = session(&tx, parent)?;
+        if parent.archived {
+            return Ok(0);
+        }
+        let active_schema = schema_available(&tx)?;
+        if parent.parent_id.is_some() {
+            if !active_schema {
+                return Ok(0);
+            }
+            // Read only the depth, even when the parent has a large result.
+            let depth: Option<u16> = tx
+                .prepare_cached("SELECT depth FROM agents WHERE id = ?1")?
+                .query_row([parent.id.to_string()], |row| row.get(0))
+                .optional()?;
+            if depth.is_none_or(|depth| !policy.can_add_depth(depth)) {
+                return Ok(0);
+            }
+        }
+        Ok(
+            match policy.child_capacity(active_schema.then_some(&tx), parent.id, parent.root_id)? {
+                ChildCapacity::Available(room) => room,
+                ChildCapacity::Full(_) => 0,
+            },
+        )
+    }
+
     /// Commit a child or mail operation under the same write reservation as
     /// ordinary session creation, event publication, and the success receipt.
     /// A replay never recreates a branch or accepts another mailbox position.
@@ -1145,25 +1192,21 @@ fn check_spawn(
         require_parent_goal(tx, parent.id, goal)?;
     }
     let registered_parent = find_agent(tx, parent.id)?;
-    let (depth, inherited) = match registered_parent.as_ref() {
-        Some(agent) => (
-            agent
-                .depth
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Invalid("agent depth exhausted".into()))?,
-            agent.permissions,
-        ),
-        None if parent.parent_id.is_none() => (1, AgentPermissions::FULL),
+    let (parent_depth, inherited) = match registered_parent.as_ref() {
+        Some(agent) => (agent.depth, agent.permissions),
+        None if parent.parent_id.is_none() => (0, AgentPermissions::FULL),
         None => {
             return Err(StoreError::Invalid(
                 "delegation requires a registered parent or a root chat".into(),
             ));
         }
     };
-    if depth > policy.max_depth.get() {
+    let depth = parent_depth
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Invalid("agent depth exhausted".into()))?;
+    if !policy.can_add_depth(parent_depth) {
         return Err(StoreError::Busy(format!(
-            "Not started: agents at depth {} cannot start children (depth limit {}).",
-            depth - 1,
+            "Not started: agents at depth {parent_depth} cannot start children (depth limit {}).",
             policy.max_depth.get()
         )));
     }
@@ -1187,7 +1230,9 @@ fn check_spawn(
     require_admission(tx, parent.id)?;
     let route = child_model::resolve(tx, policy, spec, registered_parent.as_ref())?;
     let active_schema = schema_available(tx)?;
-    if active_schema && let Some(reason) = policy.child_limit(tx, parent.id, parent.root_id)? {
+    if let ChildCapacity::Full(reason) =
+        policy.child_capacity(active_schema.then_some(tx), parent.id, parent.root_id)?
+    {
         return Err(StoreError::Busy(format!("Not started: {reason}.")));
     }
     if session_exists(tx, spec.id)? {

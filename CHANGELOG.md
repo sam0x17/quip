@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- Chats can see how many more side agents they can start and, on a shared
+  local model, how many could run now or while the chat waits. Change
+  **Encourage use of side agents** in `/settings` or override it for a
+  single chat in `/model`.
 - Click **Show earlier output** or press Ctrl+O to inspect a long reply
   while it streams. **Show saved text** expands long messages already in
   history. Long previews have collapse controls at both ends.
@@ -913,6 +917,13 @@ journal format or the library APIs.
   `connection_state` and writes `run_wait` records.
 
 ### Changed
+
+- A sub-agent waiting for a model shows the current wait separately from
+  its total run time. A group reports the age of its oldest active run.
+
+- Failed edits identify the replacement that failed. When Quip can
+  locate a likely match, it points to the first differing line and suggests
+  a small range to reread. Every edit still needs a unique exact match.
 
 - Fullscreen chats reuse unchanged transcript rows while you type.
   Live tool output, links and selections still update on every frame.

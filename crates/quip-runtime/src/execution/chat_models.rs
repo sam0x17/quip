@@ -1981,6 +1981,9 @@ impl ChatInference {
                 preferences.thinking = Some(level);
             }
             ChatModelChange::Effort(None) => preferences.effort = None,
+            ChatModelChange::EncourageSideAgents(value) => {
+                preferences.encourage_side_agents = value
+            }
             ChatModelChange::Effort(Some(effort)) => {
                 let (selected, _) = self.selection(view, preferences);
                 if !selected
@@ -2549,12 +2552,14 @@ impl Supervisor {
             routes.request_reread();
         }
         let mut state = models.state(session_id, preferences);
+        let encourage = self.coordination.settings().encourage_side_agents;
         state.turn_preferences = Some(match &self.live_settings {
-            Some(live) => live.turn_preferences(),
+            Some(live) => live.turn_preferences(encourage),
             None => quip_types::ChatTurnPreferences {
                 steering: Default::default(),
                 follow_up: Default::default(),
                 auto_retry: self.config.retry.enabled,
+                default_encourage_side_agents: Some(encourage),
             },
         });
         Ok(ServerResult::ChatModels(state))
@@ -3015,6 +3020,35 @@ mod tests {
         // A default the daemon does not list leaves the first model.
         inference.default_model = Some("qwen4-other".into());
         assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
+    }
+
+    #[test]
+    fn a_side_agent_override_survives_model_switches_until_reset() {
+        let inference = inference(vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+        ]);
+        let mut preferences = ChatModelPreferences::default();
+        inference
+            .apply(
+                &mut preferences,
+                ChatModelChange::Batch(vec![
+                    ChatModelChange::EncourageSideAgents(Some(false)),
+                    ChatModelChange::Model("plain".into()),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(preferences.encourage_side_agents, Some(false));
+        for value in [Some(true), None] {
+            inference
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::EncourageSideAgents(value),
+                )
+                .unwrap();
+            assert_eq!(preferences.encourage_side_agents, value);
+            assert_eq!(preferences.model.as_deref(), Some("plain"));
+        }
     }
 
     #[test]
@@ -4179,6 +4213,11 @@ mod tests {
             chat.journal = journal;
             let status = chat.child_capacity(session).await.unwrap();
             assert_eq!(status["model"], "qwen4-abliterated");
+            assert_eq!(
+                chat.default_child_window("qwen4-abliterated"),
+                Some(262_144)
+            );
+            assert_eq!(chat.default_child_window("unknown"), None);
             assert_eq!(status["default_window_tokens"], 262_144);
             assert_eq!(status["full_window_tokens"], 262_144);
             assert_eq!(status["chats_at_once"], 1);
@@ -4187,6 +4226,7 @@ mod tests {
             assert_eq!(status["fallback"], true);
             assert!(status["note"].as_str().unwrap().contains("quip probe"));
             routes.stopped();
+            assert_eq!(chat.default_child_window("qwen4-abliterated"), None);
             let stopped = chat.child_capacity(session).await.unwrap();
             assert!(stopped["full_window_tokens"].is_null());
             assert!(stopped.get("running").is_none());

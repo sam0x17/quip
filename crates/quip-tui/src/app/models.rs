@@ -1,8 +1,8 @@
 //! Chat-local model controls based on the upstream 1.8.0 selectors and shortcuts.
 //! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
-//! `/model` selects a model, then lets the user choose its reasoning effort
-//! and optional context ceiling. `/effort` goes straight to the second step.
+//! `/model` selects a model, then lets the user choose its reasoning effort,
+//! context ceiling and side-agent hints. `/effort` goes to the second step.
 //! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
 //! level, as Enter does, and opens the default thinking level for new chats
 //! in `/settings` on that level. Enter on a curated model that is not
@@ -194,6 +194,55 @@ enum Focus {
     List,
     Effort,
     Context,
+    SideAgents,
+}
+
+/// Only a daemon offering the override reports the global default.
+fn side_agent_default(state: &ChatModelState) -> Option<bool> {
+    state
+        .turn_preferences
+        .as_ref()?
+        .default_encourage_side_agents
+}
+
+fn side_agent_label(choice: Option<bool>, default: Option<bool>) -> &'static str {
+    match (choice, default) {
+        (Some(true), _) => "On",
+        (Some(false), _) => "Off",
+        (None, Some(true)) => "Use default (On)",
+        (None, Some(false)) => "Use default (Off)",
+        (None, None) => "Use default",
+    }
+}
+
+fn changes_side_agents(change: &ChatModelChange) -> bool {
+    match change {
+        ChatModelChange::EncourageSideAgents(_) => true,
+        ChatModelChange::Batch(changes) => changes.iter().any(changes_side_agents),
+        _ => false,
+    }
+}
+
+/// The second step always has a starting row. Skip an empty list of levels
+/// when the chat has another control, preserving older daemons' navigation.
+fn panel_controls(state: &ChatModelState, model: Option<&ChatModel>) -> Vec<Focus> {
+    let mut controls = Vec::with_capacity(3);
+    let hints = side_agent_default(state).is_some() && model.is_some();
+    if !hints
+        || model.is_some_and(|model| match &model.external {
+            Some(external) => !external.efforts.is_empty(),
+            None => !model.thinking_levels.is_empty(),
+        })
+    {
+        controls.push(Focus::Effort);
+    }
+    if context_view(state, model).is_some() {
+        controls.push(Focus::Context);
+    }
+    if hints {
+        controls.push(Focus::SideAgents);
+    }
+    controls
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +270,9 @@ struct Panel {
     /// its own choices, so a draft for another model is ignored.
     /// An inner None explicitly resets the choice to automatic.
     context: Option<(String, Option<u64>)>,
+    /// An untouched row follows the saved chat choice. Some(None) clears
+    /// the override so this chat follows the global default.
+    side_agents: Option<Option<bool>>,
 }
 
 enum Effect {
@@ -693,13 +745,14 @@ impl App {
                 modal.choose_highlighted(state);
             }
         }
-        // Residency and the set the daemon can serve may have changed
-        // since attachment, including an install in another terminal.
+        // Residency, the available models and the global default for hints
+        // may have changed in another terminal since attachment.
         if self.models.modal.is_some() {
             self.check_model_jobs();
             if self.paths.is_some()
                 && let Some(state) = &self.models.state
-                && state.models.iter().any(|model| model.local.is_some())
+                && (side_agent_default(state).is_some()
+                    || state.models.iter().any(|model| model.local.is_some()))
             {
                 self.models
                     .installs
@@ -922,6 +975,19 @@ impl App {
             self.status = "Chat changed. Model edit skipped.".into();
             return true;
         }
+        // An older daemon can replace the original one while a confirmed
+        // batch waits for channel space. Keep the batch atomic.
+        if changes_side_agents(&update.change)
+            && self.models.state().and_then(side_agent_default).is_none()
+        {
+            self.chat_models_update(
+                update.session_id,
+                None,
+                Some(update.change),
+                Some("This daemon cannot save side-agent hints. No chat changes were sent.".into()),
+            );
+            return true;
+        }
         match actions.try_reserve() {
             Ok(slot) => slot.send(Action::SetChatModels(update)),
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1126,7 +1192,17 @@ impl App {
                 self.models.modal = None;
                 self.status = format!("Context ceiling: {}", context_summary(state));
             }
-            Some(ChatModelChange::Batch(_)) => {
+            Some(ChatModelChange::EncourageSideAgents(_)) => {
+                self.models.modal = None;
+                self.status = format!(
+                    "Encourage use of side agents: {}",
+                    side_agent_label(
+                        state.preferences.encourage_side_agents,
+                        side_agent_default(state)
+                    )
+                );
+            }
+            Some(batch @ ChatModelChange::Batch(_)) => {
                 self.models.modal = None;
                 self.status = format!(
                     "Model: {} · effort {} · context {}",
@@ -1134,6 +1210,13 @@ impl App {
                     safe_text(&state.display.thinking),
                     context_summary(state)
                 );
+                if changes_side_agents(&batch) {
+                    self.status.push_str(" · side-agent hints ");
+                    self.status.push_str(side_agent_label(
+                        state.preferences.encourage_side_agents,
+                        side_agent_default(state),
+                    ));
+                }
             }
             Some(ChatModelChange::Scope(_) | ChatModelChange::ScopedThinking(_)) => {
                 self.status = "Model scope saved for this chat.".into();
@@ -1400,12 +1483,17 @@ impl Panel {
         Self {
             scoped: !scope.is_empty()
                 && (!query.is_empty() || scope.contains(&state.display.model)),
-            focus,
+            focus: if focus == Focus::Effort {
+                panel_controls(state, current_model(state))[0]
+            } else {
+                focus
+            },
             direct_effort: focus == Focus::Effort,
             model: None,
             effort: state.display.thinking.clone(),
             effort_changed: false,
             context: None,
+            side_agents: None,
         }
     }
 
@@ -1413,6 +1501,7 @@ impl Panel {
         self.focus = Focus::List;
         self.effort_changed = false;
         self.context = None;
+        self.side_agents = None;
     }
 
     /// Follow values saved elsewhere unless the user already edited them.
@@ -1451,9 +1540,17 @@ impl Panel {
             // A passive refresh can race ahead of the conflict receipt.
             self.effort_changed &= saving;
         }
-        if self.focus == Focus::Context && context_view(state, self.target(state)).is_none() {
-            self.focus = Focus::Effort;
-            self.context = None;
+        if self.focus != Focus::List {
+            let controls = panel_controls(state, self.target(state));
+            if !controls.contains(&Focus::Context) {
+                self.context = None;
+            }
+            if !controls.contains(&Focus::SideAgents) {
+                self.side_agents = None;
+            }
+            if !controls.contains(&self.focus) {
+                self.focus = controls[0];
+            }
         }
         // A local level must not turn into a provider effort on retry.
         if self.effort_changed {
@@ -1484,6 +1581,21 @@ impl Panel {
         } else {
             resolved_effort(state, model)
         }
+    }
+
+    fn side_agent_choice(&self, state: &ChatModelState) -> Option<bool> {
+        self.side_agents
+            .unwrap_or(state.preferences.encourage_side_agents)
+    }
+
+    fn step_side_agents(&mut self, state: &ChatModelState, forward: bool) {
+        let current = self.side_agent_choice(state);
+        let next = match (current, forward) {
+            (None, true) | (Some(false), false) => Some(true),
+            (Some(true), true) | (None, false) => Some(false),
+            (Some(true), false) | (Some(false), true) => None,
+        };
+        self.side_agents = Some(next);
     }
 
     fn step_effort(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
@@ -1613,6 +1725,12 @@ impl Panel {
             if requested != stored {
                 changes.push(ChatModelChange::Context(requested));
             }
+        }
+        if side_agent_default(state).is_some()
+            && let Some(choice) = self.side_agents
+            && choice != state.preferences.encourage_side_agents
+        {
+            changes.push(ChatModelChange::EncourageSideAgents(choice));
         }
         changes
     }
@@ -1768,6 +1886,7 @@ impl Modal {
                         ChatModelChange::Scope(_)
                         | ChatModelChange::ScopedThinking(_)
                         | ChatModelChange::Context(_)
+                        | ChatModelChange::EncourageSideAgents(_)
                         | ChatModelChange::Batch(_),
                     )
                     | None => false,
@@ -2192,26 +2311,40 @@ impl Modal {
         }
         let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let target = self.panel_target(state);
-        let has_context = context_view(state, target).is_some();
+        let controls = panel_controls(state, target);
         let local_context = target.is_none_or(|model| model.external.is_none());
         let probe_target = self.probe_targets(target);
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("panel keys require the panel");
         };
-        // Neither editing a level nor moving to Context navigates the
-        // model list hidden behind this step.
+        // The GPU tab has already claimed its binding on hosts that offer it.
+        let position = controls
+            .iter()
+            .position(|row| *row == panel.focus)
+            .unwrap_or(0);
+        let next = controls.get(position + 1).copied();
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab if plain && action.is_none() && has_context => {
-                panel.focus = if panel.focus == Focus::Effort {
-                    Focus::Context
+            KeyCode::Tab | KeyCode::BackTab if plain && action.is_none() => {
+                panel.focus = if key.code == KeyCode::BackTab
+                    || key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    controls[(position + controls.len() - 1) % controls.len()]
                 } else {
-                    Focus::Effort
+                    next.unwrap_or(controls[0])
                 };
             }
-            // Effort is a selector. A bound confirmation takes precedence
-            // over its optional arrow shortcuts, just as on the model list.
-            _ if panel.focus == Focus::Effort && action == Some(TuiSelectConfirm) => {
+            // A bound confirmation on a selector takes precedence over its
+            // optional arrow shortcuts, just as on the model list.
+            _ if panel.focus != Focus::Context && action == Some(TuiSelectConfirm) => {
                 return self.apply_panel(state, probing, false);
+            }
+            KeyCode::Left | KeyCode::Right
+                if key.modifiers.is_empty() && panel.focus == Focus::SideAgents =>
+            {
+                panel.step_side_agents(state, key.code == KeyCode::Right);
+            }
+            KeyCode::Home if key.modifiers.is_empty() && panel.focus == Focus::SideAgents => {
+                panel.side_agents = Some(None);
             }
             KeyCode::Left | KeyCode::Right
                 if key.modifiers.is_empty() && panel.focus == Focus::Effort =>
@@ -2244,19 +2377,22 @@ impl Modal {
                 panel.automatic_context(state, target);
             }
             KeyCode::End
-                if key.modifiers.is_empty() && panel.focus == Focus::Effort && has_context =>
+                if key.modifiers.is_empty() && panel.focus == Focus::Effort && next.is_some() =>
             {
-                panel.focus = Focus::Context;
+                panel.focus = controls[position + 1];
             }
-            _ if action == Some(TuiSelectUp) && panel.focus == Focus::Context => {
-                panel.focus = Focus::Effort
+            _ if action == Some(TuiSelectUp) && panel.focus != Focus::Effort => {
+                panel.focus = controls[position.saturating_sub(1)];
+            }
+            _ if action == Some(TuiSelectDown) && panel.focus != Focus::Effort => {
+                panel.focus = next.unwrap_or(panel.focus);
             }
             _ if matches!(action, Some(TuiSelectUp | TuiSelectDown))
                 && panel.focus == Focus::Effort =>
             {
                 let forward = action == Some(TuiSelectDown);
                 if forward
-                    && has_context
+                    && let Some(next) = next
                     && target.is_none_or(|model| {
                         panel.effort_for(state, model).as_deref()
                             == effort_choices(state, model)
@@ -2264,7 +2400,7 @@ impl Modal {
                                 .and_then(|choice| choice.id)
                     })
                 {
-                    panel.focus = Focus::Context;
+                    panel.focus = next;
                 } else {
                     panel.step_effort(state, target, forward);
                 }
@@ -2336,14 +2472,13 @@ impl Modal {
             if action == Some(AppModelsSave) {
                 return self.apply_panel(state, probing, true);
             }
-            panel.focus = if tab
-                && key.code == KeyCode::BackTab
-                && context_view(state, Some(model)).is_some()
-            {
-                Focus::Context
-            } else {
-                Focus::Effort
-            };
+            let controls = panel_controls(state, Some(model));
+            panel.focus =
+                if tab && key.code == KeyCode::BackTab && controls.contains(&Focus::Context) {
+                    Focus::Context
+                } else {
+                    controls[0]
+                };
             return Effect::Stay;
         }
         self.selected = match action {

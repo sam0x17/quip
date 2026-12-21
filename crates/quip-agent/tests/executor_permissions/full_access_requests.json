@@ -125,7 +125,7 @@
         "type": "function",
         "function": {
           "name": "edit",
-          "description": "Apply exact, unique, non-overlapping replacements to the original file. Batch disjoint changes in edits; a failed match leaves the file unchanged.",
+          "description": "Each oldText must match the original file exactly once, including whitespace. Batch disjoint edits. Combine dependent changes into one replacement. If any match fails, nothing is applied. Read the indicated lines before retrying.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -425,7 +425,7 @@
         "type": "function",
         "function": {
           "name": "edit",
-          "description": "Apply exact, unique, non-overlapping replacements to the original file. Batch disjoint changes in edits; a failed match leaves the file unchanged.",
+          "description": "Each oldText must match the original file exactly once, including whitespace. Batch disjoint edits. Combine dependent changes into one replacement. If any match fails, nothing is applied. Read the indicated lines before retrying.",
           "parameters": {
             "type": "object",
             "properties": {

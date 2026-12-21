@@ -350,6 +350,7 @@ impl Executor {
         policy: CompactionPolicy,
         costs: &ContextCosts,
         (estimator, options): (&dyn ContextEstimator, &RequestOptions),
+        stamp: &str,
     ) -> bool {
         let projection = &loaded.projection;
         let Ok(Some(plan)) = compaction::plan_compaction(
@@ -366,15 +367,8 @@ impl Executor {
             .first_kept
             .and_then(|kept| projection.message_source_ids().position(|id| id == kept))
             .unwrap_or(projection.messages.len());
-        bridge::prepare_turn_request(
-            projection,
-            kept,
-            &self.blobs,
-            options,
-            None,
-            Some(&crate::clock::request_time()),
-        )
-        .is_ok()
+        bridge::prepare_turn_request(projection, kept, &self.blobs, options, None, Some(stamp))
+            .is_ok()
     }
 
     /// Whether the next model request blocks images.

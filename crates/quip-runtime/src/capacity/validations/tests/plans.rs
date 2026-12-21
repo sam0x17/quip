@@ -213,6 +213,32 @@ fn concurrent_plans_need_same_run_and_preset_and_keep_every_rate() {
 }
 
 #[test]
+fn refreshing_one_preset_preserves_another_at_the_same_allocation() {
+    let (_root, state) = temp_state();
+    let first = Probe::new(4, Layout::Shared);
+    first.record(&state).unwrap();
+    let saved = first.read(&state).unwrap();
+
+    let mut other = Probe::new(4, Layout::Shared);
+    other.primary = crate::capacity::digest(&["different preset"]);
+    assert!(other.read(&state).is_none());
+    other.record(&state).unwrap();
+    other.rates.single_decode = 95.;
+    other.record(&state).unwrap();
+
+    let refreshed = other.read(&state).unwrap();
+    assert_eq!(refreshed.allocation_digest, saved.allocation_digest);
+    assert_eq!(refreshed.aggregate_decode(1), Some(95.));
+    assert_eq!(first.read(&state).unwrap(), saved);
+    assert_eq!(
+        read_entries(&state, "llama.cpp", "qwen4-abliterated")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn only_exact_plans_can_reuse_a_measured_allocation() {
     for (n, layout) in [(1, Layout::Shared), (2, Layout::Shared), (2, Layout::Fixed)] {
         let (_root, state) = temp_state();

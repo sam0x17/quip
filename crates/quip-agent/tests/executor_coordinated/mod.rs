@@ -3,8 +3,8 @@ use super::mail_execution::{
 };
 use super::*;
 use quip_agent::executor::{
-    AnswerMode, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
-    RunOptions,
+    AgentRoom, AnswerMode, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    NOT_RUN, RunOptions,
 };
 use quip_store::AgentActor;
 use quip_tools::{ToolError, ToolResult};
@@ -218,6 +218,128 @@ async fn narrowing_permissions_hides_existing_tool_schemas_and_refuses_stale_cal
     assert!(tools.iter().all(|tool| {
         tool.state == ToolState::Settled && tool.outcome.as_ref().unwrap().is_error
     }));
+}
+
+struct RoomSamples(Mutex<VecDeque<Option<u16>>>);
+
+impl CoordinatedTools for RoomSamples {
+    fn side_agent_room<'a>(
+        &'a self,
+        _: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<AgentRoom>> + Send + 'a>> {
+        let remaining = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected room lookup");
+        Box::pin(async move {
+            remaining.map(|remaining| AgentRoom {
+                remaining,
+                child_window: None,
+            })
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _: RunLease,
+        _: ToolInvocationId,
+        _: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        panic!("unexpected coordination call")
+    }
+}
+
+#[tokio::test]
+async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_current_clock() {
+    let server = FakeServer::start(vec![
+        tool_reply("first", "ls", json!({})),
+        tool_reply("second", "ls", json!({})),
+        answer("Done."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let samples = [Some(6), Some(2), None];
+    let coordinator = Arc::new(RoomSamples(Mutex::new(samples.into())));
+    fixture.executor.coordinated = Some(coordinator.clone());
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    assert!(coordinator.0.lock().unwrap().is_empty());
+    let requests = server.finish_payloads(false).await;
+    assert_eq!(requests.len(), samples.len());
+    assert_eq!(requests[0]["messages"][0]["role"], "system");
+    for (index, (request, expected)) in requests.iter().zip(samples).enumerate() {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[0], requests[0]["messages"][0]);
+        assert_eq!(request["tools"], requests[0]["tools"]);
+        let wire = request["messages"].to_string();
+        assert_eq!(wire.matches("[Quip current time ").count(), 1);
+        assert_eq!(
+            wire.to_ascii_lowercase().matches("side agents").count(),
+            usize::from(expected.is_some())
+        );
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], if index == 0 { "user" } else { "tool" });
+        let content = &last["content"];
+        let text = content
+            .as_str()
+            .or_else(|| content[0]["text"].as_str())
+            .unwrap();
+        let (_, clock) = text.split_once("[Quip current time ").unwrap();
+        let (_, suffix) = clock.split_once(']').unwrap();
+        if let Some(remaining) = expected {
+            assert!(suffix.to_ascii_lowercase().contains("side agents"));
+            assert!(suffix.contains(&remaining.to_string()), "{suffix}");
+        } else {
+            assert!(suffix.is_empty());
+        }
+    }
+    let saved = serde_json::to_string(&fixture.history()).unwrap();
+    assert!(!saved.to_ascii_lowercase().contains("side agents"));
+    assert!(!saved.contains("[Quip current time "));
+}
+
+#[tokio::test]
+async fn a_filtered_spawn_tool_skips_the_side_agent_room_lookup() {
+    let server = FakeServer::start(vec![answer("Done.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.coordinated = Some(Arc::new(RoomSamples(Mutex::default())));
+    fixture.executor.tool_settings = Some(Arc::new(|| ToolSettings {
+        exclude: vec!["agent_spawn".into()],
+        ..Default::default()
+    }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish_payloads(false).await;
+    let request = &requests[0];
+    let tools = request["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "agent_list")
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "agent_spawn")
+    );
+    let wire = request["messages"].to_string();
+    assert!(wire.contains("[Quip current time "));
+    assert!(!wire.to_ascii_lowercase().contains("side agents"));
 }
 
 /// Fails each coordination call with the next scripted error.
@@ -847,6 +969,9 @@ async fn answer_run_retries_a_transient_failure_with_its_mail() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     let clock = Arc::new(TestClock::default());
     enable_retry(&mut fixture, clock.clone());
+    // An answer may read and reply to mail, but cannot start agents.
+    // An empty sample list fails the test on any capacity lookup.
+    fixture.executor.coordinated = Some(Arc::new(RoomSamples(Mutex::default())));
     let mode = answer_run(&mut fixture, paused);
     assert!(matches!(
         execute_answer(&fixture, mode).await,

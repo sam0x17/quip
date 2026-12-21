@@ -344,7 +344,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "edit",
-            "Apply exact, unique, non-overlapping replacements to the original file. Batch disjoint changes in edits; a failed match leaves the file unchanged.",
+            "Each oldText must match the original file exactly once, including whitespace. Batch disjoint edits. Combine dependent changes into one replacement. If any match fails, nothing is applied. Read the indicated lines before retrying.",
             json!({"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}}),
             vec!["path", "edits"],
         ),

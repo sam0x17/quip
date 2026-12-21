@@ -116,12 +116,15 @@ impl Entry {
         }
     }
 
-    pub(super) fn key(&self) -> (&str, Option<&str>) {
+    pub(super) fn key(&self) -> (&str, Option<(&str, &str)>) {
         let plan = match self {
             Self::Profile(_) => None,
-            // Includes the exact plan. A smaller automatic pool may
-            // coexist with the allocation still in use by the daemon.
-            Self::Plan(value) => Some(value.allocation_digest.as_str()),
+            // The allocation includes the exact plan and pool size.
+            // Different worker presets can still share that allocation.
+            Self::Plan(value) => Some((
+                value.allocation_digest.as_str(),
+                value.primary_digest.as_str(),
+            )),
         };
         (&self.measurement().profile_digest, plan)
     }

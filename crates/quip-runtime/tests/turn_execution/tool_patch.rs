@@ -315,7 +315,7 @@ async fn an_ephemeral_chats_patches_are_read_through_its_bound_connection() {
 async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_edit() {
     let fixture = Fixture::new();
     let target = fixture.cwd.join("current.txt");
-    fs::write(&target, "keep\ncurrent value\n").unwrap();
+    fs::write(&target, "keep\nfunction start\ncurrent value\n").unwrap();
     let (listener, endpoint) = listener().await;
     let path = target.clone();
     let provider = ProviderTask(Some(tokio::spawn(async move {
@@ -326,9 +326,13 @@ async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_e
                 "edit",
                 json!({"path":"current.txt","edits":[
                 {"oldText":"keep","newText":"wrong"},
-                {"oldText":"old value","newText":"new value"}]}),
+                {"oldText":"function start\nold value","newText":"function start\nnew value"}]}),
             ),
-            tool("fresh", "read", json!({"path":"current.txt"})),
+            tool(
+                "fresh",
+                "read",
+                json!({"path":"current.txt", "offset":1, "limit":9}),
+            ),
             tool(
                 "correct",
                 "edit",
@@ -342,7 +346,10 @@ async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_e
         {
             let (mut stream, request) = request(&listener).await;
             if step == 1 {
-                assert_eq!(fs::read_to_string(&path).unwrap(), "keep\ncurrent value\n");
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    "keep\nfunction start\ncurrent value\n"
+                );
             }
             requests.push(request);
             reply(&mut stream, &body).await;
@@ -375,7 +382,11 @@ async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_e
             .to_string()
             .contains("edits[1].oldText does not exactly match")
     );
-    assert!(last(1).to_string().contains("Use read"));
+    let refusal = last(1).to_string();
+    assert!(refusal.contains("Use read"));
+    assert!(refusal.contains("file line 3, oldText line 2"));
+    assert!(refusal.contains("offset=1 limit=9"));
+    assert!(refusal.contains("No edits in this call were applied"));
     assert!(!last(1).to_string().contains("current value"));
     assert!(last(2).to_string().contains("current value"));
     let tools = invocations(&mut client, run.id).await;
@@ -387,7 +398,10 @@ async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_e
     );
     assert!(tools[0].outcome.as_ref().unwrap().is_error);
     assert!(!tools[2].outcome.as_ref().unwrap().is_error);
-    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\nnew value\n");
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "keep\nfunction start\nnew value\n"
+    );
     drop(client);
     daemon.stop().await;
 }

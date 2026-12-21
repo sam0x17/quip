@@ -559,6 +559,92 @@ async fn assert_refused(
 }
 
 #[tokio::test]
+async fn side_agent_hint_follows_live_defaults_and_chat_overrides_between_tool_calls() {
+    use super::chat_models::{change, state};
+    let fixture = Fixture::new();
+    let (provider, endpoint) = listener().await;
+    let store = policy_store(&fixture, endpoint);
+    update_agents(&store, |agents| {
+        agents.root_fan_out = std::num::NonZeroU16::new(3)
+    });
+    let (daemon, mut client) = start_from_settings(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let mut global = true;
+    let mut chat = state(&mut client, session.id).await;
+    assert_eq!(chat.preferences.encourage_side_agents, None);
+    for (step, enabled) in [true, false, true, false, false, true]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut stream, _) = bounded(provider.accept()).await.unwrap();
+        let raw = quip_test_support::http::receive(&mut stream).await;
+        let body = raw.json();
+        assert!(advertised(&body, "agent_spawn"));
+        let text = body["messages"].to_string();
+        assert_eq!(text.matches("[Quip current time ").count(), 1);
+        assert_eq!(
+            text.matches("[Side agents ").count(),
+            usize::from(enabled),
+            "step {step}"
+        );
+        assert_eq!(text.contains("3 more allowed"), enabled);
+        // An unmanaged endpoint has no local memory ledger.
+        assert!(!text.contains("generate in parallel") && !text.contains("take turns generating"));
+        assert_eq!(
+            chat.turn_preferences
+                .as_ref()
+                .unwrap()
+                .default_encourage_side_agents,
+            Some(global)
+        );
+        match step {
+            0 | 3 => {
+                global = !global;
+                update_agents(&store, |agents| agents.encourage_side_agents = global);
+                chat = state(&mut client, session.id).await;
+            }
+            1 | 2 | 4 => {
+                let choice = match step {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
+                chat = change(
+                    &mut client,
+                    &chat,
+                    ChatModelChange::EncourageSideAgents(choice),
+                )
+                .await;
+                assert_eq!(chat.preferences.encourage_side_agents, choice);
+            }
+            _ => {
+                say(&mut stream, RESULT).await;
+                break;
+            }
+        }
+        reply(
+            &mut stream,
+            &tool(&format!("check-{step}"), "ls", json!({})),
+        )
+        .await;
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(list(&mut client, session.id).await.is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn settings_revoke_an_advertised_write_and_resume_restores_access() {
     let fixture = Fixture::new();
     let (provider, endpoint) = listener().await;

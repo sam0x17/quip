@@ -8,7 +8,7 @@ struct Shortcuts<'a> {
     keymap: &'a Keymap,
     allocation: bool,
     context: Option<&'a ContextView>,
-    focused: bool,
+    focus: Focus,
 }
 
 impl Shortcuts<'_> {
@@ -24,6 +24,9 @@ impl Shortcuts<'_> {
     }
 
     fn edits(&self, code: KeyCode) -> bool {
+        if self.focus == Focus::SideAgents && self.action(code) == Some(TuiSelectConfirm) {
+            return false;
+        }
         !matches!(
             self.action(code),
             Some(TuiSelectCancel | KeyAction::TuiInputTab | KeyAction::AppSuspend)
@@ -67,7 +70,9 @@ impl Shortcuts<'_> {
         selection_hint(self.keymap, action, |key| {
             if action == TuiSelectCancel {
                 true
-            } else if self.focused {
+            } else if self.focus == Focus::SideAgents {
+                action == TuiSelectConfirm || !matches!(key, "left" | "right" | "home")
+            } else if self.focus == Focus::Context {
                 !matches!(key, "left" | "right" | "home")
                     && (key != "end" || self.context.is_some_and(|view| view.external))
             } else {
@@ -146,6 +151,52 @@ fn binding_hint(
     crate::keymap::key::format_key_text(&keys.join("/"), platform.darwin, false)
 }
 
+/// Show all choices when they fit. On narrow terminals retain the selected
+/// value, including the actual global value when the chat follows it.
+fn side_agent_row(
+    choice: Option<bool>,
+    default: bool,
+    focused: bool,
+    width: usize,
+) -> Line<'static> {
+    let accent = role("accent");
+    let selected = accent.add_modifier(Modifier::BOLD);
+    let marker = if focused { "→ " } else { "  " };
+    let value = side_agent_label(choice, Some(default));
+    let label = match width {
+        50.. => "Encourage use of side agents  ",
+        33.. => "Side agents  ",
+        24.. => "Agents  ",
+        _ => "",
+    };
+    let mut line = Line::from(vec![
+        Span::styled(marker, accent),
+        Span::styled(label, if focused { accent } else { role("text") }),
+    ]);
+    let options = [side_agent_label(None, Some(default)), "On", "Off"];
+    let needed = options.iter().map(|label| label.width()).sum::<usize>() + 7;
+    if line.width() + needed <= width {
+        for (index, option) in options.into_iter().enumerate() {
+            if index != 0 {
+                line.push_span(Span::styled(" ─ ", role("muted")));
+            }
+            line.push_span(if option == value {
+                Span::styled(format!("●{option}"), selected)
+            } else {
+                Span::styled(option, role("muted"))
+            });
+        }
+    } else {
+        let value = if line.width() + value.width() + 1 > width {
+            value.trim_start_matches("Use ")
+        } else {
+            value
+        };
+        line.push_span(Span::styled(format!("●{value}"), selected));
+    }
+    line
+}
+
 impl Modal {
     pub(super) fn effort_rows(
         &self,
@@ -163,8 +214,12 @@ impl Modal {
         if options.allocation {
             rows.push(allocation::header(width, false, keymap).0);
         }
-        rows.push(Line::styled(" Reasoning effort", accent));
         let model = panel.target(state);
+        let hints = model.and_then(|_| side_agent_default(state));
+        let budget = usize::from(height.saturating_sub(6));
+        if hints.is_none() || budget >= rows.len() + 5 {
+            rows.push(Line::styled(" Reasoning effort", accent));
+        }
         let name = model.map_or_else(
             || display_label(state),
             |model| {
@@ -181,8 +236,7 @@ impl Modal {
             Span::styled(safe_text(name), selected_style),
         ]));
         let width = usize::from(width);
-        let budget = usize::from(height.saturating_sub(6));
-        let spare = budget.saturating_sub(rows.len() + 1);
+        let spare = budget.saturating_sub(rows.len() + 1 + usize::from(hints.is_some()));
         let efforts = model
             .map(|model| effort_choices(state, model))
             .unwrap_or_default();
@@ -239,13 +293,15 @@ impl Modal {
         if efforts.is_empty() {
             rows.push(Line::styled("  This model has no effort levels.", muted));
         }
-        if rows.len() + 2 <= budget {
+        if rows.len() + 2 + usize::from(hints.is_some()) <= budget {
             rows.push(Line::raw(""));
         }
         let PanelOptions {
             probing, memory, ..
         } = options;
         let focused = panel.focus == Focus::Context;
+        let note_width = width.saturating_sub(4).max(16);
+        let mut notes = Vec::new();
         let mut context = context_view(state, model);
         if let Some(view) = &mut context {
             if !view.external
@@ -254,14 +310,40 @@ impl Modal {
             {
                 view.full_requested = view.resolve_draft(*requested) == Some(FULL_CONTEXT_TOKENS);
             }
-            let mut slider = vec![
-                Span::styled(if focused { "→ " } else { "  " }, accent),
-                Span::styled("Context  ", if focused { accent } else { role("text") }),
-            ];
+            // Keep a pin replacement visible even when the terminal cuts
+            // off the notes below the controls. The first note follows the
+            // slider, the optional side-agent row and a blank row.
+            let mut inline_pin = false;
+            if panel.replaces_full_pin(state) {
+                let warning = if probing {
+                    "Wait for the hardware probe to finish before replacing the 1M pin."
+                } else {
+                    "Switching replaces the 1M pin with the size shown above."
+                };
+                let first_note = rows.len() + 2 + usize::from(hints.is_some());
+                if width >= 24 && first_note + wrap(warning, note_width).len() <= budget {
+                    notes.push(warning.to_owned());
+                } else {
+                    inline_pin = true;
+                }
+            }
+            let mut slider = vec![Span::styled(if focused { "→ " } else { "  " }, accent)];
+            if !inline_pin || width >= 24 {
+                slider.push(Span::styled(
+                    "Context  ",
+                    if focused { accent } else { role("text") },
+                ));
+            }
+            if inline_pin {
+                slider.push(Span::styled("1M → ", role("warning")));
+            }
             // While a probe measures, a local ceiling is unknown. An
             // external model's context has no measurement.
             if probing && !view.external {
                 slider.push(Span::styled("probing…", muted));
+            } else if inline_pin {
+                let size = context_window(panel.context_tokens(view, model));
+                slider.push(Span::styled(format!("●{size}"), selected_style));
             } else {
                 let tag = (!view.external)
                     .then(|| {
@@ -286,11 +368,19 @@ impl Modal {
             }
             rows.push(Line::from(slider));
         }
+        if let Some(default) = hints {
+            rows.push(side_agent_row(
+                panel.side_agent_choice(state),
+                default,
+                panel.focus == Focus::SideAgents,
+                width,
+            ));
+        }
 
         let controls = rows.len();
         let keys = Shortcuts {
             keymap,
-            focused,
+            focus: panel.focus,
             context: context.as_ref(),
             allocation: options.allocation,
         };
@@ -298,19 +388,12 @@ impl Modal {
             .as_ref()
             .filter(|view| focused && (!probing || view.external))
             .map(|view| keys.detail(view));
-        let mut notes: Vec<String> = detail.into_iter().collect();
+        notes.extend(detail);
         match &context {
             Some(view) if view.external => notes.push(view.reason.clone()),
             Some(view) => {
                 // The chat-level fields describe the chat's current model.
                 let current = model.is_none_or(|model| model.id == state.display.model);
-                if panel.replaces_full_pin(state) {
-                    notes.push(if probing {
-                        "Wait for the hardware probe to finish before replacing the 1M pin.".into()
-                    } else {
-                        "Switching replaces the 1M pin with the size shown above.".into()
-                    });
-                }
                 let (limit, reason) = if current {
                     (state.context_limit, state.context_reason.as_str())
                 } else {
@@ -337,7 +420,7 @@ impl Modal {
         }
         rows.push(Line::raw(""));
         for note in notes {
-            for line in wrap(&safe_text(&note), width.saturating_sub(4).max(16)) {
+            for line in wrap(&safe_text(&note), note_width) {
                 rows.push(Line::styled(format!("  {line}"), muted));
             }
         }
@@ -364,11 +447,20 @@ impl Modal {
         let model = panel.target(state);
         let context = keys.context;
         let local = context.is_some_and(|view| !view.external);
-        let focused = keys.focused;
-        let (navigation, label) = if focused {
-            (keys.binding(TuiSelectUp), "levels")
-        } else {
-            (keys.navigation(), "choose")
+        let hints = panel.focus == Focus::SideAgents;
+        let focused = hints || panel.focus == Focus::Context;
+        let controls = panel_controls(state, model);
+        let (navigation, label) = match panel.focus {
+            Focus::SideAgents if controls.len() == 1 => (String::new(), ""),
+            Focus::SideAgents if context.is_some() => (keys.binding(TuiSelectUp), "context"),
+            Focus::SideAgents => (keys.binding(TuiSelectUp), "levels"),
+            Focus::Context if controls[0] == Focus::Context => {
+                (keys.binding(TuiSelectDown), "side agents")
+            }
+            Focus::Context if !controls.contains(&Focus::SideAgents) => {
+                (keys.binding(TuiSelectUp), "levels")
+            }
+            _ => (keys.navigation(), "choose"),
         };
         let confirm = keys.binding(TuiSelectConfirm);
         let cancel = if panel.direct_effort {
@@ -386,7 +478,7 @@ impl Modal {
         let back = binding(&keys.binding(TuiSelectCancel), cancel);
         // Keep whole key bindings. Drop probe guidance first, then shorten
         // the navigation hints before sacrificing confirmation or cancel.
-        let editing = focused && !(local && probing);
+        let editing = hints || (focused && !(local && probing));
         let arrows = match (
             editing && keys.edits(KeyCode::Left),
             editing && keys.edits(KeyCode::Right),
@@ -398,19 +490,33 @@ impl Modal {
         };
         let mut slider = Vec::new();
         if !arrows.is_empty() {
-            slider.push(format!("{arrows} ceiling"));
+            let action = if hints { "choose" } else { "ceiling" };
+            slider.push(format!("{arrows} {action}"));
         }
         if editing && keys.edits(KeyCode::Home) {
-            slider.push("Home automatic".into());
+            slider.push(
+                if hints {
+                    "Home default"
+                } else {
+                    "Home automatic"
+                }
+                .into(),
+            );
         }
         let slider = slider.join(" · ");
         let probe_key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
-        let extra = if !focused {
-            if context.is_some()
+        let extra = if hints {
+            ""
+        } else if !focused {
+            if controls.len() > 1
                 && keys.edits(KeyCode::End)
                 && keys.action(KeyCode::End) != Some(TuiSelectConfirm)
             {
-                "End context"
+                if context.is_some() {
+                    "End context"
+                } else {
+                    "End side agents"
+                }
             } else {
                 ""
             }

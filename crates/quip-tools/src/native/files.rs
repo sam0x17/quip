@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod edit_diagnostics;
+
 pub(crate) fn read(
     args: ReadArgs,
     ctx: &ToolContext,
@@ -392,6 +394,26 @@ pub(super) fn preflight_error(error: ToolError) -> ToolError {
     }
 }
 
+struct EditMatch {
+    index: usize,
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+/// Start the second search one character into the first match so it
+/// catches overlapping occurrences too. The needle must be nonempty.
+fn first_two(text: &str, needle: &str) -> Option<(usize, Option<usize>)> {
+    let start = text.find(needle)?;
+    let next = start
+        + text[start..]
+            .chars()
+            .next()
+            .expect("nonempty match")
+            .len_utf8();
+    Some((start, text[next..].find(needle).map(|offset| next + offset)))
+}
+
 pub(crate) fn edit(
     args: EditArgs,
     ctx: &ToolContext,
@@ -424,54 +446,66 @@ pub(crate) fn edit(
         .map_or(("", original), |text| ("\u{feff}", text));
     let normalized = normalize_lines(original);
     let mut matches = Vec::with_capacity(args.edits.len());
+    let total = args.edits.len();
     for (index, replacement) in args.edits.iter().enumerate() {
         budget.check()?;
         let old = normalize_lines(&replacement.old_text);
+        let label = || format!("Edit {} of {total}, edits[{index}].oldText", index + 1);
         if old.is_empty() {
-            return Err(edit_refusal(format!("edits[{index}].oldText is empty")));
+            return Err(edit_refusal(format!("{} is empty", label())));
         }
-        let Some(start) = normalized.find(&old) else {
+        let Some((start, second)) = first_two(&normalized, &old) else {
+            let hint = edit_diagnostics::missing(
+                original,
+                &normalized,
+                &old,
+                &replacement.new_text,
+                &matches,
+            );
             return Err(edit_refusal(format!(
-                "edits[{index}].oldText does not exactly match the original file"
+                "{} does not exactly match the original file. {hint}",
+                label()
             )));
         };
-        let after_first_char = start
-            + normalized[start..]
-                .chars()
-                .next()
-                .expect("nonempty match")
-                .len_utf8();
-        if normalized[after_first_char..].contains(&old) {
+        if let Some(second) = second {
+            let hint = edit_diagnostics::ambiguous(original, &normalized, start, second);
             return Err(edit_refusal(format!(
-                "edits[{index}].oldText is not unique in the original file"
+                "{} is not unique in the original file. {hint}",
+                label()
             )));
         }
-        matches.push((
+        matches.push(EditMatch {
+            index,
             start,
-            start + old.len(),
-            normalize_lines(&replacement.new_text),
-        ));
+            end: start + old.len(),
+            replacement: normalize_lines(&replacement.new_text),
+        });
     }
-    matches.sort_by_key(|entry| entry.0);
-    if matches.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(edit_refusal("edits overlap in the original file".into()));
+    matches.sort_by_key(|entry| entry.start);
+    if let Some(pair) = matches.windows(2).find(|pair| pair[0].end > pair[1].start) {
+        let (a, b) = (pair[0].index, pair[1].index);
+        return Err(edit_refusal(format!(
+            "Edits {} and {} of {total} (edits[{a}] and edits[{b}]) overlap in the original file. Combine them into one replacement",
+            a + 1,
+            b + 1
+        )));
     }
     let offsets: Vec<_> = matches
         .iter()
-        .flat_map(|(start, end, _)| [*start, *end])
+        .flat_map(|entry| [entry.start, entry.end])
         .collect();
     let mapped = original_offsets(original, &offsets);
     let mut revised = String::from(bom);
     let mut position = 0;
     let mut changes = Vec::with_capacity(matches.len());
-    for (index, (start, _, replacement)) in matches.iter().enumerate() {
+    for (index, entry) in matches.iter().enumerate() {
         budget.check()?;
         let (original_start, original_end) = (mapped[2 * index], mapped[2 * index + 1]);
         append_preserving_breaks(&mut revised, &original[position..original_start]);
         let ending = line_ending(original, original_start);
-        let replacement = replacement.replace('\n', ending);
+        let replacement = entry.replacement.replace('\n', ending);
         append_preserving_breaks(&mut revised, &replacement);
-        changes.push(json!({"original_start_byte":original_start + bom.len(),"original_end_byte":original_end + bom.len(),"line":normalized[..*start].bytes().filter(|&byte|byte==b'\n').count()+1,"replacement_bytes":replacement.len()}));
+        changes.push(json!({"original_start_byte":original_start + bom.len(),"original_end_byte":original_end + bom.len(),"line":normalized[..entry.start].bytes().filter(|&byte|byte==b'\n').count()+1,"replacement_bytes":replacement.len()}));
         position = original_end;
         if revised.len() as u64 > ctx.limits.max_file_bytes {
             return Err(edit_refusal(

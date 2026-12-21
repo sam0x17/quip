@@ -118,6 +118,8 @@ struct RequestPrint {
     model: String,
     seal_epoch: u64,
     messages: usize,
+    // The clock and optional request hints live outside the projection.
+    suffix_budget: u64,
     digest: u64,
 }
 
@@ -155,7 +157,12 @@ impl ExternalEstimator {
         }
     }
 
-    fn print(&self, projection: &NativeProjection, messages: usize) -> RequestPrint {
+    fn print(
+        &self,
+        projection: &NativeProjection,
+        messages: usize,
+        costs: &ContextCosts,
+    ) -> RequestPrint {
         let mut hasher = DigestWriter(DefaultHasher::new());
         // Serializing to a hasher cannot fail for these types; a failure
         // only makes the digest differ, which drops the anchor.
@@ -165,6 +172,7 @@ impl ExternalEstimator {
             model: self.model.clone(),
             seal_epoch: self.state.seals.epoch(),
             messages,
+            suffix_budget: costs.fixed.other,
             digest: hasher.0.finish(),
         }
     }
@@ -181,7 +189,7 @@ impl ExternalEstimator {
         if reply.role != Role::Assistant
             || reply.model.as_deref() != Some(self.model.as_str())
             || total == 0
-            || last != self.print(projection, last.messages)
+            || last != self.print(projection, last.messages, costs)
         {
             return None;
         }
@@ -205,7 +213,7 @@ impl ContextEstimator for ExternalEstimator {
         let anchored = self.anchored(projection, costs);
         // The last estimate before a request is sent is that request's, so
         // its reply anchors the next one.
-        *self.state.last_request() = Some(self.print(projection, projection.messages.len()));
+        *self.state.last_request() = Some(self.print(projection, projection.messages.len(), costs));
         match anchored {
             Some(tokens) => TokenEstimate::with_method(tokens, EstimateMethod::Anchored),
             None => TokenEstimate::with_method(

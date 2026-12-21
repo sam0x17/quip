@@ -68,7 +68,26 @@ fn button(verb: &str, width: u16, theme: TranscriptTheme, hints: &Hints) -> Line
 }
 
 impl Rows {
-    pub(super) fn saved_button(&mut self, node: NodeId, start: usize, width: u16) {
+    pub(super) fn saved_button(&mut self, entry: &Entry, start: usize, width: u16) {
+        if !entry.inspectable {
+            return;
+        }
+        // A short source can still fill Markdown's row budget or overflow
+        // the transcript across several sections. Count only visible text,
+        // excluding any thinking that precedes it.
+        let node = entry.id;
+        let rows = self.pushed - start;
+        let padding = usize::from(matches!(entry.kind, EntryKind::User));
+        let clipped = rows >= crate::markdown::MAX_ROWS || rows + padding >= MAX_ROWS;
+        if !clipped
+            && self.inspecting != Some(node)
+            && !entry
+                .sections
+                .last()
+                .is_some_and(|s| matches!(s.kind, Kind::Saved))
+        {
+            return;
+        }
         self.push_with(
             button("Show saved text", width, self.theme, &self.hints),
             RowSource::SYNTHETIC,
@@ -107,7 +126,9 @@ impl Transcript {
 
     pub(crate) fn clear_saved(&mut self) {
         self.saved.toggle = None;
-        if self.saved.open.take().is_some() {
+        if let Some(open) = self.saved.open.take() {
+            // A wider terminal may now fit the whole preview.
+            self.forget_entries(&HashSet::from([open.node]));
             self.cached_width = None;
         }
     }
@@ -116,16 +137,19 @@ impl Transcript {
         let Some(entry) = self.entries.iter().find(|e| e.id == node) else {
             return false;
         };
-        if !entry
-            .sections
-            .last()
-            .is_some_and(|s| matches!(s.kind, Kind::Saved))
+        if !entry.inspectable
+            || !self
+                .cached_regions
+                .iter()
+                .any(|region| matches!(region.item, Item::Saved { node: id, .. } if id == node))
         {
             return false;
         }
+        let user = matches!(entry.kind, EntryKind::User);
+        self.clear_saved();
         self.saved.open = Some(Box::new(Open {
             node,
-            user: matches!(entry.kind, EntryKind::User),
+            user,
             loading: true,
             text: None,
         }));
@@ -154,6 +178,10 @@ impl Transcript {
 }
 
 impl Inspection {
+    pub(super) fn node(&self) -> Option<NodeId> {
+        self.open.as_ref().map(|open| open.node)
+    }
+
     pub(super) fn apply(
         &mut self,
         doc: &mut Finished,

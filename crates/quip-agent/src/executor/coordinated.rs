@@ -15,8 +15,79 @@ use serde_json::{Value, json};
 pub type CoordinatedFuture<'a> =
     Pin<Box<dyn Future<Output = Result<CoordinatedResult, ToolError>> + Send + 'a>>;
 
+/// A read-only snapshot for a request that can spawn children.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentRoom {
+    /// Remaining children under the chat and root limits.
+    pub remaining: u16,
+    /// Window granted to a default child on the current managed model.
+    pub child_window: Option<u64>,
+}
+
+impl AgentRoom {
+    fn hint(self, pool: Option<&dyn super::PoolAdmission>) -> String {
+        let remaining = self.remaining;
+        if remaining == 0 {
+            return "\n[Side agents at limit.]".into();
+        }
+        let header = format!("\n[Side agents for independent work. {remaining} more allowed.");
+        let Some((tokens, (now, waiting))) = self
+            .child_window
+            .and_then(|tokens| Some((tokens, pool?.child_room(tokens)?)))
+        else {
+            return format!("{header}]");
+        };
+        let size = if tokens.is_multiple_of(1024) {
+            format!("{}K", tokens / 1024)
+        } else {
+            format!("{tokens} tokens")
+        };
+        let waiting = waiting.min(remaining);
+        if now == 0 {
+            return format!(
+                "\n[Side agents. {remaining} more allowed. Delegate to save context. Tasks can \
+                 overlap. {size} agents take turns generating with you. ~{waiting} can generate \
+                 while you wait.]"
+            );
+        }
+        let now = now.min(remaining);
+        format!(
+            "{header} At {size}, ~{now} can generate in parallel with you, ~{waiting} while you wait.]"
+        )
+    }
+}
+
+// Compaction can be off or already attempted. Even above its trigger,
+// an otherwise valid prompt must keep the space reserved for the response.
+pub(super) fn hint_crosses_limit(
+    policy: crate::compaction::CompactionPolicy,
+    input: u64,
+    bytes: usize,
+) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let without = input.saturating_sub(bytes as u64);
+    [
+        policy.trigger_tokens(),
+        policy.automatic_trigger_tokens(),
+        policy.context_window.saturating_sub(policy.output_tokens),
+    ]
+    .into_iter()
+    .any(|limit| without <= limit && input > limit)
+}
+
 /// The daemon validates relationships and persists each operation under its tool invocation.
 pub trait CoordinatedTools: Send + Sync {
+    /// Best effort only. A missing managed model means no local pool
+    /// estimate is needed. Implementations must not reserve any resources.
+    fn side_agent_room<'a>(
+        &'a self,
+        _managed_model: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<AgentRoom>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+
     fn call<'a>(
         &'a self,
         lease: RunLease,
@@ -341,6 +412,27 @@ pub(super) enum Recheck {
 }
 
 impl Executor {
+    /// Use the actual tool projection after permissions and filters. Never
+    /// advertise a tool the model cannot call, even when the setting is on.
+    pub(super) async fn side_agent_hint(
+        &self,
+        projection: &NativeProjection,
+        pool: Option<&dyn super::PoolAdmission>,
+        model: &str,
+    ) -> String {
+        if let Some(tools) = &self.coordinated
+            && projection
+                .system
+                .tools
+                .iter()
+                .any(|tool| tool.name == ModelTool::Spawn.name())
+            && let Some(room) = tools.side_agent_room(pool.map(|_| model)).await
+        {
+            return room.hint(pool);
+        }
+        String::new()
+    }
+
     /// Sample the permissions and the tool selection again before a model
     /// request, which may have waited for admission, a compaction or token
     /// counting. When either differs from `initialized`, what the context's
@@ -566,6 +658,86 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_optional_side_agent_hint_never_changes_the_cached_system_fit() {
+        use crate::compaction::{CompactionPolicy, ContextCosts};
+        let policy = CompactionPolicy::for_capacity(65_536, 4096).unwrap();
+        let mut costs = ContextCosts::default();
+        costs.reserve_request_clock();
+        let available = policy.trigger_tokens() - policy.summary_room() - costs.total();
+        costs.count_system(available - 12);
+        let before = costs.clone();
+        assert!(!costs.try_reserve_hint(policy, 13));
+        assert_eq!(costs, before);
+        assert!(costs.try_reserve_hint(policy, 12));
+        assert_eq!(costs.total(), before.total() + 12);
+        assert_eq!(policy.with_fixed_costs(costs.fixed), policy);
+    }
+
+    #[test]
+    fn a_side_agent_hint_yields_to_output_even_above_the_compaction_trigger() {
+        use crate::compaction::{CompactionPolicy, ContextOverrides};
+        let policy = CompactionPolicy::for_capacity_with(
+            65_536,
+            8192,
+            ContextOverrides {
+                automatic: false,
+                ..ContextOverrides::default()
+            },
+        )
+        .unwrap();
+        let hard = policy.context_window - policy.output_tokens;
+        assert!(hard > policy.trigger_tokens() + 100);
+        assert!(!hint_crosses_limit(policy, hard, 100));
+        assert!(hint_crosses_limit(policy, hard + 1, 100));
+        assert!(hint_crosses_limit(policy, hard + 100, 100));
+        assert!(!hint_crosses_limit(policy, hard + 101, 100));
+        assert!(!hint_crosses_limit(policy, hard + 1, 0));
+        assert!(hint_crosses_limit(policy, policy.trigger_tokens() + 1, 100));
+    }
+
+    #[test]
+    fn side_agent_room_prices_the_child_window_and_caps_estimates_by_policy() {
+        use crate::executor::PoolAdmission;
+        struct Pool;
+        impl PoolAdmission for Pool {
+            fn prepare(&self, _: quip_types::SessionId, _: bool) {
+                unreachable!()
+            }
+            fn begin(&self, _: u64, _: u64) -> Result<(), quip_models::ModelError> {
+                unreachable!()
+            }
+            fn end(&self, _: Option<&mut quip_models::ModelError>) {
+                unreachable!()
+            }
+            fn child_room(&self, tokens: u64) -> Option<(u16, u16)> {
+                match tokens {
+                    262_144 => Some((0, 2)),
+                    131_072 => Some((3, 5)),
+                    _ => None,
+                }
+            }
+        }
+        let hint = |remaining, child_window| {
+            AgentRoom {
+                remaining,
+                child_window,
+            }
+            .hint(Some(&Pool))
+        };
+        let shared = hint(8, Some(262_144));
+        assert!(shared.contains("Delegate to save context"));
+        assert!(shared.contains("Tasks can overlap. 256K agents take turns generating with you"));
+        assert!(shared.contains("~2 can generate while you wait"));
+        assert!(!shared.contains("in parallel"));
+        assert!(
+            hint(2, Some(131_072))
+                .contains("128K, ~2 can generate in parallel with you, ~2 while you wait")
+        );
+        assert_eq!(hint(8, Some(1)), hint(8, None));
+        assert_eq!(hint(0, Some(262_144)), "\n[Side agents at limit.]");
+    }
 
     #[test]
     fn hosted_wait_choices_distinguish_a_timer_from_a_dependency_with_a_timeout() {

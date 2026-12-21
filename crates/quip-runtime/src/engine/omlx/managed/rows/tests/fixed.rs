@@ -128,8 +128,11 @@ async fn a_closed_fixed_generation_refuses_a_prepared_send() {
     let route = routes.route_model(SessionId::new(), MODEL).unwrap();
     let lease = enter(&route).await;
     let pool = route.gate.pool().unwrap();
+    assert_eq!(pool.child_room(1), Some((1, 2)));
+    assert_eq!(pool.child_room(65_537), None);
     pool.begin(1_024, 4_096).unwrap();
     gate.admission.0.open.store(false, Ordering::Release);
+    assert_eq!(pool.child_room(1), None);
     assert!(pool.dispatched().is_err());
     drop(lease);
     assert_eq!(gate.ledger.activity(), Activity::default());

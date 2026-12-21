@@ -261,7 +261,21 @@ impl App {
         let catalog = self.models.state().map_or(&[][..], |s| s.models.as_slice());
         let labels = label::headings(&groups, catalog);
         let available = usize::from(height.saturating_sub(editor_lines));
-        let age = elapsed(oldest);
+        let times = |child: &ActiveAgent| {
+            let total = elapsed(child.started_at_ms);
+            if child.phase == Some(TurnPhase::WaitingForModel)
+                && let Some(since) = child.model_wait_started_at_ms
+                && (child.started_at_ms..=now).contains(&since)
+            {
+                return format!("{} wait, {total} total", elapsed(since));
+            }
+            format!("{total} total")
+        };
+        let age = if count == 1 {
+            times(first)
+        } else {
+            format!("oldest {}", elapsed(oldest))
+        };
         let mut summary = format!("{marker} {count} sub-agent{plural} {phase} ({age}");
         if available <= dock.len() + 8 && summary.width() + labels[0].width() + 6 > width {
             summary = format!("{marker} {count} agent{plural} ({age}");
@@ -315,11 +329,7 @@ impl App {
                 name = agents::short(child.agent_id);
             }
             let name = truncate(&name, (width / 3).max(1), "…");
-            let mut row = format!(
-                "{name} · {} ({})",
-                activity(child),
-                elapsed(child.started_at_ms)
-            );
+            let mut row = format!("{name} · {} ({})", activity(child), times(child));
             if rows == 1 {
                 row.push_str(" · ");
                 row.push_str(&labels[index]);

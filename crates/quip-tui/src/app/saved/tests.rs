@@ -20,10 +20,6 @@ fn history(app: &mut App, nodes: Vec<ConversationNode>, older: bool) {
 }
 
 fn chat(role: Role) -> (App, String) {
-    let mut app = attached();
-    app.fullscreen = true;
-    app.thinking = false;
-    app.transcript.set_visibility(false, false);
     let text = format!(
         "Start here\n{}\n\x1b[31mLast visible line\x1b[0m",
         "warm water ".repeat(2034)
@@ -48,6 +44,14 @@ fn chat(role: Role) -> (App, String) {
             },
         ];
     }
+    (saved_chat(msg), text)
+}
+
+fn saved_chat(msg: Message) -> App {
+    let mut app = attached();
+    app.fullscreen = true;
+    app.thinking = false;
+    app.transcript.set_visibility(false, false);
     let node = ConversationNode {
         id: NodeId::new(),
         session_id: app.session.as_ref().unwrap().id,
@@ -58,7 +62,7 @@ fn chat(role: Role) -> (App, String) {
         payload: NodePayload::Message(msg),
     };
     history(&mut app, vec![node], false);
-    (app, text)
+    app
 }
 
 fn controls(app: &App, label: &str) -> Vec<usize> {
@@ -77,6 +81,39 @@ fn click(app: &mut App, row: usize, actions: &mpsc::Sender<Action>) {
     let button = MouseButton::Left;
     for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
         app.event(wheel(kind, 2, y), actions);
+    }
+}
+
+#[tokio::test]
+async fn a_visual_row_limit_alone_offers_saved_inspection() {
+    let text = format!("~~~\nfirst line\n{}last line\n~~~", "a\n".repeat(4200));
+    for role in [Role::User, Role::Assistant] {
+        let mut app = saved_chat(Message::text(role, &text));
+        let mut terminal = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        redraw(&mut app, &mut terminal);
+        let buttons = controls(&app, "Show saved text");
+        assert_eq!(buttons.len(), 1);
+        assert!(app.view.sources[buttons[0]].synthetic);
+        assert!(
+            app.view
+                .document
+                .iter()
+                .all(|line| !line.to_string().contains("last line"))
+        );
+        click(&mut app, buttons[0], &tx);
+        let Action::InspectSaved { node_id, reply, .. } = rx.try_recv().unwrap() else {
+            panic!("expected saved text request")
+        };
+        assert_eq!(node_id, app.nodes[0].id);
+        reply.send(Some(text.clone())).unwrap();
+        let received = app.saved.read().await;
+        app.received_saved(received);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(controls(&app, "Collapse saved text").len(), 2);
+        assert_eq!(controls(&app, "first line").len(), 1);
+        assert_eq!(controls(&app, "last line").len(), 1);
+        assert_eq!(app.view.sources.len(), app.view.document.len());
     }
 }
 

@@ -9,8 +9,8 @@ pub(crate) use external::deliver_without_engine as deliver_external_without_engi
 
 use super::*;
 use quip_agent::executor::{
-    Cause, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
-    permission_refusal_with,
+    AgentRoom, Cause, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    NOT_RUN, permission_refusal_with,
 };
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
@@ -743,6 +743,48 @@ struct ModelCoordination {
 }
 
 impl CoordinatedTools for ModelCoordination {
+    fn side_agent_room<'a>(
+        &'a self,
+        managed_model: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<AgentRoom>> + Send + 'a>> {
+        Box::pin(async move {
+            let settings = self.coordination.settings();
+            let policy = self.coordination.policy(settings);
+            let session = self.session;
+            let read = self.coordination.journal.call(move |store| {
+                let chat = store.chat_model_preferences(session)?;
+                if !chat
+                    .encourage_side_agents
+                    .unwrap_or(settings.encourage_side_agents)
+                {
+                    return Ok(None);
+                }
+                let room = store.agent_spawn_room(session, &policy)?;
+                Ok(Some((room, chat.model)))
+            });
+            // An advisory read must not hold up a generation behind a busy journal.
+            let (remaining, saved) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), read)
+                    .await
+                    .ok()?
+                    .ok()??;
+            // A withdrawn selection may have fallen back for this request.
+            // The default spawn still uses the saved model, not the fallback.
+            if let (Some(routed), Some(selected)) = (managed_model, saved.as_deref())
+                && routed != selected
+            {
+                return None;
+            }
+            let child_window = managed_model
+                .filter(|_| remaining > 0)
+                .and_then(|id| self.inference.default_child_window(id));
+            Some(AgentRoom {
+                remaining,
+                child_window,
+            })
+        })
+    }
+
     fn call<'a>(
         &'a self,
         lease: RunLease,

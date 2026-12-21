@@ -216,6 +216,10 @@ pub struct ChatModelPreferences {
     /// keep using `context_tokens`. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_by_model: BTreeMap<String, u64>,
+    /// Whether to encourage side agents in this chat. `None` follows
+    /// the live agent settings. Children start without this override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encourage_side_agents: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,17 +782,21 @@ impl<'a> ProviderUnavailable<'a> {
     }
 }
 
-/// Values in effect for queued input and failed model requests.
+/// Live defaults for a chat's turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTurnPreferences {
     pub steering: crate::QueueMode,
     pub follow_up: crate::QueueMode,
     pub auto_retry: bool,
+    /// The global default, before any chat override. Only daemons that
+    /// accept [`ChatModelChange::EncourageSideAgents`] send this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_encourage_side_agents: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModelState {
-    /// Live delivery and retry preferences. Absent from older daemons.
+    /// Live turn preferences. Absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_preferences: Option<ChatTurnPreferences>,
     pub session_id: SessionId,
@@ -894,6 +902,10 @@ pub enum ChatModelChange {
     /// offers it, else the model's default. Protocol 9 added it, so an older
     /// daemon answers it with a version mismatch.
     Effort(Option<String>),
+    /// Override side-agent encouragement for this chat. `None` restores
+    /// the global default. Send only when the daemon advertises
+    /// [`ChatTurnPreferences::default_encourage_side_agents`].
+    EncourageSideAgents(Option<bool>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level or effort is validated against the model selected earlier in the
     /// batch.
@@ -1411,6 +1423,52 @@ mod tests {
         let mut later = serde_json::to_value(&model).unwrap();
         later["shared_with"] = "qwen4-abliterated".into();
         assert_eq!(serde_json::from_value::<ChatModel>(later).unwrap(), model);
+    }
+
+    #[test]
+    fn side_agent_preferences_distinguish_off_from_following_the_default() {
+        let old = ChatTurnPreferences {
+            steering: Default::default(),
+            follow_up: Default::default(),
+            auto_retry: true,
+            default_encourage_side_agents: None,
+        };
+        let wire = serde_json::to_value(old).unwrap();
+        assert!(wire.get("default_encourage_side_agents").is_none());
+        assert_eq!(
+            serde_json::from_value::<ChatTurnPreferences>(wire).unwrap(),
+            old
+        );
+        let current = ChatTurnPreferences {
+            default_encourage_side_agents: Some(false),
+            ..old
+        };
+        assert_eq!(
+            serde_json::to_value(current).unwrap()["default_encourage_side_agents"],
+            false
+        );
+        for value in [Some(false), Some(true), None] {
+            let preferences = ChatModelPreferences {
+                encourage_side_agents: value,
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&preferences).unwrap();
+            assert_eq!(wire.get("encourage_side_agents").is_some(), value.is_some());
+            assert_eq!(
+                serde_json::from_value::<ChatModelPreferences>(wire).unwrap(),
+                preferences
+            );
+            let change = ChatModelChange::EncourageSideAgents(value);
+            let wire = serde_json::to_value(&change).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({"type": "encourage_side_agents", "data": value})
+            );
+            assert_eq!(
+                serde_json::from_value::<ChatModelChange>(wire).unwrap(),
+                change
+            );
+        }
     }
 
     #[test]

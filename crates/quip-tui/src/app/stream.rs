@@ -221,6 +221,13 @@ impl App {
         let (Some(session), Some(preview)) = (&self.session, &self.preview) else {
             return false;
         };
+        // Wrapping can exceed the visual row limit even when the entire
+        // stream fits in a normal preview. Only a truncated preview has
+        // earlier chunks to ask the daemon for.
+        if !preview.truncated {
+            self.expand_stream(preview.clone());
+            return true;
+        }
         let (reply, pending) = oneshot::channel();
         let sent = actions
             .try_send(Action::InspectTurnPreview {
@@ -248,6 +255,10 @@ impl App {
             self.stream.failed = true;
             return;
         };
+        self.expand_stream(snapshot);
+    }
+
+    fn expand_stream(&mut self, snapshot: TurnPreview) {
         let reveal = self.fullscreen && !self.preserve_stream_drag();
         self.stream.expanded = Some(Box::new(Expanded {
             snapshot,

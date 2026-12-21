@@ -163,6 +163,24 @@ impl ChatInference {
         }
     }
 
+    /// Price the model already selected by routing. Use the ordinary
+    /// child grant even when the parent has pinned a larger window.
+    pub(in crate::execution) fn default_child_window(&self, id: &str) -> Option<u64> {
+        let grants = self.grants();
+        let ContextGrantTable::Ready {
+            minimum,
+            default,
+            full,
+            model_limit,
+            ..
+        } = grants.table(id)?
+        else {
+            return None;
+        };
+        (*minimum > 0 && minimum <= default && default <= full && full <= model_limit)
+            .then_some(*default)
+    }
+
     pub(in crate::execution) async fn child_capacity(
         &self,
         session: SessionId,

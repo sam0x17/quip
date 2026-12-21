@@ -347,6 +347,64 @@ fn document_comments_survive_typed_updates() {
 }
 
 #[test]
+fn side_agent_encouragement_defaults_on_and_applies_without_a_restart() {
+    use quip_runtime::settings::{AgentsRead, ApplyClass, SettingsChange, apply};
+    use quip_types::AgentSettings;
+
+    const PATH: &str = "agents.encourage_side_agents";
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    assert!(initial.settings.agents.encourage_side_agents);
+    let legacy = store
+        .update_document(
+            &initial.stamp,
+            &format!("{}\n[agents]\nmax_depth = 3\n", initial.toml),
+        )
+        .unwrap();
+    let json: AgentSettings = serde_json::from_str(r#"{"max_depth":3}"#).unwrap();
+    assert!(json.encourage_side_agents);
+    assert_eq!(legacy.settings.agents, json);
+    assert!(
+        serde_json::to_value(json)
+            .unwrap()
+            .get("encourage_side_agents")
+            .is_none()
+    );
+    assert!(legacy.preview_set(PATH, Some("1")).is_err());
+
+    let off = store.set(&legacy.stamp, PATH, Some("false")).unwrap();
+    assert!(off.toml.contains("encourage_side_agents = false"));
+    assert!(
+        matches!(store.load_agents(), AgentsRead::Ready { tables, .. } if !tables.agents.encourage_side_agents)
+    );
+    let saved = serde_json::to_value(off.settings.agents).unwrap();
+    assert_eq!(
+        serde_json::from_value::<AgentSettings>(saved).unwrap(),
+        off.settings.agents
+    );
+
+    let restored = store.set(&off.stamp, PATH, Some("true")).unwrap();
+    assert!(!restored.toml.contains("encourage_side_agents"));
+    assert_eq!(restored.settings.agents, json);
+    for (before, after) in [
+        (&legacy.settings, &off.settings),
+        (&off.settings, &restored.settings),
+    ] {
+        let changes = apply::changes(before, after).unwrap();
+        assert_eq!(
+            changes,
+            [SettingsChange {
+                path: PATH.into(),
+                class: ApplyClass::NextUse
+            }]
+        );
+        assert!(apply::applies_live(&changes[0], false));
+        assert!(apply::restart_pending(before, after).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn agent_permission_edits_preserve_explicit_defaults_and_table_formatting() {
     for agents in [
         "

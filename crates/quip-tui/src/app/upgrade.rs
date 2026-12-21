@@ -385,11 +385,6 @@ impl App {
             if let Some(source) = self.editor.queued {
                 sources.insert(id, source);
             }
-            unsent.extend(
-                self.editor
-                    .unsent_for(id)
-                    .map(|(t, source)| (t.to_owned(), source)),
-            );
             // An incompatible daemon can reject a background read before
             // the worker returns the prompt. Never replay that action.
             if let Some((_, prompt)) = in_transit {
@@ -402,6 +397,19 @@ impl App {
                 } else {
                     rejected = Some((prompt.clone(), self.submitted_queue_source));
                 }
+            }
+        }
+        // While the picker owns the visible editor, displaced edits still
+        // belong to the attached chat. Their files need an owner in the
+        // snapshot even when no current draft was cached on the switch.
+        if let Some(id) = active {
+            unsent.extend(
+                self.editor
+                    .unsent_for(id)
+                    .map(|(t, source)| (t.to_owned(), source)),
+            );
+            if !unsent.is_empty() {
+                text.entry(id).or_default();
             }
         }
         let files = text
@@ -672,11 +680,23 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::attached;
+    use crate::app::tests::{attached, key, running};
 
     fn transfer(app: &App) -> Drafts {
         serde_json::from_slice(&serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap())
             .unwrap()
+    }
+
+    fn idle_chat(app: &App) -> Update {
+        Update::Attached {
+            ephemeral: false,
+            session: Box::new(app.session.clone().unwrap()),
+            branch: app.branch.clone().unwrap(),
+            nodes: Vec::new(),
+            run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
+        }
     }
 
     #[test]
@@ -999,6 +1019,114 @@ mod tests {
         assert_eq!(app.editor.text(), "a 🦀");
         assert_eq!(app.editor.cursor(), "a 🦀".len());
         assert_eq!(app.editing_queued(), Some(borrow));
+    }
+
+    #[test]
+    fn required_update_in_the_picker_keeps_displaced_edits_and_only_their_files() {
+        for input in ["", "/resume", "unfinished"] {
+            let mut original = attached();
+            let id = original.session.as_ref().unwrap().id;
+            let file = Attachment::text("[note]".into(), "original".into());
+            original.attachments.restore(id, vec![file.clone()]);
+            original
+                .editor
+                .set_draft("!review [note]", Some(QueuedText::Literal))
+                .unwrap();
+
+            // Typing as the first replacement opens puts the old draft
+            // in history. The new input may be cleared before switching.
+            let mut app = App::default();
+            app.editor.insert("new").unwrap();
+            app.update(idle_chat(&original));
+            app.restore_after_update(transfer(&original));
+            assert_eq!(app.editor.text(), "new");
+            app.editor.set_text(input).unwrap();
+            app.attachments.restore(
+                id,
+                vec![Attachment::text("[query]".into(), "unused".into())],
+            );
+            let (tx, mut rx) = mpsc::channel(2);
+            if input == "/resume" {
+                assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            } else {
+                assert!(app.send(&tx, Action::Picker));
+            }
+            assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+            app.update(Update::Picker(Vec::new()));
+            app.editor.insert("search [query]").unwrap();
+            app.update(Update::Upgrade { draft: None });
+
+            let mut next = App::default();
+            next.update(idle_chat(&app));
+            next.restore_after_update(transfer(&app));
+            let cached = if input == "unfinished" { input } else { "" };
+            assert_eq!(next.editor.text(), cached);
+            assert!(next.attachments.selected(id, "[query]").is_empty());
+            next.editor.home();
+            assert!(!next.key(key(KeyCode::Up, KeyModifiers::NONE), &tx));
+            assert_eq!(next.editor.text(), "!review [note]");
+            assert_eq!(next.editor.queued, Some(QueuedText::Literal));
+            assert!(next.attachments.selected(id, next.editor.text()) == vec![file]);
+            next.editor.history_next();
+            assert_eq!(next.editor.text(), cached);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn switching_chats_never_reassigns_an_unclaimed_edit_or_its_file() {
+        let mut app = attached();
+        let owner = app.session.as_ref().unwrap().id;
+        let original = idle_chat(&app);
+        let file = Attachment::text("[note]".into(), "original".into());
+        app.attachments.restore(owner, vec![file.clone()]);
+        app.editor.remember_unsent(owner, "earlier [note]", None);
+        let other = attached();
+        let target = other.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(app.send(&tx, Action::Attach(target)));
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == target));
+        app.update(idle_chat(&other));
+        assert!(app.send(&tx, Action::Picker));
+        app.update(Update::Picker(Vec::new()));
+        app.editor.insert("[note]").unwrap();
+        let snapshot = transfer(&app);
+        assert!(snapshot.unsent.is_empty() && snapshot.files.is_empty());
+
+        app.update(original);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "earlier [note]");
+        assert!(app.attachments.selected(owner, app.editor.text()) == vec![file]);
+        assert!(
+            app.attachments
+                .selected(target, app.editor.text())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn blocked_alt_enter_stays_literal_on_plain_enter_after_reopening() {
+        for input in ["!echo follow-up", "/debug"] {
+            let mut app = attached();
+            app.run = Some(running(&app));
+            app.update(Update::Upgrade { draft: None });
+            app.editor.set_text(input).unwrap();
+            let (tx, mut rx) = mpsc::channel(2);
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx));
+            assert!(rx.try_recv().is_err());
+
+            let mut next = App::default();
+            next.update(idle_chat(&app));
+            next.restore_after_update(transfer(&app));
+            assert_eq!(next.editor.text(), input);
+            assert_eq!(next.editor.queued, Some(QueuedText::Literal));
+            assert!(!next.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. }) if text == input
+            ));
+            assert!(next.running_shell().is_none() && rx.try_recv().is_err());
+        }
     }
 
     #[test]

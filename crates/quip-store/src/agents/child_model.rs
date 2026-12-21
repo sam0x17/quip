@@ -247,6 +247,7 @@ fn local_grant(
         }
     };
     preferences.revision = 0;
+    preferences.encourage_side_agents = None;
     preferences.scoped_models.clear();
     preferences.scoped_thinking.clear();
     preferences

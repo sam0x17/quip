@@ -2885,6 +2885,22 @@ impl App {
         }
     }
 
+    /// Switching with an empty editor or a submitted command consumes the
+    /// current draft. Unclaimed edits displaced by an update still own
+    /// their attachments while they wait in this chat's history.
+    fn clear_cached_draft(&mut self, id: SessionId) {
+        self.drafts.remove(&id);
+        self.saved_queue_sources.remove(&id);
+        let unsent: Vec<_> = self
+            .editor
+            .unsent_for(id)
+            .map(|(text, _)| Some(text))
+            .collect();
+        let keep = self.attachments.selected_by_any(id, &unsent);
+        self.attachments.forget(id);
+        self.attachments.restore(id, keep);
+    }
+
     fn save_draft(&mut self) -> bool {
         if self.anonymous.active() {
             return true;
@@ -2892,9 +2908,7 @@ impl App {
         if let Some(session) = &self.session {
             let (text, source) = self.editor.unfinished_draft();
             if text.is_empty() {
-                self.saved_queue_sources.remove(&session.id);
-                self.drafts.remove(&session.id);
-                self.attachments.forget(session.id);
+                self.clear_cached_draft(session.id);
                 return true;
             }
             let other_bytes: usize = self
@@ -3002,9 +3016,7 @@ impl App {
         match actions.try_send(action) {
             Ok(()) => {
                 if submitted && let Some(session) = &self.session {
-                    self.drafts.remove(&session.id);
-                    self.saved_queue_sources.remove(&session.id);
-                    self.attachments.forget(session.id);
+                    self.clear_cached_draft(session.id);
                 }
                 self.switching |= switching;
                 true
@@ -3058,6 +3070,9 @@ impl App {
             if !follow_up && queued.is_none() && matches!(input.trim_end(), "/close" | "/quit") {
                 return true;
             }
+            // Alt+Enter can make a command literal for the first time.
+            // Plain Enter after reopening must keep that interpretation.
+            self.editor.queued = queued;
             self.status =
                 "Quip updated. Press Enter after the chat reopens to send your draft.".into();
             return false;

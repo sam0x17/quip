@@ -193,9 +193,12 @@ async fn a_worker_replacement_fences_preparations_and_waiters_but_a_clean_reload
     let gate = Arc::new(harness.gate);
     let routes = controller(&gate, &harness.fake);
     let a = route(&routes).await;
+    assert_eq!(pool(&a).child_room(1), None);
     let lease = admit(&a).await;
+    assert_eq!(pool(&a).child_room(1), Some((1, 2)));
     let b = route(&routes).await;
     let other = admit(&b).await;
+    assert_eq!(pool(&a).child_room(1), Some((0, 1)));
     pool(&a).begin(128, 64).unwrap();
     let old = FixedSlots::bind(gate.clone()).await.unwrap();
     let c = route(&routes).await;
@@ -219,6 +222,7 @@ async fn a_worker_replacement_fences_preparations_and_waiters_but_a_clean_reload
     // A changed worker alone is not a scheduled router replacement.
     assert!(c.gate.as_ref().unwrap().reassign_before_send().is_none());
     assert!(FixedSlots::bind(gate.clone()).await.is_err());
+    assert_eq!(pool(&a).child_room(1), None);
     assert_eq!(
         b.provider.count_tokens(&chat(B)).await.unwrap_err().kind,
         ErrorKind::Cancelled

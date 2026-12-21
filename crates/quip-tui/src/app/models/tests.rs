@@ -781,6 +781,224 @@ fn ctrl_s() -> KeyEvent {
     key(KeyCode::Char('s'), KeyModifiers::CONTROL)
 }
 
+fn hint_defaults(default: Option<bool>) -> quip_types::ChatTurnPreferences {
+    quip_types::ChatTurnPreferences {
+        steering: Default::default(),
+        follow_up: Default::default(),
+        auto_retry: true,
+        default_encourage_side_agents: default,
+    }
+}
+
+#[test]
+fn side_agent_hints_save_with_model_effort_and_context_in_one_revision() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.turn_preferences = Some(hint_defaults(Some(true)));
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    assert!(!panel_text(&app, 110).contains("side agents"));
+    for code in [
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::End,
+        KeyCode::Left,
+        KeyCode::Down,
+    ] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    let text = panel_text(&app, 110);
+    assert!(
+        text.contains("→ Encourage use of side agents  ●Use default (On) ─ On ─ Off"),
+        "{text}"
+    );
+    assert!(text.contains("Home default"), "{text}");
+    // An explicit On must stay pinned even when it matches today's default.
+    for code in [KeyCode::Right, KeyCode::Right, KeyCode::Left, KeyCode::Up] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    assert!(panel_text(&app, 110).contains("→ Context"));
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen-standard".into()),
+            ChatModelChange::Thinking(ReasoningLevel::Low),
+            ChatModelChange::Context(Some(524_288)),
+            ChatModelChange::EncourageSideAgents(Some(true)),
+        ])
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_single_free_arrow_can_reach_each_side_agent_setting() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.turn_preferences = Some(hint_defaults(Some(true)));
+    chat_model_update(&mut app, &state, None);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, "right"),
+        (AppModelsSave, ""),
+    ]));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    for code in [KeyCode::End, KeyCode::Down] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    for expected in ["●Off", "●On", "●Use default (On)", "●Off"] {
+        app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+        assert!(panel_text(&app, 110).contains(expected));
+    }
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::EncourageSideAgents(Some(false))
+    );
+}
+
+#[test]
+fn home_clears_a_side_agent_override_and_follows_the_live_default() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.turn_preferences = Some(hint_defaults(Some(true)));
+    state.preferences.encourage_side_agents = Some(false);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    for code in [KeyCode::End, KeyCode::Down] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    assert!(panel_text(&app, 110).contains("Use default (On) ─ On ─ ●Off"));
+    app.key(key(KeyCode::Home, KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 110).contains("●Use default (On)"));
+    state.turn_preferences = Some(hint_defaults(Some(false)));
+    chat_model_update(&mut app, &state, None);
+    assert!(panel_text(&app, 110).contains("●Use default (Off)"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let change = sent_change(&mut rx);
+    assert_eq!(change, ChatModelChange::EncourageSideAgents(None));
+    state.preferences.encourage_side_agents = None;
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, Some(change));
+    assert!(app.models.modal.is_none());
+    assert!(app.status.contains("Use default (Off)"));
+}
+
+#[test]
+fn side_agent_drafts_are_discarded_on_escape_or_loss_of_daemon_support() {
+    for older in [None, Some(hint_defaults(None))] {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.turn_preferences = Some(hint_defaults(Some(false)));
+        chat_model_update(&mut app, &state, None);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/model", &tx);
+        for code in [KeyCode::Enter, KeyCode::End, KeyCode::Down, KeyCode::Right] {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        assert!(panel_text(&app, 110).contains("●On"));
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        let text = choose_model(&mut app, &tx, "qwen-abliterated");
+        assert!(text.contains("●Use default (Off)"), "{text}");
+        for code in [KeyCode::End, KeyCode::Down, KeyCode::Right] {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        state.turn_preferences = older;
+        chat_model_update(&mut app, &state, None);
+        let text = panel_text(&app, 110);
+        assert!(
+            text.contains("→ ●high") && !text.contains("side agents"),
+            "{text}"
+        );
+        for code in [KeyCode::End, KeyCode::Down, KeyCode::Left, KeyCode::Enter] {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        assert_eq!(
+            sent_change(&mut rx),
+            ChatModelChange::Context(Some(524_288))
+        );
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_queued_batch_with_side_agent_hints_never_reaches_an_older_daemon() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.turn_preferences = Some(hint_defaults(Some(true)));
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(1);
+    app.command("/effort", &tx);
+    assert!(tx.try_send(Action::CapacityCheck).is_ok());
+    for code in [
+        KeyCode::Left,
+        KeyCode::End,
+        KeyCode::Down,
+        KeyCode::Right,
+        KeyCode::Enter,
+    ] {
+        app.key(key(code, KeyModifiers::NONE), &tx);
+    }
+    assert!(app.models.saving);
+    state.turn_preferences = None;
+    chat_model_update(&mut app, &state, None);
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+    assert!(app.apply_requested_chat_model(&tx));
+    assert!(!app.models.saving && rx.try_recv().is_err());
+    assert!(app.status.contains("No chat changes were sent"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+}
+
+#[test]
+fn side_agent_hints_fit_short_terminals_and_models_without_context_or_effort() {
+    for off_only in [true, false] {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.turn_preferences = Some(hint_defaults(Some(false)));
+        state.context_choices.clear();
+        state.context_limit = 0;
+        state.display.thinking = "off".into();
+        state.models[0].thinking_levels = if off_only {
+            vec![ReasoningLevel::Off]
+        } else {
+            vec![]
+        };
+        chat_model_update(&mut app, &state, None);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/model", &tx);
+        choose_model(&mut app, &tx, "qwen-abliterated");
+        if off_only {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        }
+        for width in [24, 32, 40, 48, 60, 80] {
+            let (rows, _) = app.model_rows(width, 12).unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.to_string().starts_with("→ "))
+                .unwrap();
+            assert!(row.width() <= usize::from(width), "{row}");
+            assert!(row.to_string().contains("default (Off)"), "{row}");
+            assert!(rows.len() <= 7);
+        }
+        for code in [KeyCode::Right, KeyCode::Right, KeyCode::Enter] {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        assert_eq!(
+            sent_change(&mut rx),
+            ChatModelChange::EncourageSideAgents(Some(false))
+        );
+    }
+}
+
 /// The thinking selector names its keys from the keybindings and marks the
 /// global default, which the daemon reports as `thinking_default`.
 #[test]

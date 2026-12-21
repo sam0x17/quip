@@ -392,6 +392,15 @@ impl Route {
 }
 
 impl PoolAdmission for Route {
+    fn child_room(&self, tokens: u64) -> Option<(u16, u16)> {
+        let state = self.state.lock().expect("fixed slot lease");
+        let dispatch = state.dispatch.as_ref()?;
+        if !self.live(&state, dispatch) {
+            return None;
+        }
+        dispatch.reservation.child_room(tokens)
+    }
+
     fn prepare(&self, root: SessionId, exclusive: bool) {
         *self.request.lock().expect("fixed slot request") = (root, exclusive, None);
     }

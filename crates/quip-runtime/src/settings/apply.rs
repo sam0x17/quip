@@ -65,6 +65,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     // inference slot, and before each tool dispatch.
     ("security", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
+    // Each model request reads the default for chats without an override.
+    ("agents.encourage_side_agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
     ("agents.mail", ApplyClass::NextUse),
@@ -192,7 +194,16 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         external_editor: _,
         appearance: _,
         skills: _,
-        agents: _,
+        agents:
+            quip_types::AgentSettings {
+                max_fan_out: _,
+                root_fan_out: _,
+                max_depth: _,
+                permissions: _,
+                default_workspace: _,
+                encourage_side_agents: _,
+                mail: _,
+            },
         model_storage: _,
         mcp: _,
         extensions: _,
@@ -536,6 +547,7 @@ spawn = true
 
 [agents]
 max_depth = 5
+encourage_side_agents = false
 
 [agents.mail]
 paused_root = "one_turn"
@@ -645,6 +657,7 @@ untrusted_content = "prompt"
     /// Keys inside a field that have a row of their own, with the class
     /// docs/development.md gives them.
     const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
+        ("agents.encourage_side_agents", ApplyClass::NextUse),
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),

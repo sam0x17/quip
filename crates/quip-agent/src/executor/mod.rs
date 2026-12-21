@@ -26,9 +26,9 @@ pub use browser::{
     ExternalTools as BrowserTools,
 };
 pub use coordinated::{
-    AgentFollowUpArgs, AgentInterruptArgs, AgentListArgs, AgentMailReadArgs, AgentTargetArgs,
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
-    NOT_RUN, coordinated_tool_definitions,
+    AgentFollowUpArgs, AgentInterruptArgs, AgentListArgs, AgentMailReadArgs, AgentRoom,
+    AgentTargetArgs, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    MAIL_READ_LIMIT, NOT_RUN, coordinated_tool_definitions,
 };
 use fixed::{FixedCount, FixedPrompt};
 pub use fixed::{SystemCount, measure_system_costs, measure_system_costs_with_pool};
@@ -253,6 +253,12 @@ pub type PoolSettlement<'a> = Pin<Box<dyn Future<Output = Result<(), ModelError>
 /// reservation. The dispatch check reserves a row, then every generation
 /// and summary chunk declares its full size before sending model bytes.
 pub trait PoolAdmission: Send + Sync {
+    /// How many additional same-model requests of this size fit with
+    /// the current reservation, and after releasing only this one.
+    fn child_room(&self, _tokens: u64) -> Option<(u16, u16)> {
+        None
+    }
+
     fn prepare(&self, root: SessionId, exclusive: bool);
 
     fn summary_retry(&self) -> Option<compaction::SummaryRetry> {
@@ -1448,6 +1454,9 @@ impl Executor {
                     };
                 }
             }
+            // If the optional note would crowd out the request, retry
+            // preparation once with just the clock, before sending any bytes.
+            let mut omit_hint = false;
             let attempt = loop {
                 // A summary already in flight can finish and commit. Route
                 // the next request again before using its resulting context.
@@ -1578,12 +1587,13 @@ impl Executor {
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 self.mark_options(&mut options, &security, provider);
                 neutralised = options.control_tokens;
+                let model = route
+                    .as_ref()
+                    .and_then(|route| route.model.as_deref())
+                    .unwrap_or(provider.model());
                 let fixed = match FixedPrompt::new(
                     provider,
-                    route
-                        .as_ref()
-                        .and_then(|route| route.model.as_deref())
-                        .unwrap_or(provider.model()),
+                    model,
                     &loaded.projection.system,
                     &options,
                     &self.blobs,
@@ -1711,20 +1721,34 @@ impl Executor {
                         }
                     }
                 }
+                let mut hint = if omit_hint || answer.is_some() {
+                    String::new()
+                } else {
+                    self.side_agent_hint(&loaded.projection, pool, model).await
+                };
+                if !costs.try_reserve_hint(policy, hint.len()) {
+                    hint.clear();
+                }
                 let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let continuation = (goal_attempt && loaded.projection.messages.last()
                     .is_some_and(|m| m.role == Role::Assistant)).then_some(
                     "[Quip] This goal is still active. Continue from the latest conversation. Follow the goal instructions and correct any rejected completion report before finishing."
                 );
+                let mut stamp = crate::clock::request_time();
+                stamp.push_str(&hint);
                 let request = match bridge::prepare_turn_request(
                     &loaded.projection,
                     0,
                     &self.blobs,
                     &options,
                     continuation,
-                    Some(&crate::clock::request_time()),
+                    Some(&stamp),
                 ) {
                     Ok(request) => request,
+                    Err(bridge::BridgeError::Limit(_)) if !hint.is_empty() => {
+                        omit_hint = true;
+                        continue;
+                    }
                     Err(error) => {
                         drop(prepare_span);
                         if matches!(error, bridge::BridgeError::Limit(_))
@@ -1742,6 +1766,7 @@ impl Executor {
                                     policy,
                                     &costs,
                                     (estimator, &options),
+                                    &stamp,
                                 ) {
                                     AUTO_COMPACTION_OFF_REASON.to_owned()
                                 } else {
@@ -1861,12 +1886,23 @@ impl Executor {
                                         )
                                         .await;
                                 }
+                                Ok(policy)
+                                    if !hint.is_empty()
+                                        && !policy.holds_fixed(costs.fixed.total()) =>
+                                {
+                                    omit_hint = true;
+                                    continue;
+                                }
                                 Ok(policy) => policy.with_fixed_costs(costs.fixed),
                                 Err(error) => {
                                     drop(permit);
                                     return self.block(lease, error.to_string()).await;
                                 }
                             };
+                        }
+                        Err(error) if !hint.is_empty() && is_capacity(&error) => {
+                            omit_hint = true;
+                            continue;
                         }
                         Err(error) if full_context && is_capacity(&error) => {
                             drop(permit);
@@ -1952,6 +1988,10 @@ impl Executor {
                 // that is not a token count.
                 let over_items = provider.reaches_item_trigger(&request);
                 let over_trigger = input_tokens > policy.trigger_tokens();
+                if coordinated::hint_crosses_limit(policy, input_tokens, hint.len()) {
+                    omit_hint = true;
+                    continue;
+                }
                 let verify_prompt =
                     full_context && input_tokens > policy.automatic_trigger_tokens();
                 // An explicit full window must never silently summarize the

@@ -412,9 +412,21 @@ impl State {
     /// Price the *resulting* batch, including all existing rows whose
     /// padding would grow. Storing rows hold their own linear cache cost.
     fn fits(&self, request: Request) -> bool {
-        if self.row_cap.is_some_and(|cap| self.rows.len() >= cap)
-            || (request.exclusive && !self.rows.is_empty())
-            || self.rows.values().any(|row| row.order.request.exclusive)
+        self.fits_batch(request, 1, None)
+    }
+
+    /// Admission adds one request. A child estimate prices several equal
+    /// requests, optionally after releasing one known reservation.
+    fn fits_batch(&self, request: Request, count: usize, release: Option<u64>) -> bool {
+        let kept = || {
+            self.rows
+                .values()
+                .filter(|row| Some(row.order.ticket) != release)
+        };
+        let total = self.rows.len() + count - usize::from(release.is_some());
+        if self.row_cap.is_some_and(|cap| total > cap)
+            || (request.exclusive && total > 1)
+            || kept().any(|row| row.order.request.exclusive)
         {
             return false;
         }
@@ -427,14 +439,15 @@ impl State {
                 layout: Layout::Unified { .. },
                 ..
             } => {
-                let Some(limit) = self.plan.window(0) else {
+                let Some(free) = self
+                    .plan
+                    .window(0)
+                    .and_then(|limit| limit.checked_sub(request.tokens.checked_mul(count as u64)?))
+                else {
                     return false;
                 };
-                self.rows
-                    .values()
-                    .try_fold(limit - request.tokens, |free, row| {
-                        free.checked_sub(row.order.request.tokens)
-                    })
+                kept()
+                    .try_fold(free, |free, row| free.checked_sub(row.order.request.tokens))
                     .is_some()
             }
             Plan::Mac { bytes, copies } => {
@@ -443,22 +456,15 @@ impl State {
                     let here = request.copy == index;
                     if !here
                         && !self.copies[index].resident
-                        && !self
-                            .rows
-                            .values()
-                            .any(|row| row.order.request.copy == index)
+                        && !kept().any(|row| row.order.request.copy == index)
                     {
                         continue;
                     }
                     let mut cost = u128::from(model.weights);
                     let mut longest = if here { request.tokens } else { 0 };
-                    let mut rows = usize::from(here);
-                    let mut growth = here && !self.rows.is_empty();
-                    for row in self
-                        .rows
-                        .values()
-                        .filter(|row| row.order.request.copy == index)
-                    {
+                    let mut rows = if here { count } else { 0 };
+                    let mut growth = here && total > 1;
+                    for row in kept().filter(|row| row.order.request.copy == index) {
                         let tokens = row.order.request.tokens;
                         if matches!(row.phase, Phase::Storing(_)) {
                             cost = cost.saturating_add(
@@ -1128,6 +1134,42 @@ impl Reservation {
 
     pub(in crate::engine) fn window(&self) -> u64 {
         self.window
+    }
+
+    /// Additional same-model requests this allocation could hold now and
+    /// after this ticket (including any cache write) has cleared. Other
+    /// charges stay put. Queued work can claim the room before a child does.
+    pub(in crate::engine) fn child_room(&self, tokens: u64) -> Option<(u16, u16)> {
+        let state = self.ledger.lock();
+        let held = state.rows.get(&self.order.ticket)?;
+        if state.group.is_some()
+            || !matches!(
+                held.phase,
+                Phase::Reserved | Phase::PendingStore | Phase::Streaming
+            )
+        {
+            return None;
+        }
+        let child = Request {
+            tokens,
+            exclusive: false,
+            ..held.order.request
+        };
+        state.validate(child).ok()?;
+        let occupied = state
+            .rows
+            .values()
+            .filter(|row| row.order.request.copy == child.copy)
+            .count();
+        let free = state.copies[child.copy].slots.len() - occupied;
+        let room = |release: Option<u64>| {
+            let slots = free + usize::from(release.is_some());
+            (1..=slots)
+                .rev()
+                .find(|&n| state.fits_batch(child, n, release))
+                .unwrap_or_default() as u16
+        };
+        Some((room(None), room(Some(self.order.ticket))))
     }
 
     fn original_request(&self) -> Request {

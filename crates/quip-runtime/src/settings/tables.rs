@@ -92,8 +92,9 @@ impl Default for AgentTables {
 impl AgentTables {
     /// These tables, allowing nothing `limit` does not: the permissions
     /// both allow, the lower fan-out and depth, the research workspace when
-    /// either chose it, and Lightpanda only when both enable it. Without a
-    /// limit they allow nothing. Other settings are this read's.
+    /// either chose it, and side-agent hints and Lightpanda only when both
+    /// enable them. Without a limit they allow nothing. Other settings are
+    /// this read's.
     fn within(mut self, limit: Option<Self>) -> Self {
         let agents = &mut self.agents;
         match limit {
@@ -108,6 +109,7 @@ impl AgentTables {
                 agents.max_fan_out = agents.max_fan_out.min(bound.max_fan_out);
                 agents.max_depth = agents.max_depth.min(bound.max_depth);
                 agents.permissions = agents.permissions.intersect(bound.permissions);
+                agents.encourage_side_agents &= bound.encourage_side_agents;
                 if bound.default_workspace == AgentWorkspaceChoice::Research {
                     agents.default_workspace = AgentWorkspaceChoice::Research;
                 }
@@ -118,6 +120,7 @@ impl AgentTables {
                 agents.max_fan_out = NonZeroU16::MIN;
                 agents.root_fan_out = Some(NonZeroU16::MIN);
                 agents.max_depth = NonZeroU16::MIN;
+                agents.encourage_side_agents = false;
                 let permissions = &mut agents.permissions;
                 permissions.files = AgentFileAccess::None;
                 permissions.shell = false;
@@ -974,6 +977,22 @@ mod tests {
         store.start_with(started);
         edit(&root, &typo);
         assert_eq!(permissions(&store.load_agents()), AgentPermissions::FULL);
+    }
+
+    #[test]
+    fn side_agent_hints_stay_within_the_last_complete_settings() {
+        let off = format!("{WIDE}encourage_side_agents = false\n");
+        let typo = format!("{WIDE}encourage_side_agent = false\n");
+        let partial = format!("{off}unknown = true\n");
+        assert!(!tables(&agents(&typo)).agents.encourage_side_agents);
+        assert!(!tables(&after(&off, &typo)).agents.encourage_side_agents);
+        assert!(!tables(&after(WIDE, &partial)).agents.encourage_side_agents);
+        assert!(tables(&after(&off, WIDE)).agents.encourage_side_agents);
+        let invalid = format!("{WIDE}encourage_side_agents = 1\n");
+        assert_eq!(
+            held(agents(&invalid)),
+            "agents.encourage_side_agents is invalid"
+        );
     }
 
     #[test]

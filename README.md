@@ -203,7 +203,7 @@ Use `/agents` to see delegated tasks or send a reply. Quip draws names at random
 
 Finished agents move to **Agent history** and disappear from the working count. In the resume picker, press **Right** to expand a folded group. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
 
-The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
+The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
 
 Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model and effort. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
 
@@ -213,7 +213,13 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 The same panel sets the workspace, nesting depth (default 2) and active child limits. By default, a root chat can start two children per inference slot, with a minimum of 4 and a maximum of 32. Each child can start up to 4 children of its own within the depth limit. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 
+**Encourage use of side agents** is on by default in **Agent permissions and coordination** in `/settings`. To change just this chat, choose a model in `/model`, move down to **Encourage use of side agents** and use **Left** or **Right** to select **Use default**, **On** or **Off**. Press **Enter** to save. The choice stays with the chat when you switch models.
+
+When the chat can start agents, Quip includes a short hint with the time on each model request. It shows how many more agents the chat can start under its limits. On a shared local model, it also estimates how many can generate at the default size now and while the chat waits. If the parent fills the pool, the hint explains that delegating can save context and let tasks overlap while agents take turns with the parent to generate replies. The hint leaves permissions and scheduling unchanged.
+
 On a shared local model, the number of agents that can generate together depends on their context sizes. Each request reserves its full window until it finishes. Ask Quip to check capacity before starting parallel work. For example, a parent using the largest window can wait for several smaller review agents to run together. Give writers separate worktrees for parallel edits.
+
+A single model can split its layers across two GPUs. In that layout, the parent and its agents share one pool of memory. Five request slots can still mean just one request at a time if it reserves the entire pool. Use `quip status` to see how much each active request reserves. Choose a smaller context in `/model` if you want more requests to run together.
 
 ### Models and context
 

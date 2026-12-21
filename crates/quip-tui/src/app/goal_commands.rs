@@ -711,6 +711,7 @@ mod tests {
                     effort: None,
                     run_id: None,
                     started_at_ms: 1,
+                    model_wait_started_at_ms: None,
                     phase: None,
                     state: AgentState::Running,
                 }],

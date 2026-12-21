@@ -1256,6 +1256,16 @@ pub fn check_request_clock(body: &mut Value) {
         let Some((message, stamp)) = text.rsplit_once("[Quip current time ") else {
             return false;
         };
+        let stamp = if let Some((clock, hint)) = stamp.split_once('\n') {
+            assert!(
+                hint.starts_with("[Side agents ") && hint.ends_with(']'),
+                "{hint}"
+            );
+            assert!(hint.len() <= 160 && !hint.contains('\n'), "{hint}");
+            clock
+        } else {
+            stamp
+        };
         let digits = stamp
             .chars()
             .map(|c| if c.is_ascii_digit() { '0' } else { c })
