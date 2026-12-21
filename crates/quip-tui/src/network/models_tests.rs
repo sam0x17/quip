@@ -139,6 +139,20 @@ fn expect_install(
     })
 }
 
+fn expect_origin(
+    request: &ModelInstallRequest,
+    reply: Result<ServerResult, ProtocolError>,
+) -> Answer {
+    let request = request.clone();
+    answer(move |action| {
+        let ClientAction::Models(command) = action else {
+            panic!("expected a model request, got {action:?}");
+        };
+        assert_eq!(**command, ModelCommand::InstallOrigin(request));
+        reply
+    })
+}
+
 /// What a service from before model jobs answers a request it cannot read.
 fn unread() -> Result<ServerResult, ProtocolError> {
     Err(ProtocolError::new(
@@ -578,9 +592,7 @@ async fn a_forgotten_install_is_not_sent_again() {
             ),
             "{updates:?}"
         );
-        worker
-            .model_jobs(ModelJobs::Forget(request.command_id))
-            .await;
+        worker.model_jobs(ModelJobs::Forget(request)).await;
         worker.poll_model_jobs().await;
         assert_eq!(model_updates(&mut rx), []);
         drop(directory);
@@ -683,8 +695,7 @@ async fn an_install_waiting_for_the_service_ends_while_the_chat_cannot_refresh()
                 updates.as_slice(),
                 [ModelJobsUpdate::InstallFailed { command_id, reason }]
                     if *command_id == request.command_id
-                        && reason.starts_with("The Quip service did not come back, so nothing \
-                                               installs qwen4-standard.")
+                        && reason.contains("check /model for the qwen4-standard install before trying again")
             ),
             "{updates:?}"
         );
@@ -778,6 +789,8 @@ async fn forgetting_an_answered_install_stops_its_job() {
             listener,
             vec![
                 expect_install(&request, job_reply(queued.clone())),
+                expect_jobs(None, jobs_reply(1, vec![queued.clone()])),
+                expect_origin(&request, job_reply(queued.clone())),
                 answer(move |action| {
                     assert!(
                         matches!(
@@ -802,9 +815,12 @@ async fn forgetting_an_answered_install_stops_its_job() {
                 Box::new(queued)
             )]
         );
-        worker
-            .model_jobs(ModelJobs::Forget(request.command_id))
-            .await;
+        worker.model_jobs(ModelJobs::Forget(request)).await;
+        worker.poll_model_jobs().await;
+        assert!(matches!(
+            next_model_update(&mut rx).await,
+            ModelJobsUpdate::Jobs(_)
+        ));
         let ModelJobsUpdate::Job(job) = next_model_update(&mut rx).await else {
             panic!("expected the stopped job");
         };
@@ -813,15 +829,15 @@ async fn forgetting_an_answered_install_stops_its_job() {
             .into_iter()
             .map(|(connection, _)| connection)
             .collect();
-        assert_eq!(connections, [0, 1]);
+        assert_eq!(connections, [0, 0, 0, 1]);
     })
     .await
     .unwrap();
 }
 
 /// An install forgotten after it was sent but before the service answered
-/// may have started a job: the next list that shows a job of its model made
-/// since it was sent stops that job, and leaves other models' jobs alone.
+/// may have started a job before losing the answer. Even if a retry is
+/// refused while the daemon drains, the original receipt still counts.
 #[tokio::test]
 async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -832,7 +848,7 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
         };
         let other = job("qwen4-abliterated", ModelJobPhase::Downloading, 1_000);
         let mut made = job("qwen4-standard", ModelJobPhase::Checking, 0);
-        made.created_at = quip_runtime::now_ms();
+        made.created_at = 1; // Service and terminal clocks need not agree.
         let id = made.id;
         let stopped = ModelJob {
             phase: ModelJobPhase::Cancelled,
@@ -849,6 +865,7 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
                     )),
                 ),
                 expect_jobs(None, jobs_reply(3, vec![made.clone(), other.clone()])),
+                expect_origin(&request, job_reply(made.clone())),
                 answer(move |action| {
                     assert!(
                         matches!(
@@ -867,9 +884,7 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
             .model_jobs(ModelJobs::Install(request.clone(), None))
             .await;
         model_updates(&mut rx);
-        worker
-            .model_jobs(ModelJobs::Forget(request.command_id))
-            .await;
+        worker.model_jobs(ModelJobs::Forget(request)).await;
         // The jobs are read for the forgotten install.
         assert!(worker.model_jobs.interval().is_some());
         worker.poll_model_jobs().await;
@@ -885,14 +900,82 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
             panic!("expected the stopped job");
         };
         assert_eq!((job.id, job.phase), (id, ModelJobPhase::Cancelled));
-        assert_eq!(drain_requests(&mut seen).len(), 3);
+        assert_eq!(drain_requests(&mut seen).len(), 4);
     })
     .await
     .unwrap();
 }
 
-/// A forgotten request is identified only by model and time once
-/// unanswered. A fresh receipt for that model supersedes this guess.
+/// An unavailable receipt, a different job or a shared install are
+/// insufficient to stop another terminal's job, even with identical dates.
+#[tokio::test]
+async fn stop_never_guesses_which_terminal_started_a_download() {
+    use quip_types::models::CASCADE_ID;
+    for case in [
+        "refused",
+        "joined",
+        "older",
+        "replaced",
+        "wrong model",
+        "finished",
+    ] {
+        let (_directory, paths, listener) = fixture();
+        let request = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: CASCADE_ID.into(),
+        };
+        let mut live = job(CASCADE_ID, ModelJobPhase::Downloading, 1_000);
+        live.created_at = quip_runtime::now_ms();
+        let initial = if case == "joined" {
+            job_reply(live.clone())
+        } else {
+            Err(ProtocolError::new(
+                ErrorCode::Busy,
+                SHUTDOWN_ADMISSION_CLOSED,
+            ))
+        };
+        let lookup = match case {
+            "older" => unread(),
+            "replaced" => job_reply(job(CASCADE_ID, ModelJobPhase::Queued, 0)),
+            "wrong model" => job_reply(ModelJob {
+                model: "qwen4-standard".into(),
+                ..live.clone()
+            }),
+            "finished" => job_reply(ModelJob {
+                phase: ModelJobPhase::Installed,
+                ..live.clone()
+            }),
+            _ => Err(ProtocolError::new(
+                ErrorCode::NotFound,
+                "No matching receipt.",
+            )),
+        };
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_install(&request, initial),
+                expect_jobs(None, jobs_reply(1, vec![live.clone()])),
+                expect_origin(&request, lookup),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker
+            .model_jobs(ModelJobs::Install(request.clone(), None))
+            .await;
+        worker.model_jobs(ModelJobs::Forget(request)).await;
+        worker.poll_model_jobs().await;
+        let updates = model_updates(&mut rx);
+        assert_eq!(
+            updates.last(),
+            Some(&ModelJobsUpdate::Jobs(vec![live])),
+            "{case}"
+        );
+        assert!(!worker.model_jobs.has_controls(), "{case}");
+        assert_eq!(drain_requests(&mut seen).len(), 3, "{case}");
+    }
+}
+
+/// Reinstalling the same model supersedes this terminal's previous Stop.
 #[tokio::test]
 async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -906,7 +989,7 @@ async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
             model: first.model.clone(),
         };
         let mut queued = job(&first.model, ModelJobPhase::Queued, 0);
-        queued.created_at = u64::MAX; // Always inside the forgotten request’s window.
+        queued.created_at = u64::MAX;
         let mut seen = serve_models(
             listener,
             vec![
@@ -918,6 +1001,7 @@ async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
                     )),
                 ),
                 expect_install(&second, job_reply(queued.clone())),
+                expect_jobs(None, jobs_reply(1, vec![queued.clone()])),
             ],
         );
         let (mut worker, mut rx) = model_worker(paths);
@@ -928,7 +1012,7 @@ async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
             model_updates(&mut rx).as_slice(),
             [ModelJobsUpdate::Away(Some(_))]
         ));
-        worker.model_jobs(ModelJobs::Forget(first.command_id)).await;
+        worker.model_jobs(ModelJobs::Forget(first)).await;
         worker
             .model_jobs(ModelJobs::Install(second.clone(), None))
             .await;
@@ -939,8 +1023,13 @@ async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
                 ModelJobsUpdate::InstallJob(second.command_id, Box::new(queued.clone())),
             ]
         );
-        assert!(worker.model_jobs.forgotten_jobs(&[queued]).is_empty());
-        assert_eq!(drain_requests(&mut seen).len(), 2);
+        worker.poll_model_jobs().await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [ModelJobsUpdate::Jobs(vec![queued])]
+        );
+        assert!(!worker.model_jobs.has_controls());
+        assert_eq!(drain_requests(&mut seen).len(), 3);
     })
     .await
     .unwrap();

@@ -217,6 +217,8 @@ enum View {
     Confirm,
     Progress,
     Stop,
+    /// The service no longer lists this job. Its outcome is unknown.
+    Missing,
     Result(Cell<ResultFocus>),
 }
 
@@ -498,6 +500,28 @@ impl Installs {
         match update {
             ModelJobsUpdate::Jobs(jobs) => {
                 self.support = Support::Yes;
+                // Only a full list can retire a job without its final state.
+                // A replacement for the same model has its own controls.
+                let listed = |id: &ModelJobId| jobs.iter().any(|job| job.id == *id);
+                self.pending_stops.retain(listed);
+                self.pending_resumes.retain(listed);
+                self.outbox.retain(|action| match action {
+                    Action::ModelJobs(ModelJobs::Cancel(id) | ModelJobs::Resume(id)) => listed(id),
+                    _ => true,
+                });
+                if let Some(screen) = &mut self.screen
+                    && matches!(screen.view, View::Progress | View::Stop)
+                    && screen.job.as_ref().is_some_and(|job| !listed(&job.id))
+                {
+                    screen.job = None;
+                    screen.view = View::Missing;
+                    screen.selected = 0;
+                    screen.stopping = false;
+                    screen.resuming = false;
+                    screen.still_paused = false;
+                    screen.note = None;
+                    screen.note_clears = false;
+                }
                 self.jobs = jobs;
                 self.answered();
                 self.follow()
@@ -510,6 +534,12 @@ impl Installs {
                         .is_some_and(|r| r.command_id == command_id)
                 {
                     screen.request = None;
+                    // A receipt can join a job another terminal started.
+                    // An Enter meant to withdraw the pending request must
+                    // never confirm stopping the now identified job.
+                    if screen.view == View::Stop && screen.selected == 0 {
+                        screen.selected = 1;
+                    }
                     screen.stopping = self.pending_stops.contains(&job.id);
                     screen.resuming = self.pending_resumes.contains(&job.id);
                     screen.job = Some((*job).clone());
@@ -520,6 +550,12 @@ impl Installs {
                 self.record_job(*job)
             }
             ModelJobsUpdate::Job(job) => {
+                // A control reply can arrive on another connection after
+                // a full list dropped its target. It isn't an install receipt.
+                if self.support == Support::Yes && !self.jobs.iter().any(|known| known.id == job.id)
+                {
+                    return None;
+                }
                 self.pending_resumes.remove(&job.id);
                 if let Some(screen) = &mut self.screen
                     && screen.job.as_ref().is_some_and(|known| known.id == job.id)
@@ -640,8 +676,7 @@ impl Installs {
     /// with what is kept. If a result replaces the Stop question or a
     /// selected progress action, Enter must not start an unrelated action.
     fn follow(&mut self) -> Option<Said> {
-        // An inventory refresh can precede a queued control. Only a
-        // finished job settles both controls without their own replies.
+        // A job can finish before the control replies arrive.
         for job in self.jobs.iter().filter(|job| job.phase.is_finished()) {
             self.pending_stops.remove(&job.id);
             self.pending_resumes.remove(&job.id);
@@ -730,6 +765,7 @@ impl Screen {
             View::Confirm => vec![Choice::Install, Choice::Back],
             View::Progress => self.progress_choices().to_vec(),
             View::Stop => vec![Choice::Yes, Choice::No, Choice::Background],
+            View::Missing => vec![Choice::Done],
             View::Result(_) if installed.terminal == TerminalAction::Superseded => {
                 vec![Choice::Done]
             }
@@ -871,7 +907,7 @@ impl Screen {
         let interrupt = keys.matches(AppClear, &key);
         if action == Some(TuiSelectCancel) || interrupt {
             return match self.view {
-                View::Confirm | View::Result(_) => Effect::Close,
+                View::Confirm | View::Missing | View::Result(_) => Effect::Close,
                 // Ctrl+C keeps the job, so a second one quits Quip and
                 // leaves it to the service.
                 View::Progress | View::Stop if interrupt => Effect::Hide,
@@ -928,8 +964,8 @@ impl Screen {
                     self.note = None;
                     self.view = View::Progress;
                 } else {
-                    // The service has not answered it: it is not sent
-                    // again, and a job it started all the same is stopped.
+                    // A lost reply can hide a running install. The worker
+                    // verifies the request before stopping any job.
                     if let Some(request) = self.request.take() {
                         // A request still here never reached the worker.
                         // Withdraw it locally instead of starting it to cancel it.
@@ -939,7 +975,7 @@ impl Screen {
                         }) {
                             let _ = outbox.remove(index);
                         } else {
-                            outbox.push_back(Action::ModelJobs(ModelJobs::Forget(id)));
+                            outbox.push_back(Action::ModelJobs(ModelJobs::Forget(request)));
                         }
                     }
                     return Effect::Closed(format!(
@@ -1002,6 +1038,7 @@ impl Screen {
         let phase = self.job.as_ref().map(|job| job.phase);
         match self.view {
             View::Confirm => "Install model",
+            View::Missing => "Install status unavailable",
             View::Stop => match phase {
                 Some(ModelJobPhase::Downloading) => "Stop download?",
                 Some(ModelJobPhase::Verifying) => "Stop verifying?",
@@ -1029,9 +1066,9 @@ impl Screen {
         let yes = match self.job.as_ref().map(|job| job.phase) {
             None => {
                 return format!(
-                    "Yes stops asking the Quip service to install {name}; nothing has started \
-                     yet. No goes back, and Keep in background closes this screen while the \
-                     install waits for the service, which starts it when it answers."
+                    "Yes withdraws the request to install {name}. If a download has started, \
+                     Quip stops it only if the service confirms this request started it. \
+                     No goes back. Keep in background leaves the request active."
                 );
             }
             Some(ModelJobPhase::Queued) => format!("Yes takes {name} out of the queue."),
@@ -1090,6 +1127,17 @@ impl Screen {
             }
             View::Progress => self.progress_rows(&mut rows, width, away),
             View::Stop => push_words(&mut rows, &self.stop_text(), " ", width, muted),
+            View::Missing => push_words(
+                &mut rows,
+                &format!(
+                    "The service stopped listing this install of {}. Check /model for the \
+                     latest status.",
+                    safe_text(&self.row.id)
+                ),
+                " ",
+                width,
+                muted,
+            ),
             View::Result(_) => self.result_rows(&mut rows, width, installed),
         }
         let height = usize::from(height);
@@ -1114,7 +1162,7 @@ impl Screen {
         rows.push(Line::raw(""));
         let label = match self.view {
             View::Stop => "back",
-            View::Confirm | View::Progress | View::Result(_) => "close",
+            View::Confirm | View::Progress | View::Missing | View::Result(_) => "close",
         };
         rows.push(hint(
             &[
@@ -1889,11 +1937,19 @@ impl App {
         // A service may answer Install with the finished job directly,
         // including for /model install ID with no panel underneath.
         let installed = !was_installed && installs.installed_result().is_some();
-        if installed || newly_installed || (gone || !ended.is_empty()) && needs_catalog {
+        // A pruned job may have installed the model. Check both inventories
+        // once, including for /model install with no panel underneath.
+        let missing = followed.is_some()
+            && installs
+                .screen
+                .as_ref()
+                .is_some_and(|screen| screen.view == View::Missing);
+        if installed || newly_installed || missing || (gone || !ended.is_empty()) && needs_catalog {
             self.refresh_model_catalog();
         }
         if (installed
             || newly_installed
+            || missing
             || ended
                 .iter()
                 .any(|job| job.phase == ModelJobPhase::Installed))

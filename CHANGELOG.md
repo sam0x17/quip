@@ -1206,6 +1206,9 @@ journal format or the library APIs.
   The footer shows when a queued update is waiting for this chat's jobs.
 - `quip models verify` checks optional models removed with `--keep-files`
   without restoring them. Specify a model ID to register it again.
+- Withdrawing an unanswered install request no longer risks cancelling
+  another terminal’s download of the same model. If the service stops
+  listing a job, Quip clears its progress and controls.
 - On macOS, `quip start` can wait for a login launch to finish checking
   copied models. Ctrl+C cancels this wait during setup and package updates.
 - After a move to a new Mac, Quip can automatically verify copied oMLX

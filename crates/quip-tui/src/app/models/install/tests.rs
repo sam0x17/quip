@@ -688,10 +688,7 @@ fn closing_before_the_job_receipt_reopens_the_same_request() {
     press(&mut app, KeyCode::Enter, &actions);
     assert_eq!(
         sent(&mut messages).jobs,
-        [
-            ModelJobs::Forget(request.command_id),
-            ModelJobs::Watch(false)
-        ]
+        [ModelJobs::Forget(request.clone()), ModelJobs::Watch(false)]
     );
 }
 
@@ -773,7 +770,7 @@ fn a_full_queue_retries_forget_before_slowing_the_poll() {
     assert!(!app.status.contains("Stopped asking"));
     assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
     install_tick(&mut app, &tx);
-    assert_eq!(sent(&mut rx).jobs, [ModelJobs::Forget(request.command_id)]);
+    assert_eq!(sent(&mut rx).jobs, [ModelJobs::Forget(request.clone())]);
     assert!(app.ticking());
     install_tick(&mut app, &tx);
     assert_eq!(sent(&mut rx).jobs, [ModelJobs::Watch(false)]);
@@ -826,7 +823,9 @@ fn a_replacement_install_waits_for_its_own_receipt() {
             assert!(!notices(&mut app).join(" ").contains("stale failure"));
             assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
             install_tick(&mut app, &tx);
-            assert_eq!(sent(&mut rx).jobs, [ModelJobs::Forget(first)]);
+            assert!(
+                matches!(&sent(&mut rx).jobs[..], [ModelJobs::Forget(request)] if request.command_id == first)
+            );
             if outcome == "job" {
                 update(
                     &mut app,
@@ -910,6 +909,175 @@ fn a_busy_worker_keeps_control_order_and_coalesces_panel_refreshes() {
     install_tick(&mut app, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(id)) if id == session));
     assert!(!app.ticking());
+}
+
+#[test]
+fn a_late_install_receipt_cannot_turn_withdrawal_into_stopping_a_shared_job() {
+    let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let request = install_command(&app);
+    choose_stop(&mut app, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    assert!(screen(&app, 80).contains("▸ Yes"));
+    sent(&mut messages);
+    let id = ModelJobId::new();
+    update(
+        &mut app,
+        ModelJobsUpdate::InstallJob(request, Box::new(job(id, ModelJobPhase::Downloading))),
+        &actions,
+    );
+    assert!(screen(&app, 80).contains("▸ No"));
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(sent(&mut messages).jobs.is_empty());
+    assert!(screen(&app, 80).contains("Downloading model"));
+    // The user can still explicitly stop the identified job.
+    choose_stop(&mut app, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(sent(&mut messages).jobs, [ModelJobs::Cancel(id)]);
+}
+
+#[test]
+fn a_missing_install_retires_progress_and_queued_controls_once() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Paused);
+    let (busy, _rx) = mpsc::channel(1);
+    assert!(busy.try_send(Action::CapacityCheck).is_ok());
+    press(&mut app, KeyCode::Up, &busy);
+    press(&mut app, KeyCode::Enter, &busy);
+    press(&mut app, KeyCode::Down, &busy);
+    choose_stop(&mut app, &busy);
+    press(&mut app, KeyCode::Up, &busy);
+    press(&mut app, KeyCode::Enter, &busy);
+    assert!(app.models.installs.pending_resumes.contains(&id));
+    assert!(app.models.installs.pending_stops.contains(&id));
+    update(
+        &mut app,
+        ModelJobsUpdate::Away(Some("Reconnecting".into())),
+        &busy,
+    );
+    assert!(screen(&app, 80).contains("Stopping the install"));
+    update(&mut app, ModelJobsUpdate::Away(None), &busy);
+    assert!(screen(&app, 80).contains("Stopping the install"));
+
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    app.models.catalog.reading = Some(rx);
+    update(&mut app, ModelJobsUpdate::Jobs(vec![]), &actions);
+    let text = flat(&screen(&app, 48));
+    assert!(text.contains("Install status unavailable"), "{text}");
+    assert!(text.contains("qwen4-standard. Check /model"), "{text}");
+    assert!(text.contains("▸ Done") && !text.contains("Stop") && !text.contains("Resume"));
+    assert!(app.models.installs.pending_resumes.is_empty());
+    assert!(app.models.installs.pending_stops.is_empty());
+    assert!(app.models.catalog.refresh);
+    assert!(app.model_jobs_footer().is_none());
+    let session = app.session.as_ref().unwrap().id;
+    let mut reads = vec![];
+    let mut controls = vec![];
+    while let Ok(message) = messages.try_recv() {
+        match message {
+            Action::ReadChatModels(id) => reads.push(id),
+            Action::ModelJobs(request) => controls.push(request),
+            _ => {}
+        }
+    }
+    assert_eq!(reads, [session]);
+    assert_eq!(controls, [ModelJobs::Watch(false)]);
+
+    // An old control response cannot put the job back in the footer.
+    update(
+        &mut app,
+        ModelJobsUpdate::Job(Box::new(job(id, ModelJobPhase::Queued))),
+        &actions,
+    );
+    assert!(app.model_jobs_footer().is_none());
+    app.models.catalog.refresh = false;
+    update(&mut app, ModelJobsUpdate::Jobs(vec![]), &actions);
+    assert!(!app.models.catalog.refresh);
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.models.installs.screen.is_none() && app.models.modal.is_some());
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn a_replacement_cascade_install_never_inherits_the_stop_question() {
+    use quip_types::models::CASCADE_ID;
+
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let model = catalog_model(
+        CASCADE_ID,
+        "NVIDIA Nemotron Labs Cascade 3",
+        CatalogModelState::NotDownloaded,
+    );
+    let original = ModelJob {
+        model: model.id.clone(),
+        name: model.name.clone(),
+        destination: model.install.destination.clone(),
+        message: "Original download".into(),
+        ..job(ModelJobId::new(), ModelJobPhase::Downloading)
+    };
+    let replacement = ModelJob {
+        id: ModelJobId::new(),
+        message: "New download".into(),
+        created_at: 2,
+        updated_at: 2,
+        ..original.clone()
+    };
+    app.set_model_catalog(Some(ModelCatalog::Managed(CuratedModels {
+        models: vec![model],
+        switch: ModelSwitch::SettingsNextTurn,
+    })));
+    let (actions, mut messages) = mpsc::channel(16);
+    let command = format!("/model install {CASCADE_ID}");
+    update(&mut app, ModelJobsUpdate::Jobs(vec![original]), &actions);
+    app.command(&command, &actions);
+    assert!(app.models.modal.is_none() && screen(&app, 80).contains("Original download"));
+    choose_stop(&mut app, &actions);
+    press(&mut app, KeyCode::Up, &actions);
+    assert!(screen(&app, 80).contains("▸ Yes"));
+    sent(&mut messages);
+
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    app.models.catalog.reading = Some(rx);
+    update(&mut app, ModelJobsUpdate::Jobs(vec![replacement]), &actions);
+    // Enter was intended for the old job. Even before a repaint it can
+    // only dismiss the notice, never confirm a stop for either download.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.models.installs.screen.is_none());
+    assert!(app.models.catalog.refresh);
+    assert_eq!(sent(&mut messages).jobs, [ModelJobs::Watch(false)]);
+    assert!(app.model_jobs_footer().unwrap().contains(CASCADE_ID));
+    app.models.catalog.reading = None;
+    app.command(&command, &actions);
+    assert!(screen(&app, 80).contains("New download"));
+    assert_eq!(sent(&mut messages).jobs, [ModelJobs::Watch(true)]);
+}
+
+#[test]
+fn a_list_without_a_job_preserves_unanswered_requests_and_known_results() {
+    let (mut app, actions, mut messages) = on_available(CatalogModelState::NotDownloaded);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let request = install_command(&app);
+    sent(&mut messages);
+    update(&mut app, ModelJobsUpdate::Jobs(vec![]), &actions);
+    assert_eq!(install_command(&app), request);
+    assert!(screen(&app, 80).contains("Asking the Quip service to install"));
+    assert!(sent(&mut messages).jobs.is_empty());
+    update(
+        &mut app,
+        ModelJobsUpdate::InstallJob(
+            request,
+            Box::new(job(ModelJobId::new(), ModelJobPhase::Installed)),
+        ),
+        &actions,
+    );
+    let result = screen(&app, 80);
+    sent(&mut messages);
+    update(&mut app, ModelJobsUpdate::Jobs(vec![]), &actions);
+    assert!(result.contains("Model installed"));
+    assert_eq!(screen(&app, 80), result);
+    assert_eq!(inventory_reads(&mut app, &actions, &mut messages), 0);
 }
 
 #[test]
@@ -1404,7 +1572,7 @@ fn an_install_that_waits_or_fails_says_so() {
     update(&mut app, ModelJobsUpdate::Away(None), &actions);
     assert!(!screen(&app, 110).contains(away));
 
-    let reason = "The Quip service did not come back, so nothing installs qwen4-standard.";
+    let reason = "The Quip service did not come back. Check /model for the qwen4-standard install.";
     let command_id = install_command(&app);
     update(
         &mut app,
@@ -1433,10 +1601,7 @@ fn an_install_that_waits_or_fails_says_so() {
     assert!(app.install_rows(110, 40).is_none());
     assert_eq!(
         sent(&mut messages).jobs,
-        [
-            ModelJobs::Forget(request.command_id),
-            ModelJobs::Watch(false)
-        ]
+        [ModelJobs::Forget(request.clone()), ModelJobs::Watch(false)]
     );
     assert_eq!(
         app.status,
@@ -2019,8 +2184,8 @@ fn keep_in_background_before_the_service_answers_waits_for_it() {
     assert!(text.contains(" Stop install?"), "{text}");
     assert!(
         flat(&text).contains(
-            "Yes stops asking the Quip service to install Qwen4 35B A3B Standard (8-bit); \
-             nothing has started yet."
+            "Yes withdraws the request to install Qwen4 35B A3B Standard (8-bit). If a download has started, \
+             Quip stops it only if the service confirms this request started it."
         ),
         "{text}"
     );
@@ -2049,17 +2214,17 @@ fn keep_in_background_before_the_service_answers_waits_for_it() {
         &mut app,
         ModelJobsUpdate::InstallFailed {
             command_id,
-            reason: "The Quip service did not come back, so nothing installs qwen4-standard."
-                .into(),
+            reason:
+                "The Quip service did not come back. Check /model for the qwen4-standard install."
+                    .into(),
         },
         &actions,
     );
     assert_eq!(app.model_jobs_footer(), None);
     assert!(app.status.is_empty(), "{}", app.status);
-    assert!(
-        flat(&notices(&mut app)[before..].join("\n"))
-            .contains("The Quip service did not come back, so nothing installs qwen4-standard.")
-    );
+    assert!(flat(&notices(&mut app)[before..].join("\n")).contains(
+        "The Quip service did not come back. Check /model for the qwen4-standard install."
+    ));
 
     // The job the service answers with shows in the footer.
     let (mut app, actions, _messages) = on_available(CatalogModelState::NotDownloaded);

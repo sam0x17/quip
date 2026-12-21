@@ -591,6 +591,15 @@ impl ModelService {
             ModelCommand::Job { job } => {
                 ModelReply::Job(Box::new(self.job(job).ok_or_else(|| not_found(job))?))
             }
+            ModelCommand::InstallOrigin(request) => {
+                let job = self.install_origin(&request).await.ok_or_else(|| {
+                    ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "Could not confirm which install this request started.",
+                    )
+                })?;
+                ModelReply::Job(Box::new(job))
+            }
             ModelCommand::Install(request) => {
                 ModelReply::Job(Box::new(self.install(request, None).await?))
             }
@@ -703,6 +712,30 @@ impl ModelService {
             eprintln!("quip: could not save model job {id}: {reason}");
         }
         result
+    }
+
+    /// An install inserts its job before saving it and withdraws it on
+    /// failure. Wait for that decision before returning a job to a client
+    /// that lost the reply and may now want to stop it.
+    async fn install_origin(&self, request: &ModelInstallRequest) -> Option<ModelJob> {
+        let _changes = self.0.changes.lock().await;
+        let state = self.state();
+        let mut matches = state
+            .jobs
+            .iter()
+            .filter(|entry| entry.record.command_ids.contains(&request.command_id));
+        let entry = matches.next()?;
+        // Joining appends an ID. Once full, the list may have evicted
+        // the creator, so even the oldest remaining ID proves nothing.
+        let ids = &entry.record.command_ids;
+        if matches.next().is_some()
+            || entry.record.job.model != request.model
+            || ids.len() >= MAX_COMMAND_IDS
+            || ids.first() != Some(&request.command_id)
+        {
+            return None;
+        }
+        Some(state.snapshot(entry))
     }
 
     async fn install(

@@ -85,6 +85,8 @@ To try [NVIDIA Nemotron Labs Cascade 3 30B A3B](https://huggingface.co/nvidia/Ne
 
 In a local chat, choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
 
+If you choose **Stop** before the service answers, Quip withdraws the request. It cancels a download only when the service can confirm that this request started it. If the outcome is unclear, reopen `/model` to check the current job.
+
 After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. On managed Mac and Linux engines, chats following the default switch on their next turn. A running turn keeps its model. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
 
 To review the files that would be removed, use `/model remove ID`. The initial selection is **Cancel**. To unregister a model and keep its files, run `quip model remove ID --keep-files`.

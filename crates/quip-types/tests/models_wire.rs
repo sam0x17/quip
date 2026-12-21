@@ -66,6 +66,13 @@ fn model_commands_have_stable_wire_forms() {
         json!({"type": "job", "data": {"job": JOB}}),
     );
     round_trip(
+        &ModelCommand::InstallOrigin(ModelInstallRequest {
+            command_id: COMMAND.parse().unwrap(),
+            model: "qwen4-standard".into(),
+        }),
+        json!({"type": "install_origin", "data": {"command_id": COMMAND, "model": "qwen4-standard"}}),
+    );
+    round_trip(
         &ModelCommand::Cancel { job: job_id() },
         json!({"type": "cancel", "data": {"job": JOB}}),
     );

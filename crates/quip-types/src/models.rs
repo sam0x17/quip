@@ -34,6 +34,11 @@ pub enum ModelCommand {
     },
     /// One job, answered [`ModelReply::Job`], or `not_found`.
     Job { job: ModelJobId },
+    /// Look up the job this exact request created without starting an
+    /// install. Returns [`ModelReply::Job`] only for the original request.
+    /// Joined requests and missing or uncertain records return `not_found`.
+    /// An older daemon can refuse the lookup unread.
+    InstallOrigin(ModelInstallRequest),
     /// Download and verify a curated model into its saved location. A model
     /// with an unfinished job gets that job back, whichever client started
     /// it, and so does a repeated `command_id`. One model downloads at a

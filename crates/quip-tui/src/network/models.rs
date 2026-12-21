@@ -21,9 +21,10 @@
 //! install` waits for it, and the screen says so meanwhile. Each install
 //! waits on its own, so one sent from a screen kept in the background is
 //! not lost when another starts. An install forgotten after it was sent
-//! may have started a job all the same: the service's answer, or the first
-//! list that shows a job it made, is stopped. A stop can take the service
-//! up to ten seconds, so it goes on a connection of its own. A resume of a
+//! may have started a job all the same. A job list tells us when to check
+//! the original request. Only a receipt proving it created that job lets
+//! us stop it. A stop can take up to ten seconds, so it goes on a
+//! connection of its own. A resume of a
 //! paused job answers at once, on the worker's connection. A paused screen
 //! still checks once a second for a resume or cancel from another client.
 //! A service from before model jobs refuses the requests as
@@ -50,9 +51,6 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stop may take: the service waits up to ten seconds for the
 /// job to stop and save its files.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
-/// How many answered installs the worker remembers, so forgetting one the
-/// service already answered stops its job.
-const ANSWERED: usize = 8;
 
 /// What the app asks of the model jobs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +75,7 @@ pub(crate) enum ModelJobs {
     },
     /// The user stopped an install before the service answered it: it is
     /// not sent again, and a job it started all the same is stopped.
-    Forget(CommandId),
+    Forget(ModelInstallRequest),
 }
 
 /// What became of the model jobs.
@@ -139,11 +137,8 @@ pub(super) struct Poll {
     older: bool,
     /// The installs the service has not answered yet, oldest first.
     pending: Vec<Pending>,
-    /// Installs forgotten after they were sent, whose job, if the service
-    /// made one, is stopped once a list shows it.
+    /// Stop requests awaiting proof that this terminal started the job.
     forgotten: Vec<Forgotten>,
-    /// The newest installs the service answered, and their jobs.
-    answered: VecDeque<(CommandId, ModelJobId)>,
     /// What the app was last told of the service being away.
     away: Option<String>,
     /// Cancels and removals run on separate connections.
@@ -157,18 +152,12 @@ struct Pending {
     since: Instant,
     /// When it was last sent.
     sent: Option<Instant>,
-    /// When it was first sent, in Unix milliseconds: a job the service made
-    /// for it is no older.
-    first_sent_ms: Option<u64>,
 }
 
 struct Forgotten {
-    model: String,
-    /// When the install was first sent, in Unix milliseconds.
-    sent_ms: u64,
-    /// When it was last sent: a list read after the service had time to
-    /// answer it, with no job of the model made since, settles it.
-    sent: Instant,
+    request: ModelInstallRequest,
+    /// Allow time for a request already in flight to reach the service.
+    since: Instant,
 }
 
 impl Poll {
@@ -206,29 +195,9 @@ impl Poll {
         })
     }
 
-    /// The jobs in `jobs` that forgotten installs made, to stop: a running
-    /// job of a forgotten install's model made after it was first sent. An
-    /// install the service had time to answer without making one is
-    /// settled.
-    pub(super) fn forgotten_jobs(&mut self, jobs: &[ModelJob]) -> Vec<ModelJobId> {
-        let mut stop = Vec::new();
-        for install in std::mem::take(&mut self.forgotten) {
-            let made: Vec<ModelJobId> = jobs
-                .iter()
-                .filter(|job| {
-                    job.model == install.model
-                        && running(job.phase)
-                        && job.created_at >= install.sent_ms
-                })
-                .map(|job| job.id)
-                .collect();
-            if !made.is_empty() {
-                stop.extend(made);
-            } else if install.sent.elapsed() < INSTALL_TIMEOUT {
-                self.forgotten.push(install);
-            }
-        }
-        stop
+    #[cfg(test)]
+    pub(super) fn has_controls(&self) -> bool {
+        !self.controls.is_empty()
     }
 
     /// Make the waiting installs `by` older, as if they had been asked for
@@ -304,6 +273,11 @@ impl Worker {
             ModelJobs::Install(request, retry) => {
                 self.model_jobs.asked = true;
                 let command_id = request.command_id;
+                // A new install can join the very job we were about to
+                // stop. The user's newer choice takes precedence.
+                self.model_jobs
+                    .forgotten
+                    .retain(|old| old.request.model != request.model);
                 // One install per model waits: a new one for the same model
                 // gets the job the earlier one would have.
                 let pending = &mut self.model_jobs.pending;
@@ -326,7 +300,6 @@ impl Worker {
                     retry,
                     since,
                     sent: None,
-                    first_sent_ms: None,
                 });
                 self.send_install(command_id).await;
             }
@@ -342,38 +315,53 @@ impl Worker {
             } => {
                 self.remove_model(request, ModelCommand::ConfirmRemoval { model, revision });
             }
-            ModelJobs::Forget(command_id) => self.forget_install(command_id),
+            ModelJobs::Forget(request) => {
+                let jobs = &mut self.model_jobs;
+                jobs.pending
+                    .retain(|pending| pending.request.command_id != request.command_id);
+                jobs.forgotten
+                    .retain(|old| old.request.model != request.model);
+                jobs.forgotten.push(Forgotten {
+                    request,
+                    since: Instant::now(),
+                });
+                jobs.checked = None;
+                jobs.revision = None;
+            }
         }
     }
 
-    /// Stop sending the install `command_id`. One the service may have
-    /// taken is stopped: at once when it answered with its job, else once a
-    /// list shows a job it made.
-    fn forget_install(&mut self, command_id: CommandId) {
-        let jobs = &mut self.model_jobs;
-        if let Some(index) = jobs
-            .pending
-            .iter()
-            .position(|pending| pending.request.command_id == command_id)
-        {
-            let pending = jobs.pending.remove(index);
-            if let (Some(sent_ms), Some(sent)) = (pending.first_sent_ms, pending.sent) {
-                jobs.forgotten.push(Forgotten {
-                    model: pending.request.model,
-                    sent_ms,
-                    sent,
-                });
+    /// An install answer may refer to another terminal's existing job.
+    /// Never replay an install to find out whether it started one.
+    async fn reconcile_stops(&mut self, jobs: &[ModelJob]) -> Vec<ModelJobId> {
+        let mut confirmed = Vec::new();
+        for stop in std::mem::take(&mut self.model_jobs.forgotten) {
+            let Some(candidate) = jobs
+                .iter()
+                .find(|job| job.model == stop.request.model && running(job.phase))
+            else {
+                if stop.since.elapsed() < INSTALL_TIMEOUT {
+                    self.model_jobs.forgotten.push(stop);
+                }
+                continue;
+            };
+            let lookup = ModelCommand::InstallOrigin(stop.request);
+            let answer = self.ask(ClientAction::Models(Box::new(lookup))).await;
+            if let Ok(ServerResult::Models(reply)) = answer
+                && let ModelReply::Job(job) = *reply
+                && job.id == candidate.id
+                && job.model == candidate.model
+            {
+                if running(job.phase) {
+                    confirmed.push(job.id);
+                }
+            } else {
+                self.emit(Update::Status(
+                    "Could not confirm which install this request started. No stop sent. Check /model.".into(),
+                )).await;
             }
-            return;
         }
-        let answered = jobs
-            .answered
-            .iter()
-            .find(|(id, _)| *id == command_id)
-            .map(|(_, job)| *job);
-        if let Some(job) = answered {
-            self.cancel_model_job(job);
-        }
+        confirmed
     }
 
     /// Send the installs the service has not answered again, once a second
@@ -416,7 +404,7 @@ impl Worker {
                     ModelReply::Jobs(list) => {
                         self.model_jobs.revision = Some(list.revision);
                         self.model_jobs.follow = list.jobs.iter().any(|job| active(job.phase));
-                        let stop = self.model_jobs.forgotten_jobs(&list.jobs);
+                        let stop = self.reconcile_stops(&list.jobs).await;
                         self.emit(Update::ModelJobs(ModelJobsUpdate::Jobs(list.jobs)))
                             .await;
                         for job in stop {
@@ -426,7 +414,9 @@ impl Worker {
                     // Nothing changed since the last list, which showed no
                     // job a forgotten install made.
                     ModelReply::Unchanged { .. } => {
-                        self.model_jobs.forgotten_jobs(&[]);
+                        self.model_jobs
+                            .forgotten
+                            .retain(|stop| stop.since.elapsed() < INSTALL_TIMEOUT);
                     }
                     ModelReply::Inventory(_)
                     | ModelReply::Job(_)
@@ -476,9 +466,6 @@ impl Worker {
             return;
         };
         pending.sent = Some(Instant::now());
-        pending
-            .first_sent_ms
-            .get_or_insert_with(|| quip_runtime::now_ms().saturating_sub(1_000));
         let (request, since) = (pending.request.clone(), pending.since);
         let model = request.model.clone();
         let retry = pending.retry.is_some();
@@ -503,17 +490,9 @@ impl Worker {
                 self.model_jobs_back().await;
                 match *reply {
                     ModelReply::Job(job) if job.model == model => {
-                        // A fresh install now owns this model's job. An older
-                        // unanswered Stop must not guess that the new job is its own.
-                        self.model_jobs.forgotten.retain(|old| old.model != model);
                         self.model_jobs.follow |= active(job.phase);
                         // The list read next names this job too.
                         self.model_jobs.revision = None;
-                        let answered = &mut self.model_jobs.answered;
-                        answered.push_back((command_id, job.id));
-                        if answered.len() > ANSWERED {
-                            answered.pop_front();
-                        }
                         ModelJobsUpdate::InstallJob(command_id, job)
                     }
                     _ => ModelJobsUpdate::InstallFailed {
@@ -559,10 +538,8 @@ impl Worker {
                             format!("{} Check /model after activation.", view.away(""))
                         } else {
                             format!(
-                                "The Quip service did not come back, so nothing installs \
-                                 {model}. Start it with quip start, then install the model \
-                                 again from /model, or run quip model download {model} in \
-                                 another terminal to download it there."
+                                "The Quip service did not come back. Run quip start, then check \
+                                 /model for the {model} install before trying again."
                             )
                         };
                         ModelJobsUpdate::InstallFailed { command_id, reason }

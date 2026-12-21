@@ -1124,6 +1124,133 @@ async fn one_model_downloads_at_a_time_and_repeated_requests_get_the_same_job() 
 }
 
 #[tokio::test]
+async fn install_origin_recognizes_only_the_creator_across_restart() {
+    let fixture = fixture().await;
+    // Claim the empty state directory as the daemon would before the
+    // model service writes its first durable job.
+    let guard = crate::StateGuard::acquire(&fixture.paths).unwrap();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let lock = store.lock_model_download(MODEL).unwrap();
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let creator = request(MODEL);
+    let joined = request(MODEL);
+    let query = ModelCommand::InstallOrigin(creator.clone());
+    let missing = refused(&service, query.clone()).await;
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    assert!(service.state().jobs.is_empty());
+
+    let id = install(&service, creator.clone()).await.id;
+    let held = pause(&service, id).await;
+    assert_eq!(held.phase, ModelJobPhase::Paused);
+    drop(lock);
+    assert_eq!(install(&service, joined.clone()).await.id, id);
+    let wrong_model = ModelInstallRequest {
+        model: OTHER.into(),
+        command_id: creator.command_id,
+    };
+    assert_eq!(install(&service, creator).await.id, id);
+    let before = list(&service, None).await;
+    let saved = record(&fixture.paths, &held);
+    let answer = service.handle(query.clone()).await.unwrap();
+    assert_eq!(job(reply(answer)), held);
+    for other in [joined.clone(), wrong_model, request(MODEL)] {
+        let error = refused(&service, ModelCommand::InstallOrigin(other)).await;
+        assert_eq!(error, missing);
+    }
+    assert_eq!(list(&service, None).await, before);
+    assert_eq!(record(&fixture.paths, &held), saved);
+    service.shutdown().await;
+    drop(service);
+    drop(store);
+    drop(guard);
+
+    let (daemon, mut client) = fixture.daemon(FakeDisk::free(PLENTY)).await;
+    assert_eq!(job(ask(&mut client, query).await), held);
+    let action = ClientAction::Models(Box::new(ModelCommand::InstallOrigin(joined)));
+    let error = bounded(client.request(action)).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Remote(error) if error == missing));
+    assert!(fixture.hub.http.requests().is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn install_origin_rejects_a_full_history_before_and_after_eviction() {
+    let fixture = fixture().await;
+    let paused = recorded_job(MODEL, ModelJobPhase::Paused, 1);
+    let creator = request(MODEL);
+    let joined = request(MODEL);
+    let mut record = JobRecord::new(paused.clone(), creator.command_id);
+    record.command_ids.push(joined.command_id);
+    record
+        .command_ids
+        .resize_with(super::MAX_COMMAND_IDS - 1, CommandId::new);
+    JobStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(&record)
+        .unwrap();
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let query = ModelCommand::InstallOrigin(creator.clone());
+    assert_eq!(job(reply(service.handle(query).await.unwrap())), paused);
+    // Exactly full, then full with the original ID evicted. The oldest
+    // ID in either case cannot be assumed to be the creator.
+    for oldest in [creator, joined] {
+        assert_eq!(install(&service, request(MODEL)).await.id, paused.id);
+        let error = refused(&service, ModelCommand::InstallOrigin(oldest)).await;
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn install_origin_rejects_missing_and_ambiguous_histories() {
+    let fixture = fixture().await;
+    let store = JobStore::open(&fixture.paths.state).unwrap();
+    let creator = request(MODEL);
+    for time in 1..=3 {
+        let finished = recorded_job(MODEL, ModelJobPhase::Installed, time);
+        let mut record = JobRecord::new(finished, creator.command_id);
+        if time == 3 {
+            record.command_ids.clear();
+        }
+        store.save(&record).unwrap();
+    }
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    for candidate in [creator, request(MODEL)] {
+        let error = refused(&service, ModelCommand::InstallOrigin(candidate)).await;
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn install_origin_waits_for_the_first_save_to_settle() {
+    let fixture = fixture().await;
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    // Simulate the gap between inserting the job and withdrawing it
+    // after a failed write. A paused fixture keeps the worker idle.
+    let changes = service.0.changes.lock().await;
+    let creator = request(MODEL);
+    let paused = recorded_job(MODEL, ModelJobPhase::Paused, 1);
+    let record = JobRecord::new(paused, creator.command_id);
+    service.state().jobs.push(Entry::new(record));
+    let pending = service.handle(ModelCommand::InstallOrigin(creator));
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("the lookup raced the first save"),
+        () = std::future::ready(()) => {}
+    }
+    service.state().jobs.clear();
+    drop(changes);
+    assert_eq!(
+        bounded(pending).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    service.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_model_lock_is_shared_with_the_download_in_a_terminal() {
     let fixture = fixture().await;
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
