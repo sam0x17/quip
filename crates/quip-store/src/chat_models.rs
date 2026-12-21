@@ -54,11 +54,91 @@ impl Store {
         load(&self.connection, id)
     }
 
+    /// Read the routing preference and the previous managed automatic
+    /// window in one snapshot. Manual choices already carry their own size.
+    pub fn chat_model_preferences_with_window(
+        &self,
+        id: SessionId,
+    ) -> Result<(ChatModelPreferences, Option<(String, u64)>)> {
+        session(&self.connection, id)?;
+        let state = stored(&self.connection, id)?;
+        Ok((state.preferences, state.managed_window))
+    }
+
+    /// Remember the window of an automatic managed request. Caller skips
+    /// this write for an unchanged size. A late assignment must never erase
+    /// a user's newer choice or lower a larger window without confirmation.
+    pub fn observe_chat_window(
+        &mut self,
+        id: SessionId,
+        expected_revision: Revision,
+        model: &str,
+        tokens: u64,
+    ) -> Result<Option<u64>> {
+        validate_window(model, tokens)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = stored(&tx, id)?;
+        if state.preferences.revision != expected_revision
+            || state.preferences.context_tokens.is_some()
+            || session(&tx, id)?.archived
+        {
+            return Ok(None);
+        }
+        if let Some((previous_model, previous)) = state.managed_window
+            && previous_model == model
+            && previous >= tokens
+        {
+            return Ok((previous > tokens).then_some(previous));
+        }
+        schema::activate_chat_models(&tx, self.path.as_deref())?;
+        write_record(
+            &tx,
+            id,
+            &state.preferences,
+            Some((model.to_owned(), tokens)),
+        )?;
+        crate::txn::commit(tx, "chat_models.observe", self.path.as_deref())?;
+        Ok(None)
+    }
+
     pub fn set_chat_model_preferences(
         &mut self,
         id: SessionId,
         preferences: ChatModelPreferences,
         now: TimestampMs,
+    ) -> Result<ChatModelPreferences> {
+        self.change_chat_preferences(id, preferences, now, None)
+    }
+
+    /// Even confirming today's automatic size can be a real decision if
+    /// the chat previously ran with a larger automatic window.
+    /// Keep the accepted size as the minimum until the next assignment.
+    /// A second decrease between the edit and resume needs a new decision.
+    pub fn set_automatic_chat_window(
+        &mut self,
+        id: SessionId,
+        preferences: ChatModelPreferences,
+        model: String,
+        tokens: u64,
+        now: TimestampMs,
+    ) -> Result<ChatModelPreferences> {
+        if preferences.context_tokens.is_some() {
+            return Err(StoreError::Invalid(
+                "expected an automatic context size".into(),
+            ));
+        }
+        validate_window(&model, tokens)?;
+        self.change_chat_preferences(id, preferences, now, Some((model, tokens)))
+    }
+
+    fn change_chat_preferences(
+        &mut self,
+        id: SessionId,
+        preferences: ChatModelPreferences,
+        now: TimestampMs,
+        accepted: Option<(String, u64)>,
     ) -> Result<ChatModelPreferences> {
         let tx = self
             .connection
@@ -67,17 +147,41 @@ impl Store {
         if session.archived {
             return Err(StoreError::Invalid("chat is archived".into()));
         }
-        let previous = load(&tx, id)?;
+        let Stored {
+            preferences: previous,
+            managed_window,
+        } = stored(&tx, id)?;
         if previous.revision != preferences.revision {
             return Err(StoreError::Conflict("chat model settings changed".into()));
         }
-        if previous == preferences {
+        if previous == preferences && (accepted.is_none() || accepted == managed_window) {
             return Ok(previous);
         }
-        let saved = save(&tx, self.path.as_deref(), id, preferences, now)?;
+        let keep = previous.context_tokens == preferences.context_tokens;
+        let saved = save_with_window(
+            &tx,
+            self.path.as_deref(),
+            id,
+            preferences,
+            now,
+            accepted.or(managed_window.filter(|_| keep)),
+        )?;
         crate::txn::commit(tx, "chat_models.set", self.path.as_deref())?;
         Ok(saved)
     }
+}
+
+fn validate_window(model: &str, tokens: u64) -> Result<()> {
+    if model.is_empty()
+        || model.len() > 128
+        || tokens == 0
+        || tokens > quip_types::FULL_CONTEXT_TOKENS
+    {
+        return Err(StoreError::Invalid(
+            "invalid managed context size or model".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Save an acknowledged change after checking the previous revision or
@@ -86,12 +190,23 @@ pub(super) fn save(
     tx: &rusqlite::Transaction<'_>,
     path: Option<&Path>,
     id: SessionId,
+    preferences: ChatModelPreferences,
+    now: TimestampMs,
+) -> Result<ChatModelPreferences> {
+    save_with_window(tx, path, id, preferences, now, None)
+}
+
+fn save_with_window(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    id: SessionId,
     mut preferences: ChatModelPreferences,
     now: TimestampMs,
+    window: Option<(String, u64)>,
 ) -> Result<ChatModelPreferences> {
     schema::activate_chat_models(tx, path)?;
     preferences.revision = increment(preferences.revision)?;
-    write(tx, id, &preferences)?;
+    write_record(tx, id, &preferences, window)?;
     emit(
         tx,
         id,
@@ -125,8 +240,22 @@ pub(super) fn for_child(
 }
 
 pub(super) fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences> {
+    Ok(stored(c, id)?.preferences)
+}
+
+// Keep the observation private to this chat. Preferences on the wire,
+// exports, forks and children never inherit another chat's automatic size.
+// Older readers ignore this extra field on the existing JSON record.
+#[derive(Default, serde::Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    preferences: ChatModelPreferences,
+    managed_window: Option<(String, u64)>,
+}
+
+fn stored(c: &Connection, id: SessionId) -> Result<Stored> {
     if schema::version(c)? < schema::CHAT_MODELS_SCHEMA_VERSION {
-        return Ok(ChatModelPreferences::default());
+        return Ok(Stored::default());
     }
     let stored = c
         .query_row(
@@ -143,10 +272,32 @@ pub(super) fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences
 }
 
 fn write(c: &Connection, id: SessionId, preferences: &ChatModelPreferences) -> Result<()> {
+    write_record(c, id, preferences, None)
+}
+
+fn write_record(
+    c: &Connection,
+    id: SessionId,
+    preferences: &ChatModelPreferences,
+    managed_window: Option<(String, u64)>,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        #[serde(flatten)]
+        preferences: &'a ChatModelPreferences,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        managed_window: Option<(String, u64)>,
+    }
     c.execute(
         "INSERT INTO chat_model_preferences(session_id, record) VALUES (?1, ?2)
          ON CONFLICT(session_id) DO UPDATE SET record = excluded.record",
-        params![id.to_string(), json(preferences)?],
+        params![
+            id.to_string(),
+            json(&Record {
+                preferences,
+                managed_window
+            })?
+        ],
     )?;
     Ok(())
 }
@@ -203,6 +354,84 @@ mod tests {
             .unwrap();
         assert!(store.selected_model_has_work("chosen").unwrap());
         assert!(!store.selected_model_has_work("other").unwrap());
+    }
+
+    #[test]
+    fn automatic_windows_survive_unrelated_edits_and_reset_only_with_consent() {
+        let mut store = Store::in_memory().unwrap();
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Automatic context".into(),
+                    environment: None,
+                    tools: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let model = "qwen4-standard";
+        let before = store.chat_model_preferences(id).unwrap();
+        assert_eq!(
+            store.observe_chat_window(id, 0, model, 262_144).unwrap(),
+            None
+        );
+        assert_eq!(store.chat_model_preferences(id).unwrap(), before);
+        let larger = 524_288;
+        assert_eq!(
+            store.observe_chat_window(id, 0, model, larger).unwrap(),
+            None
+        );
+        let (mut edited, seen) = store.chat_model_preferences_with_window(id).unwrap();
+        assert_eq!(seen, Some((model.into(), larger)));
+        edited.encourage_side_agents = Some(false);
+        let saved = store.set_chat_model_preferences(id, edited, 2).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(
+            store.observe_chat_window(id, 1, model, 131_072).unwrap(),
+            Some(larger)
+        );
+        assert_eq!(
+            store.chat_model_preferences_with_window(id).unwrap().1,
+            seen
+        );
+        assert!(
+            store
+                .set_automatic_chat_window(id, before, model.into(), 131_072, 3)
+                .is_err()
+        );
+        assert_eq!(
+            store.chat_model_preferences_with_window(id).unwrap().1,
+            seen
+        );
+        let reset = store
+            .set_automatic_chat_window(id, saved, model.into(), 131_072, 4)
+            .unwrap();
+        assert_eq!(reset.revision, 2);
+        assert_eq!(reset.context_tokens, None);
+        store.observe_chat_window(id, 1, model, larger).unwrap();
+        assert_eq!(
+            store.chat_model_preferences_with_window(id).unwrap(),
+            (reset, Some((model.into(), 131_072)))
+        );
+        assert_eq!(
+            store.observe_chat_window(id, 2, model, 65_536).unwrap(),
+            Some(131_072)
+        );
+        assert_eq!(
+            store.observe_chat_window(id, 2, model, 131_072).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .observe_chat_window(id, 2, "another-model", 65_536)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

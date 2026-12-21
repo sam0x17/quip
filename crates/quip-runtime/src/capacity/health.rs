@@ -384,6 +384,8 @@ struct MonitorState {
     /// with, which a context pin with `allow_partial_offload` may exceed.
     measured: Option<u64>,
     cap: Option<HealthCap>,
+    /// A hard limit from token counting, independent of memory errors.
+    backend_limit: Option<u64>,
     /// The notice of a degraded load `allow_partial_offload` kept.
     degraded: Option<String>,
     /// The notice of a split load whose pipeline parallelism llama.cpp
@@ -512,6 +514,7 @@ impl HealthMonitor {
     ) {
         let mut state = self.lock();
         state.cap = None;
+        state.backend_limit = None;
         state.degraded = None;
         state.pipeline_off = None;
         state.ceiling = ceiling;
@@ -674,15 +677,41 @@ impl HealthMonitor {
         }
     }
 
+    /// A tokenizer can reveal a smaller model window after assignment.
+    /// Keep this bound for this model and generation only. This is not
+    /// a failed prompt and should never make a receipt look unreliable.
+    pub(crate) fn limit_backend(&self, tokens: u64) -> bool {
+        if tokens < MINIMUM_CONTEXT {
+            return false;
+        }
+        let mut state = self.lock();
+        state.backend_limit = Some(
+            state
+                .backend_limit
+                .map_or(tokens, |limit| limit.min(tokens)),
+        );
+        true
+    }
+
+    pub(crate) fn backend_limit(&self) -> Option<u64> {
+        self.lock().backend_limit
+    }
+
     /// The ceiling requests are held to below the generation's, if any.
     pub fn cap(&self) -> Option<u64> {
-        self.lock().cap.map(|cap| cap.tokens)
+        let state = self.lock();
+        state
+            .cap
+            .map(|cap| cap.tokens)
+            .into_iter()
+            .chain(state.backend_limit)
+            .min()
     }
 
     /// What clients show, or `None` when everything is healthy.
     pub fn status(&self) -> Option<quip_types::CapacityHealth> {
         let state = self.lock();
-        let health = quip_types::CapacityHealth {
+        let mut health = quip_types::CapacityHealth {
             pool_notice: None,
             cap_tokens: state.cap.map(|cap| cap.tokens),
             cap_notice: state.cap.map(|cap| cap.notice()),
@@ -693,6 +722,15 @@ impl HealthMonitor {
             degraded: state.degraded.clone(),
             pipeline_off: state.pipeline_off.clone(),
         };
+        if let Some(limit) = state.backend_limit
+            && health.cap_tokens.is_none_or(|cap| limit < cap)
+        {
+            health.cap_tokens = Some(limit);
+            health.cap_notice = Some(format!(
+                "The model reports a maximum context of {} tokens.",
+                grouped(limit)
+            ));
+        }
         (health != quip_types::CapacityHealth::default()).then_some(health)
     }
 }

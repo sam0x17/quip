@@ -507,7 +507,7 @@ impl Managed {
                 }
                 if !routes.offers_full_window(&waiting.model) {
                     let _ = waiting.reply.send(Routing::Blocked(
-                        "The 1M window is no longer available. Check engine health and run quip probe --full-context.".into()
+                        EngineRoutes::FULL_WINDOW_UNAVAILABLE.into(),
                     ));
                     return Ok(SwapEnd::Unchanged);
                 }

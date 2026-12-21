@@ -1,3 +1,6 @@
+mod reduction;
+pub use reduction::ContextReduction;
+
 use crate::{DisplayProfile, Revision, SessionId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -189,9 +192,8 @@ pub struct ChatModelPreferences {
     pub thinking: Option<ReasoningLevel>,
     /// Requested per-chat context ceiling. `None` follows the effective
     /// ceiling of the backend generation that serves the chat. A value above
-    /// a later, smaller ceiling is kept but clamped when displayed and
-    /// routed. An explicit managed 1M request instead waits for that
-    /// window or reports why it is unavailable.
+    /// a later, smaller ceiling stays saved. A managed chat must confirm
+    /// the reduction before its next request can use the smaller size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,

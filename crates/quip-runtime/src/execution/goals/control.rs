@@ -388,8 +388,9 @@ fn reconcile_goal(
     Ok(record)
 }
 
-/// Answer and summary failures were saved as generic dependencies. Only an
-/// explicit retry of the matching goal and run can release that dependency.
+/// Answer, summary and context failures are saved as generic dependencies.
+/// Only an explicit retry of the matching goal and run can release one.
+/// The router checks the window again before any model request.
 fn retry_model_failure(
     tx: &mut GoalTransaction<'_>,
     blobs: &BlobStore,

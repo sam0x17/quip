@@ -114,6 +114,8 @@ pub(super) struct TranscriptView {
     pub notice_start: Option<usize>,
     /// First row of the complete removal confirmation, before inline clipping.
     pub removal_start: Option<usize>,
+    /// First row of a complete context choice, before inline clipping.
+    pub reduction_start: Option<usize>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -424,9 +426,13 @@ impl App {
             let at = hit.rows.end - (surface.document.len() - surface.document.tail.len());
             surface.document.tail.insert(at, button);
             self.view.sources.tail.insert(at, RowSource::SYNTHETIC);
-            for row in [&mut self.view.notice_start, &mut self.view.removal_start]
-                .into_iter()
-                .flatten()
+            for row in [
+                &mut self.view.notice_start,
+                &mut self.view.removal_start,
+                &mut self.view.reduction_start,
+            ]
+            .into_iter()
+            .flatten()
             {
                 *row += 1;
             }
@@ -555,7 +561,9 @@ impl App {
         let prompt = match (&self.directory_prompt, &self.import_prompt) {
             (Some(prompt), _) => Some(prompt.rows(width, &self.keymap)),
             (None, Some(prompt)) => Some(prompt.rows(width, &self.keymap)),
-            (None, None) => self.removal_rows(width, height, document.len() + 1),
+            (None, None) => self
+                .removal_rows(width, height, document.len() + 1)
+                .or_else(|| self.reduction_rows(width, height, document.len() + 1)),
         };
         if let Some(rows) = prompt {
             let mut dock = vec![Line::raw("")];
@@ -1178,7 +1186,11 @@ impl App {
     /// than `height - 1` of its rows, and the rest are in scrollback.
     pub(super) fn inline_drawn(&mut self, width: u16, first_visible: usize) {
         // A shrink can leave more rows in scrollback than the size implies.
-        for start in [&mut self.view.notice_start, &mut self.view.removal_start] {
+        for start in [
+            &mut self.view.notice_start,
+            &mut self.view.removal_start,
+            &mut self.view.reduction_start,
+        ] {
             *start = start.filter(|row| *row >= first_visible);
         }
         let end = self.view.shown.end;

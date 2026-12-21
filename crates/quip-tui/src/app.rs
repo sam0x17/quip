@@ -1552,6 +1552,7 @@ impl App {
             }
             Event::Paste(text) => {
                 self.cancel_early_enter();
+                self.dismiss_reduction();
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
                 self.focus = None;
@@ -1644,6 +1645,7 @@ impl App {
             Event::Resize(width, height) => {
                 self.hide_terminal_notice();
                 self.removal_visible(false);
+                self.reduction_visible(false);
                 self.note_size(width, height);
                 self.measure_cells();
                 (false, true)
@@ -1652,11 +1654,14 @@ impl App {
                 self.terminal_unfocused = true;
                 self.hide_terminal_notice();
                 self.removal_visible(false);
+                self.reduction_visible(false);
                 (false, self.focus_lost())
             }
             Event::FocusGained => {
                 let redraw = std::mem::take(&mut self.terminal_unfocused)
-                    && (self.models.removal.is_some() || self.terminal_notice().is_some());
+                    && (self.models.removal.is_some()
+                        || self.reduction_open()
+                        || self.terminal_notice().is_some());
                 (false, redraw)
             }
             _ => (false, false),
@@ -1670,6 +1675,7 @@ impl App {
         self.cancel_early_enter();
         self.hide_terminal_notice();
         self.removal_visible(false);
+        self.reduction_visible(false);
         self.search = None;
         self.reset_pointer();
         if self.fullscreen {
@@ -2044,6 +2050,7 @@ impl App {
                 self.forget_deleted_chat(&session, "This chat was deleted in another client.");
             }
             Update::Session(session) => self.update_session_metadata(session),
+            Update::ReducedContext { request, result } => self.reduction_reply(request, result),
             Update::ChatModels {
                 session_id,
                 state,

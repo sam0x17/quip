@@ -977,6 +977,9 @@ async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() 
             held.push(route);
         }
         assert_eq!(routes.agent_sequences(), 4);
+        let load = routes.child_load(PRIMARY).unwrap();
+        assert_eq!(load.current_copy_window_tokens, Some(LARGE));
+        assert_eq!(load.chats_at_once, 4);
         assert_eq!(routes.choices_of(PRIMARY).effective(None), initial);
         assert!(!overflow.is_finished());
         // A cancellation releases the actual worker even if the route

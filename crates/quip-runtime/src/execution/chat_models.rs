@@ -896,14 +896,21 @@ impl ContextChoices {
 
     /// A cap follows the configured model's current generation. It can
     /// fall between the usual slider ticks, so rebuild the output budget too.
-    pub(crate) fn with_health_cap(&self, cap: Option<u64>) -> Self {
+    pub(crate) fn with_engine_limits(&self, cap: Option<u64>, backend: Option<u64>) -> Self {
         let Some(cap) = cap.filter(|&tokens| tokens < self.normal) else {
             return self.clone();
         };
         let mut capped = self.clone();
         capped.limit = cap;
-        capped.reason = "Repeated capacity errors temporarily lowered this model's limit.".into();
-        capped.hint = "The context is limited by recent memory use.";
+        if backend == Some(cap) {
+            capped.reason =
+                "The model reported a smaller context limit during token counting.".into();
+            capped.hint = "The context is limited by the running model.";
+        } else {
+            capped.reason =
+                "Repeated capacity errors temporarily lowered this model's limit.".into();
+            capped.hint = "The context is limited by recent memory use.";
+        }
         capped.refit(self)
     }
 
@@ -1028,8 +1035,28 @@ impl ContextChoices {
         Some(policy.view_with_fixed(self.fixed, self.counted))
     }
 
-    /// A stored request above a later, smaller ceiling is clamped rather than
-    /// discarded, so it applies again if the ceiling returns.
+    fn holds_fixed(&self, tokens: u64) -> bool {
+        self.policy
+            .with_ceiling(Some(tokens))
+            .is_ok_and(|policy| policy.holds_fixed_costs(self.fixed))
+    }
+
+    /// A previous automatic size is a floor, never a ceiling on growth.
+    fn target(
+        &self,
+        model: &str,
+        preferences: &ChatModelPreferences,
+        observed: Option<&(String, u64)>,
+    ) -> Option<u64> {
+        preferences.context_tokens.or_else(|| {
+            observed
+                .filter(|(id, tokens)| id == model && *tokens > self.automatic)
+                .map(|(_, tokens)| *tokens)
+        })
+    }
+
+    /// Display the currently available size. The managed router checks
+    /// the actual assignment against the original target before dispatch.
     pub(crate) fn effective(&self, requested: Option<u64>) -> u64 {
         match requested {
             Some(FULL_CONTEXT_TOKENS) => self.limit.min(FULL_CONTEXT_TOKENS),
@@ -1489,6 +1516,10 @@ impl ChatView {
     }
 }
 
+pub(super) const CONTEXT_CHANGED: &str =
+    "Context capacity changed during assignment. Resume to retry the original window.";
+pub(super) const NO_SMALLER_WINDOW: &str = "No smaller window can fit this chat's instructions and tools. Restore capacity before resuming.";
+
 impl ChatInference {
     /// The ceilings of `model` in the current engine generation, which stay
     /// those of the last generation while the engine is stopped. A model the
@@ -1498,6 +1529,27 @@ impl ChatInference {
         self.managed.as_ref().map_or_else(
             || self.context.clone(),
             |routes| self.context.for_managed_model(routes, model),
+        )
+    }
+
+    fn context_reduction(&self, model: &str, revision: u64, requested: u64) -> Routing {
+        let context = self.context_of(model);
+        if context.normal >= requested || context.choices.contains(&requested) {
+            return Routing::Blocked(CONTEXT_CHANGED.into());
+        }
+        let Some(suggested) = context.choices.iter().copied().rev().find(|&tokens| {
+            tokens < requested && tokens <= context.normal && context.holds_fixed(tokens)
+        }) else {
+            return Routing::Blocked(NO_SMALLER_WINDOW.into());
+        };
+        Routing::Blocked(
+            quip_types::ContextReduction {
+                model: model.into(),
+                revision,
+                requested,
+                suggested,
+            }
+            .reason(),
         )
     }
 
@@ -1715,7 +1767,17 @@ impl ChatInference {
             .map(str::to_owned)
     }
 
+    #[cfg(test)]
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+        self.state_with_window(session_id, preferences, None)
+    }
+
+    fn state_with_window(
+        &self,
+        session_id: SessionId,
+        preferences: ChatModelPreferences,
+        observed: Option<&(String, u64)>,
+    ) -> ChatModelState {
         let view = self.view();
         let (model, reasoning) = self.selection(&view, &preferences);
         let default_thinking = self.default_level(model);
@@ -1739,7 +1801,8 @@ impl ChatInference {
             })
             .collect();
         let context = self.context_of(&model.id);
-        let context_tokens = context.effective(preferences.context_tokens);
+        let target = context.target(&model.id, &preferences, observed);
+        let context_tokens = context.effective(target);
         let mut display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
@@ -1787,11 +1850,25 @@ impl ChatInference {
         {
             display.model = saved.clone();
         }
+        let mut models = view.models;
+        if self.managed.is_some()
+            && target.is_some_and(|requested| requested > context_tokens)
+            && let Some(row) = models
+                .iter_mut()
+                .find(|row| row.id == display.model && row.local.is_some())
+        {
+            // A normal picker can keep Auto visible when the prompt
+            // outgrows it. A reduction must offer only usable choices.
+            context_choices.retain(|&tokens| context.holds_fixed(tokens));
+            if let Some(own) = row.context.as_mut() {
+                own.choices.clone_from(&context_choices);
+            }
+        }
         ChatModelState {
             turn_preferences: None,
             session_id,
             preferences,
-            models: view.models,
+            models,
             display,
             context_limit,
             context_choices,
@@ -1818,16 +1895,26 @@ impl ChatInference {
             .await
     }
 
+    async fn preferences_with_window(
+        &self,
+        id: SessionId,
+    ) -> quip_store::Result<(ChatModelPreferences, Option<(String, u64)>)> {
+        self.journal
+            .call(move |store| store.chat_model_preferences_with_window(id))
+            .await
+    }
+
     /// The ceilings a summary in this chat must respect, as a route carries
     /// them: the current generation's limit and the chat's effective
     /// ceiling under it. An external model's route carries its own policy
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
-        let preferences = self.preferences(id).await?;
+        let (preferences, observed) = self.preferences_with_window(id).await?;
         let view = self.view();
         let (model, _) = self.selection(&view, &preferences);
         let context = self.context_of(&model.id);
-        Ok((context.limit, context.effective(preferences.context_tokens)))
+        let target = context.target(&model.id, &preferences, observed.as_ref());
+        Ok((context.limit, context.effective(target)))
     }
 
     /// These preferences were already accepted in the draft. Recheck the
@@ -2103,10 +2190,7 @@ impl InferenceRouter for ChatInference {
         turn: RouteTurn,
     ) -> InferenceFuture<'_> {
         Box::pin(async move {
-            let preferences = self
-                .journal
-                .call(move |store| store.chat_model_preferences(session))
-                .await?;
+            let (preferences, automatic_window) = self.preferences_with_window(session).await?;
             let mut view = self.view();
             // Only a request for a Codex model reads the login through the
             // user's Codex daemon (CP §3.1, §3.4).
@@ -2193,20 +2277,59 @@ impl InferenceRouter for ChatInference {
             // takes it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    match managed
-                        .routing_turn(
-                            session,
-                            run,
-                            private,
-                            &model.id,
-                            preferences.context_tokens,
-                            turn,
-                        )
+                    let target = managed.choices_of(&model.id).target(
+                        &model.id,
+                        &preferences,
+                        automatic_window.as_ref(),
+                    );
+                    let previous = automatic_window
+                        .filter(|(id, _)| *id == model.id)
+                        .map(|(_, tokens)| tokens);
+                    let requested = preferences.context_tokens.or(previous);
+                    let reduction =
+                        |old| self.context_reduction(&model.id, preferences.revision, old);
+                    let route = match managed
+                        .routing_turn(session, run, private, &model.id, target, turn)
                         .await
                     {
                         Routing::Ready(route) => *route,
-                        blocked @ Routing::Blocked(_) => return Ok(blocked),
+                        Routing::Blocked(reason) => {
+                            // This dedicated window has no clamped route.
+                            if target == Some(FULL_CONTEXT_TOKENS)
+                                && managed.is_available()
+                                && self.context_of(&model.id).limit < FULL_CONTEXT_TOKENS
+                                && reason == EngineRoutes::FULL_WINDOW_UNAVAILABLE
+                            {
+                                return Ok(reduction(FULL_CONTEXT_TOKENS));
+                            }
+                            return Ok(Routing::Blocked(reason));
+                        }
+                    };
+                    // Consult the actual assignment after all waits and
+                    // swaps. Drop it before blocking, without dispatching a
+                    // request or building a smaller compaction prompt.
+                    if let Some(tokens) = route.context_tokens {
+                        if let Some(old) = requested.filter(|old| tokens < *old) {
+                            return Ok(reduction(old));
+                        }
+                        if run.is_some()
+                            && preferences.context_tokens.is_none()
+                            && previous != Some(tokens)
+                        {
+                            let id = model.id.clone();
+                            let revision = preferences.revision;
+                            if let Some(old) = self
+                                .journal
+                                .call(move |store| {
+                                    store.observe_chat_window(session, revision, &id, tokens)
+                                })
+                                .await?
+                            {
+                                return Ok(reduction(old));
+                            }
+                        }
                     }
+                    route
                 }
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
@@ -2498,7 +2621,10 @@ impl Supervisor {
         let models = self
             .chat_inference_for(journal, &turn)
             .with_external(external);
-        let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
+        let (mut preferences, mut observed) = models
+            .preferences_with_window(session_id)
+            .await
+            .map_err(store_error)?;
         if let Some(update) = update {
             if update.expected_revision != preferences.revision {
                 return Err(protocol(ErrorCode::Conflict, "chat model settings changed"));
@@ -2510,9 +2636,32 @@ impl Supervisor {
                     .any(|item| matches!(item, ChatModelChange::Model(_))),
                 _ => false,
             };
+            let changes = match &update.change {
+                ChatModelChange::Batch(items) => items.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            // An explicit size can be stored as Auto. Retain the exact
+            // confirmation across a capacity change before the next route.
+            let context_edit = changes.iter().rev().find_map(|change| match change {
+                ChatModelChange::Context(tokens) => Some(*tokens),
+                _ => None,
+            });
             let local = preferences.context_tokens;
             let external = preferences.context_by_model.clone();
             models.apply(&mut preferences, update.change)?;
+            let accepted = context_edit.and_then(|tokens| {
+                if models.managed.is_none() || preferences.context_tokens.is_some() {
+                    return None;
+                }
+                let view = models.view();
+                let id = &models.selection(&view, &preferences).0.id;
+                view.is_local(id).then(|| {
+                    (
+                        id.clone(),
+                        tokens.unwrap_or_else(|| models.context_of(id).automatic),
+                    )
+                })
+            });
             let active = self
                 .active
                 .values()
@@ -2525,13 +2674,19 @@ impl Supervisor {
                     local != preferences.context_tokens || external != preferences.context_by_model
                 })
                 .map(|run| run.context_updates.clone());
-            preferences = journal
+            (preferences, observed) = journal
                 .call(move |store| {
-                    let saved = store.set_chat_model_preferences(
-                        session_id,
-                        preferences,
-                        crate::now_ms(),
-                    )?;
+                    let saved = if let Some((model, tokens)) = accepted {
+                        store.set_automatic_chat_window(
+                            session_id,
+                            preferences,
+                            model,
+                            tokens,
+                            crate::now_ms(),
+                        )
+                    } else {
+                        store.set_chat_model_preferences(session_id, preferences, crate::now_ms())
+                    }?;
                     // Publish the switch before another journal read can observe it.
                     if let Some(turn) = turn {
                         let _ = turn.switched.set(saved.revision);
@@ -2541,7 +2696,7 @@ impl Supervisor {
                     if let Some(resize) = resize {
                         resize.send_replace(());
                     }
-                    Ok(saved)
+                    store.chat_model_preferences_with_window(session_id)
                 })
                 .await
                 .map_err(store_error)?;
@@ -2551,7 +2706,7 @@ impl Supervisor {
         if let Some(routes) = &self.config.engine_routes {
             routes.request_reread();
         }
-        let mut state = models.state(session_id, preferences);
+        let mut state = models.state_with_window(session_id, preferences, observed.as_ref());
         let encourage = self.coordination.settings().encourage_side_agents;
         state.turn_preferences = Some(match &self.live_settings {
             Some(live) => live.turn_preferences(encourage),
@@ -2616,7 +2771,7 @@ mod tests {
         assert_eq!(view.effective(Some(524_288)), 524_288);
         assert_eq!(view.effective(Some(max)), max);
         for cap in [124_928, 384_000, max] {
-            let capped = view.with_health_cap(Some(cap));
+            let capped = view.with_engine_limits(Some(cap), None);
             assert_eq!(capped.choices.last(), Some(&cap));
             assert_eq!(capped.effective(None), cap.min(262_144));
             assert_eq!(capped.effective(Some(max)), cap);
@@ -4311,8 +4466,109 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_stored_ceiling_is_clamped_to_a_smaller_generation_and_restored_by_a_larger_one()
-        {
+        async fn a_previous_automatic_window_that_still_fits_matches_the_display_and_summary() {
+            let (journal, session) = journal_with_chat().await;
+            let (initial, capacity) = generation(Some(524_288));
+            let routes = Arc::new(EngineRoutes::launched(initial, capacity));
+            let config = config();
+            let mut chat = inference(config.chat_models.to_vec());
+            chat.context = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
+            chat.managed = Some(routes.clone());
+            chat.journal = journal;
+            let run = Some(RunId::new());
+            let Routing::Ready(route) = chat.route(session, run, false).await.unwrap() else {
+                panic!("first assignment must run");
+            };
+            drop(route);
+            let (backend, mut capacity) = generation(None);
+            let model = Arc::get_mut(&mut capacity).unwrap();
+            let max = 764 * 1024;
+            model
+                .choices
+                .offer_shared(&model.capacity, config.policy, max);
+            routes.relaunch(backend, capacity);
+            let (prefs, observed) = chat.preferences_with_window(session).await.unwrap();
+            let state = chat.state_with_window(session, prefs, observed.as_ref());
+            assert_eq!(state.preferences.context_tokens, None);
+            assert_eq!(state.display.context_tokens, 524_288);
+            assert_eq!(state.context_limit, max);
+            assert_eq!(
+                chat.context_ceilings(session).await.unwrap(),
+                (max, 524_288)
+            );
+            assert_eq!(routed(&chat, session).await, Some((524_288, max)));
+        }
+
+        #[tokio::test]
+        async fn a_smaller_automatic_window_blocks_before_compaction_until_the_chat_accepts() {
+            let (journal, session) = journal_with_chat().await;
+            let (initial, capacity) = generation(Some(524_288));
+            let routes = Arc::new(EngineRoutes::launched(initial, capacity));
+            let config = config();
+            let mut chat = inference(config.chat_models.to_vec());
+            chat.context = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
+            chat.managed = Some(routes.clone());
+            chat.journal = journal.clone();
+            let run = Some(RunId::new());
+            let Routing::Ready(route) = chat.route(session, run, false).await.unwrap() else {
+                panic!("first assignment must run");
+            };
+            assert_eq!(route.context_tokens, Some(524_288));
+            drop(route);
+            let (next, capacity) = generation(Some(180_224));
+            routes.relaunch(next, capacity);
+            for private in [false, true] {
+                let Routing::Blocked(reason) = chat.route(session, run, private).await.unwrap()
+                else {
+                    panic!("smaller window must be confirmed");
+                };
+                let record = quip_types::ContextReduction {
+                    requested: 524_288,
+                    suggested: 180_224,
+                    model: "qwen4-abliterated".into(),
+                    revision: 0,
+                };
+                assert_eq!(reason, record.reason());
+            }
+            let mut preferences = chat.preferences(session).await.unwrap();
+            assert_eq!(preferences.context_tokens, None);
+            chat.apply(&mut preferences, ChatModelChange::Context(Some(180_224)))
+                .unwrap();
+            assert_eq!(preferences.context_tokens, None);
+            let saved = journal
+                .call(move |store| {
+                    store.set_automatic_chat_window(
+                        session,
+                        preferences,
+                        "qwen4-abliterated".into(),
+                        180_224,
+                        1,
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(saved.revision, 1);
+            // Consent covers only the size the user saw.
+            let (next, capacity) = generation(Some(131_072));
+            routes.relaunch(next, capacity);
+            let expected = quip_types::ContextReduction {
+                requested: 180_224,
+                suggested: 131_072,
+                revision: 1,
+                model: "qwen4-abliterated".into(),
+            };
+            assert!(matches!(chat.route(session, run, false).await.unwrap(),
+                Routing::Blocked(reason) if reason == expected.reason()));
+            let (next, capacity) = generation(Some(180_224));
+            routes.relaunch(next, capacity);
+            let Routing::Ready(route) = chat.route(session, run, false).await.unwrap() else {
+                panic!("consent permits the smaller size");
+            };
+            assert_eq!(route.context_tokens, Some(180_224));
+        }
+
+        #[tokio::test]
+        async fn a_stored_ceiling_needs_consent_for_a_smaller_generation_and_survives_refusal() {
             let (sender, mut receiver) = mpsc::channel::<Job>(16);
             let mut store = Store::in_memory().unwrap();
             let worker = tokio::spawn(async move {
@@ -4485,8 +4741,7 @@ mod tests {
             );
             assert_eq!(routed(&chats, pinned).await, Some((524_288, 1_048_576)));
 
-            // A smaller measurement launches next: both chats get its limit,
-            // and the stored choice survives.
+            // A smaller measurement cannot silently reduce a saved choice.
             let (inference, capacity) = generation(Some(262_144));
             routes.relaunch(inference, capacity);
             // Reject a stale 1M pin before taking the smaller route.
@@ -4500,7 +4755,10 @@ mod tests {
                 .unwrap();
             assert_eq!(preferences.context_tokens, None);
             assert_eq!(routed(&chats, automatic).await, Some((262_144, 262_144)));
-            assert_eq!(routed(&chats, pinned).await, Some((262_144, 262_144)));
+            let Routing::Blocked(reason) = chats.route(pinned, None, false).await.unwrap() else {
+                panic!("a smaller window needs consent");
+            };
+            assert!(reason.contains("524288-token") && reason.contains("262144 tokens"));
             let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
             assert_eq!(state.preferences.context_tokens, Some(524_288));
             assert_eq!(state.display.context_tokens, 262_144);
@@ -4977,8 +5235,14 @@ mod tests {
             assert_eq!(chosen.display.model, primary);
             assert!(chosen.context_choices.contains(&FULL_CONTEXT_TOKENS));
             // A saved 1M choice cannot silently route to the other model.
+            let expected = quip_types::ContextReduction {
+                requested: FULL_CONTEXT_TOKENS,
+                suggested: 524_288,
+                model: other.into(),
+                revision: next.preferences(full).await.unwrap().revision,
+            };
             assert!(matches!(next.route(full, None, false).await.unwrap(),
-                Routing::Blocked(reason) if reason.contains("1M")));
+                Routing::Blocked(reason) if reason == expected.reason()));
         }
 
         #[tokio::test]
@@ -5046,6 +5310,42 @@ mod tests {
             assert_eq!(inference.resident(), Some(model));
             tokio::time::sleep(idle + idle / 2).await;
             assert_eq!(inference.resident(), None);
+        }
+
+        #[tokio::test]
+        async fn a_smaller_backend_limit_rechecks_consent_without_counting_an_error() {
+            let (journal, session) = journal_with_chat().await;
+            let (initial, capacity) = generation(Some(524_288));
+            let routes = Arc::new(EngineRoutes::launched(initial, capacity.clone()));
+            routes
+                .health()
+                .launched_other(None, "qwen4-abliterated", &capacity.capacity);
+            let config = config();
+            let mut chat = inference(config.chat_models.to_vec());
+            chat.context = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
+            chat.managed = Some(routes.clone());
+            chat.journal = journal;
+            let run = Some(RunId::new());
+            let Routing::Ready(route) = chat.route(session, run, false).await.unwrap() else {
+                panic!("the original assignment must run");
+            };
+            let gate = route.gate.as_ref().unwrap();
+            assert!(gate.report_backend_limit(192_023).unwrap());
+            assert!(gate.report_backend_limit(262_144).unwrap());
+            drop(route);
+            assert_eq!(routes.health().cap(), Some(192_023));
+            assert!(routes.health().record().is_none_or(|r| r.errors.is_empty()));
+            let expected = quip_types::ContextReduction {
+                requested: 524_288,
+                suggested: 192_023,
+                model: "qwen4-abliterated".into(),
+                revision: 0,
+            };
+            assert!(matches!(chat.route(session, run, false).await.unwrap(),
+                Routing::Blocked(reason) if reason == expected.reason()));
+            let state = chat.state(session, ChatModelPreferences::default());
+            assert_eq!(state.context_choices.last(), Some(&192_023));
+            assert!(state.context_reason.contains("token counting"));
         }
 
         /// Separate errors lower each model's ceiling independently.
@@ -5154,7 +5454,23 @@ mod tests {
                 routed(&chats, default).await,
                 Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
             );
-            assert_eq!(routed(&chats, standard).await, Some((135_000, 135_000)));
+            let needs_consent = |session, suggested| {
+                let chats = &chats;
+                async move {
+                    let state = chats.state(session, chats.preferences(session).await.unwrap());
+                    let expected = quip_types::ContextReduction {
+                        requested: FULL_CONTEXT_TOKENS,
+                        suggested,
+                        model: state.display.model,
+                        revision: state.preferences.revision,
+                    };
+                    assert!(
+                        matches!(chats.route(session, Some(RunId::new()), false).await.unwrap(),
+                        Routing::Blocked(reason) if reason == expected.reason())
+                    );
+                }
+            };
+            needs_consent(standard, 135_000).await;
 
             let uncapped = config.test_catalog();
             assert_eq!(uncapped.models[0].context_tokens, FULL_CONTEXT_TOKENS);
@@ -5162,8 +5478,8 @@ mod tests {
             fail(default, 100_000).await;
             assert_eq!(routes.health().cap(), Some(90_000));
             assert_eq!(routes.health().record().unwrap().errors.len(), 2);
-            assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
-            assert_eq!(routed(&chats, standard).await, Some((135_000, 135_000)));
+            needs_consent(default, 90_000).await;
+            needs_consent(standard, 135_000).await;
             let mut prefs = ChatModelPreferences::default();
             let state = chats.state(default, prefs.clone());
             let catalog = config.test_catalog();

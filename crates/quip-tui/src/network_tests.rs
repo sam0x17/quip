@@ -14922,3 +14922,116 @@ async fn escape_during_first_shell_start_cancels_immediately_and_keeps_an_unsave
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_reduction_rechecks_the_lease_and_capacity_around_one_revision_checked_write() {
+    for scenario in ["confirmed", "recovered", "changed lease", "ambiguous"] {
+        tokio::time::timeout(Duration::from_secs(5), reduction_scenario(scenario))
+            .await
+            .unwrap();
+    }
+}
+
+async fn reduction_scenario(scenario: &'static str) {
+    use reduction::{Decision, Offer};
+    let (_directory, paths, listener) = fixture();
+    let (session, _) = session();
+    let id = session.id;
+    let mut state = launch_chat_models(id, 3);
+    state.models[0].local = Some(Default::default());
+    let mut run = running_run(&session);
+    run.state = RunState::Blocked;
+    run.reason = Some(
+        ContextReduction {
+            model: state.display.model.clone(),
+            requested: 8192,
+            suggested: 4096,
+            revision: 3,
+        }
+        .reason(),
+    );
+    let decision = Decision {
+        request: CommandId::new(),
+        offer: Offer::new(&run, None, &state).unwrap(),
+        tokens: 4096,
+    };
+    let request = decision.request;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        if scenario == "recovered" {
+            state.context_choices.push(8192);
+            state.context_limit = 8192;
+        }
+        let read = read_request(&mut stream).await;
+        assert!(
+            matches!(read.action, ClientAction::GetChatModels {session_id} if session_id == id)
+        );
+        reply(&mut stream, &read, ServerResult::ChatModels(state.clone())).await;
+        let card = read_request(&mut stream).await;
+        assert!(matches!(card.action, ClientAction::GetGoalCard {session_id} if session_id == id));
+        reply(&mut stream, &card, ServerResult::GoalCard(None)).await;
+        let active = read_request(&mut stream).await;
+        assert!(
+            matches!(active.action, ClientAction::GetActiveRun {session_id} if session_id == id)
+        );
+        reply(
+            &mut stream,
+            &active,
+            ServerResult::ActiveRun(Some(run.clone())),
+        )
+        .await;
+        if scenario != "recovered" {
+            let write = read_request(&mut stream).await;
+            let ClientAction::SetChatModels(update) = &write.action else {
+                panic!("expected the chosen context")
+            };
+            assert_eq!((update.session_id, update.expected_revision), (id, 3));
+            assert_eq!(update.change, ChatModelChange::Context(Some(4096)));
+            state.preferences.revision += 1;
+            if scenario == "ambiguous" {
+                reply(&mut stream, &write, ServerResult::ActiveRun(None)).await;
+            } else {
+                reply(&mut stream, &write, ServerResult::ChatModels(state.clone())).await;
+                let active = read_request(&mut stream).await;
+                assert!(
+                    matches!(active.action, ClientAction::GetActiveRun {session_id} if session_id == id)
+                );
+                if scenario == "changed lease" {
+                    run.epoch += 1;
+                }
+                reply(&mut stream, &active, ServerResult::ActiveRun(Some(run))).await;
+            }
+        }
+        let check = read_request(&mut stream).await;
+        assert!(
+            matches!(check.action, ClientAction::GetChatModels {session_id} if session_id == id)
+        );
+        reply(&mut stream, &check, ServerResult::ChatModels(state)).await;
+    });
+    let mut worker = worker(paths);
+    let (tx, mut rx) = mpsc::channel(8);
+    worker.updates = tx;
+    worker.attached = Some(session);
+    worker
+        .handle(Action::ReduceContext(Box::new(decision)))
+        .await
+        .unwrap();
+    let Some(Update::ReducedContext {
+        request: seen,
+        result,
+    }) = rx.recv().await
+    else {
+        panic!("expected a context reply")
+    };
+    assert_eq!(request, seen);
+    assert_eq!(result.is_ok(), scenario == "confirmed", "{scenario}");
+    if scenario == "ambiguous" {
+        assert!(
+            matches!(rx.recv().await, Some(Update::ChatModels {state: Some(readback), change: None, ..})
+            if readback.preferences.revision == 4)
+        );
+    }
+    assert!(worker.pending.is_none());
+    server.await.unwrap();
+}

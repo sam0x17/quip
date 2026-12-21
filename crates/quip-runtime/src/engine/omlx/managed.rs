@@ -1088,6 +1088,10 @@ struct Slot {
 /// session identities or count other models sharing the same engine.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ChildLoad {
+    /// Independent workers can serve a smaller window than the default
+    /// child grant. A larger request waits for a different layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_copy_window_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_tokens: Option<u64>,
     pub chats_at_once: u32,
@@ -1446,6 +1450,7 @@ impl ManagedInference {
             self.count_activity(false, Some(&mut Default::default()), Some(model));
         let chats_at_once = self.checked_sequences(model).unwrap_or(count as u32);
         Some(ChildLoad {
+            current_copy_window_tokens: None,
             pool_tokens: self.fixed_pool(model).and_then(FixedPool::shared_tokens),
             chats_at_once,
             running,

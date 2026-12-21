@@ -110,6 +110,7 @@ impl App {
                 || self.directory_prompt.is_some()
                 || self.import_prompt.is_some()
                 || self.models.removal.is_some()
+                || self.reduction_open()
                 || self.delete_dialog.is_some()
                 || self.picker_delete.is_some();
             if (question && !clear && self.keymap.first_match(order::SELECT, &key).is_none())
@@ -139,7 +140,7 @@ impl App {
             self.anonymous_key(key, actions);
             return false;
         }
-        if self.agent_key(key, actions) {
+        if self.reduction_key(key, actions) || self.agent_key(key, actions) {
             return false;
         }
         // Alt+O's item focus takes its keys first, and gives up any other.

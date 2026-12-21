@@ -185,7 +185,10 @@ impl ChatInference {
         &self,
         session: SessionId,
     ) -> Result<Value, String> {
-        let parent = self.preferences(session).await.map_err(|e| e.to_string())?;
+        let (parent, observed) = self
+            .preferences_with_window(session)
+            .await
+            .map_err(|e| e.to_string())?;
         let view = self.view();
         if view.models.is_empty() {
             return Err("This chat has no available models.".into());
@@ -218,7 +221,8 @@ impl ChatInference {
             && let Some(table) = grants.table(id)
         {
             full_windows_at_once = Some((pool / full).min(u64::from(load.chats_at_once)));
-            let parent_window = self.context_of(id).effective(parent.context_tokens);
+            let context = self.context_of(id);
+            let parent_window = context.effective(context.target(id, &parent, observed.as_ref()));
             parallel_children = ParallelChildren::estimate(load, table, parent_window);
         }
         serde_json::to_value(Capacity {
@@ -240,6 +244,7 @@ mod tests {
     fn worker() -> (ChildLoad, ContextGrantTable) {
         (
             ChildLoad {
+                current_copy_window_tokens: None,
                 pool_tokens: Some(726_784),
                 chats_at_once: 5,
                 running: 1,

@@ -2104,13 +2104,13 @@ impl Modal {
                     // The live status carries the reduced count under
                     // pressure. A healthy pool omits its nominal count.
                     Some(pool) => pool.max_requests.and_then(|n| u32::try_from(n).ok()),
-                    None => Some(
-                        self.draft
-                            .managed_omlx
-                            .map(|plan| plan.instances)
-                            .or(self.draft.external_inference_slots)
-                            .map_or(1, std::num::NonZeroU32::get),
-                    ),
+                    // Independent Linux copies vary by demand. The draft
+                    // alone cannot tell us how many are currently serving.
+                    None if self.draft.gpus.is_some() => None,
+                    None => Some(self.draft.managed_omlx.map_or_else(
+                        || self.draft.external_inference_slots.map_or(1, std::num::NonZeroU32::get),
+                        |plan| plan.instances.get().min(self.max_instances.unwrap_or(u32::MAX)),
+                    )),
                 };
                 page(
                     agent_page.title(),
@@ -3744,6 +3744,26 @@ mod tests {
     }
 
     #[test]
+    fn automatic_root_limits_respect_mac_reserve_and_unknown_linux_placement() {
+        let (_, mut mac) = measured_modal();
+        mac.draft.managed_omlx.as_mut().unwrap().instances = std::num::NonZeroU32::new(7).unwrap();
+        mac.max_instances = Some(3);
+        select_row(&mut mac, MainRow::Agents);
+        assert_eq!(
+            mac.list_page().unwrap().options[8],
+            "Children per root chat: Automatic (6) (20 total descendants)"
+        );
+
+        let (_, mut linux) = measured_modal();
+        linux.draft.gpus = Some(crate::settings::GpuDraft::All);
+        select_row(&mut linux, MainRow::Agents);
+        assert_eq!(
+            linux.list_page().unwrap().options[8],
+            "Children per root chat: Automatic (based on available slots)"
+        );
+    }
+
+    #[test]
     fn automatic_root_limits_show_the_external_inference_slots() {
         let (_, mut modal) = fixture(false);
         modal.draft.external_inference_slots = std::num::NonZeroU32::new(8);
@@ -3767,7 +3787,7 @@ mod tests {
         select_row(modal, MainRow::Agents);
         assert_eq!(
             modal.list_page().unwrap().options[8],
-            "Children per root chat: Automatic (based on measured slots)"
+            "Children per root chat: Automatic (based on available slots)"
         );
         let mut label = |pool| {
             app.update(Update::Pool(pool));

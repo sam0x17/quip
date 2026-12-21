@@ -1686,6 +1686,23 @@ newly added cards and clear per-card limits, run
 `quip settings set capacity.gpus all`. To clear a Linux reserve too, run
 `quip settings set execution.os_reserve_percent --unset`.
 
+#### When a chat's context no longer fits
+
+A busy GPU or a full queue does not change the chat's context size. If the
+managed model can no longer serve the selected size, Quip holds the turn
+before sending a smaller request. **Yes** shows the largest usable size
+and continues the same turn after saving it. **Other** opens a slider
+with the supported smaller sizes. **No** or Esc keeps the original choice
+and leaves the turn blocked. Restore capacity and use `/run-resume` to
+retry, or choose a different context in `/model` before resuming. A smaller
+window may require compaction.
+
+For Auto, Quip remembers the previous automatic window of this chat's
+local model. The first request establishes the size. Auto can grow, and
+when a new default is smaller Quip tries to keep the old window if the
+hardware still supports it. A change of model starts a new automatic
+history. Unattended runs keep the reason for the hold on the run.
+
 #### Independent model copies
 
 Before the ordinary router loads weights, managed llama.cpp can place
@@ -4993,11 +5010,9 @@ model’s measurement on the chosen devices.
 Each other model has its own capacity profile: one instance, the settings'
 context pin if any, and its own receipt, `STATE/capacity/omlx-ID.json`, which
 a probe of that model as the configured one with one instance writes. Without
-a matching receipt it gets the conservative fallback. Its chat rows, the
-ceilings `/model` offers for it and the ceiling its requests are clamped to
-are its own; a chat's stored ceiling applies to whichever model it uses,
-clamped to that model's limit. Quip tracks capacity errors separately for each
-served model. Repeated errors lower only that model's ceiling for chats,
+a matching receipt it gets the conservative fallback. Each model has its
+own available context sizes in `/model`. Quip tracks capacity errors separately
+for each served model. Repeated errors lower only that model's ceiling for chats,
 child agents and subsequent requests. A restart clears the live cap. Each
 model keeps its error history with the receipt that set its limit. When
 Quip cannot record an applied profile, it keeps the extra model's live

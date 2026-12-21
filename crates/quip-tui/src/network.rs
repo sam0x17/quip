@@ -22,6 +22,7 @@ mod outage;
 mod patches;
 mod picker;
 mod providers;
+pub(crate) mod reduction;
 mod remote;
 mod resources;
 mod shell;
@@ -197,6 +198,7 @@ pub(crate) enum Action {
     McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    ReduceContext(Box<reduction::Decision>),
     /// A capacity request the user made: `/probe`, its subcommands and the
     /// re-probe actions. A status naming an unfinished run is followed
     /// until it ends.
@@ -529,6 +531,10 @@ pub(crate) enum Update {
     McpSession {
         session_id: SessionId,
         update: McpUpdate,
+    },
+    ReducedContext {
+        request: CommandId,
+        result: Result<Box<ChatModelState>, String>,
     },
     ChatModels {
         session_id: SessionId,
@@ -2299,6 +2305,10 @@ impl Worker {
             }
             _ => {}
         }
+        if let Action::ReduceContext(decision) = action {
+            Box::pin(self.reduce_context(*decision)).await;
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -2536,6 +2546,7 @@ impl Worker {
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::ReduceContext(_)
             | Action::Capacity(_)
             | Action::CapacityCheck
             | Action::ModelJobs(_)

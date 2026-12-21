@@ -2012,6 +2012,98 @@ fn a_goal_blocked_by_a_truncated_summary_can_resume_after_restart() {
 }
 
 #[test]
+fn a_context_change_can_resume_only_the_held_goal_turn() {
+    let mut f = Fixture::new();
+    let run = f.claim();
+    let mut settings = f.store.chat_model_preferences(f.session).unwrap();
+    let model = "qwen4-standard";
+    f.store
+        .observe_chat_window(f.session, settings.revision, model, 524_288)
+        .unwrap();
+    let offer = ContextReduction {
+        model: model.into(),
+        revision: settings.revision,
+        requested: 524_288,
+        suggested: 180_224,
+    };
+    f.execute(Command::SetRunState {
+        lease: run.lease(),
+        state: RunState::Blocked,
+        reason: Some(offer.reason()),
+    });
+    f.settle(&run, true);
+    let held = f.view();
+    assert_eq!(held.record.checkpoint.status, GoalStatusKind::Blocked);
+    assert!(held.stopped_chat_turn.is_none());
+    assert!(held.reason.as_deref().unwrap().contains("/goal resume"));
+    let blocked = f.store.active_run(f.session).unwrap().unwrap();
+    assert_eq!(ContextReduction::from_run(&blocked), Some(offer));
+    assert_eq!(f.store.next_goal_wake().unwrap(), None);
+
+    // Saving the smaller size alone must not start work. The controller
+    // still needs an explicit resume of this goal revision.
+    settings.context_tokens = Some(131_072);
+    f.store
+        .set_chat_model_preferences(f.session, settings, crate::now_ms())
+        .unwrap();
+    assert_eq!(f.view(), held);
+    assert_eq!(
+        f.store.active_run(f.session).unwrap(),
+        Some(blocked.clone())
+    );
+    assert_eq!(f.store.next_goal_wake().unwrap(), None);
+    f.control(
+        GoalUserCommand::Resume {
+            target: target(&held),
+            retry_item: None,
+        },
+        true,
+    );
+    let record = f.store.get_goal(f.goal).unwrap();
+    let (resumed, turn, _) = claim(&mut f.store, &f.blobs, &record).unwrap().unwrap();
+    assert_eq!(resumed.id, blocked.id);
+    assert_eq!(resumed.epoch, blocked.epoch + 1);
+    assert!(!turn.retry_output);
+}
+
+#[test]
+fn retrying_after_capacity_returns_preserves_the_original_window() {
+    for reason in [
+        chat_models::CONTEXT_CHANGED,
+        chat_models::NO_SMALLER_WINDOW,
+        crate::engine::EngineRoutes::UNTRACKED_WINDOW,
+    ] {
+        let mut f = Fixture::new();
+        let run = f.claim();
+        let mut settings = f.store.chat_model_preferences(f.session).unwrap();
+        settings.context_tokens = Some(524_288);
+        let saved = f
+            .store
+            .set_chat_model_preferences(f.session, settings, crate::now_ms())
+            .unwrap();
+        f.execute(Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Blocked,
+            reason: Some(reason.into()),
+        });
+        f.settle(&run, true);
+        let held = f.view();
+        assert_eq!(held.record.checkpoint.status, GoalStatusKind::Blocked);
+        assert_eq!(f.store.next_goal_wake().unwrap(), None);
+        assert!(!retryable_failure(&format!("{reason} extra")));
+        f.control(
+            GoalUserCommand::Resume {
+                target: target(&held),
+                retry_item: None,
+            },
+            true,
+        );
+        assert_eq!(f.claim().id, run.id);
+        assert_eq!(f.store.chat_model_preferences(f.session).unwrap(), saved);
+    }
+}
+
+#[test]
 fn a_similar_error_cannot_release_a_goal_dependency() {
     let mut fixture = Fixture::new();
     let run = fixture.claim();

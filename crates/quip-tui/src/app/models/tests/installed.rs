@@ -247,6 +247,62 @@ fn refreshing_an_untouched_context_keeps_the_saved_value_between_ticks() {
 }
 
 #[test]
+fn a_held_automatic_window_accepts_only_explicit_context_edits_in_the_picker() {
+    use KeyCode::{End, Enter, Esc, Home, Left, Right, Up};
+    for (held, keys, expected) in [
+        (
+            true,
+            vec![End, Home, Enter],
+            Some(ChatModelChange::Context(None)),
+        ),
+        (
+            true,
+            vec![End, Left, Right, Enter],
+            Some(ChatModelChange::Context(None)),
+        ),
+        (true, vec![End, Enter], None),
+        (true, vec![End, Home, Esc, Esc], None),
+        (
+            true,
+            vec![Up, Enter],
+            Some(ChatModelChange::Thinking(ReasoningLevel::Low)),
+        ),
+        (false, vec![End, Home, Enter], None),
+    ] {
+        let (mut app, mut state) = fixture();
+        state.context_limit = 262_144;
+        state.context_choices = vec![131_072, 262_144];
+        state.models[0].context_tokens = state.context_limit;
+        state.models[0].context.as_mut().unwrap().choices = state.context_choices.clone();
+        chat_model_update(&mut app, &state, None);
+        if held {
+            let mut run = running(&app);
+            run.state = quip_types::RunState::Blocked;
+            run.reason = Some(
+                quip_types::ContextReduction {
+                    model: state.display.model.clone(),
+                    requested: 524_288,
+                    suggested: 262_144,
+                    revision: state.preferences.revision,
+                }
+                .reason(),
+            );
+            app.update(Update::Run(Some(run)));
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/model", &tx);
+        choose_model(&mut app, &tx, "qwen4-abliterated");
+        for code in keys {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        if let Some(expected) = expected {
+            assert_eq!(sent_change(&mut rx), expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn context_above_auto_selects_the_exact_fit_and_restores_auto() {
     let (mut app, mut state) = fixture();
     refresh_context(&mut app, &mut state, 657_152);

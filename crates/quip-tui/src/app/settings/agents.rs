@@ -24,7 +24,7 @@ fn root_limits(settings: AgentSettings, sequences: Option<u32>) -> String {
     let children = match (settings.root_fan_out, sequences) {
         (Some(limit), _) => limit.to_string(),
         (None, None) if settings.root_children(1) != settings.root_children(u32::MAX) => {
-            "Automatic (based on measured slots)".into()
+            "Automatic (based on available slots)".into()
         }
         (None, _) => format!(
             "Automatic ({})",

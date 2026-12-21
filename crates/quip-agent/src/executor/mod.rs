@@ -381,6 +381,13 @@ pub trait InferenceGate: Send + Sync {
         None
     }
 
+    /// A successful token count reported a window smaller than the one
+    /// assigned. Managed engines publish it and request fresh routing so
+    /// the chat can decide before any compaction at the smaller size.
+    fn report_backend_limit(&self, _tokens: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Recheck host conditions after waiting for an inference slot.
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
@@ -1871,6 +1878,19 @@ impl Executor {
                             counted_full_context = full_context
                                 && count.exactness
                                     == quip_models::TokenCountExactness::BackendTextAndTools;
+                            if let Some(limit) = count.backend_max_model_len
+                                && limit < policy.context_window
+                                && let Some(gate) = gate
+                            {
+                                match gate.report_backend_limit(limit) {
+                                    Ok(true) => continue 'request,
+                                    Ok(false) => {}
+                                    Err(reason) => {
+                                        drop(permit);
+                                        return self.block(lease, reason).await;
+                                    }
+                                }
+                            }
                             // A smaller real window keeps the overrides.
                             policy = match policy.with_ceiling(count.backend_max_model_len) {
                                 Ok(policy)

@@ -868,6 +868,7 @@ fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
             OUTPUT_LIMIT => return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into(),
             LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT => return "The model ran out of space while summarizing. Use /goal resume to retry compaction.".into(),
             EMPTY_ANSWER => return "The model returned no answer or tool calls after retries. Use /goal resume to try again.".into(),
+            reason if context_failure(reason) => return format!("{reason} Use /goal resume to retry."),
             _ => {}
         }
     }
@@ -924,6 +925,7 @@ fn blocked_on(goal: &Goal) -> Option<String> {
                 Some("summary cut off · /goal resume".into())
             }
             EMPTY_ANSWER => Some("empty reply · /goal resume".into()),
+            reason if context_failure(reason) => Some("context window · /goal resume".into()),
             _ => None,
         },
         _ => None,
@@ -975,8 +977,19 @@ fn answer_cutoff(reason: &str) -> bool {
     matches!(reason, OUTPUT_LIMIT | EMPTY_ANSWER)
 }
 
+fn context_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        chat_models::CONTEXT_CHANGED
+            | chat_models::NO_SMALLER_WINDOW
+            | crate::engine::EngineRoutes::UNTRACKED_WINDOW
+    ) || ContextReduction::parse(reason).is_some()
+}
+
 fn retryable_failure(reason: &str) -> bool {
-    answer_cutoff(reason) || matches!(reason, LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT)
+    answer_cutoff(reason)
+        || matches!(reason, LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT)
+        || context_failure(reason)
 }
 
 fn retry_reason(run: &Run, expected: RunState) -> Option<&str> {
@@ -1049,7 +1062,7 @@ fn claim_turn(
             if setup.is_some() && trigger.is_some() {
                 return Err(StoreError::Conflict("the goal already has input".into()));
             }
-            // A summary retry keeps the normal answer budget and steering.
+            // Summary and context retries keep the normal answer budget and steering.
             let mut retry_output = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
                 retry_output = retry_reason(&run, RunState::Blocked).is_some_and(answer_cutoff);

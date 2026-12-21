@@ -651,6 +651,23 @@ impl InferenceGate for HealthGate {
         })
     }
 
+    fn report_backend_limit(&self, tokens: u64) -> std::result::Result<bool, String> {
+        let _runs = self.activity.runs.lock().expect("engine activity mutex");
+        if self.activity.revoked.is_cancelled() {
+            return Ok(true);
+        }
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|health| health.limit_backend(tokens))
+        {
+            return Ok(true);
+        }
+        // An untracked temporary worker cannot lower the ordinary
+        // generation's capacity or safely retry the same assignment.
+        Err(EngineRoutes::UNTRACKED_WINDOW.into())
+    }
+
     fn capacity_error(&self, prompt_tokens: u64, error: &ModelError) {
         let kind = match error.kind {
             ErrorKind::ContextOverflow => CapacityErrorKind::ContextOverflow,
@@ -1072,10 +1089,11 @@ impl EngineRoutes {
         {
             return next.of(model).1.clone();
         }
-        current
-            .of(model)
-            .1
-            .with_health_cap(self.health_cap(&current, model))
+        let health = self.model_health(&current, model);
+        current.of(model).1.with_engine_limits(
+            health.and_then(|monitor| monitor.cap()),
+            health.and_then(|monitor| monitor.backend_limit()),
+        )
     }
 
     /// Note that a turn's saved default model is `model`. One that is not
@@ -1423,6 +1441,10 @@ impl EngineRoutes {
             .as_ref()
             .filter(|current| current.profile != Profile::Draining)?;
         let mut load = current.inference.child_load(model)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if current.profile == Profile::Copies {
+            load.current_copy_window_tokens = Some(current.capacity.capacity.limit);
+        }
         // Requests blocked by a pending GPU/profile change have no slot yet.
         load.waiting += self.removals.waiting(model);
         Some(load)
@@ -1555,6 +1577,10 @@ impl Drop for RunAdmission {
 }
 
 impl EngineRoutes {
+    pub(crate) const UNTRACKED_WINDOW: &str = "This worker cannot provide the requested window. Check /model or restore capacity before resuming.";
+
+    pub(crate) const FULL_WINDOW_UNAVAILABLE: &str = "The 1M window is unavailable. Run quip probe --full-context or select a smaller context in /model.";
+
     /// Route a request to the current generation. `requested` is the chat's
     /// stored context ceiling; the route carries it clamped to the limit the
     /// generation resolved for `model`, or that limit itself for a chat on
@@ -1792,9 +1818,7 @@ impl EngineRoutes {
             if !self.is_available() {
                 return None.into();
             }
-            return Routing::Blocked(
-                "The 1M window is unavailable. Run quip probe --full-context or select a smaller context in /model.".into(),
-            );
+            return Routing::Blocked(Self::FULL_WINDOW_UNAVAILABLE.into());
         }
         #[cfg(test)]
         if let Some(workers) = self.worker_source(model) {

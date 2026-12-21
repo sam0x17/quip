@@ -58,6 +58,7 @@ pub(super) mod allocation;
 mod effort;
 pub(super) mod install;
 mod inventory;
+mod reduction;
 mod removal;
 
 const VISIBLE_ITEMS: usize = 10;
@@ -74,6 +75,7 @@ pub(super) struct FooterModel<'a> {
 #[derive(Default)]
 pub(super) struct Controls {
     state: Option<Box<ChatModelState>>,
+    reduction: reduction::Review,
     pub(super) modal: Option<Modal>,
     requested: Option<Requests>,
     /// A confirmed panel edit retains exactly the revision the user saw
@@ -270,6 +272,9 @@ struct Panel {
     /// its own choices, so a draft for another model is ignored.
     /// An inner None explicitly resets the choice to automatic.
     context: Option<(String, Option<u64>)>,
+    /// A held automatic chat can require confirmation even though its
+    /// public preference still says Auto. Recheck on each edit.
+    held_auto: bool,
     /// An untouched row follows the saved chat choice. Some(None) clears
     /// the override so this chat follows the global default.
     side_agents: Option<Option<bool>>,
@@ -465,7 +470,10 @@ impl Item {
 impl Controls {
     /// Whether the panel or one of its model management dialogs shows.
     pub(super) fn shown(&self) -> bool {
-        self.modal.is_some() || self.installs.screen.is_some() || self.removal.is_some()
+        self.modal.is_some()
+            || self.installs.screen.is_some()
+            || self.removal.is_some()
+            || self.reduction.prompt.is_some()
     }
 
     pub(super) fn profile(&self) -> Option<&DisplayProfile> {
@@ -1379,6 +1387,15 @@ impl App {
             return;
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
+        if let Mode::Panel(panel) = &mut modal.mode {
+            panel.held_auto = state.preferences.context_tokens.is_none()
+                && self
+                    .run
+                    .as_ref()
+                    .filter(|run| run.session_id == state.session_id)
+                    .and_then(quip_types::ContextReduction::from_run)
+                    .is_some_and(|offer| offer.model == state.display.model);
+        }
         let panel = matches!(modal.mode, Mode::Panel(_));
         match modal.key(
             key,
@@ -1493,6 +1510,7 @@ impl Panel {
             effort: state.display.thinking.clone(),
             effort_changed: false,
             context: None,
+            held_auto: false,
             side_agents: None,
         }
     }
@@ -1722,7 +1740,13 @@ impl Panel {
             } else {
                 state.preferences.context_tokens
             };
-            if requested != stored {
+            // An explicit Home or return to Auto can accept the new
+            // default after the user dismissed the reduction question.
+            let accept_auto = (self.held_auto || view.current > view.default)
+                && !switching
+                && model.local.is_some()
+                && requested.is_none();
+            if requested != stored || accept_auto {
                 changes.push(ChatModelChange::Context(requested));
             }
         }
@@ -1830,10 +1854,10 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
     let last = *choices.last()?;
     let default = own.map_or(last, |context| context.default);
     let current = match state.preferences.context_tokens {
-        None => default,
-        Some(_) if model.is_some_and(|model| model.id == state.display.model) => {
+        _ if model.is_some_and(|model| model.id == state.display.model) => {
             state.display.context_tokens
         }
+        None => default,
         // A saved ceiling can fall between ticks after a change in
         // capacity. Preserve the exact request up to the ordinary maximum.
         Some(FULL_CONTEXT_TOKENS) => FULL_CONTEXT_TOKENS.min(last),
@@ -2981,6 +3005,15 @@ fn context_slider(view: &ContextView, tokens: u64, width: usize) -> Vec<Span<'st
         ticks.insert(at, tokens);
         at
     });
+    slider(&ticks, chosen, width, |tokens| view.label(tokens))
+}
+
+fn slider(
+    ticks: &[u64],
+    chosen: usize,
+    width: usize,
+    label: impl Fn(u64) -> String,
+) -> Vec<Span<'static>> {
     let muted = role("muted");
     let selected = role("accent").add_modifier(Modifier::BOLD);
     let last = ticks.len().saturating_sub(1);
@@ -2989,7 +3022,7 @@ fn context_slider(view: &ContextView, tokens: u64, width: usize) -> Vec<Span<'st
         .enumerate()
         .map(|(index, tokens)| {
             let mark = if index == chosen { "●" } else { "" };
-            format!("{mark}{}", view.label(*tokens))
+            format!("{mark}{}", label(*tokens))
         })
         .collect();
     let fits = |start: usize, end: usize| {

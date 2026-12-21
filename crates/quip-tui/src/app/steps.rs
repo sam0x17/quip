@@ -21,6 +21,7 @@ impl App {
         let entered = self.opening_enter(&update);
         self.observe_close(&update);
         self.update(update);
+        self.resume_reduction(actions);
         if entered.is_some_and(|text| self.editor.text() == text && self.editor.queued.is_none()) {
             self.submit_early(actions);
         }
@@ -84,9 +85,11 @@ impl App {
             let notice = self.terminal_notice();
             self.view.notice_start = None;
             self.view.removal_start = None;
+            self.view.reduction_start = None;
             let result = draw(self, frames, dirty);
             let visible = result.is_ok() && !self.terminal_unfocused;
             self.removal_visible(visible && self.view.removal_start.is_some());
+            self.reduction_visible(visible && self.view.reduction_start.is_some());
             if let Some(notice) = notice {
                 notice.set(visible && self.view.notice_start.is_some());
             }

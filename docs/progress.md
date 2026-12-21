@@ -4,6 +4,15 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Quip's default instructions ask it to clean up its temporary Git worktrees
+as soon as they are unused. This applies to new and resumed chats without
+changing saved history or replacing a custom system prompt.
+
+A managed chat that loses its previous context size asks before continuing
+with a smaller window. The terminal offers the largest usable size and a
+slider for alternatives. Declining keeps the previous choice. The check
+also covers an automatic window recorded on an earlier request.
+
 On a cold llama.cpp start, compatible chats can load independent copies
 on disjoint groups of GPUs. A fixture with five concurrent 256K requests
 checks that four workers accept one each and the oldest waiter gets the
