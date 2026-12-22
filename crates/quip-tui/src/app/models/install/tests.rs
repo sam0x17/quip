@@ -426,8 +426,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     }
     assert!(
         flat(&text).contains(
-            "Set as default opens /settings. Saving there changes the default for every agent \
-             from its next turn."
+            "Set as default opens /settings. Select this model and save. Once the engine lists \
+             it, chats without their own model use it on the next turn."
         ),
         "{text}"
     );
@@ -447,9 +447,8 @@ fn the_progress_screen_follows_the_job_to_its_result() {
     assert!(app.models.modal.is_some());
 }
 
-/// Set as default opens `/settings` on the Model row with the model
-/// selected; its save makes the model every agent's default, from the next
-/// turn on a Mac and with a service restart on Linux.
+/// Set as default opens `/settings` with the new model selected. The user
+/// must still save the change.
 #[tokio::test]
 async fn set_as_default_opens_settings_on_the_model() {
     let (mut app, actions, _messages, id) = installing(ModelJobPhase::Downloading);
@@ -468,6 +467,11 @@ async fn set_as_default_opens_settings_on_the_model() {
     let modal = app.settings.as_mut().expect("/settings opens");
     let (rows, _) = modal.rows(100, 40, Default::default(), Default::default());
     let text: Vec<_> = rows.iter().map(ToString::to_string).collect();
+    assert!(
+        text.iter()
+            .any(|row| row.trim() == "Default model for chats without a selection"),
+        "{text:#?}"
+    );
     let selected: Vec<_> = text.iter().filter(|row| row.contains('▸')).collect();
     assert_eq!(selected.len(), 1, "{text:#?}");
     assert!(

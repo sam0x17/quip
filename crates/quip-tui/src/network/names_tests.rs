@@ -175,11 +175,16 @@ fn get_named(id: SessionId, reply: Reply) -> Step {
 
 /// Expect the first page of `parent`'s children, answered by `reply`.
 fn list_children(parent: SessionId, reply: Reply) -> Step {
+    list_children_after(parent, None, reply)
+}
+
+fn list_children_after(parent: SessionId, cursor: Option<SessionId>, reply: Reply) -> Step {
     step(move |action| {
         assert!(
             matches!(
                 action,
-                ClientAction::ListAgents { parent_id, after: None, limit: 256 } if *parent_id == parent
+                ClientAction::ListAgents { parent_id, after, limit: 256 }
+                    if *parent_id == parent && *after == cursor
             ),
             "{action:?}"
         );
@@ -235,9 +240,14 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
             list_children(
                 family.chat.id,
                 Ok(ServerResult::Agents(vec![
-                    record(family.helper, family.chat.id),
                     record(family.grandchild, family.chat.id),
+                    record(family.helper, family.chat.id),
                 ])),
+            ),
+            list_children_after(
+                family.chat.id,
+                Some(family.helper),
+                Ok(ServerResult::Agents(vec![])),
             ),
             get_named(family.grandchild, Ok(ServerResult::Session(grandchild))),
             active_run(None),
@@ -347,6 +357,97 @@ async fn an_automatic_name_is_looked_up_once_for_the_launch_and_wait() {
 }
 
 #[tokio::test]
+async fn the_latest_child_wait_gets_a_lookup_even_after_64_other_children() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let older: Vec<_> = (0..256).map(|_| SessionId::new()).collect();
+        let family = family();
+        let parent = family.chat.id;
+        let wait = |id: SessionId| {
+            node(
+                &family.branch,
+                NodePayload::Message(Message {
+                    content: vec![ContentBlock::ToolCall {
+                        call_id: "wait".into(),
+                        name: "agent_wait".into(),
+                        arguments: json!({"kind": "child", "agent_id": id}),
+                        item: None,
+                    }],
+                    ..Message::text(Role::Assistant, "")
+                }),
+            )
+        };
+        let mut nodes: Vec<_> = older
+            .iter()
+            .map(|&id| node(&family.branch, mail(id)))
+            .collect();
+        nodes.push(wait(family.helper));
+        let children = older.iter().map(|&id| record(id, parent)).collect();
+        let mut steps = vec![
+            list_children(parent, Ok(ServerResult::Agents(children))),
+            list_children_after(
+                parent,
+                Some(older[255]),
+                Ok(ServerResult::Agents(vec![record(
+                    family.grandchild,
+                    parent,
+                )])),
+            ),
+            // A byte-limited page can end before the latest child.
+            list_children_after(
+                parent,
+                Some(family.grandchild),
+                Ok(ServerResult::Agents(vec![record(family.helper, parent)])),
+            ),
+        ];
+        // Only the last lookup changes. The other children keep daemon order.
+        for id in older[192..255].iter().copied().chain([family.helper]) {
+            let child = Session {
+                id,
+                parent_id: Some(parent),
+                name: "Helper".into(),
+                ..family.chat.clone()
+            };
+            steps.push(get_named(id, Ok(ServerResult::Session(child))));
+        }
+        // Loading older history needs more names. The lookup may fail.
+        steps.push(list_children(parent, refused(ErrorCode::Busy)));
+        // A later wait for another chat's child must never read its session.
+        let stranger = record(family.stranger, family.main.id);
+        steps.push(list_children(
+            parent,
+            Ok(ServerResult::Agents(vec![stranger])),
+        ));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+
+        let (mut worker, _rx) = attached_worker(paths, &family.chat, &family.branch);
+        // Open on the last 64 senders and the wait, then page back.
+        let names = worker.names_for(&family.chat, &nodes[192..]).await;
+        assert_eq!(names.len(), 64);
+        assert_eq!(
+            names.get(&family.helper).map(String::as_str),
+            Some("Helper")
+        );
+        assert_eq!(worker.agent_names.known(older[255]), None);
+        assert_eq!(worker.names_for(&family.chat, &nodes).await, names);
+        let names = worker
+            .names_for(&family.chat, &[wait(family.stranger)])
+            .await;
+        assert!(names.is_empty());
+        assert_eq!(worker.agent_names.known(family.stranger), Some(None));
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -386,6 +487,11 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
                     family.grandchild,
                     family.chat.id,
                 )])),
+            ),
+            list_children_after(
+                family.chat.id,
+                Some(family.grandchild),
+                Ok(ServerResult::Agents(vec![])),
             ),
             get_named(family.grandchild, refused(ErrorCode::NotFound)),
             active_run(None),

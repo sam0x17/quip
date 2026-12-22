@@ -62,7 +62,8 @@ impl Source for SettingsSource {
     }
 
     fn model_catalog(&self, paths: &RuntimePaths) -> Option<quip_tui::settings::ModelCatalog> {
-        crate::model_cli::inventory(&paths.config, &crate::model_cli::Host::current()).catalog()
+        let host = crate::model_cli::Host::current();
+        host.inventory_for(paths).catalog()
     }
 
     fn instances_only(&self, paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
@@ -217,7 +218,7 @@ impl Source for SettingsSource {
         let host = crate::model_cli::Host {
             platform: crate::model_cli::Platform::current(),
             legacy: None,
-            default_config: None,
+            defaults: None,
         };
         let inventory = crate::model_cli::inventory(&paths.config, &host);
         let models = MODEL_CATALOG
@@ -531,6 +532,10 @@ struct EditSession {
 }
 
 impl Session for EditSession {
+    fn model_setup_command(&self, model: &str) -> Option<String> {
+        crate::model_cli::Host::current().setup_command(&self.paths, model)
+    }
+
     fn gpus(&self) -> Option<quip_tui::settings::GpuFuture> {
         gpus::inventory(self.paths.clone(), self.baseline().1)
     }
@@ -2008,7 +2013,7 @@ mod tests {
             ("ui.terminal.image_width_cells", "60", "120"),
             ("ui.skill_commands", "true", "false"),
             ("steering_mode", "all", "one-at-a-time"),
-            ("follow_up_mode", "one-at-a-time", "all"),
+            ("follow_up_mode", "all", "one-at-a-time"),
             ("ui.copy_on_select", "true", "false"),
         ];
         for (path, default, value) in rows {
@@ -2025,7 +2030,7 @@ mod tests {
         assert_eq!(saved.draft.system_prompt, "Keep the prompt");
         let preferences = saved.preferences;
         assert_eq!(preferences.queue.steering, QueueMode::OneAtATime);
-        assert_eq!(preferences.queue.follow_up, QueueMode::All);
+        assert_eq!(preferences.queue.follow_up, QueueMode::OneAtATime);
         assert!(!preferences.ui.copy_on_select);
         assert!(!preferences.ui.skill_commands);
         assert!(!preferences.ui.terminal.show_images);
@@ -2297,7 +2302,7 @@ mod tests {
         settings.ui.quiet_startup = QuietStartup::Header;
         settings.ui.editor_padding_x = 2;
         settings.ui.autocomplete_max_visible = 3;
-        settings.steering_mode = quip_types::QueueMode::All;
+        settings.follow_up_mode = quip_types::QueueMode::OneAtATime;
         settings.images.block_images = true;
         settings.context.auto_compaction = false;
         settings

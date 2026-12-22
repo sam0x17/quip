@@ -1,3 +1,5 @@
+mod interrupted;
+mod launcher;
 use super::*;
 use crate::binding::InstallationName;
 use std::{
@@ -114,6 +116,7 @@ impl Fixture {
             .replacement_contents(layout, &executable, &self.manifest().current)
             .unwrap();
         PendingUpdate {
+            boot: None,
             version: 1,
             before: self.manifest(),
             candidate: Registration {
@@ -148,6 +151,8 @@ pub(in crate::service) struct FakeState {
     save_during_recovery: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pub(in crate::service) fail_candidate: bool,
     fail_predecessor: bool,
+    stalled_activation: bool,
+    retry_failed_candidate: bool,
     abort_receipt_error: bool,
     commit_attempted: bool,
     fail_reload: bool,
@@ -286,6 +291,21 @@ impl CommandRunner for FakeDaemon {
             }
             match name {
                 "show" => {
+                    if state.retry_failed_candidate && state.retry_delay {
+                        let owner = required(&self.layout)?;
+                        if owner.pending.as_deref() == Some("start_failed") {
+                            assert!(state.enabled && owner.current.inhibited);
+                            let paths =
+                                RuntimePaths::new(&identity.state, &identity.config).unwrap();
+                            assert!(crate::StateGuard::acquire(&paths).is_err());
+                            assert!(!verify_managed_start(
+                                &paths,
+                                &identity.service_id,
+                                &owner.current.executable
+                            )?);
+                            state.retry_delay = false;
+                        }
+                    }
                     let loaded = state.loaded.is_some();
                     let recovery = command
                         .arguments
@@ -308,7 +328,9 @@ impl CommandRunner for FakeDaemon {
                     } else {
                         None
                     };
-                    let pid = if fault == Some(PollFault::Pid) {
+                    let pid = if fault == Some(PollFault::Pid)
+                        || (state.stalled_activation && state.failed_process_polls > 0)
+                    {
                         9002
                     } else {
                         state.daemon.as_ref().map_or(0, |d| d.identity.pid)
@@ -452,6 +474,9 @@ impl CommandRunner for FakeDaemon {
                         || (state.fail_predecessor && bytes == BEFORE);
                     state.actions.push(Action::Start(bytes));
                     if fail {
+                        if systemd && state.retry_failed_candidate {
+                            state.retry_delay = true;
+                        }
                         state.loaded = Some(executable);
                         state.failed_process_polls = 3;
                         output.code = Some(1);
@@ -567,6 +592,7 @@ impl LifecycleControl for FakeDaemon {
             assert_eq!(
                 state.enabled,
                 self.layout.identity.platform == ServicePlatform::Systemd
+                    && ownership::read_update(&self.layout).unwrap().is_some()
             );
             assert!(!state.busy);
             state.actions.push(Action::Commit(ticket.clone()));

@@ -85,10 +85,13 @@ impl App {
             let notice = self.terminal_notice();
             self.view.notice_start = None;
             self.view.removal_start = None;
+            self.view.restart_start = None;
             self.view.reduction_start = None;
             let result = draw(self, frames, dirty);
             let visible = result.is_ok() && !self.terminal_unfocused;
             self.removal_visible(visible && self.view.removal_start.is_some());
+            self.restart
+                .visible(visible && self.view.restart_start.is_some());
             self.reduction_visible(visible && self.view.reduction_start.is_some());
             if let Some(notice) = notice {
                 notice.set(visible && self.view.notice_start.is_some());

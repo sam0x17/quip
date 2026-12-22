@@ -166,7 +166,7 @@ pub(super) fn create_root<'a, T>(
     // Clearing here also handles a crash after reserving but before
     // publishing. Any rollback keeps the reservation in force.
     release(tx, id)?;
-    commands::apply_request(tx, path, &create, now, None, None)?;
+    commands::apply_request(tx, path, &create, now, Default::default(), None)?;
     Ok(InitialSettings {
         id,
         tools,

@@ -1,6 +1,7 @@
 //! Exercise the session wire with a local scripted model. Keep the provider
 //! blocked at explicit barriers so cancellation and queueing are reproducible.
 use super::*;
+use quip_runtime::{RetryPolicy, Settings, SettingsBaseline, SettingsStore};
 use quip_test_support::rpc_fixture;
 
 async fn through(host: &mut Host, records: &mut Vec<Value>, last: impl Fn(&Value) -> bool) {
@@ -18,9 +19,61 @@ fn response(id: &str) -> impl Fn(&Value) -> bool + '_ {
     move |record| record["type"] == "response" && record["id"] == id
 }
 
+fn separate_follow_ups(fixture: &Fixture) -> SettingsBaseline {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let saved = Settings {
+        follow_up_mode: QueueMode::OneAtATime,
+        ..Settings::default()
+    };
+    let snapshot = store.initialize(saved).unwrap();
+    let effective = snapshot.settings.clone();
+    SettingsBaseline::new(store, Some(snapshot), effective)
+}
+
+#[tokio::test]
+async fn a_read_only_host_acknowledges_only_the_active_queue_modes() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let settings = separate_follow_ups(&fixture);
+    let (daemon, mut client) = fixture
+        .start_configured(&endpoint, None, RetryPolicy::DISABLED, Some(settings))
+        .await;
+    let session = fixture.session(&mut client, "read-only").await;
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, _) = fixture.rpc(options, 1024 * 1024).await;
+    for (command, current, other) in [
+        ("set_follow_up_mode", "one-at-a-time", "all"),
+        ("set_steering_mode", "all", "one-at-a-time"),
+    ] {
+        let change = host
+            .call(json!({"id": "change", "type": command, "mode": other}))
+            .await;
+        failure(&change, "unsupported");
+        let same = host
+            .call(json!({"id": "same", "type": command, "mode": current}))
+            .await;
+        assert_eq!(same["success"], true, "{same}");
+        assert!(same.get("data").is_none());
+    }
+    let state = host.call(json!({"id": "state", "type": "get_state"})).await;
+    assert_eq!(data(&state)["followUpMode"], "one-at-a-time");
+    assert_eq!(data(&state)["steeringMode"], "all");
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    daemon.stop().await;
+}
+
 async fn run(fixture: &Fixture, name: &str) -> Vec<Value> {
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    // The reference capture gives the steering message and the follow-up
+    // separate replies. Select that policy explicitly for the comparison.
+    let settings = (name == "steer-followup").then(|| separate_follow_ups(fixture));
+    let (daemon, mut client) = fixture
+        .start_configured(&endpoint, None, RetryPolicy::DISABLED, settings)
+        .await;
     let session = fixture.session(&mut client, "wire").await;
     fs::write(fixture.cwd.join("sample.txt"), "fixture text\n").unwrap();
     let options = fixture.options(

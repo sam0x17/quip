@@ -1499,7 +1499,8 @@ fn an_available_row_shows_its_command_without_effort_or_context() {
         flat(&text).contains(
             "Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter \
              finishes the install through the Quip service, continuing from the files already \
-             here. Then choose it in /settings on the Model row to switch every chat to it."
+             here. Once listed, choose it in /model for this chat or in /settings to change the \
+             default. Chats with their own model keep it."
         ),
         "{text}"
     );
@@ -1553,10 +1554,9 @@ fn an_available_row_shows_its_command_without_effort_or_context() {
 }
 
 /// What a curated row says and what Enter copies follow the engine the
-/// settings choose: on Linux the terminal downloads and `/settings`
-/// switches, on a Mac the terminal downloads and `/settings` makes an
-/// installed model the default from the next turn, without an engine setup
-/// does both, and unreadable settings point at `quip doctor`.
+/// settings choose. Managed engines pick up the default on the next turn,
+/// older services can require a restart, and without an engine setup does
+/// both jobs. Unreadable settings point at `quip doctor`.
 #[test]
 fn each_engine_names_its_own_way_to_a_model() {
     use CatalogModelState as State;
@@ -1574,6 +1574,16 @@ fn each_engine_names_its_own_way_to_a_model() {
         failed: None,
     };
     let download = Some("quip model download qwen4-standard");
+    let mut legacy = row(State::NotDownloaded, ModelSwitch::Settings);
+    legacy.installs = true;
+    let hint = legacy.install_detail("Enter");
+    assert!(
+        hint.ends_with(
+            "Then choose it in /settings on the Model row. Saving restarts the Quip service."
+        ),
+        "{hint}"
+    );
+    assert!(!hint.contains("/model"), "{hint}");
     let setup = Some("quip setup --linux-candidate --model qwen4-standard");
     let unreadable = || ModelSwitch::UnreadableSettings {
         reason: "settings.toml is invalid".into(),
@@ -1607,8 +1617,7 @@ fn each_engine_names_its_own_way_to_a_model() {
             State::Installed,
             ModelSwitch::Settings,
             None,
-            "Standard is downloaded. Choose it in /settings on the Model row to switch every chat \
-             to it.",
+            "Standard is downloaded. Choose it in /settings on the Model row to make it the default.",
         ),
         (
             State::NotDownloaded,
@@ -1629,8 +1638,9 @@ fn each_engine_names_its_own_way_to_a_model() {
             State::Installed,
             ModelSwitch::SettingsNextTurn,
             None,
-            "Standard is downloaded. Choose it in /settings on the Model row to make it the \
-             default for every chat from its next turn, with no restart.",
+            "Standard is downloaded. Choose it in /settings on the Model row to change the \
+             default. Once the engine lists it, chats without their own model use it on the \
+             next turn.",
         ),
         (
             State::EarlierInstall,
@@ -1997,7 +2007,8 @@ fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
     assert!(
         shown.contains(
             "Qwen4 35B A3B Standard (8-bit) is downloaded. Choose it in /settings on the Model \
-             row to make it the default for every chat from its next turn, with no restart."
+             row to change the default. Once the engine lists it, chats without their own model \
+             use it on the next turn."
         ),
         "{shown}"
     );

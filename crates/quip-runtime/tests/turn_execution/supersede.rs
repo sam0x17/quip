@@ -1,9 +1,124 @@
-//! A new user turn that starts in place of the chat's paused one, as a turn
-//! starts after an abort, once the client has taken the input queued for it.
+//! A new user turn that replaces a stopped one. A pause lets the client take
+//! queued input back for editing. After a block, undelivered input goes to
+//! the model ahead of the new message.
 use super::*;
 
 fn text_of(request: &Value) -> String {
     serde_json::to_string(&request["messages"]).unwrap()
+}
+
+/// The stopped turn can still occupy its executor slot. Retry the same
+/// command until the daemon releases that slot.
+async fn replace_turn(client: &mut Client, replace: &CommandRequest) -> CommandOutcome {
+    bounded(async {
+        loop {
+            match client
+                .request(ClientAction::StartTurn(Box::new(replace.clone())))
+                .await
+            {
+                Ok(response) => break command(response),
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy
+                        && error.message.contains("retry the same command ID") => {}
+                Err(error) => panic!("the replacing turn was refused: {error}"),
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+async fn queued(client: &mut Client, session: &Session) -> Vec<QueuedInputPreview> {
+    let ServerResult::QueuedInputs(inputs) = ask(
+        client,
+        ClientAction::GetQueuedInputs {
+            session_id: session.id,
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the queue");
+    };
+    inputs
+}
+
+#[tokio::test]
+async fn replacing_a_blocked_turn_delivers_its_follow_up_before_the_new_message_once() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let original = "Review the migration plan.";
+    let follow_up = "Check the rollback steps too.";
+    let fresh = "Start with the database changes.";
+    let run = settings::turn(&mut client, &session, original).await;
+    let (mut first, _) = request(&listener).await;
+    queue_modes::queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::FollowUp,
+        follow_up,
+    )
+    .await;
+    // With retries disabled the failed request blocks the turn before its
+    // follow-up can be delivered at a normal turn boundary.
+    goals::unavailable(&mut first).await;
+    let blocked = finished_run(&mut client, run.id).await;
+    assert_eq!(blocked.state, RunState::Blocked, "{:?}", blocked.reason);
+    let pending = queued(&mut client, &session).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].preview, follow_up);
+
+    let replace = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: environment::context_revision(&mut client, &session).await,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, fresh),
+        from_queue: None,
+        supersede: Some(blocked.lease()),
+    });
+    let accepted = replace_turn(&mut client, &replace).await;
+    let replacing = receipt_run(&accepted);
+    assert_ne!(replacing.id, run.id);
+    assert_eq!(
+        get_run(&mut client, run.id).await.state,
+        RunState::Cancelled
+    );
+    let (mut second, body) = request(&listener).await;
+    let users: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .collect();
+    assert_eq!(users.len(), 3, "{users:?}");
+    let text = text_of(&body);
+    for (user, expected) in users.iter().zip([original, follow_up, fresh]) {
+        assert!(user["content"].to_string().contains(expected), "{user}");
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+    }
+    assert!(queued(&mut client, &session).await.is_empty());
+    reply(&mut second, &settings::stop()).await;
+    let completed = finished_run(&mut client, replacing.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    assert_eq!(replace_turn(&mut client, &replace).await, accepted);
+    assert!(queued(&mut client, &session).await.is_empty());
+    assert!(
+        request_within(&listener, Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+    drop(client);
+    daemon.stop().await;
 }
 
 /// The terminal's Escape and Enter over the wire: pause, take the queued
@@ -175,23 +290,7 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
         *expected_revision = revision;
     }
 
-    // The same command is retried until the executor is gone.
-    let accepted = bounded(async {
-        loop {
-            match client
-                .request(ClientAction::StartTurn(Box::new(replace.clone())))
-                .await
-            {
-                Ok(response) => break command(response),
-                Err(RuntimeError::Remote(error))
-                    if error.code == ErrorCode::Busy
-                        && error.message.contains("retry the same command ID") => {}
-                Err(error) => panic!("the replacing turn was refused: {error}"),
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let accepted = replace_turn(&mut client, &replace).await;
     let replacing = receipt_run(&accepted);
     assert_ne!(replacing.id, run.id);
     let ended = get_run(&mut client, run.id).await;
@@ -207,18 +306,7 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
         "{:?}",
         completed.reason
     );
-    let ServerResult::QueuedInputs(queued) = ask(
-        &mut client,
-        ClientAction::GetQueuedInputs {
-            session_id: session.id,
-            branch_id: session.active_branch,
-        },
-    )
-    .await
-    else {
-        panic!("expected the queue");
-    };
-    assert!(queued.is_empty());
+    assert!(queued(&mut client, &session).await.is_empty());
 
     let nodes = history(&mut client, session.active_branch).await;
     assert!(

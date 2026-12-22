@@ -1,6 +1,6 @@
 //! Queued steering and follow-ups reach the run as the queue modes sampled
-//! at each input boundary say, in batches bounded by the recent tail of the
-//! policy the last request used, and one at a time before the first.
+//! at each input boundary say. Mid-turn steering respects the recent tail
+//! of the last routed policy or the configured policy on resume.
 use super::*;
 
 pub(super) fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) -> NodeId {
@@ -425,13 +425,11 @@ async fn a_batch_follows_the_ceiling_of_the_request_before_it() {
     );
 }
 
-/// A run resumed after its final response takes queued input before it
-/// sends a request, when its route, and so the chat's ceiling, is not known
-/// yet: that boundary takes one input, and the next, after a request under
-/// the ceiling, takes the rest that fit its tail.
+/// After a restart the executor can deliver the pending batch together
+/// even before the first provider request resolves the route.
 #[tokio::test]
-async fn a_resumed_run_takes_one_input_before_its_first_request() {
-    let server = FakeServer::start(vec![answer("First done."), answer("Rest done.")]).await;
+async fn a_resumed_run_delivers_its_follow_ups_in_one_request() {
+    let server = FakeServer::start(vec![answer("All done.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         full_context: false,
@@ -448,9 +446,9 @@ async fn a_resumed_run_takes_one_input_before_its_first_request() {
         steering: QueueMode::All,
         follow_up: QueueMode::All,
     }));
-    // The configured policy's tail would hold all three.
-    assert!(fixture.executor.policy.recent_tail_bytes() > 4_500);
-    let texts = ["a", "b", "c"].map(|letter| letter.repeat(1_500));
+    // The batch fits the window but exceeds even the configured recent tail.
+    let texts = ["a", "b", "c"].map(|letter| letter.repeat(5_000));
+    assert!(fixture.executor.policy.recent_tail_bytes() < 15_000);
     for text in &texts {
         queue(&fixture, QueuedInputKind::FollowUp, text);
     }
@@ -463,23 +461,16 @@ async fn a_resumed_run_takes_one_input_before_its_first_request() {
     assert_eq!(outcome, TurnOutcome::Completed);
     let requests = server.finish().await;
     let delivered: Vec<Vec<String>> = requests.iter().map(trailing_user_texts).collect();
-    assert_eq!(
-        delivered,
-        [
-            vec![texts[0].clone()],
-            vec![texts[1].clone(), texts[2].clone()],
-        ]
-    );
+    assert_eq!(delivered, [texts.to_vec()]);
 }
 
 /// With no sampler, the executor uses the settings defaults.
 #[tokio::test]
-async fn without_sampled_modes_steering_arrives_together_and_follow_ups_one_at_a_time() {
+async fn default_modes_batch_steering_after_tools_and_follow_ups_at_the_end() {
     let server = FakeServer::start(vec![
         tool_reply("read-note", "read", json!({"path": "note.txt"})),
         answer("Steered."),
-        answer("First follow-up."),
-        answer("Second follow-up."),
+        answer("Both follow-ups."),
     ])
     .await;
     let fixture = Fixture::new(server.endpoint.clone());
@@ -503,8 +494,7 @@ async fn without_sampled_modes_steering_arrives_together_and_follow_ups_one_at_a
         [
             vec!["Write a file, read it, and report.".to_owned()],
             vec!["steer one".into(), "steer two".into()],
-            vec!["follow one".into()],
-            vec!["follow two".into()],
+            vec!["follow one".into(), "follow two".into()],
         ]
     );
 }

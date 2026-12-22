@@ -97,6 +97,12 @@ fn lifecycle_error(error: crate::RuntimeError) -> ServiceError {
 pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+pub(super) enum StopMode {
+    Normal { force: bool },
+    Update,
+    Drain(CommandId),
+}
+
 impl ServiceManager {
     pub(super) async fn start_inner(
         &self,
@@ -255,17 +261,21 @@ impl ServiceManager {
         manifest: &mut Manifest,
         force: bool,
     ) -> ServiceResult<ServiceStatus> {
-        self.drain_inner(layout, manifest, force, None).await
+        self.drain_inner(layout, manifest, StopMode::Normal { force })
+            .await
     }
 
     pub(super) async fn drain_inner(
         &self,
         layout: &Layout,
         manifest: &mut Manifest,
-        force: bool,
-        instance: Option<CommandId>,
+        mode: StopMode,
     ) -> ServiceResult<ServiceStatus> {
-        let keep_enabled = instance.is_some();
+        let (force, keep_enabled, instance) = match mode {
+            StopMode::Normal { force } => (force, false, None),
+            StopMode::Update => (false, true, None),
+            StopMode::Drain(id) => (false, true, Some(id)),
+        };
         if let Some(instance) = instance
             && (self.spec.platform != ServicePlatform::Systemd
                 || force
@@ -329,13 +339,13 @@ impl ServiceManager {
         let Some(live) = live else {
             // An offline stop still has to disable the registered job.
             view.check_session(&manifest.current)?;
-            if keep_enabled && manifest.shutdown_ticket.is_some() {
+            if instance.is_some() && manifest.shutdown_ticket.is_some() {
                 return Err(drain_receipt_error());
             }
             if manifest.shutdown_ticket.is_some() {
                 return Err(ServiceError::Degraded("shutdown outcome lacks its durable stopped receipt; inspect the installation, then roll back offline to recover".into()));
             }
-            if keep_enabled {
+            if instance.is_some() {
                 return Err(ServiceError::Degraded(
                     "drain requires the original live daemon or its stopped receipt".into(),
                 ));
@@ -343,6 +353,17 @@ impl ServiceManager {
             if view.state == ManagerState::Running {
                 return Err(ServiceError::Degraded(
                     "manager process is live but daemon identity is unavailable".into(),
+                ));
+            }
+            // An ordinary retry may already have finished shutdown. The
+            // unit stays enabled even between stopping and publication.
+            if keep_enabled {
+                check_enabled(&view, manifest)?;
+                if manifest.current.inhibited && manifest.pending.is_none() {
+                    return self.status_from(layout, manifest).await;
+                }
+                return Err(ServiceError::Degraded(
+                    "the daemon disappeared before the update could stop it".into(),
                 ));
             }
             // Own the offline state throughout inhibition and manager unload.
@@ -402,7 +423,7 @@ impl ServiceManager {
                         return Ok(phase);
                     }
                     ShutdownPhase::Draining => {}
-                    ShutdownPhase::Refused if keep_enabled => {
+                    ShutdownPhase::Refused if instance.is_some() => {
                         return Err(ServiceError::Busy(
                             "active work prevents the drain. Wait and retry the same approval."
                                 .into(),
@@ -461,7 +482,7 @@ impl ServiceManager {
                 ShutdownPhase::Committed | ShutdownPhase::Stopped
             )
         {
-            if keep_enabled {
+            if instance.is_some() {
                 return Err(drain_receipt_error());
             }
             return Err(ServiceError::Degraded(
@@ -479,8 +500,13 @@ impl ServiceManager {
                     .await;
             }
             if tokio::time::Instant::now() >= deadline {
-                if keep_enabled {
+                if instance.is_some() {
                     return Err(drain_receipt_error());
+                }
+                if keep_enabled {
+                    return Err(ServiceError::Degraded(
+                        "the update could not confirm shutdown. Check `quip daemon status` before retrying. If the GPU driver is stuck, save your work and reboot.".into(),
+                    ));
                 }
                 return Err(ServiceError::Degraded(format!(
                     "shutdown stopped receipt not observed; retry stop to recover{}",

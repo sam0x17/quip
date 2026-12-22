@@ -57,7 +57,7 @@ impl Worker {
                 known: HashMap::new(),
             };
         }
-        let (spawned, referred) = names_in(nodes);
+        let (spawned, referred, waited_for) = names_in(nodes);
         let wanted: Vec<SessionId> = referred
             .iter()
             .copied()
@@ -82,7 +82,7 @@ impl Worker {
             .filter(|id| Some(*id) != session.parent_id)
             .collect();
         if !wanted.is_empty() {
-            self.name_children(session.id, wanted).await;
+            self.name_children(session.id, wanted, waited_for).await;
         }
         let mut names: AgentNames = referred
             .iter()
@@ -99,7 +99,12 @@ impl Worker {
     /// Learn which of `wanted` are children of `parent`, and their names.
     /// An agent the daemon could not answer for is asked about again with
     /// the next window.
-    async fn name_children(&mut self, parent: SessionId, wanted: Vec<SessionId>) {
+    async fn name_children(
+        &mut self,
+        parent: SessionId,
+        wanted: Vec<SessionId>,
+        waited_for: Option<SessionId>,
+    ) {
         let mut missing: HashSet<SessionId> = wanted.iter().copied().collect();
         let mut children = Vec::new();
         let mut after = None;
@@ -117,12 +122,20 @@ impl Worker {
                 break;
             };
             for record in &records {
-                if record.parent_id == parent && missing.remove(&record.id) {
+                if record.parent_id != parent || !missing.remove(&record.id) {
+                    continue;
+                }
+                if children.len() < LOOKUPS {
                     children.push(record.id);
+                } else if Some(record.id) == waited_for {
+                    // Keep daemon order unless the latest wait would miss out.
+                    children[LOOKUPS - 1] = record.id;
                 }
             }
+            // The byte limit can end even a short page. Children are ordered
+            // by ID, so only the missing IDs after this cursor can still turn up.
             match records.last() {
-                Some(last) if records.len() == PAGE as usize && !missing.is_empty() => {
+                Some(last) if missing.iter().any(|id| *id > last.id) => {
                     after = Some(last.id);
                 }
                 _ => break,
@@ -135,7 +148,7 @@ impl Worker {
                 self.agent_names.known.insert(id, None);
             }
         }
-        for child in children.into_iter().take(LOOKUPS) {
+        for child in children {
             if let Ok(ServerResult::Session(found)) = self
                 .ask(ClientAction::GetSession { session_id: child })
                 .await

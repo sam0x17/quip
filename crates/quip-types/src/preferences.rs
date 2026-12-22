@@ -726,9 +726,9 @@ impl ImagePreferences {
 pub enum QueueMode {
     /// One message at each delivery point; the turn answers it before the
     /// next one is delivered.
-    #[default]
     OneAtATime,
     /// Every queued message of the kind at once, each its own user message.
+    #[default]
     All,
 }
 
@@ -740,19 +740,10 @@ impl QueueMode {
 
 /// The top-level `steering_mode` and `follow_up_mode` settings: how queued
 /// steering messages and queued follow-ups reach a running turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct QueueModes {
     pub steering: QueueMode,
     pub follow_up: QueueMode,
-}
-
-impl Default for QueueModes {
-    fn default() -> Self {
-        Self {
-            steering: QueueMode::All,
-            follow_up: QueueMode::OneAtATime,
-        }
-    }
 }
 
 /// A saved settings revision and the SHA-256 digest of its exact document, as

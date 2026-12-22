@@ -116,6 +116,19 @@ pub(super) fn restore(inputs: &mut [QueuedInput], blobs: Option<&BlobStore>) -> 
 
 pub(super) fn message(input: QueuedInput, blobs: Option<&BlobStore>) -> Result<Message> {
     verify(&input, blobs)?;
+    // Check at delivery. An attachment may have disappeared since
+    // enqueue. Leave the queue editable so the user can replace it.
+    if let Some(blobs) = blobs {
+        for attachment in &input.attachments {
+            blobs.open_reader(&attachment.source).map_err(|_| {
+                StoreError::Invalid(
+                    "Quip could not verify a queued attachment. Your messages are still queued. \
+                     Edit the message to reattach or remove the file, then try again."
+                        .into(),
+                )
+            })?;
+        }
+    }
     input.into_message().ok_or_else(invalid)
 }
 

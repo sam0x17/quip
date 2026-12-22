@@ -265,7 +265,7 @@ async fn the_terminal_interface_page_lists_its_rows() {
             "Editor padding: 0",
             "Autocomplete rows: 5",
             "Steering mode: all",
-            "Follow-up mode: one-at-a-time",
+            "Follow-up mode: all",
             "Quiet startup: off",
             "Default project trust: Ask",
             "Double Escape: open /tree",
@@ -291,7 +291,7 @@ async fn the_terminal_interface_page_lists_its_rows() {
             "",
             "   Steering mode               all",
             "",
-            "   Follow-up mode              one-at-a-time",
+            "   Follow-up mode              all",
             "",
             "   Quiet startup               off",
             "",
@@ -441,8 +441,9 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
         "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
     );
     assert_eq!(value(&app, Setting::SteeringMode), "one-at-a-time");
-    assert_eq!(value(&app, Setting::FollowUpMode), "one-at-a-time");
+    assert_eq!(value(&app, Setting::FollowUpMode), "all");
     change(&mut app, Setting::FollowUpMode, &actions);
+    assert_eq!(value(&app, Setting::FollowUpMode), "one-at-a-time");
     assert_eq!(
         modal(&app).preference_note().unwrap(),
         "F7 queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
@@ -460,7 +461,7 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
         [
             recorded("ui.skill_commands", "true", "false"),
             recorded("steering_mode", "all", "one-at-a-time"),
-            recorded("follow_up_mode", "one-at-a-time", "all"),
+            recorded("follow_up_mode", "all", "one-at-a-time"),
             recorded("ui.copy_on_select", "true", "false"),
         ]
     );
@@ -520,7 +521,7 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     preferences.images.block_images = true;
     preferences.ui.skill_commands = false;
     preferences.ui.copy_on_select = false;
-    preferences.queue.follow_up = QueueMode::All;
+    preferences.queue.follow_up = QueueMode::OneAtATime;
     preferences.ui.editor_padding_x = 2;
     preferences.ui.autocomplete_max_visible = 15;
     preferences.ui.quiet_startup = QuietStartup::Header;
@@ -551,7 +552,7 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
             "Editor padding: 2",
             "Autocomplete rows: 15",
             "Steering mode: all",
-            "Follow-up mode: all",
+            "Follow-up mode: one-at-a-time",
             "Quiet startup: header only",
             "Default project trust: Never trust",
             "Double Escape: nothing",

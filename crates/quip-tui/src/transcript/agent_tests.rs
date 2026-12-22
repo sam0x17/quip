@@ -2067,8 +2067,9 @@ fn an_automatically_named_agent_keeps_its_name_from_launch_through_wait_and_repl
             "agent_wait",
             json!({ "kind": "child", "agent_id": child }),
         )]);
-    let (mut names, referred) = names_in(&chat.nodes);
+    let (mut names, referred, waited_for) = names_in(&chat.nodes);
     assert_eq!(referred, [child]);
+    assert_eq!(waited_for, Some(child));
     let mut transcript = chat.transcript(Appearance::default(), &names);
     transcript.set_live(true);
     let fallback = with_live(&mut transcript, 120);
@@ -2107,8 +2108,9 @@ fn a_launch_tree_distinguishes_explicit_and_assigned_names() {
         ])
         .result("s1", &agent_record(first, SPAWNER, "pending"), false)
         .result("s2", &agent_record(second, SPAWNER, "pending"), false);
-    let (mut names, referred) = names_in(&chat.nodes);
+    let (mut names, referred, waited_for) = names_in(&chat.nodes);
     assert_eq!(referred, [second]);
+    assert_eq!(waited_for, None);
     assert_eq!(names.get(&first).map(String::as_str), Some("Agent"));
     let mut transcript = chat.transcript(Appearance::default(), &names);
     transcript.rows(120);
@@ -2153,11 +2155,48 @@ fn names_in_reads_spawn_names_and_lists_the_agents_referred_to() {
         "Hello.",
         Some(AgentMailOrigin::Agent),
     );
-    let (known, referred) = names_in(&chat.nodes);
+    let (known, referred, waited_for) = names_in(&chat.nodes);
     assert_eq!(
         known.get(&family.reviewer).map(String::as_str),
         Some("Reviewer")
     );
     assert!(!known.contains_key(&family.main));
     assert_eq!(referred, [family.tester, family.main, listed, sender]);
+    assert_eq!(waited_for, None, "the spawn already named the child");
+}
+
+#[test]
+fn a_full_window_keeps_the_last_child_wait_among_its_references() {
+    let mut chat = Chat::default();
+    let mut expected: Vec<_> = (0..256).map(|_| SessionId::new()).collect();
+    for &sender in &expected {
+        chat.mail(sender, MailKind::Update, "Hello.", None);
+    }
+    let child = SessionId::new();
+    chat.assistant(vec![
+        call(
+            "earlier",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": SessionId::new()}),
+        ),
+        call(
+            "last",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": child}),
+        ),
+        call(
+            "bad",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": "?"}),
+        ),
+        call(
+            "timer",
+            "agent_wait",
+            json!({"kind": "timer", "timeout_seconds": 1}),
+        ),
+    ]);
+    let (_, referred, waited_for) = names_in(&chat.nodes);
+    expected[255] = child;
+    assert_eq!(referred, expected);
+    assert_eq!(waited_for, Some(child));
 }

@@ -83,6 +83,7 @@ async fn fixture(
             directory,
             routes: routes.clone(),
             process: Some(ManagedEngine::Omlx(Box::new(engine))),
+            retired: None,
             inhibited: false,
             relaunch_pending: None,
         }),

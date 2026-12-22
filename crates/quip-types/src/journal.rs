@@ -372,17 +372,18 @@ pub enum QueuedInputKind {
     FollowUp,
 }
 
-/// How one delivery point takes queued input. It only ever takes one kind:
-/// queued steering first, and follow-ups only where the run would end.
+/// Deliver steering first. At the end of a turn, both kinds can share
+/// one transaction when both modes are [`QueueMode::All`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDelivery {
     pub steering: QueueMode,
     pub follow_up: QueueMode,
-    /// The most bytes of text an [`QueueMode::All`] delivery appends: the
+    /// The most bytes of text a mid-turn [`QueueMode::All`] delivery appends: the
     /// longest run of queued inputs, oldest first, whose texts and attached
     /// text files fit, and always at least the first one, however long. An
     /// input with an image goes alone. The rest stay queued for the next
-    /// delivery point.
+    /// delivery point. At the end of a turn, All takes the entire eligible
+    /// batch, including images, in a single transaction.
     pub max_batch_bytes: u64,
 }
 

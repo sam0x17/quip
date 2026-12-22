@@ -215,6 +215,7 @@ async fn steering_then_follow_up_messages_reach_the_working_turn_in_order() {
     through(&mut host, settled).await;
     serving.abort();
     let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "{bodies:#?}");
     assert_eq!(
         user_texts(bodies.last().unwrap()),
         ["Start", "Also check tests", "One more", "Then summarize"],

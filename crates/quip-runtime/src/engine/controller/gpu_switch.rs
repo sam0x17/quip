@@ -797,7 +797,7 @@ impl Managed {
             routes.revoke();
             return Err(error);
         }
-        self.process = None;
+        self.finish_retirement().await?;
         self.launch_selected(paths, Some(target)).await
     }
 
@@ -896,7 +896,7 @@ impl Managed {
                 );
                 return Ok(SwapEnd::GpusChanged);
             }
-            Err(error) if self.process.is_some() => {
+            Err(error) if self.process.is_some() || self.retired.is_some() => {
                 routes.revoke();
                 return Err(error);
             }

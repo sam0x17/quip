@@ -123,6 +123,173 @@ fn a_missing_blob_rolls_back_both_take_and_delivery_then_delivers_the_frozen_bod
 }
 
 #[test]
+fn a_missing_attachment_rolls_back_the_whole_mixed_final_delivery() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let attachment = InputAttachment {
+        label: "notes.txt".into(),
+        source: blobs.put(&b"contents"[..], "text/plain", 8).unwrap(),
+    };
+    let later = chat.queue(QueuedInputKind::FollowUp, "later");
+    let first = chat.queue(QueuedInputKind::Steering, "first");
+    let last = chat.queue_with(
+        QueuedInputKind::FollowUp,
+        "read notes.txt",
+        vec![attachment.clone()],
+    );
+    let second = chat.queue(QueuedInputKind::Steering, "second");
+    let pending = chat.queued();
+    assert_eq!(pending, ["first", "second", "later", "read notes.txt"]);
+    let before = chat.store.last_event_sequence().unwrap();
+    let branch = chat.store.get_branch(chat.branch_id).unwrap();
+    chat.store.set_queue_blobs(Arc::new(BlobStore::in_memory()));
+    let result = chat
+        .store
+        .advance_input_with(chat.lease, InputBoundary::Final, all(u64::MAX), 4);
+    assert!(matches!(
+        result,
+        Err(StoreError::Invalid(message))
+            if message.contains("queued attachment") && message.contains("reattach")
+    ));
+    assert_eq!(chat.store.last_event_sequence().unwrap(), before);
+    assert_eq!(chat.store.get_branch(chat.branch_id).unwrap(), branch);
+    assert_eq!(chat.queued(), pending);
+    assert!(chat.delivered_messages().is_empty());
+
+    chat.store.set_queue_blobs(blobs);
+    assert!(matches!(
+        chat.advance(InputBoundary::Final, all(u64::MAX)),
+        InputAdvance::Appended
+    ));
+    assert!(chat.queued().is_empty());
+    let mut attached = Message::text(Role::User, "read notes.txt");
+    attached.content.push(attachment.block());
+    assert_eq!(
+        chat.delivered_messages(),
+        [
+            (first, Message::text(Role::User, "first")),
+            (second, Message::text(Role::User, "second")),
+            (later, Message::text(Role::User, "later")),
+            (last, attached),
+        ]
+    );
+    let events = chat.store.read_events(before, 10).unwrap();
+    assert_eq!(events.len(), 5);
+    for (event, id) in events.iter().zip([first, second, later, last]) {
+        assert!(matches!(&event.event, Event::NodeAppended { node, .. } if node.id == id));
+    }
+    assert!(matches!(
+        events[4].event,
+        Event::InputQueueChanged { branch_id } if branch_id == chat.branch_id
+    ));
+}
+
+#[test]
+fn replacing_a_blocked_turn_delivers_pending_messages_before_the_new_prompt_once() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let first = chat.queue(QueuedInputKind::FollowUp, "one");
+    let mut queued = command(
+        &chat,
+        "/review chart.png".into(),
+        Some(stored(&blobs, &"λ".repeat(512))),
+    );
+    let Command::QueueInput { input, .. } = &mut queued.command else {
+        unreachable!()
+    };
+    input.attachments.push(InputAttachment {
+        label: "chart.png".into(),
+        source: blobs.put(&b"chart"[..], "image/png", 5).unwrap(),
+    });
+    let steering = (input.id, input.clone().into_message().unwrap());
+    chat.store.execute(&queued, 3).unwrap();
+    let second = chat.queue(QueuedInputKind::FollowUp, "two");
+    let pending = chat.queued();
+    assert_eq!(pending, ["/review chart.png", "one", "two"]);
+    let block = CommandRequest::new(Command::SetRunState {
+        lease: chat.lease,
+        state: RunState::Blocked,
+        reason: Some("model unavailable".into()),
+    });
+    let CommandResult::Run(blocked) = chat.store.execute(&block, 4).unwrap().result else {
+        unreachable!()
+    };
+    let prompt = NodeId::new();
+    let request = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: chat.session_id,
+        branch_id: chat.branch_id,
+        expected_revision: chat
+            .store
+            .get_branch(chat.branch_id)
+            .unwrap()
+            .context_revision,
+        user_node_id: prompt,
+        message: Message::text(Role::User, "three"),
+        from_queue: None,
+        supersede: Some(blocked.lease()),
+    });
+    let before = chat.store.last_event_sequence().unwrap();
+    let changes = chat.queue_changes();
+    chat.store.set_queue_blobs(Arc::new(BlobStore::in_memory()));
+    assert!(chat.store.execute(&request, 5).is_err());
+    assert!(chat.store.replay_command(&request).unwrap().is_none());
+    let missing_image = Arc::new(BlobStore::in_memory());
+    stored(&missing_image, &"λ".repeat(512));
+    chat.store.set_queue_blobs(missing_image);
+    assert!(matches!(
+        chat.store.execute(&request, 5),
+        Err(StoreError::Invalid(message)) if message.contains("queued attachment")
+    ));
+    chat.store.set_queue_blobs(blobs);
+    // A collision on the last append rolls back the whole queue and run.
+    let mut collision = request.clone();
+    if let Command::BeginTurn { user_node_id, .. } = &mut collision.command {
+        *user_node_id = second;
+    }
+    assert!(matches!(
+        chat.store.execute(&collision, 6),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(chat.store.last_event_sequence().unwrap(), before);
+    assert_eq!(chat.store.get_run(blocked.id).unwrap(), blocked);
+    assert!(chat.delivered_messages().is_empty());
+    assert_eq!(chat.queued(), pending);
+
+    let receipt = chat.store.execute(&request, 7).unwrap();
+    let CommandResult::Run(run) = &receipt.result else {
+        unreachable!()
+    };
+    assert_eq!(
+        chat.store.active_run(chat.session_id).unwrap().as_ref(),
+        Some(run)
+    );
+    assert_eq!(
+        chat.store.get_run(blocked.id).unwrap().state,
+        RunState::Cancelled
+    );
+    assert_eq!(chat.queue_changes(), changes + 1);
+    assert!(chat.queued().is_empty());
+    assert_eq!(
+        chat.delivered_messages(),
+        [
+            steering,
+            (first, Message::text(Role::User, "one")),
+            (second, Message::text(Role::User, "two")),
+            (prompt, Message::text(Role::User, "three")),
+        ]
+    );
+    chat.lease = run.lease();
+    chat.queue(QueuedInputKind::Steering, "later");
+    let after = chat.store.last_event_sequence().unwrap();
+    assert_eq!(chat.store.execute(&request, 8).unwrap(), receipt);
+    assert_eq!(chat.store.last_event_sequence().unwrap(), after);
+    assert_eq!(chat.queued(), ["later"]);
+}
+
+#[test]
 fn restoration_counts_real_bytes_and_separators_and_keeps_the_receipt_compact() {
     let mut chat = Running::new();
     let blobs = Arc::new(BlobStore::in_memory());

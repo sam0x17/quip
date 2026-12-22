@@ -550,7 +550,7 @@ pub(super) fn goal_receipt(request: &GoalRequest, started: bool) -> String {
         GoalUserCommand::Pause { target } => ("paused", target.id),
         GoalUserCommand::Resume { target, .. }
         | GoalUserCommand::ResumeAfterChat { target, .. } => ("resumed", target.id),
-        GoalUserCommand::Cancel { target } => ("cancelled", target.id),
+        GoalUserCommand::Cancel { target } => ("cleared", target.id),
         GoalUserCommand::Reopen { target } => ("reopened", target.id),
     };
     format!("Goal {verb} ({id}).")

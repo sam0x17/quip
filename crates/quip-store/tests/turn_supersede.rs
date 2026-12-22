@@ -64,6 +64,26 @@ fn begin(store: &mut Store, session: &Session) -> Run {
     as_run(store.execute(&request, 10).unwrap().result)
 }
 
+fn queue_follow_up(store: &mut Store, run: &Run, text: &str) -> NodeId {
+    let id = NodeId::new();
+    execute(
+        store,
+        Command::QueueInput {
+            session_id: run.session_id,
+            branch_id: run.branch_id,
+            lease: run.lease(),
+            input: QueuedInput {
+                id,
+                kind: QueuedInputKind::FollowUp,
+                text: text.into(),
+                expanded: None,
+                attachments: Vec::new(),
+            },
+        },
+    );
+    id
+}
+
 fn append(store: &mut Store, session: &Session, run: &Run, message: Message) -> NodeId {
     let id = NodeId::new();
     let revision = revision(store, session.active_branch);
@@ -148,10 +168,9 @@ fn message_text(node: &ConversationNode) -> (Role, Option<&str>, String) {
     (message.role, message.tool_call_id.as_deref(), text)
 }
 
-/// A paused or interrupted one-off turn ends cancelled with the reason, what
-/// it committed stays in history, and the new turn's user message follows it
-/// in the same transaction. Input still queued on the branch waits for the
-/// new turn, and a retry returns the receipt.
+/// A pause keeps queued input available to the editor even when cleanup
+/// leaves the run blocked or interrupted after a pause request. The new
+/// prompt follows the partial answer, and a retry returns the same receipt.
 #[test]
 fn a_new_turn_replaces_a_stopped_turn() {
     for stopped in [RunState::Paused, RunState::Interrupted, RunState::Blocked] {
@@ -164,21 +183,15 @@ fn a_new_turn_replaces_a_stopped_turn() {
             &first,
             Message::text(Role::Assistant, "Partial answer"),
         );
-        execute(
-            &mut store,
-            Command::QueueInput {
-                session_id: session.id,
-                branch_id: session.active_branch,
-                lease: first.lease(),
-                input: QueuedInput {
-                    id: NodeId::new(),
-                    kind: QueuedInputKind::FollowUp,
-                    text: "too large for the editor".into(),
-                    expanded: None,
-                    attachments: Vec::new(),
+        queue_follow_up(&mut store, &first, "too large for the editor");
+        if stopped != RunState::Paused {
+            execute(
+                &mut store,
+                Command::RequestRunPause {
+                    lease: first.lease(),
                 },
-            },
-        );
+            );
+        }
         let stopped_run = set_state(&mut store, &first, stopped);
         let before = store.last_event_sequence().unwrap();
         let request = turn(&store, &session, "start over", Some(stopped_run.lease()));
@@ -230,6 +243,42 @@ fn a_new_turn_replaces_a_stopped_turn() {
         assert_eq!(store.execute(&request, 30).unwrap(), receipt);
         assert_eq!(store.last_event_sequence().unwrap(), after);
     }
+}
+
+/// A daemon restart before the first reply leaves an interrupted turn
+/// with no unknown tool outcome and no pause request from the editor.
+#[test]
+fn replacing_a_recovered_turn_flushes_follow_ups_before_the_fresh_prompt_once() {
+    let mut store = Store::in_memory().unwrap();
+    let session = chat(&mut store);
+    let first = begin(&mut store, &session);
+    let older = queue_follow_up(&mut store, &first, "older");
+    let newer = queue_follow_up(&mut store, &first, "newer");
+    let recovered = store.recover_interrupted(15).unwrap();
+    assert_eq!(recovered.len(), 1);
+    let stopped = &recovered[0];
+    assert_eq!(stopped.state, RunState::Interrupted);
+    assert!(!stopped.pause_requested);
+
+    let request = turn(&store, &session, "fresh", Some(stopped.lease()));
+    let receipt = store.execute(&request, 20).unwrap();
+    assert_eq!(store.get_run(first.id).unwrap().state, RunState::Cancelled);
+    assert!(
+        store
+            .queued_inputs(session.id, session.active_branch)
+            .unwrap()
+            .is_empty()
+    );
+    let mut nodes = store.read_branch(session.active_branch, None, 10).unwrap();
+    nodes.reverse();
+    assert_eq!(nodes.len(), 4);
+    assert_eq!([nodes[1].id, nodes[2].id], [older, newer]);
+    for (node, text) in nodes.iter().zip(["first task", "older", "newer", "fresh"]) {
+        assert_eq!(message_text(node), (Role::User, None, text.to_owned()));
+    }
+    let after = store.last_event_sequence().unwrap();
+    assert_eq!(store.execute(&request, 30).unwrap(), receipt);
+    assert_eq!(store.last_event_sequence().unwrap(), after);
 }
 
 /// Only the chat's own stopped turn, under the lease the client
@@ -385,6 +434,7 @@ fn a_new_message_closes_the_interrupted_group_once_without_claiming_an_effect() 
     let lost = prepare(&mut store, &run, "lost", EffectKind::Mutating);
     start(&mut store, &run, &lost);
     let prepared = prepare(&mut store, &run, "prepared", EffectKind::Mutating);
+    let pending = queue_follow_up(&mut store, &run, "pending");
     let blocked = set_state(&mut store, &run, RunState::Blocked);
     let before = store.last_event_sequence().unwrap();
     let mut bad = turn(&store, &session, "duplicate node", Some(blocked.lease()));
@@ -424,7 +474,7 @@ fn a_new_message_closes_the_interrupted_group_once_without_claiming_an_effect() 
     );
     let mut nodes = store.read_branch(session.active_branch, None, 10).unwrap();
     nodes.reverse();
-    assert_eq!(nodes.len(), 6);
+    assert_eq!(nodes.len(), 7);
     assert_eq!(tool.result_node_id, Some(nodes[2].id));
     assert!(message_text(&nodes[2]).2.contains("may have taken effect"));
     for (node, id) in nodes[2..5].iter().zip(["lost", "prepared", "later"]) {
@@ -434,8 +484,13 @@ fn a_new_message_closes_the_interrupted_group_once_without_claiming_an_effect() 
             assert!(text.contains(SUPERSEDED_CALL));
         }
     }
+    assert_eq!(nodes[5].id, pending);
     assert_eq!(
         message_text(&nodes[5]),
+        (Role::User, None, "pending".into())
+    );
+    assert_eq!(
+        message_text(&nodes[6]),
         (Role::User, None, "continue here".into())
     );
     assert_eq!(store.mailbox_cursor(session.id).unwrap().accepted, 0);

@@ -198,7 +198,7 @@ fn parent_identity(path: &Path) -> ServiceResult<(u64, u64)> {
 }
 
 /// Tests use a simulated manager with synthetic process IDs.
-fn process_image(path: &Path, digest: &str, pid: u32) -> ServiceResult<()> {
+pub(super) fn process_image(path: &Path, digest: &str, pid: u32) -> ServiceResult<()> {
     if cfg!(test) {
         return ownership::verify_recovery_cli(path, digest);
     }
@@ -218,7 +218,7 @@ fn mismatch() -> ServiceError {
     ServiceError::Ownership("the drained update requires its original approval, launcher, service, settings and engine inhibition".into())
 }
 
-fn queue_error(error: UpdateQueueError) -> ServiceError {
+pub(super) fn queue_error(error: UpdateQueueError) -> ServiceError {
     match error {
         UpdateQueueError::Busy => ServiceError::Busy(error.to_string()),
         _ => ServiceError::Degraded(error.to_string()),
@@ -259,6 +259,15 @@ pub(in crate::service) fn hold_managed_start(
         return Ok(false);
     };
     if update.phase == Phase::Restoring {
+        // A scheduled retry may arrive after the rollback decision but
+        // before the installer saves the candidate's inhibition. The
+        // predecessor must still be able to start during restoration.
+        if update.boot.is_some()
+            && owner.pending.as_deref() == Some("starting")
+            && update.is_candidate(owner)?
+        {
+            return Ok(true);
+        }
         return rollback_reserved(paths);
     }
     let Phase::Drain(drain) = &update.phase else {
@@ -403,7 +412,7 @@ fn applied(layout: &Layout, identity: &DaemonIdentity, stamp: &SettingsStamp) ->
     Ok(())
 }
 
-fn preflight(paths: &RuntimePaths) -> ServiceResult<()> {
+pub(super) fn preflight(paths: &RuntimePaths) -> ServiceResult<()> {
     let database = paths.database();
     let _file = ownership::open_private(&database)?;
     quip_store::preflight_journal(&database).map_err(|error| {
@@ -411,7 +420,7 @@ fn preflight(paths: &RuntimePaths) -> ServiceResult<()> {
     })
 }
 
-fn verify_original(
+pub(super) fn verify_original(
     layout: &Layout,
     original: &Registration,
     path: &Path,
@@ -681,6 +690,7 @@ impl ServiceManager {
                 };
                 applied(&layout, &live.identity, &drain.settings)?;
                 PendingUpdate {
+                    boot: None,
                     version: 1,
                     before: manifest.clone(),
                     restart: false,
@@ -1220,7 +1230,7 @@ impl ServiceManager {
                 if matches!(publication, Publication::Repair(_)) {
                     return Err(mismatch());
                 }
-                self.drain_inner(layout, manifest, false, Some(drain.instance))
+                self.drain_inner(layout, manifest, lifecycle::StopMode::Drain(drain.instance))
                     .await?;
             }
             if *manifest != stopped {

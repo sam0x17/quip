@@ -119,8 +119,9 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
         state.insert("autoRetryEnabled".into(), preferences.auto_retry.into());
     } else {
         // Compatibility with daemons that predate the live values.
-        state.insert("steeringMode".into(), "all".into());
-        state.insert("followUpMode".into(), "one-at-a-time".into());
+        let defaults = quip_types::QueueModes::default();
+        state.insert("steeringMode".into(), json!(defaults.steering));
+        state.insert("followUpMode".into(), json!(defaults.follow_up));
     }
     state.insert("sessionFile".into(), Value::Null);
     state.insert("sessionId".into(), session.id.to_string().into());

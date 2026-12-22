@@ -88,6 +88,17 @@ impl Fixture {
         client_idle_limit: Option<Duration>,
         retry: quip_runtime::RetryPolicy,
     ) -> (Daemon, Client) {
+        self.start_configured(endpoint, client_idle_limit, retry, None)
+            .await
+    }
+
+    pub(crate) async fn start_configured(
+        &self,
+        endpoint: &str,
+        client_idle_limit: Option<Duration>,
+        retry: quip_runtime::RetryPolicy,
+        settings: Option<quip_runtime::SettingsBaseline>,
+    ) -> (Daemon, Client) {
         let mut config = ExecutionConfig::qwen(
             endpoint,
             "fixture-qwen",
@@ -101,6 +112,7 @@ impl Fixture {
         let options = ServeOptions {
             execution: Some(config),
             client_idle_limit,
+            settings,
             ..ServeOptions::default()
         };
         let (shutdown, receiver) = oneshot::channel();

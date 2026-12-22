@@ -274,8 +274,8 @@ async fn settings_commands_change_the_live_daemon_and_survive_a_new_client() {
         &invoke(
             root.path(),
             &["rpc"],
-            br#"{"id":"s","type":"set_steering_mode","mode":"all"}
-{"id":"f","type":"set_follow_up_mode","mode":"all"}
+            br#"{"id":"s","type":"set_steering_mode","mode":"one-at-a-time"}
+{"id":"f","type":"set_follow_up_mode","mode":"one-at-a-time"}
 {"id":"c","type":"set_auto_compaction","enabled":false}
 {"id":"r","type":"set_auto_retry","enabled":false}
 {"id":"a","type":"abort_retry"}
@@ -301,8 +301,8 @@ async fn settings_commands_change_the_live_daemon_and_survive_a_new_client() {
             .iter()
             .find(|record| record["id"] == "state")
             .unwrap()["data"];
-        assert_eq!(state["steeringMode"], "all", "{state}");
-        assert_eq!(state["followUpMode"], "all");
+        assert_eq!(state["steeringMode"], "one-at-a-time", "{state}");
+        assert_eq!(state["followUpMode"], "one-at-a-time");
         assert_eq!(state["autoCompactionEnabled"], false);
         assert_eq!(state["autoRetryEnabled"], false);
     }
@@ -311,8 +311,8 @@ async fn settings_commands_change_the_live_daemon_and_survive_a_new_client() {
         .load()
         .unwrap()
         .settings;
-    assert_eq!(settings.steering_mode, quip_types::QueueMode::All);
-    assert_eq!(settings.follow_up_mode, quip_types::QueueMode::All);
+    assert_eq!(settings.steering_mode, quip_types::QueueMode::OneAtATime);
+    assert_eq!(settings.follow_up_mode, quip_types::QueueMode::OneAtATime);
     assert!(!settings.retry.enabled && !settings.context.auto_compaction);
 }
 

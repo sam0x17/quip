@@ -555,6 +555,11 @@ pub type GpuSnapshotFuture = Pin<Box<dyn Future<Output = Result<Snapshot, String
 pub type GpuEstimate = Pin<Box<dyn Future<Output = GpuCapacity> + Send>>;
 
 pub trait Session: Send + Sync {
+    /// A local command for the selected catalog model and this settings profile.
+    fn model_setup_command(&self, _model: &str) -> Option<String> {
+        None
+    }
+
     /// A remote edit needs the other machine to price the new choice.
     fn estimate_gpus(&self, _choice: &GpuDraft) -> Option<GpuEstimate> {
         None

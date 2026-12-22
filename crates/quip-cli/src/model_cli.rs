@@ -168,7 +168,12 @@ pub(crate) async fn run(
                 Some(paths) => jobs::listing_jobs(paths).await,
                 None => inventory::ServiceJobs::default(),
             };
-            let inventory = inventory(config, &Host::current()).with_jobs(jobs);
+            let host = Host::current();
+            let inventory = match service {
+                Some(paths) => host.inventory_for(paths),
+                None => inventory(config, &host),
+            }
+            .with_jobs(jobs);
             let output = io::stdout().lock();
             let written = match action {
                 None => inventory.write_overview(overview_json, output),

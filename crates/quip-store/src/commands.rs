@@ -1,7 +1,13 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
-    apply_with_waiting(c, None, command, now, false, None, None)
+    apply_with_waiting(c, None, command, now, false, Default::default(), None)
+}
+
+#[derive(Default)]
+pub(super) struct RequestContext<'a> {
+    pub process_exited: Option<&'a ExitCheck>,
+    pub queue_blobs: Option<&'a BlobStore>,
 }
 
 /// Apply the command of a journal request. Only this entry point can take a
@@ -11,7 +17,7 @@ pub(super) fn apply_request(
     path: Option<&Path>,
     command: &Command,
     now: TimestampMs,
-    process_exited: Option<&ExitCheck>,
+    context: RequestContext<'_>,
     step_ms: Option<u64>,
 ) -> Result<CommandResult> {
     apply_with_waiting(
@@ -20,7 +26,7 @@ pub(super) fn apply_request(
         command,
         now,
         false,
-        process_exited,
+        context,
         step_ms,
     )
 }
@@ -109,7 +115,7 @@ fn apply_with_waiting(
     command: &Command,
     now: TimestampMs,
     allow_waiting_append: bool,
-    process_exited: Option<&ExitCheck>,
+    context: RequestContext<'_>,
     step_ms: Option<u64>,
 ) -> Result<CommandResult> {
     match command {
@@ -497,7 +503,7 @@ fn apply_with_waiting(
                         .into(),
                 ));
             }
-            let expected_revision = match supersede {
+            let (mut expected_revision, deliver_pending) = match supersede {
                 Some(lease) => supersede::end_replaced_run(
                     c,
                     *session_id,
@@ -505,21 +511,26 @@ fn apply_with_waiting(
                     *expected_revision,
                     *lease,
                     now,
-                    process_exited,
+                    context.process_exited,
                 )?,
-                None if commands::session_has_unknown(c, *session_id)? => {
+                None if commands::session_has_unknown(c, *session_id)? => (
                     supersede::recover_cancelled_goal(
                         c,
                         *session_id,
                         *branch_id,
                         *expected_revision,
                         now,
-                        process_exited,
-                    )?
-                }
-                None => *expected_revision,
+                        context.process_exited,
+                    )?,
+                    false,
+                ),
+                None => (*expected_revision, false),
             };
             let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
+            if deliver_pending && from_queue.is_none() {
+                input_queue::append_before_prompt(c, &run, message, context.queue_blobs, now)?;
+                expected_revision = branch(c, *branch_id)?.context_revision;
+            }
             apply(
                 c,
                 &Command::AppendNode {
@@ -535,7 +546,7 @@ fn apply_with_waiting(
             )?;
             if let Some(draft) = from_queue {
                 input_queue::take_one(c, *session_id, *branch_id, draft.input_id, usize::MAX, now)?;
-            } else {
+            } else if !deliver_pending {
                 input_queue::consume_retyped_steering(c, *session_id, *branch_id, message, now)?;
             }
             Ok(CommandResult::Run(run))
@@ -867,7 +878,7 @@ fn apply_with_waiting(
                 },
                 now,
                 true,
-                None,
+                Default::default(),
                 step_ms,
             )?;
             invocation.result_node_id = Some(*node_id);

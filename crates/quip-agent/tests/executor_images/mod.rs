@@ -770,12 +770,42 @@ async fn tool_result_images_dispatch_with_the_follow_up_request() {
     assert_eq!(sent_images(&requests[0]).len(), 1);
 }
 
+// Simulate a series of distinct answered turns with the same queue. Each
+// turn must see its own images before the next turn can be delivered.
+fn separate_turns(fixture: &mut Fixture) {
+    fixture.executor.queue_modes = Some(Arc::new(|| QueueModes {
+        follow_up: QueueMode::OneAtATime,
+        ..QueueModes::default()
+    }));
+}
+
+#[tokio::test]
+async fn a_default_flush_sends_two_image_messages_and_text_in_one_request() {
+    let server = ScriptedServer::start(None).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    queue_image(&fixture, "first.png", screenshot(&fixture, 0));
+    queue_image(&fixture, "second.png", screenshot(&fixture, 1));
+    queue_turn(&fixture, "Describe both.", vec![]);
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let batch = &messages[messages.len() - 3..];
+    assert!(batch.iter().all(|m| m["role"] == "user"));
+    for (message, label) in batch.iter().zip(["first.png", "second.png"]) {
+        assert!(message_text(message).contains(label));
+        assert_eq!(message_images(message).len(), 1);
+    }
+    assert_eq!(message_text(&batch[2]), "Describe both.");
+}
+
 #[tokio::test]
 async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
     const TURNS: usize = 12;
     for per_turn in [1, 2, 4] {
         let server = ScriptedServer::start(None).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
+        separate_turns(&mut fixture);
         fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
         // The fixture's prompt and native tools are estimated at about 1,400
         // tokens. Grow them to about 10,000, near the 11,000 a daemon's full
@@ -869,7 +899,8 @@ async fn an_image_prompt_too_large_to_keep_beside_a_summary_blocks_unsummarized(
 #[tokio::test]
 async fn the_request_image_limit_summarizes_older_turns_and_keeps_the_newest_image() {
     let server = ScriptedServer::start(None).await;
-    let fixture = Fixture::new(server.endpoint.clone());
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    separate_turns(&mut fixture);
     let limit = fixture.executor.request_options.max_images;
     for turn in 0..=limit {
         queue_turn(
@@ -972,4 +1003,39 @@ async fn capacity_recovery_retries_with_the_newest_image_prompt_unsummarized() {
     assert!(history[0].contains("Earlier the user asked for a file report."));
     assert!(history[0].contains("Selected earlier user messages"));
     assert!(!retried.to_string().contains("The report is ready."));
+}
+
+#[tokio::test]
+async fn capacity_recovery_preserves_a_queued_image_and_the_prompt_after_it() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user received the file report."),
+        answer("Both prompts have been answered."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "The report is ready.",
+    )));
+    fixture.append(user_image(
+        "Compare the screenshot.",
+        screenshot(&fixture, 0),
+    ));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Check the total as well.",
+    )));
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(is_summary(&requests[1]));
+    assert!(!requests[1].to_string().contains("Compare the screenshot."));
+    let retried = &requests[2];
+    let messages = retried["messages"].as_array().unwrap();
+    let last = messages.len() - 1;
+    assert_eq!(sent_images(retried).len(), 1);
+    assert_eq!(message_text(&messages[last - 1]), "Compare the screenshot.");
+    assert_eq!(message_text(&messages[last]), "Check the total as well.");
 }

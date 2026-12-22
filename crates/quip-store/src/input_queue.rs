@@ -63,13 +63,9 @@ impl Store {
         if !enabled(&self.connection)? {
             return Ok(Vec::new());
         }
-        let goal = if schema::version(&self.connection)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
-            "CASE WHEN priority = 1 THEN goal_id END"
-        } else {
-            "NULL"
-        };
+        let goal = follow_up_owner(&self.connection)?;
         let mut statement = self.connection.prepare(&format!(
-            "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, {goal}
+            "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -98,8 +94,8 @@ impl Store {
         Ok(previews)
     }
 
-    /// Append at most one queued input and remove it atomically. At a final
-    /// response, unread mail continues the run and updates may continue it.
+    /// Append queued input atomically using the default delivery policy. At a
+    /// final response, unread mail and updates may continue the run.
     pub fn advance_input(
         &mut self,
         lease: RunLease,
@@ -114,7 +110,7 @@ impl Store {
         self.advance_input_at(lease, boundary, now)
     }
 
-    /// Append at most one queued input and remove it atomically, as
+    /// Append queued input and remove it atomically, as
     /// [`Store::advance_input_with`] does with [`QueueDelivery::default`].
     pub fn advance_input_at(
         &mut self,
@@ -125,15 +121,16 @@ impl Store {
         self.advance_input_with(lease, boundary, QueueDelivery::default(), now)
     }
 
-    /// Append queued input as `delivery` says and remove it atomically. A
-    /// delivery takes one kind only: queued steering when there is any, and
-    /// otherwise, at a final boundary, follow-ups. In
-    /// [`QueueMode::OneAtATime`] it appends the oldest input of that kind,
-    /// and in [`QueueMode::All`] every one in order whose text and attached
-    /// text files fit `max_batch_bytes`, always at least the first; an input
-    /// with an image goes alone. Each input becomes its own user message,
-    /// with the input's ID as its node ID, and the queue changes once. Inputs
-    /// left over stay queued for the next boundary.
+    /// Append queued input and remove it atomically. Steering comes first.
+    /// Follow-ups are eligible only at a final boundary and share a delivery
+    /// with steering only when both modes are [`QueueMode::All`]. Otherwise,
+    /// take the first eligible kind according to its own mode.
+    ///
+    /// At a final boundary All flushes the whole eligible batch. Mid-turn
+    /// steering takes the longest prefix whose text and attached text files
+    /// fit `max_batch_bytes`, always at least the first, with images alone.
+    /// Each input becomes its own user message with its original node ID,
+    /// and the queue changes once.
     ///
     /// At a final boundary, completing the run shares the transaction with
     /// the empty queue and unread mail checks, so neither a late enqueue nor
@@ -173,26 +170,7 @@ impl Store {
         }
         let lease_session = run.session_id;
         let outcome = if !queued.is_empty() {
-            for input in queued {
-                let branch = branch(&tx, run.branch_id)?;
-                let id = input.id;
-                let message = bodies::message(input, self.queue_blobs.as_deref())?;
-                commands::apply(
-                    &tx,
-                    &Command::AppendNode {
-                        session_id: run.session_id,
-                        branch_id: run.branch_id,
-                        expected_revision: branch.context_revision,
-                        id,
-                        payload: NodePayload::Message(message),
-                        lease: Some(lease),
-                        consume_mail: None,
-                    },
-                    now,
-                )?;
-                tx.execute("DELETE FROM queued_inputs WHERE id = ?1", [id.to_string()])?;
-            }
-            changed(&tx, run.session_id, run.branch_id, now)?;
+            append_inputs(&tx, &run, queued, self.queue_blobs.as_deref(), now)?;
             InputAdvance::Appended
         } else if final_response
             && !run.pause_requested
@@ -228,6 +206,80 @@ impl Store {
         crate::txn::commit(tx, "input.advance", self.path.as_deref())?;
         Ok(outcome)
     }
+}
+
+/// A fresh prompt replacing a blocked or interrupted chat must follow what the user
+/// already sent, even if the old turn never reached a delivery boundary.
+/// Deliver all branch steering in display order, then ordinary follow-ups.
+/// Only a follow-up can be reserved for a goal.
+pub(super) fn append_before_prompt(
+    c: &Connection,
+    run: &Run,
+    message: &Message,
+    blobs: Option<&BlobStore>,
+    now: TimestampMs,
+) -> Result<()> {
+    if !enabled(c)? {
+        return Ok(());
+    }
+    let owner = follow_up_owner(c)?;
+    let mut queued: Vec<QueuedInput> = records(
+        c,
+        &format!(
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND (priority = 0 OR {owner} IS NULL)
+             ORDER BY priority, ordinal"
+        ),
+        [run.branch_id.to_string()],
+    )?;
+    if !queued.is_empty() {
+        // A verbatim resubmission already delivers one held-goal message.
+        // Remove it in this batch so the queue changes only once.
+        if let Some(id) = retyped_steering(c, run.session_id, run.branch_id, message)? {
+            queued.retain(|input| input.id != id);
+            remove_input(c, run.branch_id, id)?;
+        }
+        append_inputs(c, run, queued, blobs, now)?;
+    }
+    Ok(())
+}
+
+fn append_inputs(
+    c: &Connection,
+    run: &Run,
+    queued: Vec<QueuedInput>,
+    blobs: Option<&BlobStore>,
+    now: TimestampMs,
+) -> Result<()> {
+    for input in queued {
+        let id = input.id;
+        let message = bodies::message(input, blobs)?;
+        commands::apply(
+            c,
+            &Command::AppendNode {
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                expected_revision: branch(c, run.branch_id)?.context_revision,
+                id,
+                payload: NodePayload::Message(message),
+                lease: Some(run.lease()),
+                consume_mail: None,
+            },
+            now,
+        )?;
+        remove_input(c, run.branch_id, id)?;
+    }
+    changed(c, run.session_id, run.branch_id, now)
+}
+
+fn remove_input(c: &Connection, branch: BranchId, id: NodeId) -> Result<()> {
+    if c.execute(
+        "DELETE FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
+        params![branch.to_string(), id.to_string()],
+    )? != 1
+    {
+        return Err(StoreError::Corrupt("queued message ID mismatch".into()));
+    }
+    Ok(())
 }
 
 pub(super) fn enqueue(
@@ -449,7 +501,13 @@ fn insert(
     {
         return Err(StoreError::Busy("the pending input queue is full".into()));
     }
-    steps.input_queue(target.is_some(), stored != 0)?;
+    // An ordinary run can already be in progress when an old journal opens.
+    // Attribute its existing queue to the active goal before inserting a
+    // new ordinary message whose recipient must stay NULL.
+    let needs_owner = target.is_some()
+        || (schema::version(c)? < schema::GOAL_INPUTS_SCHEMA_VERSION
+            && goals::has_active_goal(c, session_id)?);
+    steps.input_queue(needs_owner, stored != 0)?;
     let priority = match input.kind {
         QueuedInputKind::Steering => 0,
         QueuedInputKind::FollowUp => 1,
@@ -536,11 +594,24 @@ pub(super) fn consume_retyped_steering(
     message: &Message,
     now: TimestampMs,
 ) -> Result<()> {
+    if let Some(id) = retyped_steering(c, session, branch, message)? {
+        remove_input(c, branch, id)?;
+        changed(c, session, branch, now)?;
+    }
+    Ok(())
+}
+
+fn retyped_steering(
+    c: &Connection,
+    session: SessionId,
+    branch: BranchId,
+    message: &Message,
+) -> Result<Option<NodeId>> {
     let [ContentBlock::Text { text, item: None }] = message.content.as_slice() else {
-        return Ok(());
+        return Ok(None);
     };
     if !has_queued_inputs(c, branch)? {
-        return Ok(());
+        return Ok(None);
     }
     let Some(goal) = goals::active(c, session)?.filter(|goal| {
         goal.checkpoint.attempt.is_none()
@@ -549,7 +620,7 @@ pub(super) fn consume_retyped_steering(
                 GoalStatusKind::Paused | GoalStatusKind::Blocked
             )
     }) else {
-        return Ok(());
+        return Ok(None);
     };
     let inputs = if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
         records(
@@ -563,15 +634,13 @@ pub(super) fn consume_retyped_steering(
         // As in goal_inputs.sql, the active goal owned this queue.
         read(c, branch)?
     };
-    if let Some(input) = inputs.iter().find(|input| {
-        input.kind == QueuedInputKind::Steering
+    Ok(inputs.iter().find_map(|input| {
+        (input.kind == QueuedInputKind::Steering
             && input.text.complete() == Some(text.as_str())
             && input.expanded.is_none()
-            && input.attachments.is_empty()
-    }) {
-        take_one(c, session, branch, input.id, text.len(), now)?;
-    }
-    Ok(())
+            && input.attachments.is_empty())
+        .then_some(input.id)
+    }))
 }
 
 pub(super) fn take_one(
@@ -603,10 +672,7 @@ pub(super) fn take_one(
     if input.text.byte_length() > max_bytes as u64 {
         return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
     }
-    c.execute(
-        "DELETE FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
-        params![branch.to_string(), id.to_string()],
-    )?;
+    remove_input(c, branch, id)?;
     changed(c, session, branch, now)?;
     Ok(CommandResult::TakenInputs(vec![input]))
 }
@@ -700,6 +766,20 @@ pub(super) fn has_legacy_inputs(c: &Connection, session: SessionId) -> Result<bo
     )?)
 }
 
+/// SQL expression for the recipient of a follow-up in queued_inputs.
+/// On older journals mirror goal_inputs.sql without migrating on a read.
+/// Steering always belongs to the branch, regardless of its original goal.
+fn follow_up_owner(c: &Connection) -> Result<&'static str> {
+    if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
+        Ok("goal_id")
+    } else {
+        Ok(
+            "(SELECT g.id FROM branches b JOIN goal_heads g ON g.session_id = b.session_id
+             WHERE b.id = queued_inputs.branch_id AND g.slot = 'active')",
+        )
+    }
+}
+
 fn delivery_target(c: &Connection, run: &Run) -> Result<Option<GoalId>> {
     Ok(goals::active(c, run.session_id)?
         .filter(|goal| {
@@ -710,11 +790,8 @@ fn delivery_target(c: &Connection, run: &Run) -> Result<Option<GoalId>> {
         .map(|goal| goal.id))
 }
 
-/// The inputs one delivery takes, oldest first: of the first kind queued
-/// that the boundary may take, one, or in [`QueueMode::All`] the longest run
-/// whose text, with the text files attached to it, fits `max_batch_bytes`,
-/// and never fewer than one. An input with an image goes alone: what an
-/// image costs depends on the model, which the store does not know.
+/// Select eligible messages in display order. Only mid-turn steering
+/// needs pacing against the recent tail of the current request.
 fn batch(
     c: &Connection,
     run: &Run,
@@ -731,11 +808,8 @@ fn batch(
     // Steering is shared, including rows written before this policy.
     // Follow-ups still honor an explicit recipient. Both queries must
     // use the same rule, even for a one-at-a-time delivery.
-    let (column, recipient) = if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
-        ("goal_id", delivery_target(c, run)?.map(|id| id.to_string()))
-    } else {
-        ("NULL", None)
-    };
+    let column = follow_up_owner(c)?;
+    let recipient = delivery_target(c, run)?.map(|id| id.to_string());
     let max_priority = if final_response { 1 } else { 0 };
     let head: Option<u32> = c.query_row(
         &format!(
@@ -757,14 +831,19 @@ fn batch(
         QueueMode::OneAtATime => 1,
         QueueMode::All => MAX_QUEUED_INPUTS,
     };
+    let mix = delivery.steering == QueueMode::All && delivery.follow_up == QueueMode::All;
+    let last_priority = if mix { max_priority } else { head };
     let inputs: Vec<QueuedInput> = records(
         c,
         &format!(
-            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority = ?2
-         AND (priority = 0 OR {column} IS ?4) ORDER BY ordinal LIMIT ?3"
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
+         AND (priority = 0 OR {column} IS ?4) ORDER BY priority, ordinal LIMIT ?3"
         ),
-        params![branch.to_string(), head, limit, recipient],
+        params![branch.to_string(), last_priority, limit, recipient],
     )?;
+    if final_response {
+        return Ok(inputs);
+    }
     let mut bytes = 0u64;
     let mut taken = 0;
     for input in &inputs {
@@ -1110,6 +1189,142 @@ mod tests {
         )
     }
 
+    // A journal written before goal_id existed. The held goal owns the
+    // follow-up even though an ordinary turn currently holds the branch.
+    fn legacy_goal_queue() -> (Running, GoalId) {
+        let mut chat = Running::new();
+        let goal = GoalId::new();
+        let blobs = BlobStore::in_memory();
+        let checkpoint = GoalCheckpoint {
+            controller_revision: 1,
+            status: GoalStatusKind::Blocked,
+            wake_at: None,
+            attempt: None,
+            state: blobs.put(&b"{}"[..], GOAL_STATE_MEDIA_TYPE, 2).unwrap(),
+        };
+        chat.store
+            .execute_goal_operation(&blobs, CommandId::new(), &"held", 3, |tx| {
+                tx.create_goal(goal, chat.session_id, GoalSlot::Active, checkpoint)?;
+                Ok(())
+            })
+            .unwrap();
+        let tx = chat.store.connection.transaction().unwrap();
+        schema::activate_input_queue(&tx, chat.store.path.as_deref()).unwrap();
+        for (priority, kind, text) in [
+            (1, QueuedInputKind::FollowUp, "goal"),
+            (0, QueuedInputKind::Steering, "shared"),
+        ] {
+            let input = QueuedInput {
+                id: NodeId::new(),
+                kind,
+                text: text.into(),
+                expanded: None,
+                attachments: Vec::new(),
+            };
+            tx.execute(
+                "INSERT INTO queued_inputs(id, branch_id, priority, record) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    input.id.to_string(),
+                    chat.branch_id.to_string(),
+                    priority,
+                    json(&input).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(
+            schema::version(&chat.store.connection).unwrap() < schema::GOAL_INPUTS_SCHEMA_VERSION
+        );
+        (chat, goal)
+    }
+
+    #[test]
+    fn a_legacy_goal_follow_up_never_continues_an_ordinary_turn() {
+        let (mut chat, goal) = legacy_goal_queue();
+        let version = schema::version(&chat.store.connection).unwrap();
+        let rows = chat
+            .store
+            .queued_inputs(chat.session_id, chat.branch_id)
+            .unwrap();
+        assert_eq!((rows[0].goal_id, rows[1].goal_id), (None, Some(goal)));
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, all(u64::MAX)),
+            InputAdvance::Appended
+        ));
+        assert_eq!(chat.delivered(), [(rows[0].id.unwrap(), "shared".into())]);
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, all(u64::MAX)),
+            InputAdvance::Finished(run) if run.state == RunState::Completed
+        ));
+        assert_eq!(chat.queued(), ["goal"]);
+        assert_eq!(schema::version(&chat.store.connection).unwrap(), version);
+    }
+
+    #[test]
+    fn a_blocked_turn_replacement_leaves_legacy_goal_input_through_its_first_final_boundary() {
+        let (mut chat, goal) = legacy_goal_queue();
+        let block = CommandRequest::new(Command::SetRunState {
+            lease: chat.lease,
+            state: RunState::Blocked,
+            reason: Some("model unavailable".into()),
+        });
+        let CommandResult::Run(blocked) = chat.store.execute(&block, 4).unwrap().result else {
+            unreachable!()
+        };
+        let replace = CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: chat.session_id,
+            branch_id: chat.branch_id,
+            expected_revision: 1,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "retry"),
+            from_queue: None,
+            supersede: Some(blocked.lease()),
+        });
+        let CommandResult::Run(run) = chat.store.execute(&replace, 5).unwrap().result else {
+            unreachable!()
+        };
+        chat.lease = run.lease();
+        let delivered: Vec<_> = chat.delivered().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(delivered, ["shared", "retry"]);
+        assert_eq!(chat.queued(), ["goal"]);
+        assert!(matches!(
+            chat.advance(InputBoundary::Final, all(u64::MAX)),
+            InputAdvance::Finished(run) if run.state == RunState::Completed
+        ));
+        let rows = chat
+            .store
+            .queued_inputs(chat.session_id, chat.branch_id)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].goal_id, Some(goal));
+    }
+
+    #[test]
+    fn enqueue_marks_the_legacy_goal_owner_before_adding_an_ordinary_follow_up() {
+        let (mut chat, goal) = legacy_goal_queue();
+        let ordinary = chat.queue(QueuedInputKind::FollowUp, "chat");
+        assert_eq!(
+            schema::version(&chat.store.connection).unwrap(),
+            schema::GOAL_INPUTS_SCHEMA_VERSION
+        );
+        let rows = chat
+            .store
+            .queued_inputs(chat.session_id, chat.branch_id)
+            .unwrap();
+        assert_eq!((rows[1].goal_id, rows[2].goal_id), (Some(goal), None));
+        chat.advance(InputBoundary::Final, all(u64::MAX));
+        assert_eq!(
+            chat.delivered(),
+            [
+                (rows[0].id.unwrap(), "shared".into()),
+                (ordinary, "chat".into())
+            ]
+        );
+        assert_eq!(chat.queued(), ["goal"]);
+    }
+
     #[test]
     fn editing_one_preview_never_takes_another_message_even_on_replay() {
         let mut chat = Running::new();
@@ -1289,8 +1504,7 @@ mod tests {
             "each input is its own user message, with the input's ID"
         );
         assert_eq!(chat.queue_changes(), before + 1);
-        // Steering never shares a delivery with follow-ups: the follow-up
-        // waits for a final boundary, and a request boundary takes nothing.
+        // Request boundaries leave follow-ups for a final boundary.
         assert_eq!(chat.queued(), ["later"]);
         assert!(matches!(
             chat.advance(InputBoundary::Request, all(u64::MAX)),
@@ -1334,6 +1548,48 @@ mod tests {
             chat.advance(InputBoundary::Final, follow_ups_only),
             InputAdvance::Finished(run) if run.state == RunState::Completed
         ));
+    }
+
+    #[test]
+    fn a_final_flush_keeps_images_and_long_follow_ups_in_the_same_batch() {
+        let mut chat = Running::new();
+        chat.queue(QueuedInputKind::FollowUp, "aaa");
+        chat.queue(QueuedInputKind::FollowUp, "bb");
+        chat.queue(QueuedInputKind::Steering, "c");
+        chat.queue_with(
+            QueuedInputKind::FollowUp,
+            "see shot.png",
+            vec![attachment("shot.png", "image/png", 16)],
+        );
+        chat.queue(QueuedInputKind::FollowUp, "after");
+        let before = chat.queue_changes();
+        chat.advance(InputBoundary::Final, all(5));
+        assert_eq!(chat.queue_changes(), before + 1);
+        assert!(chat.queued().is_empty());
+        let messages = chat.delivered_messages();
+        assert_eq!(messages.len(), 5);
+        assert!(matches!(
+            messages[3].1.content.last(),
+            Some(ContentBlock::Image { .. })
+        ));
+        assert_eq!(messages[4].1, Message::text(Role::User, "after"));
+    }
+
+    #[test]
+    fn one_at_a_time_follow_ups_wait_for_their_own_final_boundary() {
+        let mut chat = Running::new();
+        let delivery = QueueDelivery {
+            follow_up: QueueMode::OneAtATime,
+            ..all(u64::MAX)
+        };
+        chat.queue(QueuedInputKind::FollowUp, "one");
+        chat.queue(QueuedInputKind::Steering, "first");
+        chat.queue(QueuedInputKind::Steering, "second");
+        chat.queue(QueuedInputKind::FollowUp, "two");
+        chat.advance(InputBoundary::Final, delivery);
+        assert_eq!(chat.queued(), ["one", "two"]);
+        chat.advance(InputBoundary::Final, delivery);
+        assert_eq!(chat.queued(), ["two"]);
     }
 
     #[test]
@@ -1423,19 +1679,22 @@ mod tests {
     }
 
     #[test]
-    fn the_default_delivery_takes_one_input_and_a_pause_takes_none() {
+    fn one_at_a_time_delivery_takes_one_input_and_a_pause_takes_none() {
         let mut chat = Running::new();
         chat.queue(QueuedInputKind::Steering, "one");
         chat.queue(QueuedInputKind::Steering, "two");
         chat.queue(QueuedInputKind::Steering, "three");
-        assert!(matches!(
-            chat.store.advance_input(chat.lease, false, 4).unwrap(),
-            InputAdvance::Appended
-        ));
-        assert!(matches!(
-            chat.advance(InputBoundary::Request, QueueDelivery::default()),
-            InputAdvance::Appended
-        ));
+        let delivery = QueueDelivery {
+            steering: QueueMode::OneAtATime,
+            follow_up: QueueMode::OneAtATime,
+            max_batch_bytes: u64::MAX,
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                chat.advance(InputBoundary::Request, delivery),
+                InputAdvance::Appended
+            ));
+        }
         assert_eq!(chat.delivered().len(), 2);
         assert_eq!(chat.queued(), ["three"]);
 

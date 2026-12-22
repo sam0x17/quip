@@ -910,18 +910,20 @@ async fn run_setup(
 
     eprintln!("Starting the Quip user service");
     let expected = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
-    let activated = if import.as_ref().is_some_and(|import| import.cutover) {
+    let (activated, linger) = if import.as_ref().is_some_and(|import| import.cutover) {
         let activated = service
             .activate_setup_cutover(expected, settings, &source.runtime)
             .await?;
         eprintln!(
             "Quip now manages the legacy oMLX port. To restore your previous setup, run `quip migration rollback`."
         );
-        activated
+        (activated, None)
     } else {
-        service.activate_setup(expected, settings).await?
+        service
+            .activate_setup_with_linger(expected, settings)
+            .await?
     };
-    if let Some(notice) = service.linger().await.and_then(Linger::notice) {
+    if let Some(notice) = linger.and_then(Linger::notice) {
         eprintln!("Notice: {notice}");
     }
     if let Some(chats) = import.and_then(|import| import.chats) {

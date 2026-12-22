@@ -20,6 +20,7 @@ pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
 /// Commands that complete their arguments, one row each.
 pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[
     ("mcp", App::mcp_arguments),
+    ("engine", App::engine_arguments),
     ("env", App::environment_arguments),
     ("goal", App::goal_arguments),
 ];
@@ -100,6 +101,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "reconcile",
         "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
     ),
+    ("engine", "restart — Restart the managed inference engine"),
     (
         "probe",
         "Measure how much context and how many instances fit",
@@ -1058,7 +1060,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/40)",
+                &format!("  (1/{})", COMMANDS.len() + EXTENSION_BUILTINS.len()),
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.

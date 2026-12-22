@@ -451,7 +451,7 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
         !text.contains("Available") && !text.contains("1M"),
         "{text}"
     );
-    assert!(text.contains("ctrl+s set as default"), "{text}");
+    assert!(text.contains("ctrl+s apply + edit default"), "{text}");
     state.models[2].local.as_mut().unwrap().resident = true;
     state.models[0].local.as_mut().unwrap().resident = false;
     chat_model_update(&mut app, &state, None);
@@ -706,7 +706,7 @@ async fn remapping_default_keeps_the_hint_and_binding_together() {
     let (tx, mut rx) = mpsc::channel(4);
     app.command("/model", &tx);
     read_inventory(&mut app, &tx, &mut rx);
-    assert!(panel_text(&app, 110).contains("f8 set as default"));
+    assert!(panel_text(&app, 110).contains("f8 apply + edit default"));
     app.key(ctrl_s(), &tx);
     assert!(app.models.modal.is_some() && app.settings.is_none());
     app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
@@ -724,7 +724,7 @@ async fn a_provider_can_apply_to_this_chat_but_cannot_become_the_managed_default
     for _ in 0..2 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     }
-    assert!(!panel_text(&app, 110).contains("set as default"));
+    assert!(!panel_text(&app, 110).contains("apply + edit default"));
     app.key(ctrl_s(), &tx);
     let change = sent_change(&mut rx);
     state.display.model = state.models[1].id.clone();
@@ -760,7 +760,7 @@ async fn a_rebound_model_save_beats_the_probe_letter_on_the_context_row() {
     app.set_keymap(Keymap::test_bindings(&[(AppModelsSave, "")]));
     app.command("/model", &tx);
     read_inventory(&mut app, &tx, &mut rx);
-    assert!(!panel_text(&app, 110).contains("set as default"));
+    assert!(!panel_text(&app, 110).contains("apply + edit default"));
     app.key(ctrl_s(), &tx);
     assert!(app.models.modal.is_some() && app.settings.is_none());
     app.set_keymap(Keymap::test_bindings(&[
@@ -770,7 +770,7 @@ async fn a_rebound_model_save_beats_the_probe_letter_on_the_context_row() {
     app.key(key(KeyCode::BackTab, KeyModifiers::NONE), &tx);
     let panel = panel_text(&app, 110);
     assert!(
-        panel.contains("p set as default") && !panel.contains("p re-probe"),
+        panel.contains("p apply + edit default") && !panel.contains("p re-probe"),
         "{panel}"
     );
     for width in [48, 80, 110] {
@@ -905,7 +905,7 @@ async fn context_shortcuts_respect_cancel_before_save_and_slider_keys() {
         assert!(hint.contains("enter apply · home back"), "{hint}");
         assert!(!text.contains("Home"), "{text}");
         if width >= 80 {
-            assert!(hint.contains("p set as default"), "{hint}");
+            assert!(hint.contains("p apply + edit default"), "{hint}");
         }
     }
     app.key(key(KeyCode::Home, KeyModifiers::NONE), &tx);
@@ -966,7 +966,7 @@ fn context_shortcuts_do_not_claim_the_gpu_tab_binding() {
     let text = panel_text(&app, 120);
     assert!(text.contains("p/home to switch"), "{text}");
     assert!(
-        !text.contains("Home") && !text.contains("p set as default"),
+        !text.contains("Home") && !text.contains("p apply + edit default"),
         "{text}"
     );
 }
@@ -1138,7 +1138,7 @@ fn model_list_shortcuts_filter_catalog_instructions_and_default_actions() {
     let list = panel_text(&app, 120);
     assert!(list.contains("tab to switch"), "{list}");
     assert!(
-        list.contains("f6 next · f8 set as default · escape cancel"),
+        list.contains("f6 next · f8 apply + edit default · escape cancel"),
         "{list}"
     );
     for _ in 0..2 {

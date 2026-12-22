@@ -4,9 +4,52 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Canceled goals stay in history. The terminal hides them from the footer
+and chat picker on both a live update and a fresh connection. A queued
+successor can still appear there.
+
+The command runner can recover a missing OpenSSH agent socket after a
+reboot. It uses a single matching socket in the user's private OpenSSH
+directory. A public-key failure gives guidance for refreshing the chat
+from a working shell. Terminal warnings distinguish SSH destinations
+from option values such as `ConnectTimeout=10`.
+
+A simulated provider checks that the first request after replacing a
+blocked turn includes the queued follow-up and the new prompt as separate
+messages in that order. Replaying the command returns its original
+receipt without another model request. Store tests cover attachments,
+unavailable message data and rollback if the new prompt cannot be saved.
+At a normal turn end, both kinds of pending message now share one
+delivery by default. Automatic compaction keeps the batch together,
+including screenshots. Mid-turn steering uses the configured text budget
+on resume until the first request supplies the chat's actual context limit.
+
+Linux tests simulate a reboot before and after the unit file changes,
+including a failed engine shutdown. They also cover a changed manager
+process, an interrupted repair, a direct package update, a queued source
+update, rollback before publication, and deliberate service stops.
+When the new daemon fails before readiness, a pending systemd retry
+can finish under inhibition before rollback. A live process still
+blocks replacement.
+The terminal offers a confirmed engine restart for stalled loads.
+The daemon checks that the old model worker exited before a restart,
+capacity probe or automatic switch can replace it.
+
+When a llama.cpp load times out, the router must confirm that the worker
+stopped before Quip tries to replace it. If the router cannot confirm
+that, the chat shows recovery instructions and can resume later. A
+simulated router checks two requests sharing a stalled load, a late
+ready reply, an unreadable status and a successful load after exit.
+
 The terminal resolves automatically assigned agent names from the chat's
 child sessions. Tests cover the live wait, its saved row and expanded
 details, including a name that becomes available after the first draw.
+The latest wait keeps a place in the lookup budget on long transcripts.
+Discovery follows short pages when a large child record fills a response.
+
+The model picker distinguishes the current chat from the default saved
+in settings. Setup hints use the selected profile and quote custom state
+and configuration directories.
 
 The terminal keeps a draft behind a recalled navigation command. Tests
 cover picker cancellation, switching away and back, a refused switch and

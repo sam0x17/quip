@@ -31,8 +31,8 @@
 →   Qwen4 35B A3B Standard (8-bit)  qwen4-standard · 62.1 GB · partial 12.3 GB · Apache-2.0
 
   Qwen4 35B A3B Standard (8-bit) is partly downloaded, 12.3 GB of 62.1 GB. Enter finishes the install through the Quip
-  service, continuing from the files already here. Then choose it in /settings on the Model row to switch every chat
-  to it.
+  service, continuing from the files already here. Once listed, choose it in /model for this chat or in /settings to
+  change the default. Chats with their own model keep it.
 
  ↑↓ navigate · enter install · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

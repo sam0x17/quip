@@ -187,7 +187,7 @@ impl Fixture {
     /// The names the worker sends with `nodes`: the child's, from the spawn
     /// in the root's window, and the root's, `main`, in the child's.
     fn names(session: &Session, nodes: &[ConversationNode]) -> crate::transcript::AgentNames {
-        let (mut names, _) = crate::transcript::names_in(nodes);
+        let (mut names, ..) = crate::transcript::names_in(nodes);
         if let Some(parent) = session.parent_id {
             names.insert(parent, "main".into());
         }

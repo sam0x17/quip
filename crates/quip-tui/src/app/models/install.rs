@@ -22,10 +22,9 @@
 //!
 //! The result can switch this chat once the service lists the new model.
 //! "Set as default" opens `/settings`
-//! on the Model row with the model selected. On a Mac its save makes the
-//! model every agent's default from the next turn, as the managed engine
-//! serves every installed model without a restart (MIA4); on Linux the
-//! save restarts the service to load it. Without a managed engine the setup
+//! on the Model row with the model selected. With a managed engine, chats
+//! without their own model follow the saved default from their next turn.
+//! Older services may need to restart. Without a managed engine the setup
 //! command is copied instead. "Measure capacity" requires the engine's
 //! probe target to match the saved default. When a terminal download can
 //! work around a Hugging Face failure through the Pirate Face mirror, which the
@@ -1348,11 +1347,12 @@ impl Screen {
                      setup command copies it.",
                     row.setup
                 ),
-                DefaultAction::Set { restart: false } => "Set as default opens /settings. Saving \
-                    there changes the default for every agent from its next turn."
+                DefaultAction::Set { restart: false } => "Set as default opens /settings. Select \
+                    this model and save. Once the engine lists it, chats without their own model \
+                    use it on the next turn."
                     .into(),
                 DefaultAction::Set { restart: true } => "Set as default opens /settings. Saving \
-                    there changes the default for every agent and restarts the Quip service."
+                    restarts the Quip service. Chats with their own model keep it."
                     .into(),
             }),
             ModelJobPhase::NeedsTerminal | ModelJobPhase::Cancelled | ModelJobPhase::Failed
@@ -2238,7 +2238,13 @@ impl CatalogRow {
                 "Then `{}` in a terminal sets up Quip's managed engine with it.",
                 self.setup
             ),
-            _ => "Then choose it in /settings on the Model row to switch every chat to it.".into(),
+            ModelSwitch::Settings => "Then choose it in /settings on the Model row. Saving \
+                restarts the Quip service."
+                .into(),
+            ModelSwitch::SettingsNextTurn => "Once listed, choose it in /model for this chat or \
+                in /settings to change the default. Chats with their own model keep it."
+                .into(),
+            ModelSwitch::UnreadableSettings { .. } => return self.detail(),
         };
         format!("{install} {then}")
     }

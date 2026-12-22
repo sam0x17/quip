@@ -13,8 +13,8 @@ pub const SUPERSEDED_REASON: &str = "interrupted by the user; superseded by a ne
 pub const SUPERSEDED_CALL: &str = "Not run: the turn was stopped before this call ran.";
 
 /// Ends the live run that `lease` names so a new turn can start on `branch`
-/// in the same transaction, and returns the branch revision the new turn's
-/// user message appends at.
+/// in the same transaction. Return the revision after cleanup and whether
+/// pending ordinary messages should precede the replacement prompt.
 ///
 /// A stopped ordinary turn can yield, as can the stopped
 /// turn of a goal on hold after its attempt has settled. The goal itself
@@ -35,7 +35,7 @@ pub(super) fn end_replaced_run(
     lease: RunLease,
     now: TimestampMs,
     process_exited: Option<&ExitCheck>,
-) -> Result<Revision> {
+) -> Result<(Revision, bool)> {
     let refuse = |reason: &str| Err(StoreError::Conflict(reason.into()));
     let Some(mut run) = commands::live_run(c, session_id)? else {
         return refuse("this chat has no unfinished turn to replace");
@@ -88,8 +88,16 @@ pub(super) fn end_replaced_run(
     } else {
         Some(SUPERSEDED_REASON.into())
     };
+    // Startup recovery marks a turn interrupted unless a tool's outcome
+    // is unknown. Both cases carry the pending queue into the replacement.
+    // A pending pause reserves it for the editor, and a held goal keeps
+    // its own delivery controls.
+    let deliver_pending = matches!(run.state, RunState::Blocked | RunState::Interrupted)
+        && !run.pause_requested
+        && owner.is_none();
     finish(c, &mut run, reason, now)?;
-    Ok(commands::own_branch(c, session_id, branch_id)?.context_revision)
+    let revision = commands::own_branch(c, session_id, branch_id)?.context_revision;
+    Ok((revision, deliver_pending))
 }
 
 pub(super) fn finish(

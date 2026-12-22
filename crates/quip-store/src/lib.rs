@@ -307,8 +307,8 @@ impl Store {
             self.process_exited.as_deref(),
             self.queue_blobs.as_deref(),
         )?;
-        // Only an accepted ordinary prompt alongside a goal can create
-        // two recipients. A stale request or replay needs no backup.
+        // Distinguish the new chat turn's queue from the active goal's.
+        // A stale request or replay needs no backup.
         if execution.disposition == CommandDisposition::Applied
             && let Command::BeginTurn { session_id, .. } = request.command
             && goals::has_active_goal(&tx, session_id)?
@@ -1058,7 +1058,10 @@ fn execute_command(
         path,
         &request.command,
         now,
-        process_exited,
+        commands::RequestContext {
+            process_exited,
+            queue_blobs,
+        },
         request.step_ms,
     )?;
     if let Some(settings) = settings {

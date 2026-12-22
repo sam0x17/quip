@@ -366,7 +366,8 @@ async fn a_model_installs_from_hugging_face_and_installing_it_again_downloads_no
         installed
             .next_step
             .as_deref()
-            .is_some_and(|step| step.contains("/model")
+            .is_some_and(|step| step.contains("/model for this chat")
+                && step.contains("Once the engine lists the model, chats without their own model")
                 && step.contains("next turn")
                 && !step.contains("service restarts")),
         "{installed:#?}"

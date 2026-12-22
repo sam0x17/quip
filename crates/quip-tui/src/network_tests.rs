@@ -1830,7 +1830,7 @@ async fn a_conflicting_deferred_stop_cannot_follow_a_different_goal() {
 #[tokio::test]
 async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for (word, verb) in [("pause", "paused"), ("cancel", "cancelled")] {
+        for (word, verb) in [("pause", "paused"), ("cancel", "cleared")] {
             let (_directory, paths, listener) = fixture();
             let (session, _) = session();
             let session_id = session.id;
@@ -5869,6 +5869,125 @@ fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerR
         gpu_wait: gpu_wait.map(str::to_owned),
         probe: None,
     })
+}
+
+#[tokio::test]
+async fn engine_restart_sends_one_forced_request_alongside_a_pending_receipt() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (answer, expected) in [
+            (Some(Ok(engine_status(None))), None),
+            (
+                Some(Ok(engine_status_from(EngineBackend::Omlx, None))),
+                None,
+            ),
+            (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "probe in progress",
+                ))),
+                Some("probe in progress"),
+            ),
+            (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "unmanaged engine",
+                ))),
+                Some("unmanaged engine"),
+            ),
+            (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "status read failed",
+                ))),
+                Some("status read failed"),
+            ),
+            (
+                Some(Ok(engine_status_from(EngineBackend::None, None))),
+                Some("outcome unknown"),
+            ),
+            (None, Some("outcome unknown")),
+        ] {
+            let (_directory, paths, listener) = fixture();
+            let (updates, mut rx) = mpsc::channel(8);
+            let mut worker = worker(paths);
+            worker.updates = updates;
+            worker.pending = Some(Pending {
+                action: ClientAction::Engine(EngineCommand::Status),
+                after: After::Submit {
+                    draft: "Unacknowledged input".into(),
+                },
+            });
+            worker.handle(Action::RestartEngine).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::Engine(EngineCommand::Restart { force: true })
+            ));
+            if let Some(answer) = answer {
+                reply_result(&mut stream, &request, answer).await;
+            }
+            drop(stream);
+            let update = tokio::select! {
+                _ = listener.accept() => panic!("restart was replayed"),
+                update = rx.recv() => update.unwrap(),
+            };
+            let Update::EngineRestarted(result) = update else {
+                panic!("restart needs a separate receipt");
+            };
+            if let Some(expected) = expected {
+                let message = result.unwrap_err();
+                assert!(message.contains(expected), "{message}");
+                let uncertain = matches!(expected, "status read failed" | "outcome unknown");
+                assert_eq!(message.contains("outcome unknown"), uncertain, "{message}");
+                assert_eq!(
+                    message.contains("quip engine status"),
+                    uncertain,
+                    "{message}"
+                );
+                if uncertain {
+                    assert!(!message.contains("restart failed"), "{message}");
+                }
+            } else {
+                result.unwrap();
+            }
+            assert!(matches!(worker.pending.unwrap().after,
+                After::Submit { draft } if draft == "Unacknowledged input"));
+            assert!(rx.try_recv().is_err());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn engine_restart_reports_an_unavailable_daemon_and_reopens_on_version_mismatch() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.handle(Action::RestartEngine).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut request = read_request(&mut stream).await;
+        request.version += 1;
+        let refusal = ProtocolError::new(ErrorCode::VersionMismatch, "newer daemon");
+        reply_result(&mut stream, &request, Err(refusal)).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Upgrade { draft: None })
+        ));
+        drop(listener);
+        worker.handle(Action::RestartEngine).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::EngineRestarted(Err(message))) if message.contains("not sent")
+        ));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

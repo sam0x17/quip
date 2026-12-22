@@ -1336,6 +1336,7 @@ pub(crate) mod linux {
                     let child = if models.len() == 1
                         && slot.is_none()
                         && !Path::new("independent-worker").exists()
+                        && !Path::new("exit-with-router").exists()
                     {
                         std::process::Command::new("/bin/sleep").arg("600").spawn()
                     } else {
@@ -1721,6 +1722,9 @@ pub(crate) mod linux {
         let engine =
             LlamaEngine::launch_inventory(first, Some(gpu), others, stores, layout).await?;
         inherited_stores(engine.pid(), &paths);
+        // Inventory workers follow the router lifetime even when a
+        // pressure fallback leaves just one model and one slot.
+        fs::write(generation.join("exit-with-router"), [])?;
         fs::write(
             generation.join("metrics"),
             "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
@@ -2198,6 +2202,9 @@ pub(crate) mod linux {
         assert_eq!(engine.status().await.unwrap(), None);
         assert!(worker.try_wait().unwrap().is_none());
         assert!(!engine.gate.slots.exited.is_cancelled());
+        let reason = engine.confirm_worker_exit().await.unwrap_err().to_string();
+        assert!(reason.contains("could not confirm that all workers exited"));
+        assert!(worker.try_wait().unwrap().is_none());
         drop(input);
         assert!(
             timeout(Duration::from_secs(5), worker.wait())
@@ -2207,6 +2214,7 @@ pub(crate) mod linux {
                 .success()
         );
         engine.wait_for_exit().await.unwrap();
+        engine.confirm_worker_exit().await.unwrap();
         assert!(engine.gate.slots.exited.is_cancelled());
     }
 

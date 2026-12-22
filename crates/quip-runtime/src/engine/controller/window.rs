@@ -531,7 +531,7 @@ impl Managed {
             routes.revoke();
             return Err(error);
         }
-        self.process = None;
+        self.finish_retirement().await?;
         if routes.swap_stop_requested() {
             routes.revoke();
             self.relaunch_pending = Some(Relaunch::Saved);
@@ -557,7 +557,7 @@ impl Managed {
                         .expect("new window worker")
                         .force_stop()
                         .await?;
-                    self.process = None;
+                    self.finish_retirement().await?;
                     return Ok(SwapEnd::Stopped);
                 }
                 Err(error) => {

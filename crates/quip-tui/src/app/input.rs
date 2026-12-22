@@ -110,6 +110,7 @@ impl App {
                 || self.directory_prompt.is_some()
                 || self.import_prompt.is_some()
                 || self.models.removal.is_some()
+                || self.restart.open()
                 || self.reduction_open()
                 || self.delete_dialog.is_some()
                 || self.picker_delete.is_some();
@@ -138,6 +139,10 @@ impl App {
         }
         if self.anonymous.prompt.is_some() {
             self.anonymous_key(key, actions);
+            return false;
+        }
+        if self.restart.open() {
+            self.restart_key(key, actions);
             return false;
         }
         if self.reduction_key(key, actions) || self.agent_key(key, actions) {
@@ -606,6 +611,7 @@ impl App {
             || self.mcp_shown()
             || self.reload_shown()
             || self.rename_dialog.is_some()
+            || self.restart.open()
             || self.delete_dialog.is_some()
             || self.picker_delete.is_some()
             || self.settings.is_some()

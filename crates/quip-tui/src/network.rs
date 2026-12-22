@@ -6,6 +6,7 @@ pub(crate) mod binding;
 mod chat_flags;
 mod clipboard;
 mod directory;
+mod engine;
 mod environment;
 mod extensions;
 mod fresh;
@@ -206,6 +207,8 @@ pub(crate) enum Action {
     /// A capacity status read in the background: for the banner, after a
     /// settings save and when `/model` opens. Its refusal is not a notice.
     CapacityCheck,
+    /// Explicit confirmation in the host-wide `/engine restart` dialog.
+    RestartEngine,
     /// The Quip service's model install jobs: read, followed, started and
     /// stopped for `/model`'s install screens and the footer. Answers
     /// arrive as [`Update::ModelJobs`].
@@ -617,6 +620,7 @@ pub(crate) enum Update {
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
     GpuWait(Option<String>),
+    EngineRestarted(Result<(), String>),
     /// A shared pool changed since the last capacity or model read.
     Pool(Option<PoolStatus>),
     /// The daemon's capacity and probe run, or why it refused the request,
@@ -2171,6 +2175,10 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::RestartEngine = action {
+            self.restart_engine();
+            return Ok(());
+        }
         if let Action::Capacity(command) = action {
             self.capacity(command, true).await;
             return Ok(());
@@ -2564,6 +2572,7 @@ impl Worker {
             | Action::ReduceContext(_)
             | Action::Capacity(_)
             | Action::CapacityCheck
+            | Action::RestartEngine
             | Action::ModelJobs(_)
             | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)

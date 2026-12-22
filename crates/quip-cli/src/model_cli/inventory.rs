@@ -115,6 +115,10 @@ impl Platform {
         }
     }
 
+    fn setup_command(self, model: &str, config_flag: &str, state_flag: &str) -> String {
+        format!("{} --model {model}{config_flag}{state_flag}", self.setup())
+    }
+
     pub(crate) fn model_name(self, entry: &CatalogEntry) -> &'static str {
         match self {
             Self::MacMlx => entry.name,
@@ -148,19 +152,43 @@ pub(crate) struct Host {
     /// The earlier install, whose models `/settings` and `quip setup` verify
     /// and reuse on a Mac.
     pub(crate) legacy: Option<LegacySource>,
-    /// The config directory a `quip` command without `--config-dir` uses,
-    /// or `None` when it cannot tell.
-    pub(crate) default_config: Option<PathBuf>,
+    /// The directories a bare `quip` uses, when known.
+    pub(crate) defaults: Option<RuntimePaths>,
 }
 
 impl Host {
+    /// The command shown by the settings editor when no local engine is configured.
+    pub(crate) fn setup_command(&self, paths: &RuntimePaths, id: &str) -> Option<String> {
+        let entry = MODEL_CATALOG.iter().find(|entry| entry.id == id)?;
+        let flag = config_flag(&paths.config, self);
+        let platform = self.platform?;
+        Some(platform.setup_command(entry.id, &flag, &self.state_flag(paths)))
+    }
+
+    /// Setup activates the service bound to this state and config pair.
+    fn state_flag(&self, paths: &RuntimePaths) -> String {
+        let default = self.defaults.as_ref().map(|d| &d.state);
+        if default == Some(&paths.state) {
+            String::new()
+        } else {
+            format!(
+                " --state-dir {}",
+                shell_words::quote(&paths.state.to_string_lossy())
+            )
+        }
+    }
+
+    pub(crate) fn inventory_for(&self, paths: &RuntimePaths) -> Inventory {
+        let mut models = inventory(&paths.config, self);
+        models.state_flag = self.state_flag(paths);
+        models
+    }
+
     pub(crate) fn current() -> Self {
         Self {
             platform: Platform::current(),
             legacy: LegacySource::from_environment(None, None).ok(),
-            default_config: RuntimePaths::from_environment()
-                .ok()
-                .map(|paths| paths.config),
+            defaults: RuntimePaths::from_environment().ok(),
         }
     }
 }
@@ -216,6 +244,8 @@ pub(crate) struct Inventory {
     /// ` --config-dir PATH` when the commands Quip prints must name the
     /// config directory, which is not the one a bare `quip` uses.
     config_flag: String,
+    /// Setup also uses the state directory for the engine and service.
+    state_flag: String,
     /// The install jobs `list` and `available` show beside the models.
     jobs: ServiceJobs,
 }
@@ -255,7 +285,8 @@ pub(crate) struct ServiceJobs {
 }
 
 pub(super) fn config_flag(config: &Path, host: &Host) -> String {
-    if host.default_config.as_deref().map(absolute).as_deref() == Some(config) {
+    let default = host.defaults.as_ref().map(|d| d.config.as_path());
+    if default == Some(config) {
         String::new()
     } else {
         format!(
@@ -275,6 +306,7 @@ pub(crate) fn catalog_commands(paths: &RuntimePaths, catalog: &mut ModelCatalog)
         return;
     };
     let flag = config_flag(&absolute(&paths.config), &host);
+    let state_flag = host.state_flag(paths);
     if let ModelSwitch::UnreadableSettings { doctor, .. } = &mut curated.switch {
         *doctor = format!("quip doctor{flag}");
     }
@@ -283,7 +315,7 @@ pub(crate) fn catalog_commands(paths: &RuntimePaths, catalog: &mut ModelCatalog)
             return false;
         }
         row.download = format!("quip model download {}{flag}", row.id);
-        row.setup = format!("{} --model {}{flag}", platform.setup(), row.id);
+        row.setup = platform.setup_command(&row.id, &flag, &state_flag);
         true
     });
 }
@@ -309,6 +341,7 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
             backend,
             models: Vec::new(),
             config_flag,
+            state_flag: String::new(),
             jobs: ServiceJobs::default(),
         };
     };
@@ -369,6 +402,7 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
         backend,
         models,
         config_flag,
+        state_flag: String::new(),
         jobs: ServiceJobs::default(),
     }
 }
@@ -550,14 +584,9 @@ impl Inventory {
         format!("quip model download {}{}", entry.id, self.config_flag)
     }
 
-    /// The command that sets up the managed engine with `entry`.
-    fn setup_command(&self, platform: Platform, entry: &CatalogEntry) -> String {
-        format!(
-            "{} --model {}{}",
-            platform.setup(),
-            entry.id,
-            self.config_flag
-        )
+    /// The command that sets up the managed engine with `model`.
+    fn setup_command(&self, platform: Platform, model: &str) -> String {
+        platform.setup_command(model, &self.config_flag, &self.state_flag)
     }
 
     fn doctor_command(&self) -> String {
@@ -598,7 +627,7 @@ impl Inventory {
                     ModelState::Unknown(reason) => CatalogModelState::Unknown(reason.clone()),
                 },
                 download: self.download_command(model.entry),
-                setup: self.setup_command(platform, model.entry),
+                setup: self.setup_command(platform, model.entry.id),
                 install: self.install_facts(platform, model),
             })
             .collect();
@@ -885,11 +914,7 @@ impl Inventory {
         if matches!(switch, ModelSwitch::UnreadableSettings { .. }) {
             return Ok(());
         }
-        let setup = crate::terminal_safe(&format!(
-            "{} --model ID{}",
-            platform.setup(),
-            self.config_flag
-        ));
+        let setup = crate::terminal_safe(&self.setup_command(platform, "ID"));
         writeln!(
             output,
             "\nA download stages and verifies the files, resumes a partial one, and only \
@@ -899,12 +924,12 @@ impl Inventory {
             output,
             "{}",
             match switch {
-                ModelSwitch::Settings => "To switch every chat to a downloaded model, choose it \
+                ModelSwitch::Settings => "To make a downloaded model the default, choose it \
                                           in /settings on the Model row."
                     .to_owned(),
                 ModelSwitch::SettingsNextTurn => "Choose a downloaded model in /settings on the \
-                    Model row. Chats without their own model use the new default on the next \
-                    turn without a restart."
+                    Model row. Once the engine lists it, chats without their own model use it on \
+                    the next turn."
                     .to_owned(),
                 _ => format!(
                     "To run a model on Quip's managed engine, `{setup}` sets the engine up with \
@@ -1078,7 +1103,7 @@ fn overview_offers_offline_verification_for_complete_owner_controlled_copies() {
         let host = Host {
             platform: Some(platform),
             legacy: None,
-            default_config: Some(config.clone()),
+            defaults: Some(RuntimePaths::new(root.path().join("state"), &config).unwrap()),
         };
         let entry = &MODEL_CATALOG[0];
         let directory = config.join("models").join(entry.id);

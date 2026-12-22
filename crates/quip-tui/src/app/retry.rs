@@ -96,7 +96,9 @@ fn block_end(previous: Option<&Run>, next: &Run) -> Option<String> {
     {
         return None;
     }
-    let reason = next.reason.as_deref()?.trim();
+    let reason = super::engine::load_failure(next)
+        .map(|(cause, _)| cause)
+        .unwrap_or(next.reason.as_deref()?.trim());
     (!reason.is_empty() && reason != ENGINE_DISABLED_RUN_REASON).then(|| format!("Error: {reason}"))
 }
 

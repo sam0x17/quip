@@ -641,6 +641,9 @@ impl EngineController {
                 ),
             )));
         };
+        if let Err(error) = managed.release_retired() {
+            return Err(Box::new((self, error)));
+        }
         if managed.inhibited && trigger != CapacityTrigger::Explicit {
             return Err(Box::new((
                 self,
@@ -1178,13 +1181,17 @@ impl ProbeHost for DaemonHost {
         routes.check_probe_stop()?;
         routes.revoke();
         if let Err(error) = process.stop_prepared(permit).await {
-            // Whatever is left of it must not hold the lease for the probe.
-            let _ = process.force_stop().await;
-            managed.process = None;
+            // Keep an unreaped router under observation. Restoration must
+            // not launch another generation over it or a surviving worker.
+            if process.force_stop().await.is_ok() {
+                managed.retire_process();
+            }
             return Err(ProductionError::Failed(error.to_string()));
         }
-        managed.process = None;
-        Ok(())
+        managed
+            .finish_retirement()
+            .await
+            .map_err(|error| ProductionError::Failed(error.to_string()))
     }
 
     async fn launch_measured(

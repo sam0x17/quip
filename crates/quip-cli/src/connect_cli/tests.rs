@@ -170,6 +170,59 @@ fn chat(cwd: &Path) -> Session {
 }
 
 #[tokio::test]
+async fn connect_missing_remote_socket_explains_stopped_service_and_interrupted_update() {
+    let (_root, paths) = fake_daemon::paths();
+    let service = paths.config.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    std::fs::write(
+        service.join("owner.json"),
+        r#"{"current":{"installed":true,"enabled":false,"inhibited":true}}"#,
+    )
+    .unwrap();
+    let Err(error) = Client::connect(&paths).await else {
+        panic!("no daemon is listening")
+    };
+    let message = remote::connection_error(&paths, &error);
+    assert!(message.contains("`quip daemon status` on the remote host"));
+    assert!(message.contains("`quip daemon start`"));
+    assert!(!message.contains("os error") && !message.contains("daemon.sock"));
+    let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+    assert_eq!(remote::connection_error(&paths, &refused.into()), message);
+
+    std::fs::write(
+        service.join("owner.json"),
+        r#"{"pending":"committing_stop","current":{"installed":true,"enabled":false,"inhibited":true}}"#,
+    )
+    .unwrap();
+    let update = service.join("update.json");
+    std::fs::write(&update, r#"{"phase":"applying","restart":true}"#).unwrap();
+    let message = remote::connection_error(&paths, &error);
+    assert!(message.contains("`quip daemon status` on the remote host"));
+    if cfg!(target_os = "linux") {
+        assert!(message.contains("`committing_stop`"));
+        assert!(message.contains("`quip daemon start`"));
+        assert!(!message.contains("`quip update --wait`"));
+    } else {
+        assert!(message.contains("`quip update --wait`"));
+        assert!(!message.contains("`quip daemon start`"));
+    }
+
+    std::fs::write(&update, r#"{"phase":{"drain":{"step":"published"}}}"#).unwrap();
+    let message = remote::connection_error(&paths, &error);
+    assert!(message.contains("`--activate-drained`"));
+    assert!(!message.contains("`quip daemon start`"));
+}
+
+#[test]
+fn connect_preserves_remote_socket_errors_other_than_absence() {
+    let (_root, paths) = fake_daemon::paths();
+    let error = quip_runtime::RuntimeError::ForeignPeer;
+    let message = remote::connection_error(&paths, &error);
+    assert!(message.contains(&error.to_string()));
+    assert!(!message.contains("`quip daemon start`"));
+}
+
+#[tokio::test]
 async fn connect_name_lookup_checks_all_pages_and_rejects_ambiguity() {
     for scoped in [true, false] {
         let (_root, paths) = fake_daemon::paths();

@@ -135,6 +135,23 @@ impl App {
                 return false;
             }
         };
+        // A previously cleared goal can be the first card on reconnect.
+        // Repeating clear has no receipt and must not target the next goal.
+        if let Command::Change(target, Change::Cancel) = &command
+            && !self.pending
+            && !self.switching
+            && self.goal_command_branch().is_some()
+            && self.started_goal.is_none()
+            && self.goal_loaded
+            && let Some(card) = &self.goal
+            && card.status == quip_types::GoalStatusKind::Cancelled
+            && (target.is_none() || *target == card.id)
+        {
+            self.status.clear();
+            self.notice("Goal already cleared.".into());
+            self.finish_command_input(false);
+            return true;
+        }
         let read_only = matches!(
             command,
             Command::Help | Command::Status(_) | Command::List(_)
@@ -521,6 +538,28 @@ mod tests {
             app.queued_goal_previews().next(),
             Some(("/goal edit revise", true))
         );
+    }
+
+    #[test]
+    fn repeating_clear_on_a_saved_cancellation_leaves_the_next_goal_alone() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session_id = app.session.as_ref().unwrap().id;
+        let id = GoalId::new();
+        let Update::GoalCard { mut goal, .. } = card(session_id, id) else {
+            unreachable!();
+        };
+        goal.as_mut().unwrap().status = GoalStatusKind::Cancelled;
+        app.update(Update::GoalCard { session_id, goal });
+        for command in ["/goal clear".into(), format!("/goal clear {id}")] {
+            app.editor.set_text(&command).unwrap();
+            app.command(&command, &tx);
+            assert!(app.editor.is_empty() && app.status.is_empty());
+            assert!(!app.pending && app.queued_goal_previews().next().is_none());
+        }
+        app.update(card(session_id, GoalId::new()));
+        app.follow_goal_commands(&tx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

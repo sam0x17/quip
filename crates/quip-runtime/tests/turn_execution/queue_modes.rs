@@ -203,8 +203,7 @@ async fn cancelling_output_recovery_stops_the_turn_without_executing_the_discard
     daemon.stop().await;
 }
 
-/// Steering batches by default. Live settings can also batch follow-ups
-/// or deliver each steering input separately.
+/// Both kinds batch by default. A live change applies to the next delivery.
 #[tokio::test]
 async fn queued_input_follows_the_modes_saved_at_each_boundary() {
     let (listener, endpoint) = listener().await;
@@ -269,18 +268,23 @@ async fn queued_input_follows_the_modes_saved_at_each_boundary() {
         ["follow one", "follow two"]
     );
     let mut settings = startup.settings.clone();
-    settings.follow_up_mode = QueueMode::All;
+    assert_eq!(settings.follow_up_mode, QueueMode::All);
+    settings.follow_up_mode = QueueMode::OneAtATime;
     let changed = store.update(&startup.stamp, settings.clone()).unwrap();
     reply(&mut call, &settings::stop()).await;
 
     let (mut call, body) = request(&listener).await;
-    assert_eq!(delivered(&body), ["follow one", "follow two"]);
+    assert_eq!(delivered(&body), ["follow one"]);
+    assert_eq!(queued(&mut client, &session).await, ["follow two"]);
+    reply(&mut call, &settings::stop()).await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(delivered(&body), ["follow two"]);
+    assert!(queued(&mut client, &session).await.is_empty());
     reply(&mut call, &settings::stop()).await;
     let finished = finished_run(&mut client, run.id).await;
     assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
 
     settings.steering_mode = QueueMode::OneAtATime;
-    settings.follow_up_mode = QueueMode::OneAtATime;
     let restored = store.update(&changed.stamp, settings).unwrap();
     assert!(
         restored.toml.contains("steering_mode = \"one-at-a-time\""),
@@ -361,6 +365,34 @@ async fn an_all_delivery_leaves_what_the_recent_tail_cannot_hold_queued() {
     let finished = finished_run(&mut client, run.id).await;
     assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
     assert!(queued(&mut client, &session).await.is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_final_reply_flushes_all_pending_messages_in_one_request_by_default() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, _, _) = start_saved(&fixture, &endpoint, Settings::default()).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "Initial question").await;
+    let (mut call, _) = request(&listener).await;
+    for (kind, text) in [
+        (QueuedInputKind::FollowUp, "one"),
+        (QueuedInputKind::Steering, "first"),
+        (QueuedInputKind::FollowUp, "two"),
+    ] {
+        queue(&mut client, &session, &run, kind, text).await;
+    }
+    reply(&mut call, &settings::stop()).await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(delivered(&body), ["first", "one", "two"]);
+    assert!(queued(&mut client, &session).await.is_empty());
+    reply(&mut call, &settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
     drop(client);
     daemon.stop().await;
 }

@@ -147,13 +147,9 @@ pub struct Settings {
     pub retry: RetrySettings,
     /// Deliver pending steering together at the next safe boundary by
     /// default. Explicit one-at-a-time delivery remains available.
-    #[serde(
-        default = "default_steering",
-        skip_serializing_if = "is_default_steering"
-    )]
+    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
     pub steering_mode: QueueMode,
-    /// How queued follow-ups reach a turn where it would end, as
-    /// `steering_mode` says for steering.
+    /// Deliver pending follow-ups together when the turn would end by default.
     #[serde(default, skip_serializing_if = "QueueMode::is_default")]
     pub follow_up_mode: QueueMode,
     /// `[providers]`: external providers whose models chats can use.
@@ -187,14 +183,6 @@ pub struct Settings {
     pub capacity: CapacitySettings,
 }
 
-fn default_steering() -> QueueMode {
-    QueueModes::default().steering
-}
-
-fn is_default_steering(mode: &QueueMode) -> bool {
-    *mode == default_steering()
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -220,7 +208,7 @@ impl Default for Settings {
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
             retry: RetrySettings::default(),
-            steering_mode: default_steering(),
+            steering_mode: QueueMode::default(),
             follow_up_mode: QueueMode::default(),
             providers: ProvidersSettings::default(),
             security: SecurityPreferences::default(),

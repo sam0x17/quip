@@ -16,8 +16,8 @@ cursor hidden
 13 34..74 fg=#ff14be
 15 0..74 fg=#ff14be
 16 0..74 fg=#ff14be
-17 0..76 fg=#ff14be
-18 0..19 fg=#ff14be
+17 0..74 fg=#ff14be
+18 0..70 fg=#ff14be
 20 0..44 fg=#ff14be
 21 0..80 fg=#5e90ff
 22 0..80 fg=#7f7f7f

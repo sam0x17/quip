@@ -931,6 +931,114 @@ async fn a_later_save_does_not_relabel_an_in_flight_gpu_launch() {
     fixture.stop().await;
 }
 
+fn surviving_worker(pid: u32) -> tokio::process::Child {
+    // A child in the same process group outlives the router, as a GPU
+    // worker stuck in the driver can. Keep it under the test's control.
+    tokio::process::Command::new("/bin/cat")
+        .env_clear()
+        .process_group(i32::try_from(pid).unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_planned_window_switch_waits_for_the_previous_workers() {
+    let mut fixture = Fixture::start().await;
+    let mut worker = surviving_worker(fixture.controller.monitor().process_id.unwrap());
+    let input = worker.stdin.take().unwrap();
+    let full = fixture.request(true);
+    let error = fixture.swap().await.unwrap_err();
+    assert!(error.to_string().contains("could not confirm"), "{error}");
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+    assert!(!fixture.routes.is_available());
+    assert!(matches!(bounded(full).await.unwrap(), Routing::Blocked(_)));
+    assert!(worker.try_wait().unwrap().is_none());
+    drop(input);
+    assert!(bounded(worker.wait()).await.unwrap().success());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn an_unexpected_router_exit_cannot_restore_a_window_over_a_surviving_worker() {
+    let mut fixture = Fixture::start().await;
+    let full = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let long = ready(full, FULL_CONTEXT_TOKENS).await;
+    let mut worker = surviving_worker(fixture.controller.monitor().process_id.unwrap());
+    let input = worker.stdin.take().unwrap();
+    let router = fixture.controller.process().unwrap();
+    router.force_stop().await.unwrap();
+    bounded(router.wait_for_exit()).await.unwrap();
+    fixture.controller.exited();
+    assert!(long.revoked.is_cancelled());
+    drop(long);
+    assert!(!fixture.controller.has_process());
+    let error = fixture.swap().await.unwrap_err();
+    assert!(error.to_string().contains("could not confirm"));
+    assert!(!fixture.routes.is_available());
+    let restart = fixture
+        .controller
+        .command(&fixture.paths, EngineCommand::Restart { force: true })
+        .await
+        .unwrap_err();
+    assert_eq!(restart.code, ErrorCode::Busy);
+    assert!(restart.message.contains("workers exited"));
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    assert!(worker.try_wait().unwrap().is_none());
+    drop(input);
+    assert!(bounded(worker.wait()).await.unwrap().success());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_reaped_router_does_not_let_a_restart_bypass_its_surviving_worker() {
+    let mut fixture = Fixture::start().await;
+    let paths = &fixture.paths;
+    let mut worker = surviving_worker(fixture.controller.monitor().process_id.unwrap());
+    let input = worker.stdin.take().unwrap();
+    let restart = EngineCommand::Restart { force: true };
+    let error = bounded(fixture.controller.command(paths, restart))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("could not confirm"));
+    // The server would immediately observe another exit on this handle
+    // and call exited(), losing the outstanding checks.
+    assert!(!fixture.controller.has_process());
+    assert!(fixture.controller.monitor().inhibited);
+    assert!(!fixture.routes.is_available());
+    for command in [EngineCommand::Start, restart] {
+        let error = bounded(fixture.controller.command(paths, command))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert!(error.message.contains("workers exited"));
+    }
+    let Err(refused) = fixture
+        .controller
+        .begin_probe(paths, Default::default())
+        .await
+    else {
+        panic!("a probe could launch beside the surviving worker");
+    };
+    let (controller, error) = *refused;
+    fixture.controller = controller;
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(error.message.contains("workers exited"));
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+    assert!(worker.try_wait().unwrap().is_none());
+    drop(input);
+    assert!(bounded(worker.wait()).await.unwrap().success());
+    let replacement = bounded(fixture.controller.command(paths, EngineCommand::Start))
+        .await
+        .unwrap();
+    assert!(replacement.process_id.is_some() && !replacement.inhibited);
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    fixture.stop().await;
+}
+
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 async fn an_old_gpu_ticket_is_revoked_without_blocking_a_new_generation() {

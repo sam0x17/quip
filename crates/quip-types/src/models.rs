@@ -149,26 +149,21 @@ pub enum ModelCatalog {
 }
 
 /// The curated models for this platform, in catalog order, and how one
-/// becomes the model every chat uses.
+/// becomes the default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CuratedModels {
     pub models: Vec<CatalogModel>,
     pub switch: ModelSwitch,
 }
 
-/// How a curated model becomes the model every chat uses, which depends on
-/// the engine the saved settings choose.
+/// How to change the default model. A chat's explicit selection takes priority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSwitch {
-    /// Choosing a downloaded model in `/settings` on the Model row switches
-    /// to it, as llama.cpp on Linux does; `/settings` refuses files that are
-    /// not verified.
+    /// Older services restart when saving the default in `/settings`.
     Settings,
-    /// Choosing an installed model in `/settings` on the Model row makes it
-    /// every chat's default from its next turn, without a restart, as
-    /// managed oMLX on Apple Silicon does. `/settings` offers only installed
-    /// models; `/model` installs the others.
+    /// Once the managed engine lists the saved model, chats without a
+    /// selection use it on their next turn. Both managed engines support this.
     SettingsNextTurn,
     /// No managed engine is set up, or an inference server Quip does not
     /// manage is: each model's [`CatalogModel::setup`] command sets up the
@@ -238,7 +233,7 @@ pub struct InstallFacts {
     /// The verified GGUF tier, or the default download tier when absent.
     /// Platforms without GGUF weights leave this unset.
     pub quantization: Option<String>,
-    /// The saved settings run this model, so it is every chat's default.
+    /// The saved settings name this model as the default.
     pub configured: bool,
 }
 

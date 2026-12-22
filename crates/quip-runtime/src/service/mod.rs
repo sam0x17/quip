@@ -198,6 +198,17 @@ impl ServiceManager {
 
     /// Install an owned registration, disabled and inhibited until explicit start.
     pub async fn install(&self) -> ServiceResult<ServiceStatus> {
+        self.install_registration().await.map(|(status, _)| status)
+    }
+
+    /// Prepare the user manager for boot on a fresh CLI install. The service
+    /// itself remains disabled until the user starts it.
+    pub async fn install_with_linger(&self) -> ServiceResult<(ServiceStatus, Option<Linger>)> {
+        let (status, first_install) = self.install_registration().await?;
+        Ok((status, self.install_linger(first_install).await))
+    }
+
+    async fn install_registration(&self) -> ServiceResult<(ServiceStatus, bool)> {
         let layout = ownership::paths(&self.spec, true)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
@@ -207,7 +218,7 @@ impl ServiceManager {
         self.install_inner(&layout).await
     }
 
-    async fn install_inner(&self, layout: &Layout) -> ServiceResult<ServiceStatus> {
+    async fn install_inner(&self, layout: &Layout) -> ServiceResult<(ServiceStatus, bool)> {
         let old = ownership::read(layout)?;
         if let Some(old) = &old {
             ownership::check_registration(layout, old)?;
@@ -260,7 +271,8 @@ impl ServiceManager {
         {
             return self
                 .status_from(layout, old.as_ref().expect("existing manifest"))
-                .await;
+                .await
+                .map(|status| (status, false));
         }
         let mut manifest = Manifest {
             application: layout.name.as_str().into(),
@@ -293,7 +305,7 @@ impl ServiceManager {
         }
         .await;
         match result {
-            Ok(status) => Ok(status),
+            Ok(status) => Ok((status, old.is_none())),
             Err(error) => {
                 if let Err(rollback) = self.restore_install(layout, &manifest, old.as_ref()).await {
                     return Err(ServiceError::Degraded(format!(
@@ -308,10 +320,11 @@ impl ServiceManager {
     pub async fn start(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
-        update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
         self.verify_cutover_start(&layout).await?;
+        self.recover_interrupted_start(&layout).await?;
+        update::require_no_update(&layout)?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -603,7 +616,22 @@ impl ServiceManager {
                 .installed
                 .then(|| manifest.current.executable.clone())
         };
-        let manager = self.inspect_manager(layout, Some(manifest)).await?;
+        let manager = match self.inspect_manager(layout, Some(manifest)).await {
+            // A failed candidate may be between attempts. Allow update's
+            // read-only preflight to see that delay and resume rollback.
+            Err(ServiceError::ManagerTransition(_))
+                if self.spec.platform == ServicePlatform::Systemd
+                    && matches!(
+                        manifest.pending.as_deref(),
+                        Some("starting" | "start_failed")
+                    )
+                    && ownership::read_update(layout)?
+                        .is_some_and(|update| update.keeps_boot_enabled()) =>
+            {
+                self.failed_activation_view(layout, manifest).await?
+            }
+            result => result?,
+        };
         // Setup and update use this snapshot before recording a transaction.
         // A missing desktop job cannot use the user domain's enabled state.
         manager.check_session(&manifest.current)?;

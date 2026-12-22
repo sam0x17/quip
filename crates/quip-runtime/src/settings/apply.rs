@@ -526,7 +526,7 @@ lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
 default_project_trust = "never"
 steering_mode = "one-at-a-time"
-follow_up_mode = "all"
+follow_up_mode = "one-at-a-time"
 "#,
         ) + r#"
 [appearance]

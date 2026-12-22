@@ -774,13 +774,16 @@ fn permission_words(permissions: AgentPermissions) -> String {
 /// Names for the agents `nodes` refer to that the nodes themselves give: a
 /// spawn's explicit `name` and the ID its result recorded. The rest are what the
 /// client must ask the daemon for: every agent a call, an `agent_list`
-/// result or a message refers to, the first 256 of them. Only the results
-/// of spawns and lists are read.
-pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId>) {
+/// result or a message refers to, up to 256. The latest child wait gets
+/// a slot here and priority when the worker runs out of lookups.
+pub(crate) fn names_in(
+    nodes: &[ConversationNode],
+) -> (AgentNames, Vec<SessionId>, Option<SessionId>) {
     const LIMIT: usize = 256;
     let mut spawns = HashMap::new();
     let mut lists: HashSet<&str> = HashSet::new();
     let mut known = AgentNames::new();
+    let mut waited_for = None;
     let mut referred = Vec::new();
     let mut seen = HashSet::new();
     let mut refer = |id: Option<SessionId>| {
@@ -811,9 +814,12 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                         Some(AgentCall::List) => {
                             lists.insert(call_id);
                         }
+                        Some(AgentCall::WaitChild(Some(id))) => {
+                            waited_for = Some(id);
+                            refer(Some(id));
+                        }
                         Some(
                             AgentCall::Send { recipient: id, .. }
-                            | AgentCall::WaitChild(id)
                             | AgentCall::Interrupt(id)
                             | AgentCall::FollowUp { agent: id, .. }
                             | AgentCall::Result(id),
@@ -863,7 +869,14 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
         }
     }
     referred.retain(|id| !known.contains_key(id));
-    (known, referred)
+    let waited_for = waited_for.filter(|id| !known.contains_key(id));
+    if let Some(id) = waited_for
+        && !seen.contains(&id)
+    {
+        referred.truncate(LIMIT - 1);
+        referred.push(id);
+    }
+    (known, referred, waited_for)
 }
 
 /// A row's parts, fitted to the columns it has: the lead is kept, the tail

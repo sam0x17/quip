@@ -71,9 +71,15 @@ On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and 
 cargo install --locked quip-cli && quip setup --linux-candidate
 ```
 
+Setup enables and starts the Quip systemd user service. On first registration, Quip requests **user lingering** through `loginctl`. This lets enabled services for your account start at boot and keep running after logout. A fresh `quip daemon install` also requests lingering and leaves Quip stopped until you run `quip daemon start`.
+
+If Quip needs your help to enable lingering, run `loginctl enable-linger` on the host and check with `quip doctor`. If you later turn lingering off, setup and updates respect that choice.
+
 On a managed Linux host, including over `quip connect`, open **GPU Allocation** in `/model` to set the maximum VRAM Quip may use on each card. The preview shows how many 256K chats fit, then fills any remaining space with 128K chats. You can also see how many chats fit at 128K alone. Locally, the same controls are available under **GPU memory limits** in `/settings`. Drag a slider or use Left and Right. Set a card to 0% to leave it free for other applications. The limits follow the cards if their driver indexes change. The [GPU settings](docs/development.md#gpu-memory-limits) also work from the command line.
 
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. Quip estimates a context for the selected cards and installed model. With the default weights, expect 131,072 tokens on one RTX 4090 and 262,144 across two. If GPU memory is unknown the estimate falls back to 32,768. Explicit settings and compatible measurements still apply. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip asks llama.cpp for every layer on the GPU, so a model and context that do not fit fail to load instead of quietly moving tensors to the CPU. The Linux catalog entry stays unqualified until the shipped context is decided. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
+Setup installs a private llama.cpp CUDA environment. The default Q3_K_M weights and F16 projector total 30.6 GB. Quip estimates a context for the selected cards and installed model. With the default weights, expect 131,072 tokens on one RTX 4090 and 262,144 across two. If GPU memory is unknown the estimate falls back to 32,768. Explicit settings and compatible measurements still apply. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again.
+
+On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip asks llama.cpp for every layer on the GPU, so a model and context that do not fit fail to load instead of quietly moving tensors to the CPU. The Linux catalog entry stays unqualified until the shipped context is decided. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
 
 ### Other models
 
@@ -89,7 +95,7 @@ In a local chat, choose an available model or type `/model install ID` to review
 
 If you choose **Stop** before the service answers, Quip withdraws the request. It cancels a download only when the service can confirm that this request started it. If the outcome is unclear, reopen `/model` to check the current job.
 
-After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. On managed Mac and Linux engines, chats following the default switch on their next turn. A running turn keeps its model. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
+After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. Once the managed engine lists the new default, chats following it switch on their next turn. A running turn keeps its model, and chats with their own selection keep it until you change it. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
 
 To review the files that would be removed, use `/model remove ID`. The initial selection is **Cancel**. To unregister a model and keep its files, run `quip model remove ID --keep-files`.
 
@@ -245,6 +251,10 @@ Automatic sizing follows the ordinary limit for the model, backend and host. Har
 
 Run `quip status` in a terminal to watch GPU usage, chats and model downloads. Scroll down for paused installs and the commands to resume them. Press **q** to close the dashboard. Use `quip status --json` for one snapshot.
 
+If a managed model is stuck, check `quip engine status` on the machine running the chat. Type `/engine restart` in chat to open a confirmation. **Cancel** is selected by default. **Restart engine** interrupts active and queued inference for **every chat using that engine**. With `quip connect`, this affects the remote machine.
+
+If the result is unclear, check `quip engine status` again before retrying. If Quip cannot confirm that a worker exited, check the GPU driver. Once the engine is running, use `/run-resume` in each interrupted chat. Leave saved messages in the queue to avoid sending them twice.
+
 **For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
 At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
@@ -273,6 +283,8 @@ quip connect workstation --new --dir '~/work/my project' --chat 'design review'
 Quote paths starting with `~` so the remote machine expands them. A directory alone opens its most recent chat or creates a new one there. A chat name must match exactly. When names repeat, supply the directory or use the full session ID.
 
 The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Press **F6** during an outage if SSH needs you to sign in again. Interrupted uploads retry with the original data. After a retry, press **Enter** again to send. Press Ctrl-D with an empty message box or type `/close` to disconnect. Use `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
+
+Shell commands use the environment saved when the chat started. If an OpenSSH agent restarts, Quip can use a single matching replacement socket on the same host. If SSH works in your shell but fails in a chat, run `quip session refresh-env CHAT_ID` from that shell on the machine running the chat. The new environment applies on the next turn.
 
 ### Chat flags
 

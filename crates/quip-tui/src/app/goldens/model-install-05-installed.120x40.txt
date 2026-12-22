@@ -18,14 +18,14 @@
 
 
 
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Model installed
 
  Qwen4 35B A3B Standard (8-bit) is installed in /Users/fixture/.quip/models/qwen4-standard.
  Context 65,536 tokens (not measured).
- Set as default opens /settings. Saving there changes the default for every agent from its next turn.
+ Set as default opens /settings. Select this model and save. Once the engine lists it, chats without their own model
+ use it on the next turn.
 
  ▸ Switch this chat
 

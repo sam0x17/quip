@@ -3574,6 +3574,7 @@ async fn preserved_user_text_is_bounded_and_never_prevents_a_checkpoint() {
         Message::text(Role::User, "λ".repeat(100_000)),
         Message::text(Role::User, "new ".repeat(14_000)),
         Message::text(Role::User, recent),
+        Message::text(Role::Assistant, "Checked the latest branch."),
     ]);
     for (window, reconstruction) in [(262_144, None), (262_144, Some(65_536)), (16_384, None)] {
         let policy = CompactionPolicy::for_capacity_with(
@@ -3738,6 +3739,10 @@ async fn repeated_compaction_preserves_the_request_and_corrections_before_large_
         if round == 1 {
             payloads.push(NodePayload::Message(Message::text(Role::User, correction)));
         }
+        payloads.push(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Done.",
+        )));
         let history = project_native(&nodes(payloads)).unwrap();
         let plan = plan_compaction(
             &history,
@@ -3774,6 +3779,7 @@ async fn the_original_request_survives_a_full_budget_of_short_followups() {
         ));
     }
     messages.push(Message::text(Role::User, "Keep the new name."));
+    messages.push(Message::text(Role::Assistant, "Kept the new name."));
     let history = projection(messages);
     let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
     let plan = plan_compaction(
@@ -3892,6 +3898,7 @@ async fn reconstruction_sizes_follow_the_window_without_forcing_summary_growth()
         ));
     }
     messages.push(Message::text(Role::User, "Keep it offline."));
+    messages.push(Message::text(Role::Assistant, "Offline support is ready."));
     let history = projection(messages);
     let base = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
     let mut sizes = Vec::new();
@@ -4068,4 +4075,158 @@ async fn more_quote_space_cannot_let_pastes_displace_brief_corrections() {
             append(&mut records, saved.into_payload());
         }
     }
+}
+
+#[test]
+fn automatic_compaction_cannot_split_an_oversized_unanswered_batch() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let history = projection(vec![
+        Message::text(Role::Assistant, "Earlier answer"),
+        image_prompt("Check the images", 12),
+        Message::text(Role::User, "Check the final total too"),
+    ]);
+    for reason in [
+        CompactionReason::Threshold,
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        let result = plan_compaction(
+            &history,
+            41,
+            policy,
+            image_costs(&history, 10_000),
+            LocalEstimator::for_policy(policy),
+            reason,
+        );
+        assert!(
+            matches!(result, Err(CompactionError::CeilingTooSmall(text)) if text.contains("unanswered messages"))
+        );
+    }
+    let manual = plan_compaction(
+        &history,
+        41,
+        policy,
+        image_costs(&history, 10_000),
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(manual.first_kept, history.message_source_ids().last());
+}
+
+#[tokio::test]
+async fn a_text_batch_stays_intact_across_repeated_compaction_and_a_pending_notice() {
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(Message::text(Role::User, "Use Rust.")),
+        NodePayload::Message(Message::text(Role::User, "Include the bot.")),
+        deferred_notice("Pending reply"),
+        NodePayload::SystemPatch(SystemPatch::default()),
+    ]);
+    let policy = CompactionPolicy::mac_qwen();
+    let first = history[1].id;
+    for reason in [
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        let before = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(first));
+        assert_eq!(plan.messages_to_summarize().len(), 1);
+        assert_eq!(plan.previous_summary(), "");
+        append(&mut history, checkpoint(plan).await);
+        let after = project_native(&history).unwrap();
+        assert_eq!(after.messages[1..], before.messages[1..]);
+        assert_eq!(
+            transcript(&after.messages).matches("Pending reply").count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unread_mail_excerpt_leaves_room_for_a_queued_batch() {
+    let (mail, _) = mail_batch(&["x".repeat(48 * 1024 - 8)]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(Message::text(Role::User, "Write a report.")),
+        NodePayload::Message(Message::text(Role::User, "Use Markdown.")),
+        mail,
+    ]);
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let before = project_native(&history).unwrap();
+    let plan = plan_compaction(
+        &before,
+        41,
+        policy,
+        FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(history[1].id));
+    assert_eq!(plan.excerpted_mail, Some(history[3].id));
+    let retained = plan.estimated_retained_tokens.tokens;
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.messages[1..3], before.messages[1..3]);
+    assert_eq!(estimate_messages(&after.messages[1..]).tokens, retained);
+    assert!(estimate_messages(&after.messages).tokens <= policy.trigger_tokens());
+}
+
+#[tokio::test]
+async fn consecutive_mail_keeps_both_queued_prompts_and_excerpts_only_the_newest_mail() {
+    let large_mail = || mail_batch(&["x".repeat(48 * 1024 - 8)]).0;
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(image_prompt("Compare the screenshot.", 1)),
+        NodePayload::Message(Message::text(Role::User, "Check the total.")),
+        mail_batch(&["First report".into()]).0,
+        large_mail(),
+    ]);
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let recover = |projection| {
+        plan_compaction(
+            projection,
+            41,
+            policy,
+            image_costs(projection, 0),
+            LocalEstimator::for_policy(policy),
+            CompactionReason::CapacityRecovery,
+        )
+    };
+    let before = project_native(&history).unwrap();
+    let plan = recover(&before).unwrap().unwrap();
+    assert_eq!(plan.first_kept, Some(history[1].id));
+    assert_eq!(plan.excerpted_mail, Some(history[4].id));
+    assert_eq!(plan.messages_to_summarize().len(), 1);
+    let retained = plan.estimated_retained_tokens.tokens;
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.messages[1..5], before.messages[1..5]);
+    assert_eq!(
+        estimate_messages(&after.messages[1..]).tokens + SCREENSHOT,
+        retained
+    );
+    assert!(estimate_messages(&after.messages).tokens + SCREENSHOT <= policy.trigger_tokens());
+
+    // The checkpoint can name only one excerpt. Another large delivery
+    // must not cause the previous one to silently return to full size.
+    append(&mut history, large_mail());
+    let overflow = project_native(&history).unwrap();
+    assert!(matches!(
+        recover(&overflow),
+        Err(CompactionError::CeilingTooSmall(_))
+    ));
 }

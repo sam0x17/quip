@@ -65,7 +65,22 @@ impl ServiceManager {
         expected: Option<&SettingsStamp>,
         desired: Settings,
     ) -> ServiceResult<ServiceStatus> {
-        self.activate_prepared(expected, desired, None, None).await
+        self.activate_prepared(expected, desired, None, None)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// Request boot-time startup on first setup, after the service is ready
+    /// and the activation transaction has released its locks.
+    pub async fn activate_setup_with_linger(
+        &self,
+        expected: Option<&SettingsStamp>,
+        desired: Settings,
+    ) -> ServiceResult<(ServiceStatus, Option<Linger>)> {
+        let (status, first_install) = self
+            .activate_prepared(expected, desired, None, None)
+            .await?;
+        Ok((status, self.install_linger(first_install).await))
     }
 
     /// Apply a verified edit to the daemon the client observed, using the same
@@ -79,6 +94,7 @@ impl ServiceManager {
     ) -> ServiceResult<ServiceStatus> {
         self.activate_prepared(Some(expected), desired, Some(daemon), None)
             .await
+            .map(|(status, _)| status)
     }
 
     /// Activate managed oMLX on the legacy port after parking the verified
@@ -97,6 +113,7 @@ impl ServiceManager {
         managed.port = Some(PORT);
         self.activate_prepared(expected, desired, None, Some(source_runtime))
             .await
+            .map(|(status, _)| status)
     }
 
     async fn activate_prepared(
@@ -105,7 +122,7 @@ impl ServiceManager {
         mut desired: Settings,
         expected_daemon: Option<&DaemonIdentity>,
         source_runtime: Option<&Path>,
-    ) -> ServiceResult<ServiceStatus> {
+    ) -> ServiceResult<(ServiceStatus, bool)> {
         desired.validate().map_err(settings_error)?;
         let layout = ownership::paths(&self.spec, true)?;
         let _operation = ownership::lock(&layout)?;
@@ -172,7 +189,7 @@ impl ServiceManager {
         if pending.legacy.is_none()
             && target_is_ready(&layout, &baseline, &store, &settings, &pending)?
         {
-            return Ok(baseline);
+            return Ok((baseline, false));
         }
         ownership::save_setup(&layout, &pending)?;
         let result = async {
@@ -210,7 +227,7 @@ impl ServiceManager {
         match result {
             Ok(started) => {
                 ownership::remove_setup(&layout)?;
-                Ok(started)
+                Ok((started, pending.before.is_none()))
             }
             Err(error) => match self.restore_setup(&layout, &settings, &mut pending).await {
                 Ok(()) if expected_daemon.is_some() && !matches!(error, ServiceError::Busy(_)) => {

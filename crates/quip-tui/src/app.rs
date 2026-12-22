@@ -15,6 +15,7 @@ mod debug;
 mod delete;
 mod dialog;
 mod directory;
+mod engine;
 mod environment;
 mod extensions;
 mod focus;
@@ -831,6 +832,7 @@ struct App {
     rename_dialog: Option<Editor>,
     /// The chat pinned when `/delete` opened its confirmation.
     delete_dialog: Option<Session>,
+    restart: engine::Restart,
     import_prompt: Option<transfer::Prompt>,
     /// The question for a chat whose directory is missing.
     directory_prompt: Option<directory::Prompt>,
@@ -1063,6 +1065,7 @@ impl Default for App {
             shells: Vec::new(),
             rename_dialog: None,
             delete_dialog: None,
+            restart: Default::default(),
             import_prompt: None,
             directory_prompt: None,
             directory_startup: false,
@@ -1578,7 +1581,8 @@ impl App {
                 self.agent_panel.focus = None;
                 let had_hint = self.input.close_hint_until.is_some();
                 self.input.disarm_close();
-                if self.restoring_inputs || self.input.queue_picker.is_some() {
+                if self.restoring_inputs || self.input.queue_picker.is_some() || self.restart.open()
+                {
                     return (false, had_hint);
                 }
                 if self.directory_prompt.is_some()
@@ -1664,6 +1668,7 @@ impl App {
             Event::Resize(width, height) => {
                 self.hide_terminal_notice();
                 self.removal_visible(false);
+                self.restart.visible(false);
                 self.reduction_visible(false);
                 self.note_size(width, height);
                 self.measure_cells();
@@ -1673,12 +1678,14 @@ impl App {
                 self.terminal_unfocused = true;
                 self.hide_terminal_notice();
                 self.removal_visible(false);
+                self.restart.visible(false);
                 self.reduction_visible(false);
                 (false, self.focus_lost())
             }
             Event::FocusGained => {
                 let redraw = std::mem::take(&mut self.terminal_unfocused)
                     && (self.models.removal.is_some()
+                        || self.restart.open()
                         || self.reduction_open()
                         || self.terminal_notice().is_some());
                 (false, redraw)
@@ -1694,6 +1701,7 @@ impl App {
         self.cancel_early_enter();
         self.hide_terminal_notice();
         self.removal_visible(false);
+        self.restart.visible(false);
         self.reduction_visible(false);
         self.search = None;
         self.reset_pointer();
@@ -1711,6 +1719,9 @@ impl App {
         actions: &mpsc::Sender<Action>,
     ) -> bool {
         use crossterm::event::MouseButton;
+        if self.restart.open() {
+            return false;
+        }
         if let Some(picker) = &mut self.input.queue_picker {
             return match mouse.kind {
                 MouseEventKind::ScrollUp => picker.list.wheel(false),
@@ -1941,6 +1952,7 @@ impl App {
                 self.tree = None;
                 self.rename_dialog = None;
                 self.delete_dialog = None;
+                self.restart.cancel();
                 self.picker_delete = None;
                 self.picker_notice = None;
                 self.picker_flash = None;
@@ -2200,6 +2212,7 @@ impl App {
                 }
                 self.observe_run(run);
             }
+            Update::EngineRestarted(result) => self.engine_restarted(result),
             Update::GpuWait(message) => self.gpu_wait = message,
             Update::Pool(pool) => {
                 self.probe.pool = pool;
@@ -2387,6 +2400,7 @@ impl App {
                 self.picker_rename = None;
                 self.picker_delete = None;
                 self.delete_dialog = None;
+                self.restart.cancel();
                 self.status = self.picker_notice.take().unwrap_or_else(|| {
                     "Search chats. Enter attaches without starting a turn; Esc returns.".into()
                 });
@@ -2598,6 +2612,7 @@ impl App {
                 }
             }
             Update::Upgrade { draft } => {
+                self.restart = Default::default();
                 self.upgrade_required = true;
                 // A background refresh can lose the connection after Enter
                 // but before the worker reads the queued prompt. Preserve
@@ -2631,6 +2646,7 @@ impl App {
                 let draft = self.reject_first().or(draft);
                 self.compaction = None;
                 self.delete_dialog = None;
+                self.restart.cancel();
                 self.copy_flash = false;
                 if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
                     // A failed picker delete shows in red in the header.
@@ -2676,6 +2692,9 @@ impl App {
             Update::Status(status) => self.status = safe_text(&status),
             Update::Connection(view) => {
                 let changed = self.connection.is_some() != view.is_some();
+                if view.is_some() {
+                    self.restart.cancel();
+                }
                 self.connection = view;
                 if changed {
                     self.catalog_connection_changed();
@@ -2870,6 +2889,7 @@ impl App {
             self.finish_picker_rename();
         }
         self.delete_dialog = None;
+        self.restart.cancel();
         self.picker_delete = None;
         self.pending = false;
         self.switching = false;
@@ -3062,6 +3082,7 @@ impl App {
         }
         if switching {
             self.end_opening();
+            self.restart.cancel();
         }
         // A recalled command consumes the command line only. Cache the
         // unfinished edit behind it exactly as a navigation shortcut would.
@@ -3176,7 +3197,7 @@ impl App {
                     Some("/quit") => self.compaction.is_some() && input == "/quit",
                     Some(
                         "/goal" | "/permissions" | "/settings" | "/effort" | "/thinking"
-                        | "/scoped-models",
+                        | "/scoped-models" | "/engine",
                     ) => !self.switching,
                     Some("/model") => {
                         !self.switching && !matches!(parts.next(), Some("install" | "remove"))
@@ -3401,6 +3422,8 @@ impl App {
                     return false;
                 }
             }
+            "/engine" if argument == "restart" => self.confirm_engine_restart(),
+            "/engine" => self.status = "Usage: /engine restart".into(),
             "/probe" => {
                 self.settings = None;
                 self.models.modal = None;

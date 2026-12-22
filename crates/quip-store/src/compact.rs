@@ -67,7 +67,7 @@ impl Store {
                     consume_mail: None,
                 },
                 now,
-                None,
+                Default::default(),
                 step_ms,
             )?;
             CompactionStatus::Completed(Box::new(session(&tx, request.session_id)?))

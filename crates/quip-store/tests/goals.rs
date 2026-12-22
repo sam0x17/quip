@@ -971,6 +971,127 @@ fn held_turn_rechecks_the_goal_and_branch_then_delivers_once() {
 }
 
 #[test]
+fn replacing_a_blocked_chat_delivers_shared_steering_even_after_the_goal_ends() {
+    check_chat_queue(GoalStatusKind::Complete, true);
+}
+
+#[test]
+fn replacing_a_blocked_chat_deduplicates_a_retyped_held_goal_message() {
+    check_chat_queue(GoalStatusKind::Blocked, true);
+}
+
+#[test]
+fn a_mixed_final_delivery_leaves_the_goal_follow_up_queued() {
+    check_chat_queue(GoalStatusKind::Blocked, false);
+}
+
+fn check_chat_queue(status: GoalStatusKind, replace_blocked: bool) {
+    let mut fixture = Fixture::new();
+    let session_id = fixture.session;
+    let branch_id = fixture.branch;
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let input = |kind, text: &str| QueuedInput {
+        id: NodeId::new(),
+        kind,
+        text: text.into(),
+        expanded: None,
+        attachments: Vec::new(),
+    };
+    let shared = input(QueuedInputKind::Steering, "for the branch");
+    let retyped = input(QueuedInputKind::Steering, "next");
+    for item in [
+        input(QueuedInputKind::FollowUp, "for the goal"),
+        shared.clone(),
+        retyped.clone(),
+    ] {
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::QueueGoalInput {
+                    session_id,
+                    branch_id,
+                    goal_id: goal.id,
+                    input: item,
+                }),
+                3,
+            )
+            .unwrap();
+    }
+    let checkpoint = checkpoint(&fixture.blobs, 2, status, None, None);
+    let event = detail(&fixture.blobs, "settled");
+    fixture
+        .operation(3, |tx| {
+            tx.checkpoint_goal(goal.id, goal.revision, checkpoint, event)?;
+            Ok(())
+        })
+        .unwrap();
+    let (start, lease) = begin(session_id, branch_id);
+    fixture.store.execute(&start, 4).unwrap();
+    let ordinary = input(QueuedInputKind::FollowUp, "for the chat");
+    let ordinary_id = ordinary.id;
+    let mut execute = |command| {
+        fixture
+            .store
+            .execute(&CommandRequest::new(command), 5)
+            .unwrap()
+            .result
+    };
+    execute(Command::QueueInput {
+        session_id,
+        branch_id,
+        lease,
+        input: ordinary,
+    });
+    let mut expected = vec![shared.id];
+    if replace_blocked {
+        let CommandResult::Run(blocked) = execute(Command::SetRunState {
+            lease,
+            state: RunState::Blocked,
+            reason: Some("model unavailable".into()),
+        }) else {
+            unreachable!()
+        };
+        let prompt = NodeId::new();
+        execute(Command::BeginTurn {
+            id: RunId::new(),
+            session_id,
+            branch_id,
+            expected_revision: 1,
+            user_node_id: prompt,
+            message: Message::text(Role::User, "next"),
+            from_queue: None,
+            supersede: Some(blocked.lease()),
+        });
+        if status == GoalStatusKind::Complete {
+            // Only a held goal deduplicates retyped plain text.
+            expected.push(retyped.id);
+        }
+        expected.extend([ordinary_id, prompt]);
+    } else {
+        let delivery = QueueDelivery {
+            steering: QueueMode::All,
+            follow_up: QueueMode::All,
+            max_batch_bytes: u64::MAX,
+        };
+        assert!(matches!(
+            fixture
+                .store
+                .advance_input_with(lease, quip_store::InputBoundary::Final, delivery, 6)
+                .unwrap(),
+            quip_store::InputAdvance::Appended
+        ));
+        expected.extend([retyped.id, ordinary_id]);
+    }
+    let nodes = fixture.store.read_branch(branch_id, None, 10).unwrap();
+    let delivered: Vec<_> = nodes.iter().rev().skip(1).map(|node| node.id).collect();
+    assert_eq!(delivered, expected);
+    let pending = fixture.store.queued_inputs(session_id, branch_id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].goal_id, Some(goal.id));
+    assert_eq!(pending[0].preview, "for the goal");
+}
+
+#[test]
 fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
     check_queued_draft(false);
 }

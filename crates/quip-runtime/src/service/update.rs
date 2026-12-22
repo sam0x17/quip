@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) mod handover;
+mod recovery;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -18,16 +19,79 @@ enum Phase {
 /// Keep the original manager policy and exact registrations until readiness
 /// succeeds. The manifest separately records individual stop and start steps.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "UpdateRecord", into = "UpdateRecord")]
 pub(super) struct PendingUpdate {
     version: u32,
     before: Manifest,
     candidate: Registration,
     restart: bool,
     phase: Phase,
+    /// Keep the boot ID through the last owner write, until the update
+    /// transaction itself is retired. A reboot can interrupt either write.
+    boot: Option<UpdateBoot>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBoot {
+    boot_id: String,
+    approval: Option<CommandId>,
+}
+
+// Older daemons also read update.json during activation and rollback.
+// They reject extra transaction fields, but accept registration metadata.
+// Keep that metadata out of the installed registration itself.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRecord {
+    version: u32,
+    before: Manifest,
+    candidate: CandidateRecord,
+    restart: bool,
+    phase: Phase,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CandidateRecord {
+    #[serde(flatten)]
+    registration: Registration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<UpdateBoot>,
+}
+
+impl From<PendingUpdate> for UpdateRecord {
+    fn from(update: PendingUpdate) -> Self {
+        Self {
+            version: update.version,
+            before: update.before,
+            candidate: CandidateRecord {
+                registration: update.candidate,
+                boot: update.boot,
+            },
+            restart: update.restart,
+            phase: update.phase,
+        }
+    }
+}
+
+impl From<UpdateRecord> for PendingUpdate {
+    fn from(record: UpdateRecord) -> Self {
+        Self {
+            version: record.version,
+            before: record.before,
+            candidate: record.candidate.registration,
+            boot: record.candidate.boot,
+            restart: record.restart,
+            phase: record.phase,
+        }
+    }
 }
 
 impl PendingUpdate {
+    pub(super) fn keeps_boot_enabled(&self) -> bool {
+        self.boot.is_some()
+    }
+
     pub(super) fn activity(&self) -> &'static str {
         match &self.phase {
             Phase::Drain(drain) => drain.activity(),
@@ -50,6 +114,11 @@ impl PendingUpdate {
         })?;
         if self.version != 1
             || self.before.pending.is_some()
+            || self.boot.as_ref().is_some_and(|boot| {
+                !self.restart
+                    || manager.spec.platform != ServicePlatform::Systemd
+                    || boot.boot_id.is_empty()
+            })
             || self.before.shutdown_ticket.is_some()
             || self.before.operation_before.is_some()
             || !self.before.current.installed
@@ -409,7 +478,8 @@ impl ServiceManager {
             if contents == manifest.current.contents {
                 return Ok(status);
             }
-            let update = PendingUpdate {
+            let mut update = PendingUpdate {
+                boot: None,
                 version: 1,
                 before: manifest.clone(),
                 candidate: Registration {
@@ -423,6 +493,11 @@ impl ServiceManager {
                 restart: status.manager_state == ManagerState::Running,
                 phase: Phase::Applying,
             };
+            if self.spec.platform == ServicePlatform::Systemd && update.restart {
+                let view = self.inspect_manager(&layout, Some(&manifest)).await?;
+                lifecycle::check_enabled(&view, &manifest)?;
+                update.boot = Some(update.boot_marker(&self.spec.paths)?);
+            }
             update.validate(self, &layout)?;
             ownership::save_update(&layout, &update)?;
             update
@@ -465,7 +540,12 @@ impl ServiceManager {
                 }
                 return self.fail_update(&layout, &mut update, error).await;
             }
-            if let Err(error) = self.stop_inner(&layout, &mut manifest, false).await {
+            let mode = if update.boot.is_some() {
+                lifecycle::StopMode::Update
+            } else {
+                lifecycle::StopMode::Normal { force: false }
+            };
+            if let Err(error) = self.drain_inner(&layout, &mut manifest, mode).await {
                 // A clean refusal has already restored admission and the old
                 // flags. Keep the update record for every ambiguous outcome.
                 if matches!(error, ServiceError::Busy(_)) && manifest == update.before {
@@ -482,6 +562,21 @@ impl ServiceManager {
             ));
         }
 
+        // If the installer wins the operation lock on a new boot, the
+        // child it is about to start must not try to recover against that
+        // same lock. Never advance the marker before shutdown is confirmed.
+        if let Some(boot) = &update.boot {
+            let active = update.boot_marker(&self.spec.paths)?;
+            if active.approval != boot.approval {
+                return Err(ServiceError::Ownership(
+                    "the queued update approval changed".into(),
+                ));
+            }
+            if active != *boot {
+                update.boot = Some(active);
+                ownership::save_update(&layout, &update)?;
+            }
+        }
         match self.apply_update(&layout, &update, &mut manifest).await {
             Ok(status) => {
                 ownership::remove_update(&layout)?;
@@ -497,9 +592,32 @@ impl ServiceManager {
         update: &mut PendingUpdate,
         error: ServiceError,
     ) -> ServiceResult<ServiceStatus> {
+        // A failed owner save can leave the in-memory start already
+        // cleared while the persisted candidate is still starting.
+        let manifest = required(layout)?;
+        // A process may be alive without a socket. Hold the state lock from
+        // the manager inspection until the durable rollback marker prevents
+        // a scheduled retry from opening admission.
+        let mut offline = None;
+        if update.boot.is_some() && manifest.pending.as_deref() == Some("starting") {
+            offline =
+                crate::StateGuard::offline(&self.spec.paths, "the service state is busy").ok();
+            if offline.is_none()
+                || self
+                    .failed_activation_view(layout, &manifest)
+                    .await
+                    .is_err()
+                || ownership::read_update(layout)?.as_ref() != Some(update)
+            {
+                return Err(ServiceError::Degraded(format!(
+                    "the new daemon has not finished starting ({error}). Its service is still enabled. Check `quip daemon status` and retry `quip update --wait`. If the GPU driver is stuck, save your work and reboot."
+                )));
+            }
+        }
         update.phase = Phase::Restoring;
         let restored = async {
             ownership::save_update(layout, update)?;
+            drop(offline);
             self.restore_update(layout, update).await
         }
         .await;
@@ -562,7 +680,9 @@ impl ServiceManager {
             ownership::save(layout, manifest)?;
         }
         if update.restart {
-            return self.start_inner(layout, manifest).await;
+            return self
+                .start_managed(layout, manifest, update.boot.is_some())
+                .await;
         }
         if manifest.pending.is_some() {
             return Err(ServiceError::Degraded(
@@ -599,16 +719,26 @@ impl ServiceManager {
         // completes, so inspect the authoritative on-disk manifest again.
         let mut manifest = required(layout)?;
         if update.is_candidate(&manifest)? {
-            if !matches!(
-                manifest.pending.as_deref(),
-                Some("installing" | "rolling_back")
-            ) {
-                self.stop_inner(layout, &mut manifest, false).await?;
+            if update.boot.is_some()
+                && matches!(
+                    manifest.pending.as_deref(),
+                    Some("starting" | "start_failed")
+                )
+            {
+                self.restore_failed_activation(layout, update, &mut manifest)
+                    .await?;
+            } else {
+                if !matches!(
+                    manifest.pending.as_deref(),
+                    Some("installing" | "rolling_back")
+                ) {
+                    self.stop_inner(layout, &mut manifest, false).await?;
+                }
+                let _offline = crate::StateGuard::acquire(&self.spec.paths)
+                    .map_err(|error| ServiceError::Busy(error.to_string()))?;
+                self.restore_install(layout, &manifest, Some(&update.before))
+                    .await?;
             }
-            let _offline = crate::StateGuard::acquire(&self.spec.paths)
-                .map_err(|error| ServiceError::Busy(error.to_string()))?;
-            self.restore_install(layout, &manifest, Some(&update.before))
-                .await?;
             manifest = required(layout)?;
         } else if !update.is_original(&manifest) {
             return Err(ServiceError::Ownership(
@@ -638,6 +768,17 @@ impl ServiceManager {
         manifest: &mut Manifest,
     ) -> ServiceResult<()> {
         let original = &update.before;
+        // The unit stayed enabled while the predecessor stopped. Once the
+        // update is rolling back, only the exact, fully stopped state may
+        // return to the ordinary start path.
+        if update.boot.is_some() {
+            let mut expected = original.clone();
+            expected.current.inhibited = true;
+            if *manifest == expected {
+                self.require_settled(layout, manifest).await?;
+                *manifest = original.clone();
+            }
+        }
         let mut stopped = original.current.clone();
         stopped.enabled = false;
         stopped.inhibited = true;

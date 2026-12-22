@@ -144,7 +144,7 @@ fn remote_save_switches_only_this_chat_even_when_the_model_is_managed() {
     app.command("/model", &tx);
     only_reads(&mut rx);
     press(&mut app, KeyCode::Down, &tx);
-    assert!(!panel_text(&app, 110).contains("set as default"));
+    assert!(!panel_text(&app, 110).contains("apply + edit default"));
     app.key(save(), &tx);
     assert_eq!(
         sent_change(&mut rx),

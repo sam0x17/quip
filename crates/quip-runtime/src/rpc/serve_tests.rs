@@ -402,7 +402,7 @@ async fn a_read_waits_for_a_change_read_before_it_which_cancel_cannot_stop_once_
     send(
         &mut stdin,
         &[
-            json!({"id": "read", "type": "set_steering_mode", "mode": "one-at-a-time"}),
+            json!({"id": "read", "type": "set_steering_mode", "mode": "all"}),
             json!({"id": "later", "type": "set_session_name", "name": "b"}),
             json!({"id": "ping", "type": "ping"}),
             json!({"id": "stop later", "type": "cancel", "targetId": "later"}),
@@ -686,7 +686,7 @@ async fn cancelling_bash_stops_the_shell_and_answers_with_what_it_wrote() {
     // runs while the shell still does.
     send(
         &mut stdin,
-        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "one-at-a-time"})],
+        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "all"})],
     )
     .await;
     let mode = answers(&mut lines, 1).await;
@@ -828,7 +828,7 @@ async fn a_slash_message_lists_the_commands_once_and_holds_its_place_meanwhile()
     // A read waits for the changes read before it, the listing included.
     send(
         &mut stdin,
-        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "all"})],
+        &[json!({"id": "mode", "type": "set_steering_mode", "mode": "one-at-a-time"})],
     )
     .await;
     let quiet = tokio::time::timeout(Duration::from_millis(150), lines.next_line());

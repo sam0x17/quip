@@ -160,6 +160,11 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
         }
         DaemonAction::Rebind(options) => rebind(paths, options).await,
         DaemonAction::ServeManaged { service_id } => {
+            if cfg!(target_os = "linux") {
+                service_manager(paths.clone())?
+                    .recover_after_reboot(&service_id)
+                    .await?;
+            }
             let executable = std::env::current_exe()?;
             if !verify_managed_start(&paths, &service_id, &executable)? {
                 return Ok(());
@@ -243,7 +248,13 @@ fn rollback_notice(settings: &Settings) -> Option<String> {
 
 pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonAction) -> Result<()> {
     let status = match action {
-        DaemonAction::Install => manager.install().await?,
+        DaemonAction::Install => {
+            let (status, linger) = manager.install_with_linger().await?;
+            if let Some(notice) = linger.and_then(quip_runtime::service::Linger::notice) {
+                eprintln!("Notice: {notice}");
+            }
+            status
+        }
         DaemonAction::Start => manager.start().await?,
         DaemonAction::Stop { force } => manager.stop(force).await?,
         DaemonAction::Restart { force } => manager.restart(force).await?,
@@ -486,7 +497,19 @@ async fn foreground(
                 quip_runtime::now_ms(),
             )
             .map(|_| ())
-            .map_err(|error| quip_runtime::RuntimeError::State(error.to_string()))
+            .map_err(|error| quip_runtime::RuntimeError::State(error.to_string()))?;
+        if cfg!(target_os = "linux")
+            && ready_service_id.is_some()
+            && let Err(error) = service_manager(ready_paths).and_then(|manager| {
+                manager.finish_ready_launcher(crate::update_cli::publish)?;
+                Ok(())
+            })
+        {
+            eprintln!(
+                "quip: could not finish the queued launcher update ({error}). Run `quip update --wait`."
+            );
+        }
+        Ok(())
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     quip_runtime::serve_with_options(

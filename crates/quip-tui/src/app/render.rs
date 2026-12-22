@@ -12,7 +12,7 @@ pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 use super::{App, Screen};
 use crate::{
     agents,
-    goal::{card_status, status_label},
+    goal::{card_status, status_label, visible_card},
     keymap::{Action::*, Hints},
     links::{self, RowLinks},
     network::ServiceNotice,
@@ -114,6 +114,8 @@ pub(super) struct TranscriptView {
     pub notice_start: Option<usize>,
     /// First row of the complete removal confirmation, before inline clipping.
     pub removal_start: Option<usize>,
+    /// First row of a complete engine restart warning, before inline clipping.
+    pub restart_start: Option<usize>,
     /// First row of a complete context choice, before inline clipping.
     pub reduction_start: Option<usize>,
 }
@@ -429,6 +431,7 @@ impl App {
             for row in [
                 &mut self.view.notice_start,
                 &mut self.view.removal_start,
+                &mut self.view.restart_start,
                 &mut self.view.reduction_start,
             ]
             .into_iter()
@@ -562,7 +565,8 @@ impl App {
             (Some(prompt), _) => Some(prompt.rows(width, &self.keymap)),
             (None, Some(prompt)) => Some(prompt.rows(width, &self.keymap)),
             (None, None) => self
-                .removal_rows(width, height, document.len() + 1)
+                .restart_rows(width, height, document.len() + 1)
+                .or_else(|| self.removal_rows(width, height, document.len() + 1))
                 .or_else(|| self.reduction_rows(width, height, document.len() + 1)),
         };
         if let Some(rows) = prompt {
@@ -811,6 +815,13 @@ impl App {
             dock.push(Line::raw(""));
         }
         self.push_agents(&mut dock, width, height, lines_count);
+        if let Some(advice) = self.engine_recovery() {
+            dock.extend(crate::transcript::text_rows(
+                &advice,
+                width,
+                role("warning"),
+            ));
+        }
         dock.push(upper_rule.unwrap_or_else(|| rule(width, self.border_style())));
         let editor_row = dock.len() as u16;
         dock.extend(
@@ -1189,6 +1200,7 @@ impl App {
         for start in [
             &mut self.view.notice_start,
             &mut self.view.removal_start,
+            &mut self.view.restart_start,
             &mut self.view.reduction_start,
         ] {
             *start = start.filter(|row| *row >= first_visible);
@@ -1261,7 +1273,7 @@ impl App {
             && !self.switching
             && self.running_shell().is_none()
             && self.standalone_timer().is_none()
-            && self.goal.is_none()
+            && visible_card(self.goal.as_ref()).is_none()
             && self.service_notice.is_none()
             && self.extension_running.is_none()
             && self.editor.is_empty()
@@ -1325,7 +1337,7 @@ impl App {
             let unknown = self.visible_unknown(run.id);
             if self.ephemeral && unknown {
                 hint.push_str(" · /new");
-            } else if !can_chat || !unknown {
+            } else if (!can_chat || !unknown) && self.engine_recovery().is_none() {
                 hint.push_str(" · /run-resume");
             }
             if can_chat && !chat.is_empty() && !self.ephemeral {
@@ -1338,7 +1350,7 @@ impl App {
                 hint
             };
         }
-        if let Some(goal) = &self.goal {
+        if let Some(goal) = visible_card(self.goal.as_ref()) {
             // Some cards include a shortcut in the reason. Only advertise
             // resume once, alongside the other available actions.
             let resume = " · /goal resume";
@@ -1366,7 +1378,9 @@ impl App {
                                 caption.push_str(&queue);
                             }
                         }
-                        caption.push_str(resume);
+                        if self.engine_recovery().is_none() {
+                            caption.push_str(resume);
+                        }
                     }
                     _ => {}
                 }
@@ -1948,9 +1962,8 @@ impl App {
             let cwd = short_path(&row.session.cwd);
             let agent = row.coordination.agent.as_ref();
             let agent_state = row.coordination.state_label();
-            let objective = row
-                .goal
-                .as_ref()
+            let goal = visible_card(row.goal.as_ref());
+            let objective = goal
                 .map(|goal| goal.objective.as_str())
                 .or_else(|| agent.map(|agent| agent.objective.as_str()));
             let title = if row.session.name.is_empty() {
@@ -2054,7 +2067,7 @@ impl App {
             } else {
                 state
             };
-            let mut right = match &row.goal {
+            let mut right = match goal {
                 Some(goal) => {
                     let status = status_label(goal.status);
                     let run_state = if state.trim_start() == status {
@@ -2833,7 +2846,42 @@ fn prompt_tokens(usage: &quip_types::TokenUsage, model: Option<&str>) -> u64 {
 mod goal_footer_tests {
     use super::*;
     use crate::app::tests::{attached, running};
+    use crate::network::Update;
     use quip_types::{GoalCard, GoalId, GoalStatusKind};
+
+    #[test]
+    fn clearing_a_goal_restores_the_idle_footer_even_after_reattachment() {
+        let footer = |app: &App| app.footer_with_jobs(120, true)[0].to_string();
+        for resumed in [false, true] {
+            let mut app = attached();
+            let idle = footer(&app);
+            let session_id = app.session.as_ref().unwrap().id;
+            let card = |id, status| Update::GoalCard {
+                session_id,
+                goal: Some(GoalCard {
+                    id: Some(id),
+                    objective: "Review".into(),
+                    status,
+                    blocked_on: None,
+                }),
+            };
+            let id = GoalId::new();
+            if !resumed {
+                app.update(card(id, GoalStatusKind::Blocked));
+                assert!(footer(&app).contains("goal blocked"));
+            }
+            app.update(card(id, GoalStatusKind::Cancelled));
+            assert_eq!(footer(&app), idle);
+            assert!(app.goal_loaded && app.displayed_goal_id().is_none());
+
+            let next = GoalId::new();
+            app.update(card(next, GoalStatusKind::Running));
+            assert_eq!(app.displayed_goal_id(), Some(next));
+            assert!(footer(&app).contains("goal running"));
+            app.update(card(next, GoalStatusKind::Complete));
+            assert!(footer(&app).contains("goal complete"));
+        }
+    }
 
     #[test]
     fn a_held_goal_explains_chat_and_follow_up_only_when_they_apply() {
@@ -2904,6 +2952,37 @@ mod goal_footer_tests {
 mod picker_tests {
     use super::*;
     use crate::network::{PickerRow, Update};
+
+    #[test]
+    fn the_picker_keeps_the_chat_without_its_cleared_goal_or_badge() {
+        let session = crate::app::tests::attached().session.unwrap();
+        let mut app = App::default();
+        app.update(Update::Picker(vec![PickerRow {
+            ephemeral: false,
+            session,
+            run: None,
+            shell: None,
+            goal: Some(quip_types::GoalCard {
+                id: Some(quip_types::GoalId::new()),
+                objective: "Old objective".into(),
+                status: quip_types::GoalStatusKind::Cancelled,
+                blocked_on: None,
+            }),
+            first_prompt: None,
+            message_count: 0,
+            coordination: Default::default(),
+        }]));
+        let (rows, _) = app.picker(120, 30);
+        let row = rows
+            .iter()
+            .map(ToString::to_string)
+            .find(|line| line.contains("A chat"))
+            .unwrap();
+        assert!(
+            !row.contains("Old objective") && !row.contains("goal cancelled"),
+            "{row}"
+        );
+    }
 
     #[test]
     fn project_suffix_uses_terminal_columns_and_whole_graphemes() {

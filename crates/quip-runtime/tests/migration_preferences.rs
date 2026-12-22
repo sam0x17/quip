@@ -1243,7 +1243,7 @@ fn current_names_win_even_when_invalid_and_unrepresentable_fields_stay_unmapped(
         let prefs = review_agent(root.path(), &input.to_string()).unwrap();
         prefs.apply_global(&mut saved).unwrap();
         assert_eq!(saved.steering_mode, QueueMode::OneAtATime);
-        assert_eq!(saved.follow_up_mode, QueueMode::OneAtATime);
+        assert_eq!(saved.follow_up_mode, QueueMode::All);
         assert!(saved.ui.skill_commands);
     }
 }
@@ -1251,11 +1251,11 @@ fn current_names_win_even_when_invalid_and_unrepresentable_fields_stay_unmapped(
 #[test]
 fn an_unrecognized_terminal_value_preserves_other_imported_settings() {
     let root = tempfile::tempdir().unwrap();
-    let input = json!({"terminal":false, "followUpMode":"all"});
+    let input = json!({"terminal":false, "followUpMode":"one-at-a-time"});
     let prefs = review_agent(root.path(), &input.to_string()).unwrap();
     assert_eq!(prefs.review.unmapped_fields, ["agent.terminal"]);
     let mut saved = Settings::default();
     prefs.apply_global(&mut saved).unwrap();
-    assert_eq!(saved.follow_up_mode, quip_types::QueueMode::All);
+    assert_eq!(saved.follow_up_mode, quip_types::QueueMode::OneAtATime);
     assert_eq!(saved.ui.terminal, TerminalPreferences::default());
 }

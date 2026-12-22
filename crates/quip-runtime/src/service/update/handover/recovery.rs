@@ -269,6 +269,7 @@ impl Archive {
         let before = self.before()?;
         let contents = manager.replacement_contents(layout, &executable, &before.current)?;
         let update = PendingUpdate {
+            boot: None,
             version: 1,
             before,
             candidate: Registration {

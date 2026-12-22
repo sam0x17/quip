@@ -804,11 +804,16 @@ impl InferenceGate for LlamaGate {
                     LoadError::SmallerPool
                     | LoadError::Placement { .. }
                     | LoadError::Failed { .. }
-                    | LoadError::InvalidStatus { .. }
                     | LoadError::Refused { .. }
                     | LoadError::Stalled { .. }
-                    | LoadError::Timeout { .. }
-                    | LoadError::Unresponsive { .. } => self.slots.failed_check(),
+                    | LoadError::Timeout { .. } => self.slots.failed_check(),
+                    // An unreadable router cannot grant the idle permit needed
+                    // to replace a pool. Let the turn retry the status check.
+                    LoadError::Unresponsive { .. } | LoadError::InvalidStatus { .. }
+                        if self.slots.recoverable() =>
+                    {
+                        return Err(format!("{error}. {}", load::RECOVERY));
+                    }
                     _ => {}
                 }
                 return Err(error.to_string());
@@ -1170,6 +1175,29 @@ impl LlamaEngine {
                 gate.slots.confirm_exit();
             }
         }
+    }
+
+    /// Check a stopped generation without signalling any reaped group.
+    pub(super) fn workers_exited(&self) -> bool {
+        self.copies().all(|router| {
+            router.reaped();
+            router.gate.slots.exited.is_cancelled()
+        })
+    }
+
+    /// A successful router wait can leave a GPU worker stuck in the
+    /// driver even after a group kill. Never signal a reaped group again.
+    /// Allow a short grace period for the kernel to finish normal exits.
+    pub(super) async fn confirm_worker_exit(&self) -> Result<(), LlamaError> {
+        timeout(Duration::from_secs(2), async {
+            while !self.workers_exited() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| LlamaError::Invalid(
+            "The llama.cpp router stopped, but Quip could not confirm that all workers exited. Automatic loading is off. Check the GPU driver before running `quip engine start`."
+        ))
     }
 
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {

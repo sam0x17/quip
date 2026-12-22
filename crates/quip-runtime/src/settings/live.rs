@@ -609,18 +609,18 @@ mod tests {
         let second = store.update(&first.stamp, settings.clone()).unwrap();
         let hot = live.current();
         assert_eq!(hot.queue.steering, quip_types::QueueMode::OneAtATime);
-        assert_eq!(hot.queue.follow_up, quip_types::QueueMode::OneAtATime);
+        assert_eq!(hot.queue.follow_up, quip_types::QueueMode::All);
         assert_eq!(hot.generation, 0, "nothing a turn caches depends on it");
         assert_eq!(hot.stamp, Some(second.stamp.clone()));
         assert!(live.status().restart_pending.is_empty());
 
-        settings.follow_up_mode = quip_types::QueueMode::All;
+        settings.follow_up_mode = quip_types::QueueMode::OneAtATime;
         let third = store.update(&second.stamp, settings).unwrap();
         assert_eq!(
             live.current().queue,
             QueueModes {
                 steering: quip_types::QueueMode::OneAtATime,
-                follow_up: quip_types::QueueMode::All,
+                follow_up: quip_types::QueueMode::OneAtATime,
             }
         );
 
@@ -628,11 +628,14 @@ mod tests {
         let path = third.origin.join("settings.toml");
         let invalid = third
             .toml
-            .replace("follow_up_mode = \"all\"", "follow_up_mode = 2");
+            .replace("follow_up_mode = \"one-at-a-time\"", "follow_up_mode = 2");
         assert_ne!(invalid, third.toml);
         std::fs::write(&path, invalid).unwrap();
         assert!(live.status().error.is_some());
-        assert_eq!(live.current().queue.follow_up, quip_types::QueueMode::All);
+        assert_eq!(
+            live.current().queue.follow_up,
+            quip_types::QueueMode::OneAtATime
+        );
     }
 
     #[test]

@@ -761,6 +761,28 @@ pub(super) async fn execute_gated(
     if let Some(note) = note {
         result.content.push(ContentBlock::text(note));
     }
+    if stop == Stop::Finished
+        && !status.success()
+        && !context.artifacts.is_ephemeral()
+        && result.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text, .. }
+            if text.contains("Permission denied (publickey")
+                || text.contains("Could not open a connection to your authentication agent")
+                || text.contains("Error connecting to agent:"))
+        })
+    {
+        let id = context
+            .environment
+            .iter()
+            .find(|(key, _)| key == super::SESSION_ID_VARIABLE)
+            .and_then(|(_, value)| value.to_str()?.parse::<quip_types::SessionId>().ok())
+            .map_or_else(|| "<chat-id>".to_owned(), |id| id.to_string());
+        result.content.push(ContentBlock::text(format!(
+            "If SSH works in a terminal on this host, this chat may have an outdated SSH agent. \
+             Run `quip session refresh-env {id}` from that terminal outside Quip. \
+             The change applies on the next turn. Keep keys and environment values private."
+        )));
+    }
     if cleanup_failed {
         result.content.push(ContentBlock::text(CLEANUP_FAILED));
     }

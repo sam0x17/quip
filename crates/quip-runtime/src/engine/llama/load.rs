@@ -211,6 +211,9 @@ struct LoadState {
     kept: Option<Mark>,
     /// The last load attempt that failed, until a load is full.
     failure: Option<Failure>,
+    /// An unload after a timed-out load may still be in flight. A late
+    /// "loaded" reply does not mean the worker is safe to use.
+    pending_unload: Option<String>,
 }
 
 /// One dispatch's progress through its GPU wait.
@@ -259,6 +262,8 @@ enum Pass {
 /// treated as refused.
 const MAX_LOAD_REQUESTS: u32 = 2;
 
+pub(super) const RECOVERY: &str = "Check the GPU and retry with /run-resume. If the worker is stuck, `quip engine restart --force` interrupts all local inference.";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(super) enum LoadError {
     #[error("GPU memory changed. Retrying with a smaller allocation.")]
@@ -281,6 +286,11 @@ pub(super) enum LoadError {
     Stalled { model: String, seconds: u64 },
     #[error("llama.cpp did not finish loading {model} within {seconds} seconds")]
     Timeout { model: String, seconds: u64 },
+    // Keep this separate from a confirmed timeout. Retiring a shared
+    // pool redirects the request to a replacement that cannot start
+    // while the old router still reports a loading worker.
+    #[error("{0}. Quip could not confirm that the worker stopped. {RECOVERY}")]
+    UnconfirmedUnload(String),
     #[error("llama.cpp stopped loading {model} before it was ready")]
     Interrupted { model: String },
     #[error("llama.cpp refused to load {model} (HTTP {status})")]
@@ -938,7 +948,14 @@ impl Loader {
         let mut mark = None;
         let mut unreachable = 0;
         loop {
-            let model = match self.router.state().await {
+            let status = self.router.state().await;
+            if let Some(reason) = &state.pending_unload {
+                if !matches!(status, Ok(ModelState::Unloaded | ModelState::Failed { .. })) {
+                    return Err(LoadError::UnconfirmedUnload(reason.clone()));
+                }
+                state.pending_unload = None;
+            }
+            let model = match status {
                 Ok(model) => {
                     unreachable = 0;
                     Some(model)
@@ -1096,8 +1113,13 @@ impl Loader {
                 sleep(self.timing.poll).await;
                 continue;
             };
-            // The router kills a worker that is still loading.
-            let _ = self.unload().await;
+            // Record this before awaiting the router. Cancellation during
+            // shutdown must not give the next caller a fresh stall timer.
+            state.pending_unload = Some(error.to_string());
+            if self.unload().await.is_err() {
+                return Err(LoadError::UnconfirmedUnload(error.to_string()));
+            }
+            state.pending_unload = None;
             return Err(error);
         }
     }

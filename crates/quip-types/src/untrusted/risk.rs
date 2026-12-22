@@ -583,7 +583,57 @@ pub fn url_host(word: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The host in `user@host:path` or `host:path` (scp and rsync remotes).
+/// Skip OpenSSH options up to the first operand. A value consumes the rest
+/// of its cluster (`-vp2222`) or the next word (`-vo ConnectTimeout=10`).
+fn openssh_operands<'a>(program: &str, mut args: &'a [String]) -> &'a [String] {
+    let takes_value = match program {
+        "ssh" => "BbcDEeFIiJLlmOoPpQRSWw",
+        "scp" => "cDFiJloPSX",
+        "sftp" => "BbcDFiJloPRSsX",
+        _ => return args,
+    };
+    while let Some((arg, rest)) = args.split_first() {
+        if arg == "--" {
+            return rest;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        args = rest;
+        let value = arg.find(|flag: char| takes_value.contains(flag));
+        if program == "ssh" && arg[..value.unwrap_or(arg.len())].contains(['G', 'V']) {
+            // Print the configuration or version without connecting.
+            return &[];
+        }
+        if value.is_some_and(|position| position + 1 == arg.len()) {
+            args = rest.get(1..).unwrap_or_default();
+        }
+    }
+    args
+}
+
+/// The destination given on the command line. Do not resolve aliases or
+/// expand variables, and omit user names, URI ports and remote paths.
+fn openssh_host(program: &str, word: &str) -> Option<String> {
+    if word.starts_with("ssh://") || word.starts_with("scp://") || word.starts_with("sftp://") {
+        return url_host(word);
+    }
+    let authority = if program == "ssh" {
+        word
+    } else {
+        let (left, _) = word.split_once(':')?;
+        if left.contains('[') {
+            &word[..=word.find("]:")?]
+        } else {
+            left
+        }
+    };
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty() && !authority.contains('/') && !host.starts_with('-'))
+        .then(|| host.to_ascii_lowercase())
+}
+
+/// The host in `user@host:path` or `host:path` (Git and rsync remotes).
 fn remote_host(word: &str) -> Option<String> {
     if word.contains("://") || word.starts_with('-') || word.starts_with('/') {
         return None;
@@ -974,25 +1024,31 @@ fn classify_simple(simple: &SimpleCommand, base: Option<&str>, finding: &mut Ris
             finding.add(RiskClass::NetworkUpload);
         }
         "scp" | "rsync" | "sftp" => {
-            let remotes: Vec<String> = args.iter().filter_map(|arg| remote_host(arg)).collect();
-            if !remotes.is_empty() {
-                // Copying to a remote sends data; copying from one only reads.
-                let last_is_remote = args.last().is_some_and(|arg| remote_host(arg).is_some());
-                if last_is_remote {
-                    finding.add(RiskClass::NetworkUpload);
-                }
-                for host in remotes {
+            let operands = openssh_operands(program, args);
+            for (index, arg) in operands.iter().enumerate() {
+                let host = if program == "rsync" {
+                    remote_host(arg)
+                } else {
+                    openssh_host(program, arg)
+                };
+                if let Some(host) = host {
+                    // Copying to a remote sends data; copying from one only reads.
+                    if index + 1 == operands.len() {
+                        finding.add(RiskClass::NetworkUpload);
+                    }
                     finding.host(&host);
                 }
             }
             if program != "sftp" {
-                classify_copy(program, args, base, finding);
+                classify_copy(program, operands, base, finding);
             }
         }
         "ssh" => {
-            if let Some(target) = args.iter().find(|arg| !arg.starts_with('-')) {
-                let host = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
-                finding.host(host);
+            let operands = openssh_operands(program, args);
+            if let Some(target) = operands.first() {
+                if let Some(host) = openssh_host(program, target) {
+                    finding.host(&host);
+                }
                 if simple.piped || args.len() > 1 {
                     finding.add(RiskClass::NetworkUpload);
                 }
@@ -1379,16 +1435,13 @@ fn classify_copy(program: &str, args: &[String], base: Option<&str>, finding: &m
         "cp" | "mv" | "ln" => matches!(flag, 't' | 'S'),
         "install" => matches!(flag, 't' | 'S' | 'm' | 'o' | 'g'),
         "rsync" => matches!(flag, 'e' | 'f' | 'T' | 'B' | 'M'),
-        "scp" => matches!(
-            flag,
-            'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S' | 'X'
-        ),
         _ => false,
     };
     let mut operands: Vec<&str> = Vec::new();
     let mut target: Option<&str> = None;
     let mut directories = false;
-    let mut options = true;
+    // scp's leading options have already been consumed, including any `--`.
+    let mut options = program != "scp";
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         index += 1;
@@ -1440,7 +1493,9 @@ fn classify_copy(program: &str, args: &[String], base: Option<&str>, finding: &m
         (None, Some((last, sources))) if !sources.is_empty() => (*last, sources),
         _ => return,
     };
-    if matches!(program, "scp" | "rsync") && remote_host(destination).is_some() {
+    if (program == "scp" && openssh_host(program, destination).is_some())
+        || (program == "rsync" && remote_host(destination).is_some())
+    {
         return;
     }
     // The paths inside first, so that the directory is named only when no
@@ -1764,6 +1819,55 @@ mod tests {
 
     fn bash(command: &str) -> RiskFinding {
         classify("bash", &json!({ "command": command }))
+    }
+
+    #[test]
+    fn ssh_notices_name_the_destination_after_options() {
+        for command in [
+            "ssh -v -o ConnectTimeout=10 -o BatchMode=yes user@Worker.Example true 2>&1",
+            "ssh -oBatchMode=yes -p 2222 -i /keys/file -l user worker.example uptime",
+            "timeout 10 /usr/bin/ssh -vvvo 'ConnectTimeout 10' -p2222 -- worker.example true",
+            "ssh -J jump.example:22 -vp2200 ssh://user@worker.example:2200 hostname",
+            "ssh -i/my/key-G worker.example date",
+            "echo data | ssh user@worker.example",
+        ] {
+            let finding = bash(command);
+            assert_eq!(finding.hosts, ["worker.example"], "{command}");
+            assert_eq!(
+                finding.describe("bash"),
+                "bash sends data to worker.example.",
+                "{command}"
+            );
+        }
+        assert!(bash("ssh -o ConnectTimeout=10 -p 2222").hosts.is_empty());
+        assert!(bash("ssh -vG -o ConnectTimeout=10 worker.example").is_empty());
+        assert_eq!(bash("ssh -p 22 user@worker").hosts, ["worker"]);
+    }
+
+    #[test]
+    fn scp_notices_distinguish_options_and_remote_paths_from_local_writes() {
+        for (command, expected) in [
+            (
+                "scp -pP 2222 -J jump.example:22 file user@worker:path",
+                "worker",
+            ),
+            (
+                "scp -o BatchMode=yes -P22 -- file scp://user@worker:22/path",
+                "worker",
+            ),
+            (
+                "scp -voConnectTimeout=10 file 'user@[2001:db8::1]:path'",
+                "[2001:db8::1]",
+            ),
+        ] {
+            let finding = bash(command);
+            assert_eq!(finding.hosts, [expected], "{command}");
+            assert!(finding.has(RiskClass::NetworkUpload), "{command}");
+        }
+        let download = bash("scp -J jump.example:22 -P 2222 -- worker:mcp.json .quip/");
+        assert_eq!(download.hosts, ["worker"]);
+        assert!(!download.has(RiskClass::NetworkUpload));
+        assert!(download.has(RiskClass::QuipSettings));
     }
 
     #[test]

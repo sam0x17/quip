@@ -10,7 +10,7 @@ pub(crate) const HELP: &str =
 /goal queue <objective>  Start after the active goal.
 /goal pause [goal-id]  Pause after the next tool or response. Ctrl+C interrupts now.
 /goal resume [work-item]  Continue from the latest chat, including after an interrupted tool call.
-/goal clear [goal-id]  Cancel after the next tool or response. Keep the chat.
+/goal clear [goal-id]  Stop after the next tool or response. Keep the chat and goal history.
 /goal cancel [goal-id]  Same as /goal clear.
 /goal reopen <goal-id>  Reopen a completed or cancelled goal.";
 
@@ -138,6 +138,12 @@ pub(crate) fn status_label(status: GoalStatusKind) -> &'static str {
         GoalStatusKind::Complete => "complete",
         GoalStatusKind::Cancelled => "cancelled",
     }
+}
+
+/// The daemon also returns the latest historical card. Keep that metadata
+/// for search and resume, but never present a cleared goal as chat activity.
+pub(crate) fn visible_card(card: Option<&GoalCard>) -> Option<&GoalCard> {
+    card.filter(|card| card.status != GoalStatusKind::Cancelled)
 }
 
 /// The goal row's status, with what blocked work needs.

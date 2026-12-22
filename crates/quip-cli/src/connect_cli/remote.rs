@@ -1,6 +1,7 @@
 //! Runs only on the remote host before attaching a terminal. The remote
 //! daemon resolves the session and owns both working directory and tools.
 use super::{Endpoint, HANDSHAKE_BYTES, RECORD, Result, Selection, socket_name};
+use quip_runtime::daemon_state::{DaemonTransition, daemon_transition, is_daemon_absent};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::{
     ClientAction, CommandResult, PROTOCOL_VERSION, ServerResult, Session, SessionCursor, SessionId,
@@ -30,7 +31,7 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
     socket_name(&socket)?;
     let mut client = Client::connect(paths)
         .await
-        .map_err(|error| format!("Check that Quip is running on the remote host. {error}"))?;
+        .map_err(|error| connection_error(paths, &error))?;
     let session = resolve(&mut client, paths, selection).await?;
     super::automatic::check(paths);
     let endpoint = Endpoint {
@@ -41,6 +42,34 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
     };
     println!("{RECORD}{}", serde_json::to_string(&endpoint)?);
     Ok(())
+}
+
+pub(super) fn connection_error(paths: &RuntimePaths, error: &RuntimeError) -> String {
+    if !is_daemon_absent(error) {
+        return format!("Check that Quip is running on the remote host. {error}");
+    }
+    // Only the remote end can distinguish an interrupted update from a
+    // stopped service. Opening a chat never changes the service policy.
+    let advice = match daemon_transition(paths) {
+        DaemonTransition::Updating { .. } if cfg!(target_os = "linux") => {
+            "An update is pending. If an ordinary update left the daemon stopped at `committing_stop` after a reboot, run `quip daemon start`."
+        }
+        DaemonTransition::Updating { .. } => {
+            "An update is pending. If an ordinary update was interrupted, resume it with `quip update --wait`."
+        }
+        DaemonTransition::AwaitingActivation => {
+            "The update needs the original operator to finish activation with `--activate-drained`."
+        }
+        DaemonTransition::Starting | DaemonTransition::Restarting => {
+            "The daemon may still be starting. Retry once it is running."
+        }
+        DaemonTransition::Stopped | DaemonTransition::NoService => {
+            "If the service is installed and stopped, run `quip daemon start` and reconnect."
+        }
+    };
+    format!(
+        "The remote Quip daemon is unavailable. Run `quip daemon status` on the remote host. {advice}"
+    )
 }
 
 pub(super) async fn resolve(

@@ -2,9 +2,9 @@
 //! client with a settings writer can change the machine's preferences.
 
 use super::{Data, Outcome, Ticket, fields};
-use crate::rpc::{RpcSetting, Shared};
+use crate::rpc::{RpcSetting, Shared, hydrate::chat_models};
 use quip_types::{
-    ClientAction, LifecycleCommand, QueueMode, ServerResult,
+    ClientAction, LifecycleCommand, QueueMode, QueueModes, ServerResult,
     rpc::{RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -45,13 +45,23 @@ pub(super) async fn set(shared: &Shared, ticket: &Ticket, command: &str, record:
         }
     };
     let Some(writer) = shared.context.settings.clone() else {
-        // Preserve the existing no-op for hosts with fixed queue delivery.
-        if matches!(
-            edit,
-            RpcSetting::Steering(QueueMode::OneAtATime)
-                | RpcSetting::FollowUp(QueueMode::OneAtATime)
-        ) {
-            return Ok(Data::None);
+        // A read-only host can acknowledge a queue mode the daemon already
+        // uses. Match get_state, including its fallback for older daemons.
+        if let RpcSetting::Steering(mode) | RpcSetting::FollowUp(mode) = edit {
+            let pool = shared.pool();
+            let mut lease = pool.general().await?;
+            let preferences = chat_models(&mut lease, pool.binding.session_id)
+                .await?
+                .turn_preferences;
+            let defaults = QueueModes::default();
+            let current = if matches!(edit, RpcSetting::Steering(_)) {
+                preferences.map_or(defaults.steering, |p| p.steering)
+            } else {
+                preferences.map_or(defaults.follow_up, |p| p.follow_up)
+            };
+            if mode == current {
+                return Ok(Data::None);
+            }
         }
         return Err(RpcError::new(
             RpcErrorCode::Unsupported,

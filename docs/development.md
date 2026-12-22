@@ -403,12 +403,24 @@ desktop service cannot be stopped, updated or reconfigured. Run
 `quip daemon install` followed by `quip start` over SSH to switch it
 to the background session. You can then retry setup or update.
 
-On Linux, systemd stops the user manager and the Quip daemon at logout unless
-user lingering is on. `quip setup` and `quip doctor` check it with
-`loginctl show-user`. When it is off, they print `loginctl enable-linger`;
-Quip never enables it. The service starts the Quip daemon and connects to the
-configured endpoint.
-Engine installation and ownership are separate milestones.
+On Linux, `quip setup --linux-candidate` enables and starts the systemd user
+service. A fresh `quip daemon install` registers the service and leaves it
+stopped. Run `quip daemon start` to enable and start it.
+An explicit `quip daemon stop` disables the service across reboots until
+you start it again.
+
+User lingering lets systemd start **all enabled services for your account**
+at boot and keep them running after logout. On first registration, setup or
+`quip daemon install` checks lingering. If it is off, Quip requests it through
+`loginctl` under the system's authorization policy and checks the result.
+If the request fails or Quip cannot verify the setting, installation still
+succeeds. Later setup runs and reinstalls leave your choice alone.
+
+If Quip only starts after login, check `quip daemon status` and run
+`loginctl show-user "$USER" --property=Linger` on the machine hosting the
+daemon. For `Linger=no`, run `loginctl enable-linger` and follow any
+authorization prompts. Check for `Linger=yes` or run `quip doctor`, which
+only reads this setting. You can turn it off with `loginctl disable-linger`.
 
 On macOS, a service status check repeats three times if launchd is
 changing the process. A persistent transition reports the daemon error
@@ -2287,7 +2299,7 @@ a build without [saved tool selections](#saved-tool-selections), remove
 `[tools]`, even an empty one; unsetting its last key with `quip settings set`
 removes the table unless a comment sits on its header. Before rolling back to
 a build without queue delivery modes, remove `steering_mode` and
-`follow_up_mode`; Quip writes each only while it is `all`. A settings document
+`follow_up_mode`. Quip omits both keys at the default of `all`. A settings document
 may be up to 8 MiB. Builds before the preference tables refuse a document over
 256 KiB, and their daemon will not start, so shrink the file below that before
 rolling back to one.
@@ -2439,6 +2451,20 @@ While a capacity probe runs, `quip engine status` reports it, `quip engine
 stop` ends it before stopping the engine, and a daemon stop or restart ends it
 within 30 seconds (see the capacity probe above).
 
+In a chat, `/engine restart` opens a confirmation with **Cancel** selected.
+Choosing **Restart engine** has the same effect as
+`quip engine restart --force`, even during a turn. With `quip connect` it
+targets the remote machine. It interrupts active and queued inference for
+every chat using that managed engine. The daemon and computer stay up.
+When the engine is running again, use `/run-resume` in each paused or
+blocked chat. Saved follow-ups stay queued. Resending them creates duplicates.
+
+Quip sends the restart request once. If the reply is lost or times out,
+the engine may already have restarted. Run `quip engine status` on the
+connected host before trying again. Check for a process ID and
+`"inhibited": false`. A running engine can have zero loaded models while
+it waits for the next request.
+
 With managed llama.cpp, Quip loads the model before it sends a request, with
 every layer on the GPU. Before the load, it checks that no other compute
 process uses the GPU and that the GPU has the free memory the load needs: the
@@ -2474,6 +2500,16 @@ lists a GPU of the split, the dispatch is refused with the advice to run `quip
 engine restart`, which continues on the remaining GPUs. A turn already waiting
 keeps waiting and names `quip engine restart --force` instead, which ends the
 turn, since an ordinary restart is refused while a turn waits.
+
+Once a load starts, Quip requests an unload after five minutes without
+progress or an hour of total loading time. If the router cannot confirm
+that the worker stopped, the turn blocks with a recovery message. Check
+the GPU and try `/run-resume`. If the worker remains stuck, use
+`/engine restart` after checking for other active chats. If the router
+stops but Quip cannot confirm that all workers exited, automatic loading
+stays off. Check the NVIDIA driver and resolve any GPU fault before
+running `quip engine start` on the host. An engine restart leaves the
+GPU driver running.
 
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
@@ -2655,6 +2691,24 @@ Use `--install-path` to choose a different entry. Queued updates remember that p
 On systemd, once the service starts applying or restoring an update, retry
 with `quip update --wait` without `--from-binary`. Quip keeps the queued
 approval, digest and launcher until that transaction finishes.
+
+On Linux, ordinary updates of a running service keep the user unit
+enabled. Quip records the current boot ID and inhibits admission before
+committing shutdown. After a reboot, the managed daemon checks the boot
+ID, service registration, executable, process, journal and any queued
+approval before it reopens. If the unit file still names the original
+build, that build resumes service and the update stays queued. If systemd
+has launched the replacement, its launcher can catch up at readiness.
+A failed shutdown receipt is archived as evidence. It never counts as
+proof of a clean shutdown. Explicit drains retain their own approval rules.
+
+Older builds could disable the unit before failing to stop the engine.
+If `quip daemon status` reports `committing_stop` after a reboot, run
+`quip daemon start` with a build that supports this recovery. It can
+restore the original service when the queued executable, launcher and
+failed shutdown receipt match the installation and the unit is idle.
+Do not remove service files or the journal. A missing or conflicting
+record needs inspection.
 
 Updates never prompt for a measurement or start a probe. Users who have
 enabled capacity notices still see the current limit after a manual
@@ -8049,6 +8103,10 @@ continues it from the latest conversation and `/goal clear` or `/goal cancel`
 ends it while keeping the chat. Typing a new objective with `/goal` while a
 goal runs queues another goal. `/goal queue` makes that choice explicit.
 
+Once Quip confirms the cancellation, the footer and chat picker stop
+showing the canceled goal. Reopening the chat keeps it cleared. The
+goal remains in `/goal list` and can be reopened by ID.
+
 Clearing a held goal leaves completed child reports in the chat. If the
 parent already answered the report, the old wait ends without another
 turn, even if the child's worktree moved after the reply. An unread
@@ -9954,8 +10012,9 @@ installed version and source revision with a link to the commit history.
 `/hotkeys` and `/help` show the active shortcuts in the transcript, including
 the key for inspecting one item (Alt-O by default). The Fullscreen table
 appears only in fullscreen mode.
-Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
-`/fork`, `/clone`, `/new`, `/anon`, `/close`, `/delete`,
+Available commands also include `/settings`, `/permissions`, `/model`,
+`/effort`, `/probe`, `/engine restart`, `/goal`, `/tree`, `/fork`, `/clone`,
+`/new`, `/anon`, `/close`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
 turn after its blockers are resolved.
@@ -9986,24 +10045,30 @@ accepting, delivering or returning a message to the editor. A missing or
 damaged blob leaves the message queued. A repeated request to retrieve
 a message returns the same full text, even after a lost reply.
 
-By default, steering messages arrive together and follow-ups arrive
-one at a time when the turn would otherwise finish. The top-level
-`steering_mode` and `follow_up_mode` each take `all` or `one-at-a-time`.
-Each delivery uses the oldest messages first and keeps each as a
-separate user message. Steering takes priority over follow-ups. One delivery
-takes at most as much text, counting attached text files, as compaction keeps
-as the recent tail (`[context] keep_recent_tokens`, or its automatic value, at
-a token per byte plus one per eight bytes), and always at least one message,
-so compaction can still make room for the next request; the rest stay queued
-for the next point. A message with an image goes alone, because what an image
-costs depends on the model. A turn that resumes, after a pause or a daemon
-restart, takes one message at a point it reaches before its first model
-request, because the chat's context ceiling, and so its recent tail, is known
-only once the request is routed. A turn reads both settings at each of these
-points. Changing either setting applies to running turns at their next
-delivery. Default values are omitted from the settings file. The session
-RPC reports both settings in `get_state` and supports `set_steering_mode`
-and `set_follow_up_mode`.
+Steering and follow-ups both default to `all`. While a turn is working,
+only steering can be delivered. When it would otherwise finish, Quip
+delivers pending steering and follow-ups together. The model sees
+separate user messages in the order shown in the queue. Quip saves the
+messages and removes them from the queue in one transaction. If it cannot
+read one of them, the whole batch stays queued.
+
+At the end of a turn, the batch includes long messages and attachments.
+Automatic compaction keeps unanswered messages together. If the batch
+cannot fit alongside a summary, choose a larger context in `/model` or
+use `/compact` to allow summarizing it.
+
+During a turn, steering stays within the recent text budget, counting
+attached text files. Quip takes at least one message. An input with an
+image travels alone at these mid-turn boundaries. Anything left waits for
+the next delivery. A resumed turn uses its configured budget until its
+first request establishes the routed context window.
+
+Set `steering_mode` or `follow_up_mode` to `one-at-a-time` to have the
+model answer each message of that kind before receiving the next.
+When either mode is `one-at-a-time`, pending steering goes first and
+follow-ups wait for their own delivery. A running turn reads both settings
+again at each delivery. The session RPC reports the modes in `get_state`
+and supports `set_steering_mode` and `set_follow_up_mode`.
 
 Use `/pause` to pause unconditionally. Esc also pauses when immediate
 steering is unavailable. Once the daemon accepts the pause, the client takes the
@@ -10038,8 +10103,16 @@ tool call it never ran gets the error result
 `Not run: the turn was stopped before this call ran.`, and a call that
 finished without its result gets the one recorded for it, so the next model
 request answers every call. Shell output the open calls held back appears
-before the new prompt, and input still queued on the branch goes to the new
-turn. While the stopped turn's executor finishes, the daemon answers Busy and
+before the new prompt.
+
+When a fresh prompt replaces a blocked or interrupted chat turn, Quip takes pending
+messages in the order shown in the queue. The first model request includes
+each one as a separate user message, followed by the new prompt. A retry
+uses the same receipt. If a message or attachment cannot be restored, the
+whole queue stays intact. A pause, an edited queue entry and a goal on
+hold keep their existing delivery rules.
+
+While the stopped turn's executor finishes, the daemon answers Busy and
 the client sends the same command again, with
 `Waiting for the previous turn to stop. Your prompt is next…` as the
 status. Enter while the pause is still being requested keeps the draft, with
@@ -12015,6 +12088,19 @@ discovery reads `HOME`, with optional absolute `CODEX_HOME` and
 `CLAUDE_CONFIG_DIR` overrides and the variable that also locates the legacy
 agent directory's instruction files. Without a captured `HOME`, discovery
 finds no skills.
+
+After a reboot, a saved OpenSSH agent socket may have disappeared. For
+shell commands, Quip looks for one replacement with the same host tag in
+the account's private `~/.ssh/agent` directory. It leaves the snapshot
+intact and drops the old agent process ID for that command. It never
+selects a replacement for a forwarded or custom socket, or when several
+agents match. SSH chooses which keys to offer. Quip does not retry the
+command or forward a laptop agent over `quip connect`.
+
+If SSH still fails, run `quip session refresh-env CHAT_ID` from a working
+shell on the machine hosting the chat. This replaces the full snapshot
+for subsequent turns. In a local client started from that shell, use
+`/env refresh` instead.
 
 Discovery searches these roots in order, and the first skill with a given
 name wins:

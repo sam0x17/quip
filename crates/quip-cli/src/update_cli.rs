@@ -816,7 +816,7 @@ fn files_match(left: &Path, right: &Path, length: u64) -> io::Result<bool> {
     Ok(left.read(&mut a[..1])? == 0 && right.read(&mut b[..1])? == 0)
 }
 
-fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> io::Result<()> {
+pub(crate) fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> io::Result<()> {
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("Quip PATH entry has no parent directory"))?;

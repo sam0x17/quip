@@ -11,8 +11,9 @@ Daemon and local client transport for Quip.
 Its `retry` policy, off unless set, retries a model request that failed
 transiently; a daemon started with a `SettingsBaseline` reads `[retry]` from
 the saved settings at each failure instead. Such a daemon also reads
-`steering_mode` and `follow_up_mode` wherever a run takes queued input;
-without one, a run takes one queued message at a time.
+`steering_mode` and `follow_up_mode` whenever a run takes queued input.
+Both default to `all`. At the end of a turn, pending steering and follow-ups
+can share a batch. The model sees each as a separate user message.
 Terminal, print, and RPC clients use the same private Unix-socket protocol.
 Accepted work belongs to the daemon and continues after its client disconnects.
 

@@ -10,6 +10,13 @@ journal format or the library APIs.
 
 ### Added
 
+- `/engine restart` lets you restart the inference engine from a local
+  or SSH chat. It asks before interrupting active work. If a model load
+  stalls, the chat shows recovery steps, including which computer to
+  reboot if the GPU driver stays stuck.
+- On first Linux setup, Quip asks systemd to start enabled user services
+  at boot and keep them running after logout. `quip doctor` reports
+  whether the system granted the request.
 - Try an experimental session with the official Antigravity CLI using
   `quip session external antigravity --cwd PATH`. Review the folder,
   choose from the offered models and settings, and confirm each prompt.
@@ -845,16 +852,11 @@ journal format or the library APIs.
   checkbox reports `Retry setting saved.`
 - A failed model request shows as a failed reply, with a red `Error:`
   line, and a scheduled retry counts down in the dock.
-- The top-level settings `steering_mode` and `follow_up_mode` take
-  `one-at-a-time`, the default and the behavior so far, or `all`, which
-  delivers every queued steering message, or every queued follow-up, to the
-  turn at once, each as its own user message. Steering still goes first,
-  and one delivery takes no more text, attached text files included, than
-  the recent tail compaction keeps, leaving the rest queued for the next
-  point; a message with an image goes alone. A turn reads both at each
-  point where it takes queued input, so a change applies there without a
-  restart. Neither is written at its default; a build from before them
-  refuses a file that sets one.
+- Steering and follow-ups default to `all`. When a turn finishes, pending
+  messages can reach the model together in a single request. Each message
+  stays separate, and the whole batch commits at once. Automatic compaction
+  keeps the unanswered batch together. Choose `one-at-a-time` in
+  `/settings` for either kind to get a separate answer to each message.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
 - The terminal chat takes color themes in the reference agent's theme
@@ -932,8 +934,8 @@ journal format or the library APIs.
 
 - Fullscreen chats reuse unchanged transcript rows while you type.
   Live tool output, links and selections still update on every frame.
-- The chat footer shows context usage with a five-character rounded bar
-  and a percentage. On narrow screens the bar gives way to the numbers.
+- The chat footer starts with an eight-character context bar and a
+  percentage. On narrow screens the bar gives way to the numbers.
 - Saving a new context size in `/model` adds the old and new sizes to the
   chat. The change also reaches requests still waiting for a model slot.
 - Bare text such as `quip hello` now shows help. Run `quip` to open a chat
@@ -1232,6 +1234,23 @@ journal format or the library APIs.
 
 ### Fixed
 
+- `/goal clear` removes the canceled goal from the footer and chat picker,
+  even after you reconnect. You can still find it in `/goal list`.
+- An ordinary Linux update keeps the daemon enabled during shutdown. If
+  the computer restarts mid-update, Quip checks which build systemd
+  launched and recovers it. A deliberate stop still survives a reboot.
+- After a reboot, a chat can use a replacement OpenSSH agent socket in
+  the same private directory. If several match, refresh from the shell
+  where SSH works with `quip session refresh-env CHAT_ID`.
+- SSH warnings show the destination instead of a timeout or port option.
+- A new prompt replacing a blocked or interrupted turn includes pending messages
+  first. Each message keeps its own place in the conversation.
+- When a llama.cpp model stalls during startup and its worker won't
+  unload, Quip explains how to recover. The turn stays available for
+  `/run-resume` and keeps its queued messages.
+- The model picker and settings now explain which chats follow the default.
+  Chats with their own model keep it. Setup commands include the selected
+  state and config directories when they differ from the defaults.
 - A waiting automatic update gets a chance to restart Quip before the
   next scheduled goal or agent turn. Active turns and background jobs
   still finish first. A failed shutdown check keeps its reason for

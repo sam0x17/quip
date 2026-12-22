@@ -692,7 +692,7 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// How queued steering and follow-ups are delivered, sampled at each
     /// input boundary, so a changed setting applies at the next one, also in
-    /// a running turn. `None` delivers one input at a time.
+    /// a running turn. `None` uses the default queue modes.
     pub queue_modes: Option<Arc<dyn Fn() -> QueueModes + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
@@ -891,10 +891,8 @@ impl Executor {
         let mut recovering_output = options.retry_output;
         let mut empty_reply = false;
         let mut thinking_only = false;
-        // The policy of the last request this execution sent, which bounds
-        // the queued input a boundary delivers in one batch. Until it sends
-        // one, the chat's ceiling is not known, so a resumed run's boundary
-        // takes one input.
+        // A resumed run uses its configured policy until its first
+        // request supplies the routed context ceiling.
         let mut boundary_policy = None;
         let mut notice = Notice::default();
         // Set when unread mail continued the run at a final boundary, until
@@ -2624,19 +2622,15 @@ impl Executor {
         }
     }
 
-    /// How a boundary delivers queued input after a request under `policy`:
-    /// the queue modes saved now, and batches no larger than the recent tail
-    /// that compaction keeps under that policy, so compaction can still bring
-    /// the next request under the window. Before this execution's first
-    /// request, `policy` is `None`: its route, and with it the chat's
-    /// ceiling, is not known yet, so the bound is zero and the boundary takes
-    /// one input.
+    /// Sample the current modes. Mid-turn steering uses the last request's
+    /// recent tail, or the configured one on resume. A final delivery can
+    /// include the whole queue even when it exceeds that tail.
     fn queue_delivery(&self, policy: Option<CompactionPolicy>) -> QueueDelivery {
         let modes = self
             .queue_modes
             .as_ref()
             .map_or_else(QueueModes::default, |sample| sample());
-        QueueDelivery::new(modes, policy.map_or(0, CompactionPolicy::recent_tail_bytes))
+        QueueDelivery::new(modes, policy.unwrap_or(self.policy).recent_tail_bytes())
     }
 
     /// Take queued input or unread mail where the run would end, or end it.

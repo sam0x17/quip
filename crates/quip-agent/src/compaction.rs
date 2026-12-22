@@ -944,9 +944,8 @@ pub enum CompactionReason {
     Manual,
     CapacityRecovery,
     /// The provider request exceeds a bound that is not a token count, such
-    /// as the number or total size of images. Everything before the newest
-    /// message or tool group is summarized, so its images still reach the
-    /// model and as few images as possible remain.
+    /// as the number or total size of images. Summarize up to the newest
+    /// message, unanswered batch or tool group to free older images.
     RequestLimit,
 }
 
@@ -1360,7 +1359,8 @@ fn summary_fixed_tokens() -> u64 {
 /// carries text, not images, so automatic compaction never summarizes a final
 /// user message that has images: the summary budget shrinks to make room for
 /// it, and planning fails when even a minimal summary cannot fit beside it.
-/// Only manual compaction, which the user asks for, may summarize it.
+/// A batch of user messages still awaiting a response must also stay
+/// together. Only manual compaction may summarize it.
 ///
 /// `estimator` sizes the threshold test, the retained messages and the
 /// summary; it should be the one the route's model uses, so the plan matches
@@ -1541,6 +1541,54 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Mail can arrive after a queue flush. Its excerpt may be the only
+    // way to fit the whole pending request beside a summary. A checkpoint
+    // records one excerpt, so replacing an earlier one still in the tail
+    // would restore its full body without accounting for it.
+    let kept_excerpt = |first: usize| {
+        projection
+            .excerpted_mail
+            .filter(|id| ids[first..].contains(id))
+    };
+    let price_tail = |first, room| {
+        let whole = estimate(first..count);
+        if whole > room
+            && let Some(unread) = &projection.unread_mail
+            && first <= unread.start
+            && unread.start + 2 <= count
+            && let Some(excerpt) = &unread.excerpt
+            && kept_excerpt(first).is_none()
+        {
+            let shortened = whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(estimator.message_tokens(excerpt));
+            return (shortened, Some(unread.node_id));
+        }
+        (whole, None)
+    };
+    let mut excerpted_mail = None;
+    // A queue flush produces a contiguous run of user messages. Do not
+    // answer only the last one after a context change or a provider retry.
+    // In particular, the summarizer cannot see earlier images in the batch.
+    let batch = match reason {
+        CompactionReason::Manual => None,
+        _ => unanswered_batch(projection),
+    };
+    if let Some(first) = batch
+        && keep > first
+    {
+        let limit = available - policy.summary_initial_output_tokens.min(summary_limit);
+        let (tokens, excerpt) = price_tail(first, limit);
+        if tokens > limit {
+            return Err(CompactionError::CeilingTooSmall(format!(
+                "The unanswered messages need about {tokens} tokens together. Only {limit} fit beside a summary. Choose a larger context in /model or use /compact to summarize them."
+            )));
+        }
+        excerpted_mail = excerpt;
+        summary_limit = summary_limit.min(available - tokens);
+        retained = tokens;
+        keep = first;
+    }
     // Apply the shared tool budget even to the newest-group exception
     // above. Unread mail below follows the last assistant response, so
     // restoring it cannot bring a tool group back into the live tail.
@@ -1561,7 +1609,6 @@ pub fn plan_compaction<'a>(
     // recovery kept it: the summary is summarized again instead. Mail that
     // starts the projection is summarized as before, since a checkpoint needs
     // something to summarize.
-    let mut excerpted_mail = None;
     // Mail may arrive after the reply notices but before any response.
     // Give that unread batch the same excerpt option on every route.
     if (!replies.is_empty()
@@ -1576,19 +1623,11 @@ pub fn plan_compaction<'a>(
         && boundaries.contains(&unread.start)
     {
         let room = available.saturating_sub(summary_limit);
-        let whole = estimate(unread.start..count);
-        let shortened = unread.excerpt.as_ref().map(|excerpt| {
-            whole
-                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
-                .saturating_add(estimator.message_tokens(excerpt))
-        });
-        if whole <= room {
-            keep = unread.start;
-            retained = whole;
-        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+        let (tokens, excerpt) = price_tail(unread.start, room);
+        if tokens <= room {
             keep = unread.start;
             retained = tokens;
-            excerpted_mail = Some(unread.node_id);
+            excerpted_mail = excerpt;
         }
         if keep == start {
             start = 0;
@@ -1597,15 +1636,9 @@ pub fn plan_compaction<'a>(
     }
     // Mail an earlier checkpoint showed as excerpts stays so while kept: the
     // estimates above counted its excerpts.
-    let excerpted_mail = excerpted_mail.or_else(|| {
-        projection.excerpted_mail.filter(|node| {
-            ids.iter()
-                .position(|id| id == node)
-                .is_some_and(|index| index >= keep)
-        })
-    });
+    let excerpted_mail = excerpted_mail.or_else(|| kept_excerpt(keep));
     if keep == start {
-        if carry_prior && reason == CompactionReason::Threshold {
+        if carry_prior && (reason == CompactionReason::Threshold || batch.is_some()) {
             // The newer tail can all remain while an older summary itself
             // needs shrinking, particularly after reducing profile capacity.
             start = 0;
@@ -1733,6 +1766,41 @@ fn role_origin(role: Role) -> MessageOrigin {
         Role::Assistant => MessageOrigin::Assistant,
         Role::User | Role::System => MessageOrigin::User,
     }
+}
+
+/// A queue flush appends consecutive user nodes. An interrupted assistant
+/// contributes no message, but still separates two deliveries. A notice,
+/// mail or failed attempt after the batch does not count as an answer.
+fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
+    let mut first = projection.messages.len();
+    let mut prompts = 0;
+    for source in projection.sources.iter().rev() {
+        let index = first - source.message_count;
+        let origin = projection.provenance.get(index).map(|p| p.origin);
+        // Every mail node contributes a synthetic assistant call and a
+        // mail result. Only the newest has an unread_mail entry.
+        let mail = source.message_count == 2
+            && projection
+                .provenance
+                .get(index + 1)
+                .is_some_and(|p| p.origin == MessageOrigin::Mail);
+        if prompts == 0
+            && (source.message_count == 0 || origin == Some(MessageOrigin::QuipNotice) || mail)
+        {
+            first = index;
+            continue;
+        }
+        if source.message_count != 1
+            || (index == 0 && projection.checkpoint_summary.is_some())
+            || projection.messages[index].role != Role::User
+            || origin.is_some_and(|origin| origin != MessageOrigin::User)
+        {
+            break;
+        }
+        first = index;
+        prompts += 1;
+    }
+    (prompts > 1).then_some(first)
 }
 
 /// Whether the newest source unit, starting at `first`, is user input with

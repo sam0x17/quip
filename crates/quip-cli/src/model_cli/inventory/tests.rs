@@ -23,7 +23,7 @@ fn host(platform: Platform, config: &Path) -> Host {
     Host {
         platform: Some(platform),
         legacy: None,
-        default_config: Some(config.to_owned()),
+        defaults: Some(RuntimePaths::new(config.join("state"), config).unwrap()),
     }
 }
 
@@ -573,8 +573,8 @@ fn the_saved_engine_marks_the_model_in_use_and_says_how_to_switch() {
         let shown = text(|output| inventory.write_available(false, output));
         assert!(
             shown.ends_with(
-                "Choose a downloaded model in /settings on the Model row. Chats without their own \
-                 model use the new default on the next turn without a restart.\n"
+                "Choose a downloaded model in /settings on the Model row. Once the engine lists \
+                 it, chats without their own model use it on the next turn.\n"
             ),
             "{shown}"
         );
@@ -877,6 +877,40 @@ fn a_model_in_the_earlier_install_is_reused_rather_than_downloaded() {
     );
 }
 
+#[test]
+fn setup_commands_use_the_selected_service_and_settings() {
+    let (_root, config) = home();
+    let state = config.join("my state");
+    let custom = config.join("my config");
+    fs::DirBuilder::new().mode(0o700).create(&custom).unwrap();
+    for (platform, prefix) in [
+        (Platform::MacMlx, "quip setup"),
+        (Platform::LinuxGguf, "quip setup --linux-candidate"),
+    ] {
+        let host = host(platform, &config);
+        let defaults = host.defaults.as_ref().unwrap();
+        let config_flag = format!(" --config-dir '{}'", custom.display());
+        let state_flag = format!(" --state-dir '{}'", state.display());
+        for (service, settings, flags) in [
+            (&defaults.state, &config, String::new()),
+            (&defaults.state, &custom, config_flag.clone()),
+            (&state, &config, state_flag.clone()),
+            (&state, &custom, format!("{config_flag}{state_flag}")),
+        ] {
+            let paths = RuntimePaths::new(service, settings).unwrap();
+            let expected = format!("{prefix} --model qwen4-standard{flags}");
+            let hint = host.setup_command(&paths, "qwen4-standard").unwrap();
+            assert_eq!(hint, expected);
+            assert_eq!(host.setup_command(&paths, "unknown"), None);
+            let inventory = host.inventory_for(&paths);
+            assert_eq!(managed_catalog(&inventory).models[1].setup, expected);
+            let shown = text(|output| inventory.write_available(false, output));
+            let template = format!("`{prefix} --model ID{flags}`");
+            assert!(shown.contains(&template), "{shown}");
+        }
+    }
+}
+
 /// A listing for a config directory a bare `quip` does not use prints
 /// commands that name it, quoted for the shell, so they act on the same
 /// settings and receipts.
@@ -885,10 +919,7 @@ fn commands_name_a_config_directory_that_is_not_the_default() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().canonicalize().unwrap().join("my config");
     fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
-    let elsewhere = Host {
-        default_config: Some(root.path().join(".quip")),
-        ..host(Platform::MacMlx, &config)
-    };
+    let elsewhere = host(Platform::MacMlx, &root.path().join(".quip"));
     let quoted = format!("'{}'", config.display());
     let inventory = inventory(&config, &elsewhere);
     let catalog = managed_catalog(&inventory);
@@ -917,7 +948,7 @@ fn commands_name_a_config_directory_that_is_not_the_default() {
     );
     // Without a default to compare with, the commands name it too.
     let unknown = Host {
-        default_config: None,
+        defaults: None,
         ..elsewhere
     };
     assert!(

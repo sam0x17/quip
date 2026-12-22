@@ -219,6 +219,26 @@ impl ServiceManager {
         }
     }
 
+    pub(super) async fn check_offline_unit(
+        &self,
+        layout: &Layout,
+        owner: &Manifest,
+    ) -> ServiceResult<bool> {
+        let view = self
+            .systemd_inspection(layout, Inspection::Recovery)
+            .await?;
+        if view.state != ManagerState::Stopped
+            || view.needs_reload
+            || view.restart_paused
+            || self.live(layout, Some(owner)).await?.is_some()
+        {
+            return Err(ServiceError::Busy(
+                "recovery requires an idle systemd unit with no pending jobs".into(),
+            ));
+        }
+        Ok(view.enabled == Some(true))
+    }
+
     /// Inspect job, restart policy, process IDs and unit state together.
     /// Only an explicit offline operation may consider a retry delay.
     pub(super) async fn inspect_recovery(

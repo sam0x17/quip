@@ -353,6 +353,15 @@ const SMALL: u32 = 131_072;
 const TOTAL: u32 = 2 * LARGE + 4096;
 
 async fn shared() -> Harness {
+    let harness = staged_shared().await;
+    timeout(Duration::from_secs(5), harness.dispatch())
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+}
+
+async fn staged_shared() -> Harness {
     use crate::capacity::plan::LinuxLayout;
     use crate::engine::llama::{
         staging::{Inventory, Section},
@@ -396,12 +405,128 @@ async fn shared() -> Harness {
                 .collect(),
         );
     });
-    timeout(Duration::from_secs(5), harness.dispatch())
+    harness
+}
+
+#[tokio::test]
+async fn lost_status_during_a_shared_load_does_not_queue_an_unverifiable_swap() {
+    let harness = staged_shared().await;
+    harness.fake.with(|s| s.load = LoadScript::Stuck);
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let failed = Arc::new(AtomicBool::new(false));
+    FixedPool::new(&gate)
+        .unwrap()
+        .recover_on_failure(failed.clone());
+    let turn = route(&routes).await;
+    let request = turn.gate.as_ref().unwrap();
+    let _lease = request.acquire().unwrap();
+    let mut dispatch = request.check_dispatch();
+    tokio::select! {
+        result = &mut dispatch => panic!("expected a loading worker, got {result:?}"),
+        () = harness.fake.wait_for("loading") => {}
+    }
+    harness.fake.with(|s| s.drop_status = true);
+    let reason = timeout(Duration::from_secs(5), dispatch)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert!(reason.contains("stopped responding"), "{reason}");
+    assert!(reason.contains("/run-resume"), "{reason}");
+    assert!(!failed.load(Ordering::Acquire));
+    assert!(request.reassign_before_send().is_none());
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
 
-    harness
+#[tokio::test]
+async fn cancelling_a_timed_out_unload_keeps_the_next_request_off_that_worker() {
+    let mut harness = staged_shared().await;
+    harness.gate.loader.timing.stall = Duration::from_secs(1);
+    harness.fake.with(|s| {
+        s.load = LoadScript::Stuck;
+        s.ignore_unload = true;
+    });
+    {
+        let dispatch = harness.dispatch();
+        tokio::select! {
+            result = dispatch => panic!("expected to be unloading, got {result:?}"),
+            () = eventually("unload started", || harness.fake.unload_requests() == 1) => {}
+        }
+    }
+    let reason = timeout(Duration::from_secs(3), harness.dispatch())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(reason.contains("could not confirm"), "{reason}");
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_unload_blocks_the_turn_instead_of_waiting_for_a_replacement() {
+    let mut harness = staged_shared().await;
+    harness.gate.loader.timing.stall = Duration::from_secs(1);
+    harness.gate.loader.timing.unload_timeout = Duration::ZERO;
+    harness.fake.with(|state| {
+        state.load = LoadScript::Stuck;
+        state.ignore_unload = true;
+    });
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let failed = Arc::new(AtomicBool::new(false));
+    FixedPool::new(&gate)
+        .unwrap()
+        .recover_on_failure(failed.clone());
+
+    // A second request can arrive during the first load. Neither one
+    // can be redirected to a generation waiting on this same worker.
+    let first = route(&routes).await;
+    let second = route(&routes).await;
+    let blocked = async |route: &InferenceRoute| {
+        let request = route.gate.as_ref().unwrap();
+        let _lease = request.acquire().unwrap();
+        let reason = request.check_dispatch().await.unwrap_err();
+        assert!(reason.contains("no progress loading"), "{reason}");
+        assert!(reason.contains("quip engine restart --force"), "{reason}");
+        assert!(reason.contains("/run-resume"), "{reason}");
+        assert!(request.reassign_before_send().is_none());
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(blocked(&first), blocked(&second));
+    })
+    .await
+    .unwrap();
+    assert!(!failed.load(Ordering::Acquire));
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert_eq!(harness.fake.status(), "loading");
+    drop((first, second));
+
+    // A late ready status and an unreadable status do not confirm exit.
+    for unreadable in [false, true] {
+        harness.fake.with(|state| {
+            state.status = "loaded";
+            state.drop_status = unreadable;
+        });
+        let next = route(&routes).await;
+        blocked(&next).await;
+    }
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert!(harness.fake.with(|state| state.chats.is_empty()));
+    assert!(routes.is_idle());
+
+    // Once the router confirms exit, the same generation can load again.
+    harness.fake.with(|state| {
+        state.drop_status = false;
+        state.status = "unloaded";
+        state.ignore_unload = false;
+        state.load = LoadScript::Succeed;
+    });
+    let resumed = route(&routes).await;
+    let _lease = admit(&resumed).await;
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert!(!failed.load(Ordering::Acquire));
 }
 
 fn automatic_pool(gate: &Arc<LlamaGate>, fake: &FakeRouter) -> EngineRoutes {

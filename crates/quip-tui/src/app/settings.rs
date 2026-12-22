@@ -48,7 +48,7 @@ use tokio::sync::{oneshot, watch};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const MODEL_TITLE: &str = "Model for all Quip agents";
+const MODEL_TITLE: &str = "Default model for chats without a selection";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply", "Apply and probe", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
@@ -1116,9 +1116,13 @@ impl Modal {
             }
             Mode::Model => {
                 let model = self.models[self.selected].id;
-                self.error = Some(format!(
-                    "On Apple Silicon, run `quip setup --model {model}` to activate managed oMLX."
-                ));
+                self.error = Some(match self.session.model_setup_command(model) {
+                    Some(command) => format!(
+                        "Run `{}` in a terminal to set up the managed engine.",
+                        safe_text(&command)
+                    ),
+                    None => "This host does not offer managed model setup.".into(),
+                });
             }
             Mode::Instances => self.select_instances(),
             Mode::InstanceChange(_) => self.confirm_instances(),
@@ -1760,7 +1764,7 @@ impl Modal {
         if self.model_alias().is_some() {
             external
         } else {
-            "Set up managed oMLX from the model picker first."
+            "Choose a model on the Model row for setup instructions."
         }
     }
 
@@ -1811,7 +1815,7 @@ impl Modal {
         let unmanaged = if self.model_alias().is_some() {
             "external backend"
         } else {
-            "requires managed oMLX"
+            "requires a managed engine"
         };
         match row {
             MainRow::InspectPrompt => self.inspection.label(false),
@@ -1993,9 +1997,9 @@ impl Modal {
                 if self.draft.managed_omlx.is_some() {
                     MODEL_TITLE
                 } else if self.model_alias().is_some() {
-                    "External model and managed oMLX setup"
+                    "External model and managed engine setup"
                 } else {
-                    "Managed oMLX setup"
+                    "Managed engine setup"
                 },
                 self.model_options(),
             ),
@@ -3173,6 +3177,10 @@ mod tests {
     }
 
     impl Session for HostSession {
+        fn model_setup_command(&self, model: &str) -> Option<String> {
+            Some(format!("quip setup --linux-candidate --model {model}"))
+        }
+
         fn gpus(&self) -> Option<crate::settings::GpuFuture> {
             self.inventory.lock().unwrap().take()
         }
@@ -3416,6 +3424,10 @@ mod tests {
         );
         select_row(&mut modal, MainRow::Model);
         assert_eq!(modal.model_options().len(), 3);
+        assert_eq!(
+            modal.list_page().unwrap().title,
+            "External model and managed engine setup"
+        );
         modal.key(key(KeyCode::Enter));
         assert!(modal.draft == host.initial);
         assert!(
@@ -3423,7 +3435,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("quip setup --model qwen4-abliterated")
+                .contains("quip setup --linux-candidate --model qwen4-abliterated")
         );
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);

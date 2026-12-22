@@ -335,7 +335,7 @@ pub(super) struct CatalogRow {
     failed: Option<ModelJob>,
 }
 
-/// Where the panel sends a user to switch every chat's model.
+/// Where the panel sends a user to change the default model.
 const SETTINGS_MODEL_ROW: &str = "in /settings on the Model row";
 
 impl CatalogRow {
@@ -372,11 +372,11 @@ impl CatalogRow {
                  with it."
             ),
             (State::Installed, ModelSwitch::SettingsNextTurn) => format!(
-                "{name} is downloaded. Choose it {row} to make it the default for every chat from \
-                 its next turn, with no restart."
+                "{name} is downloaded. Choose it {row} to change the default. Once the engine \
+                 lists it, chats without their own model use it on the next turn."
             ),
             (State::Installed, _) => {
-                format!("{name} is downloaded. Choose it {row} to switch every chat to it.")
+                format!("{name} is downloaded. Choose it {row} to make it the default.")
             }
             (State::EarlierInstall, ModelSwitch::Setup) => format!(
                 "Your earlier install has {name}. Run `{setup}` in a terminal to verify its files \
@@ -917,6 +917,7 @@ impl App {
         // a dialog the user opened meanwhile: the dialog stays on screen, but
         // the panel would take its keys.
         if self.delete_dialog.is_some()
+            || self.restart.open()
             || self.import_prompt.is_some()
             || self.rename_dialog.is_some()
         {
@@ -2857,7 +2858,7 @@ impl Modal {
         }
         if !save.is_empty() && catalog.is_none() && self.default_target(state).is_some() {
             let index = if confirm.is_empty() { 0 } else { parts.len() };
-            parts.insert(index, format!("{save} set as default"));
+            parts.insert(index, format!("{save} apply + edit default"));
         }
         if !cancel.is_empty() {
             parts.push(format!("{cancel} cancel"));

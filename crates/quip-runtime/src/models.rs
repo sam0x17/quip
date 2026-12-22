@@ -90,8 +90,9 @@ const KEPT_FINISHED_JOBS: usize = 32;
 /// A managed engine picks up verified installations between requests.
 fn installed_next_step() -> &'static str {
     "With a managed engine, choose the model in /model for this chat or in /settings on the \
-     Model row for all agents. The new default applies on the next turn. The first request \
-     may wait for other chats to finish using the engine."
+     Model row to change the default. Once the engine lists the model, chats without their \
+     own model use it on the next turn. The first request may wait for other chats to finish \
+     using the engine."
 }
 
 /// What the service downloads from, and how. Production uses the catalog,

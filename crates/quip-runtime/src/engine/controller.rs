@@ -2059,6 +2059,9 @@ struct Managed {
     directory: Directory,
     routes: Arc<EngineRoutes>,
     process: Option<ManagedEngine>,
+    /// A reaped router with unconfirmed workers. Keep its exit checks
+    /// separate from the live process whose exit the server monitors.
+    retired: Option<Box<super::llama::LlamaEngine>>,
     inhibited: bool,
     /// A probe or an inventory swap ended without relaunching production
     /// because the daemon was stopping, or `quip engine stop` came. If the
@@ -2217,6 +2220,7 @@ impl EngineController {
             directory,
             routes,
             process,
+            retired: None,
             inhibited,
             relaunch_pending: None,
         };
@@ -2284,7 +2288,9 @@ impl EngineController {
             } else {
                 managed.routes.revoke();
             }
-            managed.process = None;
+            // The router can exit on its own or after a stop request
+            // timed out. Its workers need the same checks in either case.
+            managed.retire_process();
         }
     }
 
@@ -2354,6 +2360,12 @@ impl EngineController {
         };
         let routes = managed.routes.clone();
         let _transition = routes.transition.lock().await;
+        // A temporary window can restore the ordinary generation even
+        // with no current process. Do not launch over a surviving worker.
+        if let Err(error) = managed.confirm_retired().await {
+            routes.revoke();
+            return Err(error);
+        }
         let switch_gpus = !routes.temporary_window() && routes.gpu_check().is_some();
         if switch_gpus || routes.window_check().is_some() {
             routes.windows.switching.store(true, Ordering::Release);
@@ -2456,7 +2468,7 @@ impl EngineController {
                 return Err(error);
             }
         }
-        managed.process = None;
+        managed.finish_retirement().await?;
         // Keep the original inventory and every unsent ticket until a
         // replacement is published. A late rejection after startup is a
         // failed attempt just like a failed launch. Try the pinned list once.
@@ -2485,7 +2497,7 @@ impl EngineController {
                     None => return Ok(SwapEnd::Swapped),
                     Some(original) => break original,
                 },
-                Err(error) if managed.process.is_some() => {
+                Err(error) if managed.process.is_some() || managed.retired.is_some() => {
                     // The rejected worker is still ours. Never start another
                     // or lose the handle if it could not be reaped.
                     routes.revoke();
@@ -2614,7 +2626,49 @@ impl Managed {
         Ok(())
     }
 
+    /// Only called once the controller has reaped the router. Remove it
+    /// from the server's exit monitor while keeping outstanding checks.
+    fn retire_process(&mut self) {
+        if let Some(ManagedEngine::Llama(engine)) = self.process.take()
+            && !engine.workers_exited()
+        {
+            self.retired = Some(engine);
+            self.relaunch_pending = None;
+        }
+    }
+
+    async fn confirm_retired(&mut self) -> Result<()> {
+        if let Some(engine) = &self.retired {
+            engine.confirm_worker_exit().await.map_err(state_error)?;
+            self.retired = None;
+        }
+        Ok(())
+    }
+
+    async fn finish_retirement(&mut self) -> Result<()> {
+        self.retire_process();
+        if let Err(error) = self.confirm_retired().await {
+            self.routes.revoke();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn release_retired(&mut self) -> std::result::Result<(), ProtocolError> {
+        if let Some(engine) = &self.retired
+            && !engine.workers_exited()
+        {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "Quip still cannot confirm that all llama.cpp workers exited. Check the GPU driver before trying again.",
+            ));
+        }
+        self.retired = None;
+        Ok(())
+    }
+
     async fn start(&mut self, paths: &RuntimePaths) -> Result<()> {
+        self.release_retired()?;
         if self
             .routes
             .current
@@ -2656,7 +2710,7 @@ impl Managed {
                 .expect("newly launched engine")
                 .force_stop()
                 .await?;
-            self.process = None;
+            self.finish_retirement().await?;
             return Err(error);
         }
         self.publish_generation(paths, config, models.is_some())
@@ -2693,6 +2747,7 @@ impl Managed {
         only: Option<&[String]>,
         devices: Option<&super::linux_managed::LaunchedGpus>,
     ) -> Result<()> {
+        self.release_retired()?;
         let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
         self.process = Some(process);
         self.publish_generation(paths, config, only.is_some())
@@ -2715,7 +2770,7 @@ impl Managed {
             // No inventory lock or stop gate may be held across this wait.
             // On failure the caller retains the handle and cannot roll back.
             process.force_stop().await?;
-            self.process = None;
+            self.finish_retirement().await?;
         }
         result
     }
@@ -2775,6 +2830,7 @@ impl Managed {
     }
 
     async fn stop(&mut self, force: bool) -> Result<Vec<RunId>> {
+        self.release_retired()?;
         if !force && self.routes.stop_would_interrupt() {
             let wait = self.process.as_ref().and_then(ManagedEngine::gpu_wait);
             return Err(protocol(ErrorCode::Busy, busy(wait.as_deref())).into());
@@ -2797,8 +2853,8 @@ impl Managed {
                 Some(permit) => process.stop_prepared(permit).await?,
                 None => process.force_stop().await?,
             }
-            self.process = None;
         }
+        self.finish_retirement().await?;
         Ok(affected)
     }
 

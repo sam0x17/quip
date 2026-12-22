@@ -260,9 +260,7 @@ fn model_host() -> crate::model_cli::Host {
     crate::model_cli::Host {
         platform: crate::model_cli::Platform::current(),
         legacy: None,
-        default_config: RuntimePaths::from_environment()
-            .ok()
-            .map(|paths| paths.config),
+        defaults: RuntimePaths::from_environment().ok(),
     }
 }
 
@@ -1231,7 +1229,7 @@ mod tests {
         let host = |platform, default_config: Option<&std::path::Path>| Host {
             platform: Some(platform),
             legacy: None,
-            default_config: default_config.map(ToOwned::to_owned),
+            defaults: default_config.map(|path| RuntimePaths::new(root.path(), path).unwrap()),
         };
 
         let refused = check_default_model(&config, &before, &after, || {

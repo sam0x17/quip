@@ -1,4 +1,5 @@
 use crate::ToolError;
+mod ssh_agent;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -157,10 +158,11 @@ pub fn exec_shell_gate() -> io::Result<()> {
         ));
     }
     drop(stdin);
-    Err(Command::new(program)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .exec())
+    let mut command = Command::new(program);
+    // Only the approved child sees the change. Its environment was
+    // cleared and populated from the chat before starting this helper.
+    ssh_agent::refresh(&mut command);
+    Err(command.args(arguments).stdin(Stdio::null()).exec())
 }
 
 fn shell_arguments(request: ExecGateRequest) -> io::Result<(PathBuf, Vec<OsString>)> {

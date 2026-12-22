@@ -1451,7 +1451,7 @@ impl Supervisor {
     }
 
     /// `steering_mode` and `follow_up_mode` as each input boundary reads
-    /// them. Without live settings a run delivers one input at a time.
+    /// them. Without live settings the executor uses `QueueModes::default()`.
     fn queue_sampler(&self) -> Option<Arc<dyn Fn() -> QueueModes + Send + Sync>> {
         let live = self.live_settings.clone()?;
         Some(Arc::new(move || live.current().queue))

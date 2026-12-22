@@ -526,7 +526,7 @@ impl Modal {
             ""
         } else if keys.keymap.matches(AppModelsSave, &probe_key) {
             if self.default_target(state).is_some() {
-                "p set as default"
+                "p apply + edit default"
             } else {
                 ""
             }

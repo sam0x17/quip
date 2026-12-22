@@ -316,6 +316,7 @@ pub(super) struct RouterState {
     pub decodes: u64,
     pub unload_requests: usize,
     pub unload_delay: Duration,
+    pub ignore_unload: bool,
     pub load_requests: usize,
     pub measurement_delay: Duration,
     pub load: LoadScript,
@@ -388,6 +389,7 @@ impl Default for RouterState {
             decodes: 0,
             unload_requests: 0,
             unload_delay: Duration::ZERO,
+            ignore_unload: false,
             load_requests: 0,
             measurement_delay: Duration::ZERO,
             load: LoadScript::Succeed,
@@ -948,6 +950,9 @@ impl FakeRouter {
                     return ("400 Bad Request", r#"{"error":"not running"}"#.into());
                 }
                 state.unload_requests += 1;
+                if state.ignore_unload {
+                    return ("200 OK", r#"{"success":true}"#.into());
+                }
                 // Like llama.cpp, keep reporting the model until its child exits.
                 let model = state.model.take();
                 let delay = state.unload_delay;

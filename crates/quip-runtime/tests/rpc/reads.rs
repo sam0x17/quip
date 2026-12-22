@@ -151,8 +151,8 @@ async fn interleaved_reads_are_each_answered_once_by_id_in_the_upstream_shapes()
         json!({"id": ids[9], "type": "get_queue"}),
         json!({"id": ids[10], "type": "get_last_assistant_text"}),
         json!({"id": ids[11], "type": "ping"}),
-        json!({"id": ids[12], "type": "set_steering_mode", "mode": "one-at-a-time"}),
-        json!({"id": ids[13], "type": "set_follow_up_mode", "mode": "all"}),
+        json!({"id": ids[12], "type": "set_steering_mode", "mode": "all"}),
+        json!({"id": ids[13], "type": "set_follow_up_mode", "mode": "one-at-a-time"}),
         json!({"id": ids[14], "type": "get_messages", "offset": 1, "limit": 1}),
         json!({"id": ids[15], "type": "read_blob", "blob": blob_ref, "offset": 7, "length": 4}),
         json!({"id": ids[16], "type": "hello", "protocol": "quip-rpc", "versions": [1],
@@ -183,8 +183,8 @@ async fn interleaved_reads_are_each_answered_once_by_id_in_the_upstream_shapes()
         (&state["isStreaming"], &state["isCompacting"]),
         (&json!(false), &json!(false))
     );
-    assert_eq!(state["steeringMode"], "one-at-a-time");
-    assert_eq!(state["followUpMode"], "one-at-a-time");
+    assert_eq!(state["steeringMode"], "all");
+    assert_eq!(state["followUpMode"], "all");
     assert_eq!(state["sessionFile"], Value::Null);
     assert_eq!(state["sessionId"], session.id.to_string());
     assert_eq!(state["sessionName"], "rpc reads");

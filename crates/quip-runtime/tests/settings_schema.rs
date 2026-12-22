@@ -539,7 +539,7 @@ fn queue_modes_round_trip_only_nondefault_top_level_keys() {
     assert_eq!(plain.queue_modes(), QueueModes::default());
     let explicit = Settings::from_toml(&COMMENTED.replace(
         "revision = 0\n",
-        "revision = 0\nsteering_mode = \"all\"\nfollow_up_mode = \"one-at-a-time\"\n",
+        "revision = 0\nsteering_mode = \"all\"\nfollow_up_mode = \"all\"\n",
     ))
     .unwrap();
     assert_eq!(explicit, plain);
@@ -552,7 +552,7 @@ fn queue_modes_round_trip_only_nondefault_top_level_keys() {
         .set(&saved.stamp, "steering_mode", Some("one-at-a-time"))
         .unwrap();
     assert_eq!(steering.settings.steering_mode, QueueMode::OneAtATime);
-    assert_eq!(steering.settings.follow_up_mode, QueueMode::OneAtATime);
+    assert_eq!(steering.settings.follow_up_mode, QueueMode::All);
     let (top, _) = steering.toml.split_once("[execution]").unwrap();
     assert!(
         top.contains("steering_mode = \"one-at-a-time\"\n"),
@@ -570,17 +570,17 @@ fn queue_modes_round_trip_only_nondefault_top_level_keys() {
     );
 
     let mut settings = steering.settings.clone();
-    settings.follow_up_mode = QueueMode::All;
+    settings.follow_up_mode = QueueMode::OneAtATime;
     let both = store.update(&steering.stamp, settings.clone()).unwrap();
     assert_eq!(
         both.settings.queue_modes(),
         QueueModes {
             steering: QueueMode::OneAtATime,
-            follow_up: QueueMode::All,
+            follow_up: QueueMode::OneAtATime,
         }
     );
     assert!(
-        both.toml.contains("follow_up_mode = \"all\"\n"),
+        both.toml.contains("follow_up_mode = \"one-at-a-time\"\n"),
         "{}",
         both.toml
     );
