@@ -362,6 +362,7 @@ async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
             }),
             settings: None,
             goals_paused_at_startup: 0,
+            update_busy: false,
         },
         committed: AtomicBool::new(false),
         commit_calls: AtomicUsize::new(0),
@@ -464,6 +465,7 @@ async fn a_refused_stop_identifies_background_jobs_or_a_turn_waiting_for_the_gpu
                 operation: None,
                 settings: None,
                 goals_paused_at_startup: 0,
+                update_busy: false,
             },
             reason,
         }));

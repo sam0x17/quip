@@ -27,6 +27,7 @@ fn lifecycle(paths: &RuntimePaths) -> ServerResult {
         operation: None,
         settings: None,
         goals_paused_at_startup: 0,
+        update_busy: false,
     })
 }
 

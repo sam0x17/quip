@@ -87,7 +87,9 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
             ..ServeOptions::default()
         })
         .await;
-    let identity = lifecycle_status(&mut client).await.unwrap().identity;
+    let initial = lifecycle_status(&mut client).await.unwrap();
+    assert!(!initial.update_busy);
+    let identity = initial.identity;
     let session = fixture
         .session_with_environment(
             &mut client,
@@ -103,6 +105,8 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
     let (mut stream, body) = request(&listener).await;
     assert!(system(&body).contains("prompt-at-startup"));
     assert!(!body.to_string().contains("live-settings-skill"));
+
+    assert!(lifecycle_status(&mut client).await.unwrap().update_busy);
 
     // Save while the turn runs: its next request keeps the startup values.
     saved.system_prompt = "prompt-after-save".into();

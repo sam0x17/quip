@@ -24,8 +24,62 @@ const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
 pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Serializes source discovery and builds without holding the activation lock.
-pub struct SourceUpdateCheck {
+pub struct SourceUpdateCheck<'a> {
     _lock: Lock,
+    queue: &'a UpdateQueue,
+    automatic: bool,
+    owned: Option<Approval>,
+}
+
+impl SourceUpdateCheck<'_> {
+    /// Publish only into an empty queue or over this check's own pending
+    /// build. A new process may activate an existing approval but cannot
+    /// infer from its digest that it can replace it.
+    pub fn stage_automatic(
+        &mut self,
+        expected_stamp: Option<CommandId>,
+        sha256: &str,
+        install_path: &Path,
+        stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
+    ) -> Result<QueuedUpdate> {
+        if !self.automatic {
+            return Err(UpdateQueueError::Stale);
+        }
+        let queued = self.queue.stage_with(
+            expected_stamp,
+            sha256,
+            Some(install_path),
+            Staging::Automatic(self.owned.as_ref()),
+            stage,
+        )?;
+        self.owned = Some(Approval {
+            id: queued.id,
+            sha256: queued.sha256.clone(),
+            install_path: queued.install_path.clone(),
+        });
+        Ok(queued)
+    }
+
+    /// Reserve the next source check before contacting the network. Release
+    /// the queue lock while building and recheck ownership on publication.
+    pub fn refresh_due(&self, now: u64) -> Result<bool> {
+        let Some(owned) = &self.owned else {
+            return Ok(false);
+        };
+        if !self.queue.source_check_due(now)? {
+            return Ok(false);
+        }
+        let _lock = self.queue.lock()?;
+        if !self
+            .queue
+            .read()?
+            .is_some_and(|(_, record)| record.pending && record.latest == *owned)
+        {
+            return Ok(false);
+        }
+        self.queue.record_check(now)?;
+        Ok(true)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +128,12 @@ struct Approval {
     install_path: Option<PathBuf>,
 }
 
+enum Staging<'a> {
+    Retry,
+    Explicit,
+    Automatic(Option<&'a Approval>),
+}
+
 pub struct UpdateQueue {
     config: Directory,
     state: PathBuf,
@@ -113,7 +173,16 @@ impl UpdateQueue {
     }
 
     pub fn has_pending(&self) -> Result<bool> {
-        Ok(self.read()?.is_some_and(|(_, record)| record.pending))
+        Ok(self.pending_approval()?.is_some())
+    }
+
+    /// A snapshot for the automatic wait loop. Only a claim may activate it.
+    pub fn pending_approval(&self) -> Result<Option<(CommandId, String)>> {
+        Ok(self.read()?.and_then(|(_, record)| {
+            record
+                .pending
+                .then_some((record.latest.id, record.latest.sha256))
+        }))
     }
 
     pub fn source_check_due(&self, now: u64) -> Result<bool> {
@@ -139,19 +208,27 @@ impl UpdateQueue {
         &self,
         automatic: bool,
         now: u64,
-    ) -> Result<Option<SourceUpdateCheck>> {
-        let check = SourceUpdateCheck {
-            _lock: self.try_lock(SOURCE_CHECK_LOCK)?,
-        };
-        if self.has_pending()? {
-            return Ok(Some(check));
+    ) -> Result<Option<SourceUpdateCheck<'_>>> {
+        let lock = self.try_lock(SOURCE_CHECK_LOCK)?;
+        let pending = self.has_pending()?;
+        if !pending {
+            if automatic && !self.source_check_due(now)? {
+                return Ok(None);
+            }
+            self.record_check(now)?;
         }
-        if automatic && !self.source_check_due(now)? {
-            return Ok(None);
-        }
+        Ok(Some(SourceUpdateCheck {
+            _lock: lock,
+            queue: self,
+            automatic: automatic && !pending,
+            owned: None,
+        }))
+    }
+
+    fn record_check(&self, now: u64) -> Result<()> {
         self.config
             .write(SOURCE_CHECK_TIME, now.to_string().as_bytes(), || Ok(()))?;
-        Ok(Some(check))
+        Ok(())
     }
 
     /// Capture this stamp when approving a candidate, and keep it on retries.
@@ -189,18 +266,59 @@ impl UpdateQueue {
         install_path: Option<&Path>,
         stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
     ) -> Result<QueuedUpdate> {
+        self.stage_with(expected_stamp, sha256, install_path, Staging::Retry, stage)
+    }
+
+    /// An explicit selection takes precedence over a background build.
+    /// Even selecting the same binary revokes the old waiter's authority.
+    pub fn stage_explicit(
+        &self,
+        expected_stamp: Option<CommandId>,
+        sha256: &str,
+        install_path: &Path,
+        stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
+    ) -> Result<QueuedUpdate> {
+        self.stage_with(
+            expected_stamp,
+            sha256,
+            Some(install_path),
+            Staging::Explicit,
+            stage,
+        )
+    }
+
+    fn stage_with(
+        &self,
+        expected_stamp: Option<CommandId>,
+        sha256: &str,
+        install_path: Option<&Path>,
+        policy: Staging<'_>,
+        stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
+    ) -> Result<QueuedUpdate> {
         validate_digest(sha256)?;
         let _lock = self.lock()?;
         let before = self.read()?;
         let current = before.as_ref().map(|(_, record)| record);
         let stale = expected_stamp != current.map(|record| record.latest.id);
         let reused = current.filter(|record| {
-            record.latest.sha256 == sha256
+            matches!(policy, Staging::Retry)
+                && record.latest.sha256 == sha256
                 && record.latest.install_path.as_deref() == install_path
                 && (record.pending || stale)
         });
         if stale && reused.is_none() {
             return Err(UpdateQueueError::Stale);
+        }
+        if let Staging::Automatic(owned) = policy {
+            // Completing an approval keeps its ID. Check the entire pending
+            // approval, including the original launcher, under the lock.
+            let pending = current
+                .filter(|record| record.pending)
+                .map(|record| &record.latest);
+            if pending != owned || owned.is_some_and(|a| a.install_path.as_deref() != install_path)
+            {
+                return Err(UpdateQueueError::Stale);
+            }
         }
         let executable = stage(sha256)?;
         self.verify_path(sha256, &executable)?;

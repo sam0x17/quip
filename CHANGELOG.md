@@ -1227,6 +1227,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- During long turns, the automatic updater continues checking for new
+  revisions every five minutes. A failed refresh leaves the queued build
+  available. Quip waits for a busy daemon without repeatedly requesting
+  shutdown.
+- Recalling `/goal`, `/goal list` or `/goal help` from history restores
+  the draft you were editing after the command runs.
 - Launch and wait rows now show the name Quip assigned to a side agent,
   including when you reopen a chat.
 - Recalling `/resume` from history and cancelling the picker restores the

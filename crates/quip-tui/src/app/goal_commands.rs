@@ -128,20 +128,35 @@ impl App {
         argument: &str,
         text: &str,
     ) -> bool {
-        let mut command = match Command::parse(argument) {
+        let command = match Command::parse(argument) {
             Ok(command) => command,
             Err(message) => {
                 self.status = message.into();
                 return false;
             }
         };
+        let read_only = matches!(
+            command,
+            Command::Help | Command::Status(_) | Command::List(_)
+        );
         if matches!(command, Command::Help) {
             self.status.clear();
             self.scroll.scroll_to_end();
             self.notice(crate::goal::HELP.into());
-            return true;
+        } else if !self.enqueue_goal_command(actions, command, text, read_only) {
+            return false;
         }
-        let read_only = matches!(command, Command::Status(_) | Command::List(_));
+        self.finish_command_input(!read_only);
+        true
+    }
+
+    fn enqueue_goal_command(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        mut command: Command,
+        text: &str,
+        read_only: bool,
+    ) -> bool {
         // Saving the first goal replaces the temporary chat and branch.
         // Leave later commands editable until the saved chat is ready.
         if !read_only && self.defer_for_first_goal() {

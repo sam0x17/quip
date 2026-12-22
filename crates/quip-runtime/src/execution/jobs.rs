@@ -160,6 +160,16 @@ impl JobMonitor {
         })
     }
 
+    /// A detached job can outlive its turn. Keep inspections nonblocking
+    /// and ignore stale entries if a watcher panicked before cleanup.
+    pub(super) fn has_live_watchers(&self) -> bool {
+        self.jobs.try_lock().is_ok_and(|jobs| {
+            jobs.values()
+                .filter_map(|job| job.task.as_ref())
+                .any(|task| !task.is_finished())
+        })
+    }
+
     /// Whether another chat's running job holds a directory that overlaps
     /// `directory` against work of `session`: any job does against a shared
     /// child that writes, and a shared writer's job does against anything.

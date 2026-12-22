@@ -3387,10 +3387,8 @@ impl App {
                 .into();
             }
             "/goal" => {
-                if !self.goal_command(actions, argument, text) {
-                    return false;
-                }
-                submits_input = true;
+                self.goal_command(actions, argument, text);
+                return false;
             }
             "/mcp" => {
                 if !self.open_mcp(argument, actions) {
@@ -3669,14 +3667,18 @@ impl App {
                 return false;
             }
         }
+        self.finish_command_input(submits_input);
+        false
+    }
+
+    fn finish_command_input(&mut self, submits_input: bool) {
         // Mail and goal submissions own the input until their receipts.
-        // Local commands can return to the edit behind the recalled line.
+        // Queries can return to the edit behind the recalled line.
         if submits_input {
             self.editor.take();
         } else {
             self.editor.finish_command();
         }
-        false
     }
 
     /// The upstream `showError` for a command it refuses: a red line in the

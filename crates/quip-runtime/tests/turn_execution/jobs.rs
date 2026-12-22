@@ -1059,6 +1059,7 @@ async fn ordinary_shutdown_waits_for_a_detached_job_without_an_active_turn() {
     assert_eq!(running.len(), 1);
 
     let initial = lifecycle_status(&mut client).await.unwrap();
+    assert!(initial.update_busy, "the job outlived its turn");
     let ticket = ShutdownTicket::new(&initial, false);
     let refused = prepare_shutdown(&mut client, &ticket).await.unwrap();
     assert!(refused.admission_open);
@@ -1081,6 +1082,10 @@ async fn ordinary_shutdown_waits_for_a_detached_job_without_an_active_turn() {
     let ticket = bounded(async {
         loop {
             let status = lifecycle_status(&mut client).await.unwrap();
+            if status.update_busy {
+                sleep(Duration::from_millis(10)).await;
+                continue;
+            }
             let ticket = ShutdownTicket::new(&status, false);
             let result = prepare_shutdown(&mut client, &ticket).await.unwrap();
             match result.operation.unwrap().phase {

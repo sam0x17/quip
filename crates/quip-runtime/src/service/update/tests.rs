@@ -472,6 +472,7 @@ impl CommandRunner for FakeDaemon {
                             operation: None,
                             settings: None,
                             goals_paused_at_startup: 0,
+                            update_busy: false,
                         });
                         if (systemd || state.record_applied)
                             && !std::mem::take(&mut state.withhold_next_applied)
@@ -1005,6 +1006,30 @@ async fn update_preserves_legacy_binding_registration_name_and_executable_layout
 }
 
 #[tokio::test]
+async fn automatic_wait_inspects_work_without_preparing_or_hiding_recovery() {
+    let f = Fixture::new(true).await;
+    let before = f.manifest();
+    let candidate = ownership::hash(CANDIDATE);
+    assert!(!f.manager.update_busy(&candidate).await);
+    {
+        let mut state = f.daemon.state.lock().unwrap();
+        state.daemon.as_mut().unwrap().update_busy = true;
+    }
+    for _ in 0..3 {
+        assert!(f.manager.update_busy(&candidate).await);
+    }
+    assert!(!f.manager.update_busy(&ownership::hash(BEFORE)).await);
+    assert_eq!(f.manifest(), before);
+    assert!(f.daemon.state.lock().unwrap().actions.is_empty());
+    assert!(ownership::read_update(&f.daemon.layout).unwrap().is_none());
+
+    let pending = f.pending_update();
+    ownership::save_update(&f.daemon.layout, &pending).unwrap();
+    assert!(!f.manager.update_busy(&candidate).await);
+    assert!(f.daemon.state.lock().unwrap().actions.is_empty());
+}
+
+#[tokio::test]
 async fn busy_update_preserves_active_daemon_and_enablement() {
     let fixture = Fixture::new(true).await;
     let before = fixture.manifest();
@@ -1012,6 +1037,13 @@ async fn busy_update_preserves_active_daemon_and_enablement() {
     fixture.daemon.state.lock().unwrap().busy = true;
     fixture.add_candidate();
 
+    // Work can start after inspection. The actual prepare must still refuse.
+    assert!(
+        !fixture
+            .manager
+            .update_busy(&ownership::hash(CANDIDATE))
+            .await
+    );
     assert!(matches!(
         fixture.manager.update().await,
         Err(ServiceError::Busy(_))

@@ -674,6 +674,10 @@ impl Supervisor {
         !self.active.is_empty() || self.has_tasks()
     }
 
+    pub(crate) fn blocks_update(&self) -> bool {
+        self.has_owners() || self.jobs.has_live_watchers()
+    }
+
     /// Turns and summaries that use the engine, which a capacity probe's
     /// drain waits for.
     pub fn engine_owners(&self) -> usize {

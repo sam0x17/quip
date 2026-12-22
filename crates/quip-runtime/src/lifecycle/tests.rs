@@ -35,6 +35,27 @@ fn fail_after_rename(identity: &DaemonIdentity, operation: &ShutdownOperation) -
 }
 
 #[tokio::test]
+async fn busy_inspections_leave_admission_and_generation_alone() {
+    let (_directory, mut lifecycle, journal) = fixture();
+    let initial = lifecycle.status();
+    assert!(!initial.update_busy);
+    let probe = lifecycle
+        .command(LifecycleCommand::Inspect, &journal, None, None, true)
+        .await
+        .unwrap();
+    assert!(probe.update_busy);
+
+    let pending = lifecycle.admission.enter().unwrap();
+    assert!(lifecycle.inspection(None, false).update_busy);
+    assert_eq!(lifecycle.status(), initial);
+    drop(pending);
+    assert_eq!(lifecycle.inspection(None, false), initial);
+
+    lifecycle.admission.set_open(false);
+    assert!(!lifecycle.inspection(None, true).update_busy);
+}
+
+#[tokio::test]
 async fn a_service_update_can_abort_and_retry_after_an_engine_transition() {
     let (_directory, mut lifecycle, journal) = fixture();
     let status = lifecycle.status();

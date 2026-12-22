@@ -1334,6 +1334,7 @@ untrusted_content = "prompt"
             operation: None,
             settings,
             goals_paused_at_startup: 0,
+            update_busy: false,
         }
     }
 

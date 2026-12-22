@@ -433,6 +433,55 @@ mod tests {
     }
 
     #[test]
+    fn recalled_goal_queries_restore_the_unfinished_queue_edit() {
+        for command in ["/goal help", "/goal", "/goal status", "/goal list"] {
+            let (mut app, draft) = offered("original");
+            app.editor.insert(" edited").unwrap();
+            app.editor.select(2, 2);
+            app.editor.record_history(command);
+            app.editor.record_history("newer");
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), command);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), "original edited", "{command}");
+            assert_eq!(app.editor.cursor(), 2);
+            assert_eq!(app.editing_queued(), Some(draft));
+            if command != "/goal help" {
+                assert!(app.pending);
+                assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+                    action: goal::Action::Status(_) | goal::Action::List(_), draft, ..
+                }) if draft == command));
+                app.update(Update::GoalNotice("Done".into()));
+            }
+            assert!(!app.pending && rx.try_recv().is_err());
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit {
+                text, from_queue: Some(QueuedText::Borrowed(sent)), ..
+            }) if sent == draft && text == "original edited"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn recalled_goal_creation_submits_only_the_command() {
+        let mut app = attached();
+        let command = "/goal start review";
+        app.editor.record_history(command);
+        app.editor.set_text("unrelated edit").unwrap();
+        app.editor.home();
+        let (tx, mut rx) = mpsc::channel(1);
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+            action: goal::Action::Create(spec), draft, ..
+        }) if draft == command && spec.objective == "review"));
+        assert!(app.editor.is_empty() && app.pending);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn recalled_mail_sends_only_the_command_and_keeps_its_receipt_identity() {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;

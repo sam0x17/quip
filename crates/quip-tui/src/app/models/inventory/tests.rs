@@ -78,6 +78,7 @@ async fn serve(listener: &UnixListener, result: Result<ServerResult, ProtocolErr
                 operation: None,
                 settings: None,
                 goals_paused_at_startup: 0,
+                update_busy: false,
             })),
         };
         let data = serde_json::to_string(&message).unwrap();

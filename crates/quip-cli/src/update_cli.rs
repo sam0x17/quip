@@ -11,7 +11,9 @@ use clap::Args;
 use quip_runtime::{
     RuntimePaths,
     service::{ServiceError, ServiceManager, ServiceSpec, ServiceStatus, SystemCommandRunner},
-    update_queue::{UpdateQueue, UpdateQueueError},
+    update_queue::{
+        QueuedUpdate, SOURCE_CHECK_INTERVAL, SourceUpdateCheck, UpdateQueue, UpdateQueueError,
+    },
 };
 use std::{
     fs::{self, File, Metadata},
@@ -150,6 +152,7 @@ fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
 }
 
 const QUEUED_BUSY: &str = r#"{"state":"queued","reason":"busy"}"#;
+const IDLE_POLL: Duration = Duration::from_secs(5);
 
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
     use quip_runtime::service::{
@@ -364,7 +367,15 @@ async fn update(
     if options.automatic && (!before.enabled || before.inhibited || !auto_enabled(&paths)) {
         return Ok(None);
     }
-    let _source_check;
+    let discovery = Discovery {
+        paths: &paths,
+        home: &home,
+        queue: &queue,
+        progress,
+        before: &before,
+    };
+    let mut source_check;
+    let mut follow = None;
     if let (Some(binary), Some(sha256)) = (options.from_binary, options.sha256) {
         let destination = match &options.install_path {
             Some(path) => path.clone(),
@@ -373,11 +384,11 @@ async fn update(
         let install_path = install_entry(&destination, &paths.config)?;
         verify_destination(&install_path, &before)?;
         let source = manager(&paths, &home, binary)?;
-        queue.stage_for_install(queue.stamp()?, &sha256, Some(&install_path), |digest| {
+        queue.stage_explicit(queue.stamp()?, &sha256, &install_path, |digest| {
             source.stage_update(digest)
         })?;
     } else if !queued_only && (options.automatic || !queue.has_pending()?) {
-        _source_check = match queue.begin_source_check(options.automatic, quip_runtime::now_ms()) {
+        source_check = match queue.begin_source_check(options.automatic, quip_runtime::now_ms()) {
             Ok(Some(guard)) => guard,
             Ok(None) => return Ok(None),
             Err(UpdateQueueError::Busy) if options.automatic => return Ok(None),
@@ -388,16 +399,12 @@ async fn update(
                 Some(path) => path.clone(),
                 None => default_install_entry(&home)?,
             };
-            discover(
-                &paths,
-                &home,
-                &queue,
-                &before,
-                &destination,
-                options.automatic,
-                progress,
-            )
-            .await?;
+            let automatic = options.automatic.then_some(&mut source_check);
+            if let Some(staged) = discovery.discover(&destination, automatic, None).await?
+                && options.automatic
+            {
+                follow = Some((&mut source_check, staged));
+            }
         }
     }
     let mut waiting = None;
@@ -405,15 +412,22 @@ async fn update(
         if options.automatic && !auto_enabled(&paths) {
             return Ok(None);
         }
-        let result = apply(
-            &queue,
-            &running_cli,
-            &paths,
-            &home,
-            options.install_path.as_deref(),
-            waiting.is_none().then_some(progress),
-        )
-        .await;
+        let busy_hint =
+            options.automatic && options.wait && discovery.busy(&running_cli, None).await;
+        let result = if busy_hint {
+            Err(ServiceError::Busy("the daemon is working".into()).into())
+        } else {
+            apply(
+                &queue,
+                &running_cli,
+                &paths,
+                &home,
+                options.install_path.as_deref(),
+                options.automatic,
+                waiting.is_none().then_some(progress),
+            )
+            .await
+        };
         match result {
             Ok(Some(status)) => {
                 drop(waiting);
@@ -431,7 +445,26 @@ async fn update(
                     waiting = Some(progress.start(Phase::Waiting));
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = async {
+                        // A service lock or a stop in progress can also
+                        // return Busy. Never delay recovery for a build.
+                        if busy_hint
+                            && let Some((check, staged)) = &mut follow
+                            && check.refresh_due(quip_runtime::now_ms()).unwrap_or(false)
+                        {
+                            drop(waiting.take());
+                            let id = staged.approval.id;
+                            refresh_while_busy(
+                                discovery.refresh(check, staged),
+                                async || auto_enabled(&paths) && discovery.busy(&running_cli, Some(id)).await,
+                                IDLE_POLL,
+                                SOURCE_CHECK_INTERVAL,
+                            ).await;
+                            waiting = Some(progress.start(Phase::Waiting));
+                        } else {
+                            tokio::time::sleep(IDLE_POLL).await;
+                        }
+                    } => {}
                     signal = tokio::signal::ctrl_c() => {
                         signal?;
                         return Err("update is queued for the next attempt".into());
@@ -468,65 +501,144 @@ fn after_activation(paths: &RuntimePaths, progress: &progress::Progress) {
     }
 }
 
-async fn discover(
-    paths: &RuntimePaths,
-    home: &Path,
-    queue: &UpdateQueue,
-    before: &ServiceStatus,
-    destination: &Path,
-    automatic: bool,
-    progress: &progress::Progress,
-) -> Result<()> {
-    let destination = install_entry(destination, &paths.config)?;
-    let stamp = queue.stamp()?;
-    if queue.has_pending()? {
-        return Ok(());
-    }
-    let Some(installation) = source_update::Installation::detect(&destination, &paths.config)?
-    else {
-        return Ok(());
+/// Git or Cargo may stall. The queued build can still go live as soon as
+/// the daemon is idle. Dropping the optional build also stops its children.
+async fn refresh_while_busy(
+    refresh: impl Future<Output = ()>,
+    mut busy: impl AsyncFnMut() -> bool,
+    poll: Duration,
+    limit: Duration,
+) {
+    let until_idle = async {
+        loop {
+            tokio::time::sleep(poll).await;
+            if !busy().await {
+                break;
+            }
+        }
     };
-    verify_destination(&destination, before)?;
-    let revision = progress
-        .during(Phase::Checking, source_update::latest())
-        .await?;
-    if installation.revision() == revision {
-        return Ok(());
+    tokio::select! {
+        _ = refresh => {}
+        _ = until_idle => {}
+        _ = tokio::time::sleep(limit) => {}
     }
-    progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());
-    let notice = queue.announce_build();
-    let (candidate, elapsed) = progress
-        .build(
-            paths,
-            timing::BuildKind::Source,
-            installation.build(&revision),
-        )
-        .await?;
-    drop(notice);
-    timing::remember(paths, timing::BuildKind::Source, elapsed);
-    // A local Cargo reinstall, manual update, or settings change can win while
-    // Cargo compiles. Only publish the source revision we started tracking.
-    if automatic && !auto_enabled(paths) {
-        return Ok(());
+}
+
+struct Discovery<'a> {
+    paths: &'a RuntimePaths,
+    home: &'a Path,
+    queue: &'a UpdateQueue,
+    before: &'a ServiceStatus,
+    progress: &'a progress::Progress,
+}
+
+struct StagedSource {
+    installation: source_update::Installation,
+    revision: String,
+    approval: QueuedUpdate,
+}
+
+impl Discovery<'_> {
+    async fn busy(
+        &self,
+        manager: &ServiceManager,
+        expected: Option<quip_types::CommandId>,
+    ) -> bool {
+        let Ok(Some((id, digest))) = self.queue.pending_approval() else {
+            return false;
+        };
+        expected.is_none_or(|expected| expected == id) && manager.update_busy(&digest).await
     }
-    let current = source_update::Installation::detect(&destination, &paths.config)?;
-    if current
-        .as_ref()
-        .is_none_or(|active| active.revision() != installation.revision())
-    {
-        return Err("the installed Quip source changed during the build".into());
+
+    /// Only the automatic process which queued this build can refresh it.
+    /// A failed lookup or build leaves the previously verified build usable.
+    async fn refresh(&self, check: &mut SourceUpdateCheck<'_>, staged: &mut StagedSource) {
+        let Some(destination) = staged.approval.install_path.as_deref() else {
+            return;
+        };
+        match self.discover(destination, Some(check), Some(staged)).await {
+            Ok(Some(newer)) => *staged = newer,
+            Ok(None) => {}
+            Err(_) => self.progress.write(
+                b"Could not refresh the queued update. Quip will retry the pending approval.\n",
+            ),
+        }
     }
-    let source = manager(paths, home, candidate.executable)?;
-    let status = source.status().await?;
-    verify_destination(&destination, &status)?;
-    if automatic && (!status.enabled || status.inhibited) {
-        return Ok(());
+
+    async fn discover(
+        &self,
+        destination: &Path,
+        automatic: Option<&mut SourceUpdateCheck<'_>>,
+        previous: Option<&StagedSource>,
+    ) -> Result<Option<StagedSource>> {
+        let paths = self.paths;
+        let progress = self.progress;
+        let destination = install_entry(destination, &paths.config)?;
+        let stamp = if let Some(previous) = previous {
+            Some(previous.approval.id)
+        } else {
+            let stamp = self.queue.stamp()?;
+            if self.queue.has_pending()? {
+                return Ok(None);
+            }
+            stamp
+        };
+        let Some(installation) = source_update::Installation::detect(&destination, &paths.config)?
+        else {
+            return Ok(None);
+        };
+        if previous.is_some_and(|old| old.installation != installation) {
+            return Ok(None);
+        }
+        verify_destination(&destination, self.before)?;
+        let revision = progress
+            .during(Phase::Checking, source_update::latest())
+            .await?;
+        if installation.revision() == revision
+            || previous.is_some_and(|old| old.revision == revision)
+        {
+            return Ok(None);
+        }
+        progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());
+        let notice = self.queue.announce_build();
+        let (candidate, elapsed) = progress
+            .build(
+                paths,
+                timing::BuildKind::Source,
+                installation.build(&revision),
+            )
+            .await?;
+        drop(notice);
+        timing::remember(paths, timing::BuildKind::Source, elapsed);
+        // A local Cargo reinstall, manual update, or settings change can win
+        // while Cargo compiles. Check the source, launcher and build flags.
+        let current = source_update::Installation::detect(&destination, &paths.config)?;
+        if current.as_ref() != Some(&installation) {
+            return Err("the installed Quip source changed during the build".into());
+        }
+        let source = manager(paths, self.home, candidate.executable)?;
+        let status = source.status().await?;
+        verify_destination(&destination, &status)?;
+        if automatic.is_some() && (!auto_enabled(paths) || !status.enabled || status.inhibited) {
+            return Ok(None);
+        }
+        if previous.is_some_and(|old| old.approval.sha256 == candidate.sha256) {
+            return Err("the new revision produced the already queued binary".into());
+        }
+        installation.record_candidate(&revision, &candidate.sha256)?;
+        let stage = |digest: &str| source.stage_update(digest);
+        let approval = if let Some(check) = automatic {
+            check.stage_automatic(stamp, &candidate.sha256, &destination, stage)?
+        } else {
+            self.queue
+                .stage_for_install(stamp, &candidate.sha256, Some(&destination), stage)?
+        };
+        Ok(Some(StagedSource {
+            installation,
+            revision,
+            approval,
+        }))
     }
-    installation.record_candidate(&revision, &candidate.sha256)?;
-    queue.stage_for_install(stamp, &candidate.sha256, Some(&destination), |digest| {
-        source.stage_update(digest)
-    })?;
-    Ok(())
 }
 
 pub(crate) fn manager(
@@ -546,6 +658,7 @@ async fn apply(
     paths: &RuntimePaths,
     home: &Path,
     requested_path: Option<&Path>,
+    automatic: bool,
     progress: Option<&progress::Progress>,
 ) -> Result<Option<ServiceStatus>> {
     let Some(claim) = queue.claim(|digest| installed.staged_update(digest))? else {
@@ -563,6 +676,15 @@ async fn apply(
     let before = installed.status().await?;
     let entry = verify_destination(&destination, &before)?;
     let candidate = &claim.candidate().executable;
+    // The setting or service can change during inspection. A transaction
+    // already in progress or a launcher-only repair still needs to finish.
+    if automatic
+        && before.pending.is_none()
+        && before.executable.as_ref() != Some(candidate)
+        && (!before.enabled || before.inhibited || !auto_enabled(paths))
+    {
+        return Err("automatic updates were paused. The build is still queued".into());
+    }
     let status = manager(paths, home, candidate.clone())?.update().await?;
     if status.pending.is_some() || status.executable.as_ref() != Some(candidate) {
         return Err("service did not activate the queued executable".into());
@@ -700,6 +822,72 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_refresh_yields_the_verified_update_to_an_idle_daemon() {
+        use std::os::unix::fs::DirBuilderExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(base.join("state"), base.join("config")).unwrap();
+        for directory in [&paths.state, &paths.config] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+        let mut check = queue.begin_source_check(true, 0).unwrap().unwrap();
+        let launcher = base.join("bin/quip");
+        let staged = |hash: &str| Ok(paths.config.join("service/bin").join(hash).join("quip"));
+        let verified = check
+            .stage_automatic(None, &"a".repeat(64), &launcher, staged)
+            .unwrap();
+        assert!(check.refresh_due(300_000).unwrap());
+        let mut polls = 0;
+        let build = async {
+            std::future::pending::<()>().await;
+            check
+                .stage_automatic(Some(verified.id), &"b".repeat(64), &launcher, staged)
+                .unwrap();
+        };
+        refresh_while_busy(
+            build,
+            async || {
+                polls += 1;
+                polls < 3
+            },
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(polls, 3);
+        let claim = queue.claim(staged).unwrap().unwrap();
+        assert_eq!(claim.candidate(), &verified);
+        claim.complete().unwrap();
+        assert!(!check.refresh_due(600_000).unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_optional_refresh_is_bounded_even_during_continuous_work() {
+        let mut completed = false;
+        let job = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            completed = true;
+        };
+        refresh_while_busy(
+            job,
+            async || true,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(!completed);
+        refresh_while_busy(
+            async { completed = true },
+            async || true,
+            IDLE_POLL,
+            SOURCE_CHECK_INTERVAL,
+        )
+        .await;
+        assert!(completed);
+    }
 
     #[test]
     fn stalled_updates_show_only_confirmed_model_repairs() {

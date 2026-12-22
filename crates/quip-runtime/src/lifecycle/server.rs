@@ -89,6 +89,7 @@ impl Lifecycle {
                 operation: None,
                 settings: None,
                 goals_paused_at_startup: 0,
+                update_busy: false,
             },
             settings: None,
             admission: Admission::new(),
@@ -104,6 +105,22 @@ impl Lifecycle {
     pub fn status(&self) -> LifecycleStatus {
         let mut status = self.status.clone();
         status.admission_open = self.admission.is_open();
+        status
+    }
+
+    // Sample in-memory work only. Prepare still fences admission and
+    // checks the journal and engine. Leave closed admission to recovery.
+    fn inspection(
+        &self,
+        supervisor: Option<&Supervisor>,
+        engine_changing: bool,
+    ) -> LifecycleStatus {
+        let mut status = self.status();
+        status.update_busy = status.admission_open
+            && (engine_changing
+                || self.admission.pending() != 0
+                || supervisor.is_some_and(Supervisor::blocks_update)
+                || self.ephemeral_chats.blocks_update());
         status
     }
 
@@ -188,7 +205,7 @@ impl Lifecycle {
         // Reading the settings file can take a parse, so it happens off the
         // daemon loop, and the reply follows when it is done.
         if let (LifecycleCommand::Inspect, Some(live)) = (&control.command, &self.settings) {
-            let mut status = self.status();
+            let mut status = self.inspection(supervisor, engine_changing);
             let live = Arc::clone(live);
             tokio::spawn(async move {
                 let response = match tokio::task::spawn_blocking(move || live.status()).await {
@@ -236,7 +253,7 @@ impl Lifecycle {
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
             // `handle` adds the live settings.
-            LifecycleCommand::Inspect => return Ok(self.status()),
+            LifecycleCommand::Inspect => return Ok(self.inspection(supervisor, engine_changing)),
             LifecycleCommand::Prepare { ticket }
             | LifecycleCommand::Commit { ticket }
             | LifecycleCommand::Abort { ticket } => ticket,

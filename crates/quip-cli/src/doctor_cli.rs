@@ -2199,6 +2199,7 @@ mod tests {
                 operation: None,
                 settings,
                 goals_paused_at_startup: 0,
+                update_busy: false,
             }
         };
         let daemon = running(&identity, None);
@@ -2407,6 +2408,7 @@ mod tests {
             operation: None,
             settings: None,
             goals_paused_at_startup: paused,
+            update_busy: false,
         };
         let mut report = Report {
             version: "test",

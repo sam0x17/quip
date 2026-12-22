@@ -429,3 +429,136 @@ fn automatic_source_checks_share_the_interval_and_prioritize_queued_work() {
             .is_some()
     );
 }
+
+#[test]
+fn an_automatic_waiter_can_refresh_its_own_build_and_keep_it_on_failure() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let path = fixture.paths.state.with_file_name("quip");
+    let stage = |digest: &str| Ok(fixture.staged(digest));
+    let mut check = queue.begin_source_check(true, 0).unwrap().unwrap();
+    assert!(!check.refresh_due(300_000).unwrap());
+    let first = check.stage_automatic(None, FIRST, &path, stage).unwrap();
+    assert_eq!(
+        queue.pending_approval().unwrap(),
+        Some((first.id, FIRST.into()))
+    );
+    {
+        let _claim = queue.claim(stage).unwrap().unwrap();
+        assert!(!check.refresh_due(299_999).unwrap());
+        assert!(matches!(
+            check.refresh_due(300_000),
+            Err(UpdateQueueError::Busy)
+        ));
+    }
+    assert!(check.refresh_due(300_000).unwrap());
+    assert_eq!(
+        queue.next_source_check(300_001).unwrap(),
+        Duration::from_millis(299_999)
+    );
+    let stamp = Some(first.id);
+    assert!(matches!(
+        check.stage_automatic(stamp, SECOND, &path.with_file_name("other"), |_| panic!()),
+        Err(UpdateQueueError::Stale)
+    ));
+    assert!(matches!(
+        check.stage_automatic(stamp, SECOND, &path, |_| Err(ServiceError::Ownership(
+            "bad build".into()
+        ))),
+        Err(UpdateQueueError::Service(ServiceError::Ownership(_)))
+    ));
+    assert_eq!(queue.claim(stage).unwrap().unwrap().candidate(), &first);
+    assert!(!check.refresh_due(599_999).unwrap());
+    assert!(check.refresh_due(600_000).unwrap());
+    let next = check.stage_automatic(stamp, SECOND, &path, stage).unwrap();
+    assert_ne!(next.id, first.id);
+    assert_eq!(
+        queue.pending_approval().unwrap(),
+        Some((next.id, SECOND.into()))
+    );
+    assert_eq!(queue.claim(stage).unwrap().unwrap().candidate(), &next);
+    assert!(check.refresh_due(900_000).unwrap());
+}
+
+#[test]
+fn an_explicit_selection_during_a_refresh_wins_even_for_the_same_build() {
+    for digest in [FIRST, SECOND] {
+        let fixture = Fixture::new();
+        let queue = fixture.queue();
+        let path = fixture.paths.state.with_file_name("quip");
+        let stage = |digest: &str| Ok(fixture.staged(digest));
+        let mut check = queue.begin_source_check(true, 0).unwrap().unwrap();
+        let automatic = check.stage_automatic(None, FIRST, &path, stage).unwrap();
+        assert!(check.refresh_due(300_000).unwrap());
+        let selected = fixture
+            .queue()
+            .stage_explicit(Some(automatic.id), digest, &path, stage)
+            .unwrap();
+        assert_ne!(automatic.id, selected.id);
+        for stamp in [automatic.id, selected.id] {
+            assert!(matches!(
+                check.stage_automatic(Some(stamp), digest, &path, |_| panic!("manual approval")),
+                Err(UpdateQueueError::Stale)
+            ));
+        }
+        assert!(!check.refresh_due(600_000).unwrap());
+        assert!(queue.source_check_due(600_000).unwrap());
+        assert_eq!(queue.claim(stage).unwrap().unwrap().candidate(), &selected);
+    }
+}
+
+#[test]
+fn activation_during_a_build_cannot_reopen_the_completed_approval() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let path = fixture.paths.state.with_file_name("quip");
+    let stage = |digest: &str| Ok(fixture.staged(digest));
+    let mut check = queue.begin_source_check(true, 0).unwrap().unwrap();
+    let first = check.stage_automatic(None, FIRST, &path, stage).unwrap();
+    assert!(check.refresh_due(300_000).unwrap());
+    let claim = queue.claim(stage).unwrap().unwrap();
+    assert!(matches!(
+        check.stage_automatic(Some(first.id), SECOND, &path, |_| panic!(
+            "activation in progress"
+        )),
+        Err(UpdateQueueError::Busy)
+    ));
+    claim.complete().unwrap();
+    assert_eq!(queue.stamp().unwrap(), Some(first.id));
+    assert!(matches!(
+        check.stage_automatic(Some(first.id), SECOND, &path, |_| panic!(
+            "already installed"
+        )),
+        Err(UpdateQueueError::Stale)
+    ));
+    assert!(!check.refresh_due(600_000).unwrap());
+    assert!(!queue.has_pending().unwrap());
+}
+
+#[test]
+fn a_source_check_cannot_adopt_another_waiters_approval() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let path = fixture.paths.state.with_file_name("quip");
+    let stage = |digest: &str| Ok(fixture.staged(digest));
+    let mut check = queue.begin_source_check(true, 0).unwrap().unwrap();
+    let selected = queue.stage_explicit(None, FIRST, &path, stage).unwrap();
+    for stamp in [None, Some(selected.id)] {
+        assert!(matches!(
+            check.stage_automatic(stamp, FIRST, &path, |_| panic!(
+                "cannot claim existing approval"
+            )),
+            Err(UpdateQueueError::Stale)
+        ));
+    }
+    drop(check);
+    let mut resumed = queue.begin_source_check(true, 300_000).unwrap().unwrap();
+    assert!(!resumed.refresh_due(300_000).unwrap());
+    assert!(matches!(
+        resumed.stage_automatic(Some(selected.id), SECOND, &path, |_| panic!(
+            "earlier approval"
+        )),
+        Err(UpdateQueueError::Stale)
+    ));
+    assert_eq!(queue.claim(stage).unwrap().unwrap().candidate(), &selected);
+}

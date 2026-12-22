@@ -70,6 +70,11 @@ pub struct LifecycleStatus {
     /// omit it and older clients ignore it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub goals_paused_at_startup: u64,
+    /// An inspection saw work that should delay an automatic update.
+    /// False (including on older daemons) gives no assurance of idleness.
+    /// The controller must still prepare shutdown before replacing the daemon.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_busy: bool,
 }
 
 fn is_zero(value: &u64) -> bool {

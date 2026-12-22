@@ -2564,6 +2564,15 @@ update until you save or close that chat. An update already building or waiting 
 you close the terminal. See [updates, restarts and queued turns](#updates-restarts-and-queued-turns)
 for how an open chat reconnects.
 
+While waiting, the automatic updater keeps checking `main` every five
+minutes. It can replace only the build it queued itself, and only once
+the new build passes verification. If the daemon becomes idle during a
+refresh, Quip stops that refresh and installs the verified build. A failed
+check or build leaves the previous approval intact. A manual approval or an update inherited from
+another process keeps priority. The daemon can report active work on a
+read-only inspection. Once it looks idle, the normal shutdown checks
+still run before anything switches.
+
 To check immediately, run `quip update --wait`. To disable background checks,
 clear **Automatic Quip updates** in `/settings` or set `auto_update = false`
 in `~/.quip/settings.toml`. Each check reads the current setting. An automatic

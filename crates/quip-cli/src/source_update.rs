@@ -24,6 +24,7 @@ use tokio::{
 const REPOSITORY: &str = "https://github.com/sam0x17/quip";
 const MAIN_REF: &str = "refs/heads/main";
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Installation {
     config: PathBuf,
     cargo: CargoInstall,

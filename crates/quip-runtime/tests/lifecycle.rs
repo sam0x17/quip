@@ -363,8 +363,11 @@ async fn a_service_update_waits_for_idle_memory_only_chats_on_other_connections(
             );
         }
 
-        // The service marker distinguishes an update from an ordinary stop.
-        let ticket = ShutdownTicket::new(&inspect(&mut client).await, false);
+        // The hint must work before the service publishes an update marker.
+        // An ordinary stop can still proceed.
+        let status = inspect(&mut client).await;
+        assert!(status.update_busy);
+        let ticket = ShutdownTicket::new(&status, false);
         prepared(&mut client, &ticket).await;
         bounded(abort_shutdown(&mut client, &ticket)).await.unwrap();
 
@@ -491,7 +494,9 @@ async fn only_an_untouched_bound_preview_can_yield_to_a_service_update() {
     bounded(owner.request(ClientAction::GetSession { session_id }))
         .await
         .unwrap();
-    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    let status = inspect(&mut controller).await;
+    assert!(!status.update_busy, "untouched preview yielded");
+    let ticket = ShutdownTicket::new(&status, false);
     prepared(&mut controller, &ticket).await;
     // Too late for this ticket. If the controller aborts, the lease
     // is still withdrawn for the next attempt.
@@ -499,7 +504,9 @@ async fn only_an_untouched_bound_preview_can_yield_to_a_service_update() {
     bounded(abort_shutdown(&mut controller, &ticket))
         .await
         .unwrap();
-    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    let status = inspect(&mut controller).await;
+    assert!(status.update_busy, "the preview withdrew its permission");
+    let ticket = ShutdownTicket::new(&status, false);
     let status = bounded(prepare_shutdown(&mut controller, &ticket))
         .await
         .unwrap();

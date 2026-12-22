@@ -319,6 +319,27 @@ pub(crate) fn guard_queue_write(config: &Path) -> ServiceResult<Option<impl Drop
 }
 
 impl ServiceManager {
+    /// Skip an automatic activation attempt when the owned daemon reports
+    /// work. An inconclusive inspection, an older daemon or a transaction
+    /// needing recovery always goes through the usual update checks.
+    pub async fn update_busy(&self, pending_digest: &str) -> bool {
+        let Ok(layout) = ownership::paths(&self.spec, false) else {
+            return false;
+        };
+        let Ok(Some(owner)) = settled_owner(&layout) else {
+            return false;
+        };
+        // After an interruption the service may already have switched.
+        // Repairing its launcher and completing the queue need no shutdown.
+        owner.current.executable != layout.generation_executable(pending_digest)
+            && owner.current.enabled
+            && !owner.current.inhibited
+            && matches!(
+                self.live(&layout, Some(&owner)).await,
+                Ok(Some(status)) if status.admission_open && status.update_busy
+            )
+    }
+
     /// Stage an explicitly approved candidate without stopping the daemon.
     pub fn stage_update(&self, expected_sha256: &str) -> ServiceResult<PathBuf> {
         let layout = ownership::paths(&self.spec, false)?;
