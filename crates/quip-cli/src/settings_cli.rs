@@ -133,7 +133,15 @@ pub(crate) fn check_mac_reserve(
     percent: u8,
     instances: Option<std::num::NonZeroU32>,
 ) -> std::result::Result<(), String> {
-    if let Some(bytes) = HostFacts::detect().mac().and_then(|mac| mac.memory_bytes) {
+    check_mac_reserve_on(HostFacts::detect, percent, instances)
+}
+
+fn check_mac_reserve_on(
+    read_host: fn() -> HostFacts,
+    percent: u8,
+    instances: Option<std::num::NonZeroU32>,
+) -> std::result::Result<(), String> {
+    if let Some(bytes) = read_host().mac().and_then(|mac| mac.memory_bytes) {
         check_mac_limit(
             bytes,
             percent,
@@ -160,13 +168,24 @@ fn check_mac_limit(bytes: u64, percent: u8, copies: u32) -> std::result::Result<
     Ok(())
 }
 
-fn check_reserve_change(before: &Settings, after: &Settings) -> Result<()> {
+fn check_reserve_change(
+    before: &Settings,
+    after: &Settings,
+    read_host: fn() -> HostFacts,
+) -> Result<()> {
     use quip_runtime::ExecutionSettings::ManagedOmlx;
-    if let (ManagedOmlx(old), ManagedOmlx(new)) = (&before.execution, &after.execution)
-        && (old.os_reserve_percent != new.os_reserve_percent || old.instances != new.instances)
+    let ManagedOmlx(new) = &after.execution else {
+        return Ok(());
+    };
+    // A migrated pin may no longer fit. Keep unrelated edits possible,
+    // but check the combined limit on entry and with either setting order.
+    if let ManagedOmlx(old) = &before.execution
+        && old.os_reserve_percent == new.os_reserve_percent
+        && old.instances == new.instances
     {
-        check_mac_reserve(new.os_reserve_percent, new.instances)?;
+        return Ok(());
     }
+    check_mac_reserve_on(read_host, new.os_reserve_percent, new.instances)?;
     Ok(())
 }
 
@@ -227,9 +246,10 @@ fn update_document(
     before: &Settings,
     expected: &SettingsStamp,
     document: &str,
+    read_host: fn() -> HostFacts,
 ) -> Result<SettingsSnapshot> {
     let after = Settings::from_toml(document)?;
-    check_reserve_change(before, &after)?;
+    check_reserve_change(before, &after, read_host)?;
     let _guard = check_default_model(&paths.config, before, &after, model_host)?;
     Ok(store.update_document(expected, document)?)
 }
@@ -330,6 +350,7 @@ async fn run_with(
             } else {
                 Settings::default()
             };
+            check_reserve_change(&Settings::default(), &settings, read_host)?;
             receipt(&paths, &Settings::default(), &store.initialize(settings)?).await?;
         }
         SettingsAction::Show { json } => {
@@ -372,7 +393,14 @@ async fn run_with(
                 store.update(&expected, settings)?
             } else {
                 let document = read_document(options.file).await?;
-                update_document(&paths, &store, &current.settings, &expected, &document)?
+                update_document(
+                    &paths,
+                    &store,
+                    &current.settings,
+                    &expected,
+                    &document,
+                    read_host,
+                )?
             };
             receipt(&paths, &current.settings, &updated).await?;
         }
@@ -396,20 +424,10 @@ async fn run_with(
             };
             let value = prepared.value.as_deref();
             let updated = {
+                let after = current.preview_set(&options.path, value)?;
+                check_reserve_change(&current.settings, &after, read_host)?;
                 let _guard =
-                    if quip_runtime::settings::apply::same_path(&options.path, "execution.model") {
-                        let after = current.preview_set(&options.path, value)?;
-                        check_default_model(&paths.config, &current.settings, &after, model_host)?
-                    } else {
-                        None
-                    };
-                if quip_runtime::settings::apply::same_path(
-                    &options.path,
-                    "execution.os_reserve_percent",
-                ) {
-                    let after = current.preview_set(&options.path, value)?;
-                    check_reserve_change(&current.settings, &after)?;
-                }
+                    check_default_model(&paths.config, &current.settings, &after, model_host)?;
                 store.set(&expected, &options.path, value)?
             };
             let mut receipt = receipt_json(&paths, &current.settings, &updated).await?;
@@ -459,7 +477,14 @@ async fn run_with(
             } else {
                 edit_document(&current.toml, options.editor).await?
             };
-            let updated = update_document(&paths, &store, &current.settings, &expected, &document)?;
+            let updated = update_document(
+                &paths,
+                &store,
+                &current.settings,
+                &expected,
+                &document,
+                read_host,
+            )?;
             receipt(&paths, &current.settings, &updated).await?;
         }
     }
@@ -780,6 +805,116 @@ mod tests {
         );
     }
 
+    fn studio() -> HostFacts {
+        use quip_runtime::capacity::host::{MacFacts, PlatformFacts};
+        HostFacts {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            platform: PlatformFacts::Mac(MacFacts {
+                memory_bytes: Some(256 << 30),
+                ..MacFacts::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_checks_both_edit_orders_and_preserves_migrated_pins() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut model = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        model.os_reserve_percent = 30;
+        model.instances = std::num::NonZeroU32::new(4);
+        store
+            .initialize(Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedOmlx(model),
+                ..Settings::default()
+            })
+            .unwrap();
+        let set = |path: &str, value: &str| {
+            let action = SettingsAction::Set(SetSetting {
+                path: path.into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            });
+            run_with(paths.clone(), action, studio, gpus::HostGpus::system)
+        };
+        set("execution.idle_timeout_seconds", "240").await.unwrap();
+        set("execution.instances", "2").await.unwrap();
+        let initial = store.load().unwrap().stamp;
+        let error = set(r#"execution."instances""#, "3").await.unwrap_err();
+        assert!(error.to_string().contains("at most 2"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, initial);
+        set("execution.os_reserve_percent", "25").await.unwrap();
+        set("execution.instances", "3").await.unwrap();
+        let initial = store.load().unwrap().stamp;
+        let error = set("execution.os_reserve_percent", "30").await.unwrap_err();
+        assert!(error.to_string().contains("at most 2"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, initial);
+    }
+
+    #[tokio::test]
+    async fn restoring_the_mac_reserve_default_checks_the_existing_count() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut model = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        model.os_reserve_percent = 0;
+        model.instances = std::num::NonZeroU32::new(4);
+        let initial = store
+            .initialize(Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedOmlx(model),
+                ..Settings::default()
+            })
+            .unwrap();
+        let unset = SettingsAction::Set(SetSetting {
+            path: "execution.os_reserve_percent".into(),
+            value: None,
+            unset: true,
+            expected: Expected::default(),
+        });
+        let error = run_with(paths, unset, studio, gpus::HostGpus::system)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("at most 3"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, initial.stamp);
+    }
+
+    #[tokio::test]
+    async fn reserve_checks_initial_and_replacement_managed_profiles_before_saving() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut model = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        model.os_reserve_percent = 99;
+        let doc = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedOmlx(model),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap();
+        let file = paths.state.join("new.toml");
+        std::fs::write(&file, doc).unwrap();
+        let init = SettingsAction::Init(Initialize {
+            stdin: false,
+            file: Some(file.clone()),
+        });
+        let error = run_with(paths.clone(), init, studio, gpus::HostGpus::system)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("one model"), "{error}");
+        let initial = store.initialize(Settings::default()).unwrap();
+        let update = SettingsAction::Update(Update {
+            stdin: false,
+            file: Some(file),
+            system_prompt_stdin: false,
+            expected: Expected::default(),
+        });
+        let error = run_with(paths, update, studio, gpus::HostGpus::system)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("one model"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, initial.stamp);
+    }
+
     #[tokio::test]
     async fn linux_os_reserve_is_optional_and_zero_restores_the_default() {
         let (_root, paths) = crate::fake_daemon::paths();
@@ -1055,6 +1190,7 @@ mod tests {
             &initial.settings,
             &initial.stamp,
             &after.to_toml().unwrap(),
+            HostFacts::detect,
         )
         .unwrap_err();
         assert!(

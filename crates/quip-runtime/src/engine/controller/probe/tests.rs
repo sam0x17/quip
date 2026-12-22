@@ -1056,8 +1056,9 @@ async fn a_turn_boundary_probe_holds_goal_continuations_without_charging_them() 
 }
 
 /// `RequestBoundary` takes the engine at once: a running turn's next
-/// request waits as `WaitingForModel`, then continues against the new limit
-/// with its tool result. A turn cancelled while it waits pauses.
+/// request waits as `WaitingForModel`. If the window shrinks, the user
+/// must accept the new size before the same run continues with its tool
+/// result. A turn cancelled while it waits pauses.
 #[tokio::test]
 async fn a_request_boundary_probe_holds_the_next_request_until_production_is_back() {
     let mut harness = Harness::new(Some(ScriptedResult {
@@ -1122,13 +1123,41 @@ async fn a_request_boundary_probe_holds_the_next_request_until_production_is_bac
     assert_eq!(paused.state, RunState::Paused, "{:?}", paused.reason);
 
     harness.script.release();
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    let blocked = settled(&mut client, running.id).await;
+    let offer = ContextReduction::from_run(&blocked).expect("a smaller window needs consent");
+    assert_eq!((offer.requested, offer.suggested), (FALLBACK, 131_072));
+    let Ok(ServerResult::ChatModels(saved)) = ask(
+        &mut client,
+        ClientAction::SetChatModels(ChatModelUpdate {
+            session_id: session.id,
+            expected_revision: offer.revision,
+            change: ChatModelChange::Context(Some(offer.suggested)),
+        }),
+    )
+    .await
+    else {
+        panic!("expected the accepted context to be saved");
+    };
+    assert_eq!(saved.display.context_tokens, offer.suggested);
+    assert!(saved.preferences.revision > offer.revision);
+    let resumed = turn_run(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                run_id: blocked.id,
+                expected_epoch: blocked.epoch,
+            }))),
+        )
+        .await,
+    );
+    assert_eq!(resumed.id, running.id);
     let (mut stream, second) = upstream.chat().await;
     assert!(has_tool_result(&second));
     assert_eq!(second["max_tokens"], 16_384);
     sse(&mut stream, &answer("Done.")).await;
     let run = settled(&mut client, running.id).await;
     assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
-    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
     assert_eq!(chat_limit(&mut client, &session).await, 131_072);
     harness.stop().await;
 }

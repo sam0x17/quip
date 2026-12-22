@@ -1807,7 +1807,10 @@ impl App {
             self.reset_upgrade();
         }
         match update {
-            Update::Fresh { id, .. } => self.fresh.id = Some(id),
+            Update::Fresh { id, moved_from, .. } => {
+                self.fresh.moved_from = moved_from.filter(|old| self.fresh.id == Some(*old));
+                self.fresh.id = Some(id);
+            }
             Update::ConfirmFirstTurn {
                 target,
                 trust,
@@ -1857,17 +1860,29 @@ impl App {
                 // The new goal's receipt and notice follow this attach.
                 // Keep a pending Ctrl+C until its exact ID is known.
                 let awaiting_goal = !ephemeral && self.fresh.attaching_goal(session.id);
+                let preview_switch = self
+                    .fresh
+                    .id
+                    .is_some_and(|id| !ephemeral || id == session.id);
                 let first = self.bind_first(session.id, ephemeral);
                 let awaiting_action = first && self.fresh.saving(session.id);
                 if !first
                     && (self.ephemeral || ephemeral)
-                    && self
-                        .session
-                        .as_ref()
-                        .is_some_and(|old| old.id != session.id)
+                    && let Some(old) = self.session.as_ref().filter(|old| old.id != session.id)
                 {
-                    self.editor = Editor::new();
+                    if preview_switch {
+                        // Passing through /new must not lose edits for saved
+                        // chats. An abandoned preview cannot be resumed.
+                        if self.ephemeral {
+                            self.editor.forget_drafts(old.id);
+                            self.attachments.forget(old.id);
+                        }
+                        self.editor.reset_keeping_unsent();
+                    } else {
+                        self.editor = Editor::new();
+                    }
                 }
+                self.editor.bind_history(session.id);
                 // The worker cancels a command when it opens another chat but
                 // keeps it when it reattaches the same one, where Esc must
                 // still reach it.
@@ -2732,35 +2747,40 @@ impl App {
             .rows
             .iter()
             .any(|row| row.session.id == session.id && row.ephemeral);
-        let removed: Vec<_> = self
+        // A delegated chat can be attached before its picker row arrives.
+        let leaving = self
+            .session
+            .as_ref()
+            .filter(|current| current.id == session.id || current.root_id == session.id)
+            .map(|current| current.id);
+        let removed: HashSet<_> = self
             .rows
             .iter()
             .filter(|row| family(row))
             .map(|row| row.session.id)
             .chain([session.id])
+            .chain(leaving)
             .collect();
         self.rows.retain(|row| !family(row));
         self.selected = self
             .selected
             .min(self.filtered_rows().len().saturating_sub(1));
-        for id in removed {
+        for &id in &removed {
             self.drafts.remove(&id);
             self.saved_queue_sources.remove(&id);
             self.attachments.forget(id);
+            self.editor.forget_drafts(id);
             self.picker_collapsed.remove(&id);
         }
         if self
             .attachments
             .submitted
             .as_ref()
-            .is_some_and(|(id, _)| *id == session.id)
+            .is_some_and(|(id, _)| removed.contains(id))
         {
             self.attachments.submitted = None;
         }
-        let left = self
-            .session
-            .as_ref()
-            .is_some_and(|current| current.id == session.id || current.root_id == session.id);
+        let left = leaving.is_some();
         if left {
             self.input.disarm_close();
             self.session = None;
@@ -2798,7 +2818,7 @@ impl App {
             self.reset_selection();
             self.nodes.clear();
             self.transcript.clear_notices();
-            self.editor = Editor::new();
+            self.editor.reset_keeping_unsent();
             self.ephemeral = false;
             self.transcript.set_ephemeral(false);
             self.git_branch = None;
@@ -2898,14 +2918,18 @@ impl App {
     fn clear_cached_draft(&mut self, id: SessionId) {
         self.drafts.remove(&id);
         self.saved_queue_sources.remove(&id);
+        let keep = self.unsent_files(id);
+        self.attachments.forget(id);
+        self.attachments.restore(id, keep);
+    }
+
+    fn unsent_files(&self, id: SessionId) -> Vec<quip_runtime::prompt::Attachment> {
         let unsent: Vec<_> = self
             .editor
             .unsent_for(id)
             .map(|(text, _)| Some(text))
             .collect();
-        let keep = self.attachments.selected_by_any(id, &unsent);
-        self.attachments.forget(id);
-        self.attachments.restore(id, keep);
+        self.attachments.selected_by_any(id, &unsent)
     }
 
     fn save_draft(&mut self) -> bool {

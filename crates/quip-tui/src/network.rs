@@ -413,6 +413,8 @@ pub(crate) enum Update {
     /// must stay in the editor for review when the error arrives.
     Fresh {
         id: SessionId,
+        /// Only a verified /move continues a different preview's draft.
+        moved_from: Option<SessionId>,
         ready: bool,
     },
     /// Only the editor that staged this turn can release the original input.
@@ -3824,7 +3826,7 @@ impl Worker {
         } else {
             None
         };
-        self.fresh.previous = None;
+        let moved_from = self.fresh.previous.take().map(|previous| previous.id);
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         self.attached = Some(session.clone());
@@ -3875,7 +3877,12 @@ impl Worker {
             && session.parent_id.is_none();
         if self.fresh.id == Some(id) && ephemeral {
             let ready = ready && view.as_ref().is_some_and(trust::checked_for_send);
-            self.emit(Update::Fresh { id, ready }).await;
+            self.emit(Update::Fresh {
+                id,
+                moved_from,
+                ready,
+            })
+            .await;
         } else {
             self.fresh = Default::default();
         }

@@ -3789,7 +3789,9 @@ enabled = true
     /// its report, its resident receipt and the candidates it kept, the
     /// offload one created `offload_age_ms` ago.
     fn probed_both_modes(paths: &RuntimePaths, offload_age_ms: u64) -> (Settings, Settings) {
-        let mut resident = omlx_settings(None);
+        // Both measurements below were made with one worker. Auto can
+        // choose different counts for each mode on the host running the test.
+        let mut resident = omlx_settings(Some(1));
         let ExecutionSettings::ManagedOmlx(managed) = &mut resident.execution else {
             unreachable!()
         };

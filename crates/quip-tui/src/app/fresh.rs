@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) id: Option<SessionId>,
+    pub(super) moved_from: Option<SessionId>,
     pub(super) opening: Option<SessionId>,
     entered: Option<String>,
     early_save: Option<EarlySave>,
@@ -151,7 +152,9 @@ impl App {
         match update {
             Update::Totals { session_id, .. } if *session_id == target => {}
             Update::ToolPatchSupport(_) | Update::ServiceNotice(_) | Update::Connection(None) => {}
-            Update::Fresh { id, ready: true } if *id == target && self.fresh.id.is_none() => {}
+            Update::Fresh {
+                id, ready: true, ..
+            } if *id == target && self.fresh.id.is_none() => {}
             Update::Attached {
                 session,
                 branch,
@@ -235,12 +238,33 @@ impl App {
         true
     }
 
+    fn transfer_unsent(&mut self, from: SessionId, to: SessionId) {
+        let keep = self.unsent_files(from);
+        self.editor.rebind_drafts(from, to);
+        self.attachments.restore(to, keep);
+    }
+
     pub(super) fn bind_first(&mut self, id: SessionId, ephemeral: bool) -> bool {
+        let moved_from = self.fresh.moved_from.take();
         if self.fresh.id == Some(id) && ephemeral {
+            if let Some(old) = moved_from
+                && self.ephemeral
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == old && old != id)
+            {
+                self.transfer_unsent(old, id);
+            }
             return false;
         }
         let first = !ephemeral && self.fresh.saving(id);
         if let Some(draft) = self.fresh.id.take() {
+            if first {
+                // A prompt displaced during reopen can still be waiting
+                // behind the first submitted turn. Only it owns these files.
+                self.transfer_unsent(draft, id);
+            }
             self.attachments.forget(draft);
             if first
                 && let Some((submitted, _)) = &mut self.attachments.submitted
@@ -460,7 +484,11 @@ pub(super) mod tests {
     pub(in crate::app) fn blank() -> App {
         let mut app = attached();
         let id = SessionId::new();
-        app.update(Update::Fresh { id, ready: true });
+        app.update(Update::Fresh {
+            id,
+            ready: true,
+            moved_from: None,
+        });
         bind(&mut app, id, true);
         app
     }
@@ -567,7 +595,14 @@ pub(super) mod tests {
             let mut app = opening(id);
             let (tx, mut rx) = mpsc::channel(8);
             if stage >= 1 {
-                app.worker_update(Update::Fresh { id, ready: true }, &tx);
+                app.worker_update(
+                    Update::Fresh {
+                        id,
+                        ready: true,
+                        moved_from: None,
+                    },
+                    &tx,
+                );
             }
             if stage == 2 {
                 app.worker_update(binding(id, true), &tx);
@@ -593,7 +628,14 @@ pub(super) mod tests {
                         },
                         &tx,
                     );
-                    app.worker_update(Update::Fresh { id, ready: true }, &tx);
+                    app.worker_update(
+                        Update::Fresh {
+                            id,
+                            ready: true,
+                            moved_from: None,
+                        },
+                        &tx,
+                    );
                 }
                 app.worker_update(binding(id, true), &tx);
             }
@@ -635,7 +677,14 @@ pub(super) mod tests {
             let (tx, mut rx) = mpsc::channel(16);
             let draft = "early λ\nwith spaces  ";
             enter(&mut app, draft, &tx);
-            app.worker_update(Update::Fresh { id, ready: true }, &tx);
+            app.worker_update(
+                Update::Fresh {
+                    id,
+                    ready: true,
+                    moved_from: None,
+                },
+                &tx,
+            );
             app.worker_update(binding(id, true), &tx);
             let Some(Action::PrepareFirstTurn { target, .. }) = next_action(&mut rx) else {
                 panic!("expected first save")
@@ -696,7 +745,14 @@ pub(super) mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let draft = "keep this message";
         enter(&mut app, draft, &tx);
-        app.worker_update(Update::Fresh { id, ready: true }, &tx);
+        app.worker_update(
+            Update::Fresh {
+                id,
+                ready: true,
+                moved_from: None,
+            },
+            &tx,
+        );
         app.worker_update(binding(id, true), &tx);
         let Some(Action::PrepareFirstTurn { target, .. }) = next_action(&mut rx) else {
             panic!("expected first save")
@@ -826,6 +882,7 @@ pub(super) mod tests {
                 app.worker_update(
                     Update::Fresh {
                         id,
+                        moved_from: None,
                         ready: case != "settings",
                     },
                     &tx,
@@ -858,7 +915,14 @@ pub(super) mod tests {
         assert!(app.status.contains("Paste the attachment again"));
         assert_eq!(app.editor.text(), "Explain this file");
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        app.worker_update(Update::Fresh { id, ready: true }, &tx);
+        app.worker_update(
+            Update::Fresh {
+                id,
+                ready: true,
+                moved_from: None,
+            },
+            &tx,
+        );
         app.worker_update(binding(id, true), &tx);
         assert!(next_action(&mut rx).is_none());
         assert_eq!(app.editor.text(), "Explain this file");
@@ -892,7 +956,14 @@ pub(super) mod tests {
                 app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
             }
             assert!(app.fresh.entered.is_none());
-            app.worker_update(Update::Fresh { id, ready: true }, &tx);
+            app.worker_update(
+                Update::Fresh {
+                    id,
+                    ready: true,
+                    moved_from: None,
+                },
+                &tx,
+            );
             app.worker_update(binding(id, true), &tx);
             assert_eq!(app.editor.text(), input);
             assert!(next_action(&mut rx).is_none());
@@ -985,6 +1056,112 @@ pub(super) mod tests {
         assert_eq!(app.editor.text(), "/new");
         assert!(app.attachments.selected(draft, "/new") == vec![file]);
         assert!(!app.pending && !app.switching);
+    }
+
+    #[test]
+    fn a_detour_through_a_blank_preview_preserves_saved_chats_displaced_edits() {
+        let mut app = attached();
+        let saved = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(saved, vec![file.clone()]);
+        app.editor.remember_unsent(saved, "keep [note]", None);
+        let preview = SessionId::new();
+        app.update(Update::Fresh {
+            id: preview,
+            moved_from: None,
+            ready: true,
+        });
+        bind(&mut app, preview, true);
+        app.editor.history_previous();
+        assert!(app.editor.is_empty());
+        app.editor.remember_unsent(preview, "preview only", None);
+        bind(&mut app, saved, false);
+        assert_eq!(app.editor.unsent().count(), 1);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "keep [note]");
+        assert!(app.attachments.selected(saved, app.editor.text()) == vec![file]);
+    }
+
+    #[test]
+    fn only_a_confirmed_preview_move_carries_displaced_edits_to_another_preview() {
+        for confirmed in [true, false] {
+            let mut app = blank();
+            let old = app.fresh.id.unwrap();
+            let file = Attachment::text("[note]".into(), "previous".into());
+            let text = "!earlier [note]";
+            app.attachments.restore(old, vec![file.clone()]);
+            app.editor
+                .remember_unsent(old, text, Some(QueuedText::Literal));
+            let target = SessionId::new();
+            app.update(Update::Fresh {
+                id: target,
+                moved_from: confirmed.then_some(old),
+                ready: true,
+            });
+            bind(&mut app, target, true);
+            app.editor.history_previous();
+            assert_eq!(app.editor.unsent_for(old).count(), 0);
+            assert!(app.attachments.selected(old, text).is_empty());
+            if confirmed {
+                assert_eq!(app.editor.text(), text);
+                assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+                assert!(app.attachments.selected(target, text) == vec![file]);
+            } else {
+                assert!(app.editor.is_empty());
+                assert!(app.attachments.selected(target, text).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn first_save_keeps_the_reopened_previews_displaced_draft_and_its_file() {
+        let mut original = blank();
+        let old = original.fresh.id.unwrap();
+        let text = "!earlier [note]";
+        let file = Attachment::text("[note]".into(), "original".into());
+        original.attachments.restore(old, vec![file.clone()]);
+        original
+            .editor
+            .set_draft(text, Some(QueuedText::Literal))
+            .unwrap();
+
+        let mut app = checked_blank();
+        let preview = app.fresh.id.unwrap();
+        assert_ne!(preview, old);
+        app.editor.insert("first [sent]").unwrap();
+        app.restore_after_update(original.snapshot_for_update().unwrap());
+        let sent = Attachment::text("[sent]".into(), "submitted".into());
+        app.attachments.restore(preview, vec![sent.clone()]);
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        let saved = saving(&app, &mut rx);
+        let (prompt, _) = confirm(&mut app, saved).unwrap();
+        assert_eq!(prompt.text, "first [sent]");
+        assert!(prompt.attachments == vec![sent]);
+        bind(&mut app, saved, false);
+        app.update(Update::Accepted);
+        assert!(app.attachments.selected(preview, text).is_empty());
+        assert!(app.attachments.selected(saved, "[sent]").is_empty());
+        assert!(app.attachments.selected(saved, text) == vec![file.clone()]);
+        assert_eq!(app.editor.unsent_for(saved).count(), 1);
+
+        // Check immediate recall and a replacement before the first recall.
+        let bytes = serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap();
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), prompt.text);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), text);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+
+        let mut next = App::default();
+        bind(&mut next, saved, false);
+        next.restore_after_update(serde_json::from_slice(&bytes).unwrap());
+        assert!(next.editor.is_empty());
+        next.editor.history_previous();
+        assert_eq!(next.editor.text(), text);
+        assert_eq!(next.editor.queued, Some(QueuedText::Literal));
+        assert!(next.attachments.selected(saved, text) == vec![file]);
+        assert!(!next.pending && rx.try_recv().is_err());
     }
 
     #[test]

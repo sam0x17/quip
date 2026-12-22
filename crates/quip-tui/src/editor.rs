@@ -64,9 +64,9 @@ impl QueuedText {
 struct HistoryEntry {
     text: String,
     queued: Option<QueuedText>,
-    // An edit displaced by newer typing during a terminal replacement.
-    // Only these unsent entries may cross another update.
-    unsent: Option<SessionId>,
+    // Displaced drafts stay private to their chat even after recall.
+    owner: Option<SessionId>,
+    unclaimed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +77,7 @@ pub(crate) struct Editor {
     history: VecDeque<HistoryEntry>,
     history_bytes: usize,
     history_index: Option<usize>,
+    history_session: Option<SessionId>,
     // The queue entry belongs to this draft only. Recalling history,
     // submitting or clearing the editor must not tag an unrelated prompt.
     pub(crate) queued: Option<QueuedText>,
@@ -538,7 +539,8 @@ impl Editor {
             self.edits.kills.push_back(HistoryEntry {
                 text: killed,
                 queued: self.queued.map(|_| QueuedText::Literal),
-                unsent: None,
+                owner: None,
+                unclaimed: false,
             });
         }
         while self.edits.kills.len() > MAX_EDIT_RECORDS || self.edits.kill_bytes > MAX_EDIT_BYTES {
@@ -723,29 +725,70 @@ impl Editor {
         self.record_prompt(text, None);
     }
 
+    pub(crate) fn bind_history(&mut self, session: SessionId) {
+        self.history_session = Some(session);
+    }
+
+    /// A confirmed move or first save keeps the same chat under a new ID.
+    pub(crate) fn rebind_drafts(&mut self, preview: SessionId, saved: SessionId) {
+        for entry in &mut self.history {
+            if entry.owner == Some(preview) {
+                entry.owner = Some(saved);
+            }
+        }
+    }
+
+    /// Keep only unclaimed edits from surviving chats. Drop the current
+    /// input, selection, undo and kill buffers, and ordinary prompt history.
+    pub(crate) fn reset_keeping_unsent(&mut self) {
+        let mut history = std::mem::take(&mut self.history);
+        history.retain(|entry| entry.unclaimed);
+        *self = Self {
+            history_bytes: history.iter().map(|entry| entry.text.len()).sum(),
+            history,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn forget_drafts(&mut self, session: SessionId) {
+        // Deleting an inactive chat may shift the current history index.
+        if let Some(index) = self.history_index {
+            self.history_index = Some(
+                self.history
+                    .iter()
+                    .take(index)
+                    .filter(|entry| entry.owner != Some(session))
+                    .count(),
+            );
+        }
+        self.history.retain(|entry| entry.owner != Some(session));
+        self.history_bytes = self.history.iter().map(|entry| entry.text.len()).sum();
+    }
+
     pub(crate) fn remember_unsent(
         &mut self,
         session: SessionId,
         text: &str,
         queued: Option<QueuedText>,
     ) {
-        self.record_prompt(text, queued);
-        if let Some(last) = self.history.back_mut()
-            && last.text == text
-            && last.queued == queued
-        {
-            last.unsent = Some(session);
-        }
+        self.history_session.get_or_insert(session);
+        self.record_entry(text, queued, Some(session), true);
+    }
+
+    pub(crate) fn unsent(&self) -> impl Iterator<Item = (SessionId, &str, Option<QueuedText>)> {
+        self.history
+            .iter()
+            .filter(|entry| entry.unclaimed)
+            .filter_map(|entry| Some((entry.owner?, entry.text.as_str(), entry.queued)))
     }
 
     pub(crate) fn unsent_for(
         &self,
         session: SessionId,
     ) -> impl Iterator<Item = (&str, Option<QueuedText>)> {
-        self.history
-            .iter()
-            .filter(move |entry| entry.unsent == Some(session))
-            .map(|entry| (entry.text.as_str(), entry.queued))
+        self.unsent()
+            .filter(move |(owner, ..)| *owner == session)
+            .map(|(_, text, queued)| (text, queued))
     }
 
     /// A refusal or queue reply can arrive while Up hides the next draft.
@@ -753,29 +796,62 @@ impl Editor {
     /// Up reaches the recovered prompt with its own dispatch rules.
     pub(crate) fn record_recovered(&mut self, text: &str, queued: Option<QueuedText>) {
         let draft = self.draft.take();
+        let owner = self
+            .history_index
+            .and_then(|index| self.history[index].owner);
         self.record_prompt(text, queued);
         if let Some(draft) = draft {
-            self.push_history(self.text.clone(), self.queued);
+            self.push_history(self.text.clone(), self.queued, owner, false);
             self.history_index = self.history.len().checked_sub(1);
             self.draft = Some(draft);
         }
     }
 
     pub(crate) fn record_prompt(&mut self, text: &str, queued: Option<QueuedText>) {
+        self.record_entry(text, queued, None, false);
+    }
+
+    pub(crate) fn record_recalled(
+        &mut self,
+        session: SessionId,
+        text: &str,
+        queued: Option<QueuedText>,
+    ) {
+        self.record_entry(text, queued, Some(session), false);
+    }
+
+    fn record_entry(
+        &mut self,
+        text: &str,
+        queued: Option<QueuedText>,
+        owner: Option<SessionId>,
+        unclaimed: bool,
+    ) {
         let Ok(text) = normalize(text, MAX_INPUT_BYTES) else {
             return;
         };
         if text.trim().is_empty() {
             return;
         }
-        self.push_history(text, queued);
+        self.push_history(text, queued, owner, unclaimed);
     }
 
-    fn push_history(&mut self, mut text: String, queued: Option<QueuedText>) {
+    fn push_history(
+        &mut self,
+        mut text: String,
+        queued: Option<QueuedText>,
+        owner: Option<SessionId>,
+        unclaimed: bool,
+    ) {
         // A command and a literal message may have the same spelling. Keep
         // both so recalling one never gives it the other's dispatch rules.
-        let same = |entry: &HistoryEntry| entry.text == text && entry.queued == queued;
-        if self.history.back().is_some_and(same) {
+        let same = |entry: &HistoryEntry| {
+            entry.text == text && entry.queued == queued && entry.owner == owner
+        };
+        if let Some(last) = self.history.back_mut()
+            && same(last)
+        {
+            last.unclaimed = unclaimed;
             return;
         }
         self.leave_history();
@@ -790,7 +866,8 @@ impl Editor {
         self.history.push_back(HistoryEntry {
             text,
             queued,
-            unsent: None,
+            owner,
+            unclaimed,
         });
         while self.history.len() > MAX_HISTORY_ENTRIES || self.history_bytes > MAX_HISTORY_BYTES {
             if let Some(removed) = self.history.pop_front() {
@@ -815,18 +892,15 @@ impl Editor {
 
     pub fn history_previous(&mut self) {
         self.anchor = None;
-        if self.history.is_empty() || self.history_index == Some(0) {
+        let end = self.history_index.unwrap_or(self.history.len());
+        let Some(index) = (0..end).rfind(|&i| self.visible_in_history(i)) else {
             return;
-        }
-        let index = match self.history_index {
-            Some(index) => index - 1,
-            None => {
-                self.draft = Some((self.text.clone(), self.cursor, self.queued.take()));
-                self.history.len() - 1
-            }
         };
+        if self.history_index.is_none() {
+            self.draft = Some((self.text.clone(), self.cursor, self.queued.take()));
+        }
         self.reset_undo();
-        self.history[index].unsent = None;
+        self.history[index].unclaimed = false;
         self.text.clone_from(&self.history[index].text);
         self.queued = self.history[index].queued;
         self.layout.get_mut().clear();
@@ -847,10 +921,18 @@ impl Editor {
 
     pub fn history_next(&mut self) {
         if let Some(index) = self.history_index {
-            self.show_later_entry(index + 1);
+            let next = (index + 1..self.history.len())
+                .find(|&i| self.visible_in_history(i))
+                .unwrap_or(self.history.len());
+            self.show_later_entry(next);
         } else {
             self.anchor = None;
         }
+    }
+
+    fn visible_in_history(&self, index: usize) -> bool {
+        let owner = self.history[index].owner;
+        owner.is_none() || owner == self.history_session
     }
 
     fn show_later_entry(&mut self, index: usize) {
@@ -860,7 +942,7 @@ impl Editor {
         self.pin.set(None);
         if index < self.history.len() {
             self.history_index = Some(index);
-            self.history[index].unsent = None;
+            self.history[index].unclaimed = false;
             self.text.clone_from(&self.history[index].text);
             self.queued = self.history[index].queued;
             self.cursor = self.text.len();
@@ -1720,6 +1802,47 @@ mod tests {
         }
         editor.history_next();
         assert!(editor.is_empty() && editor.queued.is_none());
+    }
+
+    #[test]
+    fn shared_prompt_history_skips_other_chats_drafts_in_both_directions() {
+        let mut editor = Editor::new();
+        let a = SessionId::new();
+        let b = SessionId::new();
+        let literal = Some(QueuedText::Literal);
+        editor.bind_history(a);
+        editor.record_history("older");
+        editor.remember_unsent(a, "same", literal);
+        editor.remember_unsent(b, "same", literal);
+        editor.record_history("recent");
+        assert_eq!(editor.unsent().count(), 2);
+        for text in ["recent", "same", "older"] {
+            editor.history_previous();
+            assert_eq!(editor.text(), text);
+        }
+        for text in ["same", "recent"] {
+            editor.history_next();
+            assert_eq!(editor.text(), text);
+        }
+        assert_eq!(editor.unsent().collect::<Vec<_>>(), [(b, "same", literal)]);
+
+        // Removing another chat while Up is active preserves our place.
+        editor.forget_drafts(b);
+        assert_eq!(editor.history_bytes, "oldersamerecent".len());
+        assert!(editor.unsent().next().is_none());
+        editor.history_previous();
+        assert_eq!(editor.text(), "same");
+        assert_eq!(editor.queued, literal);
+        editor.cancel_recall_or_clear();
+
+        // Even a previously recalled private draft stays with its owner.
+        editor.bind_history(b);
+        editor.history_previous();
+        assert_eq!(editor.text(), "recent");
+        editor.history_previous();
+        assert_eq!(editor.text(), "older");
+        editor.history_next();
+        assert_eq!(editor.text(), "recent");
     }
 
     #[test]

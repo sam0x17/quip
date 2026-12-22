@@ -33,6 +33,10 @@ pub struct Drafts {
     /// The editor bounds these alongside ordinary history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unsent: Vec<(String, Option<QueuedText>)>,
+    /// The original field always belongs to the current chat. Give each
+    /// other edit an explicit owner so old transfers remain unambiguous.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_unsent: Vec<(SessionId, String, Option<QueuedText>)>,
     /// Typing in intermediate clients that were replaced before they
     /// could attach. No attachment or queue edits are available then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -369,7 +373,6 @@ impl App {
             .filter(|(id, _, _)| Some(*id) == active)
             .map(|(_, text, source)| (text.clone(), *source));
         let mut history_draft = None;
-        let mut unsent = Vec::new();
         let mut recovered_cursor = None;
         let in_transit = self.prompt_in_transit.as_ref().filter(|(id, _)| {
             self.upgrade_required && self.screen == Screen::Chat && Some(*id) == active
@@ -399,27 +402,27 @@ impl App {
                 }
             }
         }
-        // While the picker owns the visible editor, displaced edits still
-        // belong to the attached chat. Their files need an owner in the
-        // snapshot even when no current draft was cached on the switch.
-        if let Some(id) = active {
-            unsent.extend(
-                self.editor
-                    .unsent_for(id)
-                    .map(|(t, source)| (t.to_owned(), source)),
-            );
-            if !unsent.is_empty() {
-                text.entry(id).or_default();
+        // A displaced edit can be the only remaining owner of a file.
+        // Include those chats without filling the draft cache with blanks.
+        let mut owners: HashSet<_> = text.keys().copied().collect();
+        let mut unsent = Vec::new();
+        let mut other_unsent = Vec::new();
+        for (id, draft, source) in self.editor.unsent() {
+            owners.insert(id);
+            if Some(id) == active {
+                unsent.push((draft.to_owned(), source));
+            } else {
+                other_unsent.push((id, draft.to_owned(), source));
             }
         }
-        let files = text
-            .iter()
-            .filter_map(|(&id, draft)| {
-                let mut texts = vec![Some(draft.as_str())];
+        let files = owners
+            .into_iter()
+            .filter_map(|id| {
+                let mut texts = vec![text.get(&id).map(String::as_str)];
+                texts.extend(self.editor.unsent_for(id).map(|(draft, _)| Some(draft)));
                 if Some(id) == active {
                     texts.push(rejected.as_ref().map(|(text, _)| text.as_str()));
                     texts.push(history_draft.as_ref().map(|(text, ..)| text.as_str()));
-                    texts.extend(unsent.iter().map(|(text, _)| Some(text.as_str())));
                 }
                 let mut selected = self.attachments.selected_by_any(id, &texts);
                 // A directory retry can keep the submitted files separate
@@ -465,6 +468,7 @@ impl App {
             rejected,
             history_draft,
             unsent,
+            other_unsent,
             opening_input: Vec::new(),
             cursor,
             anchor,
@@ -506,11 +510,9 @@ impl App {
         for (target, files) in restored {
             self.attachments.restore(target, files);
         }
-        let Some(previous) = drafts.active else {
-            self.drafts.extend(drafts.text);
-            self.saved_queue_sources.extend(drafts.sources);
-            return;
-        };
+        if let Some(id) = active {
+            self.editor.bind_history(id);
+        }
         // Inserting into history leaves browsing mode. Recover the edit
         // behind Up before adding any entries from earlier clients.
         if let Some((draft, cursor, queued)) = self.editor.history_draft().cloned()
@@ -526,6 +528,14 @@ impl App {
             self.editor.select(anchor, cursor);
         }
         drafts.bound_opening_input(false);
+        for (id, earlier, queued) in drafts.other_unsent {
+            self.editor.remember_unsent(id, &earlier, queued);
+        }
+        let Some(previous) = drafts.active else {
+            self.drafts.extend(drafts.text);
+            self.saved_queue_sources.extend(drafts.sources);
+            return;
+        };
         let mut text = drafts.text.remove(&previous).unwrap_or_default();
         let mut source = drafts.sources.remove(&previous);
         let owner = active.unwrap_or(previous);
@@ -538,7 +548,7 @@ impl App {
             && let Some((draft, _, queued)) = drafts.history_draft.take()
             && !draft.trim().is_empty()
         {
-            self.editor.record_prompt(&text, source);
+            self.editor.record_recalled(owner, &text, source);
             text = draft;
             source = queued;
         }
@@ -554,7 +564,7 @@ impl App {
             {
                 // Recreate one Up so Down returns to the unfinished draft.
                 self.editor.select(cursor, cursor);
-                self.editor.record_prompt(&text, source);
+                self.editor.record_recalled(owner, &text, source);
                 self.editor.history_previous();
             } else if self.editor.set_draft(&text, source).is_err() {
                 return;
@@ -1075,33 +1085,113 @@ mod tests {
 
     #[test]
     fn switching_chats_never_reassigns_an_unclaimed_edit_or_its_file() {
+        let borrowed = QueuedText::Borrowed(QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        });
+        for (source, newer) in [(QueuedText::Literal, ""), (borrowed, "newer")] {
+            let mut original = attached();
+            let owner = original.session.as_ref().unwrap().id;
+            let file = Attachment::text("[note]".into(), "original".into());
+            original.attachments.restore(owner, vec![file.clone()]);
+            original
+                .editor
+                .set_draft("!earlier [note]", Some(source))
+                .unwrap();
+
+            // Typing during the first reopen displaces the original edit.
+            let mut app = App::default();
+            app.editor.insert("newer").unwrap();
+            app.update(idle_chat(&original));
+            app.restore_after_update(transfer(&original));
+            app.editor.set_text(newer).unwrap();
+            let other = attached();
+            let target = other.session.as_ref().unwrap().id;
+            let (tx, mut rx) = mpsc::channel(2);
+            assert!(app.send(&tx, Action::Attach(target)));
+            assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == target));
+            app.update(idle_chat(&other));
+            app.editor.history_previous();
+            assert!(app.editor.is_empty() && app.editor.queued.is_none());
+
+            // A search in the second chat cannot claim the first chat's file.
+            app.attachments.restore(
+                target,
+                vec![Attachment::text("[note]".into(), "unused".into())],
+            );
+            assert!(app.send(&tx, Action::Picker));
+            assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+            app.update(Update::Picker(Vec::new()));
+            app.editor.insert("[note]").unwrap();
+            app.update(Update::Upgrade { draft: None });
+            let snapshot = transfer(&app);
+            assert!(snapshot.unsent.is_empty());
+            assert_eq!(snapshot.text.contains_key(&owner), !newer.is_empty());
+            assert!(snapshot.files.contains_key(&owner) && !snapshot.files.contains_key(&target));
+
+            let mut next = App::default();
+            next.update(idle_chat(&other));
+            next.restore_after_update(snapshot);
+            next.editor.history_previous();
+            assert!(next.editor.is_empty() && next.editor.queued.is_none());
+            assert!(next.attachments.selected(target, "[note]").is_empty());
+            assert!(next.send(&tx, Action::Attach(owner)));
+            assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == owner));
+            next.update(idle_chat(&original));
+            assert_eq!(next.editor.text(), newer);
+            next.editor.history_previous();
+            assert_eq!(next.editor.text(), "!earlier [note]");
+            assert_eq!(next.editor.queued, Some(source));
+            assert!(next.attachments.selected(owner, next.editor.text()) == vec![file]);
+            next.editor.history_next();
+            assert_eq!(next.editor.text(), newer);
+            assert!(next.editor.queued.is_none() && !next.pending && rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn deleting_the_attached_chat_keeps_only_other_chats_unclaimed_edits() {
         let mut app = attached();
         let owner = app.session.as_ref().unwrap().id;
         let original = idle_chat(&app);
-        let file = Attachment::text("[note]".into(), "original".into());
+        let file = Attachment::text("[note]".into(), "keep".into());
+        let text = "!pending [note]";
         app.attachments.restore(owner, vec![file.clone()]);
-        app.editor.remember_unsent(owner, "earlier [note]", None);
+        app.editor
+            .remember_unsent(owner, text, Some(QueuedText::Literal));
         let other = attached();
-        let target = other.session.as_ref().unwrap().id;
+        let mut deleted = other.session.clone().unwrap();
         let (tx, mut rx) = mpsc::channel(2);
-        assert!(app.send(&tx, Action::Attach(target)));
-        assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == target));
+        assert!(app.send(&tx, Action::Attach(deleted.id)));
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == deleted.id));
         app.update(idle_chat(&other));
-        assert!(app.send(&tx, Action::Picker));
+        app.editor.record_history("ordinary prompt");
+        app.editor
+            .remember_unsent(deleted.id, "discard [note]", None);
+        app.attachments.restore(
+            deleted.id,
+            vec![Attachment::text("[note]".into(), "discard".into())],
+        );
+        deleted.archived = true;
+        app.update(Update::Deleted(deleted));
+        assert!(app.session.is_none() && app.editor.is_empty());
         app.update(Update::Picker(Vec::new()));
-        app.editor.insert("[note]").unwrap();
         let snapshot = transfer(&app);
-        assert!(snapshot.unsent.is_empty() && snapshot.files.is_empty());
+        assert_eq!(snapshot.other_unsent.len(), 1);
+        assert_eq!(snapshot.files.len(), 1);
+        assert!(snapshot.files.contains_key(&owner));
 
+        assert!(app.send(&tx, Action::Attach(owner)));
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == owner));
         app.update(original);
         app.editor.history_previous();
-        assert_eq!(app.editor.text(), "earlier [note]");
-        assert!(app.attachments.selected(owner, app.editor.text()) == vec![file]);
-        assert!(
-            app.attachments
-                .selected(target, app.editor.text())
-                .is_empty()
-        );
+        assert_eq!(app.editor.text(), text);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(owner, text) == vec![file]);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), text);
+        app.editor.history_next();
+        assert!(app.editor.is_empty() && !app.pending && rx.try_recv().is_err());
     }
 
     #[test]

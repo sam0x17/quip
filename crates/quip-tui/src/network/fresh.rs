@@ -19,7 +19,7 @@ pub(super) struct State {
 // Keep the original binding through setup and any trust question.
 // Discard it only after the replacement history can be shown.
 pub(super) struct Previous {
-    id: SessionId,
+    pub(super) id: SessionId,
     client: Option<Client>,
     opened: Option<(SessionId, CommandId)>,
     command: Option<String>,

@@ -13401,7 +13401,7 @@ async fn moving_a_draft_checks_paths_replays_models_and_keeps_the_original_on_re
     assert!(
         updates
             .iter()
-            .any(|u| matches!(u,Update::Fresh{id:owner,..} if *owner==id))
+            .any(|u| matches!(u, Update::Fresh { id: owner, moved_from: Some(old), .. } if *owner == id && *old == chat.id))
     );
     assert!(
         refreshed_status(&updates)
@@ -13650,6 +13650,13 @@ async fn no_approve_move_overrides_empty_inherited_trust_and_checks_the_negative
         let updates = drain(&mut rx);
         if case != "disabled" {
             assert!(shown(&updates).is_none(), "{case}");
+            assert!(!updates.iter().any(|u| matches!(
+                u,
+                Update::Fresh {
+                    moved_from: Some(_),
+                    ..
+                }
+            )));
             assert!(updates.iter().any(
                 |u| matches!(u, Update::Error {draft:Some(text),..} if text == "/move my project")
             ));
