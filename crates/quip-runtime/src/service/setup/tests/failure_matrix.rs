@@ -129,7 +129,7 @@ impl Setup {
                 manifest.current.contents,
                 self.fixture
                     .manager
-                    .render(layout, &daemon.executable)
+                    .replacement_contents(layout, &daemon.executable, &self.before.current)
                     .unwrap()
             );
             assert_eq!(

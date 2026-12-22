@@ -400,7 +400,11 @@ impl PendingSetup {
                 .map_or(Some(1), |before| before.generation.checked_add(1));
             let same_target = candidate_generation == Some(current.generation)
                 && current.current.executable == self.executable
-                && current.current.contents == manager.render(layout, &self.executable)?;
+                && ServiceManager::matches_registration(
+                    manager.spec.platform,
+                    layout,
+                    &current.current,
+                )?;
             if !same_original && !same_target {
                 return Err(ServiceError::Ownership(
                     "service changed since setup was staged".into(),

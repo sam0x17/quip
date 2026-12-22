@@ -698,16 +698,26 @@ impl Registration {
             Ok(Some(service)) if service.contents == contents
         );
         let result = if unchanged {
-            on_own_thread(service::remove_stale_registration(
+            let outcome = on_own_thread(service::remove_stale_registration(
                 runner,
                 self.platform,
                 self.uid,
                 &self.home,
                 &self.id,
                 &self.file,
-            ))
-            .and_then(|result| result.map_err(|error| io::Error::other(error.to_string())))
-            .map_err(|error| error.to_string())
+            ));
+            // Do not suggest booting out a service that failed the identity check.
+            if let Ok(Err(error @ service::ServiceError::Ownership(_))) = &outcome {
+                return Err(RuntimeError::State(format!(
+                    "{error}. The binding is unchanged. Check the registered path and program \
+                     for {} against {} before retrying.",
+                    self.id,
+                    self.file.display()
+                )));
+            }
+            outcome
+                .and_then(|result| result.map_err(|error| io::Error::other(error.to_string())))
+                .map_err(|error| error.to_string())
         } else {
             Err("the registration changed after it was checked".into())
         };
@@ -733,7 +743,19 @@ impl Registration {
 
     fn stop_command(&self) -> String {
         match self.platform {
-            ServicePlatform::Launchd => format!("launchctl bootout gui/{}/{}", self.uid, self.id),
+            ServicePlatform::Launchd => {
+                // The plist records the session selected at installation. A
+                // desktop login since then does not move a background job.
+                let background = service::registered_service(self.platform, &self.file)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|service| {
+                        std::str::from_utf8(&service.contents)
+                            .is_ok_and(|plist| plist.contains(service::BACKGROUND))
+                    });
+                let domain = if background { "user" } else { "gui" };
+                format!("launchctl bootout {domain}/{}/{}", self.uid, self.id)
+            }
             ServicePlatform::Systemd => format!("systemctl --user stop {}.service", self.id),
         }
     }
@@ -741,12 +763,7 @@ impl Registration {
     fn removal_commands(&self) -> String {
         let file = shell_word(&self.file);
         match self.platform {
-            ServicePlatform::Launchd => {
-                format!(
-                    "  launchctl bootout gui/{}/{}\n  rm {file}",
-                    self.uid, self.id
-                )
-            }
+            ServicePlatform::Launchd => format!("  {}\n  rm {file}", self.stop_command()),
             ServicePlatform::Systemd => format!(
                 "  systemctl --user disable --now {}.service\n  rm {file}\n  systemctl --user \
                  daemon-reload",

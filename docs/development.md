@@ -394,7 +394,11 @@ TOML
 ```
 
 Stop the foreground daemon before starting the user service. The service uses
-launchd in the macOS GUI login session or the systemd user manager on Linux.
+launchd on macOS or the systemd user manager on Linux. On a Mac without
+a graphical login, Quip can install and start its LaunchAgent in the
+user domain over SSH. After a desktop login it checks for an existing
+service before starting another. The registration and executable must
+still match the installation.
 On Linux, systemd stops the user manager and the Quip daemon at logout unless
 user lingering is on. `quip setup` and `quip doctor` check it with
 `loginctl show-user`. When it is off, they print `loginctl enable-linger`;

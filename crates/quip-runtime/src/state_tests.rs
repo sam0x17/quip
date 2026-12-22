@@ -216,6 +216,8 @@ fn service_label(file: &Path) -> String {
 struct FakeManager {
     commands: std::sync::Mutex<Vec<Vec<String>>>,
     loaded: bool,
+    /// Plist and program of a background job waiting to retry a failed launch.
+    scheduled: Option<(PathBuf, PathBuf)>,
     /// The operation that fails, such as `bootout` or `disable`.
     failing: Option<&'static str>,
 }
@@ -249,12 +251,48 @@ impl CommandRunner for FakeManager {
         };
         let output = if self.failing == Some(operation.as_str()) {
             output(5, "failed".into())
-        } else if operation == "print" && !self.loaded {
+        } else if operation == "print-disabled" {
+            service::CommandOutput {
+                stdout: b"disabled services = {\n}\n".to_vec(),
+                ..output(0, String::new())
+            }
+        } else if operation == "print"
+            && words[2].starts_with("user/")
+            && let Some((file, program)) = &self.scheduled
+        {
+            service::CommandOutput {
+                stdout: format!(
+                    "\tpath = {}\n\tprogram = {}\n\tstate = spawn scheduled\n\tlast exit code = 1\n",
+                    file.display(),
+                    program.display()
+                )
+                .into_bytes(),
+                ..output(0, String::new())
+            }
+        } else if operation == "print" && (!self.loaded || words[2].starts_with("user/")) {
             let label = words[2].rsplit('/').next().unwrap();
             output(
                 113,
                 format!("Could not find service \"{label}\" in domain for user gui: 501\n"),
             )
+        } else if operation == "print" {
+            let label = words[2].rsplit('/').next().unwrap();
+            let platform = ServicePlatform::Launchd;
+            let file = service::unit_directory(platform, &command.working_directory)
+                .join(service::registration_name(platform, label));
+            let program = service::registered_service(platform, &file)
+                .unwrap()
+                .unwrap()
+                .program;
+            service::CommandOutput {
+                stdout: format!(
+                    "\tpath = {}\n\tprogram = {}\n\tstate = not running\n",
+                    file.display(),
+                    program.display()
+                )
+                .into_bytes(),
+                ..output(0, String::new())
+            }
         } else {
             output(0, String::new())
         };
@@ -268,9 +306,23 @@ fn removal_commands(label: &str, loaded: bool) -> Vec<Vec<String>> {
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     if cfg!(target_os = "macos") {
         let target = format!("gui/{uid}/{label}");
-        let mut commands = vec![words(&["/bin/launchctl", "print", &target])];
+        let mut commands = vec![
+            words(&["/bin/launchctl", "print-disabled", &format!("gui/{uid}")]),
+            words(&["/bin/launchctl", "print", &target]),
+        ];
         if loaded {
             commands.push(words(&["/bin/launchctl", "bootout", &target]));
+        } else {
+            commands.push(words(&[
+                "/bin/launchctl",
+                "print-disabled",
+                &format!("user/{uid}"),
+            ]));
+            commands.push(words(&[
+                "/bin/launchctl",
+                "print",
+                &format!("user/{uid}/{label}"),
+            ]));
         }
         commands
     } else {
@@ -1408,6 +1460,77 @@ fn only_a_registration_quip_installed_for_the_previous_binding_is_removed() {
     assert_eq!(change.service_set_aside, None);
     assert_eq!(change.next_steps.len(), 2, "{:?}", change.next_steps);
     drop(StateGuard::acquire(&target).unwrap());
+}
+
+#[test]
+fn stale_background_job_can_be_unloaded_while_launchd_retries_only_if_it_matches() {
+    let installations = Installations::new();
+    let platform = ServicePlatform::Launchd;
+    let uid = rustix::process::geteuid().as_raw();
+    let id = "io.quip.daemon.fixture";
+    let file = service::unit_directory(platform, &installations.home)
+        .join(service::registration_name(platform, id));
+    let previous = BoundPaths {
+        state: installations.root.join("state"),
+        config: installations.root.join("config"),
+    };
+    let program = previous.config.join("service/bin/0123456789abcdef/quip");
+    let desktop = service::registration_fixture(platform, id, &program);
+    let place = "  <key>RunAtLoad</key>";
+    let background = desktop.replace(place, &format!("{}{place}", service::BACKGROUND));
+    let registration = Registration {
+        platform,
+        uid,
+        id: id.into(),
+        home: installations.home.clone(),
+        file: file.clone(),
+    };
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, desktop).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        registration.stop_command(),
+        format!("launchctl bootout gui/{uid}/{id}")
+    );
+    fs::write(&file, &background).unwrap();
+    let target = format!("user/{uid}/{id}");
+    assert_eq!(
+        registration.stop_command(),
+        format!("launchctl bootout {target}")
+    );
+    assert_eq!(
+        registration.removal_commands(),
+        format!("  launchctl bootout {target}\n  rm {}", shell_word(&file))
+    );
+    let contents = registration
+        .verify([&previous.config, &previous.config])
+        .unwrap();
+    for (path, executable) in [
+        (file.with_extension("other"), program.clone()),
+        (file.clone(), program.with_file_name("other")),
+    ] {
+        let manager = FakeManager {
+            scheduled: Some((path, executable)),
+            ..FakeManager::default()
+        };
+        let error = registration
+            .remove(&manager, &contents, &previous)
+            .unwrap_err();
+        assert!(error.to_string().contains("different registration"));
+        assert!(!error.to_string().contains("bootout"));
+        assert!(!manager.commands().iter().any(|words| words[1] == "bootout"));
+        assert_eq!(fs::read(&file).unwrap(), contents);
+    }
+    let manager = FakeManager {
+        scheduled: Some((file.clone(), program)),
+        ..FakeManager::default()
+    };
+    registration.remove(&manager, &contents, &previous).unwrap();
+    assert_eq!(
+        manager.commands().last().unwrap().as_slice(),
+        ["/bin/launchctl", "bootout", &target]
+    );
+    assert!(!file.exists());
 }
 
 #[test]

@@ -143,6 +143,9 @@ impl ServiceManager {
                 "manager process is live but daemon identity is unavailable".into(),
             ));
         }
+        // An SSH-only login cannot bootstrap a desktop registration.
+        // Explain how to convert it before recording a start or enabling it.
+        view.check_session(&manifest.current)?;
         self.check_journal_start()?;
         // Drained retries can reach this point with the candidate already
         // enabled after a failed start. A live, ready daemon returned above.

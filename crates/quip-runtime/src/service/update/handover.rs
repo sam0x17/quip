@@ -633,8 +633,7 @@ impl ServiceManager {
                     || manifest.pending.is_some()
                     || !manifest.current.enabled
                     || manifest.current.inhibited
-                    || self.render(&layout, &manifest.current.executable)?
-                        != manifest.current.contents
+                    || !Self::matches_registration(self.spec.platform, &layout, &manifest.current)?
                 {
                     return Err(mismatch());
                 }
@@ -657,7 +656,8 @@ impl ServiceManager {
                     live.identity.pid,
                 )?;
                 let executable = layout.generation_executable(digest);
-                let contents = self.render(&layout, &executable)?;
+                let contents =
+                    self.replacement_contents(&layout, &executable, &manifest.current)?;
                 let drain = Drain {
                     step: Step::Install,
                     approval,
@@ -725,8 +725,7 @@ impl ServiceManager {
             || update.restart
             || !update.before.current.enabled
             || update.before.current.inhibited
-            || self.render(&layout, &update.before.current.executable)?
-                != update.before.current.contents
+            || !Self::matches_registration(self.spec.platform, &layout, &update.before.current)?
             || !matches!(
                 (action, drain.step),
                 (DrainAction::Review, Step::Install)

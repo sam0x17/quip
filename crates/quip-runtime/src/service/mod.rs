@@ -32,6 +32,7 @@ pub(crate) use update::handover::{migration_entry, settings_reserved};
 pub use update::updated_client;
 
 use crate::RuntimePaths;
+pub(crate) use format::BACKGROUND;
 #[cfg(test)]
 pub(crate) use format::fixture as registration_fixture;
 pub(crate) use manager::remove_stale_registration;
@@ -185,7 +186,7 @@ impl ServiceManager {
     }
 
     /// Whether systemd keeps this user's service running after logout. Returns
-    /// `None` for launchd, whose agents follow the GUI login session.
+    /// `None` for launchd, which manages its own user sessions.
     pub async fn linger(&self) -> Option<Linger> {
         match self.spec.platform {
             ServicePlatform::Launchd => None,
@@ -239,7 +240,12 @@ impl ServiceManager {
             .map_err(|error| ServiceError::Busy(error.to_string()))?;
         ownership::prepare_logs(layout)?;
         let executable = ownership::stage_executable(layout, &self.spec.executable)?;
-        let contents = self.render(layout, &executable)?;
+        let contents = Self::render_for(
+            self.spec.platform,
+            layout,
+            &executable,
+            manager.background(),
+        )?;
         let current = Registration {
             executable,
             digest: ownership::hash(contents.as_bytes()),
@@ -496,14 +502,37 @@ impl ServiceManager {
         }
     }
 
-    fn render(&self, layout: &Layout, executable: &Path) -> ServiceResult<String> {
-        Self::render_for(self.spec.platform, layout, executable)
+    fn replacement_contents(
+        &self,
+        layout: &Layout,
+        executable: &Path,
+        current: &Registration,
+    ) -> ServiceResult<String> {
+        Self::render_for(self.spec.platform, layout, executable, current.background())
+    }
+
+    // A headless installation remains in the user domain after desktop
+    // login. Desktop installations keep their original registration bytes.
+    // Validate either form with a complete rendering, including on rollback.
+    fn matches_registration(
+        platform: ServicePlatform,
+        layout: &Layout,
+        registration: &Registration,
+    ) -> ServiceResult<bool> {
+        let expected = Self::render_for(
+            platform,
+            layout,
+            &registration.executable,
+            registration.background(),
+        )?;
+        Ok(expected == registration.contents)
     }
 
     fn render_for(
         platform: ServicePlatform,
         layout: &Layout,
         executable: &Path,
+        background: bool,
     ) -> ServiceResult<String> {
         let spec = format::RenderSpec {
             name: layout.name,
@@ -529,7 +558,7 @@ impl ServiceManager {
             label: layout.identity.service_id.clone(),
         };
         match platform {
-            ServicePlatform::Launchd => format::launchd(&spec),
+            ServicePlatform::Launchd => format::launchd_registration(&spec, background),
             ServicePlatform::Systemd => format::systemd(&spec),
         }
         .map_err(|error| ServiceError::Invalid(error.to_string()))
@@ -743,6 +772,12 @@ fn recovery_registration(
         ));
     }
     Ok(file)
+}
+
+impl Registration {
+    fn background(&self) -> bool {
+        self.contents.contains(BACKGROUND)
+    }
 }
 
 fn required(layout: &Layout) -> ServiceResult<Manifest> {

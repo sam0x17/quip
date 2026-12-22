@@ -4,6 +4,13 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+On macOS, a fresh installation over SSH with no graphical login uses
+launchd's per-user domain. Its agent runs only in the background session.
+Updates retain that choice even after a desktop login. Desktop installs
+keep their existing registration format. Tests cover both domains, a
+login between starts, failed launchctl operations and registration checks
+during updates.
+
 Quip's default instructions ask it to clean up its temporary Git worktrees
 as soon as they are unused. This applies to new and resumed chats without
 changing saved history or replacing a custom system prompt.

@@ -155,7 +155,20 @@ fn xml(value: &str) -> String {
     escaped
 }
 
-pub(super) fn launchd(spec: &RenderSpec) -> Result<String, FormatError> {
+// A per-user domain can exist with only an SSH login. Keep this exact
+// addition identifiable when reading desktop-only registrations on upgrade.
+pub(crate) const BACKGROUND: &str =
+    "  <key>LimitLoadToSessionType</key><string>Background</string>\n";
+
+#[cfg(test)]
+fn launchd(spec: &RenderSpec) -> Result<String, FormatError> {
+    launchd_registration(spec, false)
+}
+
+pub(super) fn launchd_registration(
+    spec: &RenderSpec,
+    background: bool,
+) -> Result<String, FormatError> {
     let values = validate(spec)?;
     let mut plist = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -181,6 +194,9 @@ pub(super) fn launchd(spec: &RenderSpec) -> Result<String, FormatError> {
         "  </dict>\n  <key>WorkingDirectory</key><string>{}</string>\n  <key>StandardOutPath</key><string>{}</string>\n  <key>StandardErrorPath</key><string>{}</string>\n",
         xml(values.working_directory), xml(values.stdout), xml(values.stderr),
     ));
+    if background {
+        plist.push_str(BACKGROUND);
+    }
     plist.push_str(
         "  <key>RunAtLoad</key><true/>\n\
            <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
@@ -427,6 +443,10 @@ mod tests {
         );
         assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        assert!(!plist.contains("LimitLoadToSessionType"));
+        let background = launchd_registration(&spec, true).unwrap();
+        assert!(background.contains(BACKGROUND));
+        assert_eq!(background.replace(BACKGROUND, ""), plist);
         assert!(plist.contains("<key>ThrottleInterval</key><integer>10</integer>"));
         assert!(plist.contains("<key>ExitTimeOut</key><integer>30</integer>"));
         assert!(plist.contains("<key>Umask</key><integer>63</integer>"));

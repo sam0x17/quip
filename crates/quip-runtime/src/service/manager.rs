@@ -1,3 +1,5 @@
+mod launchd;
+
 use super::*;
 use std::ffi::OsString;
 
@@ -8,6 +10,7 @@ enum Inspection {
 }
 
 pub(super) struct ManagerView {
+    domain: Option<String>,
     pub state: ManagerState,
     pub enabled: Option<bool>,
     pub pid: Option<u32>,
@@ -88,25 +91,23 @@ pub(crate) async fn remove_stale_registration(
     };
     match platform {
         ServicePlatform::Launchd => {
-            let target = format!("gui/{uid}/{service_id}");
-            let output = runner.run(command(&["print", &target])).await?;
-            let loaded = match output.code {
-                Some(0) => true,
-                // A failed lookup alone does not establish absence.
-                Some(113)
-                    if utf8(&output.stderr)?
-                        .contains(&format!("Could not find service \"{service_id}\"")) =>
-                {
-                    false
-                }
-                code => {
-                    return Err(ServiceError::ManagerCommand {
-                        operation: "inspect",
-                        code,
-                    });
-                }
+            let registration = registered_service(platform, file)?
+                .ok_or_else(|| ServiceError::Ownership("the registration disappeared".into()))?;
+            let job = if utf8(&registration.contents)?.contains(BACKGROUND) {
+                launchd::user(runner, uid, home, service_id).await?
+            } else {
+                launchd::select(runner, uid, home, service_id).await?
             };
-            if loaded {
+            if let Some(output) = job.output {
+                // A stale job may be retrying a launch from a path that moved.
+                // Verify its identity even when its process cannot settle.
+                let program = launchd_program(utf8(&output.stdout)?, file)?;
+                if registration.label != service_id || program != registration.program {
+                    return Err(ServiceError::Ownership(
+                        "launchd loaded a different registration".into(),
+                    ));
+                }
+                let target = format!("{}/{service_id}", job.domain);
                 checked_command(runner, command(&["bootout", &target]), "bootout").await?;
             }
             delete_registration(file)
@@ -174,54 +175,10 @@ impl ServiceManager {
         layout: &Layout,
         label: &str,
     ) -> ServiceResult<(bool, Option<CommandOutput>)> {
-        let domain = format!("gui/{}", layout.identity.uid);
-        // A failed lookup alone does not establish absence.
-        let disabled = self
-            .command(layout, vec!["print-disabled".into(), domain.clone().into()])
-            .await?;
-        if disabled.code != Some(0) {
-            return Err(ServiceError::ManagerCommand {
-                operation: "inspect disabled state",
-                code: disabled.code,
-            });
-        }
-        let disabled = utf8(&disabled.stdout)?;
-        if !disabled.contains("disabled services = {") {
-            return Err(ServiceError::Degraded(
-                "unrecognized launchd disabled-state response".into(),
-            ));
-        }
-        let prefix = format!("\"{label}\" => ");
-        let enabled = disabled
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(&prefix))
-            .map(|value| match value {
-                "enabled" => Ok(true),
-                "disabled" => Ok(false),
-                _ => Err(ServiceError::Degraded(
-                    "unrecognized launchd enablement".into(),
-                )),
-            })
-            .transpose()?
-            .unwrap_or(true);
-        let output = self
-            .command(
-                layout,
-                vec!["print".into(), format!("{domain}/{label}").into()],
-            )
-            .await?;
-        if output.code == Some(113)
-            && utf8(&output.stderr)?.contains(&format!("Could not find service \"{label}\""))
-        {
-            return Ok((enabled, None));
-        }
-        if output.code != Some(0) {
-            return Err(ServiceError::ManagerCommand {
-                operation: "inspect",
-                code: output.code,
-            });
-        }
-        Ok((enabled, Some(output)))
+        // Legacy migration owns desktop agents only.
+        let identity = &layout.identity;
+        let job = launchd::gui(self.runner.as_ref(), identity.uid, &identity.home, label).await?;
+        Ok((job.enabled, job.output))
     }
 
     pub(super) async fn inspect_manager(
@@ -231,13 +188,32 @@ impl ServiceManager {
     ) -> ServiceResult<ManagerView> {
         match self.spec.platform {
             ServicePlatform::Launchd => {
-                let (enabled, output) = self
-                    .launchd_service(layout, &layout.identity.service_id)
-                    .await?;
-                match output {
-                    Some(output) => launchd_view(utf8(&output.stdout)?, layout, manifest, enabled),
-                    None => Ok(ManagerView::unloaded_launchd(enabled)),
-                }
+                let identity = &layout.identity;
+                let job = if manifest.is_some_and(|owner| owner.current.background()) {
+                    launchd::user(
+                        self.runner.as_ref(),
+                        identity.uid,
+                        &identity.home,
+                        &identity.service_id,
+                    )
+                    .await?
+                } else {
+                    launchd::select(
+                        self.runner.as_ref(),
+                        identity.uid,
+                        &identity.home,
+                        &identity.service_id,
+                    )
+                    .await?
+                };
+                let mut view = match job.output {
+                    Some(output) => {
+                        launchd_view(utf8(&output.stdout)?, layout, manifest, job.enabled)?
+                    }
+                    None => ManagerView::unloaded_launchd(job.enabled),
+                };
+                view.domain = Some(job.domain);
+                Ok(view)
             }
             ServicePlatform::Systemd => self.systemd_inspection(layout, Inspection::Ordinary).await,
         }
@@ -324,12 +300,18 @@ impl ServiceManager {
     pub(super) async fn disable_manager(&self, layout: &Layout) -> ServiceResult<()> {
         match self.spec.platform {
             ServicePlatform::Launchd => {
-                self.checked(
-                    layout,
-                    "disable",
-                    vec!["disable".into(), target(layout).into()],
-                )
-                .await
+                // During shutdown launchd may still report a departing PID or
+                // a scheduled restart. Disable the owned registration first.
+                // The lifecycle wait then handles those transient states.
+                let domain = if required(layout)?.current.background() {
+                    "user"
+                } else {
+                    "gui"
+                };
+                let id = &layout.identity;
+                let target = format!("{domain}/{}/{}", id.uid, id.service_id);
+                self.checked(layout, "disable", vec!["disable".into(), target.into()])
+                    .await
             }
             ServicePlatform::Systemd => {
                 self.checked(
@@ -347,15 +329,14 @@ impl ServiceManager {
         layout: &Layout,
         manifest: &Manifest,
     ) -> ServiceResult<()> {
-        self.inspect_manager(layout, Some(manifest))
-            .await?
-            .check_activation(self.spec.platform, &manifest.current)?;
+        let view = self.inspect_manager(layout, Some(manifest)).await?;
+        view.check_activation(self.spec.platform, &manifest.current)?;
         match self.spec.platform {
             ServicePlatform::Launchd => {
                 self.checked(
                     layout,
                     "enable",
-                    vec!["enable".into(), target(layout).into()],
+                    vec!["enable".into(), view.target(layout).into()],
                 )
                 .await
             }
@@ -384,7 +365,7 @@ impl ServiceManager {
                     "bootstrap",
                     vec![
                         "bootstrap".into(),
-                        format!("gui/{}", layout.identity.uid).into(),
+                        view.domain().into(),
                         layout.identity.registration.clone().into_os_string(),
                     ],
                 )
@@ -394,7 +375,7 @@ impl ServiceManager {
                 self.checked(
                     layout,
                     "start",
-                    vec!["kickstart".into(), target(layout).into()],
+                    vec!["kickstart".into(), view.target(layout).into()],
                 )
                 .await
             }
@@ -415,7 +396,8 @@ impl ServiceManager {
         layout: &Layout,
         manifest: &Manifest,
     ) -> ServiceResult<()> {
-        match self.inspect_manager(layout, Some(manifest)).await?.state {
+        let view = self.inspect_manager(layout, Some(manifest)).await?;
+        match view.state {
             ManagerState::Unloaded => return Ok(()),
             ManagerState::Running | ManagerState::Restarting => {
                 return Err(ServiceError::Busy(
@@ -429,7 +411,7 @@ impl ServiceManager {
                 self.checked(
                     layout,
                     "bootout",
-                    vec!["bootout".into(), target(layout).into()],
+                    vec!["bootout".into(), view.target(layout).into()],
                 )
                 .await
             }
@@ -446,6 +428,22 @@ impl ServiceManager {
 }
 
 impl ManagerView {
+    pub(super) fn background(&self) -> bool {
+        self.domain
+            .as_deref()
+            .is_some_and(|domain| domain.starts_with("user/"))
+    }
+
+    fn domain(&self) -> &str {
+        self.domain
+            .as_deref()
+            .expect("a launchd inspection selected a domain")
+    }
+
+    fn target(&self, layout: &Layout) -> String {
+        format!("{}/{}", self.domain(), layout.identity.service_id)
+    }
+
     pub(super) fn check_policy(&self, owner: &Manifest, paused: bool) -> ServiceResult<()> {
         lifecycle::check_enabled(self, owner)?;
         if self.restart_paused != paused {
@@ -458,6 +456,7 @@ impl ManagerView {
 
     fn unloaded_launchd(enabled: bool) -> Self {
         Self {
+            domain: None,
             state: ManagerState::Unloaded,
             enabled: Some(enabled),
             pid: None,
@@ -467,11 +466,21 @@ impl ManagerView {
         }
     }
 
+    pub(super) fn check_session(&self, current: &Registration) -> ServiceResult<()> {
+        if self.state == ManagerState::Unloaded && self.background() && !current.background() {
+            return Err(ServiceError::Degraded(
+                "this service requires a desktop login. Log in at the Mac or run `quip setup` over SSH to install it in the background session".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_activation(
         &self,
         platform: ServicePlatform,
         current: &Registration,
     ) -> ServiceResult<()> {
+        self.check_session(current)?;
         if self.needs_reload {
             return Err(ServiceError::Ownership(
                 "systemd has a stale registration; reload the user manager before starting".into(),
@@ -512,19 +521,15 @@ pub(super) fn parse_launchd_view(
     parse_launchd_registration(output, registered_path, enabled, None)
 }
 
-fn parse_launchd_registration(
-    output: &str,
-    registered_path: &Path,
-    enabled: bool,
-    manifest: Option<&Manifest>,
-) -> ServiceResult<ManagerView> {
+fn launchd_field<'a>(output: &'a str, prefix: &str) -> Option<&'a str> {
     // Top-level fields use one tab; service dependencies have nested states.
-    let field = |prefix: &str| {
-        output
-            .lines()
-            .find_map(|line| line.strip_prefix('\t')?.strip_prefix(prefix))
-    };
-    let registered = field("path = ").ok_or_else(|| {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix('\t')?.strip_prefix(prefix))
+}
+
+fn launchd_program(output: &str, registered_path: &Path) -> ServiceResult<PathBuf> {
+    let registered = launchd_field(output, "path = ").ok_or_else(|| {
         ServiceError::Ownership("launchd did not identify its registered file".into())
     })?;
     if Path::new(registered) != registered_path {
@@ -532,10 +537,20 @@ fn parse_launchd_registration(
             "launchd service refers to a different registration".into(),
         ));
     }
-    let program = field("program = ")
+    launchd_field(output, "program = ")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| ServiceError::Ownership("launchd did not identify its program".into()))?;
+        .ok_or_else(|| ServiceError::Ownership("launchd did not identify its program".into()))
+}
+
+fn parse_launchd_registration(
+    output: &str,
+    registered_path: &Path,
+    enabled: bool,
+    manifest: Option<&Manifest>,
+) -> ServiceResult<ManagerView> {
+    let field = |prefix: &str| launchd_field(output, prefix);
+    let program = launchd_program(output, registered_path)?;
     // A scheduled launch is eligible for extra time only after we
     // establish which generation launchd is about to run.
     if let Some(manifest) = manifest {
@@ -593,6 +608,7 @@ fn parse_launchd_registration(
         }
     };
     Ok(ManagerView {
+        domain: None,
         state,
         enabled: Some(enabled),
         pid,
@@ -707,6 +723,7 @@ fn systemd_view(
         }
     };
     Ok(ManagerView {
+        domain: None,
         state,
         enabled,
         pid: (pid != 0).then_some(pid),
@@ -725,9 +742,6 @@ fn manager_pid(value: &str, manager: &str) -> ServiceResult<u32> {
 pub(super) fn utf8(bytes: &[u8]) -> ServiceResult<&str> {
     std::str::from_utf8(bytes)
         .map_err(|_| ServiceError::Degraded("service manager returned non-UTF-8 output".into()))
-}
-fn target(layout: &Layout) -> String {
-    format!("gui/{}/{}", layout.identity.uid, layout.identity.service_id)
 }
 fn unit(layout: &Layout) -> String {
     format!("{}.service", layout.identity.service_id)
@@ -766,6 +780,189 @@ mod tests {
             enabled: false,
             inhibited: true,
         }
+    }
+
+    #[derive(Default)]
+    struct Launchctl {
+        gui_error: Option<i32>,
+        loaded: Option<&'static str>,
+        fail_action: bool,
+        actions: std::sync::Mutex<Vec<Vec<OsString>>>,
+    }
+
+    impl CommandRunner for Launchctl {
+        fn run(&self, command: ManagerCommand) -> CommandFuture<'_> {
+            Box::pin(async move {
+                let args = command.arguments;
+                let mut reply = CommandOutput {
+                    code: Some(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                };
+                let target = args[1].to_str().unwrap();
+                let label = layout(ServicePlatform::Launchd).identity.service_id;
+                match args[0].to_str().unwrap() {
+                    "print-disabled" if target == "gui/501" && self.gui_error.is_some() => {
+                        reply.code = self.gui_error;
+                        reply.stderr = b"Domain does not support specified action".to_vec();
+                    }
+                    "print-disabled" => {
+                        let state = if target == "user/501" {
+                            "disabled"
+                        } else {
+                            "enabled"
+                        };
+                        reply.stdout =
+                            format!("disabled services = {{\n\t\"{label}\" => {state}\n}}\n")
+                                .into_bytes();
+                    }
+                    "print"
+                        if self
+                            .loaded
+                            .is_some_and(|domain| target == format!("{domain}/{label}")) =>
+                    {
+                        reply.stdout = format!(
+                            "\tpath = {}\n\tstate = not running\n\tprogram = /opt/current/quip\n",
+                            layout(ServicePlatform::Launchd)
+                                .identity
+                                .registration
+                                .display()
+                        )
+                        .into_bytes();
+                    }
+                    "print" => {
+                        reply.code = Some(113);
+                        reply.stderr = format!("Could not find service \"{label}\"\n").into_bytes();
+                    }
+                    _ => {
+                        self.actions.lock().unwrap().push(args);
+                        if self.fail_action {
+                            reply.code = Some(125);
+                        }
+                    }
+                }
+                Ok(reply)
+            })
+        }
+    }
+
+    fn service(runner: Arc<Launchctl>, layout: &Layout) -> (ServiceManager, Manifest) {
+        let manager = ServiceManager {
+            spec: ServiceSpec {
+                platform: ServicePlatform::Launchd,
+                executable: "/opt/current/quip".into(),
+                home: layout.identity.home.clone(),
+                paths: RuntimePaths::new(&layout.identity.state, &layout.identity.config).unwrap(),
+                uid: 501,
+            },
+            runner,
+            lifecycle: None,
+        };
+        let owner = Manifest {
+            application: layout.name.as_str().into(),
+            version: 1,
+            drained_generation: None,
+            identity: layout.identity.clone(),
+            generation: 1,
+            current: registration("/opt/current/quip"),
+            previous: None,
+            pending: None,
+            shutdown_ticket: None,
+            operation_before: None,
+        };
+        (manager, owner)
+    }
+
+    #[tokio::test]
+    async fn launchd_starts_in_the_user_domain_without_a_desktop() {
+        let layout = layout(ServicePlatform::Launchd);
+        for (gui_error, domain) in [(Some(125), "user/501"), (None, "gui/501")] {
+            let runner = Arc::new(Launchctl {
+                gui_error,
+                ..Default::default()
+            });
+            let (manager, mut owner) = service(runner.clone(), &layout);
+            if gui_error.is_some() {
+                // Desktop-only service from an earlier graphical login.
+                let error = manager.enable_manager(&layout, &owner).await.unwrap_err();
+                assert!(error.to_string().contains("quip setup"));
+                assert!(runner.actions.lock().unwrap().is_empty());
+                owner.current.contents = BACKGROUND.into();
+            }
+            manager.activate_manager(&layout, &owner).await.unwrap();
+            let commands = runner.actions.lock().unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0][0], "bootstrap");
+            assert_eq!(commands[0][1], domain);
+            assert_eq!(commands[0][2], layout.identity.registration.as_os_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn launchd_reloads_an_unloaded_background_agent_in_the_same_domain() {
+        let layout = layout(ServicePlatform::Launchd);
+        let runner = Arc::new(Launchctl::default());
+        let (manager, mut owner) = service(runner.clone(), &layout);
+        owner.current.contents = BACKGROUND.into();
+        manager.activate_manager(&layout, &owner).await.unwrap();
+        let commands = runner.actions.lock().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0][0], "bootstrap");
+        assert_eq!(commands[0][1], "user/501");
+    }
+
+    #[tokio::test]
+    async fn launchd_keeps_the_user_job_after_a_desktop_login() {
+        let layout = layout(ServicePlatform::Launchd);
+        let runner = Arc::new(Launchctl {
+            loaded: Some("user/501"),
+            ..Default::default()
+        });
+        let (manager, owner) = service(runner.clone(), &layout);
+        let view = manager
+            .inspect_manager(&layout, Some(&owner))
+            .await
+            .unwrap();
+        assert_eq!(view.enabled, Some(false));
+        assert_eq!(view.state, ManagerState::Stopped);
+        manager.enable_manager(&layout, &owner).await.unwrap();
+        manager.activate_manager(&layout, &owner).await.unwrap();
+        manager.unload_manager(&layout, &owner).await.unwrap();
+        let commands = runner.actions.lock().unwrap();
+        assert_eq!(commands.len(), 3);
+        for (args, action) in commands.iter().zip(["enable", "kickstart", "bootout"]) {
+            assert_eq!(args[0], action);
+            assert_eq!(
+                args[1],
+                OsString::from(format!("user/501/{}", layout.identity.service_id))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launchd_does_not_switch_domains_after_an_error_or_mutation() {
+        let layout = layout(ServicePlatform::Launchd);
+        for (gui_error, actions) in [(Some(5), 0), (None, 1)] {
+            let runner = Arc::new(Launchctl {
+                gui_error,
+                fail_action: true,
+                ..Default::default()
+            });
+            let (manager, owner) = service(runner.clone(), &layout);
+            assert!(manager.activate_manager(&layout, &owner).await.is_err());
+            assert_eq!(runner.actions.lock().unwrap().len(), actions);
+        }
+        let runner = Arc::new(Launchctl {
+            loaded: Some("user/501"),
+            ..Default::default()
+        });
+        let (manager, mut owner) = service(runner.clone(), &layout);
+        owner.current = registration("/foreign/program");
+        assert!(matches!(
+            manager.activate_manager(&layout, &owner).await,
+            Err(ServiceError::Ownership(_))
+        ));
+        assert!(runner.actions.lock().unwrap().is_empty());
     }
 
     #[test]

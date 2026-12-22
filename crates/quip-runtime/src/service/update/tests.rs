@@ -109,7 +109,10 @@ impl Fixture {
             .manager
             .stage_update(&ownership::hash(CANDIDATE))
             .unwrap();
-        let contents = self.manager.render(layout, &executable).unwrap();
+        let contents = self
+            .manager
+            .replacement_contents(layout, &executable, &self.manifest().current)
+            .unwrap();
         PendingUpdate {
             version: 1,
             before: self.manifest(),
@@ -575,6 +578,54 @@ impl LifecycleControl for FakeDaemon {
                 .clone()
                 .filter(|operation| operation.ticket == *ticket))
         })
+    }
+}
+
+#[tokio::test]
+async fn updates_preserve_the_installed_launchd_session_type() {
+    for background in [false, true] {
+        let f = Fixture::new(false).await;
+        let layout = &f.daemon.layout;
+        let mut old = f.manifest();
+        let registration = &mut old.current;
+        assert!(!registration.background());
+        if background {
+            registration.contents = ServiceManager::render_for(
+                ServicePlatform::Launchd,
+                layout,
+                &registration.executable,
+                true,
+            )
+            .unwrap();
+            registration.digest = ownership::hash(registration.contents.as_bytes());
+            ownership::activate_file(layout, registration, false).unwrap();
+            ownership::save(layout, &old).unwrap();
+        }
+        let mut terminal = f.manager.spec.clone();
+        terminal.executable = terminal.registered_launcher().unwrap().unwrap();
+        assert!(terminal.registered_client().unwrap());
+
+        let mut pending = f.pending_update();
+        pending.restart = false;
+        pending.validate(&f.manager, layout).unwrap();
+        pending.candidate.contents = ServiceManager::render_for(
+            ServicePlatform::Launchd,
+            layout,
+            &pending.candidate.executable,
+            !background,
+        )
+        .unwrap();
+        pending.candidate.digest = ownership::hash(pending.candidate.contents.as_bytes());
+        assert!(pending.validate(&f.manager, layout).is_err());
+
+        f.manager.update().await.unwrap();
+        let new = f.manifest();
+        assert_eq!(new.current.background(), background);
+        assert_eq!(new.previous.unwrap().contents, old.current.contents);
+        assert_eq!(
+            updated_client_for(&terminal).unwrap(),
+            Some(new.current.executable)
+        );
     }
 }
 

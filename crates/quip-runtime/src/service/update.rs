@@ -58,7 +58,8 @@ impl PendingUpdate {
             || self.candidate.enabled != matches!(self.phase, Phase::Drain(_))
             || !self.candidate.inhibited
             || *executable != layout.generation_executable(digest)
-            || self.candidate.contents != manager.render(layout, executable)?
+            || self.candidate.contents
+                != manager.replacement_contents(layout, executable, &self.before.current)?
             || self.candidate.digest != ownership::hash(self.candidate.contents.as_bytes())
             || same_registration(&self.before.current, &self.candidate)
         {
@@ -174,8 +175,7 @@ impl ServiceSpec {
             return Ok(false);
         };
         Ok(owner.current.executable == self.executable
-            && owner.current.contents
-                == ServiceManager::render_for(self.platform, &layout, &self.executable)?)
+            && ServiceManager::matches_registration(self.platform, &layout, &owner.current)?)
     }
 
     /// Bind a regular launcher to the current service generation before
@@ -193,7 +193,7 @@ impl ServiceSpec {
         let Some(digest) = staged_digest(&layout, current) else {
             return Ok(None);
         };
-        if owner.current.contents != ServiceManager::render_for(self.platform, &layout, current)? {
+        if !ServiceManager::matches_registration(self.platform, &layout, &owner.current)? {
             return Ok(None);
         }
         ownership::verify_launcher(&self.executable, digest)?;
@@ -225,9 +225,8 @@ fn replacement(spec: &ServiceSpec) -> ServiceResult<Option<PathBuf>> {
         || target == running
         || target == &previous.executable
         || !previous.installed
-        || owner.current.contents != ServiceManager::render_for(spec.platform, &layout, target)?
-        || previous.contents
-            != ServiceManager::render_for(spec.platform, &layout, &previous.executable)?
+        || !ServiceManager::matches_registration(spec.platform, &layout, &owner.current)?
+        || !ServiceManager::matches_registration(spec.platform, &layout, previous)?
     {
         return Ok(None);
     }
@@ -385,7 +384,7 @@ impl ServiceManager {
                 ));
             }
             let executable = self.stage_candidate(&layout)?;
-            let contents = self.render(&layout, &executable)?;
+            let contents = self.replacement_contents(&layout, &executable, &manifest.current)?;
             if contents == manifest.current.contents {
                 return Ok(status);
             }

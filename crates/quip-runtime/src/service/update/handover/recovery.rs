@@ -266,10 +266,11 @@ impl Archive {
             _ => return Err(mismatch()),
         };
         let executable = layout.generation_executable(&self.sha256);
-        let contents = manager.render(layout, &executable)?;
+        let before = self.before()?;
+        let contents = manager.replacement_contents(layout, &executable, &before.current)?;
         let update = PendingUpdate {
             version: 1,
-            before: self.before()?,
+            before,
             candidate: Registration {
                 executable,
                 digest: ownership::hash(contents.as_bytes()),
@@ -390,7 +391,7 @@ impl ServiceManager {
             || archive.receipt.as_ref() != receipt
             || !old.before.current.enabled
             || old.before.current.inhibited
-            || self.render(layout, &old.before.current.executable)? != old.before.current.contents
+            || !Self::matches_registration(self.spec.platform, layout, &old.before.current)?
         {
             return Err(mismatch());
         }

@@ -96,7 +96,13 @@ impl Fixture {
     fn pending_install(&self, previous: Option<Registration>) -> Manifest {
         let executable =
             ownership::stage_executable(&self.layout, &self.manager.spec.executable).unwrap();
-        let contents = self.manager.render(&self.layout, &executable).unwrap();
+        let contents = ServiceManager::render_for(
+            self.manager.spec.platform,
+            &self.layout,
+            &executable,
+            false,
+        )
+        .unwrap();
         let manifest = Manifest {
             application: self.layout.name.as_str().into(),
             version: 1,
@@ -128,6 +134,30 @@ fn scheduled(fixture: &Fixture, code: &str) -> String {
         fixture.layout.identity.registration.display(),
         owner.current.executable.display()
     )
+}
+
+#[tokio::test]
+async fn launchd_can_disable_before_the_process_state_settles() {
+    let fixture = Fixture::new();
+    fixture.manager.install().await.unwrap();
+    fixture.runner.mutations.lock().unwrap().clear();
+    fixture
+        .runner
+        .scheduled
+        .lock()
+        .unwrap()
+        .push(scheduled(&fixture, "1"));
+    fixture
+        .manager
+        .disable_manager(&fixture.layout)
+        .await
+        .unwrap();
+    assert_eq!(*fixture.runner.mutations.lock().unwrap(), ["disable"]);
+    assert_eq!(fixture.runner.scheduled.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.manager.status().await.unwrap().manager_state,
+        ManagerState::Unloaded
+    );
 }
 
 #[tokio::test]
