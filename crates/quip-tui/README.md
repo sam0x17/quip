@@ -67,7 +67,8 @@ open question. `/agents inbox` shows unread mail newest first with each
 message's state, `/agents activity` shows all mail on the chat's edges, and
 `/agents sent <agent>` shows outgoing mail. Agent mail lines, such as open
 questions, held mail and what you sent, appear below the queued messages and
-their Alt+Up hint. The resume picker groups agents with their parents, searches
+their Alt+Up hint. The launch picker lists only top-level chats, including
+over SSH. Inside a chat, `/resume` groups agents with their parents, searches
 their objectives, including waiting agents with no current turn, and shows held
 mail, open questions, deferred wakes and turns started by agent mail.
 

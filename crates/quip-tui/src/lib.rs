@@ -268,6 +268,9 @@ pub struct ClientOptions {
     pub login: Option<SshLogin>,
     pub gpus: Option<Arc<settings::GpuOpen>>,
     pub updated_client: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
+    /// Short, locally generated update notices from the SSH connection.
+    /// The terminal never needs to read the remote service's files.
+    pub update_status: Option<tokio::sync::watch::Receiver<Option<String>>>,
     /// This client was launched from this daemon's registered generation.
     pub registered_client: bool,
     pub drafts: Option<Drafts>,

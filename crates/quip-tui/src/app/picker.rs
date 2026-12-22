@@ -98,6 +98,16 @@ impl<'a> PickerRows<'a> {
 }
 
 impl App {
+    // Before attaching, pick a chat. Once inside it, /resume can also
+    // navigate its agent threads. Keep child cards for parent activity.
+    pub(super) fn picker_sort_mode(&self) -> PickerSort {
+        if self.session.is_none() && self.picker_sort == PickerSort::Threaded {
+            PickerSort::Fuzzy
+        } else {
+            self.picker_sort
+        }
+    }
+
     /// An activity update can reorder rows. Keep the chat under the
     /// cursor, the search, and the user's expansion choices.
     pub(super) fn refresh_picker_cards(&mut self, cards: Vec<SessionCardEntry>) -> bool {
@@ -189,6 +199,9 @@ impl App {
             }
             Some(AppSessionToggleSort) => {
                 self.picker_sort = self.picker_sort.next();
+                if self.session.is_none() && self.picker_sort == PickerSort::Threaded {
+                    self.picker_sort = PickerSort::Recent;
+                }
                 self.selected = 0;
             }
             Some(AppSessionToggleNamedFilter) => {
@@ -214,7 +227,7 @@ impl App {
                     self.send(actions, Action::Attach(row.session.id));
                 }
             }
-            _ if self.picker_sort == PickerSort::Threaded
+            _ if self.picker_sort_mode() == PickerSort::Threaded
                 && self.editor.is_empty()
                 && key.modifiers == KeyModifiers::NONE
                 && matches!(key.code, KeyCode::Left | KeyCode::Right) =>
@@ -292,6 +305,7 @@ impl App {
         let mut rows: Vec<_> = self
             .rows
             .iter()
+            .filter(|row| self.session.is_some() || row.session.parent_id.is_none())
             .filter(|row| !self.picker_named || !row.session.name.trim().is_empty())
             .filter_map(|row| {
                 let local = || in_scope(row, &self.launch_cwd, &scoped_roots);
@@ -329,7 +343,7 @@ impl App {
             items: Vec::with_capacity(rows.len()),
             ..Default::default()
         };
-        if self.picker_sort != PickerSort::Threaded || !query.trim().is_empty() {
+        if self.picker_sort_mode() != PickerSort::Threaded || !query.trim().is_empty() {
             for (row, _, section) in rows {
                 flat.push(row, section);
             }
@@ -571,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_has_one_heading_and_a_closed_child_cannot_promote_it() {
+    fn standalone_resume_lists_only_roots_and_keeps_live_agent_activity_on_the_parent() {
         let owner = named("Parent", "/away");
         let root = owner.session.id;
         let mut closed = row(SessionId::new(), Some(root), "/worktree");
@@ -589,7 +603,11 @@ mod tests {
         let mut live = row(SessionId::new(), Some(root), "/worktree");
         live.session.name = "Live assignment".into();
         live.coordination.agent = Some(agent(AgentState::Running));
-        let mut rows = vec![owner, closed, live];
+        let mut nested = row(SessionId::new(), Some(child), "/worktree");
+        nested.session.root_id = root;
+        nested.session.name = "Nested assignment".into();
+        nested.coordination.agent = Some(agent(AgentState::Complete));
+        let mut rows = vec![owner, closed, live, nested];
         PickerRow::refresh_cards(&mut rows, HashMap::new());
         let mut app = App {
             launch_cwd: "/home".into(),
@@ -597,19 +615,29 @@ mod tests {
         };
         app.update(super::super::Update::Picker(rows));
         let listing = app.picker_rows();
-        assert_eq!(listing.items.len(), 3);
+        assert_eq!(listing.items.len(), 1);
         assert_eq!(listing.items[0].session.id, root);
         assert_eq!(listing.sections, [(0, Section::Active)]);
-        app.editor.set_text("Old assignment").unwrap();
-        let listing = app.picker_rows();
-        assert_eq!(listing.items.len(), 1);
-        assert_eq!(listing.items[0].session.id, child);
-        assert_eq!(listing.sections, [(0, Section::Remaining)]);
-        app.editor.clear();
+        let screen = drawn_screen(&mut app, 120, 24);
+        assert!(screen.contains("Parent"), "{screen}");
+        assert!(!screen.contains("assignment"), "{screen}");
+        assert!(!screen.contains("collapse/expand"), "{screen}");
+        for sort in [PickerSort::Threaded, PickerSort::Recent, PickerSort::Fuzzy] {
+            app.picker_sort = sort;
+            app.editor.set_text("assignment").unwrap();
+            assert!(app.filtered_rows().is_empty());
+            app.editor.clear();
+            assert_eq!(app.filtered_rows().len(), 1);
+        }
         app.launch_cwd = "/worktree".into();
         let listing = app.picker_rows();
-        assert_eq!(listing.items.len(), 3);
+        assert_eq!(listing.items.len(), 1);
         assert_eq!(listing.sections, [(0, Section::Current)]);
+        let (actions, mut commands) = mpsc::channel(1);
+        for code in [KeyCode::Tab, KeyCode::Right, KeyCode::Down, KeyCode::Enter] {
+            app.picker_key(KeyEvent::new(code, KeyModifiers::NONE), &actions);
+        }
+        assert!(matches!(commands.try_recv(), Ok(Action::Attach(id)) if id == root));
     }
 
     #[test]
@@ -769,7 +797,11 @@ mod tests {
         };
         working.coordination.agent = Some(info.clone());
         working.message_count = 1;
-        let mut app = App::default();
+        let mut app = App {
+            session: Some(owner.session.clone()),
+            launch_cwd: "/project".into(),
+            ..Default::default()
+        };
         app.update(super::super::Update::Picker(vec![
             owner, working, other_row,
         ]));
@@ -856,7 +888,11 @@ mod tests {
             });
             super::super::Update::Picker(vec![parent, child])
         };
-        let mut app = App::default();
+        let mut app = App {
+            session: Some(row(parent_id, None, "/project").session),
+            launch_cwd: "/project".into(),
+            ..Default::default()
+        };
         let (actions, mut commands) = mpsc::channel(1);
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for state in [

@@ -25,6 +25,7 @@ const SERVICE_POLL: Duration = Duration::from_secs(2);
 /// running in this chat, which can change between service polls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceNotice {
+    Connection(String),
     Building,
     Queued(Option<String>),
     Installing(Option<String>),

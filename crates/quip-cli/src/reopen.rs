@@ -23,12 +23,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Transfer<D = Drafts> {
+struct Transfer<D = Option<Drafts>> {
     state: PathBuf,
     config: PathBuf,
     launch: LaunchResources,
     remote: Option<connect_cli::Options>,
-    fullscreen: bool,
+    fullscreen: Option<bool>,
     // Early v1 transfers predate the flag. Keep ordinary handoffs
     // readable by a predecessor during recovery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -161,6 +161,37 @@ pub(super) fn replace(
     if let Some(options) = &mut remote {
         options.resume(drafts.session());
     }
+    handoff(paths, remote, Some(terminal), offline, Some(drafts))
+}
+
+/// A verified upgrade can precede the first remote selection. In that
+/// case the unopened target belongs to the new client. Once the editor
+/// exists, only its exact session ID or picker may ever cross this boundary.
+pub(super) fn connect(
+    paths: &RuntimePaths,
+    options: connect_cli::Options,
+    terminal: Option<TerminalMode>,
+    drafts: Option<&Drafts>,
+) -> Result<()> {
+    if let Some(drafts) = drafts {
+        return replace(
+            paths,
+            Some(options),
+            terminal.unwrap_or_default(),
+            false,
+            drafts,
+        );
+    }
+    handoff(paths, Some(options), terminal, false, None)
+}
+
+fn handoff(
+    paths: &RuntimePaths,
+    remote: Option<connect_cli::Options>,
+    terminal: Option<TerminalMode>,
+    offline: bool,
+    drafts: Option<&Drafts>,
+) -> Result<()> {
     let transfer = Transfer {
         state: paths.state.clone(),
         config: paths.config.clone(),
@@ -170,7 +201,7 @@ pub(super) fn replace(
             (*paths.launch).clone()
         },
         remote,
-        fullscreen: terminal == TerminalMode::Fullscreen,
+        fullscreen: terminal.map(|mode| mode == TerminalMode::Fullscreen),
         offline,
         drafts,
     };
@@ -183,7 +214,11 @@ pub(super) fn replace(
         serde_json::to_writer(&mut writer, &transfer)?;
         writer.flush()?;
     }
-    eprintln!("Quip updated. Reopening this chat…");
+    if drafts.is_none() {
+        eprintln!("Local Quip updated. Connecting with the verified client…");
+    } else {
+        eprintln!("Quip updated. Reopening this chat…");
+    }
     // The SSH tunnel and terminal have been released, and a large paste
     // could have taken time to encode. Never exec the earlier path on
     // trust. A later activation may now be pending or complete.
@@ -198,7 +233,15 @@ pub(super) fn replace(
                 .exec();
             // A failed exec may already have replaced descriptor zero.
             rustix::stdio::dup2_stdin(&tty)?;
+            if drafts.is_none() {
+                return Err(error.into());
+            }
             eprintln!("Could not start the installed Quip client ({error}).");
+        }
+        if drafts.is_none() {
+            return Err(
+                "The updated Quip client is no longer available. Try connecting again.".into(),
+            );
         }
         if !waiting {
             eprintln!(
@@ -257,18 +300,22 @@ pub(super) fn resume() -> Result<()> {
         transfer.launch,
         transfer.remote.is_some(),
     )?;
-    let mode = if transfer.fullscreen {
-        TerminalMode::Fullscreen
-    } else {
-        TerminalMode::Regular
-    };
+    let mode = transfer.fullscreen.map(|fullscreen| {
+        if fullscreen {
+            TerminalMode::Fullscreen
+        } else {
+            TerminalMode::Regular
+        }
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let outcome = runtime.block_on(async {
         if let Some(remote) = transfer.remote {
-            return connect_cli::run(&paths, remote, Some(mode), Some(transfer.drafts)).await;
+            return connect_cli::run(&paths, remote, mode, transfer.drafts).await;
         }
+        let drafts = transfer.drafts.ok_or("missing local terminal draft")?;
+        let mode = mode.ok_or("missing local terminal mode")?;
         // A local re-exec bypasses the regular launch path. Restore its
         // update timer without replaying any launch prompt.
         let _updates = (!transfer.offline).then(|| crate::update_cli::automatic::watch(&paths));
@@ -287,11 +334,11 @@ pub(super) fn resume() -> Result<()> {
                 return Ok(());
             }
             if replacement(&paths).is_some() {
-                return replace(&paths, None, mode, transfer.offline, &transfer.drafts);
+                return replace(&paths, None, mode, transfer.offline, &drafts);
             }
         }
-        let launch = transfer.drafts.launch().into();
-        let mut client = options(&paths, Some(transfer.drafts));
+        let launch = drafts.launch().into();
+        let mut client = options(&paths, Some(drafts));
         client.source = Some(Arc::new(settings_tui::SettingsSource));
         let outcome = client.open(paths.clone(), launch, Some(mode)).await;
         finish(&paths, None, transfer.offline, outcome)
@@ -401,6 +448,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unopened_connection_preserves_the_typed_target_and_default_screen_mode() {
+        let remote = serde_json::json!({
+            "host": "sam@server",
+            "target": ["~/work/test space", "new project"],
+            "dir": null,
+            "chat": null,
+            "new": true,
+            "port": 2222,
+            "identity": "/private/local-key"
+        });
+        let transfer: Transfer = Transfer {
+            state: "/state".into(),
+            config: "/config".into(),
+            launch: LaunchResources::default(),
+            remote: Some(serde_json::from_value(remote.clone()).unwrap()),
+            fullscreen: None,
+            offline: false,
+            drafts: None,
+        };
+        let bytes = serde_json::to_vec(&transfer).unwrap();
+        let restored: Transfer = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(restored.remote).unwrap(), remote);
+        assert_eq!(restored.fullscreen, None);
+        assert!(restored.drafts.is_none());
+    }
+
+    #[test]
     fn offline_survives_reopening_and_earlier_v1_transfers_stay_readable() {
         for offline in [false, true] {
             let transfer = Transfer {
@@ -408,7 +482,7 @@ mod tests {
                 config: "/config".into(),
                 launch: LaunchResources::default(),
                 remote: None,
-                fullscreen: false,
+                fullscreen: Some(false),
                 offline,
                 drafts: (),
             };

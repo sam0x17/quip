@@ -507,7 +507,7 @@ async fn release_writer(fixture: &Fixture) {
 }
 
 #[tokio::test]
-async fn an_escaped_pipe_holder_stays_unknown_after_timeout_or_shell_exit() {
+async fn an_open_pipe_after_a_verified_model_timeout_is_a_failure_the_model_can_inspect() {
     for timeout in [true, false] {
         let fixture = Fixture::new();
         let args = if timeout {
@@ -524,9 +524,15 @@ async fn an_escaped_pipe_holder_stays_unknown_after_timeout_or_shell_exit() {
         assert_eq!(result.structured_content["timed_out"], timeout);
         assert_eq!(result.structured_content["cleanup_failed"], false);
         assert_eq!(result.structured_content["output_complete"], false);
-        assert_eq!(result.structured_content["outcome_unknown"], true);
+        assert_eq!(result.structured_content["outcome_unknown"], !timeout);
         assert!(text(&result).contains("observed"));
-        assert!(text(&result).contains("outside the stopped group"));
+        if timeout {
+            assert_eq!(result.structured_content["output_pipe_open"], true);
+            assert!(text(&result).contains("Remote work may still be running"));
+            assert!(text(&result).contains("read-only status check"));
+        } else {
+            assert!(text(&result).contains("outside the stopped group"));
+        }
     }
 }
 

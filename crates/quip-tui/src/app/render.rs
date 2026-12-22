@@ -1801,7 +1801,7 @@ impl App {
             ),
             Span::raw("  "),
             Span::styled("Sort: ", role("muted")),
-            Span::styled(self.picker_sort.label(), role("accent")),
+            Span::styled(self.picker_sort_mode().label(), role("accent")),
         ]);
         let path = if self.picker_paths { "on" } else { "off" };
         let mut key_spans = Vec::new();
@@ -1822,7 +1822,7 @@ impl App {
             key_spans.push(Span::styled(key.to_owned(), role("dim")));
             key_spans.push(Span::styled(format!(" {title}"), role("muted")));
         }
-        let threaded = self.picker_sort == super::PickerSort::Threaded
+        let threaded = self.picker_sort_mode() == super::PickerSort::Threaded
             && self.picker_rename.is_none()
             && self.editor.is_empty();
         if threaded && rows.iter().any(|row| row.coordination.child_count > 0) {
@@ -2582,6 +2582,7 @@ fn footer_stats(
 impl ServiceNotice {
     fn label(&self, running_jobs: bool, width: usize) -> String {
         match self {
+            Self::Connection(label) => truncate(&safe_text(label).replace('\n', " "), width, "…"),
             Self::Building => "building update".into(),
             Self::Installing(Some(revision)) => format!("installing update {revision}"),
             Self::Installing(None) => "installing an update".into(),
@@ -2601,6 +2602,26 @@ impl ServiceNotice {
                 format!("update {state}")
             }
         }
+    }
+}
+
+#[test]
+fn ssh_update_progress_keeps_the_host_visible_without_moving_the_context_meter() {
+    let mut app = super::tests::attached();
+    app.git_branch = Some("long-branch".repeat(12));
+    for width in [32, 80] {
+        let before = app.footer_with_jobs(width, true);
+        for label in ["local update ready", "remote update building"] {
+            app.update(crate::network::Update::ServiceNotice(Some(
+                ServiceNotice::Connection(label.into()),
+            )));
+            let [location, meter] = app.footer_with_jobs(width, true);
+            assert!(location.to_string().ends_with(label), "{location}");
+            assert!(location.width() <= usize::from(width));
+            assert_eq!(meter, before[1]);
+        }
+        app.update(crate::network::Update::ServiceNotice(None));
+        assert_eq!(app.footer_with_jobs(width, true), before);
     }
 }
 

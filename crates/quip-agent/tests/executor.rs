@@ -1851,6 +1851,78 @@ async fn a_shell_exit_survives_a_persistent_blob_outage_without_replay() {
 }
 
 #[tokio::test]
+async fn a_model_timeout_with_a_held_pipe_returns_to_the_model_without_replaying() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "slow",
+            "bash",
+            json!({"command":"inspect remote status", "timeout":1}),
+        ),
+        tool_reply(
+            "diagnose",
+            "bash",
+            json!({"command":"check a separate status endpoint"}),
+        ),
+        answer("The first check timed out. The second check succeeded."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let helper = fixture.root.path().join("test-exec-helper");
+    // Emulate a helper that outlives the SSH process. Bound the separate
+    // session even if a failing assertion prevents its normal release.
+    write_executable(
+        &helper,
+        r#"#!/bin/sh
+/bin/cat >/dev/null
+printf x >> calls
+if [ -e started ]; then
+    touch release
+    echo healthy
+    exit 0
+fi
+perl -MPOSIX -e '
+    my $sid = POSIX::setsid(); defined($sid) && $sid == $$ or die;
+    open(my $f, ">", "started") or die; close($f);
+    for (1..500) { last if -e "release"; select(undef, undef, undef, 0.02); }
+    open(my $done, ">", "released") or die;
+' &
+sleep 30
+"#,
+    );
+    fixture.executor.tool_context.exec_helper = helper;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(14),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await;
+    std::fs::write(fixture.root.path().join("release"), b"go").unwrap();
+    assert!(matches!(outcome.unwrap().unwrap(), TurnOutcome::Completed));
+    wait_for_file(&fixture.root.path().join("released")).await;
+    assert_eq!(
+        std::fs::read(fixture.root.path().join("calls")).unwrap(),
+        b"xx"
+    );
+    let calls = fixture.tools();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|t| t.state == ToolState::Settled));
+    let failure = calls
+        .iter()
+        .find_map(|t| t.outcome.as_ref().filter(|r| r.is_error))
+        .unwrap();
+    assert_eq!(failure.structured_content["timed_out"], true);
+    assert_eq!(failure.structured_content["output_complete"], false);
+    assert_eq!(failure.structured_content["outcome_unknown"], false);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let diagnostic = requests[1]["messages"].to_string();
+    assert!(diagnostic.contains("read-only status check"));
+    assert!(diagnostic.contains("Remote work may still be running"));
+    assert!(requests[2]["messages"].to_string().contains("healthy"));
+}
+
+#[tokio::test]
 async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count() {
     let server = FakeServer::start(vec![
         tool_reply("shell-1", "bash", json!({"command":"run the checks"})),

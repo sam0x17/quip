@@ -52,6 +52,44 @@ struct CleanupReport {
     inspection_failed: bool,
 }
 
+/// Keep the last failed check for diagnosis, without recording process
+/// names, paths or error messages from outside the tool.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CleanupFailure {
+    LeaderStatus,
+    ProcessEntryUnavailable,
+    InspectionPermissionDenied,
+    InspectionFailed,
+    SignalFailed,
+    QuiescenceTimeout,
+}
+
+impl CleanupFailure {
+    fn note(&self) -> String {
+        let detail = match self {
+            Self::LeaderStatus => "The shell's exit status was unavailable.",
+            Self::ProcessEntryUnavailable => "A process entry was unavailable during inspection.",
+            Self::InspectionPermissionDenied => "The OS denied process inspection.",
+            Self::InspectionFailed => "Process inspection was incomplete.",
+            Self::SignalFailed => "The stop signal failed.",
+            Self::QuiescenceTimeout => "The process group did not settle in time.",
+        };
+        format!("{detail} {CLEANUP_FAILED}")
+    }
+
+    fn inspection(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::ProcessEntryUnavailable,
+            io::ErrorKind::PermissionDenied => Self::InspectionPermissionDenied,
+            _ if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {
+                Self::ProcessEntryUnavailable
+            }
+            _ => Self::InspectionFailed,
+        }
+    }
+}
+
 impl CleanupReport {
     /// A report is returned only after two matching snapshots show no
     /// runnable group members. A signal during inspection can still have
@@ -180,7 +218,7 @@ impl OwnedProcess {
 
     /// Darwin signals a snapshot of group members. Forks during that traversal
     /// can miss one signal, so rescan/re-signal before releasing our PID reservation.
-    fn kill_group(&mut self, force: bool) -> io::Result<CleanupReport> {
+    fn kill_group(&mut self, force: bool) -> Result<CleanupReport, CleanupFailure> {
         // waitid below inspects the command itself, including its zombie state.
         // Darwin cannot return BSDInfo for an exited, unreaped command.
         let command = self.pid;
@@ -196,7 +234,7 @@ impl OwnedProcess {
         force: bool,
         mut inspect: impl FnMut(Pid) -> io::Result<Vec<GroupMember>>,
         mut now: impl FnMut() -> std::time::Instant,
-    ) -> io::Result<CleanupReport> {
+    ) -> Result<CleanupReport, CleanupFailure> {
         if self.reaped {
             return Ok(CleanupReport::default());
         }
@@ -208,7 +246,7 @@ impl OwnedProcess {
         loop {
             // ECHILD disarms before any further signal. The runtime must own
             // child reaping exclusively during the syscall gap that remains.
-            let leader_exited = self.exited()?;
+            let leader_exited = self.exited().map_err(|_| CleanupFailure::LeaderStatus)?;
             let mut should_signal = true;
             let inspection_error = match inspect(self.group()) {
                 Ok(snapshot) => {
@@ -257,12 +295,13 @@ impl OwnedProcess {
                 None
             };
             if deadline_reached {
-                return Err(inspection_error.or(signal_error).unwrap_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "process group did not become quiescent",
-                    )
-                }));
+                return Err(if let Some(error) = inspection_error {
+                    CleanupFailure::inspection(error)
+                } else if signal_error.is_some() {
+                    CleanupFailure::SignalFailed
+                } else {
+                    CleanupFailure::QuiescenceTimeout
+                });
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -653,34 +692,33 @@ pub(super) async fn execute_gated(
         capture,
         shell_exited,
         cleanup,
-        drained,
+        drain,
         output_complete,
     } = running.settle(stop).await?;
+    let drained = drain == Drain::Complete;
     // A short command can already have exited when we first poll it.
     // Its last pipe buffer is still subject to the output limit.
     if stop == Stop::Finished && capture.is_limited() {
         stop = Stop::OutputLimit;
     }
-    let cleanup_failed = cleanup.is_none();
+    let cleanup_failed = cleanup.is_err();
     let background_interrupted = stop == Stop::Finished
         && cleanup
             .as_ref()
-            .is_some_and(|report| report.background_interrupted);
+            .is_ok_and(|report| report.background_interrupted);
     let group_inspection_failed = cleanup
         .as_ref()
-        .is_some_and(|report| report.inspection_failed);
+        .is_ok_and(|report| report.inspection_failed);
     let exit_warning = cleanup
         .as_ref()
+        .ok()
         .and_then(|report| report.exit_warning(stop, output_complete));
     let exit_code = exit_code(status);
     // Quip chose to stop a command at its timeout or output limit. Forced
     // cleanup succeeds only after two equal snapshots show the leader exited
     // and no member runnable, and the group signal also reaches members no
     // snapshot saw, so a failed inspection is not a reason for doubt here.
-    // The pipes must also have closed: a process outside the group that still
-    // holds them keeps the outcome unknown. A process that left the group and
-    // redirected its output is beyond what Quip can see; the note says so, as
-    // it does for a command that finished with such a process left behind.
+    // A model timeout with a surviving pipe holder is handled separately.
     let verified_stop = !cleanup_failed
         && drained
         && (matches!(stop, Stop::TimedOut | Stop::OutputLimit)
@@ -696,7 +734,14 @@ pub(super) async fn execute_gated(
         && drained
         && !group_inspection_failed;
     let recovered = exit_warning.filter(|_| model_tool && shell_exited);
+    // A known failure of the local invocation is actionable even when a
+    // separate process inherited the pipe. The model must inspect external
+    // effects before retrying. Never replay the command on its behalf.
+    let timed_out_with_open_pipe = detachable.is_some()
+        && !running_setup
+        && verified_timeout_with_open_pipe(stop, &cleanup, drain);
     let uncertain = !verified_stop
+        && !timed_out_with_open_pipe
         && recovered.is_none()
         && !cancelled_before_launch
         && (stop != Stop::Finished
@@ -704,7 +749,7 @@ pub(super) async fn execute_gated(
             || !output_complete
             || background_interrupted
             || group_inspection_failed);
-    let metadata = json!({
+    let mut metadata = json!({
         "exit_code": exit_code,
         "wall_time_seconds": started.elapsed().as_secs_f64(),
         "timed_out": !running_setup && stop == Stop::TimedOut,
@@ -712,7 +757,7 @@ pub(super) async fn execute_gated(
         "cancelled": stop == Stop::Cancelled,
         "cancelled_group_stopped": cancelled_group_stopped,
         "binding_failed": stop == Stop::BindFailed,
-        "capture_failed": stop == Stop::CaptureFailed,
+        "capture_failed": stop == Stop::CaptureFailed || drain == Drain::Failed,
         "cleanup_failed": cleanup_failed,
         "background_interrupted": background_interrupted,
         "group_inspection_failed": group_inspection_failed,
@@ -724,6 +769,12 @@ pub(super) async fn execute_gated(
             ..ToolDisplay::default()
         }),
     });
+    if let Err(reason) = &cleanup {
+        metadata["cleanup_failure"] = json!(reason);
+    }
+    if timed_out_with_open_pipe {
+        metadata["output_pipe_open"] = true.into();
+    }
     // Losing the attachment does not erase the verified exit of a model
     // command. Keep the bounded preview, never a passing goal check.
     let retain_on_failure = detachable.is_some() && !uncertain && !cleanup_failed && drained;
@@ -750,6 +801,7 @@ pub(super) async fn execute_gated(
         Stop::Cancelled => Some("Command cancelled. Check for partial effects before continuing.".to_owned()),
         Stop::TimedOut if running_setup && verified_stop => Some(format!("Shell startup timed out after {} seconds. No command was started.", setup_limit.as_secs_f64())),
         Stop::TimedOut if running_setup => Some("Shell startup timed out. Check the helper process before retrying.".to_owned()),
+        Stop::TimedOut if timed_out_with_open_pipe => Some(format!("Command timed out after {} seconds. Quip stopped the local process group. A separate process still held an output pipe. Remote work may still be running or may already have taken effect. Continue debugging with a read-only status check. Verify any effects before repeating the command.", timeout.as_secs_f64())),
         Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.", timeout.as_secs_f64())),
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
         Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
@@ -783,8 +835,8 @@ pub(super) async fn execute_gated(
              The change applies on the next turn. Keep keys and environment values private."
         )));
     }
-    if cleanup_failed {
-        result.content.push(ContentBlock::text(CLEANUP_FAILED));
+    if let Err(reason) = cleanup {
+        result.content.push(ContentBlock::text(reason.note()));
     }
     if let Some(warning) = recovered {
         result.content.push(ContentBlock::text(format!(
@@ -794,7 +846,11 @@ pub(super) async fn execute_gated(
         if background_interrupted {
             result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped. Check for partial effects before continuing."));
         }
-        if group_inspection_failed && !verified_stop && !cancelled_group_stopped {
+        if group_inspection_failed
+            && !verified_stop
+            && !timed_out_with_open_pipe
+            && !cancelled_group_stopped
+        {
             result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
         }
     }
@@ -802,7 +858,11 @@ pub(super) async fn execute_gated(
         result
             .content
             .push(ContentBlock::text("Captured output is incomplete."));
-        if !drained && !cleanup_failed {
+        if drain == Drain::Failed {
+            result.content.push(ContentBlock::text(
+                "Quip could not finish reading or recording the command output.",
+            ));
+        } else if drain == Drain::Open && !cleanup_failed && !timed_out_with_open_pipe {
             result.content.push(ContentBlock::text(
                 "A process outside the stopped group may still hold the output pipes. Check for a surviving command before retrying. Run terminal captures in the foreground and make the program inside the terminal exit on its own deadline.",
             ));
@@ -811,7 +871,7 @@ pub(super) async fn execute_gated(
     Ok(result)
 }
 
-const CLEANUP_FAILED: &str = "The process group could not be fully signaled; inspect the recorded process identity before continuing.";
+const CLEANUP_FAILED: &str = "Quip could not verify that the process group stopped. Check for surviving work before continuing.";
 
 fn exit_code(status: ExitStatus) -> i32 {
     status
@@ -857,8 +917,8 @@ struct Settled {
     status: ExitStatus,
     capture: OutputCapture,
     shell_exited: bool,
-    cleanup: Option<CleanupReport>,
-    drained: bool,
+    cleanup: Result<CleanupReport, CleanupFailure>,
+    drain: Drain,
     output_complete: bool,
 }
 
@@ -944,7 +1004,7 @@ impl Running {
             let _ = self.process.child.kill();
         }
         let stderr_open = self.stderr_open;
-        let drained = drain_pipes(
+        let drain = drain_pipes(
             self.stdout_open.then_some(&mut self.stdout),
             self.stderr.as_mut().filter(|_| stderr_open),
             &mut self.capture,
@@ -955,13 +1015,14 @@ impl Running {
             .process
             .reap()
             .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
-        let output_complete = drained && !self.capture.is_limited() && stop != Stop::CaptureFailed;
+        let output_complete =
+            drain == Drain::Complete && !self.capture.is_limited() && stop != Stop::CaptureFailed;
         Ok(Settled {
-            cleanup: cleanup.ok(),
+            cleanup,
             status,
             capture: self.capture,
             shell_exited: self.shell_exited,
-            drained,
+            drain,
             output_complete,
         })
     }
@@ -1064,14 +1125,14 @@ impl BackgroundJob {
         let (exit_code, mut capture) = match self.running.settle(stop).await {
             Ok(settled) => {
                 match settled.cleanup {
-                    None => notes.push(CLEANUP_FAILED.to_owned()),
-                    Some(report) => {
+                    Err(reason) => notes.push(reason.note()),
+                    Ok(report) => {
                         if let Some(warning) = report.cleanup_warning(stop) {
                             notes.push(warning.to_owned());
                         }
                     }
                 }
-                if !settled.drained {
+                if settled.drain != Drain::Complete {
                     notes.push(
                         "Output capture was incomplete. Another process may still hold the output pipes."
                             .to_owned(),
@@ -1276,8 +1337,8 @@ impl SpooledJob {
                     notes.push(warning.to_owned());
                 }
             }
-            Err(_) => {
-                notes.push(CLEANUP_FAILED.to_owned());
+            Err(reason) => {
+                notes.push(reason.note());
                 if !self.process.reaped {
                     let _ = self.process.child.kill();
                 }
@@ -1364,9 +1425,28 @@ async fn drain_one(
     }
 }
 
+/// An I/O failure takes precedence over an open writer on the other pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Drain {
+    Complete,
+    Open,
+    Failed,
+}
+
+fn verified_timeout_with_open_pipe(
+    stop: Stop,
+    cleanup: &Result<CleanupReport, CleanupFailure>,
+    drain: Drain,
+) -> bool {
+    // A transient inspection error resets the snapshot count. Success
+    // proves two complete checks agreed afterwards, just as for a timeout
+    // with closed pipes. Keep the earlier error in the diagnostic record.
+    stop == Stop::TimedOut && cleanup.is_ok() && drain == Drain::Open
+}
+
 /// Read what the pipes of a stopped command still hold into `capture`,
-/// until each ends; `None` is a pipe that already has. True when both
-/// ended. A pipe still open at `deadline` means that a process outside the
+/// until each ends. `None` is a pipe that already has.
+/// A pipe still open at `deadline` means that a process outside the
 /// stopped group may hold it.
 ///
 /// Once the group is stopped, the end of a pipe that only the group held
@@ -1380,33 +1460,37 @@ async fn drain_pipes(
     mut stderr: Option<&mut ChildStderr>,
     capture: &mut OutputCapture,
     deadline: Instant,
-) -> bool {
+) -> Drain {
     let mut stdout_chunk = [0_u8; 8192];
     let mut stderr_chunk = [0_u8; 8192];
-    let mut drained = true;
+    let mut drained = Drain::Complete;
     while stdout.is_some() || stderr.is_some() {
         tokio::select! {
             _ = sleep_until(deadline) => {
-                drained &= stdout.is_none_or(|pipe| sweep(pipe.as_fd(), capture))
-                    && stderr.is_none_or(|pipe| sweep(pipe.as_fd(), capture));
+                if let Some(pipe) = stdout {
+                    drained = drained.max(sweep(pipe.as_fd(), capture));
+                }
+                if let Some(pipe) = stderr {
+                    drained = drained.max(sweep(pipe.as_fd(), capture));
+                }
                 break;
             }
             read = drain_one(stdout.as_deref_mut(), &mut stdout_chunk), if stdout.is_some() => {
                 match read {
                     Ok(0) => stdout = None,
                     Ok(length) => {
-                        if capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
+                        if capture.push(&stdout_chunk[..length]).is_err() { return Drain::Failed; }
                     }
-                    Err(_) => { drained = false; stdout = None; }
+                    Err(_) => { drained = Drain::Failed; stdout = None; }
                 }
             }
             read = drain_one(stderr.as_deref_mut(), &mut stderr_chunk), if stderr.is_some() => {
                 match read {
                     Ok(0) => stderr = None,
                     Ok(length) => {
-                        if capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
+                        if capture.push(&stderr_chunk[..length]).is_err() { return Drain::Failed; }
                     }
-                    Err(_) => { drained = false; stderr = None; }
+                    Err(_) => { drained = Drain::Failed; stderr = None; }
                 }
             }
         }
@@ -1421,29 +1505,30 @@ async fn drain_pipes(
 const SWEEP_LIMIT: usize = 2 << 20;
 
 /// Read what the pipe at `fd` holds now into `capture`, without waiting.
-/// True when it reached its end, so no process holds it open any longer.
-fn sweep(fd: BorrowedFd<'_>, capture: &mut OutputCapture) -> bool {
+/// Only a would-block result or continued writing shows an open pipe.
+fn sweep(fd: BorrowedFd<'_>, capture: &mut OutputCapture) -> Drain {
     // A blocking read would wait for whatever process still holds the pipe.
     if rustix::io::ioctl_fionbio(fd, true).is_err() {
-        return false;
+        return Drain::Failed;
     }
     let mut chunk = [0_u8; 8192];
     let mut swept = 0;
     while swept <= SWEEP_LIMIT {
         match rustix::io::read(fd, &mut chunk) {
-            Ok(0) => return true,
+            Ok(0) => return Drain::Complete,
             Ok(length) => {
                 swept += length;
                 if capture.push(&chunk[..length]).is_err() {
-                    return false;
+                    return Drain::Failed;
                 }
             }
             Err(rustix::io::Errno::INTR) => {}
             // Nothing to read now: a process still holds the pipe open.
-            Err(_) => return false,
+            Err(rustix::io::Errno::AGAIN) => return Drain::Open,
+            Err(_) => return Drain::Failed,
         }
     }
-    false
+    Drain::Open
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {
@@ -1530,6 +1615,65 @@ fn group_snapshot(group: Pid, command: Pid) -> io::Result<Vec<GroupMember>> {
     linux_group_snapshot(group, command, std::path::Path::new("/proc"))
 }
 
+/// Reading a directory in large batches lets many short-lived processes
+/// disappear between listing their PIDs and opening their stat files.
+/// Fetch one numeric entry at a time and inspect it before reading ahead.
+#[cfg(target_os = "linux")]
+fn visit_proc_entries(
+    root: &Path,
+    mut visit: impl FnMut(&std::ffi::OsStr) -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::RawDir;
+    use std::mem::MaybeUninit;
+
+    // Linux dirent64 records are at least 24 bytes. Even after alignment,
+    // 47 bytes fit one PID (at most 32 bytes) and never two records.
+    const SINGLE: usize = 47;
+    // A 255-byte name plus the dirent header, padding and buffer alignment.
+    const FULL: usize = 288;
+    let directory = std::fs::File::open(root)?;
+    let mut buf = [MaybeUninit::uninit(); FULL];
+    let mut size = SINGLE;
+    loop {
+        let mut entries = RawDir::new(&directory, &mut buf[..size]);
+        loop {
+            let Some(entry) = entries.next() else {
+                return Ok(());
+            };
+            let entry = match entry {
+                Ok(entry) => entry,
+                // A long non-PID name can need more room. Retry that
+                // read on the same descriptor, consuming every record.
+                Err(rustix::io::Errno::INVAL) if size == SINGLE => {
+                    size = FULL;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                visit(std::ffi::OsStr::from_bytes(name))?;
+            }
+            debug_assert!(size != SINGLE || entries.is_buffer_empty());
+            if entries.is_buffer_empty() {
+                size = SINGLE;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+fn visit_proc_entries(
+    root: &Path,
+    mut visit: impl FnMut(&std::ffi::OsStr) -> io::Result<()>,
+) -> io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        visit(&entry?.file_name())?;
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn linux_group_snapshot(
     group: Pid,
@@ -1538,30 +1682,28 @@ fn linux_group_snapshot(
 ) -> io::Result<Vec<GroupMember>> {
     use std::io::Read;
     let mut members = Vec::new();
-    for (index, entry) in std::fs::read_dir(proc_root)?.enumerate() {
-        if index >= 100_000 {
+    let mut count = 0;
+    visit_proc_entries(proc_root, |name| {
+        if count >= 100_000 {
             return Err(io::Error::other("process inspection limit reached"));
         }
-        let entry = entry?;
-        let Some(pid) = entry
-            .file_name()
+        count += 1;
+        let Some(pid) = name
             .to_str()
             .and_then(|value| value.parse::<i32>().ok())
+            .and_then(Pid::from_raw)
         else {
-            continue;
-        };
-        let Some(pid) = Pid::from_raw(pid) else {
-            continue;
+            return Ok(());
         };
         if pid == group || pid == command {
-            continue;
+            return Ok(());
         }
         // Kernel threads can have group zero. Rustix getpgid assumes a positive
         // result; read the signed group field from stat with the other identity
         // fields instead. Unreadable entries remain an inspection failure.
         // A disappearing process may have forked a child after enumeration.
         // Skipping it could make successive incomplete scans look quiescent.
-        let file = std::fs::File::open(entry.path().join("stat"))?;
+        let file = std::fs::File::open(proc_root.join(name).join("stat"))?;
         let mut stat = Vec::new();
         file.take(16_385).read_to_end(&mut stat)?;
         if stat.len() > 16_384 {
@@ -1582,7 +1724,8 @@ fn linux_group_snapshot(
                 runnable: stat.threads > 1 || !matches!(stat.state, b'Z' | b'X'),
             });
         }
-    }
+        Ok(())
+    })?;
     members.sort_unstable();
     Ok(members)
 }
@@ -1767,6 +1910,24 @@ mod tests {
             }
             assert_eq!(report.exit_warning(stop, false), None);
             assert_eq!(report.exit_warning(Stop::CaptureFailed, true), None);
+            if force {
+                let cleanup = Ok(report);
+                assert!(verified_timeout_with_open_pipe(
+                    Stop::TimedOut,
+                    &cleanup,
+                    Drain::Open
+                ));
+                assert!(!verified_timeout_with_open_pipe(
+                    Stop::TimedOut,
+                    &cleanup,
+                    Drain::Failed
+                ));
+                assert!(!verified_timeout_with_open_pipe(
+                    Stop::Cancelled,
+                    &cleanup,
+                    Drain::Open
+                ));
+            }
         }
     }
 
@@ -1805,8 +1966,105 @@ mod tests {
             },
         );
         process.reap().unwrap();
-        assert!(result.is_err());
+        assert!(!verified_timeout_with_open_pipe(
+            Stop::TimedOut,
+            &result,
+            Drain::Open
+        ));
+        assert_eq!(result.err(), Some(CleanupFailure::InspectionFailed));
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn incomplete_inspection_cannot_confirm_an_earlier_empty_group() {
+        use super::*;
+
+        let child = quip_types::spawning::shared(|| {
+            Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()
+        })
+        .unwrap();
+        let mut process = OwnedProcess::new(child).unwrap();
+        waitid(
+            WaitId::Pid(process.pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let mut calls = 0;
+        let fixed = std::time::Instant::now();
+        let report = process
+            .kill_group_with(
+                false,
+                |_| {
+                    calls += 1;
+                    match calls {
+                        1 | 3 => Ok(Vec::new()),
+                        2 => Err(io::ErrorKind::NotFound.into()),
+                        // A member appeared after the interrupted scan. Its
+                        // PID is then reused between two zombie snapshots.
+                        4..=7 => Ok(vec![GroupMember {
+                            pid: 1234,
+                            start_identity: if calls <= 5 { "1" } else { "2" }.into(),
+                            runnable: calls == 4,
+                        }]),
+                        _ => panic!("expected two matching, complete snapshots"),
+                    }
+                },
+                || fixed,
+            )
+            .unwrap();
+        process.reap().unwrap();
+        assert_eq!(calls, 7);
+        assert!(report.background_interrupted);
+        assert!(!report.inspection_failed);
+    }
+
+    #[test]
+    fn inspection_failure_metadata_excludes_error_details() {
+        use super::*;
+        for (kind, expected) in [
+            (
+                io::ErrorKind::PermissionDenied,
+                "inspection_permission_denied",
+            ),
+            (io::ErrorKind::NotFound, "process_entry_unavailable"),
+            (io::ErrorKind::InvalidData, "inspection_failed"),
+        ] {
+            let error = io::Error::new(kind, "private inspection details");
+            let failure = CleanupFailure::inspection(error);
+            assert_eq!(json!(failure), expected);
+            assert!(!failure.note().contains("private inspection details"));
+            assert!(failure.note().ends_with(CLEANUP_FAILED));
+        }
+        let vanished = io::Error::from_raw_os_error(rustix::io::Errno::SRCH.raw_os_error());
+        assert_eq!(
+            CleanupFailure::inspection(vanished),
+            CleanupFailure::ProcessEntryUnavailable
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_proc_reads_visit_every_entry_even_across_long_names() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected: Vec<_> = (100..150).map(|id| id.to_string()).collect();
+        expected.insert(10, "x".repeat(255));
+        expected.insert(20, "y".repeat(64));
+        for name in &expected {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let mut visited = Vec::new();
+        visit_proc_entries(dir.path(), |name| {
+            visited.push(name.to_str().unwrap().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        visited.sort();
+        expected.sort();
+        assert_eq!(visited, expected);
     }
 
     #[test]
@@ -2023,7 +2281,7 @@ mod tests {
         )
         .await
         .expect("the drain hung");
-        assert!(drained, "pipes that ended are drained");
+        assert_eq!(drained, super::Drain::Complete);
         assert_eq!(capture.captured_bytes(), 8192 + 4096);
         let text = capture.tail(usize::MAX);
         assert_eq!(text.bytes().filter(|&byte| byte == b'o').count(), 8192);
@@ -2056,7 +2314,7 @@ mod tests {
         )
         .await
         .expect("the drain hung");
-        assert!(!drained, "a pipe still written is not drained");
+        assert_eq!(drained, super::Drain::Open);
         assert!(capture.tail(usize::MAX).starts_with("partial"));
         // Closing the read end ends the writer.
         drop(stdout);
@@ -2094,7 +2352,7 @@ mod tests {
             )
             .await
             .expect("the drain hung");
-            assert!(!drained, "a silent pipe still held is not drained");
+            assert_eq!(drained, super::Drain::Open);
             let expected = if stdout_ended { "" } else { "done" };
             assert_eq!(capture.tail(usize::MAX), expected);
             drop(stderr_writer);

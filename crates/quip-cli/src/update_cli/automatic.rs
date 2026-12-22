@@ -3,11 +3,61 @@
 use super::{auto_enabled, may_follow_main};
 use quip_runtime::{
     RuntimePaths,
+    daemon_state::{DaemonTransition, building_update, daemon_transition, queued_update},
     update_queue::{SOURCE_CHECK_INTERVAL, UpdateQueue},
 };
+use serde::{Deserialize, Serialize};
 use std::{process::Stdio, time::Duration};
 
 pub(crate) struct Watch(tokio::task::JoinHandle<()>);
+
+/// Read-only hints for a connecting terminal. Only `check` and its child
+/// decide whether to update, under this installation's usual policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    Automatic,
+    Building,
+    Queued,
+    Installing,
+    AwaitingActivation,
+    Disabled,
+    Pinned,
+    Unmanaged,
+}
+
+pub(crate) fn activity(paths: &RuntimePaths) -> Option<Status> {
+    match daemon_transition(paths) {
+        DaemonTransition::Updating { .. } => Some(Status::Installing),
+        DaemonTransition::AwaitingActivation => Some(Status::AwaitingActivation),
+        _ if building_update(paths) => Some(Status::Building),
+        _ if queued_update(paths).is_some() => Some(Status::Queued),
+        _ => None,
+    }
+}
+
+pub(crate) fn status(paths: &RuntimePaths) -> Status {
+    policy(paths, may_follow_main)
+}
+
+fn policy(paths: &RuntimePaths, follows_main: impl FnOnce(&RuntimePaths) -> bool) -> Status {
+    let active = activity(paths);
+    if let Some(phase) = active.filter(|phase| *phase != Status::Queued) {
+        return phase;
+    }
+    if paths.is_remote() || !paths.config.join("service/owner.json").is_file() {
+        Status::Unmanaged
+    } else if !auto_enabled(paths) {
+        Status::Disabled
+    } else if active == Some(Status::Queued) {
+        // An existing approval can be activated even on a pinned install.
+        Status::Queued
+    } else if follows_main(paths) {
+        Status::Automatic
+    } else {
+        Status::Pinned
+    }
+}
 
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -133,6 +183,7 @@ mod tests {
         let now = 42;
         let started = Cell::new(0);
         let start = |_: &RuntimePaths| started.set(started.get() + 1);
+        assert_eq!(policy(&paths, |_| panic!("no service")), Status::Unmanaged);
         poll(&paths, now, |_| panic!("no service"), start);
         fs::DirBuilder::new()
             .mode(0o700)
@@ -147,6 +198,15 @@ mod tests {
             start,
         );
         paths.remote = false;
+        assert_eq!(policy(&paths, |_| false), Status::Pinned);
+        assert_eq!(policy(&paths, |_| true), Status::Automatic);
+        assert!(
+            UpdateQueue::open(&paths)
+                .unwrap()
+                .unwrap()
+                .source_check_due(now)
+                .unwrap()
+        );
         poll(&paths, now, |_| false, start); // pinned
         assert_eq!(started.get(), 0);
         assert_eq!(poll(&paths, now, |_| true, start), Duration::from_secs(300));
@@ -181,12 +241,14 @@ mod tests {
         let disabled = settings
             .set(&initial.stamp, "auto_update", Some("false"))
             .unwrap();
+        assert_eq!(policy(&paths, |_| panic!("disabled")), Status::Disabled);
         poll(&paths, next + 1, |_| panic!("disabled"), start);
         assert_eq!(started.get(), 2);
         assert!(queue.has_pending().unwrap());
         settings
             .set(&disabled.stamp, "auto_update", Some("true"))
             .unwrap();
+        assert_eq!(policy(&paths, |_| panic!("already queued")), Status::Queued);
         poll(&paths, next + 2, |_| panic!("already queued"), start);
         assert_eq!(started.get(), 3);
     }

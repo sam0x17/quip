@@ -2590,6 +2590,18 @@ per installation. With `quip connect`, both machines check their own
 installations using their own settings. The remote check uses the existing
 SSH connection and never repeats chat selection or creation.
 
+Before sending a chat name, directory or creation request, the SSH client
+checks the remote helper and daemon protocols over the authenticated
+connection. A confirmed mismatch allows up to ten minutes for an automatic
+update. The terminal reports the machine, phase and elapsed wait. A pinned
+or disabled installation that cannot catch up explains why. A verified
+local replacement receives the unopened target over the private terminal
+handoff. After attachment a replacement receives the exact chat ID and
+draft. Quip never retries a creation request after a missing reply.
+An older helper that explicitly rejects the probe can still accept an
+ordinary compatible connection. A working chat stays connected when the
+local build changes. The footer labels local and remote update activity.
+
 Quip builds a new revision with Cargo and the locked dependencies. It waits
 for active turns and background jobs across the daemon to finish before
 switching the daemon and installed command. A capacity probe can finish
@@ -8435,7 +8447,10 @@ engine is stopped. Mail to a paused child or to a child below a paused
 chat starts one answering turn, and the result says so.
 
 A completed or failed child stays closed. Its result and timeline
-remain available in **Agent history** under `/agents`. The resume picker
+remain available in **Agent history** under `/agents`. The standalone
+`quip resume` picker and the SSH launch picker show only root chats,
+including when searching or filtering by folder. Agent activity still
+contributes to the parent's rank and counts. The in-chat `/resume` picker
 folds groups containing only finished assignments. Use Right to expand a
 group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
@@ -11958,14 +11973,23 @@ foreground `bash` command, a failure to save the raw output attachment
 keeps the exit code and the bounded preview. Quip sets `output_store_failed`
 to true and `output_complete` to false. The failed call cannot satisfy a
 goal check. The model can inspect the effects and continue without a replay.
-An uncertain process stop or incomplete pipe drain still requires review.
 
-A `bash` call that Quip stops at its timeout or output limit is a failed
-result, not an unknown effect, once its whole process group is verified
-stopped and its output pipes are closed. The model reads the result, which
-says that changes made before the stop remain and that a process that left the
-group may still be running, and the turn continues. A process outside the group
-that still holds the output pipes keeps the call `outcome_unknown`. On macOS a
+When a model's foreground `bash` command times out, a verified stop of
+its process group lets Quip report a failed call and continue the turn.
+If another process holds the output pipe open, Quip records
+`output_pipe_open` and marks the output incomplete. The model sees the
+captured prefix and instructions to inspect status before retrying.
+Remote work can outlive the local command. Quip never replays it.
+Unverified cleanup, a capture error or an interrupted command transfer
+still requires review. A normal exit or output-limit stop with a pipe
+still open also requires review. With the pipes closed, a verified stop
+at the output limit returns the failed result to the model.
+
+On Linux the process check reads one directory entry at a time so that
+a disappearing process cannot strand a batch of stale IDs. A failed scan
+resets the confirmation count. Two matching complete checks are required.
+
+On macOS a
 new pipe closes on `exec` only a moment after it is made, and a process started
 in that moment inherits it, so Quip's tools never make a pipe while they start
 a process: no command they start can hold another call's pipes. A process that

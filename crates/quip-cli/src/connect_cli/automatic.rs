@@ -17,7 +17,7 @@ const RECORD: &str = "QUIP_UPDATE_CHECK_1 ";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Packet {
-    check_update_v1: PathBuf,
+    pub(super) check_update_v1: PathBuf,
 }
 
 pub(super) fn serve(paths: &RuntimePaths, packet: Packet) -> super::Result<()> {
@@ -75,7 +75,7 @@ async fn exchange(mut ssh: Child, packet: &[u8]) -> Option<Duration> {
     next_check(&out)
 }
 
-fn next_check(response: &[u8]) -> Option<Duration> {
+pub(super) fn next_check(response: &[u8]) -> Option<Duration> {
     delay(std::str::from_utf8(response).ok()?.lines().next_back()?)
 }
 

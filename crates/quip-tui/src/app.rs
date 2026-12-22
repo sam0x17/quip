@@ -238,9 +238,15 @@ async fn run_client(
         }
     }
     let mut worker = Worker(worker);
+    let mut update_status = options.update_status.take();
     let mut app = App {
         ephemeral,
         opening_resume,
+        service_notice: update_status.as_mut().and_then(|rx| {
+            rx.borrow_and_update()
+                .clone()
+                .map(network::ServiceNotice::Connection)
+        }),
         fresh: fresh::State::launch(opening),
         show_default_model: profile.is_some(),
         profile,
@@ -509,6 +515,19 @@ async fn run_client(
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
+            changed = async { update_status.as_mut().expect("an SSH update channel").changed().await }, if update_status.is_some() => {
+                if changed.is_err() {
+                    update_status = None;
+                }
+                let notice = update_status.as_mut().and_then(|rx| {
+                    rx.borrow_and_update().clone().map(network::ServiceNotice::Connection)
+                });
+                if notice != app.service_notice {
+                    frames.receive(Cause::Update, dirty);
+                    app.update(Update::ServiceNotice(notice));
+                    dirty = true;
+                }
+            }
             _ = installed.tick(), if options.updated_client.is_some() => {
                 upgrade.observe(options.updated_client.as_ref(), &app);
             }

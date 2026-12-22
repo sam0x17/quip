@@ -209,7 +209,7 @@ Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `
 
 Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
-Finished agents move to **Agent history** and disappear from the working count. In the resume picker, press **Right** to expand a folded group. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
+Finished agents move to **Agent history** and disappear from the working count. `quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
 
 The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
 
@@ -272,6 +272,8 @@ In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system pro
 ### Connecting over SSH
 
 Use `quip connect workstation` to pick a remote chat. Replace `workstation` with an SSH config alias or `user@host`. Both computers need compatible Quip versions. The remote daemon must be running. SSH must allow Unix socket forwarding. Follow OpenSSH’s usual prompts for host keys, passwords, passphrases or a security key.
+
+If one machine updates first, a working chat stays connected. The footer shows which machine is building or installing an update. When a new connection needs a newer protocol, Quip checks for updates before opening the chat and shows which machine it is waiting for. Each machine follows its own update settings. Older installations that lack this check may need a manual update.
 
 ```sh
 quip connect workstation --chat 'release checklist'

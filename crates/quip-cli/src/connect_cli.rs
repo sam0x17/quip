@@ -3,6 +3,7 @@
 //! session, pending command IDs and editor untouched.
 mod allocation;
 mod automatic;
+mod compatibility;
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -201,8 +202,8 @@ impl Options {
         ssh
     }
 
-    async fn open(&self, selection: &Selection, control: &Path) -> Result<Endpoint> {
-        let packet = serde_json::to_vec(selection)?;
+    async fn exchange(&self, control: &Path, packet: &impl Serialize) -> Result<Vec<u8>> {
+        let packet = serde_json::to_vec(packet)?;
         if packet.len() > HANDSHAKE_BYTES {
             return Err("remote chat selection is too long".into());
         }
@@ -229,7 +230,7 @@ impl Options {
             });
         }
         sent?;
-        parse_endpoint(&output?)
+        Ok(output?)
     }
 
     // The private master owns authentication and the listener. The
@@ -563,9 +564,21 @@ struct Connection {
     endpoint: Endpoint,
     bridge: Tunnel,
     forward: Forward,
+    probed: bool,
 }
 
-async fn establish(options: &Options, selection: &Selection) -> Result<Option<Connection>> {
+enum Attempt {
+    Connected(Box<Connection>),
+    Replace,
+    Cancelled,
+}
+
+async fn establish(
+    local_paths: &RuntimePaths,
+    options: &Options,
+    selection: &Selection,
+    has_draft: bool,
+) -> Result<Attempt> {
     let root = tempfile::Builder::new()
         .prefix("quip-connect-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -582,17 +595,25 @@ async fn establish(options: &Options, selection: &Selection) -> Result<Option<Co
     // User interaction, including touching a security key, has no deadline.
     let mut forward = Forward::login(&mut interactive).await?;
     eprintln!("Signed in. Checking remote Quip…");
+    let expected = tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => return Ok(Attempt::Cancelled),
+        decision = compatibility::negotiate(local_paths, options, &control, has_draft) => match decision? {
+            compatibility::Decision::Open(socket) => socket,
+            compatibility::Decision::Replace => return Ok(Attempt::Replace),
+        }
+    };
+    let probed = expected.is_some();
     let startup = async {
-        let endpoint = options.open(selection, &control).await?;
-        selection.check_target(endpoint.session)?;
         eprintln!("Opening the remote chat over SSH…");
+        let endpoint = compatibility::select(options, &control, selection, expected).await?;
         let mut install = options.forward(&control, &local, &endpoint.socket)?;
         forward.install(&mut install, &local).await?;
         forward.ready(&paths, endpoint.session).await?;
         Ok::<_, Box<dyn std::error::Error>>((endpoint, install))
     };
     let (endpoint, install) = tokio::select! {
-        _ = tokio::signal::ctrl_c() => return Ok(None),
+        _ = tokio::signal::ctrl_c() => return Ok(Attempt::Cancelled),
         result = timeout(STARTUP_TIMEOUT, startup) => result.map_err(|_| "SSH is connected but remote Quip did not respond in time.")??,
     };
     let bridge = Tunnel {
@@ -602,13 +623,14 @@ async fn establish(options: &Options, selection: &Selection) -> Result<Option<Co
         control,
         local,
     };
-    Ok(Some(Connection {
+    Ok(Attempt::Connected(Box::new(Connection {
         root,
         paths,
         endpoint,
         bridge,
         forward,
-    }))
+        probed,
+    })))
 }
 
 pub(super) async fn run(
@@ -638,10 +660,14 @@ pub(super) async fn run(
         endpoint,
         bridge,
         forward,
+        probed,
     } = loop {
-        match establish(&options, &selection).await {
-            Ok(Some(connection)) => break connection,
-            Ok(None) => return Ok(()),
+        match establish(local_paths, &options, &selection, drafts.is_some()).await {
+            Ok(Attempt::Connected(connection)) => break *connection,
+            Ok(Attempt::Cancelled) => return Ok(()),
+            Ok(Attempt::Replace) => {
+                return crate::reopen::connect(local_paths, options, mode, drafts.as_ref());
+            }
             Err(error) => {
                 let Some(draft) = drafts.as_ref() else {
                     return Err(error);
@@ -670,6 +696,13 @@ pub(super) async fn run(
         }
     };
     let remote_updates = automatic::watch(&options, &bridge.control, &endpoint);
+    let (notices, status) = compatibility::watch(
+        local_paths,
+        &options,
+        &bridge.control,
+        &endpoint.socket,
+        probed,
+    );
     let gpu_control = bridge.control.clone();
     let (stop, stopped) = oneshot::channel();
     let (request, requested) = mpsc::channel(1);
@@ -679,6 +712,7 @@ pub(super) async fn run(
         keybindings_dir: local_paths.config.clone(),
     };
     let mut client = crate::reopen::options(local_paths, drafts);
+    client.update_status = Some(status);
     client.login = Some(login);
     client.gpus = Some(allocation::host(
         options.clone(),
@@ -690,6 +724,7 @@ pub(super) async fn run(
         initial_prompt: None,
     };
     let outcome = client.open(paths, launch.into(), mode).await;
+    drop(notices);
     drop(remote_updates);
     let _ = stop.send(());
     let stopped = tunnel.await;
