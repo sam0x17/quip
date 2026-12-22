@@ -353,6 +353,31 @@ impl KnownSecrets {
         }
     }
 
+    /// Whether complete, unmodified lines of generated text may be shown
+    /// before the next chunk arrives. Once this fails, keep the remaining
+    /// text together for a single final redaction. Never resume mid-stream.
+    ///
+    /// Known credentials may contain newlines. Private key blocks match
+    /// through the end of an incomplete block. Other token shapes cannot
+    /// span lines, but a generic pattern can still be awaiting a value.
+    pub fn can_stream_lines(&self, lines: &str) -> bool {
+        if !lines.ends_with('\n')
+            || self.values.iter().any(|value| value.contains('\n'))
+            || self.redact_generated(lines) != lines
+        {
+            return false;
+        }
+        let tail = lines.trim_end();
+        let field = tail.strip_suffix([':', '=']).unwrap_or(tail).trim_end();
+        !["bearer", "key", "token", "secret", "password"]
+            .iter()
+            .any(|word| {
+                field
+                    .get(field.len().saturating_sub(word.len())..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(word))
+            })
+    }
+
     /// Redacts the known values only, as `<redacted:NAME>`, and nothing
     /// that merely looks like a token: for tool output, which can hold a
     /// file the model edits next.
@@ -544,6 +569,25 @@ fn generic_patterns() -> &'static [Regex] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_stops_before_an_incomplete_credential() {
+        let known = KnownSecrets::from_vars([("TEST_API_KEY", "a-long-value")]);
+        assert!(known.can_stream_lines("First\nNext.\n"));
+        for text in [
+            "First\nunfinished",
+            "Authorization: Bearer  \n",
+            "AccessToken \n=  \n\n",
+            "PASSWORD\n",
+            "api-key:\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "a-long-value\n",
+        ] {
+            assert!(!known.can_stream_lines(text));
+        }
+        let multi = KnownSecrets::from_vars([("TEST_API_KEY", "some\nlines")]);
+        assert!(!multi.can_stream_lines("some\n"));
+    }
 
     #[test]
     fn names_match_by_segment_or_explicit_list() {

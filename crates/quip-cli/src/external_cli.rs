@@ -1,5 +1,5 @@
-//! List sessions on this machine using local files or a read-only ACP
-//! client. No Quip daemon is required.
+//! Local session listing and interactive access to the official external agent.
+//! No Quip daemon is required.
 
 use crate::exit::{CliExit, ExitCode};
 use clap::{Subcommand, ValueEnum};
@@ -35,6 +35,16 @@ usage, 6 workspace approval needed, 7 the store is missing.";
 
 #[derive(Subcommand)]
 pub enum ExternalAction {
+    /// Start a new interactive session in the official Antigravity CLI (experimental).
+    ///
+    /// Requires agy on PATH and a terminal. Sign in with agy login first.
+    /// Antigravity can run workspace hooks and preapproved tools. The session
+    /// stays in Antigravity. Quip asks before starting and before each prompt.
+    Antigravity {
+        /// Trusted project folder the agent should work in.
+        #[arg(long)]
+        cwd: PathBuf,
+    },
     /// List Claude Code sessions, Codex threads or Antigravity CLI sessions.
     #[command(after_long_help = LIST_AFTER_HELP)]
     List {
@@ -80,8 +90,14 @@ impl From<ExternalSource> for ExternalAgent {
     }
 }
 
-pub async fn run(command: &ExternalAction) -> Result<(), Box<dyn Error>> {
+pub async fn run(
+    command: &ExternalAction,
+    paths: impl FnOnce() -> Result<quip_runtime::RuntimePaths, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     match command {
+        ExternalAction::Antigravity { cwd } => {
+            crate::antigravity::chat(cwd, &paths()?.config).await
+        }
         ExternalAction::List {
             from,
             cwd,

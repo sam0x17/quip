@@ -1,4 +1,4 @@
-//! Client side of conversation interchange with Claude Code and Codex.
+//! Client side of conversation interchange and external sessions.
 //!
 //! The client reads external session stores itself; the daemon never opens
 //! those paths. Listing needs no Claude Code or Codex configuration beyond
@@ -6,6 +6,11 @@
 //! The transcript text a listing shows (titles, folders, branches) is
 //! redacted with the client environment's credential values and token shapes,
 //! as an import redacts the history.
+
+#[cfg(feature = "server")]
+mod antigravity;
+#[cfg(feature = "server")]
+pub use antigravity::save_antigravity_session;
 
 pub use quip_external_config::{
     DirSource, EnvView, HomeError, Notice, PathLabel, ProcessSpawner, Spawner,

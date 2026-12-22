@@ -983,12 +983,14 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     {
         return migration_cli::inventory(source);
     }
-    // External stores are read by this client; no daemon or Quip state is needed.
+    // External sessions are local. Only interactive sessions need a receipt.
     if let Some(Action::Session {
         command: SessionAction::External { command },
     }) = &arguments.command
     {
-        let listing = external_cli::run(command);
+        let listing = external_cli::run(command, || {
+            runtime_paths(arguments.state_dir.clone(), arguments.config_dir.clone())
+        });
         if matches!(
             command,
             external_cli::ExternalAction::List {

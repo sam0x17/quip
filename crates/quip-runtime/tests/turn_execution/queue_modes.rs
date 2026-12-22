@@ -34,7 +34,7 @@ async fn start_saved(
     (daemon, client, store, startup)
 }
 
-async fn queue(
+pub(super) async fn queue(
     client: &mut Client,
     session: &Session,
     run: &Run,

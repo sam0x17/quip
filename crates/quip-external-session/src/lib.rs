@@ -7,6 +7,7 @@
 //! `archived_sessions/` directory when that is a symlink, but never a symlink
 //! below them.
 
+pub mod acp_options;
 pub mod antigravity;
 pub mod bundle;
 mod civil;

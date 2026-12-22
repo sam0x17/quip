@@ -154,6 +154,30 @@ fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
 const QUEUED_BUSY: &str = r#"{"state":"queued","reason":"busy"}"#;
 const IDLE_POLL: Duration = Duration::from_secs(5);
 
+// Both a user shell and a model tool keep their daemon busy until they
+// return. They inherit its two directories, even for a custom profile.
+// Compare the resolved paths so flags can still target another daemon.
+pub(crate) fn from_own_chat(paths: &RuntimePaths) -> bool {
+    use quip_tools::{CONFIG_DIR_VARIABLE, SESSION_ID_VARIABLE, STATE_DIR_VARIABLE};
+    let (Ok(id), Some(state), Some(config)) = (
+        std::env::var(SESSION_ID_VARIABLE),
+        std::env::var_os(STATE_DIR_VARIABLE),
+        std::env::var_os(CONFIG_DIR_VARIABLE),
+    ) else {
+        return false;
+    };
+    id.parse::<quip_types::SessionId>().is_ok()
+        && RuntimePaths::new(state, config)
+            .is_ok_and(|chat| chat.state == paths.state && chat.config == paths.config)
+}
+
+pub(crate) const SELF_WAIT: &str = "Quip needs this chat's command to finish before it can update. Run `quip update --wait` in a separate terminal.";
+
+pub(crate) fn self_wait() -> Box<dyn std::error::Error> {
+    use crate::exit::{CliExit, ExitCode};
+    CliExit::new(ExitCode::Blocked, SELF_WAIT).into()
+}
+
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
     use quip_runtime::service::{
         DrainAction, DrainRecovery, DrainRequest, DrainUnpin, RecoveryKind,
@@ -264,11 +288,18 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     // Explicit staging and path overrides must still check their own target.
     // Their approvals cannot be fulfilled by an unrelated update.
     let explicit = options.from_binary.is_some() || options.install_path.is_some();
+    // The detached automatic worker can wait independently. A plain
+    // command in a chat can stage a build but must never join a waiter.
+    let chat = !options.automatic && from_own_chat(&paths);
+    if chat && options.wait {
+        return Err(self_wait());
+    }
     let mut queued_only = false;
     let owner = loop {
-        match progress::Session::start(&paths, !options.automatic && !explicit).await? {
+        match progress::Session::start(&paths, !options.automatic && !explicit && !chat).await? {
             progress::Session::Owner(owner) => break owner,
             progress::Session::Skip if explicit => break progress::Owner::local(),
+            progress::Session::Skip if chat => return Err(self_wait()),
             progress::Session::Skip => return Ok(()),
             progress::Session::Following(stream) => {
                 eprintln!("Following the current Quip update. Ctrl-C stops watching.");
@@ -407,6 +438,9 @@ async fn update(
             }
         }
     }
+    // Give the daemon a chance to yield between automatically scheduled
+    // turns only while a live updater can activate a verified candidate.
+    let _waiting_for_turn = (options.automatic && options.wait).then(|| queue.announce_wait());
     let mut waiting = None;
     loop {
         if options.automatic && !auto_enabled(&paths) {

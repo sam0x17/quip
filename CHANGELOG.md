@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- Try an experimental session with the official Antigravity CLI using
+  `quip session external antigravity --cwd PATH`. Review the folder,
+  choose from the offered models and settings, and confirm each prompt.
+  This works with a simulated agent in tests. Live account verification
+  is still pending.
 - Chats can see how many more side agents they can start and, on a shared
   local model, how many could run now or while the chat waits. Change
   **Encourage use of side agents** in `/settings` or override it for a
@@ -1226,6 +1231,15 @@ journal format or the library APIs.
   `/settings`, which also holds the rows that save at once, or `/appearance`.
 
 ### Fixed
+
+- A waiting automatic update gets a chance to restart Quip before the
+  next scheduled goal or agent turn. Active turns and background jobs
+  still finish first. A failed shutdown check keeps its reason for
+  diagnosis.
+- Running `quip update --wait` inside a chat on the same daemon now
+  explains how to update from a separate terminal. This also covers a
+  plain update that would wait for an existing installer or the chat
+  itself to finish.
 
 - During long turns, the automatic updater continues checking for new
   revisions every five minutes. A failed refresh leaves the queued build

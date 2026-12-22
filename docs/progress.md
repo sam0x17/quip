@@ -174,9 +174,11 @@ review the new settings before saving those switches.
 
 The experimental [Antigravity transfer](interchange.md#antigravity-cli)
 reads a selected CLI history over ACP after workspace consent. Export
-creates a private Markdown file for manual attachment. The test suite
-uses synthetic histories. A live Antigravity account and model access
-remain unverified.
+creates a private Markdown file for manual attachment. A separate
+interactive command starts a native session, displays the agent's
+settings and asks before each prompt. The test suite uses synthetic
+histories and a simulated agent. Model access and cancellation on a
+live Antigravity account remain unverified.
 
 Linux setup still downloads Q3_K_M. The catalog also pins Q4_K_M for
 both variants. Quip checks verified GGUF files against their own tier

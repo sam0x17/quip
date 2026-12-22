@@ -37,6 +37,7 @@ use tokio::{
     task::JoinSet,
 };
 
+mod handoff;
 mod uploads;
 
 type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
@@ -599,6 +600,7 @@ async fn serve_inner(
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut settings_watch = tokio::time::interval(Duration::from_millis(500));
         settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut handoff = handoff::UpdateHandoff::default();
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
@@ -627,12 +629,14 @@ async fn serve_inner(
                 }
                 _ => {}
             }
-            let goal_deadline = if admission.is_open() {
+            let recheck = handoff.check(&paths, &lifecycle, supervisor.as_ref(), engine_change.is_some());
+            let schedule = admission.is_open() && recheck.is_none();
+            let goal_deadline = if schedule {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
             } else {
                 None
             };
-            let agent_deadline = if admission.is_open() {
+            let agent_deadline = if schedule {
                 supervisor.as_ref().and_then(Supervisor::agent_deadline)
             } else {
                 None
@@ -648,7 +652,14 @@ async fn serve_inner(
             }
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
+                () = async { tokio::time::sleep_until(recheck.expect("update handoff")).await },
+                    if recheck.is_some() => {},
                 Some(control) = lifecycle_controls.recv() => {
+                    // One attempt per boundary. Prepare takes over admission
+                    // itself and refusal or abort must let work resume.
+                    if !matches!(control.command, LifecycleCommand::Inspect) {
+                        handoff.release(supervisor.as_ref());
+                    }
                     // An update waits for the engine through the ordinary
                     // ticketed refusal. Neither Prepare nor its matching
                     // Abort should stop a probe or an inventory swap.
@@ -892,7 +903,7 @@ async fn serve_inner(
                     engine.as_mut().expect("engine controller").exited();
                 },
                 _ = async { auto_probe.as_mut().expect("automatic probe timer").tick.tick().await },
-                    if auto_probe.is_some() && engine_change.is_none() && admission.is_open() => {
+                    if auto_probe.is_some() && engine_change.is_none() && schedule => {
                     let timer = auto_probe.as_mut().expect("automatic probe timer");
                     if !timer.elapsed() { continue; }
                     let automatic = transitions::Waiting { automatic_probe: true, ..waiting };
@@ -928,7 +939,7 @@ async fn serve_inner(
                     }
                 },
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
-                    if agent_signal.is_some() && admission.is_open() => {
+                    if agent_signal.is_some() && schedule => {
                     if !admission.is_open() { continue; }
                     if let Err(error) = supervisor.as_mut().expect("enabled supervisor").schedule_agents().await {
                         break Err(error);

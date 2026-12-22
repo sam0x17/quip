@@ -2573,7 +2573,17 @@ another process keeps priority. The daemon can report active work on a
 read-only inspection. Once it looks idle, the normal shutdown checks
 still run before anything switches.
 
-To check immediately, run `quip update --wait`. To disable background checks,
+If an automatic updater is waiting with an approved build when the last
+turn finishes, the daemon can briefly defer the next automatic goal or
+agent run. This lets the updater observe the idle interval. Explicit
+requests and ongoing work take priority. A stale queue file alone never
+delays scheduling. A refused shutdown keeps its reason in the last
+shutdown receipt even when the installer aborts the ticket.
+
+To check immediately, run `quip update --wait` in a separate terminal.
+Running it in a chat on that same daemon would make Quip wait for its
+own command to finish. Quip detects that case and exits with code 3.
+To disable background checks,
 clear **Automatic Quip updates** in `/settings` or set `auto_update = false`
 in `~/.quip/settings.toml`. Each check reads the current setting. An automatic
 updater also checks it again after building and while waiting for idle work.
@@ -5975,6 +5985,35 @@ Run `cargo test -p quip-cli --test skill_transfer -- antigravity` for a
 synthetic trip through the CLI, daemon, resumed chat and local export.
 The fixture handles only ACP initialization, listing and loading. Production
 client behavior, including workspace hooks, still needs separate validation.
+
+### Antigravity interactive sessions
+
+The [interactive command](interchange.md#start-a-new-session-in-the-official-agent)
+uses a separate ACP v1 connection. It targets the official CLI 1.5.30 on
+Linux and macOS. It sends no initial history, filesystem or terminal
+capabilities, or additional MCP servers. The agent owns authentication,
+model availability, workspace execution, billing and native session storage.
+Quip retains only a private local receipt with the workspace and session
+ID. It creates no ordinary Quip chat.
+
+Select controls come from the new session, replacements after setting
+changes and session notifications. Quip uses the returned IDs and retires
+old choices on each replacement. Missing controls do not imply support
+for any particular model, context length or output limit.
+
+The client accepts one reviewed text prompt at a time. Its local bounds
+include 64 KiB for that text, 1 MiB per frame, 16 MiB of incoming data
+and 2 MiB of public answer text per turn. The terminal's line limit can
+be smaller. After an hour, or on interruption, the client requests
+cancellation and waits up to 15 seconds for the original turn's response.
+A lost response requires inspection in the native client. No request
+replays automatically.
+
+Run `cargo test -p quip-cli --test antigravity_chat` for isolated terminal
+checks and `cargo test -p quip-cli --bin quip -- antigravity::` for the
+protocol fixtures. These use no account or network. A real prompt,
+cancellation and reopening the session with an authorized account remain
+to be verified.
 
 ### Claude Code and Codex sessions
 

@@ -19,6 +19,7 @@ const RECORD: &str = "pending-update.json";
 const LOCK: &str = "pending-update.lock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const SOURCE_CHECK_LOCK: &str = "source-update.lock";
+const WAIT_NOTICE: &str = "source-update-waiting.lock";
 const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
 /// Shared by every terminal using this installation.
 pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -170,6 +171,22 @@ impl UpdateQueue {
     /// discovery and activation. A missing indicator never stops a build.
     pub fn announce_build(&self) -> Option<impl Drop + use<>> {
         self.config.try_lock(crate::daemon_state::BUILD_NOTICE).ok()
+    }
+
+    /// Give the running daemon a chance to yield between automatic turns.
+    /// Keep this separate from the discovery and activation locks so a
+    /// refresh or retry can run without withdrawing the notice.
+    pub fn announce_wait(&self) -> Option<impl Drop + use<>> {
+        self.config.try_lock(WAIT_NOTICE).ok()
+    }
+
+    /// A pending file on its own could outlive the updater. A lock on
+    /// its own says nothing about the state directory or the approval.
+    pub(crate) fn waiting_approval(paths: &RuntimePaths) -> Option<(CommandId, String)> {
+        if !crate::daemon_state::notice_held(paths, WAIT_NOTICE) {
+            return None;
+        }
+        Self::open(paths).ok()??.pending_approval().ok()?
     }
 
     pub fn has_pending(&self) -> Result<bool> {

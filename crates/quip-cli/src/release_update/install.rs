@@ -56,6 +56,8 @@ const UPDATED_FROM: &str = "--updated-from";
 pub(super) enum Failure {
     /// Nothing changed, so the chat can open on the running version.
     Unchanged(String),
+    /// A command in the active chat would wait for itself to finish.
+    SelfWait,
     /// Ctrl-C before anything changed.
     Cancelled,
     /// The service or the launcher may have changed. Stop and report.
@@ -242,6 +244,17 @@ enum Found {
     Ours,
     /// It runs another build, such as a Git install's, so it is left alone.
     Other,
+}
+
+impl Found {
+    // Release updates always wait when switching the service, even
+    // without --wait. Updating only the launcher does not need an idle turn.
+    fn check_wait(self, from_own_chat: bool) -> Result<(), Failure> {
+        if self == Self::Ours && from_own_chat {
+            return Err(Failure::SelfWait);
+        }
+        Ok(())
+    }
 }
 
 /// What an update did with the user service.
@@ -439,6 +452,7 @@ impl Update<'_> {
             () = interrupts.recv() => return Err(Failure::Cancelled),
             found = self.find_service() => found?,
         };
+        found.check_wait(update_cli::from_own_chat(self.request.paths))?;
         let build = self
             .request
             .store
@@ -744,6 +758,7 @@ pub(super) async fn interactive(request: &Request<'_>, offered: &Version) -> Opt
     let report = match &outcome {
         Ok(done) => done.json().map_err(|error| error.to_string()),
         Err(Failure::Unchanged(message) | Failure::Stopped(message)) => Err(message.clone()),
+        Err(Failure::SelfWait) => Err(update_cli::SELF_WAIT.to_owned()),
         Err(Failure::Cancelled) => Err(format!("Update cancelled. Quip {current} is unchanged.")),
     };
     owner.finish(report.as_deref().map_err(Clone::clone)).await;
@@ -762,6 +777,7 @@ pub(super) async fn interactive(request: &Request<'_>, offered: &Version) -> Opt
             Some(exec(&request.install.launcher, Some(current)))
         }
         Err(Failure::Unchanged(message)) => pause(&message).await,
+        Err(Failure::SelfWait) => pause(update_cli::SELF_WAIT).await,
         Err(Failure::Cancelled) => {
             eprintln!("Update cancelled. Quip {current} is unchanged.");
             Some(130)
@@ -841,6 +857,7 @@ pub(super) async fn command(
             Err(format!("update cancelled; Quip {current} is unchanged").into())
         }
         Err(Failure::Unchanged(message) | Failure::Stopped(message)) => Err(message.into()),
+        Err(Failure::SelfWait) => Err(update_cli::self_wait()),
     }
 }
 
@@ -922,6 +939,17 @@ mod tests {
                 .unwrap(),
             "quip-cli@1.0.0-beta.2"
         );
+    }
+
+    #[test]
+    fn a_release_can_update_only_the_launcher_from_its_own_chat() {
+        assert!(matches!(
+            Found::Ours.check_wait(true),
+            Err(Failure::SelfWait)
+        ));
+        assert!(Found::Ours.check_wait(false).is_ok());
+        assert!(Found::Other.check_wait(true).is_ok());
+        assert!(Found::Absent.check_wait(true).is_ok());
     }
 
     #[test]

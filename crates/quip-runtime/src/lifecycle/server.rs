@@ -117,11 +117,18 @@ impl Lifecycle {
     ) -> LifecycleStatus {
         let mut status = self.status();
         status.update_busy = status.admission_open
-            && (engine_changing
-                || self.admission.pending() != 0
-                || supervisor.is_some_and(Supervisor::blocks_update)
-                || self.ephemeral_chats.blocks_update());
+            && self.blocks_update(
+                supervisor.is_some_and(Supervisor::blocks_update),
+                engine_changing,
+            );
         status
+    }
+
+    pub(crate) fn blocks_update(&self, owned: bool, engine_changing: bool) -> bool {
+        owned
+            || engine_changing
+            || self.admission.pending() != 0
+            || self.ephemeral_chats.blocks_update()
     }
 
     fn transition(&mut self, phase: ShutdownPhase, reason: Option<String>) -> Result<()> {
@@ -404,7 +411,18 @@ impl Lifecycle {
                         "committed shutdown cannot be aborted",
                     ));
                 }
-                if self.transition(ShutdownPhase::Aborted, None).is_ok() {
+                // A controller aborts a refused preparation to release its
+                // ticket. Keep that refusal in the receipt across repeated
+                // aborts so the last busy check remains diagnosable.
+                let reason = self
+                    .status
+                    .operation
+                    .as_ref()
+                    .filter(|op| {
+                        matches!(op.phase, ShutdownPhase::Refused | ShutdownPhase::Aborted)
+                    })
+                    .and_then(|op| op.reason.clone());
+                if self.transition(ShutdownPhase::Aborted, reason).is_ok() {
                     self.engine_shutdown = None;
                     self.admission.set_open(true);
                 }

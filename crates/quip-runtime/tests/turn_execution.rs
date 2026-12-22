@@ -102,6 +102,8 @@ mod tool_patch;
 mod tool_selection;
 #[path = "turn_execution/tool_summaries.rs"]
 mod tool_summaries;
+#[path = "turn_execution/update_handoff.rs"]
+mod update_handoff;
 
 /// What a tool result's model-visible `text` holds without the
 /// `<untrusted-ID …>` and `</untrusted-ID>` delimiters that enclose every

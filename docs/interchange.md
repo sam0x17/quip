@@ -15,6 +15,58 @@ detailed rules and the JSON each command prints.
 
 ## Antigravity CLI
 
+### Start a new session in the official agent
+
+The experimental command below lets you talk to [Antigravity
+CLI](https://antigravity.google/docs/cli/acp/) from a terminal. This is
+separate from transferring a conversation. Quip has only tested it with a
+simulated agent. Model access, permissions and cancellation on a real
+account remain unverified.
+
+Install the official `agy` executable in an absolute directory on `PATH`.
+Sign in directly with `agy login` and check your account with
+`agy login --status`. Choose a project you trust.
+
+```sh
+quip session external antigravity --cwd ~/project
+```
+
+1. Check the folder before starting. The command runs
+   `agy acp --process-per-session` there. Workspace hooks and tools
+   Antigravity already allows can execute commands or modify files.
+   Project data can reach the service and requests can use your quota.
+2. Use `/settings` and choose a number to change an offered setting.
+   Selecting a model can change the available effort levels. Open
+   `/settings` again to see the updated choices. Quip only shows options
+   and context usage that the agent reports. The normal Quip model,
+   permissions and chat history stay unchanged.
+3. Enter one line and review the text, folder and settings before
+   sending. Watch for terminal line length limits when pasting. Quip
+   discards additional pasted lines before each decision. A blank
+   confirmation declines. The official agent handles tools. If it asks
+   permission, check the title and scope and type the number of your
+   choice. Press Enter to cancel that request. A change to the tool,
+   mode or settings invalidates a pending decision. If a mode change
+   clears the menu, wait for the agent to report fresh choices or check
+   the session in the official CLI.
+4. Quip shows tool progress and complete lines as they arrive. It holds
+   incomplete or potentially sensitive text until it can filter the
+   whole answer. Private reasoning, raw tool arguments and attachments
+   stay hidden. Filtering cannot recognize every secret.
+5. Type `/quit` between prompts to leave. During a turn, Ctrl+C requests
+   cancellation and waits for the agent’s answer before exiting. Work
+   can finish before cancellation, and edits can remain on disk. Quip
+   never retries the prompt automatically.
+
+Before the first prompt Quip writes a private receipt with just the
+workspace and session ID to `antigravity-sessions/` in your Quip config
+folder. If the connection drops, check that receipt against the CLI
+session list in the same folder before sending anything else. Use
+`agy --conversation ID` with the verified session ID to continue there.
+If there is no receipt, use the native session list. Check `agy usage`
+for quota information and `agy models` for models available to the
+account. Quip does not switch accounts or services.
+
 ### Bring a conversation into Quip
 
 Use a **trusted source folder**. Listing and previewing both start `agy acp

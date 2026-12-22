@@ -1,0 +1,45 @@
+#!/bin/sh
+# Synthetic peer. Record every input before answering so retries and extra
+# instructions are visible even when the terminal output looks correct.
+set -eu
+pwd -P > "$HOME/cwd"
+test "$*" = "acp --process-per-session"
+test -z "${TEST_TOKEN-}"
+echo hidden-stderr >&2
+model() {
+    printf '{"id":"backend","type":"select","category":"model","name":"Model","currentValue":"%s","options":[{"name":"Standard","value":"one"},{"name":"Deluxe","value":"two"}]}' "$1"
+}
+
+turn=3
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$HOME/requests"
+    case "$request" in
+        *'"method":"initialize"'*)
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*)
+            if test -f "$HOME/login-needed"; then
+                echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"hidden-error"}}'
+            else
+                printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"wire-session","configOptions":[%s]}}\n' "$(model one)"
+            fi ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[%s]}}\n' "$(model two)"
+            turn=4 ;;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"wire-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting review.\n"}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/request_permission","id":"review","params":{"sessionId":"wire-session","toolCall":{"toolCallId":"read","title":"Inspect files","rawInput":"hidden-arguments"},"options":[{"optionId":"ok","kind":"allow_once","name":"Proceed"},{"optionId":"deny","kind":"reject_once","name":"Skip"}]}}' ;;
+        *'"outcome":"selected"'*)
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"wire-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reviewed. synthetic-"}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"wire-session","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hidden-thought"}}}}'
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"wire-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"private-value"}}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$turn" ;;
+        *'"method":"session/cancel"'*) ;;
+        *'"outcome":"cancelled"'*)
+            if test -f "$HOME/lost"; then exit 1; fi
+            reason=cancelled
+            if test -f "$HOME/completed"; then reason=end_turn; fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$turn" "$reason" ;;
+        *) exit 2 ;;
+    esac
+done
+: > "$HOME/closed"

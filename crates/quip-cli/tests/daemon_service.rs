@@ -4,7 +4,7 @@ use quip_runtime::settings::{
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -77,6 +77,82 @@ fn run_bounded(mut command: Command) -> Output {
         ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     child.wait_within(Duration::from_secs(10));
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_chat_cannot_wait_for_its_own_daemon_to_update() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let fixture = Fixture::new();
+    let paths = quip_runtime::RuntimePaths::new(&fixture.state, &fixture.config).unwrap();
+    drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+    let alias = fixture.state.with_file_name("alias");
+    symlink(&fixture.state, &alias).unwrap();
+    let session = quip_types::SessionId::new().to_string();
+    let shell = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command
+            .env("QUIP_SESSION_ID", &session)
+            .env("QUIP_HOME", &alias)
+            .env("QUIP_CONFIG_HOME", &fixture.config);
+        command
+    };
+    let blocked = |output: Output| {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("separate terminal"), "{stderr}");
+        assert!(!stderr.contains(&session));
+    };
+    blocked(run_bounded(shell(&["update", "--wait"])));
+    let lock = fixture.state.join("update-watch.lock");
+    assert!(!lock.exists());
+
+    // A plain command also follows an existing installer. Leave its
+    // socket unanswered so joining it would trip the test deadline.
+    let owner = fs::File::create(lock).unwrap();
+    owner.try_lock().unwrap();
+    let listener = UnixListener::bind(fixture.state.join("update.sock")).unwrap();
+    blocked(run_bounded(shell(&["update"])));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn update_wait_protection_is_local_to_the_calling_chat() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let session = quip_types::SessionId::new().to_string();
+    let check = |args: &[&str], state: &Path, config: &Path, id: Option<&str>| {
+        let mut command = fixture.command(args);
+        command
+            .env_remove("QUIP_SESSION_ID")
+            .env("QUIP_HOME", state)
+            .env("QUIP_CONFIG_HOME", config);
+        if let Some(id) = id {
+            command.env("QUIP_SESSION_ID", id);
+        }
+        // The fixture omits HOME. Reaching the normal updater's
+        // preflight stops the test before discovery or service calls.
+        let output = run_bounded(command);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("HOME is unset"), "{args:?}: {stderr}");
+    };
+    let wait = &["update", "--wait"];
+    check(wait, &fixture.state, &fixture.config, None);
+    check(wait, &fixture.state, &fixture.config, Some("invalid"));
+    check(wait, &other.state, &fixture.config, Some(&session));
+    check(wait, &fixture.state, &other.config, Some(&session));
+    check(&["update"], &fixture.state, &fixture.config, Some(&session));
+    for args in [
+        ["update", "--install-path", "/unused/quip"],
+        ["update", "--automatic", "--wait"],
+    ] {
+        check(&args, &fixture.state, &fixture.config, Some(&session));
+    }
 }
 
 #[test]

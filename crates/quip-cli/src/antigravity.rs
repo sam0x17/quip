@@ -1,5 +1,5 @@
-//! Read an explicitly selected workspace through the official Antigravity CLI.
-//! No prompt, tool, authentication, terminal or filesystem request is supported.
+//! Talk to the official Antigravity CLI in an explicitly selected workspace.
+//! The read-only list and import paths never create sessions or send prompts.
 
 use crate::exit::{CliExit, ExitCode};
 use quip_external_session::{
@@ -23,8 +23,12 @@ use tokio::{
     time::timeout,
 };
 
+mod chat;
+mod setup;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use chat::chat;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -67,6 +71,12 @@ fn replay_error(error: ReplayError) -> Box<dyn std::error::Error> {
     refusal(&error.to_string())
 }
 
+fn unsafe_character(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 impl Workspace {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let env = quip_runtime::interchange_client::EnvView::from_vars(std::env::vars_os());
@@ -82,7 +92,7 @@ impl Workspace {
         let text = path
             .to_str()
             .ok_or_else(|| refusal("Antigravity requires a UTF-8 workspace path."))?;
-        if text.chars().any(char::is_control) || secrets.redact(text) != text {
+        if text.chars().any(unsafe_character) || secrets.redact(text) != text {
             return Err(refusal(
                 "Choose a workspace whose name contains no credential values or control characters.",
             ));
@@ -270,28 +280,52 @@ pub(crate) async fn confirm() -> Result<bool> {
     Ok(receive.await??)
 }
 
+// Field order matters on an early return. Signal the group before the
+// process handle can reap its leader and allow the group ID to be reused.
+struct ClientProcess {
+    group: ClientGroup,
+    child: tokio::process::Child,
+}
+
+impl ClientProcess {
+    fn start(mut cmd: Command) -> Result<Self> {
+        // Never print the client's stderr or propagate a server error body.
+        let child = cmd
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Could not start Antigravity. Check that agy acp --help works.")?;
+        let group = ClientGroup(
+            child
+                .id()
+                .and_then(|id| Pid::from_raw(id as i32))
+                .ok_or(CLOSED)?,
+        );
+        Ok(Self { group, child })
+    }
+
+    async fn close(mut self, graceful: bool) -> Result<()> {
+        if graceful {
+            let _ = timeout(Duration::from_secs(2), self.group.allow_shutdown()).await;
+        }
+        drop(self.group);
+        self.child.wait().await?;
+        Ok(())
+    }
+}
+
 async fn run(
-    mut cmd: Command,
+    cmd: Command,
     cwd: &str,
     selection: Selection<'_>,
     deadline: Duration,
     secrets: KnownSecrets,
 ) -> Result<Output> {
-    // Never print the client's stderr or propagate a server error body.
-    let mut child = cmd
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Could not start Antigravity. Check that agy acp --help works.")?;
-    let group = ClientGroup(
-        child
-            .id()
-            .and_then(|id| Pid::from_raw(id as i32))
-            .ok_or(CLOSED)?,
-    );
+    let mut process = ClientProcess::start(cmd)?;
+    let child = &mut process.child;
     let result = {
         let mut client = Client {
             input: BufReader::new(child.stdout.take().ok_or(CLOSED)?),
@@ -303,11 +337,7 @@ async fn run(
         timeout(deadline, client.read(cwd, selection)).await
     };
     // Closing stdin first lets the ACP host shut down its own worker.
-    if result.is_ok() {
-        let _ = timeout(Duration::from_secs(2), group.allow_shutdown()).await;
-    }
-    drop(group);
-    child.wait().await?;
+    process.close(result.is_ok()).await?;
     result.map_err(|_| "Timed out reading Antigravity. Check agy login and try again.")?
 }
 

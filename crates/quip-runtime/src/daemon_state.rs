@@ -198,10 +198,14 @@ pub(crate) const BUILD_NOTICE: &str = "source-update-building.lock";
 /// A best-effort local footer indicator. This file has no part in
 /// serializing updates. A build that exits leaves no stale notice.
 pub fn building_update(paths: &RuntimePaths) -> bool {
+    notice_held(paths, BUILD_NOTICE)
+}
+
+pub(crate) fn notice_held(paths: &RuntimePaths, name: &str) -> bool {
     use rustix::fs::{Mode, OFlags, open};
     use std::os::unix::fs::MetadataExt;
     let Ok(fd) = open(
-        paths.config.join(BUILD_NOTICE),
+        paths.config.join(name),
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {

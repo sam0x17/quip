@@ -119,7 +119,7 @@ async fn chat_during_pause(
 
 /// Cancel the held goal while a user turn has the chat. The second goal
 /// must keep its place in the queue until the chat is free.
-async fn queue_behind_user_turn(
+pub(super) async fn queue_behind_user_turn(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,

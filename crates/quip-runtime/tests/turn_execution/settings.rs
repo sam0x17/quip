@@ -1230,7 +1230,11 @@ async fn compact_charges_blocked_images_as_their_placeholder() {
 }
 
 /// Starts a daemon from the settings saved now, as `quip daemon run` does.
-async fn goal_daemon(fixture: &Fixture, endpoint: &str, store: &SettingsStore) -> (Daemon, Client) {
+pub(super) async fn goal_daemon(
+    fixture: &Fixture,
+    endpoint: &str,
+    store: &SettingsStore,
+) -> (Daemon, Client) {
     let saved = store.load().unwrap();
     let mut config = ExecutionConfig::qwen(
         endpoint,

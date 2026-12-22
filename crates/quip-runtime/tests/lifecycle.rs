@@ -580,6 +580,20 @@ async fn ordinary_busy_stop_refuses_without_pausing_and_restores_admission() {
             .unwrap(),
         refused
     );
+    for _ in 0..2 {
+        let aborted = bounded(abort_shutdown(&mut client, &ticket)).await.unwrap();
+        assert!(aborted.admission_open);
+        assert_eq!(phase(&aborted), ShutdownPhase::Aborted);
+        assert_eq!(
+            aborted.operation.as_ref().unwrap().reason,
+            refused.operation.as_ref().unwrap().reason
+        );
+        assert_eq!(
+            read_shutdown_receipt(&fixture.paths, &ticket).unwrap(),
+            aborted.operation
+        );
+    }
+    assert_eq!(get_run(&mut client, running.id).await, running);
     daemon.stop().await;
 }
 
