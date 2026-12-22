@@ -85,16 +85,16 @@ pub(crate) fn retire_update_answer(
 /// Settle the run's started coordination calls whose outcome the journal
 /// knows. Returns whether it settled any.
 pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
-    if !schema_available(c)? {
-        return Ok(false);
-    }
+    // A first wake_timer call interrupted before its effect can have
+    // started on a journal that has not activated any agent tables yet.
     let started: Vec<ToolInvocationId> = records(
         c,
         "SELECT json_quote(id) FROM tools WHERE run_id = ?1 AND state = 'started'
-         AND json_extract(record, '$.name') IN
-            ('agent_wait', 'agent_spawn', 'agent_send', 'agent_interrupt', 'agent_follow_up')
+         AND (json_extract(record, '$.name') = 'wake_timer' OR
+            (?2 AND json_extract(record, '$.name') IN
+            ('agent_wait', 'agent_spawn', 'agent_send', 'agent_interrupt', 'agent_follow_up')))
          ORDER BY id",
-        [run.id.to_string()],
+        params![run.id.to_string(), schema_available(c)?],
     )?;
     let mut settled = false;
     for id in started {
@@ -125,6 +125,16 @@ fn known_outcome(
         return Err(StoreError::Corrupt(
             "coordinated invocation does not match its started record".into(),
         ));
+    }
+    if invocation.name == "wake_timer" {
+        let Some(details) = wake_timers::receipt(c, run.lease(), invocation)? else {
+            return Ok(Some(not_applied()));
+        };
+        return Ok(Some(ToolOutcome {
+            content: vec![ContentBlock::text(details.to_string())],
+            is_error: false,
+            structured_content: details,
+        }));
     }
     if invocation.name == "agent_wait" {
         let Some(wait) = turns::recover_registered_wait(c, run, invocation)? else {

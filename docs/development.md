@@ -23,24 +23,20 @@ such as an urgent fix or a change that needs its own rollback.
 
 ## Toolchains and checks
 
-Use Rust 1.100.0 for development, as pinned in `rust-toolchain.toml`. The minimum
+Use the latest stable Rust for development. The minimum
 supported Rust version (MSRV) is 1.89.0, and every crate uses edition 2024. Install
 Rust through rustup, plus the platform's C compiler and linker. The store builds
 its bundled SQLite dependency. No model, GPU, Node.js, or Python inference
 environment is needed for the foundation checks.
 
 ```sh
-rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-rustup toolchain install 1.89.0 --profile minimal
+rustup toolchain install stable --profile minimal --component rustfmt --component clippy
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo check --workspace --all-targets --all-features --locked
 cargo test --workspace --all-targets --all-features --locked
 cargo test --workspace --doc --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --locked
-cargo +1.89.0 check --workspace --all-targets --all-features --locked
-cargo +1.89.0 test --workspace --all-targets --all-features --locked
-cargo +1.89.0 test --workspace --doc --all-features --locked
 python3 scripts/check-reference-name.py
 ```
 
@@ -57,9 +53,10 @@ or in a serde rename. A literal that occurs more or fewer times than listed
 fails too, so a new use needs the allowlist changed and an exception goes when its
 need does.
 
-Keep `Cargo.lock` checked in. Dependency updates must pass on both compilers;
-raising the MSRV requires an explicit change to the workspace metadata, CI,
-and this document.
+Keep `Cargo.lock` checked in. When a dependency, language feature or other
+change might require a newer compiler, run the [manual compatibility
+check](#ci-and-packaging). Raising the MSRV requires an explicit change
+to the workspace metadata, CI and this document.
 
 ## Development chats
 
@@ -8367,17 +8364,19 @@ before rolling back to a build that rejects unknown settings.
 
 When enabled and `agent_spawn` is offered, a short note accompanies the
 request time outside the saved conversation and cached system prompt.
-It reports room under the current depth, direct child and descendant limits.
-For a managed pool, Quip prices another request on the selected model at
-the ordinary child window. It counts live reservations and estimates again
-with just the current reservation released. Both figures respect the agent
-limits. If no default child fits alongside the parent, the note distinguishes
-concurrent tasks from parallel generation. A child can keep details out of
-the parent chat while sharing its model time. Answer-only runs omit the note.
-Other queued work can take the space first. No slot is reserved and
-the hint never grants permission. If a capacity estimate is unavailable,
-the note gives only the agent limit. If the journal is busy, Quip can skip
-the note entirely.
+Quip labels the hint as runtime capacity. The total counts additional
+agents under the depth, direct child and descendant limits, including
+children that could start now and queue for model time.
+
+Quip estimates parallel generation at the child window on the selected
+model twice, first with the parent generating and then with only the
+parent's reservation released. Both counts are part of the total. A
+shared pool prices the new work against the current reservations.
+Independent workers count compatible copies and subtract running and
+waiting requests. Other work can take the space first. The estimate
+reserves no resources and grants no permissions. If Quip cannot estimate
+parallel capacity, the hint says so. Answer-only runs omit the hint.
+A busy journal can also cause Quip to skip it.
 
 Before spawning a child, the parent can call `agent_list` with
 `capacity=true` alone. The response describes default and full child
@@ -8633,7 +8632,32 @@ the user already, so they are quiet notes in `/agents inbox` that the user can
 answer as the chat. A reminder a full mailbox drops is tried again 5 minutes
 later.
 
-For a delayed check in a saved chat, call `agent_wait` with
+For a user-requested reminder in a saved root chat outside a goal,
+use `wake_timer`. For example,
+`{"action":"schedule","name":"build","prompt":"Check the build and report changes","every_seconds":840}`
+requests a recurring check. Replace `every_seconds` with `after_seconds`
+for a one-time delay. Use exactly one positive whole-second delay. Names
+use 1 to 64 ASCII letters, digits, hyphens or underscores. Prompts can
+use up to 4,096 bytes. The chat can hold 16 timers across its branches.
+Scheduling the same name and arguments preserves its deadline. Changing
+the arguments replaces it on the current branch.
+
+`{"action":"list"}` shows the branch's timers. Use
+`{"action":"cancel","name":"build"}` to cancel one, or open `/timers`
+in the terminal. Terminal cancellation checks the original invocation
+so it cannot remove a replacement. A wake that has already started
+continues. Archiving the chat removes its schedules.
+
+The daemon saves each schedule with a receipt in the journal. Sending
+messages, closing the terminal and unloading the model leave the schedule
+intact. A due timer waits for its branch to be active and the chat to be
+available. The daemon claims the wake and advances the schedule in one
+transaction. Missed intervals coalesce into one wake, keeping the original
+cadence. A timer grants no permissions. Existing Gent schedules continue
+to deliver messages. Quip omits Gent's scheduling tools from its native
+integration to avoid scheduling a check twice.
+
+For an interruptible delay in a saved chat, call `agent_wait` with
 `{"kind":"timer","timeout_seconds":1200}` to check back in 20 minutes.
 Timers accept 1 to 86,400 seconds. The turn ends and the daemon
 keeps the deadline across restarts. No
@@ -11978,7 +12002,7 @@ When a model's foreground `bash` command times out, a verified stop of
 its process group lets Quip report a failed call and continue the turn.
 If another process holds the output pipe open, Quip records
 `output_pipe_open` and marks the output incomplete. The model sees the
-captured prefix and instructions to inspect status before retrying.
+end of the captured output and instructions to inspect status before retrying.
 Remote work can outlive the local command. Quip never replays it.
 Unverified cleanup, a capture error or an interrupted command transfer
 still requires review. A normal exit or output-limit stop with a pipe
@@ -13356,8 +13380,6 @@ cargo tree -p quip-tui --edges normal,build,dev --prefix none --format '{p} feat
 cargo tree -p quip-hello-extension --edges normal --prefix none --format '{p} features=[{f}]' --locked
 ```
 
-Repeat the checks and isolated TUI build with `cargo +1.89.0` when changing
-features or dependencies.
 The runtime's normal client dependency tree must exclude `quip-store`,
 `quip-agent`, `quip-models`, and `quip-codex-pipe`. The SDK must also exclude
 `quip-runtime`, the MCP client, and native search/process libraries. CI verifies
@@ -13412,9 +13434,9 @@ re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 
-[Checks](../.github/workflows/checks.yml) runs on Ubuntu 24.04 x86_64 with Rust
-1.100.0 and 1.89.0 for every push and pull request, and also on macOS 15 ARM64
-when started by hand (see below). It verifies the runner architecture, builds
+[Checks](../.github/workflows/checks.yml) runs on Ubuntu 24.04 x86_64 with
+the latest stable Rust for every push and pull request. Manual runs can
+also check Rust 1.89.0 or macOS 15 ARM64. CI verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, builds the TUI in isolation with its
 normal/build/development dependency boundary enforced, and runs the reference
@@ -13432,7 +13454,7 @@ empty tmpfs owned by the non-root test user, mode 0700. The workspace
 suite skips the full-volume cases when no mounts are supplied.
 
 The macOS jobs run the [daemon check](../scripts/check-full-filesystem-macos.py)
-on both Rust versions. To run it locally, use
+on each selected Rust version. To run it locally, use
 `/usr/bin/python3 -IB scripts/check-full-filesystem-macos.py` as a regular
 user from the workspace root. It builds the test before mounting a
 private 16 MiB HFS+ sparse image under `/private/tmp`, then exercises the
@@ -13449,17 +13471,19 @@ Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors and the reference name check use the hosted runner's
 Python 3 standard library.
-A second job, `perf-smoke`, runs with Rust 1.100.0 on the same platforms. It
+A second job, `perf-smoke`, runs once per platform with stable Rust. It
 builds `quip` and `quip-perf` in debug and runs `quip-perf smoke --check`,
 then uploads the run directory even when the job fails (see
 [Performance](#performance)).
 
-Hosted macOS runners are costly, so the macOS jobs never run on their own.
-Starting the workflow by hand runs both platforms:
+Manual runs also default to Linux and stable Rust. In **Actions → Checks →
+Run workflow**, select the compatibility option to include Rust 1.89.0.
+The separate macOS option adds paid runners. The same options work with
+the GitHub CLI and can be combined.
 
 ```sh
-gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH
-gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH -f macos=false  # Linux only
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH -f msrv=true -f macos=false
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH -f macos=true
 ```
 
 Test macOS changes on a Mac before pushing them, and start a macOS run before
@@ -13522,13 +13546,10 @@ outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
-Python 3.11 or later in a clean checkout. The first command uses the
-checkout's pinned compiler. The second runs the same build on the minimum
-supported compiler.
+Python 3.11 or later in a clean checkout on stable Rust.
 
 ```sh
 python3 scripts/rehearse-packages.py
-RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
 ```
 
 Cargo reads the workspace lock and fetches any missing dependencies into its

@@ -70,9 +70,15 @@ impl Store {
         if !schema_available(&self.connection)? {
             return Ok(Vec::new());
         }
+        let candidates = if schema::version(&self.connection)? >= schema::WAKE_TIMER_SCHEMA_VERSION
+        {
+            CANDIDATES_WITH_TIMERS
+        } else {
+            CANDIDATES
+        };
         page_records(
             &self.connection,
-            CANDIDATES,
+            candidates,
             params![
                 after.map(|id| id.to_string()).unwrap_or_default(),
                 limit,
@@ -328,8 +334,10 @@ impl Store {
 // for example when a required child still owes a result. Look for steering
 // on the goal's active branch independently of jobs and wait records.
 // Timed retries have their own deadline. The controller rechecks the reason.
-const CANDIDATES: &str = concat!(
-    "WITH candidates(id) AS (
+macro_rules! candidates {
+    ($scheduled:literal) => {
+        concat!(
+            "WITH candidates(id) AS (
          SELECT id FROM agents WHERE state = 'pending'
          UNION
          SELECT id FROM agents WHERE state = 'paused'
@@ -370,24 +378,44 @@ const CANDIDATES: &str = concat!(
              JOIN agent_mail a ON a.id = m.id
              JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE ",
-    answer_wanted!(),
-    " AND ",
-    wakes!("?3"),
-    "
+            answer_wanted!(),
+            " AND ",
+            wakes!("?3"),
+            "
          UNION
          SELECT a.id FROM agents a WHERE a.state = 'waiting'
                AND json_extract(a.record, '$.reason') = 'awaiting answer'
                AND NOT EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
                               WHERE q.sender = a.id AND ",
-    awaited!(),
-    ")
+            awaited!(),
+            ")
          UNION
-         SELECT session_id FROM agent_turns WHERE owes_turn = 1
+         SELECT session_id FROM agent_turns WHERE owes_turn = 1",
+            $scheduled,
+            "
      )
      SELECT json_quote(id) FROM candidates
      WHERE id > ?1
        AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
      ORDER BY id LIMIT ?2"
+        )
+    };
+}
+
+const CANDIDATES: &str = candidates!("");
+// Never let a scheduled prompt turn into a goal wake or a request on
+// another branch. Only the claim checks for a live agent_wait because a
+// stale registration may still belong to an old branch or a closed goal.
+const CANDIDATES_WITH_TIMERS: &str = candidates!(
+    " UNION
+         SELECT w.session_id FROM wake_timers w INDEXED BY wake_timers_due
+           JOIN sessions s ON s.id=w.session_id AND s.active_branch=w.branch_id
+         WHERE w.due=1 AND w.session_id > ?1
+           AND NOT EXISTS(SELECT 1 FROM goal_heads g
+                          WHERE g.session_id=w.session_id AND g.slot='active')
+           AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.session_id
+                          AND r.state NOT IN ('completed','cancelled'))
+           AND NOT EXISTS(SELECT 1 FROM queued_inputs q WHERE q.branch_id=w.branch_id)"
 );
 
 /// The agent's unanswered questions whose recipients were cancelled, finished
@@ -867,6 +895,10 @@ fn work(
                 AgentTurnTrigger::AnswerWaitEnded {
                     questions: ended_questions(c, id)?,
                 }
+            } else if agent.is_none()
+                && let Some(wake) = wake_timers::claim(c, limits, chat, now)?
+            {
+                wake
             } else {
                 return Ok(AgentClaim::Idle);
             }
@@ -1080,10 +1112,14 @@ mod tests {
                 2,
             )
             .unwrap();
+        let tx = store.connection.transaction().unwrap();
+        schema::activate_wake_timers(&tx, None).unwrap();
+        tx.commit().unwrap();
         // Each query, and whether it looks up answers by the question they
         // reply to.
         for (name, sql, replies) in [
             ("candidates", CANDIDATES, true),
+            ("scheduled candidates", CANDIDATES_WITH_TIMERS, true),
             ("owed questions", obligations::OWED_QUESTIONS, true),
             ("asked questions", obligations::ASKED_QUESTIONS, true),
             ("waited questions", obligations::WAITED_QUESTIONS, true),
@@ -1139,6 +1175,13 @@ mod tests {
                         plan.join("\n  ")
                     );
                 }
+            }
+            if name == "scheduled candidates" {
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH ") && step.contains("wake_timers_due")),
+                    "scheduled candidates should search due timers:\n  {}",
+                    plan.join("\n  ")
+                );
             }
             assert!(
                 !replies

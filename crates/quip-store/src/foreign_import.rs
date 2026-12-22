@@ -266,17 +266,13 @@ struct ReceiptResult {
 // fixtures need stable IDs, so prepare only the schema part of the import.
 #[cfg(feature = "bench")]
 impl Store {
-    /// Apply the migration for Antigravity histories in a synthetic journal.
+    /// Prepare the import ledger and subsequent steps in a synthetic journal.
     #[doc(hidden)]
     pub fn prepare_benchmark_import_ledger(&mut self) -> Result<()> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        schema::activate_interchange(
-            &tx,
-            self.path.as_deref(),
-            schema::ANTIGRAVITY_SCHEMA_VERSION,
-        )?;
+        schema::activate_interchange(&tx, self.path.as_deref(), schema::SCHEMA_VERSION)?;
         crate::txn::commit(tx, "foreign_import.schema", self.path.as_deref())
     }
 }

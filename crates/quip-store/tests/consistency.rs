@@ -90,7 +90,10 @@ fn seed(db: &Path, current: bool) {
         connection
             .execute_batch(include_str!("../src/foreign_import/antigravity.sql"))
             .unwrap();
-        connection.pragma_update(None, "user_version", 23).unwrap();
+        connection
+            .execute_batch(include_str!("../src/agents/wake_timers.sql"))
+            .unwrap();
+        connection.pragma_update(None, "user_version", 24).unwrap();
         drop(connection);
         store = Store::open(db).unwrap();
     }

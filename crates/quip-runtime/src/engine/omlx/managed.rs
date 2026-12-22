@@ -1281,6 +1281,30 @@ impl ManagedInference {
         self.residency.resident()
     }
 
+    pub(crate) fn model_load(&self, model: &str) -> quip_types::ModelLoad {
+        use quip_types::ModelLoad;
+        let residency = self.residency.model_load(model);
+        if residency == ModelLoad::Unloading {
+            return residency;
+        }
+        // One worker may already be cold while another still serves the
+        // model. Report the last copy's deadline, never the first one's.
+        self.slots
+            .iter()
+            .filter(|slot| slot.model_id == model)
+            .filter_map(|slot| slot.gate.model_load())
+            .max_by_key(|state| match *state {
+                ModelLoad::Active => (6, 0),
+                ModelLoad::Loaded => (5, 0),
+                ModelLoad::Loading => (4, 0),
+                ModelLoad::Idle { remaining_ms } => (3, remaining_ms),
+                ModelLoad::IdleExpired | ModelLoad::Checking => (2, 0),
+                ModelLoad::Unloading => (1, 0),
+                ModelLoad::Unloaded => (0, 0),
+            })
+            .unwrap_or(residency)
+    }
+
     /// How long the engine keeps an idle model loaded, as the residency
     /// follows it.
     #[cfg(test)]

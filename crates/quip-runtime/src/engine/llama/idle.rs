@@ -83,6 +83,9 @@ impl ActivityState {
 /// router has finished it.
 pub(super) struct Activity {
     state: watch::Sender<ActivityState>,
+    /// Last observed state and the observation period the idle task
+    /// actually armed. Updating this must not wake the task itself.
+    observed: std::sync::Mutex<(ModelState, Option<(Instant, Instant)>)>,
     /// One gate per model. The gate owns this activity, so the idle
     /// controller must not keep the gate alive.
     gate: OnceLock<Weak<LlamaGate>>,
@@ -105,9 +108,49 @@ impl Activity {
         };
         Arc::new(Self {
             state: watch::channel(state).0,
+            observed: std::sync::Mutex::new((ModelState::Unloaded, None)),
             gate: OnceLock::new(),
             reading: Mutex::new(()),
         })
+    }
+
+    pub(super) fn observe(&self, model: ModelState) {
+        let mut observed = self.observed.lock().expect("worker observation");
+        // GPU admission polls continue while the worker is idle. Reading
+        // the same model state must preserve the armed unload deadline.
+        if observed.0 != model {
+            *observed = (model, None);
+        }
+    }
+
+    pub(super) fn model_load(&self) -> quip_types::ModelLoad {
+        use quip_types::ModelLoad;
+        let state = *self.state.borrow();
+        let (model, deadline) = *self.observed.lock().expect("worker observation");
+        if state.unloading || state.retiring {
+            return ModelLoad::Unloading;
+        }
+        match model {
+            ModelState::Unloaded | ModelState::Failed { .. } | ModelState::Sleeping => {
+                ModelLoad::Unloaded
+            }
+            ModelState::Loading => ModelLoad::Loading,
+            ModelState::Loaded if state.holds_model() && !state.waiting_slots() => {
+                ModelLoad::Active
+            }
+            ModelState::Loaded => match deadline {
+                Some((since, due)) if since == state.last_activity => {
+                    let remaining_ms =
+                        due.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    if remaining_ms == 0 {
+                        ModelLoad::Checking
+                    } else {
+                        ModelLoad::Idle { remaining_ms }
+                    }
+                }
+                _ => ModelLoad::Loaded,
+            },
+        }
     }
 
     pub fn lease(self: &Arc<Self>) -> ActivityLease {
@@ -210,8 +253,13 @@ impl Activity {
             if let Some(gate) = self.gate.get().and_then(Weak::upgrade) {
                 gate.slots.unloaded();
             }
-            self.state
-                .send_if_modified(|state| std::mem::take(&mut state.retiring));
+            self.state.send_modify(|state| {
+                // Invalidate a sample taken before a switch. Publish both
+                // changes while excluding the idle task's baseline check.
+                state.last_activity = Instant::now();
+                state.retiring = false;
+                self.observe(ModelState::Unloaded);
+            });
         }
         Ok(outcome)
     }
@@ -504,6 +552,14 @@ pub(super) async fn run(
             continue;
         }
         let due = state.last_activity.max(last_check) + idle;
+        if let Some((since, Some(sample))) = baseline {
+            let current = changes.borrow();
+            if current.last_activity == since && (!current.holds_model() || current.waiting_slots())
+            {
+                *activity.observed.lock().expect("worker observation") =
+                    (sample.state, Some((since, due)));
+            }
+        }
         tokio::select! {
             () = sleep_until(due) => {}
             changed = changes.changed() => {

@@ -246,6 +246,7 @@ impl Store {
             cursor,
             sent,
             timer: turns::standalone_timer(c, id)?,
+            wake_timers: wake_timers::list(c, id)?,
             running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
             jobs: jobs
                 .into_iter()

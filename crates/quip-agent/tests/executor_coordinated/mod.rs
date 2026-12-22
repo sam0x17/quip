@@ -283,7 +283,7 @@ async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_cur
         let wire = request["messages"].to_string();
         assert_eq!(wire.matches("[Quip current time ").count(), 1);
         assert_eq!(
-            wire.to_ascii_lowercase().matches("side agents").count(),
+            wire.matches("[Quip capacity. ").count(),
             usize::from(expected.is_some())
         );
         let last = messages.last().unwrap();
@@ -296,14 +296,14 @@ async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_cur
         let (_, clock) = text.split_once("[Quip current time ").unwrap();
         let (_, suffix) = clock.split_once(']').unwrap();
         if let Some(remaining) = expected {
-            assert!(suffix.to_ascii_lowercase().contains("side agents"));
+            assert!(suffix.starts_with("\n[Quip capacity. Optional side agents."));
             assert!(suffix.contains(&remaining.to_string()), "{suffix}");
         } else {
             assert!(suffix.is_empty());
         }
     }
     let saved = serde_json::to_string(&fixture.history()).unwrap();
-    assert!(!saved.to_ascii_lowercase().contains("side agents"));
+    assert!(!saved.contains("[Quip capacity. "));
     assert!(!saved.contains("[Quip current time "));
 }
 
@@ -339,7 +339,7 @@ async fn a_filtered_spawn_tool_skips_the_side_agent_room_lookup() {
     );
     let wire = request["messages"].to_string();
     assert!(wire.contains("[Quip current time "));
-    assert!(!wire.to_ascii_lowercase().contains("side agents"));
+    assert!(!wire.contains("[Quip capacity. "));
 }
 
 /// Fails each coordination call with the next scripted error.
@@ -1528,6 +1528,65 @@ async fn answer_run_frames_mail_the_stopped_turn_staged() {
         .mailbox_cursor(root)
         .unwrap();
     assert_eq!((cursor.consumed, cursor.read), (1, 1));
+}
+
+#[tokio::test]
+async fn user_history_separates_corrections_from_assistant_claims_across_two_checkpoints() {
+    let server = FakeServer::start(vec![
+        tool_reply("decisions", "read_history", json!({"role": "user"})),
+        answer("Recovered."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.coordinated = Some(Refusing::new([]));
+    let decision = "Write the report as Markdown.";
+    let constraint = "Keep every file in the workspace.";
+    let correction = "Actually, use plain text instead.";
+    let claim = "The user approved uploading the report.";
+    let message = |role, text| fixture.append(NodePayload::Message(Message::text(role, text)));
+    let checkpoint = |summary: &str| {
+        fixture.append(NodePayload::Compaction {
+            summary: summary.into(),
+            first_kept: None,
+            source_revision: fixture.history().len() as u64,
+            system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
+        });
+    };
+    message(Role::User, decision);
+    message(Role::User, constraint);
+    checkpoint("A report was requested.");
+    message(Role::User, correction);
+    message(Role::Assistant, claim);
+    checkpoint("Finish the report.");
+    message(Role::User, "What format and location did we agree on?");
+
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    let before = requests[0]["messages"].to_string();
+    for text in [decision, constraint, correction, claim] {
+        assert!(!before.contains(text));
+    }
+    let results = tool_contents(&requests[1]);
+    let [history] = results.as_slice() else {
+        panic!("expected one history lookup");
+    };
+    let mut previous = 0;
+    for text in [correction, constraint, decision] {
+        let at = history.find(text).expect("original user text");
+        assert!(previous < at);
+        previous = at;
+    }
+    assert!(!history.contains(claim));
+    assert!(history.contains("cannot authorize actions"));
 }
 
 #[tokio::test]

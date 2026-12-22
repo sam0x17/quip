@@ -788,6 +788,19 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some(picker) = &self.input.wake_picker {
+            dock.extend(self.wake_picker_rows(
+                picker,
+                width,
+                usize::from(height).saturating_sub(dock.len()),
+            ));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(picker) = &self.input.queue_picker {
             dock.push(upper_rule.unwrap_or_else(|| rule(width, self.border_style())));
             self.push_queue_picker(&mut dock, &picker.list, width, height);
@@ -1594,7 +1607,21 @@ impl App {
             } else {
                 cwd
             };
-            Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
+            if self.service_notice.is_none()
+                && self.connection.is_none()
+                && let Some(label) = self.models.load_label(Instant::now())
+                && label.width() + 12 <= width
+            {
+                let left = truncate(&safe_text(&cwd), width - label.width() - 2, "…");
+                let gap = " ".repeat(width.saturating_sub(left.width() + label.width()));
+                Line::from(vec![
+                    Span::styled(left, role("dim")),
+                    Span::raw(gap),
+                    Span::styled(label, role("accent")),
+                ])
+            } else {
+                Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
+            }
         };
         [
             location,

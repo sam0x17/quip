@@ -189,6 +189,31 @@ impl Residency {
         state.resident.clone().filter(|_| !idled)
     }
 
+    /// Relative to the daemon's clock. An idle terminal must never acquire
+    /// a lease or restart the idle timer just to draw its countdown.
+    pub(crate) fn model_load(&self, model: &str) -> quip_types::ModelLoad {
+        use quip_types::ModelLoad;
+        let state = self.lock();
+        if state.resident.as_deref() != Some(model) {
+            return ModelLoad::Unloaded;
+        }
+        if state.switching {
+            return ModelLoad::Unloading;
+        }
+        let Some(since) = state.idle_since else {
+            return ModelLoad::Active;
+        };
+        let Some(period) = self.idle else {
+            return ModelLoad::Loaded;
+        };
+        let remaining_ms = period.saturating_sub(since.elapsed()).as_millis() as u64;
+        if remaining_ms == 0 {
+            ModelLoad::IdleExpired
+        } else {
+            ModelLoad::Idle { remaining_ms }
+        }
+    }
+
     /// A background inspection never joins the admission queue, delays a
     /// model switch, or tries to count across the engine's idle deadline.
     pub(crate) fn can_inspect(&self, model: &str, budget: Duration) -> bool {

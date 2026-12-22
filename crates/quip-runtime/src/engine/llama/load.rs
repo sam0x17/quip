@@ -957,6 +957,7 @@ impl Loader {
             }
             let model = match status {
                 Ok(model) => {
+                    activity.observe(model);
                     unreachable = 0;
                     Some(model)
                 }
@@ -1116,7 +1117,7 @@ impl Loader {
             // Record this before awaiting the router. Cancellation during
             // shutdown must not give the next caller a fresh stall timer.
             state.pending_unload = Some(error.to_string());
-            if self.unload().await.is_err() {
+            if self.unload(activity).await.is_err() {
                 return Err(LoadError::UnconfirmedUnload(error.to_string()));
             }
             state.pending_unload = None;
@@ -1486,7 +1487,7 @@ impl Loader {
         if let Some(message) = error {
             state.worker = None;
             state.kept = None;
-            let _ = self.unload().await;
+            let _ = self.unload(activity).await;
             return Err(LoadError::Host(message.into()));
         }
         let resident = match worker {
@@ -1585,7 +1586,7 @@ impl Loader {
         }
         state.worker = None;
         state.kept = None;
-        let unloaded = self.unload().await.is_ok();
+        let unloaded = self.unload(activity).await.is_ok();
         let message = self.placement_message(&verdict, unloaded);
         Err(LoadError::Placement { verdict, message })
     }
@@ -1663,13 +1664,16 @@ impl Loader {
 
     /// Ask the router to unload the model and wait until it reports the
     /// worker gone.
-    async fn unload(&self) -> Result<(), LlamaError> {
+    async fn unload(&self, activity: &Activity) -> Result<(), LlamaError> {
         self.router.verify()?;
         self.router.control.unload(&self.router.model_id).await?;
         let deadline = Instant::now() + self.timing.unload_timeout;
         loop {
             match self.router.state().await {
-                Ok(ModelState::Unloaded | ModelState::Failed { .. }) => return Ok(()),
+                Ok(ModelState::Unloaded | ModelState::Failed { .. }) => {
+                    activity.observe(ModelState::Unloaded);
+                    return Ok(());
+                }
                 Ok(_) | Err(LlamaError::Starting | LlamaError::Unreachable) => {}
                 Err(error) => return Err(error),
             }

@@ -752,6 +752,10 @@ struct LlamaGate {
 }
 
 impl InferenceGate for LlamaGate {
+    fn model_load(&self) -> Option<quip_types::ModelLoad> {
+        Some(self.activity.model_load())
+    }
+
     fn acquire(&self) -> Result<Box<dyn Send>, String> {
         let guard = self
             .transition

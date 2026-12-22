@@ -590,11 +590,15 @@ async fn side_agent_hint_follows_live_defaults_and_chat_overrides_between_tool_c
         let text = body["messages"].to_string();
         assert_eq!(text.matches("[Quip current time ").count(), 1);
         assert_eq!(
-            text.matches("[Side agents ").count(),
+            text.matches("[Quip capacity. ").count(),
             usize::from(enabled),
             "step {step}"
         );
-        assert_eq!(text.contains("3 more allowed"), enabled);
+        assert_eq!(text.contains("3 more total including queued work"), enabled);
+        assert!(!text.contains("more allowed"));
+        if enabled {
+            assert!(text.contains("]\\n[Quip capacity. Optional side agents. 3 more total including queued work. Parallel capacity unknown.]"));
+        }
         // An unmanaged endpoint has no local memory ledger.
         assert!(!text.contains("generate in parallel") && !text.contains("take turns generating"));
         assert_eq!(

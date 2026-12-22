@@ -736,6 +736,7 @@ struct SpawnCheckout<'a> {
 
 #[derive(Clone)]
 struct ModelCoordination {
+    wake_timers: bool,
     inference: chat_models::ChatInference,
     coordination: Arc<Coordination>,
     session: SessionId,
@@ -743,6 +744,17 @@ struct ModelCoordination {
 }
 
 impl CoordinatedTools for ModelCoordination {
+    fn supports_wake_timers(&self) -> bool {
+        self.wake_timers
+    }
+
+    fn independent_child_room(&self, model: &str, tokens: u64) -> Option<(u16, u16)> {
+        self.coordination
+            .engine_routes
+            .as_ref()?
+            .independent_child_room(model, tokens)
+    }
+
     fn side_agent_room<'a>(
         &'a self,
         managed_model: Option<&'a str>,
@@ -991,6 +1003,36 @@ impl CoordinatedTools for ModelCoordination {
                         )
                         .await?
                 }
+                CoordinatedCall::WakeTimer(action) => {
+                    if !self.wake_timers {
+                        return Err(ToolError::Refused(
+                            "Wake timers require an ordinary turn in a saved root chat.".into(),
+                        ));
+                    }
+                    action
+                        .validate()
+                        .map_err(|why| ToolError::Refused(why.to_owned()))?;
+                    let changing = !matches!(action, quip_types::WakeTimerAction::List);
+                    let receipt = coordination
+                        .journal
+                        .call(move |store| {
+                            store.wake_timer(lease, invocation, action, crate::now_ms())
+                        })
+                        .await
+                        .map_err(|error| {
+                            if refusable(&error) {
+                                ToolError::Refused(refusal(Act::Change, &error))
+                            } else {
+                                ToolError::Uncertain(format!(
+                                    "Could not confirm the timer change. {error}"
+                                ))
+                            }
+                        })?;
+                    if changing {
+                        coordination.signal();
+                    }
+                    output(&receipt)?
+                }
                 CoordinatedCall::Wait(wait) => {
                     let registered = coordination
                         .journal
@@ -1177,6 +1219,7 @@ impl Supervisor {
             session,
             context,
             self.chat_inference_for(&self.journal, &self.turn_settings()),
+            false,
         )
     }
 
@@ -1185,8 +1228,10 @@ impl Supervisor {
         session: SessionId,
         context: &ToolContext,
         inference: chat_models::ChatInference,
+        wake_timers: bool,
     ) -> Arc<dyn CoordinatedTools> {
         Arc::new(ModelCoordination {
+            wake_timers,
             inference,
             coordination: self.coordination.clone(),
             session,

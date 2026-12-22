@@ -980,6 +980,10 @@ async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() 
         let load = routes.child_load(PRIMARY).unwrap();
         assert_eq!(load.current_copy_window_tokens, Some(LARGE));
         assert_eq!(load.chats_at_once, 4);
+        let parent = held[0].permit.clone().try_acquire_owned().unwrap();
+        assert_eq!(routes.independent_child_room(PRIMARY, LARGE), Some((0, 0)));
+        assert_eq!(routes.independent_child_room(PRIMARY, LARGE + 1), None);
+        assert_eq!(routes.independent_child_room("not-installed", LARGE), None);
         assert_eq!(routes.choices_of(PRIMARY).effective(None), initial);
         assert!(!overflow.is_finished());
         // A cancellation releases the actual worker even if the route
@@ -995,6 +999,8 @@ async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() 
         assert_eq!(last.context_tokens, Some(SMALL));
         assert!(Arc::ptr_eq(&permit, &last.permit));
         drop(last);
+        assert_eq!(routes.independent_child_room(PRIMARY, LARGE), Some((1, 2)));
+        drop(parent);
         drop(held);
         controller
             .command(&paths, EngineCommand::Stop { force: false })

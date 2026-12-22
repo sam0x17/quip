@@ -33,6 +33,8 @@ mod surfaces;
 mod timer_jobs;
 #[path = "agents/timers.rs"]
 mod timers;
+#[path = "agents/wake_timers.rs"]
+mod wake_timers;
 
 struct Fixture {
     _directory: tempfile::TempDir,

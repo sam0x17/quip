@@ -8,13 +8,18 @@ on:
       macos:
         description: Also run the macOS jobs
         type: boolean
-        default: true
+        default: false
+      msrv:
+        description: Also check compatibility with Rust 1.89.0
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
+  # A manual compatibility check must not cancel the required push checks.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -37,7 +42,7 @@ jobs:
         # workflow is started by hand (workflow_dispatch with macos true).
         # Pushes and pull requests run Linux alone.
         platform: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos && '[{"name":"macOS ARM64","runner":"macos-15","architecture":"arm64"},{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]' || '[{"name":"Linux x86_64","runner":"ubuntu-24.04","architecture":"x86_64"}]') }}
-        toolchain: ["1.100.0", "1.89.0"]
+        toolchain: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.msrv && '["stable","1.89.0"]' || '["stable"]') }}
     defaults:
       run:
         shell: bash
@@ -54,10 +59,10 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - name: Formatting
-        if: matrix.toolchain == '1.100.0'
+        if: matrix.toolchain == 'stable'
         run: cargo fmt --all --check
       - name: Clippy
-        if: matrix.toolchain == '1.100.0'
+        if: matrix.toolchain == 'stable'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Workspace check
         run: cargo check --workspace --all-targets --all-features --locked
@@ -70,7 +75,7 @@ jobs:
       - name: Documentation tests
         run: cargo test --workspace --doc --all-features --locked
       - name: Rustdoc
-        if: matrix.toolchain == '1.100.0'
+        if: matrix.toolchain == 'stable'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
@@ -369,7 +374,7 @@ jobs:
       - name: Check the reference name
         run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
-        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
+        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == 'stable'
         run: |
           python3 - <<'PY'
           import json
@@ -496,7 +501,7 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
     env:
-      RUSTUP_TOOLCHAIN: "1.100.0"
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
@@ -517,7 +522,7 @@ jobs:
         run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.0"
+          toolchain: stable
       # The measured quip is built from quip-cli alone, so it carries none of
       # the harness's features; the harness has its own target directory.
       - name: Build quip

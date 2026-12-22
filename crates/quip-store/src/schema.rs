@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("queued_bodies.sql"),
     include_str!("agents/timers.sql"),
     include_str!("foreign_import/antigravity.sql"),
+    include_str!("agents/wake_timers.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -61,6 +62,7 @@ pub(super) const GOAL_INPUTS_SCHEMA_VERSION: u32 = 20;
 pub(super) const QUEUED_BODIES_SCHEMA_VERSION: u32 = 21;
 pub(super) const TIMER_SCHEMA_VERSION: u32 = 22;
 pub(super) const ANTIGRAVITY_SCHEMA_VERSION: u32 = 23;
+pub(super) const WAKE_TIMER_SCHEMA_VERSION: u32 = 24;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -342,6 +344,17 @@ pub(super) fn activate_timers(tx: &Transaction<'_>, path: Option<&Path>) -> Resu
         path,
         validate(tx, SCHEMA_VERSION)?,
         TIMER_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// The first named timer tool call needs durable schedules and receipts.
+pub(super) fn activate_wake_timers(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        WAKE_TIMER_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -1526,6 +1539,35 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".pre-v"))
             .collect();
         assert!(backups.is_empty(), "{backups:?}");
+    }
+
+    #[test]
+    fn wake_timers_fence_earlier_readers_only_after_a_verified_backup() {
+        let earlier = ANTIGRAVITY_SCHEMA_VERSION;
+        let released = Released::at(earlier);
+        let mut store = Store::open(&released.path).unwrap();
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        assert!(store.agent_candidates(None, 1).unwrap().is_empty());
+        assert_eq!(store.send_due_agent_notices(1).unwrap(), None);
+        assert!(released.backups().is_empty());
+        let tx = store.connection.transaction().unwrap();
+        activate_wake_timers(&tx, Some(&released.path)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            schema_objects(&store.connection),
+            schema_objects_at(WAKE_TIMER_SCHEMA_VERSION)
+        );
+        let backups = released.backups();
+        assert_eq!(backups.len(), 1);
+        let backup = read_only(&released.directory.path().join(&backups[0])).unwrap();
+        assert_eq!(validate(&backup, earlier).unwrap(), earlier);
+        assert!(matches!(
+            validate(&store.connection, earlier),
+            Err(StoreError::UnsupportedSchema {
+                found: WAKE_TIMER_SCHEMA_VERSION,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -561,3 +561,29 @@ fn status_distinguishes_loaded_sleeping_and_unloaded_models() {
         }
     );
 }
+
+#[tokio::test]
+async fn model_load_only_counts_down_an_observed_idle_period() {
+    use quip_types::ModelLoad;
+    let activity = Activity::new();
+    assert_eq!(activity.model_load(), ModelLoad::Unloaded);
+    activity.observe(super::ModelState::Loading);
+    assert_eq!(activity.model_load(), ModelLoad::Loading);
+    activity.observe(super::ModelState::Loaded);
+    assert_eq!(activity.model_load(), ModelLoad::Loaded);
+    let since = activity.state.borrow().last_activity;
+    activity.observed.lock().unwrap().1 = Some((since, since + Duration::from_secs(900)));
+    activity.observe(super::ModelState::Loaded);
+    assert!(matches!(
+        activity.model_load(),
+        ModelLoad::Idle {
+            remaining_ms: 1..=900_000
+        }
+    ));
+    let lease = activity.lease();
+    assert_eq!(activity.model_load(), ModelLoad::Active);
+    drop(lease);
+    assert_eq!(activity.model_load(), ModelLoad::Loaded);
+    activity.observe(super::ModelState::Unloaded);
+    assert_eq!(activity.model_load(), ModelLoad::Unloaded);
+}

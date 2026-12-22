@@ -2288,14 +2288,25 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     quip_store::MailView::STOPPED
                 };
                 let job = crate::perf_trace::daemon::Job::begin();
-                // Between attempts a goal has no executor to notice
-                // steering. Signal from the journal after commit even
-                // if the terminal disconnects before receiving its receipt.
+                // Due reminders have no future deadline to recheck them
+                // when a branch becomes active, a wait is cancelled or
+                // the last queued input returns to the editor.
+                // Signal after commit, even if the terminal disconnects.
                 let (destination, wake) = match &request.action {
+                    ClientAction::CancelTimer { .. } | ClientAction::CancelWakeTimer { .. } => {
+                        (None, mail_views.as_ref().map(|views| views.signal_handle()))
+                    }
                     ClientAction::Execute(request) => match &request.command {
                         Command::CreateSession { id, .. } | Command::ForkSession { id, .. } => {
                             (Some(*id), None)
                         }
+                        Command::SelectBranch { .. }
+                        | Command::NavigateTree { .. }
+                        | Command::TakeQueuedInput { .. }
+                        | Command::TakeQueuedInputs { .. } => {
+                            (None, mail_views.as_ref().map(|views| views.signal_handle()))
+                        }
+                        // Between attempts a goal has no executor to notice steering.
                         Command::QueueGoalInput { input, .. }
                             if input.kind == QueuedInputKind::Steering =>
                         {
@@ -2509,6 +2520,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::GetChatModels { session_id }
         | ClientAction::CancelScheduledRetry { session_id }
         | ClientAction::CancelTimer { session_id, .. }
+        | ClientAction::CancelWakeTimer { session_id, .. }
         | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
@@ -2549,6 +2561,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
         | ClientAction::CancelTimer { .. }
+        | ClientAction::CancelWakeTimer { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
@@ -2800,6 +2813,10 @@ fn dispatch(
             session_id,
             invocation,
         } => ServerResult::TimerCancelled(store.cancel_timer(session_id, invocation)?),
+        ClientAction::CancelWakeTimer {
+            session_id,
+            invocation,
+        } => ServerResult::WakeTimerCancelled(store.cancel_wake_timer(session_id, invocation)?),
         ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
             store.mailbox_summary(session_id, view, now_ms())?,
         )),

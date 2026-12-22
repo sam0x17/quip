@@ -1671,7 +1671,12 @@ impl AttemptJob {
                 return failure.map(|error| (false, Outcome::Failed(error)));
             }
         };
-        let tools = tool_views(&session, &definitions);
+        let (definitions, tools) = chat_tools(
+            McpServerScope::Global,
+            &self.endpoint,
+            &session,
+            definitions,
+        );
         let instructions = session.instructions().map(str::to_owned);
         let fresh = ServerSession {
             config: self.settings.clone(),
@@ -1733,7 +1738,12 @@ impl AttemptJob {
         let connected = entry.session.is_connected();
         let error = match result {
             Ok(Ok(definitions)) => {
-                let tools = tool_views(&entry.session, &definitions);
+                let (definitions, tools) = chat_tools(
+                    McpServerScope::Global,
+                    &entry.endpoint,
+                    &entry.session,
+                    definitions,
+                );
                 self.slot
                     .install(definitions, tools, entry.session.instructions());
                 return Some((connected, Outcome::Connected));
@@ -1895,6 +1905,7 @@ impl TurnTools {
         self.serve(
             &slot,
             &chat.health,
+            McpServerScope::Global,
             name,
             settings,
             endpoint,
@@ -1916,6 +1927,7 @@ impl TurnTools {
         self.serve(
             &chat.project_slot(name),
             &chat.project_health,
+            McpServerScope::Project,
             name,
             &server.key,
             server.endpoint.clone(),
@@ -1937,6 +1949,7 @@ impl TurnTools {
         &self,
         slot: &Slot<K>,
         health: &SyncMutex<BTreeMap<String, Health<K>>>,
+        scope: McpServerScope,
         name: &str,
         config: &K,
         endpoint: McpEndpoint,
@@ -1991,7 +2004,8 @@ impl TurnTools {
                     return Ok(Vec::new());
                 }
                 self.record(health, name, config, connected, Outcome::Connected);
-                let tools = tool_views(&entry.session, &definitions);
+                let (definitions, tools) =
+                    chat_tools(scope, &entry.endpoint, &entry.session, definitions);
                 slot.advertise(
                     self.lease,
                     &definitions,
@@ -2413,10 +2427,19 @@ fn admitted(
     })
 }
 
-/// The tools a discovery found, under the names their server gave.
-fn tool_views(session: &McpSession, definitions: &[ToolDefinition]) -> Vec<McpToolView> {
+/// Keep the model, the dispatch lease and the /mcp view on the same catalog,
+/// including when the server announces a new tool list between turns.
+fn chat_tools(
+    scope: McpServerScope,
+    endpoint: &McpEndpoint,
+    session: &McpSession,
+    mut definitions: Vec<ToolDefinition>,
+) -> (Vec<ToolDefinition>, Vec<McpToolView>) {
     let raw: HashMap<&str, &str> = session.offered_tools().collect();
-    definitions
+    if scope == McpServerScope::Global && matches!(endpoint, McpEndpoint::Stdio { .. }) {
+        gent::omit_scheduling(&raw, &mut definitions);
+    }
+    let views = definitions
         .iter()
         .map(|definition| {
             let name = raw
@@ -2425,7 +2448,8 @@ fn tool_views(session: &McpSession, definitions: &[ToolDefinition]) -> Vec<McpTo
                 .unwrap_or(&definition.name);
             view::tool(name, &definition.description)
         })
-        .collect()
+        .collect();
+    (definitions, views)
 }
 
 /// Drops sessions on a blocking worker, since closing one reaps its

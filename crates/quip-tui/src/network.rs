@@ -309,6 +309,7 @@ pub(crate) enum Action {
     },
     Pause(RunLease),
     CancelTimer(Timer),
+    CancelWakeTimer(Timer),
     SteerTurn(SteeringRequest),
     Resume(Run),
     Older(NodeId),
@@ -541,6 +542,12 @@ pub(crate) enum Update {
         request: CommandId,
         result: Result<Box<ChatModelState>, String>,
     },
+    ModelLoad {
+        session_id: SessionId,
+        model: String,
+        load: ModelLoad,
+        observed: Instant,
+    },
     ChatModels {
         session_id: SessionId,
         state: Option<Box<ChatModelState>>,
@@ -595,6 +602,10 @@ pub(crate) enum Update {
         summary: Option<Box<MailboxSummary>>,
     },
     TimerCancelled {
+        timer: Timer,
+        cancelled: bool,
+    },
+    WakeTimerCancelled {
         timer: Timer,
         cancelled: bool,
     },
@@ -1673,6 +1684,9 @@ impl Worker {
         change: Option<ChatModelUpdate>,
         quiet: bool,
     ) {
+        // Charge the whole round trip against an idle countdown. A delayed
+        // SSH response must not make an expired interval look fresh.
+        let mut observed = Instant::now();
         let result = match change.as_ref() {
             Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
             None => self.ask(ClientAction::GetChatModels { session_id }).await,
@@ -1699,6 +1713,7 @@ impl Worker {
                 // response may have been lost after the write. Read the
                 // current state instead of replaying a possibly applied edit.
                 let state = if change.is_some() {
+                    observed = Instant::now();
                     match self.ask(ClientAction::GetChatModels { session_id }).await {
                         Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
                             Some(Box::new(state))
@@ -1716,6 +1731,21 @@ impl Worker {
         // Extract it before comparing picker rows. A notice alone need
         // never disturb an open picker or request the probe's list of chats.
         if let Some(state) = &mut state {
+            // A changing countdown must not refresh the picker, interrupt
+            // its draft or interfere with a pending model selection.
+            for model in &mut state.models {
+                if let Some(load) = model.local.as_mut().and_then(|local| local.load.take())
+                    && model.id == state.display.model
+                {
+                    self.emit(Update::ModelLoad {
+                        session_id,
+                        model: model.id.clone(),
+                        load,
+                        observed,
+                    })
+                    .await;
+                }
+            }
             let pool = state
                 .models
                 .iter_mut()
@@ -2932,13 +2962,24 @@ impl Worker {
                     _ => return Err(TuiError::Message("Unexpected steering reply.".into())),
                 }
             }
-            Action::CancelTimer(timer) => {
+            Action::CancelTimer(timer) | Action::CancelWakeTimer(timer) => {
                 // A lost reply can retry only this invocation. It must never
                 // select a new timer or pause a turn that has since started.
+                let Timer {
+                    session_id,
+                    invocation,
+                } = timer;
                 self.pending = Some(Pending {
-                    action: ClientAction::CancelTimer {
-                        session_id: timer.session_id,
-                        invocation: timer.invocation,
+                    action: if matches!(action, Action::CancelWakeTimer(_)) {
+                        ClientAction::CancelWakeTimer {
+                            session_id,
+                            invocation,
+                        }
+                    } else {
+                        ClientAction::CancelTimer {
+                            session_id,
+                            invocation,
+                        }
                     },
                     after: After::RunControl,
                 });
@@ -3333,6 +3374,29 @@ impl Worker {
         };
         if let After::OpeningPrompt(opening) = pending.after {
             return Ok(self.opening_prompt_reply(*opening, reply).await);
+        }
+        if let ClientAction::CancelWakeTimer {
+            session_id,
+            invocation,
+        } = pending.action
+        {
+            let ServerResult::WakeTimerCancelled(cancelled) = reply else {
+                return Err(TuiError::Message(
+                    "Unexpected wake timer cancellation reply.".into(),
+                ));
+            };
+            // The UI removes this invocation at once. Republish the next
+            // authoritative snapshot even after an intervening branch change.
+            self.mailbox = None;
+            self.emit(Update::WakeTimerCancelled {
+                timer: Timer {
+                    session_id,
+                    invocation,
+                },
+                cancelled,
+            })
+            .await;
+            return Ok(false);
         }
         if let ClientAction::CancelTimer {
             session_id,

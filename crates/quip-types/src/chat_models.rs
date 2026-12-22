@@ -269,10 +269,32 @@ pub struct LocalModelInfo {
     /// it starts without a load. The engine loads one model at a time, and
     /// a model loads at its first request.
     pub resident: bool,
+    /// Live observation for the chat footer. A relative interval keeps
+    /// the countdown independent of the terminal's wall clock over SSH.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<ModelLoad>,
     /// Live limits on simultaneous requests. An older daemon or a
     /// model without a shared pool omits this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolStatus>,
+}
+
+/// Managed model status. A deadline is the next idle check. Only the
+/// engine can confirm that the worker actually released the weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelLoad {
+    Unloaded,
+    Loading,
+    Active,
+    Loaded,
+    Idle {
+        remaining_ms: u64,
+    },
+    /// The backend controls eviction and has not confirmed it to Quip.
+    IdleExpired,
+    Unloading,
+    Checking,
 }
 
 /// The current shared pool, independent of each chat's token ceiling.
@@ -1341,6 +1363,7 @@ mod tests {
             local: Some(LocalModelInfo {
                 receipt: LocalReceipt::Measured,
                 resident: true,
+                load: None,
                 pool: None,
             }),
             ..ChatModel::default()

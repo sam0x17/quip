@@ -69,6 +69,7 @@ pub(crate) fn local_model_info(
             LocalReceipt::Fallback
         },
         resident,
+        load: None,
         pool: None,
     }
 }
@@ -1623,6 +1624,10 @@ impl ChatInference {
                 let mut row = model.clone();
                 if let Some(local) = &mut row.local {
                     local.resident = resident.as_deref() == Some(model.id.as_str());
+                    local.load = self
+                        .managed
+                        .as_ref()
+                        .map(|routes| routes.model_load(&model.id));
                 }
                 if let Some(routes) = &self.managed {
                     let choices = self.context_of(&model.id);
@@ -2674,6 +2679,10 @@ impl Supervisor {
                     local != preferences.context_tokens || external != preferences.context_by_model
                 })
                 .map(|run| run.context_updates.clone());
+            // A saved model switch can release a due wake even while
+            // the local engine stays offline. Notify from the journal
+            // job so disconnecting the client cannot lose the signal.
+            let wake = (switches_model && ephemeral.is_none()).then(|| self.agent_signal());
             (preferences, observed) = journal
                 .call(move |store| {
                     let saved = if let Some((model, tokens)) = accepted {
@@ -2695,6 +2704,9 @@ impl Supervisor {
                     // reservation. Its next route reads the saved values.
                     if let Some(resize) = resize {
                         resize.send_replace(());
+                    }
+                    if let Some(wake) = wake {
+                        wake.notify_one();
                     }
                     store.chat_model_preferences_with_window(session_id)
                 })

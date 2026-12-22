@@ -1258,7 +1258,7 @@ pub fn check_request_clock(body: &mut Value) {
         };
         let stamp = if let Some((clock, hint)) = stamp.split_once('\n') {
             assert!(
-                hint.starts_with("[Side agents ") && hint.ends_with(']'),
+                hint.starts_with("[Quip capacity. ") && hint.ends_with(']'),
                 "{hint}"
             );
             assert!(hint.len() <= 160 && !hint.contains('\n'), "{hint}");

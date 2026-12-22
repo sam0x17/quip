@@ -241,3 +241,59 @@ async fn idle_timer_cancellation_retries_the_same_invocation_after_a_lost_reply(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn wake_timer_poll_and_retry_leave_a_same_name_replacement_intact() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let id = SessionId::new();
+        let timer = Timer { session_id: id, invocation: ToolInvocationId::new() };
+        let replacement = ToolInvocationId::new();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            for invocation in [timer.invocation, replacement] {
+                let query = read_request(&mut stream).await;
+                assert!(matches!(query.action, ClientAction::GetMailboxSummary { session_id } if session_id == id));
+                let summary = MailboxSummary {
+                    wake_timers: vec![WakeTimer {
+                        invocation, name: "monitor".into(), prompt: "Check".into(),
+                        next_at: 840_000, every_seconds: Some(840),
+                    }],
+                    ..Default::default()
+                };
+                reply(&mut stream, &query, ServerResult::MailboxSummary(Box::new(summary))).await;
+                if invocation == timer.invocation {
+                    let request = read_request(&mut stream).await;
+                    assert!(matches!(request.action, ClientAction::CancelWakeTimer { session_id, invocation }
+                        if session_id == id && invocation == timer.invocation));
+                    drop(stream);
+                    stream = BufReader::new(listener.accept().await.unwrap().0);
+                    let retry = read_request(&mut stream).await;
+                    assert!(matches!(retry.action, ClientAction::CancelWakeTimer { session_id, invocation }
+                        if session_id == id && invocation == timer.invocation));
+                    reply(&mut stream, &retry, ServerResult::WakeTimerCancelled(false)).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.refresh_mailbox(id).await;
+        assert!(matches!(rx.recv().await, Some(Update::MailboxSummary { summary: Some(m), .. })
+            if m.wake_timers[0].invocation == timer.invocation));
+        worker.handle(Action::CancelWakeTimer(timer)).await.unwrap();
+        assert!(worker.pending.is_some());
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        worker.refresh_mailbox(id).await;
+        while let Some(update) = rx.recv().await {
+            if !matches!(update, Update::Status(_)) {
+                assert!(matches!(update, Update::WakeTimerCancelled { timer: target, cancelled: false } if target == timer));
+                break;
+            }
+        }
+        assert!(matches!(rx.recv().await, Some(Update::MailboxSummary { summary: Some(m), .. })
+            if m.wake_timers[0].invocation == replacement));
+        server.await.unwrap();
+    }).await.unwrap();
+}

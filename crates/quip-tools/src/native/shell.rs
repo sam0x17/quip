@@ -1132,11 +1132,15 @@ impl BackgroundJob {
                         }
                     }
                 }
-                if settled.drain != Drain::Complete {
-                    notes.push(
+                match settled.drain {
+                    Drain::Complete => {}
+                    Drain::Open => notes.push(
                         "Output capture was incomplete. Another process may still hold the output pipes."
                             .to_owned(),
-                    );
+                    ),
+                    Drain::Failed => notes.push(
+                        "Quip could not finish reading or recording the command output.".to_owned(),
+                    ),
                 }
                 (Some(exit_code(settled.status)), Some(settled.capture))
             }

@@ -88,6 +88,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
+    (
+        "timers",
+        "[cancel <name>] — View or cancel wake timers in this chat",
+    ),
     ("ps", "List background commands in this chat"),
     (
         "stop",
@@ -1686,6 +1690,7 @@ mod tests {
                 "close",
                 "jobs",
                 "agents",
+                "timers",
                 "permissions",
                 "hotkeys",
             ]

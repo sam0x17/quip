@@ -349,6 +349,12 @@ pub fn wait_for_reroute(gate: Option<&dyn InferenceGate>) -> Reroute<'_> {
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
 
+    /// Return a cached worker observation without queuing an inference.
+    /// Controllers without individual worker readings use shared residency.
+    fn model_load(&self) -> Option<quip_types::ModelLoad> {
+        None
+    }
+
     /// Single-sequence and external routes need only the permit.
     fn pool(&self) -> Option<&dyn PoolAdmission> {
         None
@@ -1729,7 +1735,7 @@ impl Executor {
                 let mut hint = if omit_hint || answer.is_some() {
                     String::new()
                 } else {
-                    self.side_agent_hint(&loaded.projection, pool, model).await
+                    self.side_agent_hint(&loaded.projection, gate, model).await
                 };
                 if !costs.try_reserve_hint(policy, hint.len()) {
                     hint.clear();

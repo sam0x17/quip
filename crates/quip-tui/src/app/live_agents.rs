@@ -21,6 +21,7 @@ pub(super) struct Panel {
 enum Target {
     Toggle,
     Chat(SessionId),
+    WakeTimers,
 }
 
 struct Hit {
@@ -66,7 +67,7 @@ impl Panel {
         });
         let style = if selected {
             role("accent").patch(role("selectedBg"))
-        } else if matches!(target, Target::Toggle) {
+        } else if matches!(target, Target::Toggle | Target::WakeTimers) {
             role("accent")
         } else {
             role("dim")
@@ -193,6 +194,9 @@ impl App {
         editor_lines: u16,
     ) {
         let width = usize::from(width);
+        if let Some(label) = self.wake_label(width.saturating_sub(3)) {
+            self.agent_panel.row(dock, width, Target::WakeTimers, label);
+        }
         let focus = self.agent_panel.focus;
         let parent = self.agent_parent();
         let children = self
@@ -395,6 +399,7 @@ impl App {
         match hit {
             Some(Target::Toggle) => self.toggle_agents(),
             Some(Target::Chat(id)) => self.open_agent_chat(id, actions),
+            Some(Target::WakeTimers) => self.open_wake_picker(),
             None => {
                 self.agent_panel.focus = None;
                 return false;

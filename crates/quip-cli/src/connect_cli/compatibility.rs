@@ -3,7 +3,10 @@
 //! after the selection goes back through this loop.
 use super::{Options, Result, STARTUP_TIMEOUT, Selection, automatic, socket_name};
 use crate::update_cli::automatic::{self as updates, Status, Watch};
-use quip_runtime::{Client, RuntimePaths, daemon_state::is_daemon_absent};
+use quip_runtime::{
+    Client, RuntimePaths,
+    daemon_state::{is_connection_dropped, is_daemon_absent},
+};
 use quip_types::{
     ClientAction, ClientRequest, CommandId, ErrorCode, PROTOCOL_VERSION, ServerResult,
 };
@@ -58,15 +61,20 @@ async fn inspect(paths: &RuntimePaths, probe: Probe) -> Result<Report> {
     {
         return Err("The remote Quip installation changed during login.".into());
     }
-    let daemon = match Client::connect(paths).await {
-        Ok(mut client) => {
-            let response = client
-                .exchange(ClientRequest {
-                    version: PROTOCOL_VERSION,
-                    request_id: CommandId::new(),
-                    action: ClientAction::GetDisplayProfile,
-                })
-                .await?;
+    // The service can stop between accepting the connection and answering
+    // this read-only request. Never extend this exception to a selection.
+    let profile = async {
+        Client::connect(paths)
+            .await?
+            .exchange(ClientRequest {
+                version: PROTOCOL_VERSION,
+                request_id: CommandId::new(),
+                action: ClientAction::GetDisplayProfile,
+            })
+            .await
+    };
+    let daemon = match profile.await {
+        Ok(response) => {
             match response.result {
                 Ok(ServerResult::DisplayProfile(_)) if response.version == PROTOCOL_VERSION => {}
                 Err(error)
@@ -80,7 +88,7 @@ async fn inspect(paths: &RuntimePaths, probe: Probe) -> Result<Report> {
         // A missing socket alone is not evidence of a protocol transition.
         Err(error)
             if probe.socket.is_some()
-                && is_daemon_absent(&error)
+                && (is_daemon_absent(&error) || is_connection_dropped(&error))
                 && updates::activity(paths) == Some(Status::Installing) =>
         {
             None
@@ -478,6 +486,42 @@ mod tests {
             .unwrap();
         assert_eq!(reply.status, Status::Installing);
         assert_eq!(reply.daemon, None);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_profile_read_only_waits_for_a_confirmed_installation() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for (known_socket, installing) in [(true, false), (false, true), (true, true)] {
+            let (_root, paths) = fake_daemon::paths();
+            if installing {
+                let service = paths.config.join("service");
+                std::fs::create_dir_all(&service).unwrap();
+                std::fs::write(service.join("update.json"), r#"{"phase":"applying"}"#).unwrap();
+            }
+            let socket = paths.socket();
+            let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+            let disconnected = tokio::spawn(async move {
+                let (stream, _) = daemon.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).await.unwrap();
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                assert!(matches!(request.action, ClientAction::GetDisplayProfile));
+            });
+            let probe = Probe {
+                probe_connect_v1: CommandId::new(),
+                socket: known_socket.then_some(socket),
+            };
+            let result = inspect(&paths, probe).await;
+            disconnected.await.unwrap();
+            if known_socket && installing {
+                let reply = result.unwrap();
+                assert_eq!(reply.daemon, None);
+                assert_eq!(reply.status, Status::Installing);
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[tokio::test]

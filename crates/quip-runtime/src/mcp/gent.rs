@@ -8,8 +8,9 @@ pub(crate) use registration::Registration;
 mod tests;
 use super::{McpConnectionScope, McpServerSettings, ServerSettings};
 use crate::settings::McpSettings;
+use quip_types::ToolDefinition;
 use std::{
-    collections::btree_map::Entry,
+    collections::{HashMap, btree_map::Entry},
     env,
     ffi::OsStr,
     fs,
@@ -17,6 +18,22 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// Quip owns scheduled prompts. Identify the native integration by its
+/// capabilities, even under a custom server name. Incoming mail, including
+/// delivery of an existing Gent schedule, is independent of this catalog.
+pub(super) fn omit_scheduling(raw: &HashMap<&str, &str>, tools: &mut Vec<ToolDefinition>) {
+    if raw.values().any(|&name| name == "gent_file_paths")
+        && raw.values().any(|&name| name == "gent_identity")
+    {
+        tools.retain(|tool| {
+            !matches!(
+                raw.get(tool.name.as_str()).copied(),
+                Some("gent_wake_schedule" | "gent_wake_schedules" | "gent_wake_unschedule")
+            )
+        });
+    }
+}
 
 /// Only the daemon supplies locations. A chat or project can supply
 /// neither an executable nor the Gent node the connection talks to.

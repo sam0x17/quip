@@ -316,3 +316,317 @@ async fn the_terminal_can_cancel_only_the_idle_timer_it_saw() {
     daemon.stop().await;
     no_late_wake(&fixture, root.id, 0);
 }
+
+async fn scheduled(client: &mut Client, session_id: SessionId) -> Vec<WakeTimer> {
+    let ServerResult::MailboxSummary(summary) =
+        ask(client, ClientAction::GetMailboxSummary { session_id }).await
+    else {
+        panic!("expected a mailbox summary");
+    };
+    assert!(
+        summary.timer.is_none(),
+        "a scheduled check cannot park the chat"
+    );
+    summary.wake_timers
+}
+
+#[tokio::test]
+async fn wake_timer_keeps_the_composer_free_and_survives_another_turn_and_restart() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "wake_timer")
+    );
+    let args = json!({"action":"schedule","name":"monitor","prompt":"Check the fixture.","every_seconds":840});
+    reply(&mut call, &tool("schedule", "wake_timer", args)).await;
+    let (call, _) = request(&listener).await;
+    assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+    let timers = scheduled(&mut client, root.id).await;
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0].every_seconds, Some(840));
+    assert_eq!(
+        timers[0].invocation,
+        invocations(&mut client, run.id).await[0].id
+    );
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+
+    let manual = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool("list", "wake_timer", json!({"action":"list"})),
+    )
+    .await;
+    let (call, _) = request(&listener).await;
+    acknowledge(&mut client, call, &manual).await;
+    let listed = invocations(&mut client, manual.id).await;
+    assert_eq!(
+        listed[0].outcome.as_ref().unwrap().structured_content["timers"],
+        json!(timers)
+    );
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    assert_eq!(scheduled(&mut client, root.id).await, timers);
+    for (invocation, expected) in [
+        (ToolInvocationId::new(), false),
+        (timers[0].invocation, true),
+        (timers[0].invocation, false),
+    ] {
+        let action = ClientAction::CancelWakeTimer {
+            session_id: root.id,
+            invocation,
+        };
+        assert!(
+            matches!(ask(&mut client, action).await, ServerResult::WakeTimerCancelled(cancelled) if cancelled == expected)
+        );
+    }
+    assert!(scheduled(&mut client, root.id).await.is_empty());
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+    no_late_wake(&fixture, root.id, 0);
+}
+
+#[tokio::test]
+async fn a_due_wake_timer_fires_once_after_the_current_turn_finishes() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let prompt = "Read the new build report.";
+    let args = json!({"action":"schedule","name":"build","prompt":prompt,"after_seconds":1});
+    reply(&mut call, &tool("once", "wake_timer", args)).await;
+    let (call, _) = request(&listener).await;
+    let timers = scheduled(&mut client, root.id).await;
+    let due = timers[0].next_at;
+    sleep(Duration::from_millis(
+        due.saturating_sub(quip_runtime::now_ms()) + 25,
+    ))
+    .await;
+    assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+    assert_eq!(scheduled(&mut client, root.id).await, timers);
+    acknowledge(&mut client, call, &run).await;
+    let (call, body) = request(&listener).await;
+    let check = active_run(&mut client, root.id).await;
+    assert_ne!(run.id, check.id);
+    assert!(
+        run_origin(&mut client, check.id)
+            .await
+            .unwrap()
+            .started_at
+            .unwrap()
+            >= due
+    );
+    let notice = newest_mail(&mut client, root.id).await;
+    assert!(notice.item.mail.body.contains(prompt));
+    assert_model_mail(&body, &notice.item.mail.body, AgentMailOrigin::System);
+    assert!(scheduled(&mut client, root.id).await.is_empty());
+    acknowledge(&mut client, call, &check).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+    no_late_wake(&fixture, root.id, 1);
+}
+
+/// The short reminder expires behind a long agent_wait. Once it is due,
+/// only clearing the wait or changing branches can make progress here.
+async fn due_behind_wait(
+    client: &mut Client,
+    listener: &TcpListener,
+    root: &Session,
+) -> ToolInvocationId {
+    let run = start_turn(client, root).await;
+    let (mut call, _) = request(listener).await;
+    let args = json!({"action":"schedule","name":"build","prompt":EARLY,"after_seconds":1});
+    reply(&mut call, &tool("once", "wake_timer", args)).await;
+    let (mut call, _) = request(listener).await;
+    timer(&mut call, LONG).await;
+    assert_eq!(
+        finished_run(client, run.id).await.state,
+        RunState::Completed
+    );
+    let ServerResult::MailboxSummary(summary) = ask(
+        client,
+        ClientAction::GetMailboxSummary {
+            session_id: root.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected a mailbox summary");
+    };
+    let due = summary.wake_timers[0].next_at;
+    sleep(Duration::from_millis(
+        due.saturating_sub(quip_runtime::now_ms()),
+    ))
+    .await;
+    root_is_idle(client, listener, root.id).await;
+    assert_eq!(mailbox(client, root.id).await.accepted, 0);
+    summary.timer.expect("expected a blocking agent_wait")
+}
+
+async fn finish_released_wake(client: &mut Client, listener: &TcpListener, root: &Session) {
+    let (call, body) = request(listener).await;
+    let wake = active_run(client, root.id).await;
+    assert_eq!(wake.branch_id, root.active_branch);
+    let notice = newest_mail(client, root.id).await;
+    assert!(notice.item.mail.body.contains(EARLY));
+    assert_model_mail(&body, &notice.item.mail.body, AgentMailOrigin::System);
+    assert!(scheduled(client, root.id).await.is_empty());
+    acknowledge(client, call, &wake).await;
+    root_is_idle(client, listener, root.id).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_blocking_wait_releases_an_already_due_wake_timer() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let invocation = due_behind_wait(&mut client, &listener, &root).await;
+    let cancel = ClientAction::CancelTimer {
+        session_id: root.id,
+        invocation,
+    };
+    assert!(matches!(
+        ask(&mut client, cancel).await,
+        ServerResult::TimerCancelled(true)
+    ));
+    finish_released_wake(&mut client, &listener, &root).await;
+    daemon.stop().await;
+    no_late_wake(&fixture, root.id, 1);
+}
+
+#[tokio::test]
+async fn restoring_the_last_queued_input_releases_an_already_due_wake_timer() {
+    let execute = |cmd| ClientAction::Execute(Box::new(CommandRequest::new(cmd)));
+    for take_all in [false, true] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let root = fixture.session(&mut client).await;
+        due_behind_wait(&mut client, &listener, &root).await;
+
+        // Starting a goal retires the ordinary wait. Cancelling it
+        // leaves its queued follow-up as the only hold on the wake.
+        let session_id = root.id;
+        let branch_id = root.active_branch;
+        let spec = goals::create(session_id);
+        let goal_id = GoalId(spec.id.0);
+        goals::submit(&mut client, &spec).await;
+        let (mut call, _) = request(&listener).await;
+        timer(&mut call, LONG).await;
+        let waiting =
+            goals::await_status(&mut client, session_id, goal_id, GoalStatusKind::Waiting).await;
+        let input = QueuedInput {
+            id: NodeId::new(),
+            kind: QueuedInputKind::FollowUp,
+            text: "Only for the goal.".into(),
+            expanded: None,
+            attachments: vec![],
+        };
+        let queue = Command::QueueGoalInput {
+            session_id,
+            branch_id,
+            goal_id,
+            input: input.clone(),
+        };
+        command(ask(&mut client, execute(queue)).await);
+        let cancel = GoalRequest {
+            id: CommandId::new(),
+            session_id,
+            command: GoalUserCommand::Cancel {
+                target: GoalTarget {
+                    id: goal_id,
+                    revision: waiting.record.revision,
+                },
+            },
+        };
+        goals::submit(&mut client, &cancel).await;
+        root_is_idle(&mut client, &listener, session_id).await;
+        assert_eq!(scheduled(&mut client, session_id).await.len(), 1);
+
+        let take = if take_all {
+            Command::TakeQueuedInputs {
+                session_id,
+                branch_id,
+                max_bytes: 1024,
+            }
+        } else {
+            Command::TakeQueuedInput {
+                session_id,
+                branch_id,
+                id: input.id,
+                max_bytes: 1024,
+            }
+        };
+        assert_eq!(
+            command(ask(&mut client, execute(take)).await).result,
+            CommandResult::TakenInputs(vec![input])
+        );
+        finish_released_wake(&mut client, &listener, &root).await;
+        daemon.stop().await;
+        no_late_wake(&fixture, session_id, 1);
+    }
+}
+
+#[tokio::test]
+async fn returning_to_the_branch_releases_an_already_due_wake_timer() {
+    let execute = |cmd| ClientAction::Execute(Box::new(CommandRequest::new(cmd)));
+    for via_tree in [false, true] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let root = fixture.session(&mut client).await;
+        due_behind_wait(&mut client, &listener, &root).await;
+        // Leaving the branch retires agent_wait and hides the reminder.
+        let other = BranchId::new();
+        let fork = Command::ForkBranch {
+            session_id: root.id,
+            id: other,
+            from: None,
+        };
+        ask(&mut client, execute(fork)).await;
+        let leave = Command::SelectBranch {
+            session_id: root.id,
+            expected_revision: root.metadata_revision,
+            branch_id: other,
+        };
+        let CommandResult::Session(away) = command(ask(&mut client, execute(leave)).await).result
+        else {
+            panic!("expected a branch switch");
+        };
+        assert!(scheduled(&mut client, root.id).await.is_empty());
+        root_is_idle(&mut client, &listener, root.id).await;
+        let back = if via_tree {
+            let nodes = history(&mut client, root.active_branch).await;
+            Command::NavigateTree {
+                session_id: root.id,
+                expected_revision: away.metadata_revision,
+                expected_context_revision: 0,
+                node_id: nodes.last().unwrap().id,
+                branch_id: BranchId::new(),
+            }
+        } else {
+            Command::SelectBranch {
+                session_id: root.id,
+                expected_revision: away.metadata_revision,
+                branch_id: root.active_branch,
+            }
+        };
+        ask(&mut client, execute(back)).await;
+        finish_released_wake(&mut client, &listener, &root).await;
+        daemon.stop().await;
+        no_late_wake(&fixture, root.id, 1);
+    }
+}

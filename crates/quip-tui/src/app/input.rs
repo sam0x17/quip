@@ -27,6 +27,7 @@ const PAGE_OVERLAP: usize = 4;
 pub(super) struct Input {
     pub(super) menu: Menu,
     pub(super) queue_picker: Option<super::queued_draft::QueuePicker>,
+    pub(super) wake_picker: Option<super::timers::WakePicker>,
     pub(super) goal_commands: super::goal_commands::Queue,
     pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
@@ -293,7 +294,7 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
-        if self.queue_picker_key(key, actions) {
+        if self.wake_picker_key(key, actions) || self.queue_picker_key(key, actions) {
             return false;
         }
         // Both kinds of summary leave the composer visible. Dismiss its
@@ -603,6 +604,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.trust_open()
             || self.input.queue_picker.is_some()
+            || self.input.wake_picker.is_some()
             || self.anonymous.prompt.is_some()
             || self.directory_prompt.is_some()
             || self.import_prompt.is_some()

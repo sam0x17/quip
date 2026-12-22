@@ -1202,6 +1202,72 @@ pub struct MailboxSummary {
     /// this exact invocation so a stale terminal cannot cancel a later wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timer: Option<ToolInvocationId>,
+    /// Named reminders independent of the current turn and its waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_timers: Vec<WakeTimer>,
+}
+
+/// One future prompt on the branch where the user requested it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTimer {
+    pub invocation: ToolInvocationId,
+    pub name: String,
+    pub prompt: String,
+    pub next_at: TimestampMs,
+    pub every_seconds: Option<u32>,
+}
+
+/// The native wake_timer tool never parks an active model turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WakeTimerAction {
+    Schedule {
+        name: String,
+        prompt: String,
+        after_seconds: Option<u32>,
+        every_seconds: Option<u32>,
+    },
+    List,
+    Cancel {
+        name: String,
+    },
+}
+
+impl WakeTimerAction {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let name = match self {
+            Self::Schedule {
+                name,
+                prompt,
+                after_seconds,
+                every_seconds,
+            } => {
+                if prompt.trim().is_empty() || prompt.len() > 4096 || prompt.contains('\0') {
+                    return Err("Give the wake timer a prompt of 1 to 4096 bytes.");
+                }
+                if !matches!(
+                    (after_seconds, every_seconds),
+                    (Some(1..), None) | (None, Some(1..))
+                ) {
+                    return Err(
+                        "Set exactly one positive delay in after_seconds or every_seconds.",
+                    );
+                }
+                name
+            }
+            Self::List => return Ok(()),
+            Self::Cancel { name } => name,
+        };
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Use 1 to 64 letters, digits, underscores or hyphens for the timer name.");
+        }
+        Ok(())
+    }
 }
 
 impl MailboxSummary {

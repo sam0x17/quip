@@ -1,6 +1,6 @@
 ---
 name: gent
-description: Register or rename this Quip chat with Gent, check identity, contact another chat, reply, relay, share files, schedule prompts or publish dashboards. Load this skill first. Use the chat's Gent MCP tools without searching the filesystem.
+description: Register or rename this Quip chat with Gent, check identity, contact another chat, reply, relay, share files or publish dashboards. Load this skill first. Use the chat's Gent MCP tools without searching the filesystem.
 ---
 
 # Gent in Quip
@@ -56,11 +56,11 @@ chat requires Gent’s Quip host integration installed and enabled. Confirm
 delivery from receipts. Never infer it from recent contact.
 
 Use `gent_file_paths` and `gent_file_import` for local files. Direct import
-of pasted host attachments is specific to Codex. For a scheduled prompt in
-Quip, use the current chat. Gent’s scheduled new-chat action is limited to
-Codex and Claude Code.
+of pasted host attachments is specific to Codex. Use Quip’s `wake_timer`
+for requested reminders when offered. Existing Gent schedules remain
+separate. Do not duplicate them.
 
-For files, secure transfers, permissions, dashboards, scheduling, recovery,
+For files, secure transfers, permissions, dashboards, recovery,
 relay mode and detailed delivery rules, use `read` on `guide.md` beside this
 file. It contains the Gent client skill shared with Codex and Claude Code.
 Use its native Quip instructions and the tools available here.

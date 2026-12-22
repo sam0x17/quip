@@ -80,10 +80,10 @@ packages the crate; CI refuses any other dependency on one.
 1. The owner has approved this version.
 2. The Checks workflow passed on every job, macOS included, for the `main`
    commit being released. Pushes run only the Linux jobs, so start a run by
-   hand for that commit, which runs both platforms, and wait for it:
+   hand for that commit with macOS enabled and wait for both platforms.
 
    ```sh
-   gh workflow run checks.yml --repo sam0x17/quip --ref main
+   gh workflow run checks.yml --repo sam0x17/quip --ref main -f macos=true
    gh run list --repo sam0x17/quip --workflow checks.yml --branch main \
      --event workflow_dispatch --limit 1
    ```
@@ -122,7 +122,6 @@ packages the crate; CI refuses any other dependency on one.
 
    ```sh
    python3 scripts/rehearse-packages.py
-   RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
    dry_run="$(mktemp -d)"
    CARGO_TARGET_DIR="$dry_run" cargo publish --workspace --dry-run --locked
    rm -rf "$dry_run"

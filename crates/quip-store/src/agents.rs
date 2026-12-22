@@ -244,6 +244,7 @@ mod notices;
 mod obligations;
 pub(super) mod recovery;
 mod surfaces;
+pub(super) mod wake_timers;
 pub use external::{external_mail_id, external_reply_node_id};
 pub use jobs::{JobAdmission, JobEnding, JobLimits, NewJob};
 pub use obligations::FinalReply;

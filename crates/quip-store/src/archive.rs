@@ -126,6 +126,7 @@ pub(super) fn archive(
         // Cancelling a run can publish a finished shell result into the chat.
         let mut member = session(c, member.id)?;
         agents::turns::retire_timer(c, member.id)?;
+        agents::wake_timers::remove_all(c, member.id)?;
         member.archived = true;
         member.metadata_revision = increment(member.metadata_revision)?;
         member.updated_at = member.updated_at.max(now);

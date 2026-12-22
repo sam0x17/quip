@@ -179,7 +179,9 @@ Use `/tree`, `/fork`, and `/clone` to manage history. `/delete` deletes the curr
 
 While Quip works, press **Enter** to steer it. In a saved chat with room for a background job, Quip can move a long model shell command to the background, answer you and receive the command’s exit status later. Other tools, user shell commands and calls that cannot detach finish before the next reply. During generation, **Esc** sends pending steering immediately. **Tab** queues an ordinary message for the end of the turn. **Alt+Enter** also queues a follow-up. With the editor empty, press **Shift+Left** to edit a queued message. If several are waiting, select one with **↑** or **↓** and press **Enter** to edit it. **Esc** leaves the queue untouched. **Alt+Up** brings back all of them. Use `/pause` to pause even with steering pending.
 
-For a later check, agents can set a one-shot timer with `agent_wait` instead of running `sleep`. A message or a job result can wake the chat early. If a paused or blocked goal owns the chat, a separate turn can still answer you but cannot set a timer. **Esc** or `/pause` cancels a displayed timer. **Ctrl+D** closes the terminal and leaves it running.
+For a reminder or a recurring check, ask a saved chat to schedule one. For example, “Check the build every 14 minutes and report changes.” You can keep chatting or close the terminal. Quip saves the schedule and releases the model between checks. The daemon must be running to deliver a wake. If it misses several intervals, it delivers one catch-up check.
+
+Open `/timers` to see the next wake and cancel a schedule, or use `/timers cancel NAME`. A check that has already started continues. For a short wait that should end when a message or job result arrives, agents can still use `agent_wait`. **Esc** or `/pause` cancels that wait. **Ctrl+D** leaves it running.
 
 Quip’s `bash` tool uses the chat’s saved `$SHELL`, defaulting to `/bin/sh`. In zsh, an unmatched glob can stop a command. Pass quoted patterns to `find`, as in `find . -name '*.yml'`. Keep commands in the foreground inside that shell and use the tool’s `background=true` for long jobs. When the shell exits Quip stops remaining members of its process group and briefly drains buffered output. Give the program inside a terminal recording its own deadline. A descendant that starts a separate session can survive.
 
@@ -223,7 +225,7 @@ The same panel sets the workspace, nesting depth (default 2) and active child li
 
 **Encourage use of side agents** is on by default in **Agent permissions and coordination** in `/settings`. To change just this chat, choose a model in `/model`, move down to **Encourage use of side agents** and use **Left** or **Right** to select **Use default**, **On** or **Off**. Press **Enter** to save. The choice stays with the chat when you switch models.
 
-When the chat can start agents, Quip includes a short hint with the time on each model request. It shows how many more agents the chat can start under its limits. On a shared local model, it also estimates how many can generate at the default size now and while the chat waits. If the parent fills the pool, the hint explains that delegating can save context and let tasks overlap while agents take turns with the parent to generate replies. The hint leaves permissions and scheduling unchanged.
+When a chat can start side agents, Quip adds a capacity estimate beside the request time. It shows how many more agents could generate alongside the chat, how many could generate while it waits, and how many more it could start in total. The total includes agents that would take turns using the same worker. For example, if one more agent can generate alongside you and seven more can start in total, the other six may have to wait for model time. Delegation is optional. This estimate reserves no resources and grants no permissions.
 
 On a shared local model, the number of agents that can generate together depends on their context sizes. Each request reserves its full window until it finishes. Ask Quip to check capacity before starting parallel work. For example, a parent using the largest window can wait for several smaller review agents to run together. Give writers separate worktrees for parallel edits.
 
@@ -254,6 +256,8 @@ Run `quip status` in a terminal to watch GPU usage, chats and model downloads. S
 If a managed model is stuck, check `quip engine status` on the machine running the chat. Type `/engine restart` in chat to open a confirmation. **Cancel** is selected by default. **Restart engine** interrupts active and queued inference for **every chat using that engine**. With `quip connect`, this affects the remote machine.
 
 If the result is unclear, check `quip engine status` again before retrying. If Quip cannot confirm that a worker exited, check the GPU driver. Once the engine is running, use `/run-resume` in each interrupted chat. Leave saved messages in the queue to avoid sending them twice.
+
+The chat footer shows whether a managed model is loading, in use or unloaded. When it is idle, the footer counts down to the next unload check. A request from another chat can reset the countdown. On macOS, **Idle timeout reached** means the engine's timer has elapsed and Quip has no confirmation that the weights have left memory. Change the idle period under **Unload after idle** in `/settings`.
 
 **For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
@@ -372,7 +376,7 @@ Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lig
 
 ## Development
 
-The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89. The [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md) lists the checks CI runs, and [releasing](https://github.com/sam0x17/quip/blob/main/docs/releasing.md) describes how versions reach crates.io and GitHub.
+The workspace uses the latest stable Rust and supports a minimum of Rust 1.89. The [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md) lists the checks CI runs, and [releasing](https://github.com/sam0x17/quip/blob/main/docs/releasing.md) describes how versions reach crates.io and GitHub.
 
 | Crate | Purpose |
 | --- | --- |

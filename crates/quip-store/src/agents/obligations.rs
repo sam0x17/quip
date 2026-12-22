@@ -201,6 +201,9 @@ pub(super) fn send_due(
     now: TimestampMs,
 ) -> Result<Option<TimestampMs>> {
     let mut next = turns::time_out_waits(c, limits, now)?;
+    if let Some(deadline) = wake_timers::mark_due(c, now)? {
+        next = Some(next.map_or(deadline, |other| other.min(deadline)));
+    }
     let waited: Vec<OpenQuestion> = page_records(c, WAITED_QUESTIONS, [NOTICE_QUESTIONS])?;
     for question in waited {
         let Some(state) = settled_idle(c, limits, question.owner)? else {

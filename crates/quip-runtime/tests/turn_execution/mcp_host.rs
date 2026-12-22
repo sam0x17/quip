@@ -327,6 +327,92 @@ async fn configured_instructions_reach_the_model_and_leave_with_their_server() {
 }
 
 #[tokio::test]
+async fn native_gent_supersedes_an_old_schedule_catalog_on_resume() {
+    let fixture = Fixture::new();
+    let schedule = [
+        "gent_wake_schedule",
+        "gent_wake_schedules",
+        "gent_wake_unschedule",
+    ];
+    let mut server = StdioScript::new("relay").tool("gent_identity", json!({"type":"object"}));
+    for name in schedule {
+        server = server.tool(name, json!({"type":"object"}));
+    }
+    let script = fixture.cwd.join("relay.sh");
+    fs::write(&script, server.script()).unwrap();
+    let settings = McpServerSettings::Stdio {
+        enabled: true,
+        executable: "/bin/sh".into(),
+        args: vec!["relay.sh".into()],
+        cwd: fixture.cwd.clone(),
+        inherit_environment: None,
+        connection_scope: McpConnectionScope::Chat,
+    };
+    configure(&fixture, vec![("relay", settings)]);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    // Matching scheduling names alone do not identify a native connection.
+    let before = offered(&quiet_turn(&listener, &mut client, &session).await);
+    for name in schedule {
+        assert!(before.contains(&format!("mcp__relay__{name}")));
+    }
+    drop(client);
+    daemon.stop().await;
+
+    let calls = fixture.cwd.join("gent.calls");
+    let native = server
+        .tool("gent_file_paths", json!({"type":"object"}))
+        .tool("gent_wake_status", json!({"type":"object"}))
+        .tool("gent_reply", json!({"type":"object"}))
+        .ledger(&calls);
+    fs::write(script, native.script()).unwrap();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    view(&mut client, session.id, CONNECT).await;
+    let shown = settled(&mut client, session.id).await;
+    assert_eq!(
+        row(&shown, "relay")
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "gent_identity",
+            "gent_file_paths",
+            "gent_wake_status",
+            "gent_reply"
+        ]
+    );
+    let run = super::settings::turn(&mut client, &session, "Check the available timers.").await;
+    let (mut call, resumed) = request(&listener).await;
+    let tools = offered(&resumed);
+    for name in schedule {
+        assert!(!tools.contains(&format!("mcp__relay__{name}")));
+    }
+    for name in [
+        "wake_timer",
+        "mcp__relay__gent_reply",
+        "mcp__relay__gent_wake_status",
+    ] {
+        assert!(tools.iter().any(|tool| tool == name));
+    }
+    // A stale call cannot create a second schedule through the old path.
+    reply(
+        &mut call,
+        &tool("stale", "mcp__relay__gent_wake_schedule", json!({})),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    assert!(!calls.exists());
+    reply(&mut call, &super::settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn gent_registration_guidance_tracks_the_tools_this_chat_can_call() {
     // Keep the two daemon lifetimes and the compaction driver off the
     // test thread's stack.

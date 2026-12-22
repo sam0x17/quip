@@ -817,6 +817,11 @@ pub enum ClientAction {
         session_id: SessionId,
         invocation: ToolInvocationId,
     },
+    /// Cancel only the named reminder version the terminal displayed.
+    CancelWakeTimer {
+        session_id: SessionId,
+        invocation: ToolInvocationId,
+    },
     GoalCommand(Box<GoalRequest>),
     GetGoal {
         session_id: SessionId,
@@ -1220,6 +1225,7 @@ pub enum ServerResult {
     MailboxSummary(Box<MailboxSummary>),
     Jobs(Vec<JobRecord>),
     TimerCancelled(bool),
+    WakeTimerCancelled(bool),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

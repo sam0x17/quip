@@ -124,6 +124,23 @@ impl Store {
                 "archived chat has an executing turn",
             )?;
         }
+        if schema_version >= schema::WAKE_TIMER_SCHEMA_VERSION {
+            reject_rows(
+                &db,
+                "SELECT 1 FROM wake_timers w JOIN tools t ON t.id=w.invocation_id
+                   JOIN runs r ON r.id=t.run_id JOIN sessions s ON s.id=w.session_id
+                   LEFT JOIN wake_timer_receipts receipt ON receipt.invocation_id=w.invocation_id
+                 WHERE s.archived=1 OR s.parent_id IS NOT NULL
+                    OR r.session_id!=s.id OR r.branch_id!=w.branch_id OR receipt.invocation_id IS NULL
+                    OR json_extract(t.record, '$.name') IS NOT 'wake_timer'
+                    OR json_extract(t.record, '$.arguments.action') IS NOT 'schedule'
+                    OR json_extract(t.record, '$.arguments.name') IS NOT w.name
+                    OR json_extract(t.record, '$.arguments.prompt') IS NOT w.prompt
+                    OR json_extract(t.record, '$.arguments.after_seconds') IS NOT w.after_seconds
+                    OR json_extract(t.record, '$.arguments.every_seconds') IS NOT w.every_seconds",
+                "wake timer does not match its scheduling call",
+            )?;
+        }
         let started_tools: i64 = db.query_row(
             "SELECT count(*) FROM tools WHERE state = 'started'",
             [],

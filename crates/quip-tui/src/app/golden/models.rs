@@ -88,6 +88,7 @@ fn model_panel_screens_match_their_goldens() {
             resident: true,
             receipt: quip_types::LocalReceipt::Measured,
             pool: None,
+            load: None,
         });
         chat_model_update(&mut app, &state, None);
         models::install::tests::report_target(&mut app, Some(&state.display.model));

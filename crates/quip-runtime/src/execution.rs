@@ -1796,9 +1796,14 @@ impl Supervisor {
             .chat_inference_for(journal, &turn)
             .with_external(external);
         // Agent selection must see the same providers and settings as /model.
-        let coordinated = ephemeral
-            .is_none()
-            .then(|| self.agent_tools_for(run.session_id, &tool_context, inference.clone()));
+        let coordinated = ephemeral.is_none().then(|| {
+            self.agent_tools_for(
+                run.session_id,
+                &tool_context,
+                inference.clone(),
+                root_session && !answering && goal_id.is_none(),
+            )
+        });
         let turn_models = inference.bind_turn_models();
         let (context_updates, context_changes) = tokio::sync::watch::channel(());
         let mut executor = Executor {

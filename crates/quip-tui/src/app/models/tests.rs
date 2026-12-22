@@ -1284,6 +1284,7 @@ pub(in crate::app) fn installed_state(app: &App) -> ChatModelState {
         resident: true,
         receipt: quip_types::LocalReceipt::Measured,
         pool: None,
+        load: None,
     });
     first.context_tokens = state.context_limit;
     first.context = Some(quip_types::ModelContext {
@@ -2808,4 +2809,81 @@ fn context_save_adds_one_timeline_entry_even_when_a_refresh_arrives_first() {
     state.display.context_tokens = 524_288;
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(context_lines(&mut app)[1], "Context window 1M → 512K");
+}
+
+#[test]
+fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
+    use quip_types::ModelLoad;
+    let mut app = attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let model = state.display.model.clone();
+    let now = Instant::now();
+    let sample = |session_id, load| Update::ModelLoad {
+        session_id,
+        model: model.clone(),
+        load,
+        observed: now,
+    };
+    app.update(sample(
+        state.session_id,
+        ModelLoad::Idle {
+            remaining_ms: 840_000,
+        },
+    ));
+    let lines = app.inline_document(120, 32);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.to_string().contains("Loaded · unload in 14:00"))
+    );
+    assert_eq!(
+        app.models
+            .load_label(now + Duration::from_secs(2))
+            .as_deref(),
+        Some("Loaded · unload in 13:58")
+    );
+    app.update(sample(SessionId::new(), ModelLoad::Unloaded));
+    assert_eq!(
+        app.models.load_label(now).as_deref(),
+        Some("Loaded · unload in 14:00")
+    );
+    app.update(sample(
+        state.session_id,
+        ModelLoad::Idle { remaining_ms: 800 },
+    ));
+    assert_eq!(
+        app.models
+            .load_label(now + Duration::from_secs(1))
+            .as_deref(),
+        Some("Checking model…")
+    );
+    app.update(sample(state.session_id, ModelLoad::Active));
+    assert_eq!(app.models.load_label(now).as_deref(), Some("Model in use"));
+    app.update(sample(state.session_id, ModelLoad::IdleExpired));
+    assert_eq!(
+        app.models.load_label(now).as_deref(),
+        Some("Idle timeout reached")
+    );
+    app.update(sample(state.session_id, ModelLoad::Unloaded));
+    assert_eq!(app.models.load_label(now).as_deref(), Some("Unloaded"));
+    let mut displayed = None;
+    assert!(app.models.refresh_load_label(&mut displayed, now));
+    assert!(
+        !app.models
+            .refresh_load_label(&mut displayed, now + Duration::from_secs(2))
+    );
+    assert!(
+        app.models
+            .refresh_load_label(&mut displayed, now + Duration::from_secs(11))
+    );
+    assert_eq!(displayed.as_deref(), Some("Model status pending"));
+    assert!(
+        !app.models
+            .refresh_load_label(&mut displayed, now + Duration::from_secs(12))
+    );
+    let mut other = state;
+    other.display.model = other.models.last().unwrap().id.clone();
+    chat_model_update(&mut app, &other, None);
+    assert!(app.models.load_label(now).is_none());
 }

@@ -56,6 +56,7 @@ mod step_time;
 mod steps;
 mod stream;
 mod supersede;
+mod timers;
 mod title;
 mod totals;
 mod transfer;
@@ -335,6 +336,7 @@ async fn run_client(
     // extension commands within a second, also while it is idle.
     let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
     settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut model_label = None;
     let mut dirty = true;
     let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
@@ -420,7 +422,7 @@ async fn run_client(
                 app.attachments.reading = false;
                 dirty = true;
             }
-            _ = expiry.tick(), if app.refresh_agent_clock()
+            _ = expiry.tick(), if app.refresh_agent_clock() || app.refresh_wake_clock()
                 || app.anonymous.wait_since_ms.is_some()
                 || (app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral)) => {
                 if app.screen == Screen::Picker {
@@ -469,6 +471,9 @@ async fn run_client(
             _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
                 frames.receive(Cause::Settings, dirty);
                 dirty |= app.watch_permissions();
+                // Count down on the existing idle tick. A stale sample can
+                // also change its label once without an incoming message.
+                dirty |= app.models.refresh_load_label(&mut model_label, Instant::now());
             }
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if login.is_some() && app.connection.is_some()
@@ -555,6 +560,13 @@ async fn run_client(
             }
             update = update_rx.recv() => match update {
                 Some(update) if app.unchanged_mcp_view(&update) => {}
+                Some(update @ Update::ModelLoad { .. }) => {
+                    app.update(update);
+                    if app.screen == Screen::Chat && app.models.refresh_load_label(&mut model_label, Instant::now()) {
+                        frames.receive(Cause::Update, dirty);
+                        dirty = true;
+                    }
+                }
                 Some(update) => {
                     frames.receive(Cause::Update, dirty);
                     // The alternate screen keeps private rows out of normal
@@ -1600,7 +1612,10 @@ impl App {
                 self.agent_panel.focus = None;
                 let had_hint = self.input.close_hint_until.is_some();
                 self.input.disarm_close();
-                if self.restoring_inputs || self.input.queue_picker.is_some() || self.restart.open()
+                if self.restoring_inputs
+                    || self.input.queue_picker.is_some()
+                    || self.input.wake_picker.is_some()
+                    || self.restart.open()
                 {
                     return (false, had_hint);
                 }
@@ -1740,6 +1755,13 @@ impl App {
         use crossterm::event::MouseButton;
         if self.restart.open() {
             return false;
+        }
+        if self.input.wake_picker.is_some() {
+            return match mouse.kind {
+                MouseEventKind::ScrollUp => self.wake_picker_wheel(false),
+                MouseEventKind::ScrollDown => self.wake_picker_wheel(true),
+                _ => false,
+            };
         }
         if let Some(picker) = &mut self.input.queue_picker {
             return match mouse.kind {
@@ -1998,6 +2020,7 @@ impl App {
                 self.observe_run(run);
                 self.input_queue = None;
                 self.input.queue_picker = None;
+                self.input.wake_picker = None;
                 self.goal = None;
                 self.goal_loaded = false;
                 self.started_goal = None;
@@ -2118,6 +2141,20 @@ impl App {
             }
             Update::Session(session) => self.update_session_metadata(session),
             Update::ReducedContext { request, result } => self.reduction_reply(request, result),
+            Update::ModelLoad {
+                session_id,
+                model,
+                load,
+                observed,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.models.load = Some((model, load, observed));
+                }
+            }
             Update::ChatModels {
                 session_id,
                 state,
@@ -2618,6 +2655,9 @@ impl App {
                     .into();
                 }
             }
+            Update::WakeTimerCancelled { timer, cancelled } => {
+                self.wake_cancelled(timer, cancelled);
+            }
             Update::MailboxSummary {
                 session_id,
                 summary,
@@ -2716,6 +2756,7 @@ impl App {
                 }
                 self.connection = view;
                 if changed {
+                    self.models.load = None;
                     self.catalog_connection_changed();
                 }
             }
@@ -2857,6 +2898,7 @@ impl App {
             self.reset_saved();
             self.input_queue = None;
             self.input.queue_picker = None;
+            self.input.wake_picker = None;
             self.restoring_inputs = false;
             self.shells.clear();
             self.tree = None;
@@ -3370,6 +3412,11 @@ impl App {
             }
             "/reload" => {
                 if !self.start_reload(actions) {
+                    return false;
+                }
+            }
+            "/timers" => {
+                if !self.timers_command(argument, actions) {
                     return false;
                 }
             }

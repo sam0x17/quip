@@ -732,8 +732,10 @@ pub fn tool_effect(name: &str) -> EffectKind {
     match name {
         "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
         | "agent_mail_read" | "read_history" => EffectKind::ReadOnly,
-        "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
-        | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
+        "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "wake_timer"
+        | "agent_interrupt" | "agent_follow_up" | "git_integrate" | "git_worktree" => {
+            EffectKind::Mutating
+        }
         _ => EffectKind::Unknown,
     }
 }

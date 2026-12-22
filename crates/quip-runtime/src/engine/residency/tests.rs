@@ -552,3 +552,28 @@ async fn inspect_prompt_requires_a_resident_model_with_time_to_count() {
     assert!(!residency.can_inspect("first", idle));
     assert_eq!(residency.resident().as_deref(), Some("first"));
 }
+
+#[tokio::test]
+async fn model_load_tracks_the_final_lease_and_never_resets_the_deadline_on_read() {
+    use quip_types::ModelLoad;
+    let residency = Residency::new(Arc::new(super::NoUnload), Some(Duration::from_secs(900)));
+    let first = residency.admit("a", session(1)).await.unwrap();
+    let second = residency.admit("a", session(2)).await.unwrap();
+    drop(first);
+    assert_eq!(residency.model_load("a"), ModelLoad::Active);
+    assert_eq!(residency.model_load("b"), ModelLoad::Unloaded);
+    drop(second);
+    let since = residency.lock().idle_since.unwrap();
+    assert!(matches!(
+        residency.model_load("a"),
+        ModelLoad::Idle {
+            remaining_ms: 1..=900_000
+        }
+    ));
+    assert_eq!(residency.lock().idle_since, Some(since));
+    residency.lock().idle_since = Some(since - Duration::from_secs(901));
+    assert_eq!(residency.model_load("a"), ModelLoad::IdleExpired);
+    let third = residency.admit("a", session(3)).await.unwrap();
+    assert_eq!(residency.model_load("a"), ModelLoad::Active);
+    drop(third);
+}

@@ -1424,6 +1424,20 @@ impl EngineRoutes {
         generation.inference.tokenizer(model, alias)
     }
 
+    pub(crate) fn model_load(&self, model: &str) -> quip_types::ModelLoad {
+        let current = self.current.lock().expect("engine routes mutex");
+        match current.as_ref() {
+            None => quip_types::ModelLoad::Unloaded,
+            Some(generation)
+                if generation.activity.retiring.is_cancelled()
+                    || generation.activity.revoked.is_cancelled() =>
+            {
+                quip_types::ModelLoad::Checking
+            }
+            Some(generation) => generation.inference.model_load(model),
+        }
+    }
+
     /// The model the current generation has loaded, as far as Quip knows.
     pub(crate) fn resident(&self) -> Option<String> {
         self.current
@@ -1448,6 +1462,33 @@ impl EngineRoutes {
         // Requests blocked by a pending GPU/profile change have no slot yet.
         load.waiting += self.removals.waiting(model);
         Some(load)
+    }
+
+    /// Only for routes with one permit per worker. Pooled routes instead
+    /// price the child against their reservation and live memory ledger.
+    pub(crate) fn independent_child_room(&self, model: &str, tokens: u64) -> Option<(u16, u16)> {
+        let active = self.current.try_lock().ok()?;
+        let current = active.as_ref()?;
+        if current.profile == Profile::Draining
+            || current.activity.retiring.is_cancelled()
+            || current.activity.revoked.is_cancelled()
+            || !(1..=current.capacity.capacity.limit).contains(&tokens)
+            || self.removals.withdrawn(model)
+        {
+            return None;
+        }
+        let load = current.inference.child_load(model)?;
+        // The parent already holds a permit. Include earlier assignments
+        // waiting on a worker or a layout change before pricing new ones.
+        if load.running == 0 || load.pool_tokens.is_some() {
+            return None;
+        }
+        let occupied = load
+            .running
+            .saturating_add(load.waiting)
+            .saturating_add(self.removals.waiting(model));
+        let free = |used| u16::try_from(u64::from(load.chats_at_once).saturating_sub(used)).ok();
+        Some((free(occupied)?, free(occupied - 1)?))
     }
 
     pub(crate) fn pool_status(&self, model: &str) -> Option<PoolStatus> {

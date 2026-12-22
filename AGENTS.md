@@ -8,8 +8,9 @@
   `CHANGELOG.md`. Mark it as a pre-release until 1.0.
 - All crates share one version and are released together. Follow
   [docs/releasing.md](docs/releasing.md) step by step.
-- [docs/development.md](docs/development.md) lists the toolchains and the
-  checks CI runs. Run them before committing.
+- Run the [development checks](docs/development.md) on the latest stable
+  Rust before committing. If a change raises a compatibility concern, use
+  the manual Checks workflow with `msrv=true` to test Rust 1.89.0 as well.
 - Batch several ready features and fixes into one integration candidate by
   default. Hosted CI takes about 50 minutes per push. Run focused checks
   locally while developing and avoid pushing each change just to start CI.

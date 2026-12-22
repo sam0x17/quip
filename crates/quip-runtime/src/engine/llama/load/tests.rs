@@ -479,6 +479,10 @@ async fn a_load_without_progress_is_unloaded_after_the_stall_timeout() {
     );
     assert_eq!(harness.fake.unload_requests(), 1);
     harness.fake.wait_for("unloaded").await;
+    assert_eq!(
+        harness.gate.model_load(),
+        Some(quip_types::ModelLoad::Unloaded)
+    );
 }
 
 /// GPU offload with a one-second stall timeout and a worker that reports
@@ -618,6 +622,10 @@ async fn the_file_backed_rss_alone_can_verify_full_offload() {
 async fn assert_unloaded(harness: &Harness, worker: u32) {
     assert_eq!(harness.fake.unload_requests(), 1);
     assert_eq!(harness.fake.status(), "unloaded");
+    assert_eq!(
+        harness.gate.model_load(),
+        Some(quip_types::ModelLoad::Unloaded)
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         while alive(worker) {
             sleep(Duration::from_millis(10)).await;

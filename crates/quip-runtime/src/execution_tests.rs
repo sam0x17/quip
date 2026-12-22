@@ -39,6 +39,46 @@ async fn automatic_root_limits_use_all_external_inference_slots() {
 }
 
 #[tokio::test]
+async fn a_saved_model_switch_rechecks_due_wakes_with_the_engine_stopped() {
+    let fixture = Fixture::with(|_, config| {
+        config.skill_settings.enabled = false;
+        config.configure_chat_models("test", ["supervisor-test", "other"]);
+        config.engine_routes = Some(Arc::new(crate::engine::EngineRoutes::unpublished(config)));
+    })
+    .await;
+    let session_id = fixture.begin().await.session_id;
+    let supervisor = &fixture.supervisor;
+    assert!(!supervisor.engine_available());
+    let signal = supervisor.agent_signal();
+    let update = ChatModelUpdate {
+        session_id,
+        expected_revision: ChatModelPreferences::default().revision,
+        change: ChatModelChange::Model("other".into()),
+    };
+    let save = |change| supervisor.chat_models(session_id, change, None, Arc::default());
+    // A catalog read and a stale edit must leave the scheduler asleep.
+    save(None).await.unwrap();
+    let mut stale = update.clone();
+    stale.expected_revision += 1;
+    assert!(save(Some(stale)).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(20), signal.notified())
+            .await
+            .is_err()
+    );
+    save(Some(update)).await.unwrap();
+    timeout(Duration::from_secs(1), signal.notified())
+        .await
+        .unwrap();
+    let saved = fixture
+        .journal
+        .call(move |store| store.chat_model_preferences(session_id))
+        .await
+        .unwrap();
+    assert_eq!(saved.model.as_deref(), Some("other"));
+}
+
+#[tokio::test]
 async fn stopped_engine_admits_only_external_children_and_their_mail_deadline() {
     let mut fixture = Fixture::with(|_, config| {
         config.skill_settings.enabled = false;
