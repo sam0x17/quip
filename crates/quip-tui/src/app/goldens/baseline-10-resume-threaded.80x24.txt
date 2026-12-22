@@ -21,4 +21,4 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-↑12k ↓384 ◖░░░◗ 0.2% (auto)                              local-qwen4 • high • 1M
+◖░░░░░░◗ 0.2% (auto) ↑12k ↓384                           local-qwen4 • high • 1M

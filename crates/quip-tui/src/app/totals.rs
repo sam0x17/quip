@@ -157,7 +157,7 @@ mod tests {
             session_id: id,
             usage: Some(usage(50, 6, 8, 3)),
         });
-        assert!(footer(&mut app).starts_with("↑39 ↓6 R8 W3 ?/0 "));
+        assert!(footer(&mut app).starts_with("?/0 ↑39 ↓6 R8 W3 "));
     }
 
     /// Until the chat's totals arrive, when the daemon could not count
@@ -173,7 +173,7 @@ mod tests {
                 NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage(5, 1, 2, 0))),
             ],
         );
-        let counted = "↑45 ↓11 R62 ";
+        let counted = "?/0 ↑45 ↓11 R62 ";
         assert!(
             footer(&mut app).starts_with(counted),
             "{}",
@@ -196,7 +196,7 @@ mod tests {
             session_id: id,
             usage: Some(usage(9_000, 900, 0, 0)),
         });
-        assert!(footer(&mut app).starts_with("↑9.0k ↓900 "));
+        assert!(footer(&mut app).starts_with("?/0 ↑9.0k ↓900 "));
     }
 
     #[test]
@@ -212,13 +212,13 @@ mod tests {
         };
         app.update(totals(SessionId::new(), Some(usage(999, 0, 0, 0)), false));
         app.update(totals(id, None, true));
-        assert!(footer(&mut app).starts_with("counting… ↑7 ↓2 "));
+        assert!(footer(&mut app).starts_with("?/0 counting… ↑7 ↓2 "));
         app.update(totals(id, Some(usage(90, 10, 0, 0)), false));
-        assert!(footer(&mut app).starts_with("↑90 ↓10 "));
+        assert!(footer(&mut app).starts_with("?/0 ↑90 ↓10 "));
         app.update(totals(id, None, true));
-        assert!(footer(&mut app).starts_with("counting… ↑90 ↓10 "));
+        assert!(footer(&mut app).starts_with("?/0 counting… ↑90 ↓10 "));
         app.update(totals(id, None, false));
-        assert!(footer(&mut app).starts_with("partial ↑7 ↓2 "));
+        assert!(footer(&mut app).starts_with("?/0 partial ↑7 ↓2 "));
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests {
                 from("codex/gpt-5.5", usage(1_104, 58, 4_096, 0)),
             ],
         );
-        let shown = "↑1.1k ↓99 R8.2k W322 ";
+        let shown = "?/0 ↑1.1k ↓99 R8.2k W322 ";
         assert!(footer(&mut app).starts_with(shown), "{}", footer(&mut app));
         // The daemon's statistics for the same replies.
         app.update(Update::Totals {

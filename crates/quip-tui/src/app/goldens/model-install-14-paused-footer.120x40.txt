@@ -37,4 +37,4 @@
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main) • models: qwen4-standard paused 19%
-◖░░░◗ 0.0% (auto)                                                    (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M
+◖░░░░░░◗ 0.0% (auto)                                                 (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M

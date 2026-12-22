@@ -21,4 +21,4 @@
  ↑↓ navigate · enter install · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-◖░░░◗ 0.0% (auto)            (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M
+◖░░░░░░◗ 0.0% (auto)         (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M

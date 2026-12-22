@@ -225,7 +225,7 @@ A single model can split its layers across two GPUs. In that layout, the parent 
 
 ### Models and context
 
-The five-character bar and percentage in the footer compare the latest prompt and reply with the selected context window. `(auto)` means automatic compaction is on. Narrow terminals hide the bar first.
+The eight-character bar at the left of the status line shows how much of the selected context window the latest prompt and reply used. The percentage sits beside the bar, followed by the chat’s token counters. `(auto)` means automatic compaction is on. On narrow screens, Quip hides the bar and keeps the percentage when space allows.
 
 The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/session` for details.
 

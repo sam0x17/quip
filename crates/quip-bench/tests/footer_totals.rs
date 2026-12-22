@@ -145,11 +145,13 @@ fn expected(usage: &TokenUsage) -> String {
     .join(" ")
 }
 
-/// The counts at the start of the footer's statistics line.
+/// The journal-only daemon has no context limit. Its placeholder stays
+/// at the left edge, before the same counters as a measured context.
 fn footer(screen: &str) -> Option<String> {
     let line = screen
         .lines()
-        .find(|line| line.trim_start().starts_with('↑'))?;
+        .rev()
+        .find_map(|line| line.strip_prefix("?/0 "))?;
     let counts = line
         .split_whitespace()
         .take_while(|part| {
