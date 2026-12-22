@@ -137,6 +137,8 @@ pub(in crate::service) struct FakeDaemon {
 
 #[derive(Default)]
 pub(in crate::service) struct FakeState {
+    gui_unavailable: bool,
+    fail_disable_once: bool,
     enabled: bool,
     loaded: Option<PathBuf>,
     daemon: Option<LifecycleStatus>,
@@ -258,6 +260,14 @@ impl CommandRunner for FakeDaemon {
             let mut state = self.state.lock().unwrap();
             let identity = &self.layout.identity;
             let name = command.arguments[usize::from(systemd)].to_str().unwrap();
+            if !systemd
+                && state.gui_unavailable
+                && command.arguments[1].to_string_lossy().starts_with("gui/")
+            {
+                assert_eq!(name, "print-disabled");
+                output.code = Some(125);
+                return Ok(output);
+            }
             if let Some((label, enabled)) = &mut state.legacy
                 && matches!(name, "print" | "enable" | "disable")
                 && let Some(target) = command.arguments[1]
@@ -417,6 +427,10 @@ impl CommandRunner for FakeDaemon {
                     }
                 },
                 "enable" | "disable" => {
+                    if name == "disable" && std::mem::take(&mut state.fail_disable_once) {
+                        output.code = Some(1);
+                        return Ok(output);
+                    }
                     let enabled = name == "enable";
                     if enabled != state.enabled {
                         state.enabled = enabled;
@@ -579,6 +593,82 @@ impl LifecycleControl for FakeDaemon {
                 .filter(|operation| operation.ticket == *ticket))
         })
     }
+}
+
+#[tokio::test]
+async fn desktop_service_without_a_login_can_be_converted_after_refused_operations() {
+    let f = Fixture::new(false).await;
+    let layout = &f.daemon.layout;
+    let desktop = f.manifest();
+    assert!(!desktop.current.background());
+    f.daemon.state.lock().unwrap().gui_unavailable = true;
+    f.add_candidate();
+
+    for result in [
+        f.manager.status().await,
+        f.manager.start().await,
+        f.manager.stop(false).await,
+        f.manager.restart(false).await,
+        f.manager.update().await,
+        f.manager
+            .activate_setup(None, crate::settings::Settings::default())
+            .await,
+        f.manager.rollback().await,
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, ServiceError::Degraded(_)), "{error}");
+        assert!(error.to_string().contains("quip daemon install"), "{error}");
+        assert!(error.to_string().contains("quip start"), "{error}");
+    }
+    assert_eq!(f.manifest(), desktop);
+    ownership::check_registration(layout, &desktop).unwrap();
+    assert!(ownership::read_update(layout).unwrap().is_none());
+    assert!(!ownership::setup_pending(layout).unwrap());
+    assert!(!layout.identity.config.join("settings.toml").exists());
+    assert!(f.daemon.state.lock().unwrap().actions.is_empty());
+
+    let installed = f.manager.install().await.unwrap();
+    assert!(installed.inhibited && !installed.enabled && installed.pending.is_none());
+    let background = f.manifest();
+    assert!(background.current.background());
+    assert_eq!(background.previous.as_ref(), Some(&desktop.current));
+    assert!(f.manager.rollback().await.is_err());
+    assert_eq!(f.manifest(), background);
+
+    let running = f.manager.start().await.unwrap();
+    assert_eq!(running.manager_state, ManagerState::Running);
+    f.manager.stop(false).await.unwrap();
+    f.daemon.state.lock().unwrap().gui_unavailable = false;
+    f.manager.rollback().await.unwrap();
+    assert_eq!(f.manifest().current, desktop.current);
+    f.manager.start().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_conversion_restores_an_enabled_desktop_registration_without_a_login() {
+    let f = Fixture::new(true).await;
+    let desktop = f.manifest();
+    assert!(desktop.current.enabled);
+    {
+        // Logging out removes the job but leaves the desktop registration.
+        let mut state = f.daemon.state.lock().unwrap();
+        state.daemon = None;
+        state.loaded = None;
+        state.gui_unavailable = true;
+        state.fail_disable_once = true;
+    }
+    assert!(matches!(
+        f.manager.install().await,
+        Err(ServiceError::ManagerCommand {
+            operation: "disable",
+            ..
+        })
+    ));
+    assert_eq!(f.manifest(), desktop);
+    ownership::check_registration(&f.daemon.layout, &desktop).unwrap();
+    f.manager.install().await.unwrap();
+    assert!(f.manifest().current.background());
+    f.manager.start().await.unwrap();
 }
 
 #[tokio::test]

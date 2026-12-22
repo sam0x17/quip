@@ -494,6 +494,17 @@ impl ServiceManager {
         }
         let _offline = crate::StateGuard::acquire(&self.spec.paths)
             .map_err(|error| ServiceError::Busy(error.to_string()))?;
+        // A new rollback to the desktop needs a graphical login. Finish an
+        // interrupted conversion even without one so install can be retried.
+        if !interrupted
+            && manifest.current.background()
+            && let Some(previous) = &previous
+            && !previous.current.background()
+        {
+            self.inspect_manager(&layout, Some(previous))
+                .await?
+                .check_session(&previous.current)?;
+        }
         self.restore_install(&layout, &manifest, previous.as_ref())
             .await?;
         match previous {
@@ -593,6 +604,9 @@ impl ServiceManager {
                 .then(|| manifest.current.executable.clone())
         };
         let manager = self.inspect_manager(layout, Some(manifest)).await?;
+        // Setup and update use this snapshot before recording a transaction.
+        // A missing desktop job cannot use the user domain's enabled state.
+        manager.check_session(&manifest.current)?;
         let daemon = self
             .live(layout, Some(manifest))
             .await?
@@ -683,6 +697,7 @@ impl ServiceManager {
         rollback.current.inhibited = true;
         rollback.pending = Some("rolling_back".into());
         let manager = self.inspect_manager(layout, Some(&rollback)).await?;
+        manager.check_session(&rollback.current)?;
         if manager.state == ManagerState::Running {
             return Err(ServiceError::Busy(
                 "cannot restore registration while a daemon is running".into(),
@@ -699,7 +714,16 @@ impl ServiceManager {
             recovery_registration(layout, &rollback, Some(previous))?;
             ownership::activate_file(layout, &previous.current, false)?;
             self.reload_manager(layout).await?;
-            if previous.current.enabled {
+            // Converting an unloaded desktop registration over SSH only
+            // changes enablement in the user domain. A failed install must
+            // be able to put the original plist back without a desktop.
+            if previous.current.enabled
+                && (previous.current.background() == attempted.current.background()
+                    || !self
+                        .inspect_manager(layout, Some(previous))
+                        .await?
+                        .background())
+            {
                 self.enable_manager(layout, previous).await?;
             }
             ownership::save(layout, previous)?;

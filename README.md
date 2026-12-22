@@ -59,7 +59,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked quip-cli && quip setup
 ```
 
-You can also run setup over SSH on a Mac without a desktop login. Quip registers its service with launchd in your user account.
+You can also run setup over SSH on a Mac without a desktop login. Quip registers its service with launchd in your user account. If you previously installed Quip from the desktop, log in at the Mac or run `quip daemon install` followed by `quip start` over SSH to switch to a background service.
 
 Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Setup uses your existing measurements or estimates a context of up to 262,144 tokens from unified memory, model memory mode and instance count. You can start chatting immediately. Run `quip doctor` to check the installation.
 

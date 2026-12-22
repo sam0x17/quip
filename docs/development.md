@@ -398,7 +398,11 @@ launchd on macOS or the systemd user manager on Linux. On a Mac without
 a graphical login, Quip can install and start its LaunchAgent in the
 user domain over SSH. After a desktop login it checks for an existing
 service before starting another. The registration and executable must
-still match the installation.
+still match the installation. With no graphical login, an unloaded
+desktop service cannot be stopped, updated or reconfigured. Run
+`quip daemon install` followed by `quip start` over SSH to switch it
+to the background session. You can then retry setup or update.
+
 On Linux, systemd stops the user manager and the Quip daemon at logout unless
 user lingering is on. `quip setup` and `quip doctor` check it with
 `loginctl show-user`. When it is off, they print `loginctl enable-linger`;

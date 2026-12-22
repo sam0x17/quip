@@ -327,6 +327,8 @@ impl ServiceManager {
             tokio::time::sleep(POLL_INTERVAL).await;
         };
         let Some(live) = live else {
+            // An offline stop still has to disable the registered job.
+            view.check_session(&manifest.current)?;
             if keep_enabled && manifest.shutdown_ticket.is_some() {
                 return Err(drain_receipt_error());
             }

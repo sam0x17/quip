@@ -469,7 +469,7 @@ impl ManagerView {
     pub(super) fn check_session(&self, current: &Registration) -> ServiceResult<()> {
         if self.state == ManagerState::Unloaded && self.background() && !current.background() {
             return Err(ServiceError::Degraded(
-                "this service requires a desktop login. Log in at the Mac or run `quip setup` over SSH to install it in the background session".into(),
+                "this service requires a desktop login. Log in at the Mac or run `quip daemon install` followed by `quip start` over SSH to switch to a background service".into(),
             ));
         }
         Ok(())
@@ -885,7 +885,8 @@ mod tests {
             if gui_error.is_some() {
                 // Desktop-only service from an earlier graphical login.
                 let error = manager.enable_manager(&layout, &owner).await.unwrap_err();
-                assert!(error.to_string().contains("quip setup"));
+                assert!(error.to_string().contains("quip daemon install"));
+                assert!(error.to_string().contains("quip start"));
                 assert!(runner.actions.lock().unwrap().is_empty());
                 owner.current.contents = BACKGROUND.into();
             }
