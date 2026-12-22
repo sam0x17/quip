@@ -1024,6 +1024,7 @@ async fn run_worker(
         mailbox: None,
         goal_refresh: None,
         chat_model_state: None,
+        retry_model_read: false,
         preview: None,
         input_queue: None,
         pending: None,
@@ -1176,6 +1177,9 @@ struct Worker {
     mailbox: Option<Box<MailboxSummary>>,
     goal_refresh: Option<Instant>,
     chat_model_state: Option<Box<ChatModelState>>,
+    /// Keep polling after a transient first read failure. A refused
+    /// operation or a daemon with no model support needs no polling.
+    retry_model_read: bool,
     preview: Option<PreviewCursor>,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
@@ -1669,6 +1673,15 @@ impl Worker {
             Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
             None => self.ask(ClientAction::GetChatModels { session_id }).await,
         };
+        if change.is_none() && self.chat_model_state.is_none() {
+            self.retry_model_read = match &result {
+                Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
+                    error.code == ErrorCode::Busy
+                }
+                Err(_) => true,
+                Ok(_) => false,
+            };
+        }
         let (mut state, error) = match result {
             Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
                 (Some(Box::new(state)), None)
@@ -4120,6 +4133,7 @@ impl Worker {
         self.mailbox = None;
         self.goal_refresh = None;
         self.chat_model_state = None;
+        self.retry_model_read = false;
         self.preview = None;
         self.input_queue = None;
         self.shell = None;
@@ -4304,7 +4318,7 @@ impl Worker {
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
-            if self.chat_model_state.is_some() {
+            if self.chat_model_state.is_some() || self.retry_model_read {
                 self.chat_models(session.id, None, true).await;
             }
         }

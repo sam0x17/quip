@@ -245,7 +245,6 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
         text(&mut transcript, 120),
         [
             "",
-            "",
             " Run the tests and fix whatever is broken in src/calc.py.",
             "",
             "",
@@ -1801,6 +1800,40 @@ fn incremental_rows_equal_rows_drawn_from_scratch() {
             }
         }
     }
+}
+
+#[test]
+fn a_cached_first_prompt_only_has_a_spacer_after_other_content() {
+    let mut chat = Chat::default();
+    chat.user("One").user("Two");
+    let mut transcript = chat.transcript(Appearance::default());
+    let original = text(&mut transcript, 80);
+    assert_eq!(original, ["", " One", "", "", "", " Two", ""]);
+    assert_eq!(transcript.prompt_rows(), [0, 4]);
+    let sources = transcript.row_sources().to_vec();
+    assert!(sources[0].synthetic && !sources[1].synthetic);
+    let drawn = transcript.cache.drawn;
+
+    transcript.add_error_before_history("Disconnected".into());
+    let rows = text(&mut transcript, 80);
+    assert_eq!(rows[..3], ["", " Disconnected", ""]);
+    assert_eq!(rows[3..], original);
+    assert_eq!(transcript.prompt_rows(), [3, 7]);
+    assert_eq!(transcript.row_sources()[2], RowSource::SYNTHETIC);
+    assert_eq!(transcript.row_sources()[3..], sources);
+    transcript.clear_notices();
+    assert_eq!(text(&mut transcript, 80), original);
+    assert_eq!(transcript.prompt_rows(), [0, 4]);
+    assert_eq!(transcript.row_sources(), sources);
+    assert_eq!(transcript.cache.drawn, drawn);
+
+    chat.nodes[0].parent = Some(NodeId::new());
+    transcript.replace(&chat.nodes);
+    let rows = text(&mut transcript, 80);
+    assert_eq!(rows[..2], [HISTORY_NOTICE, ""]);
+    assert_eq!(rows[2..], original);
+    assert_eq!(transcript.prompt_rows(), [2, 6]);
+    assert_eq!(transcript.row_sources()[2..], sources);
 }
 
 /// Pieces whose rows the row limit would drop are neither drawn nor kept,

@@ -639,9 +639,8 @@ fn terminal_resume_with_a_valid_model_offers_directory_recovery() {
     .unwrap();
     serve_catalog(&fixture.listener);
     let mut preflight = accept(&fixture.listener);
-    let request = read_any(&mut preflight);
-    assert!(matches!(request.action, ClientAction::GetDisplayProfile));
-    reply(&mut preflight, &request, ServerResult::DisplayProfile(None));
+    // A resumed chat checks its saved directory before binding. The
+    // daemon's default model cannot describe this session or its override.
     let request = read_any(&mut preflight);
     assert!(
         matches!(request.action, ClientAction::GetSession { session_id } if session_id == fixture.session.id)

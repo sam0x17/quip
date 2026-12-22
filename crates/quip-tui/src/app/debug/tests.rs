@@ -494,8 +494,9 @@ fn the_debug_command_records_the_screen_and_adds_the_upstream_notice() {
         );
         assert!(log.contains(&row), "missing {row}");
     }
-    // The header's key hints run past 60 columns. The log cuts them, as the screen does.
-    assert!(expected.iter().any(|line| line.width() > 60));
+    // Narrow startup help wraps before the screen or the log can cut it.
+    assert!(expected.iter().all(|line| line.width() <= 60));
+    assert!(rows_section(&log).contains("resources."));
     for row in rows_section(&log).lines() {
         let width: usize = row
             .split_once("(w=")

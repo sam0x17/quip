@@ -1,3 +1,4 @@
+ ctrl+k to delete to end
  shift+tab to cycle thinking level
  ctrl+p/shift+ctrl+p to cycle models
  ctrl+l to select model
@@ -13,7 +14,6 @@
  drop files to attach
 
  Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
-
 
 
  Wait for the agents.

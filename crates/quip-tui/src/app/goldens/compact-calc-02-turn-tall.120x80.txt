@@ -6,7 +6,6 @@
  Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
 
 
-
  Run the tests and fix whatever is broken in src/calc.py.
 
 
@@ -49,6 +48,7 @@
  - mean now uses true division and raises ValueError on an empty sequence.
  - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the README.
  - New tests/test_edge.py covers the empty mean, a float mean, and three half-up cases.
+
 
 
 

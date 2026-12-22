@@ -6,7 +6,6 @@
  Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
 
 
-
  Plan the migration, take 1.
 
 
@@ -29,6 +28,7 @@
 
 
  ⏺ Plan not shown: no client was attached to approve it.
+
 
 
 

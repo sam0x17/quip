@@ -12,7 +12,7 @@
  Thinking...                                                                   █
                                                                                █
  Fixed both bugs in src/calc.py and added edge-case tests.                     █
-                                                                               │
+                                                                               █
  What was wrong                                                                │
                                                                                │
  1. mean truncated. I ↓ Jump to latest message · Ctrl+End 1, 2]) returned 1    │

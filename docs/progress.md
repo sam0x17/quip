@@ -4,6 +4,21 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The terminal resolves automatically assigned agent names from the chat's
+child sessions. Tests cover the live wait, its saved row and expanded
+details, including a name that becomes available after the first draw.
+
+The terminal keeps a draft behind a recalled navigation command. Tests
+cover picker cancellation, switching away and back, a refused switch and
+moving a preview chat with an attached file. A resumed chat skips the
+global model lookup and reads its own settings on attachment. The same
+launch logic runs in the headless performance client.
+
+The startup shortcuts and full help now fit narrow screens. The first
+prompt keeps its colored padding, and a separating row appears only when
+there is preceding transcript content. Tests check prompt positions and
+copy sources when a notice appears above a cached prompt.
+
 On macOS, a fresh installation over SSH with no graphical login uses
 launchd's per-user domain. Its agent runs only in the background session.
 Updates retain that choice even after a desktop login. Desktop installs

@@ -7,7 +7,6 @@
  extend Quip.
 
 
-
  Review and test the store migration.
 
 
@@ -16,6 +15,7 @@
  ⏺ 2 agents started (/agents to manage)
     ├ Reviewer  Review the migration in crates/quip-store for data-loss risks
     └ Tester    Run the store tests and report failures
+
 
 ────────────────────────────────────────────────────────────────────────────────
 

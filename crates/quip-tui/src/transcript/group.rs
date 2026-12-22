@@ -338,6 +338,7 @@ impl CallView<'_> {
 pub(super) struct Rendered {
     rows: Vec<Line<'static>>,
     sources: Vec<crate::row_source::RowSource>,
+    prompt_spacer: bool,
     marks: Vec<usize>,
     regions: Vec<Region>,
     /// Rows were dropped from its front to keep it within `MAX_ROWS`.
@@ -348,6 +349,7 @@ impl Rows {
     fn into_rendered(self) -> Rendered {
         let dropped = self.pushed - self.rows.len();
         Rendered {
+            prompt_spacer: self.prompt_spacer,
             marks: self
                 .marks
                 .iter()
@@ -371,6 +373,9 @@ impl Rows {
 
     /// Append an item drawn on its own.
     fn extend_rendered(&mut self, rendered: &Rendered) {
+        if self.pushed > 0 && rendered.prompt_spacer {
+            self.blank(crate::palette::role("text"));
+        }
         let base = self.pushed;
         for (row, source) in rendered.rows.iter().zip(&rendered.sources) {
             self.push_with(row.clone(), source.clone());

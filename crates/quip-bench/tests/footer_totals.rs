@@ -145,13 +145,10 @@ fn expected(usage: &TokenUsage) -> String {
     .join(" ")
 }
 
-/// The journal-only daemon has no context limit. Its placeholder stays
-/// at the left edge, before the same counters as a measured context.
+/// A resumed journal-only chat has no model profile. Its pending context
+/// marker stays at the left edge of the footer, before the usage counters.
 fn footer(screen: &str) -> Option<String> {
-    let line = screen
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("?/0 "))?;
+    let line = screen.lines().last()?.strip_prefix("… ")?;
     let counts = line
         .split_whitespace()
         .take_while(|part| {

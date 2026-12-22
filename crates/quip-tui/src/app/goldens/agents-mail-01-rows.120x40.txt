@@ -6,7 +6,6 @@
  Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
 
 
-
  Wait for the agents.
 
 
@@ -26,6 +25,7 @@
  ⏺ Tester answered: Yes: the fixtures cover the backfill.
  ⏺ Tester reported its result: All 212 store tests pass.
  ⏺ agent 799e5cbd: Mail from before agent-comms.
+
 
 
 

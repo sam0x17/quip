@@ -725,6 +725,31 @@ impl Editor {
         self.record_prompt(text, None);
     }
 
+    /// Move a recalled command to the end without leaving history. Navigation
+    /// still needs the edit behind it, including its queue binding. An edit
+    /// to the command itself already ended recall.
+    pub(crate) fn record_command(&mut self, text: &str) {
+        if let Some(index) = self.history_index
+            && self.text == text
+            && let Some(entry) = self.history.remove(index)
+        {
+            self.history.push_back(entry);
+            self.history_index = self.history.len().checked_sub(1);
+        } else {
+            self.record_history(text);
+        }
+    }
+
+    /// Consume only the local command. If Up supplied it, restore the
+    /// previous edit just as Down would, with its cursor and queue binding.
+    pub(crate) fn finish_command(&mut self) {
+        if self.history_index.is_some() {
+            self.show_later_entry(self.history.len());
+        } else {
+            self.take();
+        }
+    }
+
     pub(crate) fn bind_history(&mut self, session: SessionId) {
         self.history_session = Some(session);
     }

@@ -1937,10 +1937,14 @@ impl Entry {
                     if rest.is_empty() {
                         return;
                     }
+                    rows.blank(base);
                     sections = rest;
+                } else {
+                    // The first prompt needs only its own padding. A notice
+                    // or older history can appear above this cached piece.
+                    rows.prompt_spacer = true;
                 }
                 let style = rows.theme.user;
-                rows.blank(base);
                 let first = rows.pushed;
                 rows.blank(style);
                 rows.mark(first);
@@ -2260,6 +2264,8 @@ struct Rows {
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
     marks: Vec<usize>,
+    /// Separate this prompt from any preceding transcript rows at assembly.
+    prompt_spacer: bool,
     /// Items by pushed-row positions.
     regions: Vec<Region>,
     /// Keep the replacement region if the preview fits after a resize.
@@ -4304,7 +4310,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "",
-                "",
                 " Read note.txt then reply.",
                 "",
                 "",
@@ -4322,21 +4327,21 @@ mod tests {
                 " - beta",
             ]
         );
+        assert_eq!(lines[0].style.bg, Some(user_background));
         assert_eq!(lines[1].style.bg, Some(user_background));
         assert_eq!(lines[2].style.bg, Some(user_background));
-        assert_eq!(lines[3].style.bg, Some(user_background));
-        assert_eq!(lines[5].style, muted_thinking);
+        assert_eq!(lines[4].style, muted_thinking);
+        assert_eq!(lines[6].style.bg, Some(result_background));
         assert_eq!(lines[7].style.bg, Some(result_background));
         assert_eq!(lines[8].style.bg, Some(result_background));
-        assert_eq!(lines[9].style.bg, Some(result_background));
         assert!(
-            lines[8]
+            lines[7]
                 .spans
                 .iter()
                 .any(|span| span.content == "read"
                     && span.style.add_modifier.contains(Modifier::BOLD))
         );
-        assert!(lines[13].spans.iter().any(
+        assert!(lines[12].spans.iter().any(
             |span| span.content == "reply" && span.style.add_modifier.contains(Modifier::BOLD)
         ));
 

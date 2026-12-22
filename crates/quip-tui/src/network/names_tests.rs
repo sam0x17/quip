@@ -277,6 +277,76 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
 }
 
 #[tokio::test]
+async fn an_automatic_name_is_looked_up_once_for_the_launch_and_wait() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let family = family();
+        let child = Session {
+            id: family.helper,
+            parent_id: Some(family.chat.id),
+            name: "Boltzmann".into(),
+            ..family.chat.clone()
+        };
+        let call = |name: &str, arguments| {
+            node(
+                &family.branch,
+                NodePayload::Message(Message {
+                    content: vec![ContentBlock::ToolCall {
+                        call_id: name.into(),
+                        name: name.into(),
+                        arguments,
+                        item: None,
+                    }],
+                    ..Message::text(Role::Assistant, "")
+                }),
+            )
+        };
+        let nodes = [
+            call("agent_spawn", json!({"objective":"Check the tests."})),
+            node(
+                &family.branch,
+                NodePayload::Message(Message {
+                    tool_call_id: Some("agent_spawn".into()),
+                    ..Message::text(
+                        Role::Tool,
+                        json!({
+                            "command_id": CommandId::new(),
+                            "result": {"kind":"agent","data":record(child.id, family.chat.id)}
+                        })
+                        .to_string(),
+                    )
+                }),
+            ),
+            call("agent_wait", json!({"kind":"child","agent_id":child.id})),
+        ];
+        let steps = vec![
+            list_children(
+                family.chat.id,
+                Ok(ServerResult::Agents(vec![record(child.id, family.chat.id)])),
+            ),
+            get_named(child.id, Ok(ServerResult::Session(child))),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+
+        let (mut worker, _rx) = attached_worker(paths, &family.chat, &family.branch);
+        let expected = AgentNames::from([(family.helper, "Boltzmann".into())]);
+        // Launch alone, full history on resume, and a window with only the wait.
+        for window in [&nodes[..2], &nodes[..], &nodes[2..]] {
+            assert_eq!(worker.names_for(&family.chat, window).await, expected);
+        }
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();

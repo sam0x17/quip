@@ -6,7 +6,6 @@
  Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
 
 
-
  Wait for the tester, then check the tree.
 
 
@@ -23,6 +22,7 @@
 
 
  The tester finished and the tree is clean.
+
 
 
 

@@ -26,8 +26,7 @@ use crate::{
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::{Client, RuntimePaths};
 use quip_types::{
-    Branch, ClientAction, ConversationNode, Run, ServerResult, Session, SessionId, SessionTreePage,
-    ToolSummary, TurnPreview,
+    Branch, ConversationNode, Run, Session, SessionId, SessionTreePage, ToolSummary, TurnPreview,
 };
 use ratatui::{Terminal, backend::TestBackend, text::Line};
 use std::time::{Duration, Instant};
@@ -584,20 +583,10 @@ pub async fn open_headless(
     hooks: &mut dyn Hooks,
     limit: Duration,
 ) -> Result<(HeadlessChat, Marks), TuiError> {
-    // As `app::run`: the display profile, on a connection of its own.
+    // Use the same launch reads as the interactive client.
     let mut client = tokio::time::timeout(Duration::from_secs(2), Client::connect(&paths))
         .await
         .map_err(|_| TuiError::Unreachable("daemon connection timed out".into()))??;
-    let profile = match tokio::time::timeout(
-        Duration::from_millis(250),
-        client.request(ClientAction::GetDisplayProfile),
-    )
-    .await
-    {
-        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
-        _ => None,
-    };
-    drop(client);
     let standalone_picker = matches!(mode, LaunchMode::Resume { session: None, .. });
     let layout = if standalone_picker {
         TerminalMode::Regular
@@ -613,7 +602,10 @@ pub async fn open_headless(
             ..
         }
     );
-    chat.app.profile = profile;
+    let launch = mode.into();
+    chat.app.profile = super::startup_profile(&mut client, &launch).await;
+    chat.app.show_default_model = chat.app.profile.is_some();
+    drop(client);
     // As `app::run`: the capacity banner's dismissals live in the state
     // directory.
     chat.app.probe = super::probe::Probe::new(Some(&paths.state));
@@ -631,10 +623,7 @@ pub async fn open_headless(
     chat.updates = Some(update_rx);
     hooks.before_worker();
     chat.worker = Some(tokio::spawn(network::work(
-        paths,
-        mode.into(),
-        action_rx,
-        updates,
+        paths, launch, action_rx, updates,
     )));
     let marks = chat.wait(hooks, limit).await?;
     Ok((chat, marks))

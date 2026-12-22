@@ -202,7 +202,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{attached, chat_model_update, key, model_state};
     use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use quip_runtime::prompt::Attachment;
 
     #[test]
     fn restored_input_is_editable_and_never_overwrites_a_local_draft() {
@@ -391,6 +394,195 @@ mod tests {
         app.restore_chat_draft(session);
         assert_eq!(app.editor.text(), "/settings");
         assert_eq!(app.editing_queued(), None);
+    }
+
+    #[test]
+    fn recalled_resume_and_escape_restore_the_edited_queue_item_and_attachment() {
+        for newest in [true, false] {
+            let (mut app, draft) = offered("!keep [note]");
+            let id = app.session.as_ref().unwrap().id;
+            let file = Attachment::text("[note]".into(), "snapshot".into());
+            app.attachments.restore(id, vec![file.clone()]);
+            app.editor.insert(" edited").unwrap();
+            app.editor.home();
+            app.editor.record_history(" /resume ");
+            if !newest {
+                app.editor.record_history("another prompt");
+                app.editor.history_previous();
+            }
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), " /resume ");
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+            app.update(Update::Picker(Vec::new()));
+            app.insert("search");
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), "!keep [note] edited");
+            assert_eq!(app.editing_queued(), Some(draft));
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), " /resume ");
+            app.editor.history_next();
+            assert!(rx.try_recv().is_err());
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit {
+                text, from_queue: Some(QueuedText::Borrowed(sent)), attachments, ..
+            }) if sent == draft && text == "!keep [note] edited" && attachments == vec![file]));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn recalled_mail_sends_only_the_command_and_keeps_its_receipt_identity() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let command = "/agents tell helper review";
+        app.editor.record_history(command);
+        app.editor.set_text("unrelated edit").unwrap();
+        app.editor.history_previous();
+        let (tx, mut rx) = mpsc::channel(1);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::AgentActivity {draft, ..}) if draft == command));
+        assert!(app.editor.is_empty() && app.pending);
+        assert_eq!(app.prompt_in_transit, Some((id, command.to_owned())));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recalled_menus_leave_the_unfinished_edit_in_place_on_escape() {
+        for command in ["/settings", "/model", "/effort", "/rename", "/delete"] {
+            let (mut app, draft) = offered("/quit");
+            if command == "/settings" {
+                app.paths =
+                    Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+                app.settings_source = Some(settings::test_source());
+            }
+            let state = model_state(&app);
+            chat_model_update(&mut app, &state, None);
+            app.editor.select(2, 2);
+            app.editor.record_history(command);
+            app.editor.record_history("newer");
+            app.editor.history_previous();
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(app.dialog_open(), "{command}");
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(!app.dialog_open(), "{command}");
+            assert_eq!(app.editor.text(), "/quit");
+            assert_eq!(app.editor.cursor(), 2);
+            assert_eq!(app.editing_queued(), Some(draft));
+            assert!(rx.try_recv().is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn recalled_navigation_keeps_the_source_edit_on_switch_or_refusal() {
+        let direct = format!("/resume {}", SessionId::new());
+        for command in [
+            "/new",
+            &direct,
+            "/agents open helper",
+            "/agents parent",
+            "/clone",
+            "/move",
+        ] {
+            let mut app = attached();
+            let id = app.session.as_ref().unwrap().id;
+            app.branch.as_mut().unwrap().head = Some(NodeId::new());
+            app.editor.record_history(command);
+            app.editor.record_history("newer");
+            app.editor
+                .set_draft("/quit", Some(QueuedText::Literal))
+                .unwrap();
+            app.editor.history_previous();
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::New { .. }
+                    | Action::Attach(_)
+                    | Action::AgentActivity { .. }
+                    | Action::ApplyTree { .. }
+                    | Action::Move { .. })
+            ));
+            assert!(app.switching, "{command}");
+            assert_eq!(app.drafts[&id], "/quit");
+            assert_eq!(app.saved_queue_sources[&id], QueuedText::Literal);
+            app.update(Update::Error {
+                message: "could not switch".into(),
+                draft: Some(command.into()),
+            });
+            assert_eq!(app.editor.text(), "/quit");
+            assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), command);
+            app.editor.history_next();
+            assert_eq!(app.editor.text(), "/quit");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn recalled_navigation_respects_draft_limits_and_preserves_down_on_refusal() {
+        let mut app = attached();
+        for _ in 0..32 {
+            app.drafts.insert(SessionId::new(), "occupied".into());
+        }
+        app.editor.set_text("next edit").unwrap();
+        app.editor.left();
+        app.editor.record_history("/resume");
+        app.editor.record_history("newer");
+        app.editor.history_previous();
+        app.editor.history_previous();
+        let (tx, mut rx) = mpsc::channel(1);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("Draft cache is full"));
+        assert!(rx.try_recv().is_err() && !app.switching);
+        assert_eq!(app.editor.text(), "/resume");
+        app.editor.history_next();
+        assert_eq!(app.editor.text(), "next edit");
+        assert_eq!(app.editor.cursor(), "next edi".len());
+    }
+
+    #[test]
+    fn recalled_navigation_without_a_tree_keeps_the_edit() {
+        for command in ["/tree", "/fork", "/clone"] {
+            let mut app = attached();
+            app.editor.set_text("unfinished").unwrap();
+            app.editor.record_history(command);
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(Action::Picker).unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+            assert!(rx.try_recv().is_err() && app.tree.is_none() && !app.switching);
+            assert_eq!(app.editor.text(), "unfinished");
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), command);
+        }
+    }
+
+    #[test]
+    fn recalled_navigation_selectors_leave_the_draft_for_the_later_switch() {
+        for command in ["/tree", "/fork", "/import saved.jsonl"] {
+            let mut app = attached();
+            app.editor.record_history(command);
+            app.editor.set_text("unfinished").unwrap();
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            if command.starts_with("/import") {
+                app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+                assert!(matches!(rx.try_recv(), Ok(Action::Import { .. })));
+                assert_eq!(app.drafts[&app.session.as_ref().unwrap().id], "unfinished");
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(Action::ReadTree { .. })));
+            }
+            assert_eq!(app.editor.text(), "unfinished");
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

@@ -277,6 +277,7 @@ fn bounded(text: &str) -> String {
 pub(super) enum Receipt {
     /// The agent a spawn or interrupt left behind.
     Agent {
+        id: Option<SessionId>,
         context: Option<quip_types::ContextGrant>,
         model: Option<String>,
         state: Option<AgentState>,
@@ -447,6 +448,7 @@ impl Receipt {
                 let data = result.get("data")?;
                 match result.get("kind")?.as_str()? {
                     "agent" => Some(Self::Agent {
+                        id: data.get("id").and_then(id),
                         context: data
                             .get("context")
                             .and_then(|value| serde_json::from_value(value.clone()).ok()),
@@ -504,7 +506,10 @@ impl Receipt {
         match self {
             Self::Agent {
                 model, workspace, ..
-            } => model.as_ref().map_or(0, String::len) + workspace.as_ref().map_or(0, String::len),
+            } => {
+                16 + model.as_ref().map_or(0, String::len)
+                    + workspace.as_ref().map_or(0, String::len)
+            }
             Self::Mail { delivery, .. } => 16 + delivery.as_ref().map_or(0, String::len),
             Self::Wait(_) => 16,
             Self::List(children) => children.bytes(Listed::bytes),
@@ -719,6 +724,7 @@ fn name(names: &AgentNames, id: Option<SessionId>) -> String {
     match id {
         Some(id) => names
             .get(&id)
+            .filter(|name| !name.trim().is_empty())
             .cloned()
             .unwrap_or_else(|| format!("agent {}", short(id))),
         None => "an agent".into(),
@@ -766,13 +772,13 @@ fn permission_words(permissions: AgentPermissions) -> String {
 }
 
 /// Names for the agents `nodes` refer to that the nodes themselves give: a
-/// spawn's `name` and the ID its result recorded. The rest are what the
+/// spawn's explicit `name` and the ID its result recorded. The rest are what the
 /// client must ask the daemon for: every agent a call, an `agent_list`
 /// result or a message refers to, the first 256 of them. Only the results
 /// of spawns and lists are read.
 pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId>) {
     const LIMIT: usize = 256;
-    let mut spawns: HashMap<&str, String> = HashMap::new();
+    let mut spawns = HashMap::new();
     let mut lists: HashSet<&str> = HashSet::new();
     let mut known = AgentNames::new();
     let mut referred = Vec::new();
@@ -800,7 +806,7 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                     };
                     match AgentCall::parse(name, arguments) {
                         Some(AgentCall::Spawn { name, .. }) => {
-                            spawns.insert(call_id, name.unwrap_or_else(|| "Agent".into()));
+                            spawns.insert(call_id.as_str(), name);
                         }
                         Some(AgentCall::List) => {
                             lists.insert(call_id);
@@ -821,15 +827,15 @@ pub(crate) fn names_in(nodes: &[ConversationNode]) -> (AgentNames, Vec<SessionId
                     continue;
                 };
                 if let Some(name) = spawns.get(call_id)
-                    && let Some(ContentBlock::Text { text, .. }) = message.content.first()
-                    && text.len() <= RECEIPT_LIMIT
-                    && let Ok(value) = serde_json::from_str::<Value>(text)
-                    && let Some(id) = value
-                        .pointer("/result/data/id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| id.parse().ok())
+                    && let Some(Receipt::Agent { id: Some(id), .. }) =
+                        Receipt::parse(&message.content)
                 {
-                    known.insert(id, name.clone());
+                    if let Some(name) = name {
+                        known.insert(id, name.clone());
+                    } else {
+                        // The daemon assigned the name on the child session.
+                        refer(Some(id));
+                    }
                 } else if lists.contains(call_id)
                     && let Some(Receipt::List(children)) = Receipt::parse(&message.content)
                 {
@@ -969,7 +975,7 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
     Fit {
         lead: vec![
             styles.mark(),
-            styles.bold(name.clone().unwrap_or_else(|| "Agent".into())),
+            styles.bold(call.spawn_name(name.as_deref())),
             styles.text("("),
         ],
         tail: Some(styles.text(first_line(objective))),
@@ -1078,7 +1084,7 @@ fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
                 model,
                 ..
             }) => (
-                cut(name.as_deref().unwrap_or("Agent"), TREE_NAME_COLUMNS),
+                cut(&call.spawn_name(name.as_deref()), TREE_NAME_COLUMNS),
                 first_line(objective),
                 badge(call, model.as_ref()),
             ),
@@ -1358,10 +1364,7 @@ pub(super) fn result_words(call: &CallView<'_>) -> String {
 pub(super) fn title(call: &CallView<'_>) -> (String, String) {
     let names = call.names;
     match call.agent() {
-        Some(AgentCall::Spawn { name, .. }) => (
-            name.clone().unwrap_or_else(|| "Agent".into()),
-            String::new(),
-        ),
+        Some(AgentCall::Spawn { name, .. }) => (call.spawn_name(name.as_deref()), String::new()),
         Some(AgentCall::Send {
             recipient, kind, ..
         }) => (
@@ -1823,11 +1826,25 @@ impl CallView<'_> {
         }
     }
 
-    /// Whether the call's rows or box name one of `agents`: the agent it
-    /// addresses, or a child its `agent_list` result lists. A spawn's rows
-    /// take its name from its own arguments.
+    fn spawned_id(&self) -> Option<SessionId> {
+        match self.receipt()? {
+            Receipt::Agent { id, .. } => *id,
+            _ => None,
+        }
+    }
+
+    fn spawn_name(&self, explicit: Option<&str>) -> String {
+        match (explicit, self.spawned_id()) {
+            (Some(label), _) => label.to_owned(),
+            (None, Some(id)) => name(self.names, Some(id)),
+            (None, None) => "Agent".into(),
+        }
+    }
+
+    /// Only automatically named launches depend on the session name.
     pub(super) fn names_any(&self, agents: &HashSet<SessionId>) -> bool {
         let named = match self.agent() {
+            Some(AgentCall::Spawn { name: None, .. }) => self.spawned_id(),
             Some(
                 AgentCall::Send { recipient: id, .. }
                 | AgentCall::WaitChild(id)

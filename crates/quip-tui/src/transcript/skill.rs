@@ -510,7 +510,7 @@ mod tests {
                 rows.iter()
                     .any(|row| row.contains("Do the") || row.contains("body"))
             );
-            assert_eq!(transcript.prompt_rows(), [1]);
+            assert_eq!(transcript.prompt_rows(), [0]);
         }
     }
 

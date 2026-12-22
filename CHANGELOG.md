@@ -1227,6 +1227,14 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Launch and wait rows now show the name Quip assigned to a side agent,
+  including when you reopen a chat.
+- Recalling `/resume` from history and cancelling the picker restores the
+  unfinished draft, including its attachments and any queued message edit.
+- On resume, the footer waits for the chat's own model, effort and context
+  size. Quip retries a busy model lookup in the background.
+- Startup help wraps on narrow terminals. The first prompt uses one less
+  blank line, keeping more of the conversation visible.
 - During a required update, Enter keeps your draft editable until the
   chat reopens. Unsent edits displaced by newer typing stay available
   through Up across repeated updates, including their attachments.

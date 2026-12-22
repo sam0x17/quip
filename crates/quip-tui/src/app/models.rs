@@ -75,6 +75,9 @@ pub(super) struct FooterModel<'a> {
 #[derive(Default)]
 pub(super) struct Controls {
     state: Option<Box<ChatModelState>>,
+    /// The first read finished without a usable response. A later read
+    /// can still populate the picker and the footer.
+    pub(super) read_failed: bool,
     reduction: reduction::Review,
     pub(super) modal: Option<Modal>,
     requested: Option<Requests>,
@@ -1087,6 +1090,9 @@ impl App {
         {
             return;
         }
+        // The launch default is only a preview. Never reuse it when a
+        // later attach resets the picker, or when this read failed.
+        self.show_default_model = false;
         let was_saving = self.models.saving;
         // A refresh can overtake a delayed reply. Settle the save, but
         // always resolve the next command using the newest known revision.
@@ -1099,6 +1105,7 @@ impl App {
         // The first state since the chat was attached, as at startup.
         let attached = self.models.state.is_none();
         let previous = state.and_then(|state| self.models.state.replace(state));
+        self.models.read_failed = self.models.state.is_none();
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
             modal.update(
                 previous.as_deref().unwrap_or(state),
@@ -1488,7 +1495,11 @@ impl App {
     }
 
     pub(super) fn effective_profile(&self) -> Option<&DisplayProfile> {
-        self.models.profile().or(self.profile.as_ref())
+        if self.show_default_model {
+            self.profile.as_ref()
+        } else {
+            self.models.profile()
+        }
     }
 }
 

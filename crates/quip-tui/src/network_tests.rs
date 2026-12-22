@@ -58,6 +58,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         mailbox: None,
         goal_refresh: None,
         chat_model_state: None,
+        retry_model_read: false,
         preview: None,
         input_queue: None,
         pending: None,
@@ -6215,6 +6216,102 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_plain_new_chats_request_the_daemon_default_before_attach() {
+    let (_directory, paths, listener) = fixture();
+    let mut client = Client::connect(&paths).await.unwrap();
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let fresh = Launch::from(LaunchMode::New {
+        cwd: "/".into(),
+        ephemeral: false,
+        initial_prompt: None,
+    });
+    let mut specific = fresh.clone();
+    specific.setup.models.model = Some("selected".into());
+    let id = SessionId::new();
+    let mut thinking = fresh.clone();
+    thinking.setup.models.thinking = Some(ThinkingLevel::High);
+    for launch in [
+        LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        }
+        .into(),
+        LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        }
+        .into(),
+        LaunchMode::Continue {
+            cwd: "/".into(),
+            initial_prompt: None,
+        }
+        .into(),
+        specific,
+        thinking,
+    ] {
+        assert!(
+            crate::app::startup_profile(&mut client, &launch)
+                .await
+                .is_none()
+        );
+    }
+    // The same connection is still unused. A timed-out speculative
+    // request would have closed it and poisoned the next read.
+    let profile = launch_chat_models(id, 1).display;
+    let server = async {
+        let request = read_request(&mut socket).await;
+        assert!(matches!(request.action, ClientAction::GetDisplayProfile));
+        reply(
+            &mut socket,
+            &request,
+            ServerResult::DisplayProfile(Some(profile.clone())),
+        )
+        .await;
+    };
+    let (received, ()) = tokio::join!(crate::app::startup_profile(&mut client, &fresh), server);
+    assert_eq!(received, Some(profile));
+}
+
+#[tokio::test]
+async fn initial_model_read_recovers_from_busy_without_repeating_a_refusal() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut worker = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        worker.updates = updates;
+        let id = SessionId::new();
+        let state = launch_chat_models(id, 1);
+        let server = async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            for answer in [
+                Err(ProtocolError::new(ErrorCode::InvalidRequest, "not supported")),
+                Err(ProtocolError::new(ErrorCode::Busy, "busy")),
+                Err(ProtocolError::new(ErrorCode::Busy, "busy")),
+                Ok(ServerResult::ChatModels(state.clone())),
+            ] {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::GetChatModels { session_id } if session_id == id));
+                reply_result(&mut stream, &request, answer).await;
+            }
+        };
+        let client = async {
+            worker.chat_models(id, None, false).await;
+            assert!(!worker.retry_model_read);
+            assert!(matches!(received.try_recv(), Ok(Update::ChatModels { error: Some(_), .. })));
+            worker.chat_models(id, None, false).await;
+            assert!(matches!(received.try_recv(), Ok(Update::ChatModels { error: Some(_), .. })));
+            assert!(worker.retry_model_read);
+            worker.chat_models(id, None, true).await;
+            assert!(worker.retry_model_read && received.try_recv().is_err());
+            worker.chat_models(id, None, true).await;
+            assert!(!worker.retry_model_read);
+            assert!(matches!(received.try_recv(), Ok(Update::ChatModels { state: Some(next), error: None, .. }) if *next == state));
+        };
+        tokio::join!(client, server);
+    }).await.unwrap();
 }
 
 /// Ordinary model reads must pick up and clear pool notices even if

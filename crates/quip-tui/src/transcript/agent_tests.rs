@@ -2055,6 +2055,70 @@ fn a_changed_name_draws_again_only_the_pieces_that_show_it() {
     assert_eq!(transcript.cache.drawn - appended, 5);
 }
 
+#[test]
+fn an_automatically_named_agent_keeps_its_name_from_launch_through_wait_and_replay() {
+    let child = SessionId::new();
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![call("s", "agent_spawn", json!({ "objective": TEST }))])
+        .result("s", &agent_record(child, SPAWNER, "pending"), false)
+        .assistant(vec![call(
+            "w",
+            "agent_wait",
+            json!({ "kind": "child", "agent_id": child }),
+        )]);
+    let (mut names, referred) = names_in(&chat.nodes);
+    assert_eq!(referred, [child]);
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    transcript.set_live(true);
+    let fallback = with_live(&mut transcript, 120);
+    assert!(fallback.contains(&format!(" Waiting for agent {} · 3s", short(child))));
+    names.insert(child, "  ".into());
+    transcript.set_agent_names(&names);
+    assert_eq!(with_live(&mut transcript, 120), fallback);
+    names.insert(child, "Boltzmann".into());
+    transcript.set_agent_names(&names);
+    let live = with_live(&mut transcript, 120);
+    assert!(live.contains(&format!(" ⏺ Boltzmann({TEST})")));
+    assert!(live.contains(&" Waiting for Boltzmann · 3s".to_owned()));
+
+    chat.result("w", r#"{"waiting":true}"#, false);
+    transcript.append(chat.nodes.last().unwrap());
+    transcript.set_live(false);
+    let mut replay = chat.transcript(Appearance::default(), &names);
+    let settled = text(&mut transcript, 120);
+    assert!(settled.contains(&" ⏺ Wait for Boltzmann".to_owned()));
+    assert_eq!(text(&mut replay, 120), settled);
+    replay.set_visibility(false, true);
+    let expanded = text(&mut replay, 120);
+    assert!(expanded.contains(&" agent_spawn Boltzmann".to_owned()));
+    assert!(expanded.contains(&" agent_wait Boltzmann".to_owned()));
+}
+
+#[test]
+fn a_launch_tree_distinguishes_explicit_and_assigned_names() {
+    let first = SessionId::new();
+    let second = SessionId::new();
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![
+            spawn("s1", "Agent", REVIEW),
+            call("s2", "agent_spawn", json!({ "objective": TEST })),
+        ])
+        .result("s1", &agent_record(first, SPAWNER, "pending"), false)
+        .result("s2", &agent_record(second, SPAWNER, "pending"), false);
+    let (mut names, referred) = names_in(&chat.nodes);
+    assert_eq!(referred, [second]);
+    assert_eq!(names.get(&first).map(String::as_str), Some("Agent"));
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    transcript.rows(120);
+    names.insert(second, "Wittgenstein".into());
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 120);
+    assert!(rows.iter().any(|row| row.contains("├ Agent ")));
+    assert!(rows.contains(&format!("    └ Wittgenstein  {TEST}")));
+}
+
 /// The names the nodes give and the agents the client must ask about.
 #[test]
 fn names_in_reads_spawn_names_and_lists_the_agents_referred_to() {
@@ -2094,6 +2158,6 @@ fn names_in_reads_spawn_names_and_lists_the_agents_referred_to() {
         known.get(&family.reviewer).map(String::as_str),
         Some("Reviewer")
     );
-    assert_eq!(known.get(&family.main).map(String::as_str), Some("Agent"));
-    assert_eq!(referred, [family.tester, listed, sender]);
+    assert!(!known.contains_key(&family.main));
+    assert_eq!(referred, [family.tester, family.main, listed, sender]);
 }

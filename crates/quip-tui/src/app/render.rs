@@ -1465,7 +1465,10 @@ impl App {
         });
         let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
         let meter = context_meter(used, context);
-        let context_stat = if context == 0 {
+        let reading_model = !self.show_default_model && self.models.state().is_none();
+        let context_stat = if reading_model {
+            "…".to_owned()
+        } else if context == 0 {
             "?/0".to_owned()
         } else {
             let auto = if auto { " (auto)" } else { "" };
@@ -1494,7 +1497,16 @@ impl App {
                 };
                 format!("{name} • {thinking}")
             })
-            .or_else(|| self.model.clone())
+            .or_else(|| {
+                if !reading_model {
+                    return self.model.clone();
+                }
+                Some(if self.models.read_failed {
+                    "Model unavailable · /model to retry".into()
+                } else {
+                    "Reading chat model…".into()
+                })
+            })
             .unwrap_or_else(|| "no-model".into());
 
         let counters = parts.join(" ");
@@ -2285,7 +2297,6 @@ fn header(
         ("", key) | (key, "") => key.to_owned(),
         (a, b) => format!("{a}/{b}"),
     };
-    let mut shown = 0;
     if expanded {
         let twice = match key(AppClear) {
             "" => String::new(),
@@ -2343,12 +2354,11 @@ fn header(
         ];
         let mut first = Vec::new();
         for (key, text) in hints.into_iter().filter(|(key, _)| !key.is_empty()) {
-            if shown != 0 {
+            if !first.is_empty() {
                 first.push(Span::styled(" · ", role("muted")));
             }
             first.push(Span::styled(key.to_owned(), role("dim")));
             first.push(Span::styled(format!(" {text}"), role("muted")));
-            shown += 1;
         }
         lines.push(Line::from(first));
         let extra = if quiet == quip_types::QuietStartup::Off {
@@ -2366,16 +2376,7 @@ fn header(
         ]));
     }
     lines.push(Line::raw(""));
-    add_header_logo(&mut lines, width, expanded, frame);
-    if !expanded {
-        // Hints that do not fit beside the logo are left out, the last
-        // first, rather than cut off; the first always shows.
-        let row = &mut lines[2];
-        while shown > 1 && row.width() > usize::from(width) {
-            row.spans.truncate(row.spans.len() - 3);
-            shown -= 1;
-        }
-    }
+    layout_header_help(&mut lines, width, expanded, frame);
     // The intro wraps at its spaces, as the reference agent's `Text` does.
     lines.extend(
         super::listing::wrap(
@@ -2394,22 +2395,52 @@ fn wide_logo(width: u16, expanded: bool) -> bool {
     width >= 96 || (expanded && width >= 64)
 }
 
-/// The Q shares the existing version and hint rows, including on resize.
-fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, frame: usize) {
+/// Share rows with the Q where possible. Leave the last column free
+/// for the scrollbar when scrolling back to the expanded help.
+fn layout_header_help(lines: &mut Vec<Line<'static>>, width: u16, expanded: bool, frame: usize) {
     let [violet, blue] = logo();
-    if wide_logo(width, expanded) {
-        for (line, mark) in lines
-            .iter_mut()
-            .zip(rotating_logo::render_frame(frame, violet, blue))
-        {
-            line.spans.splice(0..0, mark.spans);
-        }
+    let columns = usize::from(width.saturating_sub(1).max(1));
+    let marks = if wide_logo(width, expanded) {
+        Vec::from(rotating_logo::render_frame(frame, violet, blue))
     } else {
-        for (line, mark) in lines[1..]
-            .iter_mut()
-            .zip(rotating_logo::render_compact_frame(frame, violet, blue))
-        {
-            line.spans.splice(0..0, mark.spans);
+        let [top, bottom] = rotating_logo::render_compact_frame(frame, violet, blue);
+        vec![Line::default(), top, bottom]
+    };
+    if !expanded {
+        // Drop complete trailing hints until the row fits or only the
+        // first shortcut and label remain.
+        let row = &mut lines[2];
+        let space = columns.saturating_sub(marks[2].width());
+        while row.spans.len() > 2 && row.width() > space {
+            row.spans.truncate(row.spans.len() - 3);
+        }
+    }
+    let mut below = 0;
+    if marks[2].width() <= columns {
+        below = marks.len();
+        for (index, mark) in marks.into_iter().enumerate() {
+            if lines[index].width() + mark.width() <= columns {
+                lines[index].spans.splice(0..0, mark.spans);
+            } else {
+                // Move the whole hint below the logo, keeping the key intact.
+                lines.insert(index, mark);
+            }
+        }
+    }
+    for index in (below..lines.len()).rev() {
+        if lines[index].width() > columns {
+            let spans = &mut lines[index].spans;
+            if let Some(first) = spans.first_mut() {
+                first.content = first.content.trim_start().to_owned().into();
+            }
+            let indent = usize::from(columns > 1);
+            let mut wrapped = super::listing::wrap(spans, columns - indent, Style::default());
+            if indent > 0 {
+                for line in &mut wrapped {
+                    line.spans.insert(0, Span::raw(" "));
+                }
+            }
+            lines.splice(index..=index, wrapped);
         }
     }
 }
@@ -2981,11 +3012,7 @@ mod header_tests {
         );
         for width in [20, 40, 60, 80, 100, 120] {
             let lines = header(width, false, 0, QuietStartup::Off, &Hints::default());
-            // The hint row never runs past the screen while a hint can go.
-            assert!(
-                lines[2].width() <= usize::from(width) || width < 40,
-                "{width}"
-            );
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
             let text: String = rows(&lines).join("\n");
             for word in ["Quip", "features", "extend"] {
                 assert!(text.contains(word), "{width}: {text}");
@@ -3001,6 +3028,47 @@ mod header_tests {
                 .iter()
                 .any(|row| row.ends_with("escape interrupt"))
         );
+    }
+
+    #[test]
+    fn narrow_startup_keeps_complete_shortcuts_and_descriptions() {
+        for width in [20, 24, 32, 40, 48, 60, 64, 80, 96, 120] {
+            for expanded in [false, true] {
+                let lines = header(width, expanded, 0, QuietStartup::Off, &Hints::default());
+                let intro = lines
+                    .iter()
+                    .position(|row| row.to_string().contains("Quip can"))
+                    .unwrap();
+                let help = &lines[..intro];
+                for row in help {
+                    assert!(row.width() < usize::from(width), "{width}: {row}");
+                }
+                let text = rows(help)
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if expanded {
+                    assert!(
+                        text.contains("to edit all queued messages"),
+                        "{width}: {text}"
+                    );
+                    assert!(
+                        text.contains("to paste files on macOS, images, or text"),
+                        "{width}: {text}"
+                    );
+                    assert!(text.contains("drop files to attach"), "{width}: {text}");
+                } else {
+                    assert!(text.contains("escape interrupt"), "{width}: {text}");
+                    assert!(
+                        text.contains(
+                            "Press ctrl+o to show full startup help and loaded resources."
+                        ),
+                        "{width}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

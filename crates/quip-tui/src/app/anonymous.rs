@@ -49,7 +49,9 @@ impl App {
             |session| PathBuf::from(session.effective_cwd()),
         );
         self.input.menu.close();
-        self.editor.take();
+        // Until the daemon accepts, the draft belongs to the source chat.
+        // Anonymous entry clears the editor and all caches together.
+        self.editor.finish_command();
         if let Some(source) = self.branch.clone()
             && (source.head.is_some() || !self.nodes.is_empty())
         {
@@ -173,6 +175,7 @@ mod tests {
     use super::*;
     use crate::{
         app::tests::{attached, key, running},
+        editor::QueuedText,
         network::Update,
     };
     use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -271,6 +274,70 @@ mod tests {
                 assert!(!app.switching && !app.pending);
                 assert!(!press(&mut app, KeyCode::Up, &tx));
                 assert_eq!(app.editor.text().trim_end(), "/anon");
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn recalled_anonymous_open_keeps_the_edit_until_the_daemon_accepts() {
+        for (ask, result) in [
+            (true, "cancel"),
+            (true, "refuse"),
+            (false, "refuse"),
+            (true, "open"),
+            (false, "open"),
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            let saved = app.session.as_ref().unwrap().id;
+            if ask {
+                app.branch.as_mut().unwrap().head = Some(NodeId::new());
+            }
+            let file = quip_runtime::prompt::Attachment::text("[note]".into(), "snapshot".into());
+            app.attachments.restore(saved, vec![file.clone()]);
+            app.editor
+                .set_draft("!review [note]", Some(QueuedText::Literal))
+                .unwrap();
+            app.editor.select(2, 2);
+            app.editor.record_history("/anon");
+            app.editor.record_history("newer");
+            app.editor.history_previous();
+            assert!(!press(&mut app, KeyCode::Up, &tx));
+            assert_eq!(app.editor.text(), "/anon");
+            assert!(!press(&mut app, KeyCode::Enter, &tx));
+            assert_eq!(app.dialog_open(), ask);
+            if result == "cancel" {
+                assert!(!press(&mut app, KeyCode::Esc, &tx));
+            } else {
+                if ask {
+                    assert!(!press(&mut app, KeyCode::Down, &tx));
+                    assert!(!press(&mut app, KeyCode::Enter, &tx));
+                }
+                assert!(matches!(rx.try_recv(), Ok(Action::Anonymous { source, .. })
+                    if source.is_some() == ask));
+                if result == "open" {
+                    mark_anonymous(&mut app);
+                } else {
+                    app.update(Update::Error {
+                        message: "Source changed".into(),
+                        draft: None,
+                    });
+                }
+            }
+            assert!(!app.pending && !app.switching && !app.dialog_open());
+            if result == "open" {
+                assert!(app.anonymous.active());
+                app.editor.history_previous();
+                assert!(app.editor.is_empty() && app.editor.queued.is_none());
+                assert!(app.drafts.is_empty() && app.saved_queue_sources.is_empty());
+                assert!(app.attachments.is_empty());
+            } else {
+                assert_eq!(app.session.as_ref().unwrap().id, saved);
+                assert_eq!(app.editor.text(), "!review [note]");
+                assert_eq!(app.editor.cursor(), 2);
+                assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+                assert!(app.attachments.selected(saved, app.editor.text()) == vec![file]);
             }
             assert!(rx.try_recv().is_err());
         }

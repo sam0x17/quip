@@ -238,8 +238,8 @@ impl App {
         true
     }
 
-    fn transfer_unsent(&mut self, from: SessionId, to: SessionId) {
-        let keep = self.unsent_files(from);
+    fn transfer_unsent(&mut self, from: SessionId, to: SessionId, active: Option<&str>) {
+        let keep = self.unsent_files(from, active);
         self.editor.rebind_drafts(from, to);
         self.attachments.restore(to, keep);
     }
@@ -254,7 +254,16 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| s.id == old && old != id)
             {
-                self.transfer_unsent(old, id);
+                // A confirmed /move gives this preview a new ID. Keep the
+                // active edit as well as any displaced edits in history.
+                let draft = self.drafts.remove(&old);
+                self.transfer_unsent(old, id, draft.as_deref());
+                if let Some(text) = draft {
+                    self.drafts.insert(id, text);
+                    if let Some(source) = self.saved_queue_sources.remove(&old) {
+                        self.saved_queue_sources.insert(id, source);
+                    }
+                }
             }
             return false;
         }
@@ -263,7 +272,7 @@ impl App {
             if first {
                 // A prompt displaced during reopen can still be waiting
                 // behind the first submitted turn. Only it owns these files.
-                self.transfer_unsent(draft, id);
+                self.transfer_unsent(draft, id, None);
             }
             self.attachments.forget(draft);
             if first
@@ -1080,6 +1089,45 @@ pub(super) mod tests {
         app.editor.history_previous();
         assert_eq!(app.editor.text(), "keep [note]");
         assert!(app.attachments.selected(saved, app.editor.text()) == vec![file]);
+    }
+
+    #[test]
+    fn recalled_move_carries_the_edit_only_to_a_confirmed_preview() {
+        for confirmed in [true, false] {
+            let mut app = blank();
+            let old = app.fresh.id.unwrap();
+            let file = Attachment::text("[note]".into(), "snapshot".into());
+            let text = "/resume [note]";
+            app.attachments.restore(old, vec![file.clone()]);
+            app.editor
+                .set_draft(text, Some(QueuedText::Literal))
+                .unwrap();
+            app.editor.record_history("/move ..");
+            app.editor.history_previous();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::Move { session_id, .. }) if session_id == old)
+            );
+            let target = SessionId::new();
+            app.update(Update::Fresh {
+                id: target,
+                moved_from: confirmed.then_some(old),
+                ready: true,
+            });
+            bind(&mut app, target, true);
+            assert!(app.drafts.is_empty() && app.saved_queue_sources.is_empty());
+            assert!(app.attachments.selected(old, text).is_empty());
+            if confirmed {
+                assert_eq!(app.editor.text(), text);
+                assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+                assert!(app.attachments.selected(target, text) == vec![file]);
+            } else {
+                assert!(app.editor.is_empty() && app.editor.queued.is_none());
+                assert!(app.attachments.selected(target, text).is_empty());
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

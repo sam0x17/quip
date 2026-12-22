@@ -18,6 +18,41 @@ use std::collections::BTreeMap;
 
 mod installed;
 
+#[test]
+fn waiting_for_chat_settings_never_advertises_a_different_model() {
+    use super::super::tests::drawn_screen;
+    let mut app = attached();
+    let state = model_state(&app);
+    app.show_default_model = false;
+    app.profile = Some(DisplayProfile {
+        model: "wrong-default".into(),
+        context_tokens: 16_384,
+        ..state.display.clone()
+    });
+    app.model = Some("previous-reply".into());
+    let footer = |app: &mut App| {
+        drawn_screen(app, 120, 24)
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    };
+    let waiting = footer(&mut app);
+    assert!(waiting.contains("Reading chat model"), "{waiting}");
+    assert!(!waiting.contains("wrong-default") && !waiting.contains("previous-reply"));
+    assert!(!waiting.contains("16K") && !waiting.contains("?/0"));
+    app.chat_models_update(SessionId::new(), None, None, Some("stale".into()));
+    assert_eq!(footer(&mut app), waiting);
+    app.chat_models_update(state.session_id, None, None, Some("busy".into()));
+    assert!(footer(&mut app).contains("/model to retry"));
+    chat_model_update(&mut app, &state, None);
+    let ready = footer(&mut app);
+    assert!(ready.contains("high") && ready.contains("◖"), "{ready}");
+    assert_eq!(app.effective_profile(), Some(&state.display));
+    app.chat_models_update(state.session_id, None, None, Some("busy".into()));
+    assert_eq!(footer(&mut app), ready);
+}
+
 /// Each palette role as a color of its own, which the model controls draw
 /// with in unit tests.
 pub(in crate::app) fn role(name: &str) -> ratatui::style::Style {

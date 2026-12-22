@@ -155,6 +155,28 @@ pub(crate) async fn run(
     }
 }
 
+/// The daemon default can describe a new chat. A saved chat has its own
+/// model, effort and window, and launch flags can override all three.
+/// Wait for the bound chat's model in those cases. This also removes a
+/// round trip before the terminal can accept input on resume.
+pub(crate) async fn startup_profile(
+    client: &mut quip_runtime::Client,
+    launch: &Launch,
+) -> Option<DisplayProfile> {
+    if !matches!(launch.mode, LaunchMode::New { .. }) || launch.setup.models != Default::default() {
+        return None;
+    }
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        client.request(ClientAction::GetDisplayProfile),
+    )
+    .await
+    {
+        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
+        _ => None,
+    }
+}
+
 async fn run_client(
     paths: RuntimePaths,
     launch: Launch,
@@ -174,15 +196,7 @@ async fn run_client(
     })
     .await
     .map_err(|error| network::binding::launch_unavailable(&paths, *error))?;
-    let profile = match tokio::time::timeout(
-        Duration::from_millis(250),
-        client.request(ClientAction::GetDisplayProfile),
-    )
-    .await
-    {
-        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
-        _ => None,
-    };
+    let profile = startup_profile(&mut client, &launch).await;
     let directory_question =
         !paths.is_remote() && network::asks_at_launch(&mut client, &launch.mode).await;
     drop(client);
@@ -227,6 +241,7 @@ async fn run_client(
         ephemeral,
         opening_resume,
         fresh: fresh::State::launch(opening),
+        show_default_model: profile.is_some(),
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
         remote_gpus,
@@ -905,6 +920,9 @@ struct App {
     model: Option<String>,
     usage: Option<TokenUsage>,
     totals: totals::Totals,
+    /// Only an unmodified new chat can display the daemon profile
+    /// while waiting for its own. Settings can use it on any chat.
+    show_default_model: bool,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     /// This chat's extension commands, without names reserved by built-ins.
@@ -1109,6 +1127,7 @@ impl Default for App {
             model: None,
             usage: None,
             totals: Default::default(),
+            show_default_model: true,
             profile: None,
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
@@ -1875,6 +1894,8 @@ impl App {
                         // chats. An abandoned preview cannot be resumed.
                         if self.ephemeral {
                             self.editor.forget_drafts(old.id);
+                            self.drafts.remove(&old.id);
+                            self.saved_queue_sources.remove(&old.id);
                             self.attachments.forget(old.id);
                         }
                         self.editor.reset_keeping_unsent();
@@ -2803,6 +2824,7 @@ impl App {
             self.tree = None;
             self.compaction = None;
             self.rename_dialog = None;
+            self.show_default_model = false;
             self.models = models::Controls::default();
             self.model = None;
             self.usage = None;
@@ -2918,16 +2940,22 @@ impl App {
     fn clear_cached_draft(&mut self, id: SessionId) {
         self.drafts.remove(&id);
         self.saved_queue_sources.remove(&id);
-        let keep = self.unsent_files(id);
+        let keep = self.unsent_files(id, None);
         self.attachments.forget(id);
         self.attachments.restore(id, keep);
     }
 
-    fn unsent_files(&self, id: SessionId) -> Vec<quip_runtime::prompt::Attachment> {
+    fn unsent_files(
+        &self,
+        id: SessionId,
+        active: Option<&str>,
+    ) -> Vec<quip_runtime::prompt::Attachment> {
         let unsent: Vec<_> = self
             .editor
             .unsent_for(id)
-            .map(|(text, _)| Some(text))
+            .map(|(text, _)| text)
+            .chain(active)
+            .map(Some)
             .collect();
         self.attachments.selected_by_any(id, &unsent)
     }
@@ -3035,8 +3063,14 @@ impl App {
         if switching {
             self.end_opening();
         }
-        let submitted =
-            switching && command.is_some_and(|text| self.editor.text().trim_start() == text);
+        // A recalled command consumes the command line only. Cache the
+        // unfinished edit behind it exactly as a navigation shortcut would.
+        let submitted = switching
+            && command.is_some_and(|text| self.editor.text().trim_start() == text)
+            && self
+                .editor
+                .history_draft()
+                .is_none_or(|(draft, ..)| draft.is_empty());
         if switching && self.screen == Screen::Chat && !submitted && !self.save_draft() {
             return false;
         }
@@ -3277,11 +3311,12 @@ impl App {
     fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
         // Record the submitted line before a handler opens a dialog, queues
         // work, or returns early. Keyboard shortcuts bypass this path.
-        self.editor.record_history(text);
+        self.editor.record_command(text);
         let text = text.trim_start();
         let (command, argument) = text
             .split_once(char::is_whitespace)
             .map_or((text, ""), |(a, b)| (a, b.trim()));
+        let mut submits_input = false;
         match command {
             "/quit" => return true,
             "/close" if argument.is_empty() => return true,
@@ -3323,7 +3358,7 @@ impl App {
                 };
                 // Agent mail uses the same acceptance receipt as a prompt.
                 // Keep the whole command until that receipt arrives.
-                let mail = matches!(
+                submits_input = matches!(
                     action,
                     agents::Action::Mail { .. } | agents::Action::Reply(_)
                 );
@@ -3340,7 +3375,7 @@ impl App {
                 ) {
                     return false;
                 }
-                if mail && !self.ephemeral {
+                if submits_input && !self.ephemeral {
                     self.prompt_in_transit = Some((id, self.editor.text().to_owned()));
                 }
                 self.pending = true;
@@ -3355,6 +3390,7 @@ impl App {
                 if !self.goal_command(actions, argument, text) {
                     return false;
                 }
+                submits_input = true;
             }
             "/mcp" => {
                 if !self.open_mcp(argument, actions) {
@@ -3456,7 +3492,7 @@ impl App {
                     } else {
                         format!("Session name: {}", session.name)
                     };
-                    self.editor.take();
+                    self.editor.finish_command();
                     return false;
                 }
                 if argument.is_empty() {
@@ -3633,16 +3669,22 @@ impl App {
                 return false;
             }
         }
-        self.editor.take();
+        // Mail and goal submissions own the input until their receipts.
+        // Local commands can return to the edit behind the recalled line.
+        if submits_input {
+            self.editor.take();
+        } else {
+            self.editor.finish_command();
+        }
         false
     }
 
     /// The upstream `showError` for a command it refuses: a red line in the
-    /// transcript, and the editor clears.
+    /// transcript, and the refused command clears.
     fn command_error(&mut self, message: &str) -> bool {
         self.status.clear();
         self.transcript.add_error(format!("Error: {message}"));
-        self.editor.take();
+        self.editor.finish_command();
         false
     }
 }

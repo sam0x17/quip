@@ -1,10 +1,9 @@
 //! Names for the attached chat's parent and child agents, which agent rows
-//! and mail rows show in place of IDs (design 3.10). A spawn in the window
-//! names its child itself; for the other agents the window refers to, the
-//! worker reads the chat's children (`ListAgents`) and their sessions
-//! (`GetSession`) before the update that paints the window, so rows have
-//! their names at first paint and never change after. Every failure is
-//! quiet: an agent without a name shows its short ID.
+//! and mail rows show in place of IDs (design 3.10). A spawn can supply
+//! an explicit name. For other children, including those named by the
+//! daemon, the worker reads the chat's children (`ListAgents`) and their
+//! sessions (`GetSession`) before painting the window. A failed lookup
+//! leaves the short ID visible until a later window resolves the name.
 
 use super::Worker;
 use crate::transcript::{AgentNames, names_in};
@@ -92,7 +91,7 @@ impl Worker {
                 Some((*id, name))
             })
             .collect();
-        // A spawn in the window names its child as the launch block does.
+        // Keep explicit names consistent with the original launch.
         names.extend(spawned);
         names
     }

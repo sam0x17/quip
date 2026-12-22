@@ -109,13 +109,12 @@ impl App {
     /// for the GPU says so instead.
     pub(super) fn loading_model(&self) -> Option<&str> {
         let waiting = self.preview.as_ref()?.wait == Some(TurnWait::Model);
-        (waiting && self.gpu_wait.is_none() && self.is_working())
-            .then(|| {
-                self.effective_profile()
-                    .map(|profile| profile.model.as_str())
-                    .or(self.model.as_deref())
-            })
-            .flatten()
+        if !waiting || self.gpu_wait.is_some() || !self.is_working() {
+            return None;
+        }
+        // The last reply can predate a model switch. Until the bound
+        // profile arrives the progress line already explains the wait.
+        Some(&self.effective_profile()?.model)
     }
 
     /// The progress row for what the attached run waits for before its
@@ -616,10 +615,20 @@ mod tests {
             app.wait_progress(100).unwrap(),
             "Loading the model… (0s • esc to interrupt, ctrl+d to close without stopping)"
         );
-        // The path line names the model the chat waits for.
-        app.model = Some("qwen4-standard".into());
+        // History can refer to a different model from the one loading.
+        app.model = Some("previous-reply".into());
+        let mut state = super::super::tests::model_state(&app);
+        app.chat_models_update(state.session_id, None, None, Some("busy".into()));
         let dock = document(&mut app);
-        assert!(dock.contains(" • loading qwen4-standard"), "{dock}");
+        assert!(dock.contains("Loading the model…"), "{dock}");
+        assert!(dock.contains("/model to retry"), "{dock}");
+        assert!(!dock.contains("previous-reply"), "{dock}");
+        assert!(!dock.contains(" • loading "), "{dock}");
+        state.display.model = "qwen-standard".into();
+        super::super::tests::chat_model_update(&mut app, &state, None);
+        let dock = document(&mut app);
+        assert!(dock.contains(" • loading qwen-standard"), "{dock}");
+        assert!(!dock.contains("previous-reply") && !dock.contains("/model to retry"));
         app.update(Update::GpuWait(Some("GPU 0 is in use by pid 4242".into())));
         assert_eq!(
             app.wait_progress(100).unwrap(),
