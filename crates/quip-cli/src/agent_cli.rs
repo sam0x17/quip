@@ -18,6 +18,9 @@ enum AgentAction {
     /// Start a delegated agent in its assigned workspace.
     Spawn {
         objective: String,
+        /// Give this agent an independent copy of the current chat's memory.
+        #[arg(long)]
+        inherit_memory: bool,
         #[arg(long)]
         name: Option<String>,
         /// Child model ID or alias. Omit to inherit the acting chat's model.
@@ -223,6 +226,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
     let (command, request) = match args.command {
         AgentAction::Spawn {
             objective,
+            inherit_memory,
             name,
             model,
             effort,
@@ -234,6 +238,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
         } => {
             validate_agent_model_options(effort.as_deref(), reason.as_deref())?;
             let args = AgentSpawnArgs {
+                inherit_memory,
                 context,
                 effort,
                 reason,

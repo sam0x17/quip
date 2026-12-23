@@ -388,6 +388,24 @@ fn native_context_replays_ordered_system_state_edits_and_hidden_messages() {
 }
 
 #[test]
+fn a_saved_update_receipt_costs_no_prompt_bytes() {
+    let mut path = NativePath::new();
+    path.push(NodePayload::SystemPatch(SystemPatch {
+        text: Some("base".into()),
+        sections: vec![(HANDOFF_UPDATE_RECEIPT.into(), Some("".into()))],
+        ..SystemPatch::default()
+    }));
+    let system = project_native(&path.nodes).unwrap().system;
+    assert_eq!(system.prompt_bytes(), 4);
+    assert_eq!(system.prompt_text().as_deref(), Some("base"));
+    assert_eq!(system.prompt_sections().count(), 0);
+    assert_eq!(
+        system.checkpoint().sections,
+        [(HANDOFF_UPDATE_RECEIPT.into(), Some("".into()))]
+    );
+}
+
+#[test]
 fn system_override_section_replaces_the_base_text_through_compaction_until_removed() {
     let mut path = NativePath::new();
     path.push(NodePayload::SystemPatch(SystemPatch {

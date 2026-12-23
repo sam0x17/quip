@@ -62,6 +62,7 @@ async fn restart_reports_a_reused_pid_for_a_bound_workspace_and_never_signals_it
     let lease = run.lease();
     let id = ToolInvocationId::new();
     let args = AgentSpawnArgs {
+        inherit_memory: false,
         context: None,
         effort: None,
         reason: None,

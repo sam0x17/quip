@@ -1756,6 +1756,9 @@ impl AgentSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpawnArgs {
+    /// Copy the parent's current chat notes once. Never link live notes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_memory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextRequest>,
     /// Requested reasoning effort. `max` means the chosen model's highest level.

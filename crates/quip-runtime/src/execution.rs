@@ -1131,6 +1131,13 @@ impl Supervisor {
             ClientAction::Execute(request) => self.archive(*request, control.ephemeral).await,
             ClientAction::GoalCommand(request) => self.control_goal(*request).await,
             ClientAction::AgentCommand(request) => self.control_agent(*request).await,
+            ClientAction::DecideMemoryMigration {
+                session_id,
+                prompt,
+                run,
+            } if control.ephemeral.is_none() => {
+                Box::pin(self.decide_memory(session_id, prompt, run)).await
+            }
             ClientAction::BranchSummary(action) => {
                 self.branch_summary(*action, control.ephemeral).await
             }
@@ -1844,7 +1851,7 @@ impl Supervisor {
                 Arc::new(move || coordination.tools())
             }),
             quip_paths: Some(self.protected_paths.clone()),
-            coordinated,
+            coordinated: None,
             browser: self
                 .browsers
                 .as_mut()
@@ -1860,7 +1867,7 @@ impl Supervisor {
             queue_modes: self.queue_sampler(),
             system_tokens: self.config.system_tokens.clone(),
             section_texts: Default::default(),
-            secrets: Some(secrets),
+            secrets: Some(secrets.clone()),
             security: Some(self.security_sampler()),
             marker_key: self.marker_key.clone(),
         };
@@ -1880,67 +1887,93 @@ impl Supervisor {
             previews.steering(lease)
         };
         let task = self.tasks.spawn(async move {
+            let mut watch = None;
             let result = async {
-                let selected = launch.clone();
-                let discovery =
-                    crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
-                        let resources = resource_roots.prompt_resources(
-                            &resource_cwd,
-                            &resource_config,
-                            &selected,
-                        )?;
-                        let catalog = skill_paths
-                            .map(|paths| {
-                                paths.discover(&settings, &limits, cancelled, &selected.skills)
-                            })
-                            .transpose()
-                            .map_err(|error| error.to_string())?;
-                        Ok((resources, catalog))
-                    })
-                    .await;
-                match discovery {
-                    Ok(Some((resources, catalog))) => {
-                        executor.system_override = launch
-                            .system_prompt
-                            .as_deref()
-                            .or_else(|| resources.system_prompt())
-                            .map(str::to_owned);
-                        // Keep the custom prompt, the global addendum and the project
-                        // instructions in a single replaceable system section. This
-                        // preserves precedence even if the global prompt was initially empty
-                        // or the active branch was restored from a compaction checkpoint.
-                        // The executor adds the instructions in the form `[security]`
-                        // picks before each request.
-                        for append in [
-                            resources.append_prompt().unwrap_or_default(),
-                            &launch.append_system_prompt,
-                        ] {
-                            if !append.is_empty() {
-                                executor.custom_system_prompt =
-                                    match &*executor.custom_system_prompt {
-                                        "" => append.into(),
-                                        prompt => format!("{prompt}\n\n{append}").into(),
-                                    };
-                            }
-                        }
-                        executor.project_instructions = quip_agent::untrusted::SecuredText::new(
-                            resources.instruction_prompt(),
-                            resources.escaped_instruction_prompt(),
-                        );
-                        executor.skill_catalog = catalog.map(Arc::new);
+                if let Some(mut tools) = coordinated {
+                    if !answering && permissions.files != AgentFileAccess::None {
+                        tools.writable = permissions.files == AgentFileAccess::ReadWrite;
+                        tools.start_memory(lease, child.as_ref(), secrets).await?;
+                        watch = tools.watch_memory();
                     }
-                    Ok(None) => {}
-                    Err(reason) => {
-                        executor
-                            .journal
-                            .execute_with_disposition(CommandRequest::new(Command::SetRunState {
-                                lease,
-                                state: RunState::Blocked,
-                                reason: Some(reason),
-                            }))
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        return Ok(());
+                    executor.coordinated = Some(Arc::new(tools));
+                }
+                // A user-approved reviewer works from its exact assignment.
+                // Never mix project commands, skills or external tools into it.
+                if executor
+                    .coordinated
+                    .as_ref()
+                    .is_some_and(|tools| tools.memory_migration())
+                {
+                    executor.mcp = None;
+                    executor.browser = None;
+                    executor.custom_system_prompt = "".into();
+                } else {
+                    let selected = launch.clone();
+                    let discovery = crate::preparation::readonly(
+                        preparation_admission,
+                        &token,
+                        move |cancelled| {
+                            let resources = resource_roots.prompt_resources(
+                                &resource_cwd,
+                                &resource_config,
+                                &selected,
+                            )?;
+                            let catalog = skill_paths
+                                .map(|paths| {
+                                    paths.discover(&settings, &limits, cancelled, &selected.skills)
+                                })
+                                .transpose()
+                                .map_err(|error| error.to_string())?;
+                            Ok((resources, catalog))
+                        },
+                    )
+                    .await;
+                    match discovery {
+                        Ok(Some((resources, catalog))) => {
+                            executor.system_override = launch
+                                .system_prompt
+                                .as_deref()
+                                .or_else(|| resources.system_prompt())
+                                .map(str::to_owned);
+                            // Keep the custom prompt, the global addendum and the project
+                            // instructions in a single replaceable system section. This
+                            // preserves precedence even if the global prompt was initially empty
+                            // or the active branch was restored from a compaction checkpoint.
+                            // The executor adds the instructions in the form `[security]`
+                            // picks before each request.
+                            for append in [
+                                resources.append_prompt().unwrap_or_default(),
+                                &launch.append_system_prompt,
+                            ] {
+                                if !append.is_empty() {
+                                    executor.custom_system_prompt =
+                                        match &*executor.custom_system_prompt {
+                                            "" => append.into(),
+                                            prompt => format!("{prompt}\n\n{append}").into(),
+                                        };
+                                }
+                            }
+                            executor.project_instructions = quip_agent::untrusted::SecuredText::new(
+                                resources.instruction_prompt(),
+                                resources.escaped_instruction_prompt(),
+                            );
+                            executor.skill_catalog = catalog.map(Arc::new);
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            executor
+                                .journal
+                                .execute_with_disposition(CommandRequest::new(
+                                    Command::SetRunState {
+                                        lease,
+                                        state: RunState::Blocked,
+                                        reason: Some(reason),
+                                    },
+                                ))
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            return Ok(());
+                        }
                     }
                 }
                 executor
@@ -1963,6 +1996,12 @@ impl Supervisor {
                     .map_err(|error| error.to_string())
             }
             .await;
+            if let Some(watch) = watch {
+                watch.abort();
+                if let Some(tools) = executor.coordinated.take() {
+                    let _ = tokio::task::spawn_blocking(move || tools.sync_memory()).await;
+                }
+            }
             (lease, result)
         });
         self.active.insert(

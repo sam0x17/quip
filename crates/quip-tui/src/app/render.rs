@@ -799,6 +799,18 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some(review) = &mut self.migration.review {
+            return Surface {
+                document,
+                prompts,
+                dock: review.rows(
+                    width,
+                    height.saturating_sub(u16::from(!self.fullscreen)),
+                    &self.keymap,
+                ),
+                cursor: None,
+            };
+        }
         if let Some(picker) = &self.input.wake_picker {
             dock.extend(self.wake_picker_rows(
                 picker,

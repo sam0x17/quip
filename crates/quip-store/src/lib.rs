@@ -432,6 +432,28 @@ impl Store {
             mail: None,
         })
     }
+    /// An old chat has a reply before Quip first recorded its handoff
+    /// rollout. Use the append order, independent of the working context,
+    /// clock, or whether a newer turn has retired the visible notice.
+    pub fn predates_chat_memory(&self, id: SessionId) -> Result<bool> {
+        let first = self
+            .connection
+            .query_row(
+                "SELECT json_extract(record, '$.payload.type') = 'message'
+             FROM nodes WHERE session_id = ?1 AND (
+                (json_extract(record, '$.payload.type') = 'message'
+                 AND json_extract(record, '$.payload.data.role') = 'assistant')
+                OR (json_extract(record, '$.payload.type') = 'system_patch'
+                    AND EXISTS (SELECT 1 FROM json_each(record, '$.payload.data.sections')
+                                WHERE json_extract(value, '$[0]') = ?2)))
+             ORDER BY ordinal LIMIT 1",
+                params![id.to_string(), HANDOFF_UPDATE_RECEIPT],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        Ok(first.unwrap_or_default())
+    }
+
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
         branch(&self.connection, id)
     }

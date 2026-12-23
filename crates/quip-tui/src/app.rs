@@ -34,6 +34,7 @@ pub(crate) mod listing;
 mod live_agents;
 mod login;
 mod mcp;
+mod memory_migration;
 mod models;
 mod patches;
 mod permissions;
@@ -965,6 +966,7 @@ struct App {
     show_default_model: bool,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
+    migration: memory_migration::Migration,
     /// This chat's extension commands, without names reserved by built-ins.
     extension_commands: Vec<ExtensionCommandInfo>,
     /// Sanitized extension diagnostics, shown under `[Extension issues]`.
@@ -1171,6 +1173,7 @@ impl Default for App {
             show_default_model: true,
             profile: None,
             resources: ResourceInventory::default(),
+            migration: Default::default(),
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
             client_resources: listing::ClientResources::default(),
@@ -1632,6 +1635,7 @@ impl App {
                 if self.restoring_inputs
                     || self.input.queue_picker.is_some()
                     || self.input.wake_picker.is_some()
+                    || self.migration.review.is_some()
                     || self.restart.open()
                 {
                     return (false, had_hint);
@@ -1773,6 +1777,13 @@ impl App {
         use crossterm::event::MouseButton;
         if self.restart.open() {
             return false;
+        }
+        if let Some(review) = &mut self.migration.review {
+            return match mouse.kind {
+                MouseEventKind::ScrollUp => review.scroll(-WHEEL_ROWS),
+                MouseEventKind::ScrollDown => review.scroll(WHEEL_ROWS),
+                _ => false,
+            };
         }
         if self.input.wake_picker.is_some() {
             return match mouse.kind {
@@ -2051,6 +2062,7 @@ impl App {
                 self.input_queue = None;
                 self.input.queue_picker = None;
                 self.input.wake_picker = None;
+                self.migration.review = None;
                 self.goal = None;
                 self.goal_loaded = false;
                 self.started_goal = None;
@@ -2438,6 +2450,9 @@ impl App {
                     }
                     self.resources = inventory;
                 }
+            }
+            Update::MemoryMigration { session_id, result } => {
+                self.migration_answered(session_id, result)
             }
             Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
             update @ (Update::TrustQuestion { .. }
@@ -2990,6 +3005,7 @@ impl App {
             self.input_queue = None;
             self.input.queue_picker = None;
             self.input.wake_picker = None;
+            self.migration.review = None;
             self.restoring_inputs = false;
             self.shells.clear();
             self.tree = None;

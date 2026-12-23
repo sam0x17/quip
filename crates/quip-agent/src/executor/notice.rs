@@ -178,6 +178,25 @@ struct Placed {
 }
 
 impl Notice {
+    /// Record the current behavior in the normal first system patch of a
+    /// saved chat. Only a chat with prior work needs an explanation. The
+    /// empty receipt stays out of the prompt and survives both compaction
+    /// and tool selection changes. A pending notice remains until an
+    /// assistant message reads it, even if execution stops after this patch.
+    pub(super) fn handoff_patch(&self, system: &SystemState, patch: &mut SystemPatch) {
+        if system.section(HANDOFF_UPDATE_RECEIPT).is_some() {
+            return;
+        }
+        patch
+            .sections
+            .push((HANDOFF_UPDATE_RECEIPT.into(), Some("".into())));
+        if self.told.is_some() && system.section(HANDOFF_UPDATE_SECTION).is_none() {
+            patch
+                .sections
+                .push((HANDOFF_UPDATE_SECTION.into(), Some(HANDOFF_UPDATE.into())));
+        }
+    }
+
     /// A request was sent: what it told the model is what the model knows.
     pub(super) fn sent(&mut self) {
         if let Some(view) = self.telling.take() {
@@ -301,6 +320,14 @@ impl Executor {
     /// The section's text for restricted permissions that allow `view`, in
     /// a goal attempt when `goal`.
     fn section_text(&self, view: View, goal: bool) -> String {
+        // The reviewer keeps the read-only research cap. Its one writable
+        // file is a daemon-provided working copy outside that workspace.
+        if self.memory_migration() && view.allows(AgentCapability::FileRead) == Some(true) {
+            return "Your research workspace is read-only. You may read the approved parent history. \
+                    The only file you may read or edit is the temporary MEMORY.md at the path Quip \
+                    provides for this review. Use the available tools and report any gaps to your parent."
+                .into();
+        }
         let labelled = |allowed: bool| {
             LISTED
                 .into_iter()

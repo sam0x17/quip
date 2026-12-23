@@ -56,8 +56,13 @@ chat requires Gent’s Quip host integration installed and enabled. Confirm
 delivery from receipts. Never infer it from recent contact.
 
 Use `gent_file_paths` and `gent_file_import` for local files. Direct import
-of pasted host attachments is specific to Codex. Use Quip’s `wake_timer`
-for requested reminders when offered. Existing Gent jobs remain separate.
+of pasted host attachments is specific to Codex.
+
+For requested Gent dashboard refreshes, use `gent_wake_schedule` in the
+publishing chat. Publishing alone creates no schedule. On each wake,
+recheck the data and publish the updated dashboard. For other reminders
+and recurring checks, prefer Quip’s `wake_timer`. Never schedule the same
+check in both systems. Gent jobs remain separate from Quip timers.
 For a requested migration, list the old jobs in the originating chat,
 remove the matching job and verify removal before creating a Quip timer.
 A queued message may still arrive. Never infer delivery from a deadline.

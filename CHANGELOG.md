@@ -10,6 +10,15 @@ journal format or the library APIs.
 
 ### Added
 
+- Saved chats have a private `MEMORY.md` outside the repository. Agents
+  edit a temporary copy with normal file tools. The daemon saves changes
+  atomically. Child agents inherit a copy only on request.
+- Press F9 on an upgrade offer to review, run or skip a dedicated
+  history review for an older chat.
+- Compaction carries scoped project facts through later handoffs when space
+  allows. Existing saved chats see a one-time Quip notice on
+  their next step, including guidance for recovering earlier decisions.
+
 - See active monitors and scheduled or due wakes between turns in
   `quip status`. The dashboard keeps command output and reminders private.
 - Watch a command in a saved chat for up to 30 minutes. Quip can
@@ -940,6 +949,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- Quip offers `gent_wake_schedule` for scheduled Gent dashboard refreshes
+  and recommends its own timers for other reminders and recurring checks.
 - Esc during work and double Ctrl+C cancel active agents and their
   descendants. Move the selection in the agent list to stop just one
   agent with Esc. Left closes the list. `/agents kill NAME` also works.

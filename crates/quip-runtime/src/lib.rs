@@ -18,6 +18,8 @@ mod browser;
 mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
+#[cfg(feature = "server")]
+mod chat_memory;
 #[cfg(feature = "client")]
 pub mod chat_setup;
 #[cfg(feature = "client")]

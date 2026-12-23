@@ -311,7 +311,7 @@ impl Fixture {
             .result
     }
 
-    async fn begin(&self) -> Run {
+    pub(super) async fn begin(&self) -> Run {
         let environment = self
             .supervisor
             .environments
@@ -1501,7 +1501,7 @@ async fn removing_the_settings_file_readies_the_work_once_the_defaults_apply() {
 }
 
 /// A child the user spawned for `run`'s session, for coordination tests.
-async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
+pub(super) async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
     let parent = run.session_id;
     let blobs = fixture.supervisor.blobs.clone();
     let execution = fixture
@@ -1641,6 +1641,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 "research spawn",
                 ToolInvocationId::new(),
                 CoordinatedCall::Spawn(AgentSpawnArgs {
+                    inherit_memory: false,
                     context: None,
                     effort: None,
                     reason: None,
@@ -1877,6 +1878,7 @@ async fn coordination_calls_stopped_before_they_run_are_not_run() {
         let held = fixture.supervisor.coordination.hold_spawn_lock().await;
         let stopping = Cancellation::new();
         let spawn = CoordinatedCall::Spawn(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

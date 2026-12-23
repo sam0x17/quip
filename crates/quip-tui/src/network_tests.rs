@@ -3233,6 +3233,65 @@ fn drain_requests(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
 }
 
 #[tokio::test]
+async fn memory_migration_sends_the_reviewed_prompt_only_to_the_attached_chat_without_replay() {
+    let (_directory, paths, listener) = fixture();
+    let (session, _) = session();
+    let id = session.id;
+    let agent_id = AgentId::new();
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session);
+    let prompt = "Read the saved chat.\nKeep durable choices.";
+    let decision = |session_id, run| Action::DecideMemoryMigration {
+        session_id,
+        prompt: prompt.into(),
+        run,
+    };
+    worker
+        .handle(decision(SessionId::new(), true))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Update::MemoryMigration { result: Err(_), .. })
+    ));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        for run in [true, false] {
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                &request.action,
+                ClientAction::DecideMemoryMigration {session_id, prompt: body, run: requested}
+                    if *session_id == id && body == prompt && *requested == run
+            ));
+            if run {
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::MemoryMigrationDecided {
+                        agent_id: Some(agent_id),
+                    },
+                )
+                .await;
+            }
+            // Lose the second reply after the daemon received the decision.
+        }
+    });
+    worker.handle(decision(id, true)).await.unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::MemoryMigration {session_id, result: Ok(Some(child))}) if session_id == id && child == agent_id)
+    );
+    worker.handle(decision(id, false)).await.unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::MemoryMigration {session_id, result: Err(message)}) if session_id == id && message.contains("unconfirmed"))
+    );
+    assert!(worker.pending.is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn the_terminal_resends_launch_resources_for_inventory_and_reconnect() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, mut paths, listener) = fixture();

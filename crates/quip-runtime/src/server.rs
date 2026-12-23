@@ -1435,6 +1435,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::SteerTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::DecideMemoryMigration { .. }
                 | ClientAction::KillJob { .. }
                 | ClientAction::StoreBlobPart { .. }
                 | ClientAction::StoreImageBlob { .. }
@@ -1491,6 +1492,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else {
             None
         };
+        let inventory_for = match &request.action {
+            ClientAction::GetSessionResources { session_id }
+            | ClientAction::ReloadSessionResources { session_id }
+                if bound.is_none() =>
+            {
+                Some(*session_id)
+            }
+            _ => None,
+        };
         let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
@@ -1509,7 +1519,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             ))
         } else if (matches!(&request.action, ClientAction::AgentCommand(command)
                 if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
-            || matches!(&request.action, ClientAction::SetChatModels(_)))
+            || matches!(
+                &request.action,
+                ClientAction::SetChatModels(_) | ClientAction::DecideMemoryMigration { .. }
+            ))
             && (tool_connection || quip_tools::is_tool_process(pid))
         {
             Err(protocol(
@@ -2131,6 +2144,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::ListChatModels
                     | ClientAction::CheckProvider { .. }
                     | ClientAction::AgentCommand(_)
+                    | ClientAction::DecideMemoryMigration { .. }
                     | ClientAction::KillJob { .. }
                     | ClientAction::Mcp(_)
                     | ClientAction::DeliverExternalMail(_)
@@ -2355,6 +2369,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             );
         }
         let mut result = result;
+        if let (Some(id), Some(views), Ok(response)) =
+            (inventory_for, mail_views.as_ref(), &mut result)
+        {
+            let inventory = match response {
+                ServerResult::SessionResources(inventory) => Some(inventory),
+                ServerResult::ResourcesReloaded(reload) => Some(&mut reload.inventory),
+                _ => None,
+            };
+            if let Some(inventory) = inventory {
+                inventory.memory_migration = views.memory_offer(id).await;
+            }
+        }
         if let Ok(ServerResult::Activity(rows)) = &mut result {
             if rows
                 .iter()
@@ -2534,6 +2560,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::DecideMemoryMigration { session_id, .. } => Some(*session_id),
         ClientAction::SessionEnvironment(request) => match &request.command {
             Command::RefreshSessionEnvironment { session_id, .. }
             | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
@@ -2561,6 +2588,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::CancelFirstShell(_)
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::DecideMemoryMigration { .. }
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
         | ClientAction::CancelTimer { .. }
@@ -2722,6 +2750,7 @@ fn dispatch(
         | ClientAction::CheckProvider { .. }
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::DecideMemoryMigration { .. }
         | ClientAction::KillJob { .. }
         | ClientAction::Mcp(_)
         | ClientAction::DeliverExternalMail(_) => {

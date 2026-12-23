@@ -2,6 +2,8 @@
 
 mod approval;
 mod external;
+mod memory;
+use crate::chat_memory::{Memory, Working};
 mod schedule;
 pub(super) mod workspace;
 
@@ -36,6 +38,7 @@ impl MailViews {
 }
 
 pub(super) struct Coordination {
+    memory: Memory,
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
@@ -68,6 +71,7 @@ impl Coordination {
         live_settings: Option<Arc<crate::settings::LiveSettings>>,
     ) -> Self {
         Self {
+            memory: Memory::new(&paths.state),
             workspaces: workspace::Workspaces::new(
                 &paths.state,
                 journal.clone(),
@@ -324,8 +328,7 @@ impl Coordination {
             }
             lock = self.spawn_lock.lock() => lock,
         };
-        // Everything before the registration command only reads, so its
-        // failures are refusals: nothing has changed yet.
+        // Check stored caps and replay before preparing any resources.
         let current = self
             .registered(id)
             .await
@@ -474,6 +477,26 @@ impl Coordination {
             if let Some(denied) = writes_refusal(action, user, cap, settings.permissions) {
                 return Err(SpawnError::Denied(denied));
             }
+        }
+        let snapshot = if args.inherit_memory {
+            let permissions = cap.intersect(self.settings().permissions);
+            if permissions.files == AgentFileAccess::None
+                || spec.permissions.files == AgentFileAccess::None
+            {
+                return Err(ToolError::Refused(
+                    "Sharing notes requires file read permission for both chats.".into(),
+                )
+                .into());
+            }
+            let memory = self.memory.clone();
+            tokio::task::spawn_blocking(move || memory.prepare_snapshot(parent, id))
+                .await
+                .map_err(|_| ToolError::Refused("Could not prepare chat memory.".into()))?
+                .map_err(ToolError::Refused)?
+        } else {
+            None
+        };
+        if workspace_choice == AgentWorkspaceChoice::Worktree {
             spec.workspace = self
                 .workspaces
                 .prepare(
@@ -488,6 +511,29 @@ impl Coordination {
                     checkout.cancellation,
                 )
                 .await?;
+        }
+        if let Some(snapshot) = snapshot {
+            let copy = if cap.intersect(self.settings().permissions).files == AgentFileAccess::None
+            {
+                Err("File read permission changed before copying chat memory.".into())
+            } else {
+                tokio::task::spawn_blocking(move || snapshot.publish())
+                    .await
+                    .unwrap_or_else(|_| Err("Could not confirm the chat memory copy.".into()))
+            };
+            // Git's durable receipt remains available for recovery.
+            if let Err(reason) = copy {
+                return Err(ToolError::Uncertain(
+                    if workspace_choice == AgentWorkspaceChoice::Worktree {
+                        format!(
+                            "Checkout prepared for {id}, but child registration stopped. {reason}"
+                        )
+                    } else {
+                        format!("Child registration stopped. {reason}")
+                    },
+                )
+                .into());
+            }
         }
         let request = AgentRequest {
             id: operation,
@@ -735,7 +781,10 @@ struct SpawnCheckout<'a> {
 }
 
 #[derive(Clone)]
-struct ModelCoordination {
+pub(super) struct ModelCoordination {
+    working: Option<Arc<Working>>,
+    review: Option<Branch>,
+    pub(super) writable: bool,
     wake_timers: bool,
     inference: chat_models::ChatInference,
     coordination: Arc<Coordination>,
@@ -744,6 +793,51 @@ struct ModelCoordination {
 }
 
 impl CoordinatedTools for ModelCoordination {
+    fn supports_memory(&self) -> bool {
+        self.working.is_some()
+    }
+    fn memory_migration(&self) -> bool {
+        self.review.is_some()
+    }
+    fn migration_branch(&self) -> Option<&Branch> {
+        self.review.as_ref()
+    }
+    fn memory_path(&self) -> Option<&Path> {
+        self.working.as_ref().map(|w| w.path())
+    }
+
+    fn sync_memory(&self) -> std::result::Result<(), String> {
+        if let Some(working) = &self.working
+            && self.may_write()
+        {
+            working.flush()?;
+        }
+        Ok(())
+    }
+
+    fn recalled_memory(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async move {
+            let working = self.working.clone()?;
+            // Keep the path and a small entry point even for long documents.
+            let mut notes = tokio::task::spawn_blocking(move || working.notes())
+                .await
+                .ok()?
+                .ok()?;
+            if notes.len() > 4096 {
+                let mut end = 4096;
+                while !notes.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let boundary = notes[..end].rfind('\n').filter(|n| *n > 0).unwrap_or(end);
+                notes.truncate(boundary);
+                notes.push_str("\n[More notes in MEMORY.md. Use read or grep.]");
+            }
+            Some(notes)
+        })
+    }
+
     fn supports_wake_timers(&self) -> bool {
         self.wake_timers
     }
@@ -1229,12 +1323,12 @@ impl Supervisor {
         session: SessionId,
         context: &ToolContext,
     ) -> Arc<dyn CoordinatedTools> {
-        self.agent_tools_for(
+        Arc::new(self.agent_tools_for(
             session,
             context,
             self.chat_inference_for(&self.journal, &self.turn_settings()),
             false,
-        )
+        ))
     }
 
     pub(super) fn agent_tools_for(
@@ -1243,14 +1337,17 @@ impl Supervisor {
         context: &ToolContext,
         inference: chat_models::ChatInference,
         wake_timers: bool,
-    ) -> Arc<dyn CoordinatedTools> {
-        Arc::new(ModelCoordination {
+    ) -> ModelCoordination {
+        ModelCoordination {
+            working: None,
+            review: None,
+            writable: false,
             wake_timers,
             inference,
             coordination: self.coordination.clone(),
             session,
             tool_context: context.clone(),
-        })
+        }
     }
 
     pub(crate) fn agent_signal(&self) -> Arc<Notify> {

@@ -733,6 +733,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
         id: CommandId::new(),
         session_id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,
@@ -827,6 +828,7 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,
@@ -1524,6 +1526,7 @@ async fn spawn_research_child(
         id: CommandId::new(),
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

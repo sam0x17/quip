@@ -97,6 +97,7 @@ async fn sub_agents_off_refuse_a_redirect_and_a_follow_up_but_send_an_update() {
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,
@@ -239,6 +240,7 @@ async fn user_spawn_refusals_say_why_nothing_started() {
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

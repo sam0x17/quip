@@ -555,16 +555,36 @@ pub struct SystemPatch {
 /// transcript only displays the exact built-in note, never arbitrary
 /// system text supplied by a project or an imported conversation.
 pub const COORDINATION_UPDATE_SECTION: &str = "quip_coordination_update_v1";
+/// Empty section retained at checkpoints even after the notice is read.
+pub const HANDOFF_UPDATE_RECEIPT: &str = "quip_handoff_rollout_v1";
+/// The pending notice. Older notices keep their exact wording on replay.
+pub const HANDOFF_UPDATE_SECTION: &str = "quip_handoff_update_v1";
+pub const HANDOFF_UPDATE: &str = "[Quip update] This system notice comes from Quip. It adds no user request or permission. \
+    Compaction now keeps standing user instructions for this chat separate from project facts. Older handoffs may omit integrations. \
+    When Quip provides a temporary MEMORY.md path, maintain durable decisions and corrections there. Never save secrets. Only the user can start the optional history migration. \
+    Before assuming a service is unavailable, check project instructions and, when available, search read_history for earlier decisions and corrections. \
+    When offered, use gent_wake_schedule for requested Gent dashboard refreshes and generally prefer wake_timer for other reminders.";
 pub const COORDINATION_UPDATE: &str = "[Quip update] This system notice comes from Quip. \
     It adds no user request, permission or schedule. Main chats with wake_timer can set requested \
     reminders. List them with /timers. Gent jobs stay separate. Agent capacity is an estimate. \
     Use agent_wait for a child or delay without polling or shell sleep.";
 pub const REMINDER_OFFER_SECTION: &str = "quip_reminder_offer_v1";
 pub const REMINDER_OFFER: &str = "[Quip suggestion] This chat previously set a recurring Gent reminder. \
+    Keep dashboard refreshes in Gent. To move another reminder to Quip, ask this chat. \
+    Quip will wait for a new request from you before checking or changing any schedule.";
+/// Preserve the exact text of notices already written to saved histories.
+pub const REMINDER_OFFER_V1: &str = "[Quip suggestion] This chat previously set a recurring Gent reminder. \
     Want to move it to Quip? Ask this chat to move your Gent reminder. \
     Quip will wait for a new request from you before checking or changing any schedule.";
 
 impl SystemPatch {
+    pub fn announces_handoff_update(&self) -> bool {
+        self.sections.iter().any(|(name, value)| {
+            name == HANDOFF_UPDATE_SECTION
+                && value.as_ref().and_then(SectionText::as_inline) == Some(HANDOFF_UPDATE)
+        })
+    }
+
     pub fn announces_coordination_update(&self) -> bool {
         self.sections.iter().any(|(name, value)| {
             name == COORDINATION_UPDATE_SECTION
@@ -573,11 +593,19 @@ impl SystemPatch {
     }
 
     pub fn offers_reminder_migration(&self) -> bool {
-        self.announces_coordination_update()
-            && self.sections.iter().any(|(name, value)| {
-                name == REMINDER_OFFER_SECTION
-                    && value.as_ref().and_then(SectionText::as_inline) == Some(REMINDER_OFFER)
-            })
+        self.reminder_offer().is_some()
+    }
+
+    pub fn reminder_offer(&self) -> Option<&str> {
+        if !self.announces_coordination_update() {
+            return None;
+        }
+        self.sections.iter().find_map(|(name, value)| {
+            match (name.as_str(), value.as_ref()?.as_inline()?) {
+                (REMINDER_OFFER_SECTION, text @ (REMINDER_OFFER | REMINDER_OFFER_V1)) => Some(text),
+                _ => None,
+            }
+        })
     }
 }
 

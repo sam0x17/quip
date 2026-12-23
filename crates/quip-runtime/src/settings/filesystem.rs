@@ -169,6 +169,37 @@ impl Directory {
         &self.path
     }
 
+    /// Pin one private child of a pinned directory. Reopening a joined path
+    /// would allow an intermediate symlink to redirect the next operation.
+    pub(crate) fn child(&self, name: &str, create: bool) -> SettingsResult<Option<Self>> {
+        check_name(name)?;
+        if name.contains('/') {
+            return Err(SettingsError::Invalid("invalid private directory name"));
+        }
+        self.check()?;
+        if create {
+            match rustix::fs::mkdirat(&self.file, name, DIRECTORY_MODE) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        }
+        let child = match rustix::fs::openat(
+            &self.file,
+            name,
+            READ_FLAGS | OFlags::DIRECTORY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Self::from_file(&self.path.join(name), File::from(fd))?,
+            Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        self.check()?;
+        if create {
+            self.file.sync_all()?;
+        }
+        Ok(Some(child))
+    }
+
     /// When a file in the directory was last created, removed or renamed.
     pub(crate) fn modified(&self) -> SettingsResult<SystemTime> {
         Ok(self.file.metadata()?.modified()?)

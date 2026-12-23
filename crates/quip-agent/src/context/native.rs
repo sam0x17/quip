@@ -237,6 +237,7 @@ impl ProjectionBuilder {
         // predate any pending notice in it. Only its new tail can read it.
         let mut checkpoint = None;
         let mut update_read = false;
+        let mut handoff_read = false;
         let current = |result: &mut NativeProjection| {
             SystemAccumulator::from(std::mem::take(&mut result.system))
         };
@@ -278,6 +279,7 @@ impl ProjectionBuilder {
                     // Editing a saved answer later does not renew the notice.
                     if message.role == Role::Assistant && checkpoint.is_none() && !importing {
                         update_read = true;
+                        handoff_read = true;
                     }
                     Some(Message {
                         role: message.role,
@@ -292,6 +294,9 @@ impl ProjectionBuilder {
                 NodePayload::SystemPatch(patch) => {
                     if patch.announces_coordination_update() {
                         update_read = false;
+                    }
+                    if patch.announces_handoff_update() {
+                        handoff_read = false;
                     }
                     system.get_or_insert_with(|| current(result)).apply(patch);
                     None
@@ -502,12 +507,20 @@ impl ProjectionBuilder {
         }
         // Retire the notice in the projection. A clearing record after a
         // final answer would hide it from the parent's reply capture.
+        if handoff_read {
+            result.system.sections.retain(|(name, value)| {
+                name != HANDOFF_UPDATE_SECTION || value.as_inline() != Some(HANDOFF_UPDATE)
+            });
+        }
         if update_read {
             result.system.sections.retain(|(name, value)| {
                 !matches!(
                     (name.as_str(), value.as_inline()),
                     (COORDINATION_UPDATE_SECTION, Some(COORDINATION_UPDATE))
-                        | (REMINDER_OFFER_SECTION, Some(REMINDER_OFFER))
+                        | (
+                            REMINDER_OFFER_SECTION,
+                            Some(REMINDER_OFFER | REMINDER_OFFER_V1)
+                        )
                 )
             });
         }

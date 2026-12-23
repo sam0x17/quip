@@ -19,23 +19,30 @@ use std::{
     sync::Arc,
 };
 
-/// Quip owns scheduled prompts. Identify the native integration by its
-/// capabilities, even under a custom server name. Old schedules belong to
-/// the originating chat. Leave it a way to inspect and retire those jobs.
-pub(super) fn omit_scheduling(raw: &HashMap<&str, &str>, tools: &mut Vec<ToolDefinition>) {
+/// Identify native Gent by its capabilities, even under a custom server
+/// name. Keep the server's schema and scheduling instructions intact.
+pub(super) fn configure_wakes(
+    raw: &HashMap<&str, &str>,
+    tools: &mut Vec<ToolDefinition>,
+    ephemeral: bool,
+) {
     if raw.values().any(|&name| name == "gent_file_paths")
         && raw.values().any(|&name| name == "gent_identity")
     {
-        tools.retain_mut(|tool| {
-            let note = match raw.get(tool.name.as_str()).copied() {
-                Some("gent_wake_schedule") => return false,
-                Some("gent_wake_schedules") => "List legacy Gent jobs only on request. A queued message does not prove delivery. Before a requested move, check wake_timer list, capacity and compatibility. If unclear or duplicated, ask first.",
-                Some("gent_wake_unschedule") => "Remove one named legacy Gent job on request. A queued wake may still arrive. When migrating, verify removal before scheduling one matching check with wake_timer.",
-                _ => return true,
-            };
-            tool.description = note.into();
-            true
-        });
+        // A private chat cannot receive a scheduled wake after it closes.
+        // A custom name must not bypass the ordinary Gent exclusion.
+        if ephemeral {
+            tools.retain(|tool| raw.get(tool.name.as_str()).copied() != Some("gent_wake_schedule"));
+        }
+        for tool in tools {
+            match raw.get(tool.name.as_str()).copied() {
+                Some("gent_wake_schedule") => tool.description.insert_str(0,
+                    "Use this for requested Gent dashboard refreshes in the publishing chat. Otherwise prefer Quip's wake_timer. Never schedule the same check with both.\n"),
+                Some("gent_wake_schedules") => tool.description = "List this chat's Gent jobs, including dashboard refreshes. A queued message does not prove delivery. Before a requested move, check wake_timer list, capacity and compatibility. If unclear or duplicated, ask first.".into(),
+                Some("gent_wake_unschedule") => tool.description = "Remove one named Gent job on request. A queued wake may still arrive. When migrating, verify removal before scheduling one matching check with wake_timer.".into(),
+                _ => {}
+            }
+        }
     }
 }
 

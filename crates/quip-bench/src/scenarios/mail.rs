@@ -163,6 +163,7 @@ fn setup(bench: &Bench) -> Result<Chats, Error> {
         id: CommandId::new(),
         session_id: root,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

@@ -847,7 +847,7 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
         .fixtures
         .push((&bench.fixture.manifest).into());
     let session = match profile {
-        Profile::Active(_) => bench.target,
+        Profile::Active(_) => current_chat(&bench)?,
         _ => new_chat(&bench)?,
     };
     let engines = match (&authority, &fake) {
@@ -1409,7 +1409,7 @@ fn count_context(
 ) -> Result<ContextCount, Error> {
     let refusal = Refusal::new(counting.proxy, COMPLETION_ROUTE);
     let since = Instant::now();
-    let run = start_turn(bench, bench.target)?;
+    let run = start_turn(bench, current_chat(bench)?)?;
     let deadline = deadline(counting.timeout);
     let state = loop {
         let refused = counting.proxy.records().iter().any(|record| {
@@ -1545,6 +1545,39 @@ fn lower_priority() -> Result<String, Error> {
     Ok(format!(
         "Live: ran at niceness {NICENESS} (from {current})."
     ))
+}
+
+/// Treat a synthetic history as a current installation. Otherwise the
+/// one-time upgrade notice is charged during sizing and warm-up, but
+/// disappears on turn one and looks like lost context. Apply the receipt
+/// to each disposable daemon copy, including those from existing caches.
+fn current_chat(bench: &Bench) -> Result<SessionId, Error> {
+    let session = bench.session(bench.target)?;
+    let branch = match bench.request(ClientAction::GetBranch {
+        branch_id: session.active_branch,
+    })? {
+        ServerResult::Branch(branch) => branch,
+        other => return Err(Error::Fixture(format!("GetBranch answered {other:?}"))),
+    };
+    let receipt = quip_types::SystemPatch {
+        sections: vec![(quip_types::HANDOFF_UPDATE_RECEIPT.into(), Some("".into()))],
+        ..Default::default()
+    };
+    let cmd = Command::AppendNode {
+        session_id: bench.target,
+        branch_id: branch.id,
+        expected_revision: branch.context_revision,
+        id: NodeId::new(),
+        payload: quip_types::NodePayload::SystemPatch(receipt),
+        lease: None,
+        consume_mail: None,
+    };
+    match bench.request(ClientAction::Execute(Box::new(CommandRequest::new(cmd))))? {
+        ServerResult::Command(r) if matches!(r.result, CommandResult::Node { .. }) => {
+            Ok(bench.target)
+        }
+        other => Err(Error::Fixture(format!("AppendNode answered {other:?}"))),
+    }
 }
 
 /// A new chat in the fixture's project directory, with the target chat's

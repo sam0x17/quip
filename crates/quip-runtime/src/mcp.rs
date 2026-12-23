@@ -1673,6 +1673,7 @@ impl AttemptJob {
         };
         let (definitions, tools) = chat_tools(
             McpServerScope::Global,
+            self.ephemeral,
             &self.endpoint,
             &session,
             definitions,
@@ -1740,6 +1741,7 @@ impl AttemptJob {
             Ok(Ok(definitions)) => {
                 let (definitions, tools) = chat_tools(
                     McpServerScope::Global,
+                    self.ephemeral,
                     &entry.endpoint,
                     &entry.session,
                     definitions,
@@ -2004,8 +2006,13 @@ impl TurnTools {
                     return Ok(Vec::new());
                 }
                 self.record(health, name, config, connected, Outcome::Connected);
-                let (definitions, tools) =
-                    chat_tools(scope, &entry.endpoint, &entry.session, definitions);
+                let (definitions, tools) = chat_tools(
+                    scope,
+                    self.ephemeral,
+                    &entry.endpoint,
+                    &entry.session,
+                    definitions,
+                );
                 slot.advertise(
                     self.lease,
                     &definitions,
@@ -2431,13 +2438,14 @@ fn admitted(
 /// including when the server announces a new tool list between turns.
 fn chat_tools(
     scope: McpServerScope,
+    ephemeral: bool,
     endpoint: &McpEndpoint,
     session: &McpSession,
     mut definitions: Vec<ToolDefinition>,
 ) -> (Vec<ToolDefinition>, Vec<McpToolView>) {
     let raw: HashMap<&str, &str> = session.offered_tools().collect();
     if scope == McpServerScope::Global && matches!(endpoint, McpEndpoint::Stdio { .. }) {
-        gent::omit_scheduling(&raw, &mut definitions);
+        gent::configure_wakes(&raw, &mut definitions, ephemeral);
     }
     let views = definitions
         .iter()

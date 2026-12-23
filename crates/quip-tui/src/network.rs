@@ -146,6 +146,11 @@ pub(crate) enum Action {
     /// Reads the attached chat's inventory again, as after a `/settings`
     /// save, without a status. It arrives as [`Update::Resources`].
     ReadResources(SessionId),
+    DecideMemoryMigration {
+        session_id: SessionId,
+        prompt: String,
+        run: bool,
+    },
     InspectTurnPreview {
         session_id: SessionId,
         lease: RunLease,
@@ -509,6 +514,10 @@ pub(crate) enum Update {
     Resources {
         session_id: SessionId,
         inventory: ResourceInventory,
+    },
+    MemoryMigration {
+        session_id: SessionId,
+        result: Result<Option<AgentId>, String>,
     },
     /// The daemon's answer to `/reload`, or why it could not be had.
     Reloaded {
@@ -2033,12 +2042,61 @@ impl Worker {
         }
     }
 
+    fn command_pending(&self) -> bool {
+        self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some()
+    }
+
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
         // The dispatcher includes every command's state machine. Keeping
         // it out of callers also bounds stack use on the minimum compiler.
         match action {
             Action::InspectSaved { .. } | Action::InspectTurnPreview { .. } => {
                 Box::pin(self.inspect(action)).await
+            }
+            Action::DecideMemoryMigration {
+                session_id,
+                prompt,
+                run,
+            } => {
+                Box::pin(self.decide_memory_migration(session_id, prompt, run)).await;
+                Ok(())
+            }
+            // An agent switch can nest a full chat bind. Keep the large
+            // dispatcher off that stack. Pending commands still take the
+            // usual refusal path below so the editor recovers its draft.
+            Action::AgentActivity {
+                session,
+                action,
+                draft,
+                ceiling,
+            } if !self.command_pending() => {
+                let source = session.id;
+                if self
+                    .attached
+                    .as_ref()
+                    .is_none_or(|attached| attached.id != source)
+                {
+                    self.error(
+                        TuiError::Message(
+                            "The chat changed before the agent command was submitted.".into(),
+                        ),
+                        Some(draft),
+                    )
+                    .await;
+                } else if let Err(error) =
+                    Box::pin(self.agent_activity(session, action, &draft, ceiling)).await
+                {
+                    // Once a bind is retrying or the destination is already
+                    // shown, use the normal attach error path. Restoring the
+                    // command would unlock or overwrite the wrong editor.
+                    if self.pending_attach.is_some()
+                        || self.attached.as_ref().is_none_or(|chat| chat.id != source)
+                    {
+                        return Err(error);
+                    }
+                    self.error(error, Some(draft)).await;
+                }
+                Ok(())
             }
             _ => Box::pin(self.dispatch(action)).await,
         }
@@ -2123,6 +2181,39 @@ impl Worker {
             return Ok(());
         }
         unreachable!("only inspection actions reach this reader")
+    }
+
+    // Only send the displayed prompt to its original chat. Like inspection,
+    // this decision has no command receipt and must never be replayed.
+    async fn decide_memory_migration(&mut self, session_id: SessionId, prompt: String, run: bool) {
+        let result = if self.command_pending()
+            || self.private_scope.is_some()
+            || self.anonymous.is_some()
+            || self
+                .attached
+                .as_ref()
+                .is_none_or(|s| s.id != session_id || s.parent_id.is_some())
+        {
+            Err("Wait for this saved chat to finish connecting.".into())
+        } else {
+            match self
+                .ask(ClientAction::DecideMemoryMigration {
+                    session_id,
+                    prompt,
+                    run,
+                })
+                .await
+            {
+                Ok(ServerResult::MemoryMigrationDecided { agent_id }) => Ok(agent_id),
+                Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
+                _ => Err(
+                    "Memory migration unconfirmed. Check /agents and /reload before retrying."
+                        .into(),
+                ),
+            }
+        };
+        self.emit(Update::MemoryMigration { session_id, result })
+            .await;
     }
 
     async fn dispatch(&mut self, action: Action) -> Result<(), TuiError> {
@@ -2401,7 +2492,7 @@ impl Worker {
             }
             return Ok(());
         }
-        if self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some() {
+        if self.command_pending() {
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
                 Action::Submit { text, .. } | Action::QueueInput { text, .. } => Some(text),
@@ -2625,6 +2716,8 @@ impl Worker {
             | Action::InspectTurnPreview { .. }
             | Action::InspectSaved { .. }
             | Action::InspectPrompt { .. }
+            | Action::AgentActivity { .. }
+            | Action::DecideMemoryMigration { .. }
             | Action::ReadResources(_)
             | Action::Reload(_)
             | Action::RefreshExtensionCommands(_) => {
@@ -2924,39 +3017,6 @@ impl Worker {
                 action,
                 draft,
             } => self.goal_action(session_id, action, draft).await?,
-            Action::AgentActivity {
-                session,
-                action,
-                draft,
-                ceiling,
-            } => {
-                let source = session.id;
-                if self
-                    .attached
-                    .as_ref()
-                    .is_none_or(|attached| attached.id != source)
-                {
-                    self.error(
-                        TuiError::Message(
-                            "The chat changed before the agent command was submitted.".into(),
-                        ),
-                        Some(draft),
-                    )
-                    .await;
-                } else if let Err(error) =
-                    Box::pin(self.agent_activity(session, action, &draft, ceiling)).await
-                {
-                    // Once a bind is retrying or the destination is already
-                    // shown, use the normal attach error path. Restoring the
-                    // command would unlock or overwrite the wrong editor.
-                    if self.pending_attach.is_some()
-                        || self.attached.as_ref().is_none_or(|chat| chat.id != source)
-                    {
-                        return Err(error);
-                    }
-                    self.error(error, Some(draft)).await;
-                }
-            }
             Action::SteerTurn(request) => {
                 // The input already has a durable receipt. Never re-submit it
                 // or clear the draft on account of this best-effort signal.

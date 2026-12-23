@@ -15,7 +15,8 @@ use quip_types::{
 /// Room kept for the notes that report what was left out: at most four
 /// pathless warnings under 100 bytes each, and the keys of the lists they
 /// bring back.
-const NOTE_BYTES: usize = 1024;
+// The connection can also attach the migration offer after discovery.
+const NOTE_BYTES: usize = 1024 + 2048;
 /// The longest diagnostic message once messages are cut.
 const CUT_MESSAGE_BYTES: usize = 256;
 
@@ -318,6 +319,7 @@ mod tests {
             escaped(4096)
         );
         let mut inventory = ResourceInventory {
+            memory_migration: None,
             instructions: vec![escaped(4096); 4],
             templates: vec![
                 PromptTemplateInfo {

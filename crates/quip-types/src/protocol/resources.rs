@@ -109,6 +109,10 @@ pub const MAX_RESOURCE_INVENTORY_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceInventory {
+    /// Exact instructions for an optional upgrade. Only offered by a daemon
+    /// that accepts DecideMemoryMigration, and only on the relevant chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_migration: Option<String>,
     pub instructions: Vec<String>,
     pub templates: Vec<PromptTemplateInfo>,
     /// Context and prompt warnings as `<path>: <message>`. Still filled for

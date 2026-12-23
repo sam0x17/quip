@@ -191,9 +191,11 @@ Monitors last up to 30 minutes or 120 events. Closing the terminal leaves them r
 
 Open `/timers` to see the next wake and cancel a schedule, or use `/timers cancel NAME`. A check that has already started continues. For a short wait that should end when a message or job result arrives, agents can still use `agent_wait`. **Esc** or `/pause` cancels that wait. **Ctrl+D** leaves it running.
 
-A scheduled check can run while the chat waits for a child or an answer. The original wait keeps its deadline. Old Gent reminders remain separate. To move one, ask the chat that created it to verify and remove the Gent job before setting the Quip timer. A reminder already queued in Gent may still arrive.
+A scheduled check can run while the chat waits for a child or an answer. The original wait keeps its deadline.
 
-An older chat may show **[Quip update]** in the timeline on its next step. If the chat previously scheduled a recurring Gent reminder, you may also see a one-time offer to move it. Quip uses saved tool results for the offer, so it can’t confirm that the reminder is still active. These notices go to the model as system guidance. They don’t wake the chat, grant permissions or change schedules.
+For a Gent dashboard, ask the publishing chat to schedule refreshes with `gent_wake_schedule`. Publishing alone sets no schedule. For other reminders and recurring checks, Quip prefers its own timers. Gent jobs stay separate from `/timers`. To move one, ask the chat that created it to verify and remove the Gent job before setting the Quip timer. A reminder already queued in Gent may still arrive.
+
+An older chat may show **[Quip update]** in the timeline on its next step. If the chat previously scheduled a recurring Gent reminder, you may also see a one-time suggestion to keep dashboard refreshes in Gent and move other reminders to Quip on request. Quip uses saved tool results for the suggestion, so it can’t confirm that the reminder is still active. These notices go to the model as system guidance. They don’t wake the chat, grant permissions or change schedules.
 
 Quip’s `bash` tool uses the chat’s saved `$SHELL`, defaulting to `/bin/sh`. In zsh, an unmatched glob can stop a command. Pass quoted patterns to `find`, as in `find . -name '*.yml'`. Keep commands in the foreground inside that shell and use the tool’s `background=true` for long jobs. When the shell exits Quip stops remaining members of its process group and briefly drains buffered output. Give the program inside a terminal recording its own deadline. A descendant that starts a separate session can survive.
 
@@ -285,11 +287,27 @@ With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also 
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
-When there’s room, Quip keeps earlier user messages in your own words alongside the summary. A long tool result can fill the recent history without pushing out a short correction. These quotes carry over across compactions. Very large pastes, attachments and imported history can still require a summary.
+Quip asks the summarizer to keep established project decisions under **Project facts**, including what each integration handles and where to verify it. When space permits, Quip carries these short entries forward if a later summary skips them. A correction replaces the entry for that use, and a retirement removes it. The summary can still be wrong. Quip keeps selected earlier user messages in order and can search the saved conversation with `read_history` for earlier results and corrections.
+
+You can ask the chat to remember a standing rule, such as “Always include the test command in reports.” The handoff keeps **Standing user instructions** separate from project facts. Give corrections or ask the chat to drop a rule in ordinary language. For a new rule, a correction or a withdrawal, Quip checks for a matching line in your messages. A rule stays in this chat and grants no extra permissions. The original messages remain in its history.
+
+The prompt asks for a concise handoff without a word or token target. For large merges, the model can use spare space up to its usual reply limit. Quip retries incomplete summaries before it replaces a checkpoint.
+
+Existing saved chats get a one-time **Quip update** on their next ordinary step. It explains the new handoff and scheduling guidance. Opening a chat does not start a turn or change its timers.
 
 Quip adds the current date, local time and numeric time zone offset to each chat and summary request. It uses the clock on the machine running the chat, including when you use `quip connect`. On macOS, Quip uses your explicit 12-hour or 24-hour preference when set, then the regional format. On Linux, it uses the daemon’s time locale. If the clock format is unavailable it uses 24-hour time. It keeps the original messages intact. When space permits, a checkpoint records its observation time. With full permissions and the read and shell tools enabled, it can also include recent tool results from this chat and a local Git snapshot. Quip checks the working directory or a project beneath it identified by recent successful work. It skips home itself. The snapshot includes short status, up to three dated commits and divergence from the locally cached upstream when available. It does not fetch. It omits submodule changes and can differ from your usual Git status because it skips custom filters and global configuration. Checkout changes alone cannot identify who made them.
 
 In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system prompt and the skills advertised to the model. Quip labels the latest request on this branch or a reconstruction from saved state. Token counts depend on the available tokenizer. If the chat has no prompt yet, send a message and refresh.
+
+### Chat memory
+
+Ask Quip to remember a project decision, why it was made, or where to verify it. For example, “Remember which service handles historical reads and when to use the local node.” Ask it to correct or forget a note when circumstances change.
+
+Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon's state directory. Branches in a chat share the notes. A new chat in the same directory starts independently. A parent can give a child a one-time copy with `inherit_memory: true` on `agent_spawn` or `--inherit-memory` on the CLI. Later edits stay separate. Private chats have no saved memory.
+
+Quip supplies the current temporary path and a preview of the notes to the model when permissions and context space allow. The agent can use ordinary file tools to search and edit Markdown there. Put the most useful facts first. The daemon watches the working copy during the turn and saves validated changes atomically outside the checkout. If another writer changed the saved copy, Quip refuses to overwrite it. Keep secrets out of memory. As with other tool use, explicit reads and edits can remain in saved history even after a note is removed.
+
+Older chats offer a one-time review. Press **F9** or click the offer to see the exact assignment. **Later** dismisses the preview. **Skip** declines the migration for this chat. **Run** starts a dedicated child that can review the visible history of the approved branch across compactions and update this chat's memory as it goes. The review uses the chat's model and can take several turns on long histories. Opening the chat starts no review.
 
 ### Connecting over SSH
 

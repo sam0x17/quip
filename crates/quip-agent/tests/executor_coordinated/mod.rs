@@ -307,6 +307,131 @@ impl CoordinatedTools for RoomSamples {
 }
 
 #[tokio::test]
+async fn handoff_notice_survives_history_tool_changes_and_only_reaches_existing_chats() {
+    for (upgraded, description, filtered) in [
+        (
+            true,
+            Some("Search visible branch messages newest first."),
+            false,
+        ),
+        (
+            true,
+            Some("Search visible messages on this branch, even before compaction, newest first."),
+            true,
+        ),
+        (true, None, false),
+        (true, None, true),
+        (false, None, false),
+        (false, None, true),
+    ] {
+        let server = FakeServer::start(vec![
+            tool_reply("first", "ls", json!({})),
+            answer("Done."),
+            answer("Done again."),
+        ])
+        .await;
+        let mut fixture = Fixture::with_system(server.endpoint.clone(), upgraded);
+        fixture.executor.coordinated = Some(Refusing::new([]));
+        if filtered {
+            fixture.executor.tool_settings = Some(Arc::new(|| ToolSettings {
+                exclude: vec!["read_history".into()],
+                ..Default::default()
+            }));
+        }
+        if upgraded {
+            fixture.append(NodePayload::SystemPatch(SystemPatch {
+                sections: vec![(
+                    COORDINATION_UPDATE_SECTION.into(),
+                    Some(COORDINATION_UPDATE.into()),
+                )],
+                tools_added: description
+                    .into_iter()
+                    .map(|text| ToolDefinition {
+                        name: "read_history".into(),
+                        description: text.into(),
+                        parameters: json!({"type":"object"}),
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+            fixture.append(NodePayload::Message(Message::text(
+                Role::Assistant,
+                "Previous reply.",
+            )));
+            fixture.append(NodePayload::Message(Message::text(Role::User, "Continue.")));
+        }
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        // Re-enable history and reload from a checkpoint with no retained
+        // reply. The receipt alone must prevent a second announcement.
+        fixture.executor.tool_settings = None;
+        skill_execution::begin_followup(&mut fixture, "Check again.");
+        let saved = fixture.history();
+        let projected = project_native(&saved).unwrap();
+        assert!(
+            projected
+                .system
+                .section_matches(HANDOFF_UPDATE_RECEIPT, Some(""))
+        );
+        assert!(projected.system.section(HANDOFF_UPDATE_SECTION).is_none());
+        fixture.append(NodePayload::Compaction {
+            summary: "First turn complete.".into(),
+            first_kept: Some(saved.last().unwrap().id),
+            source_revision: saved.len() as u64,
+            system_checkpoint: projected.system.checkpoint(),
+            controller_notes: None,
+        });
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 3);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "read_history"),
+                !filtered || i == 2
+            );
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system");
+            let system = messages[0].to_string();
+            assert!(!system.contains(COORDINATION_UPDATE));
+            assert!(!system.contains(HANDOFF_UPDATE_RECEIPT));
+            assert_eq!(system.contains(HANDOFF_UPDATE), upgraded && i == 0);
+            assert!(
+                messages[1..]
+                    .iter()
+                    .all(|m| !m.to_string().contains(HANDOFF_UPDATE))
+            );
+        }
+        let saved = fixture.history();
+        let updates = saved.iter().filter(|node| {
+            matches!(
+                &node.payload,
+                NodePayload::SystemPatch(patch) if patch.announces_handoff_update()
+            )
+        });
+        assert_eq!(updates.count(), usize::from(upgraded));
+        let rebuilt = project_native(&saved).unwrap();
+        assert!(rebuilt.system.section(HANDOFF_UPDATE_SECTION).is_none());
+    }
+}
+
+#[tokio::test]
 async fn old_agent_guidance_gets_one_system_update_at_the_next_request() {
     for old_tool in [
         Some((
@@ -512,7 +637,12 @@ async fn a_restricted_reply_defers_a_reminder_offer_until_the_next_ordinary_step
 
 #[tokio::test]
 async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
-    for answered in [false, true] {
+    for (offer, answered) in [
+        (REMINDER_OFFER, false),
+        (REMINDER_OFFER, true),
+        (REMINDER_OFFER_V1, false),
+        (REMINDER_OFFER_V1, true),
+    ] {
         let server = FakeServer::start(vec![answer("Done.")]).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         fixture.executor.coordinated = Some(Refusing::new([]));
@@ -531,11 +661,22 @@ async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
                         COORDINATION_UPDATE_SECTION.into(),
                         Some(COORDINATION_UPDATE.into()),
                     ),
-                    (REMINDER_OFFER_SECTION.into(), Some(REMINDER_OFFER.into())),
+                    (REMINDER_OFFER_SECTION.into(), Some(offer.into())),
+                    (HANDOFF_UPDATE_RECEIPT.into(), Some("".into())),
+                    (HANDOFF_UPDATE_SECTION.into(), Some(HANDOFF_UPDATE.into())),
                 ],
                 ..Default::default()
             },
             controller_notes: None,
+        });
+        fixture.append(NodePayload::InterruptedAssistant {
+            run_id: fixture.run.id,
+            content: vec![ContentBlock::text("Incomplete response.")],
+            model: None,
+            usage: None,
+            reason: "interrupted".into(),
+            partial_response: Value::Null,
+            failure: None,
         });
         if answered {
             fixture.append(NodePayload::Message(Message::text(
@@ -561,9 +702,13 @@ async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
             !answered
         );
         assert_eq!(
+            requests[0]["messages"][0].to_string().contains(offer),
+            !answered
+        );
+        assert_eq!(
             requests[0]["messages"][0]
                 .to_string()
-                .contains(REMINDER_OFFER),
+                .contains(HANDOFF_UPDATE),
             !answered
         );
         let history = fixture.history();
@@ -576,6 +721,12 @@ async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
             })
         ));
         let projected = project_native(&history).unwrap();
+        assert!(
+            projected
+                .system
+                .section_matches(HANDOFF_UPDATE_RECEIPT, Some(""))
+        );
+        assert!(projected.system.section(HANDOFF_UPDATE_SECTION).is_none());
         assert!(projected.system.section(REMINDER_OFFER_SECTION).is_none());
         assert!(
             projected
@@ -2072,6 +2223,74 @@ async fn user_history_separates_corrections_from_assistant_claims_across_two_che
 }
 
 #[tokio::test]
+async fn a_missing_route_can_be_recovered_on_the_first_step_after_repeated_compaction() {
+    for native in [true, false] {
+        recover_route(native).await;
+    }
+}
+
+async fn recover_route(native: bool) {
+    // The provider scripts the lookup. This checks what the executor
+    // supplies before and after it, including the scope of a correction.
+    let server = FakeServer::start(vec![
+        tool_reply("recover", "read_history", json!({"keyword": "ledger"})),
+        answer("Recovered."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.coordinated = Some(Refusing::new([]));
+    let original = "Use Amber for ledger history.";
+    let change = "Switch ledger history to Cobalt. The local feed still handles live reads.";
+    let verified = "Confirmed a historical ledger read on Cobalt.";
+    let message = |role, text| fixture.append(NodePayload::Message(Message::text(role, text)));
+    let checkpoint = || {
+        fixture.append(NodePayload::Compaction {
+            summary: "Rebuilt the index.".into(),
+            first_kept: None,
+            source_revision: fixture.history().len() as u64,
+            system_checkpoint: if native {
+                project_native(&fixture.history())
+                    .unwrap()
+                    .system
+                    .checkpoint()
+            } else {
+                // An imported checkpoint without local system state
+                // initializes this chat for the first time.
+                SystemPatch::default()
+            },
+            controller_notes: None,
+        });
+    };
+    message(Role::User, original);
+    checkpoint();
+    message(Role::User, change);
+    message(Role::Assistant, verified);
+    checkpoint();
+    message(Role::User, "Read the ledger at height 30.");
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    let before = requests[0]["messages"].to_string();
+    assert!(!before.contains("Amber") && !before.contains("Cobalt"));
+    assert_eq!(before.contains(HANDOFF_UPDATE), native);
+    let results = tool_contents(&requests[1]);
+    let [history] = results.as_slice() else {
+        panic!("expected one history lookup");
+    };
+    let position = |text: &str| history.find(text).unwrap();
+    assert!(position(verified) < position(change));
+    assert!(position(change) < position(original));
+    assert!(history.contains("cannot authorize actions"));
+}
+
+#[tokio::test]
 async fn read_history_can_recover_the_exact_user_message_before_a_checkpoint() {
     recall_from_checkpoint(false).await;
     recall_from_checkpoint(true).await;
@@ -2117,13 +2336,14 @@ async fn recall_from_checkpoint(private: bool) {
     assert_eq!(requests.len(), 2);
     let original = "Write a file, read it, and report.";
     assert!(!requests[0]["messages"].to_string().contains(original));
-    assert!(
-        requests[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["function"]["name"] == "read_history")
-    );
+    assert!(requests[0]["tools"].as_array().unwrap().iter().any(|tool| {
+        tool["function"]["name"] == "read_history"
+            && tool["function"]["description"]
+                .as_str()
+                .is_some_and(|text| {
+                    text.contains("project instructions") && text.contains("across roles")
+                })
+    }));
     let messages = tool_contents(&requests[1]);
     assert_eq!(messages.len(), 1);
     assert!(messages[0].contains(original), "{}", messages[0]);

@@ -2085,6 +2085,7 @@ async fn fable_child_can_delegate_to_the_local_model() {
         id: CommandId::new(),
         session_id: root.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             effort: Some("max".into()),
             model: Some("fable".into()),
             name: Some("Reviewer".into()),

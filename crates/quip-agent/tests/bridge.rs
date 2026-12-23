@@ -1097,11 +1097,16 @@ async fn real_summary_transport_splits_after_two_truncated_replies() {
         quip_test_support::http::check_request_clock(request);
     }
     let (first, rest) = source.split_at(source.len() / 2);
+    let size = |text| quip_agent::compaction::estimate_text(text).tokens;
     let expected = [
-        (4096, "", source.as_str()),
-        (8192, "", source.as_str()),
-        (8192, "", first),
-        (4096, "first half complete", rest),
+        (size(&source), "", source.as_str()),
+        (size(&source), "", source.as_str()),
+        (policy.summary_retry_output_tokens, "", first),
+        (
+            size("first half complete") + size(rest),
+            "first half complete",
+            rest,
+        ),
     ];
     for (request, (limit, previous, segment)) in requests.iter().zip(expected) {
         assert_eq!(request["reasoning_effort"], "off");
@@ -1127,7 +1132,8 @@ async fn real_summary_transport_splits_after_two_truncated_replies() {
     let system = |i: usize| requests[i]["messages"][0]["content"].as_str().unwrap();
     assert!(system(1).len() < system(0).len());
     assert!(system(1).contains("Merge the previous handoff"));
-    assert!(system(1).contains("under 2048 words"));
+    assert!(!system(1).contains("words"));
+    assert!(system(1).contains("Drop repetition"));
     assert_eq!(system(1), system(2));
     assert_eq!(system(0), system(3));
 }

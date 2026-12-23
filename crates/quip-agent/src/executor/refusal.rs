@@ -255,6 +255,11 @@ impl Executor {
         use AgentCapability::*;
         Some(match name {
             "read" | "grep" | "find" | "ls" | "load_skill" => &[FileRead],
+            // Only the pinned working file passes the migration checks below.
+            "read_history" | "write" | "edit" if self.memory_migration() => &[FileRead],
+            "agent_spawn" if arguments.is_some_and(|args| args["inherit_memory"] == true) => {
+                &[Spawn, FileRead]
+            }
             "write" | "edit" => &[FileWrite],
             "bash" | "git_integrate" | "git_worktree" => &[Shell, FileWrite],
             "agent_spawn" | "agent_follow_up" => &[Spawn],
@@ -284,6 +289,24 @@ impl Executor {
         arguments: &Value,
         filter: &ToolFilter,
     ) -> Dispatch {
+        if self.expired_notes_path(name, arguments) {
+            return Dispatch::Refuse(not_started(
+                "That temporary MEMORY.md belongs to another turn. Read the current Quip chat memory file before editing. If no path is available, report the unsaved change.".into(),
+                Value::Null,
+            ));
+        }
+        if self.memory_migration() && !self.permits_review_call(name, arguments) {
+            return Dispatch::Refuse(not_started(
+                "Review only the approved history and the exact MEMORY.md working path, then send your parent a final result.".into(),
+                Value::Null,
+            ));
+        }
+        if name == "agent_spawn" && arguments["inherit_memory"] == true && !self.supports_memory() {
+            return Dispatch::Refuse(not_started(
+                "Memory inheritance is unavailable for this turn.".into(),
+                Value::Null,
+            ));
+        }
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {
             return tool_selection_refusal(name, filter).map_or(Dispatch::Run, Dispatch::Refuse);
@@ -317,6 +340,17 @@ impl Executor {
                 return Dispatch::Refuse(refused);
             }
             let Some(limit) = limit else { continue };
+            if cause == Cause::Settings
+                && self.memory_migration()
+                && name != "agent_send"
+                && limit != AgentPermissions::FULL
+            {
+                return Dispatch::Refuse(permission_refusal_with(
+                    "Reviewing another chat's history or notes requires full permissions in Quip settings.",
+                    AgentCapability::FullAccess,
+                    &cause,
+                ));
+            }
             let excluded: Vec<_> = needs
                 .iter()
                 .copied()

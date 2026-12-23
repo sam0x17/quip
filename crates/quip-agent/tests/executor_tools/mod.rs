@@ -2,6 +2,8 @@
 //! the `[tools]` settings, decides which tools each request declares and
 //! which calls may start. A change applies at the next check: the next pass
 //! of the loop, the check before each model request and each dispatch.
+mod memory;
+
 use super::skill_execution::{begin_followup, install_skill};
 use super::*;
 use quip_agent::executor::{

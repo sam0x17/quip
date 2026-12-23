@@ -676,6 +676,13 @@ pub enum ClientAction {
     GetSessionResources {
         session_id: SessionId,
     },
+    /// Echo the exact reviewed task so an older preview cannot approve a
+    /// different migration after a reconnect or upgrade.
+    DecideMemoryMigration {
+        session_id: SessionId,
+        prompt: String,
+        run: bool,
+    },
     ExpandPromptTemplate {
         session_id: SessionId,
         #[serde(with = "prompt_text")]
@@ -1174,6 +1181,9 @@ pub enum ServerResult {
     SteeringRequested(bool),
     SessionTransfer(Box<SessionTransferResult>),
     SessionResources(ResourceInventory),
+    MemoryMigrationDecided {
+        agent_id: Option<AgentId>,
+    },
     PromptInspection(PromptInspection),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),

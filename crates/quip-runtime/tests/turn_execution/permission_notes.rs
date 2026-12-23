@@ -258,6 +258,7 @@ async fn a_childs_final_answer_written_during_a_widening_is_its_result() {
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

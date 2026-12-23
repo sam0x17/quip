@@ -313,11 +313,18 @@ impl Executor {
                     owner
                         .external_tool_call(&name, &arguments, &context, &worker_cancellation)
                         .await
+                } else if owner.memory_migration() && !owner.safe_review_file() {
+                    Err(ToolError::Refused("The approved memory file is unavailable or unsafe. Stop and report the problem.".into()))
                 } else {
-                    owner
+                    let edits_notes = matches!(name.as_str(), "write" | "edit")
+                        && owner.review_path().is_some_and(|path| {
+                            super::memory::native_path(&arguments) == Some(path)
+                        });
+                    let result = owner
                         .tools
                         .execute(&name, arguments, &context, worker_cancellation)
-                        .await
+                        .await;
+                    owner.sync_after_native_tool(&name, edits_notes, result)
                 };
                 execute_span.end(result.is_ok());
                 let settle_span = perf::span(perf::Kind::ToolSettle);
@@ -641,6 +648,7 @@ fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json:
         "timed_out",
         "setup_timed_out",
         "output_limit",
+        "memory_sync_failed",
     ] {
         if let Some(value) = structured
             .get(key)

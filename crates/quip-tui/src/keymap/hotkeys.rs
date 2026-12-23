@@ -141,6 +141,7 @@ impl Keymap {
         for action in [
             AppAgentsFocus,
             AppImagesView,
+            AppMemoryMigration,
             AppEditQueued,
             AppSessionNew,
             AppSessionTree,

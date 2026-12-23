@@ -36,15 +36,24 @@ pub(super) struct Prefix {
 pub(super) struct Pending {
     pub(super) limit: usize,
     pub(super) shorten: bool,
+    pub(super) allow_growth: bool,
     pub(super) attempts: usize,
     digest: [u8; 32],
 }
 
 impl Prefix {
-    pub(super) fn refused(&mut self, limit: usize, shorten: bool, attempts: usize, chunk: &str) {
+    pub(super) fn refused(
+        &mut self,
+        limit: usize,
+        shorten: bool,
+        allow_growth: bool,
+        attempts: usize,
+        chunk: &str,
+    ) {
         self.pending = Some(Pending {
             limit,
             shorten,
+            allow_growth,
             attempts,
             digest: Sha256::digest(chunk.as_bytes()).into(),
         });
@@ -65,6 +74,10 @@ fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash_chunk(&mut hash, &options.system_prompt);
     hash_chunk(&mut hash, options.previous);
+    hash_chunk(&mut hash, options.initial);
+    for turn in &options.user_turns {
+        hash_chunk(&mut hash, turn);
+    }
     hash.update(options.maximum_tokens.to_le_bytes());
     if let Some(focus) = options.focus {
         hash_chunk(&mut hash, focus);

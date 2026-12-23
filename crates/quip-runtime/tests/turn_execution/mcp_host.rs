@@ -326,11 +326,75 @@ async fn configured_instructions_reach_the_model_and_leave_with_their_server() {
     daemon.stop().await;
 }
 
-const LEGACY_WAKE_TOOLS: [&str; 3] = [
+const GENT_WAKE_TOOLS: [&str; 3] = [
     "gent_wake_schedule",
     "gent_wake_schedules",
     "gent_wake_unschedule",
 ];
+
+#[tokio::test]
+async fn private_chat_cannot_schedule_gent_wakes_through_a_server_alias() {
+    let fixture = Fixture::new();
+    let calls = fixture.cwd.join("relay.calls");
+    let (executable, args) = StdioScript::new("relay")
+        .tool("gent_identity", json!({"type":"object"}))
+        .tool("gent_file_paths", json!({"type":"object"}))
+        .tool("gent_wake_schedule", json!({"type":"object"}))
+        .tool("probe", json!({"type":"object"}))
+        .ledger(&calls)
+        .command();
+    let settings = McpServerSettings::Stdio {
+        enabled: true,
+        executable,
+        args,
+        cwd: fixture.cwd.clone(),
+        inherit_environment: None,
+        connection_scope: McpConnectionScope::Chat,
+    };
+    configure(&fixture, vec![("relay", settings)]);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let CommandResult::Session(session) =
+        command(ask(&mut client, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected the ephemeral chat");
+    };
+    view(&mut client, session.id, CONNECT).await;
+    let shown = settled(&mut client, session.id).await;
+    let panel = &row(&shown, "relay").tools;
+    assert!(panel.iter().any(|tool| tool.name == "probe"));
+    assert!(!panel.iter().any(|tool| tool.name == "gent_wake_schedule"));
+
+    let run = super::settings::turn(&mut client, &session, "Check the relay.").await;
+    let (mut call, first) = request(&listener).await;
+    let tools = offered(&first);
+    let schedule = "mcp__relay__gent_wake_schedule";
+    assert!(tools.iter().any(|name| name == "mcp__relay__probe"));
+    assert!(!tools.iter().any(|name| name == schedule));
+
+    // A model that guesses the hidden tool still cannot dispatch it.
+    reply(
+        &mut call,
+        &tool(
+            "guessed",
+            schedule,
+            json!({"name":"monitor","prompt":"Check."}),
+        ),
+    )
+    .await;
+    let (mut call, refused) = request(&listener).await;
+    assert!(super::child_permissions::last_result(&refused).contains("Tool reported an error"));
+    assert!(!calls.exists());
+    reply(&mut call, &tool("probe", "mcp__relay__probe", json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(fs::read_to_string(calls).unwrap(), "probe\n");
+    reply(&mut call, &super::settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
 
 async fn save_legacy_reminder(listener: &TcpListener, client: &mut Client, session: &Session) {
     use super::chat_models::{compact, finish_turn_with};
@@ -340,8 +404,19 @@ async fn save_legacy_reminder(listener: &TcpListener, client: &mut Client, sessi
     let (mut call, before) = request(listener).await;
     // Scheduling names alone do not identify a native connection.
     let tools = offered(&before);
-    for name in LEGACY_WAKE_TOOLS {
+    for name in GENT_WAKE_TOOLS {
         assert!(tools.contains(&format!("mcp__relay__{name}")));
+    }
+    // Check every tool on this server. The local wake_timer also gives
+    // conditional routing advice, independent of the server's identity.
+    for tool in before["tools"].as_array().unwrap() {
+        if tool["function"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("mcp__relay__")
+        {
+            assert!(!tool.to_string().contains("Gent dashboard refreshes"));
+        }
     }
     reply(
         &mut call,
@@ -367,8 +442,7 @@ async fn save_legacy_reminder(listener: &TcpListener, client: &mut Client, sessi
         .await
         .unwrap();
 
-    // Restore the pre-upgrade definitions. Today's native host would
-    // suppress scheduling as soon as it advertised both Gent markers.
+    // Restore the older tool catalog where native Gent scheduling was hidden.
     let branch_id = session.active_branch;
     let ServerResult::Branch(branch) = ask(client, ClientAction::GetBranch { branch_id }).await
     else {
@@ -388,6 +462,7 @@ async fn save_legacy_reminder(listener: &TcpListener, client: &mut Client, sessi
                 expected_revision: branch.context_revision,
                 id: NodeId::new(),
                 payload: NodePayload::SystemPatch(SystemPatch {
+                    tools_removed: vec!["mcp__relay__gent_wake_schedule".into()],
                     tools_added: vec![
                         definition(
                             "agent_wait",
@@ -406,14 +481,14 @@ async fn save_legacy_reminder(listener: &TcpListener, client: &mut Client, sessi
 }
 
 #[tokio::test]
-async fn native_gent_supersedes_an_old_schedule_catalog_on_resume() {
+async fn native_gent_offers_dashboard_wakes_alongside_quip_timers_on_resume() {
     Box::pin(gent_reminder_across_restart()).await;
 }
 
 async fn gent_reminder_across_restart() {
     let fixture = Fixture::new();
     let mut server = StdioScript::new("relay").tool("gent_identity", json!({"type":"object"}));
-    for name in LEGACY_WAKE_TOOLS {
+    for name in GENT_WAKE_TOOLS {
         server = server.tool(name, json!({"type":"object"}));
     }
     let server = server.on_call(
@@ -457,6 +532,7 @@ async fn gent_reminder_across_restart() {
             .collect::<Vec<_>>(),
         [
             "gent_identity",
+            "gent_wake_schedule",
             "gent_wake_schedules",
             "gent_wake_unschedule",
             "gent_file_paths",
@@ -464,6 +540,9 @@ async fn gent_reminder_across_restart() {
             "gent_reply"
         ]
     );
+    let wake_hint = &row(&shown, "relay").tools[1].description;
+    assert!(wake_hint.contains("Gent dashboard refreshes"));
+    assert!(wake_hint.contains("prefer Quip's wake_timer"));
     // Connecting and viewing the server cannot start a turn or add a notice.
     assert_eq!(history(&mut client, session.active_branch).await, saved);
     assert!(matches!(
@@ -496,7 +575,25 @@ async fn gent_reminder_across_restart() {
     }
     assert!(!calls.exists());
     let tools = offered(&resumed);
-    assert!(!tools.contains(&"mcp__relay__gent_wake_schedule".to_owned()));
+    let wake = resumed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "mcp__relay__gent_wake_schedule")
+        .unwrap();
+    let description = wake["function"]["description"].as_str().unwrap();
+    assert!(description.starts_with(wake_hint.as_str()));
+    assert!(description.contains("Fixture tool"));
+    let timer = resumed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "wake_timer")
+        .unwrap();
+    assert!(timer["function"]["description"].as_str().unwrap().contains(
+        "For Gent dashboard refreshes prefer the publishing chat's Gent scheduler when available"
+    ));
+    assert!(system(&resumed).contains("Keep dashboard refreshes in Gent."));
     assert!(
         resumed
             .to_string()
@@ -504,6 +601,7 @@ async fn gent_reminder_across_restart() {
     );
     for name in [
         "wake_timer",
+        "mcp__relay__gent_wake_schedule",
         "mcp__relay__gent_wake_schedules",
         "mcp__relay__gent_wake_unschedule",
         "mcp__relay__gent_reply",
@@ -511,16 +609,56 @@ async fn gent_reminder_across_restart() {
     ] {
         assert!(tools.iter().any(|tool| tool == name));
     }
-    // A stale call cannot create a second schedule through the old path.
-    reply(
-        &mut call,
-        &tool("stale", "mcp__relay__gent_wake_schedule", json!({})),
+    reply(&mut call, &super::settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(!calls.exists());
+
+    Box::pin(gent_dashboard_refresh(
+        &listener,
+        &mut client,
+        &session,
+        &calls,
+    ))
+    .await;
+    daemon.stop().await;
+}
+
+async fn gent_dashboard_refresh(
+    listener: &TcpListener,
+    client: &mut Client,
+    session: &Session,
+    calls: &Path,
+) {
+    // An explicit dashboard request reaches the native server once and
+    // leaves Quip's own timer list empty.
+    let run = super::settings::turn(
+        client,
+        session,
+        "Refresh my Gent dashboard every 30 minutes.",
     )
     .await;
-    let (mut call, next) = request(&listener).await;
+    let (mut call, _) = request(listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "refresh",
+            "mcp__relay__gent_wake_schedule",
+            json!({
+                "name":"dashboard-refresh",
+                "prompt":"Recheck the sources and update this Gent dashboard.",
+                "schedule":{"kind":"interval","seconds":1800}
+            }),
+        ),
+    )
+    .await;
+    let (mut call, next) = request(listener).await;
+    assert!(super::child_permissions::last_result(&next).contains("interval accepted"));
     assert!(!system(&next).contains(REMINDER_OFFER));
     let ServerResult::MailboxSummary(summary) = ask(
-        &mut client,
+        client,
         ClientAction::GetMailboxSummary {
             session_id: session.id,
         },
@@ -530,23 +668,22 @@ async fn gent_reminder_across_restart() {
         panic!("expected mailbox summary")
     };
     assert!(summary.wake_timers.is_empty());
-    assert!(!calls.exists());
+    assert_eq!(fs::read_to_string(calls).unwrap(), "gent_wake_schedule\n");
     reply(&mut call, &super::settings::stop()).await;
     assert_eq!(
-        finished_run(&mut client, run.id).await.state,
+        finished_run(client, run.id).await.state,
         RunState::Completed
     );
     // The same chat retains access to its old job after a restart.
-    let run =
-        super::settings::turn(&mut client, &session, "List and remove my Gent monitor.").await;
-    let (mut call, requested) = request(&listener).await;
+    let run = super::settings::turn(client, session, "List and remove my Gent monitor.").await;
+    let (mut call, requested) = request(listener).await;
     assert!(!system(&requested).contains(REMINDER_OFFER));
     reply(
         &mut call,
         &tool("list", "mcp__relay__gent_wake_schedules", json!({})),
     )
     .await;
-    let (mut call, _) = request(&listener).await;
+    let (mut call, _) = request(listener).await;
     reply(
         &mut call,
         &tool(
@@ -556,17 +693,16 @@ async fn gent_reminder_across_restart() {
         ),
     )
     .await;
-    let (mut call, _) = request(&listener).await;
+    let (mut call, _) = request(listener).await;
     assert_eq!(
-        fs::read_to_string(&calls).unwrap(),
-        "gent_wake_schedules\ngent_wake_unschedule\n"
+        fs::read_to_string(calls).unwrap(),
+        "gent_wake_schedule\ngent_wake_schedules\ngent_wake_unschedule\n"
     );
     reply(&mut call, &super::settings::stop()).await;
     assert_eq!(
-        finished_run(&mut client, run.id).await.state,
+        finished_run(client, run.id).await.state,
         RunState::Completed
     );
-    daemon.stop().await;
 }
 
 #[tokio::test]

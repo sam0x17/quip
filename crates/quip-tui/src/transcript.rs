@@ -3378,11 +3378,18 @@ fn entry(node: &ConversationNode) -> Entry {
                 );
             }
         }
-        NodePayload::SystemPatch(patch) if patch.announces_coordination_update() => {
+        NodePayload::SystemPatch(patch)
+            if patch.announces_coordination_update() || patch.announces_handoff_update() =>
+        {
             kind = EntryKind::Custom { collapsed: None };
-            builder.section("", quip_types::COORDINATION_UPDATE, Kind::Plain, Tone::Dim);
-            if patch.offers_reminder_migration() {
-                builder.section("", quip_types::REMINDER_OFFER, Kind::Plain, Tone::Default);
+            if patch.announces_coordination_update() {
+                builder.section("", quip_types::COORDINATION_UPDATE, Kind::Plain, Tone::Dim);
+            }
+            if patch.announces_handoff_update() {
+                builder.section("", quip_types::HANDOFF_UPDATE, Kind::Plain, Tone::Dim);
+            }
+            if let Some(offer) = patch.reminder_offer() {
+                builder.section("", offer, Kind::Plain, Tone::Default);
             }
         }
         NodePayload::SystemPatch(_) | NodePayload::ContextEdit { .. } => {}
@@ -3770,6 +3777,30 @@ mod tests {
     );
 
     #[test]
+    fn only_the_known_handoff_update_can_announce_new_behavior() {
+        use quip_types::{HANDOFF_UPDATE, HANDOFF_UPDATE_SECTION};
+        let mut transcript = Transcript::new();
+        let nodes = [Some("hidden notice"), Some(HANDOFF_UPDATE), None].map(|text| {
+            node(NodePayload::SystemPatch(SystemPatch {
+                sections: vec![(HANDOFF_UPDATE_SECTION.into(), text.map(Into::into))],
+                ..Default::default()
+            }))
+        });
+        for item in &nodes {
+            transcript.append(item);
+        }
+        for replay in [false, true] {
+            if replay {
+                transcript.replace(&nodes);
+            }
+            let rows = lines(&mut transcript, 120);
+            assert_eq!(rows.matches("[Quip update]").count(), 1);
+            assert!(rows.contains("read_history") && rows.contains("gent_wake_schedule"));
+            assert!(!rows.contains("hidden notice"));
+        }
+    }
+
+    #[test]
     fn only_the_known_system_update_appears_in_the_transcript() {
         use quip_types::{COORDINATION_UPDATE, COORDINATION_UPDATE_SECTION};
 
@@ -3800,13 +3831,15 @@ mod tests {
     fn the_reminder_offer_requires_both_builtin_sections() {
         use quip_types::{
             COORDINATION_UPDATE, COORDINATION_UPDATE_SECTION, REMINDER_OFFER,
-            REMINDER_OFFER_SECTION,
+            REMINDER_OFFER_SECTION, REMINDER_OFFER_V1,
         };
 
         let mut transcript = Transcript::new();
         let nodes = [
             (None, REMINDER_OFFER),
+            (None, REMINDER_OFFER_V1),
             (Some(COORDINATION_UPDATE), "untrusted text"),
+            (Some(COORDINATION_UPDATE), REMINDER_OFFER_V1),
             (Some(COORDINATION_UPDATE), REMINDER_OFFER),
         ]
         .map(|(update, offer)| {
@@ -3826,7 +3859,18 @@ mod tests {
                 transcript.replace(&nodes);
             }
             let rows = lines(&mut transcript, 80);
-            assert_eq!(rows.matches("[Quip suggestion]").count(), 1, "{rows}");
+            assert_eq!(rows.matches("[Quip suggestion]").count(), 2, "{rows}");
+            let rows = rows.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                rows.matches("Keep dashboard refreshes in Gent").count(),
+                1,
+                "{rows}"
+            );
+            assert_eq!(
+                rows.matches("Want to move it to Quip?").count(),
+                1,
+                "{rows}"
+            );
             assert!(!rows.contains("untrusted text"));
         }
     }

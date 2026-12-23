@@ -479,6 +479,7 @@ mod tests {
 
     fn request(model: Option<&str>, effort: Option<&str>) -> AgentSpawnArgs {
         AgentSpawnArgs {
+            inherit_memory: false,
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
             context: None,

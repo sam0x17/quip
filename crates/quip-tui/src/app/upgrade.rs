@@ -296,6 +296,7 @@ impl App {
             // Check the installed generation even while its socket is away.
             && (self.connection.is_none() || self.blank_for_update().is_some())
             && !self.pending
+            && self.migration.pending.is_none()
             && !matches!(self.restart, super::engine::Restart::Pending)
             && !self.settings_pending()
             && !self.fresh.has_first_turn()

@@ -219,7 +219,11 @@ impl SystemState {
     pub fn prompt_sections(&self) -> impl Iterator<Item = (&str, &SectionText)> {
         self.sections
             .iter()
-            .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
+            // Empty inline sections hold receipts across checkpoints.
+            // They send neither text nor a separator to the model.
+            .filter(|(name, value)| {
+                name != SYSTEM_OVERRIDE_SECTION && value.as_inline() != Some("")
+            })
             .map(|(name, value)| (name.as_str(), value))
     }
 

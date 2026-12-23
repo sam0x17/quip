@@ -112,6 +112,7 @@ async fn spawn_sibling(client: &mut Client, parent: SessionId) -> Box<AgentRecor
         id: CommandId::new(),
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,

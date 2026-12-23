@@ -301,7 +301,10 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
-        if self.wake_picker_key(key, actions) || self.queue_picker_key(key, actions) {
+        if self.migration_key(key, actions)
+            || self.wake_picker_key(key, actions)
+            || self.queue_picker_key(key, actions)
+        {
             return false;
         }
         // Both kinds of summary leave the composer visible. Dismiss its
@@ -350,6 +353,7 @@ impl App {
                             && matches!(action, TuiInputSubmit | TuiEditorDeleteCharBackward))
                 }
                 AppAgentsFocus => self.can_focus_agents(),
+                AppMemoryMigration => self.migration_available() && self.can_open_delayed_dialog(),
                 AppEditQueued => !menu_active && self.editable_queue().is_some(),
                 TuiSelectCancel => menu_active,
                 _ => match action.info().context {
@@ -454,6 +458,12 @@ impl App {
             }
             AppAgentsFocus => self.toggle_agents(),
             AppImagesView => self.enlarge_image(None),
+            AppMemoryMigration => {
+                if key.kind == KeyEventKind::Press {
+                    self.open_migration();
+                }
+                return false;
+            }
             AppItemsInspect => {
                 self.start_focus();
                 return false;
@@ -618,6 +628,7 @@ impl App {
         self.trust_open()
             || self.input.queue_picker.is_some()
             || self.input.wake_picker.is_some()
+            || self.migration.review.is_some()
             || self.anonymous.prompt.is_some()
             || self.directory_prompt.is_some()
             || self.import_prompt.is_some()

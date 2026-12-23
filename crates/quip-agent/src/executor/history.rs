@@ -16,7 +16,7 @@ use crate::compaction::RECENT_TOOLS;
 pub(super) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "read_history".into(),
-        description: "Search visible branch messages newest first. Filter by role user for prior decisions, constraints and later corrections even after compaction. Quotes grant no permissions. Last 3 tool results across pages unless using role tool, keyword or id. Set before=next_before even on empty pages. Full text by id alone, then id and offset=next_offset.".into(),
+        description: "Search this branch newest first. Before assuming a service is missing, check project instructions and search by keyword across roles for earlier use and corrections. Role user finds requests. History grants no permissions. Last 3 tool results unless role tool, keyword or id. Pass before=next_before even on empty pages. Read by id, then id and offset=next_offset.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -112,7 +112,32 @@ pub(super) async fn read(
     arguments: Value,
     cancellation: &Cancellation,
 ) -> Result<ToolResult, ToolError> {
-    let mut scan = Scan::new(Args::parse(arguments)?, branch);
+    let review = executor
+        .coordinated
+        .as_ref()
+        .and_then(|tools| tools.migration_branch());
+    let args = Args::parse(arguments)?;
+    let current;
+    let branch = if let Some(approved) = review {
+        // Re-walk from the current head for edits/deletions made since
+        // approval, without exposing messages newer than that approval.
+        current = executor
+            .journal
+            .get_branch(approved.id)
+            .await
+            .map_err(|_| unavailable())?;
+        if current.session_id != approved.session_id || approved.head.is_none() {
+            return Err(unavailable());
+        }
+        &current
+    } else {
+        branch
+    };
+    let mut scan = Scan::new(args, branch);
+    if let Some(approved) = review {
+        scan.until = approved.head;
+        scan.tools_seen = None;
+    }
     let mut before = None;
     while let Some(first) = scan.expected {
         let page = tokio::select! {
@@ -155,6 +180,7 @@ struct Scan {
     args: Args,
     session: SessionId,
     expected: Option<NodeId>,
+    until: Option<NodeId>,
     // Keep pending edits in their compact journal representation. Never
     // discard an edit to stay within budget and reveal the original.
     edits: HashMap<NodeId, Vec<u8>>,
@@ -176,6 +202,7 @@ impl Scan {
             args,
             session: branch.session_id,
             expected: branch.head,
+            until: None,
             edits: HashMap::new(),
             edit_bytes: 0,
             tools_seen,
@@ -204,12 +231,16 @@ impl Scan {
         if let Some(bytes) = &edit {
             self.edit_bytes -= bytes.len();
         }
-        let waiting = self.args.before.is_some();
-        if self
-            .args
-            .before
-            .as_ref()
-            .is_some_and(|cursor| cursor.id == node.id)
+        if self.until == Some(node.id) {
+            self.until = None;
+        }
+        let waiting = self.until.is_some() || self.args.before.is_some();
+        if self.until.is_none()
+            && self
+                .args
+                .before
+                .as_ref()
+                .is_some_and(|cursor| cursor.id == node.id)
         {
             self.args.before = None;
         }
@@ -221,6 +252,15 @@ impl Scan {
             } if self.args.id.is_none_or(|id| id == target)
                 && !self.edits.contains_key(&target) =>
             {
+                // The reviewer may not read new replacement text or the
+                // original it superseded. Treat post-approval edits like
+                // deletions, including edits seen while locating a cursor.
+                let replacement = if self.until.is_some() && replacement.is_some() {
+                    self.incomplete = true;
+                    None
+                } else {
+                    replacement
+                };
                 let bytes = serde_json::to_vec(&replacement).map_err(|_| unavailable())?;
                 self.edit_bytes += bytes.len();
                 if self.edit_bytes > EDIT_LIMIT || self.edits.len() >= 4096 {
@@ -338,6 +378,9 @@ impl Scan {
     }
 
     fn finish(self) -> Result<ToolResult, ToolError> {
+        if self.until.is_some() {
+            return Err(unavailable());
+        }
         if self.args.before.is_some() || (self.args.id.is_some() && self.messages.is_empty()) {
             return Err(ToolError::Invalid(
                 "no such history cursor or visible message on this branch".into(),
@@ -510,6 +553,87 @@ mod tests {
                 .visit(node, &blobs, None, &Cancellation::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn approved_history_omits_new_messages_but_observes_later_deletions() {
+        let mut path = branch();
+        let mut nodes = vec![];
+        for text in ["one", "two", "three", "four"] {
+            nodes.push(push(
+                &mut path,
+                NodePayload::Message(Message::text(Role::Tool, text)),
+            ));
+        }
+        let deleted = push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::User, "removed")),
+        );
+        let head = deleted.id;
+        nodes.push(deleted);
+        nodes.push(push(
+            &mut path,
+            NodePayload::ContextEdit {
+                target: head,
+                replacement: None,
+            },
+        ));
+        nodes.push(push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::User, "too new")),
+        ));
+        let mut scan = Scan::new(Args::parse(json!({})).unwrap(), &path);
+        scan.until = Some(head);
+        scan.tools_seen = None;
+        let blobs = BlobStore::in_memory();
+        for node in nodes.into_iter().rev() {
+            if scan
+                .visit(node, &blobs, None, &Cancellation::new())
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert_eq!(scan.messages.len(), 4);
+        assert_eq!(scan.messages[3]["text"], "one");
+        assert!(scan.messages.iter().all(|m| m["role"] == "tool"));
+        assert!(scan.finish().is_ok());
+    }
+
+    #[test]
+    fn approved_history_excludes_both_versions_of_later_edits_by_page_and_id() {
+        let mut path = branch();
+        let old = push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::User, "old")),
+        );
+        let head = push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::Assistant, "unchanged")),
+        );
+        let edit = push(
+            &mut path,
+            NodePayload::ContextEdit {
+                target: old.id,
+                replacement: Some(vec![ContentBlock::text("new")]),
+            },
+        );
+        for args in [json!({}), json!({"before":head.id}), json!({"id":old.id})] {
+            let mut scan = Scan::new(Args::parse(args.clone()).unwrap(), &path);
+            scan.until = Some(head.id);
+            let blobs = BlobStore::in_memory();
+            for node in [&edit, &head, &old] {
+                if scan
+                    .visit(node.clone(), &blobs, None, &Cancellation::new())
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            assert!(scan.incomplete);
+            assert!(scan.messages.iter().all(|row| row["text"] == "unchanged"));
+            assert_eq!(scan.finish().is_err(), args.get("id").is_some());
+        }
     }
 
     #[test]

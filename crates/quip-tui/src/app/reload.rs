@@ -458,6 +458,14 @@ impl App {
                 (live.error.as_deref(), live.restart_pending.as_slice())
             });
             warnings = reload_warnings(error, pending, &reload.mcp);
+            // A fresh daemon offer on explicit reload means a failed or
+            // cancelled reviewer can be retried. Keep ignoring unsolicited
+            // inventory updates that might predate the decision.
+            if reload.inventory.memory_migration.is_some()
+                && let Some(id) = self.session.as_ref().map(|session| session.id)
+            {
+                self.migration.decided.remove(&id);
+            }
             self.resources = reload.inventory;
         }
         for warning in warnings {

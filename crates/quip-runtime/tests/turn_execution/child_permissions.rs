@@ -124,6 +124,7 @@ pub(super) async fn user_spawn(
         id: CommandId::new(),
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,
@@ -479,6 +480,7 @@ async fn a_retried_spawn_finds_the_cap_its_first_attempt_stored() {
         id: CommandId::new(),
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            inherit_memory: false,
             context: None,
             effort: None,
             reason: None,
