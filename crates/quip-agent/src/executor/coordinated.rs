@@ -118,6 +118,13 @@ pub trait CoordinatedTools: Send + Sync {
         Ok(())
     }
 
+    /// Final file sample and watcher fence, on a blocking worker before
+    /// the journal exposes a pause, block or completed turn.
+    fn settle_memory(&self) {}
+
+    /// Queued input or mail continued the same turn instead.
+    fn resume_memory(&self) {}
+
     /// Only the dedicated history reviewer authorized by the user. Its
     /// entire tool surface is restricted for the duration of the turn.
     fn memory_migration(&self) -> bool {

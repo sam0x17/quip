@@ -135,6 +135,7 @@ impl Executor {
         state: RunState,
         reason: Option<String>,
     ) -> Result<Run, ExecutorError> {
+        self.settle_memory().await;
         let execution = self
             .command(Command::SetRunState {
                 lease,

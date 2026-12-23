@@ -2699,6 +2699,17 @@ impl Executor {
         QueueDelivery::new(modes, policy.unwrap_or(self.policy).recent_tail_bytes())
     }
 
+    /// Quiesce the temporary file before making a terminal outcome visible.
+    pub async fn settle_memory(&self) {
+        if let Some(tools) = self
+            .coordinated
+            .clone()
+            .filter(|tools| tools.supports_memory())
+        {
+            let _ = tokio::task::spawn_blocking(move || tools.settle_memory()).await;
+        }
+    }
+
     /// Take queued input or unread mail where the run would end, or end it.
     /// The store checks both and completes the run in one transaction, and
     /// counts the step that ended toward update-only exchanges.
@@ -2707,11 +2718,18 @@ impl Executor {
         lease: RunLease,
         delivery: QueueDelivery,
     ) -> Result<FinalBoundary, ExecutorError> {
+        self.settle_memory().await;
         let advance = || {
             self.journal
                 .advance_input_with(lease, InputBoundary::Final, delivery)
         };
-        match perf::timed(perf::Kind::Commit, advance).await? {
+        let result = perf::timed(perf::Kind::Commit, advance).await?;
+        if matches!(result, InputAdvance::Appended | InputAdvance::Mail)
+            && let Some(tools) = &self.coordinated
+        {
+            tools.resume_memory();
+        }
+        match result {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
             InputAdvance::Finished(run) => Self::completed(*run).map(FinalBoundary::Finished),

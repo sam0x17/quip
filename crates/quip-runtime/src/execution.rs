@@ -1009,6 +1009,12 @@ impl Supervisor {
     }
 
     pub async fn handle(&mut self, control: Control) -> Result<()> {
+        // A client may already have seen the journal's terminal event.
+        // If select chose its control over a ready completion, reap the
+        // returned actor first. Never wait for a still-running actor.
+        while let Some(completed) = self.tasks.try_join_next() {
+            self.finished(TaskCompletion::Turn(completed)).await?;
+        }
         if control
             .ephemeral
             .as_ref()
@@ -1359,8 +1365,16 @@ impl Supervisor {
             ));
         }
         let private = ephemeral.is_some();
+        let previous_owner = matches!(request.command, Command::BeginTurn { .. })
+            && self.active.values().any(|run| run.session_id == session_id);
         let mut execution = journal
             .call(move |store| {
+                // A fresh run ID is no substitute for retiring the old actor.
+                // Check in the same journal job as admission so a completion
+                // between control dispatch and this point cannot slip through.
+                if previous_owner && store.active_run(session_id)?.is_none() {
+                    return Err(quip_store::StoreError::Busy(EXECUTOR_FINISHING.into()));
+                }
                 // The ephemeral journal cannot settle a call on behalf of
                 // its separate durable effect log. Check the old run in the
                 // same journal job that would accept the replacement.
@@ -1414,7 +1428,11 @@ impl Supervisor {
                 }
             })
             .await
-            .map_err(store_error);
+            .map_err(|error| match error {
+                quip_store::StoreError::Busy(reason) if reason == EXECUTOR_FINISHING =>
+                    protocol(ErrorCode::Busy, reason),
+                other => store_error(other),
+            });
         // A fenced model call cannot be replayed to read its workspace
         // receipt. Explain the interruption on the refused resume instead.
         if let Err(error) = &mut execution
@@ -1961,6 +1979,7 @@ impl Supervisor {
                         }
                         Ok(None) => {}
                         Err(reason) => {
+                            executor.settle_memory().await;
                             executor
                                 .journal
                                 .execute_with_disposition(CommandRequest::new(
@@ -1998,8 +2017,14 @@ impl Supervisor {
             .await;
             if let Some(watch) = watch {
                 watch.abort();
+                // Normal boundaries already sealed the file before publishing
+                // their outcome. On failure, seal before the supervisor fences
+                // the lease. Never hold up other chats on filesystem work.
+                if result.is_err() {
+                    executor.settle_memory().await;
+                }
                 if let Some(tools) = executor.coordinated.take() {
-                    let _ = tokio::task::spawn_blocking(move || tools.sync_memory()).await;
+                    tokio::task::spawn_blocking(move || drop(tools));
                 }
             }
             (lease, result)

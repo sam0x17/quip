@@ -10,12 +10,17 @@ use std::{
     time::Duration,
 };
 
+struct Baseline {
+    saved: String,
+    settled: bool,
+}
+
 pub(crate) struct Working {
     source: Memory,
     id: SessionId,
     directory: Directory,
     path: PathBuf,
-    last: Mutex<String>,
+    last: Mutex<Baseline>,
     _private: tempfile::TempDir,
 }
 
@@ -48,7 +53,10 @@ impl Memory {
             id,
             directory,
             path,
-            last: Mutex::new(text),
+            last: Mutex::new(Baseline {
+                saved: text,
+                settled: false,
+            }),
             _private: temp,
         })
     }
@@ -111,34 +119,81 @@ impl Working {
     pub(crate) fn notes(&self) -> Result<String, String> {
         let mut last = self.last.lock().map_err(|_| STORAGE)?;
         let saved = self.source.read(self.id)?;
-        if saved != *last {
+        if saved != last.saved {
             // A reviewer and the parent can both be active. Refresh a clean
             // copy before recall, but never discard a pending local edit or
             // advance its baseline past a conflicting save.
-            if self.sample()? != *last {
+            if self.sample()? != last.saved {
                 return Err(CONFLICT.into());
             }
             self.directory
                 .write(NOTES, saved.as_bytes(), || {
-                    if self.sample().as_ref() != Ok(&*last) {
+                    if self.sample().as_ref() != Ok(&last.saved) {
                         return Err(SettingsError::Conflict);
                     }
                     Ok(())
                 })
                 .map_err(storage_error)?;
-            *last = saved.clone();
+            last.saved = saved.clone();
         }
         Ok(saved)
     }
 
     pub(crate) fn flush(&self) -> Result<(), String> {
         let mut last = self.last.lock().map_err(|_| STORAGE)?;
+        if last.settled {
+            return Err("This turn's memory file is closed.".into());
+        }
+        self.save_changes(&mut last)
+    }
+
+    fn save_changes(&self, last: &mut Baseline) -> Result<(), String> {
         let contents = self.sample()?;
-        if *last != contents {
-            self.source.save(self.id, &last, &contents)?;
-            *last = contents;
+        if last.saved != contents {
+            self.source.save(self.id, &last.saved, &contents)?;
+            last.saved = contents;
         }
         Ok(())
+    }
+
+    /// A watcher may already be running on a blocking thread. Serialize
+    /// closing with its save, even if permissions were withdrawn.
+    pub(crate) fn settle(&self, allowed: impl FnOnce() -> bool) {
+        if let Ok(mut last) = self.last.lock()
+            && !last.settled
+        {
+            last.settled = true;
+            if allowed() {
+                let _ = self.save_changes(&mut last);
+            }
+        }
+    }
+
+    pub(crate) fn resume(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            last.settled = false;
+        }
+    }
+
+    pub(super) fn observe(
+        &self,
+        candidate: Option<&str>,
+        allowed: impl FnOnce() -> bool,
+    ) -> Option<String> {
+        let next = self.sample().ok()?;
+        let mut last = self.last.lock().ok()?;
+        if last.settled || next == last.saved {
+            return None;
+        }
+        if candidate == Some(next.as_str())
+            && allowed()
+            && self.sample().ok()? == next
+            && self.source.save(self.id, &last.saved, &next).is_ok()
+        {
+            last.saved = next;
+            return None;
+        }
+        Some(next)
     }
 
     /// Tool boundaries flush synchronously. For longer commands and editor
@@ -156,20 +211,7 @@ impl Working {
                 let Some(copy) = weak.upgrade() else { break };
                 let permitted = allowed.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let next = copy.sample().ok()?;
-                    if next == *copy.last.lock().ok()? {
-                        return None;
-                    }
-                    if candidate.as_ref() == Some(&next) && permitted() {
-                        let mut last = copy.last.lock().ok()?;
-                        if copy.sample().ok()? == next
-                            && copy.source.save(copy.id, &last, &next).is_ok()
-                        {
-                            *last = next;
-                            return None;
-                        }
-                    }
-                    Some(next)
+                    copy.observe(candidate.as_deref(), || permitted())
                 })
                 .await;
                 let Ok(next) = result else { break };

@@ -557,6 +557,11 @@ impl Executor {
         reason: impl Into<String>,
     ) -> Result<TurnOutcome, ExecutorError> {
         let reason = reason.into();
+        // This runs on the tool's blocking worker. Do not queue another
+        // blocking job behind workers waiting to finish their own tools.
+        if let Some(tools) = &self.coordinated {
+            tools.settle_memory();
+        }
         self.command(Command::MarkToolUncertain {
             lease,
             id,

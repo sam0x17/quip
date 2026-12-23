@@ -815,6 +815,18 @@ impl CoordinatedTools for ModelCoordination {
         Ok(())
     }
 
+    fn settle_memory(&self) {
+        if let Some(working) = &self.working {
+            working.settle(|| self.may_write());
+        }
+    }
+
+    fn resume_memory(&self) {
+        if let Some(working) = &self.working {
+            working.resume();
+        }
+    }
+
     fn recalled_memory(
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {

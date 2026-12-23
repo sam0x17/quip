@@ -110,6 +110,31 @@ fn working_copies_detect_conflicts_nonfiles_and_unsafe_updates() {
     assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
 }
 
+#[test]
+fn settling_memory_saves_the_last_edit_and_excludes_late_writes() {
+    let (_temp, memory, id, _path) = fixture();
+    let copy = memory.working(id).unwrap();
+    fs::write(copy.path(), "first").unwrap();
+    copy.settle(|| true);
+    assert_eq!(memory.read(id).unwrap(), "first");
+    let pending = String::from("too late");
+    fs::write(copy.path(), &pending).unwrap();
+    // Even a worker with a matching first sample cannot publish it now.
+    assert!(copy.observe(Some(&pending), || true).is_none());
+    assert!(copy.flush().is_err());
+    copy.settle(|| true);
+    assert_eq!(memory.read(id).unwrap(), "first");
+
+    // The store delivered queued input instead of ending this run.
+    copy.resume();
+    fs::write(copy.path(), "next").unwrap();
+    copy.flush().unwrap();
+    fs::write(copy.path(), "revoked").unwrap();
+    copy.settle(|| false);
+    assert!(copy.flush().is_err());
+    assert_eq!(memory.read(id).unwrap(), "next");
+}
+
 #[tokio::test]
 async fn watcher_observes_replaced_files_and_never_follows_a_link() {
     let (_temp, memory, id, _path) = fixture();

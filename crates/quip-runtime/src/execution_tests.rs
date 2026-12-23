@@ -358,7 +358,7 @@ impl Fixture {
         run
     }
 
-    fn install_waiting_actor(&mut self, run: &Run) {
+    fn install_waiting_actor(&mut self, run: &Run) -> tokio::task::AbortHandle {
         let lease = run.lease();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
@@ -395,6 +395,7 @@ impl Fixture {
                 last_ceiling: None,
             },
         );
+        task
     }
 
     async fn stop(&mut self) {
@@ -560,6 +561,114 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
             fixture.stop().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_control_reaps_an_already_returned_actor_before_resuming() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let task = fixture.install_waiting_actor(&run);
+        fixture.supervisor.active[&run.id].cancellation.cancel();
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let paused = fixture.journal.get_run(run.id).await.unwrap();
+        assert_eq!(paused.state, RunState::Paused);
+        assert_eq!(fixture.supervisor.active[&run.id].lease, run.lease());
+
+        // Deliberately deliver the command before polling next_completion.
+        let request = CommandRequest::new(Command::ResumeRun {
+            run_id: run.id,
+            expected_epoch: paused.epoch,
+        });
+        let (reply, response) = oneshot::channel();
+        fixture
+            .supervisor
+            .handle(Control {
+                action: ClientAction::ResumeTurn(Box::new(request)),
+                ephemeral: None,
+                reply,
+                launch: Arc::default(),
+                _activity: None,
+                first: None,
+                mcp_review: None,
+                caller: crate::perf_trace::daemon::Caller::current(),
+            })
+            .await
+            .unwrap();
+        let ServerResult::Command(receipt) = response.await.unwrap().unwrap() else {
+            panic!("expected a resume receipt");
+        };
+        let CommandResult::Run(resumed) = receipt.result else {
+            panic!("expected the resumed run");
+        };
+        assert!(resumed.epoch > paused.epoch);
+        assert_eq!(fixture.supervisor.active[&run.id].lease, resumed.lease());
+        fixture.stop().await;
+    })
+    .await
+    .expect("a ready actor must not block the next control");
+}
+
+#[tokio::test]
+async fn a_new_run_id_waits_for_the_completed_actor_even_with_spare_slots() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let task = fixture.install_waiting_actor(&run);
+        assert!(!fixture.supervisor.at_active_work_limit());
+        fixture
+            .command(Command::SetRunState {
+                lease,
+                state: RunState::Completed,
+                reason: None,
+            })
+            .await;
+        let request = CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: run.session_id,
+            branch_id: run.branch_id,
+            expected_revision: 0,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "next"),
+            from_queue: None,
+            supersede: None,
+        });
+        let error = fixture
+            .supervisor
+            .start(request.clone(), TurnStart::Prompt, None, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert_eq!(error.message, EXECUTOR_FINISHING);
+        let lookup = request.clone();
+        assert!(
+            fixture
+                .journal
+                .call(move |store| store.replay_command(&lookup))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // The test actor has no more journal work after completion.
+        task.abort();
+        let completion = fixture.supervisor.next_completion().await.unwrap();
+        fixture.supervisor.finished(completion).await.unwrap();
+        let ServerResult::Command(receipt) = fixture
+            .supervisor
+            .start(request, TurnStart::Prompt, None, Default::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new turn");
+        };
+        assert!(matches!(receipt.result, CommandResult::Run(ref next) if next.id != run.id));
+        fixture.stop().await;
+    })
+    .await
+    .expect("the old actor should release the chat");
 }
 
 #[tokio::test]

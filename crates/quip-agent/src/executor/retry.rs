@@ -317,6 +317,7 @@ impl Executor {
         if error.transient.is_none() && !request.live {
             return self.block(lease, reason).await;
         }
+        self.settle_memory().await;
         self.command(Command::RecordModelRetry {
             lease,
             update: ModelRetryUpdate::Fail {
