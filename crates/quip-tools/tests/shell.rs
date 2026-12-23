@@ -374,9 +374,15 @@ fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
         "kind=timer",
         "monitor",
         "every_seconds",
+        "report_each=true",
+        "'! '",
     ] {
         assert!(shell.description.contains(hint), "missing {hint}");
     }
+    assert_eq!(
+        shell.parameters["properties"]["report_each"]["type"],
+        "boolean"
+    );
 }
 
 // The shell's exit must start cleanup even if its child holds both pipes.
@@ -1831,6 +1837,8 @@ async fn invalid_or_unsupported_monitors_never_start_a_shell() {
     fixture.context.jobs = Some(host.clone());
     for mut args in [
         json!({"every_seconds":60}),
+        json!({"report_each":true}),
+        json!({"monitor":"x","report_each":"true"}),
         json!({"monitor":""}),
         json!({"monitor":"   "}),
         json!({"monitor":"a\nb"}),
@@ -1893,6 +1901,7 @@ async fn a_fast_monitor_detaches_before_the_first_line_and_preserves_its_exit_co
     assert_eq!(started.structured_content["output_so_far"], "");
     let job = host.take();
     assert_eq!(job.monitor(), Some("build"));
+    assert!(!job.report_each());
     assert_eq!(job.timeout(), Some(Duration::from_secs(300)));
     let pid = job.identity().pid;
     let end = job
@@ -1902,6 +1911,29 @@ async fn a_fast_monitor_detaches_before_the_first_line_and_preserves_its_exit_co
     assert_eq!(end.exit_code, Some(3));
     assert_eq!(end.tail, "first\nsecond\n");
     assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn reporting_each_monitor_reading_requires_an_explicit_request() {
+    for report_each in [false, true] {
+        let mut fixture = Fixture::new();
+        let host = TestJobs::new(Duration::from_secs(60), false);
+        fixture.context.jobs = Some(host.clone());
+        fixture
+            .call(
+                "bash",
+                json!({"command":"printf ready","monitor":"build","report_each":report_each}),
+            )
+            .await
+            .unwrap();
+        let job = host.take();
+        assert_eq!(job.report_each(), report_each);
+        let end = job
+            .finish(Cancellation::new(), Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(end.exit_code, Some(0));
+    }
 }
 
 #[test]

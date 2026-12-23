@@ -1071,7 +1071,9 @@ impl App {
             ));
         }
         if let Some(summary) = &self.mailbox {
-            let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
+            let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms(), |id| {
+                self.transcript.shows_monitor(id)
+            });
             if !agent_lines.is_empty() {
                 let dim = role("dim");
                 lines.push(Line::raw(""));

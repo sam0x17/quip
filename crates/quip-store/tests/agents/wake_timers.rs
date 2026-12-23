@@ -41,6 +41,132 @@ fn timers(f: &Fixture) -> Vec<WakeTimer> {
         .wake_timers
 }
 
+#[test]
+fn status_tracks_named_wakes_without_counting_them_as_jobs() {
+    let mut f = Fixture::new();
+    let reader = Store::open(&f.path).unwrap();
+    assert!(reader.list_activity().unwrap().is_empty());
+    assert_eq!(version(&f), 1);
+    let lease = f.run(f.root, f.branch);
+    let (first, _) = apply(&mut f, lease, scheduled("private-name", false), 10);
+    let (second, _) = apply(&mut f, lease, scheduled("private-name", true), 20);
+    let (third, _) = apply(&mut f, lease, scheduled("another", false), 30);
+    let rows = reader.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, Some(lease.run_id));
+    run_state(&mut f, lease, RunState::Completed);
+    f.reopen();
+    assert!(!f.store.cancel_wake_timer(f.root, first).unwrap());
+    let rows = reader.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Wake scheduled");
+    assert_eq!(rows[0].started_at, None);
+    assert_eq!(rows[0].run_id, None);
+    let rendered = serde_json::to_string(&rows).unwrap();
+    assert!(!rendered.contains("private-name"));
+    assert!(!rendered.contains("Check the build"));
+    assert!(!reader.has_running_jobs().unwrap());
+    assert!(reader.session_card(f.root).unwrap().background.is_empty());
+    assert_eq!(f.store.send_due_agent_notices(1020).unwrap(), Some(1030));
+    assert_eq!(reader.list_activity().unwrap()[0].state, "Wake due");
+    assert!(f.store.cancel_wake_timer(f.root, second).unwrap());
+    assert_eq!(reader.list_activity().unwrap()[0].state, "Wake scheduled");
+    assert!(f.store.cancel_wake_timer(f.root, third).unwrap());
+    assert!(reader.list_activity().unwrap().is_empty());
+}
+
+#[test]
+fn a_scheduled_wake_does_not_displace_an_active_family_from_status() {
+    let mut f = Fixture::new();
+    let lease = f.run(f.root, f.branch);
+    apply(&mut f, lease, scheduled("older", true), 10);
+    run_state(&mut f, lease, RunState::Completed);
+    let child = f.spawn(f.root);
+    let newer = SessionId::new();
+    let branch = BranchId::new();
+    f.store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: newer,
+                branch_id: branch,
+                parent_id: None,
+                cwd: "/fixture".into(),
+                name: "Active chat".into(),
+                environment: None,
+                tools: None,
+            }),
+            11,
+        )
+        .unwrap();
+    f.run(newer, branch);
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 3);
+    let parent = rows.iter().position(|row| row.id == f.root).unwrap();
+    assert_eq!(rows[parent + 1].id, child.id);
+    assert_eq!(rows[parent].state, "Wake scheduled");
+    let agent = f.run_agent(&child);
+    run_state(&mut f, agent, RunState::Completed);
+    let running = f.store.get_agent(child.id).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&running, AgentState::Complete),
+    )
+    .unwrap();
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, newer);
+    assert_eq!(rows[1].id, f.root);
+}
+
+#[test]
+fn status_recognizes_monitor_invocations_and_keeps_one_row_for_mixed_jobs() {
+    use quip_store::{JobEnding, JobLimits};
+
+    let status = |f: &Fixture| {
+        let mut rows = f.store.list_activity().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private-"));
+        rows.pop().unwrap().state
+    };
+    let end = |f: &mut Fixture, job: JobId| {
+        let reason = "ended".into();
+        f.store
+            .end_job(job, &JobEnding::Lost { reason }, 20)
+            .unwrap()
+            .unwrap();
+    };
+    for stop_monitor_first in [true, false] {
+        let mut f = Fixture::new();
+        let lease = f.run(f.root, f.branch);
+        let (timer, _) = apply(&mut f, lease, scheduled("private-name", true), 10);
+        let mut detach = |arguments| {
+            let tool = tool_call(&mut f, lease, "bash", arguments, EffectKind::Unknown);
+            let mut job = jobs::job(&f, lease, tool);
+            job.command = "Monitor · stream for 60s · private-label".into();
+            assert!(f.store.record_job(&job, JobLimits::default(), 11).unwrap());
+            settle_wait_call(&mut f, lease, tool);
+            job.id
+        };
+        let regular = detach(json!({"command":"Monitor · stream for 60s · private-label"}));
+        let monitor = detach(json!({"command":"private-command", "monitor":"private-label"}));
+        run_state(&mut f, lease, RunState::Completed);
+        f.reopen();
+        assert_eq!(status(&f), "Monitor + bash");
+        if stop_monitor_first {
+            end(&mut f, monitor);
+            assert_eq!(status(&f), "Running bash");
+            end(&mut f, regular);
+        } else {
+            end(&mut f, regular);
+            assert_eq!(status(&f), "Monitoring");
+            end(&mut f, monitor);
+        }
+        assert_eq!(status(&f), "Wake scheduled");
+        assert!(f.store.cancel_wake_timer(f.root, timer).unwrap());
+        assert!(f.store.list_activity().unwrap().is_empty());
+    }
+}
+
 const PREFIX: &str = "mcp__relay__";
 const SCHEDULE: &str = "mcp__relay__gent_wake_schedule";
 const UNSCHEDULE: &str = "mcp__relay__gent_wake_unschedule";
@@ -628,6 +754,7 @@ fn switching_branch_holds_the_wake_and_deleting_the_chat_clears_all_branches() {
             .unwrap();
         f.store.send_due_agent_notices(1010).unwrap();
         assert_eq!(candidates(&f).contains(&root), target == branch);
+        assert_eq!(f.store.list_activity().unwrap().is_empty(), target == other);
         if target == other {
             assert!(timers(&f).is_empty());
             assert!(!f.store.cancel_wake_timer(root, id).unwrap());

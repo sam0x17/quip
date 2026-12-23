@@ -1,5 +1,6 @@
 //! The active attempt and this chat's detached shell commands.
 use super::*;
+use quip_types::{MonitorProgress, models::human_duration};
 
 impl App {
     pub(in crate::app) fn elapsed_label(seconds: u64) -> String {
@@ -105,6 +106,27 @@ impl App {
         })
     }
 
+    fn monitor(&self) -> Option<&MonitorProgress> {
+        self.mailbox
+            .as_ref()?
+            .monitor
+            .as_ref()
+            .filter(|monitor| monitor.count > 0)
+    }
+
+    /// Share the timer clock. A monitor alone never puts the editor into
+    /// working mode or starts animation, network requests or model turns.
+    pub(in crate::app) fn refresh_monitor_clock(&self) -> bool {
+        self.screen == Screen::Chat
+            && !self.is_working()
+            && !self.switching
+            && !self.dialog_open()
+            && self.connection.is_none()
+            && self
+                .monitor()
+                .is_some_and(|monitor| self.clock.now_ms() < monitor.timeout_at)
+    }
+
     /// Return a decorated top rule when the status fits on the editor.
     /// Modals without an editor and longer statuses need their own rows.
     pub(super) fn layout_progress(
@@ -113,7 +135,10 @@ impl App {
         progress: Option<(&str, String)>,
         width: u16,
     ) -> Option<Line<'static>> {
-        let count = self.background_job_count();
+        let monitor = self.monitor();
+        let count = self
+            .background_job_count()
+            .max(monitor.map_or(0, |m| m.count as usize));
         if count == 0 && progress.is_none() {
             return None;
         }
@@ -133,22 +158,39 @@ impl App {
                 && !self.interrupt_blocked()
                 && self.editor.is_empty()
                 && self.attachments.is_empty();
-            let full = job_controls(count, detach, width.saturating_sub(1));
-            if let Some(row) = &mut line
-                && row.width() + 3 + full.width() <= width
-            {
-                row.spans
-                    .push(Span::styled(format!(" · {full}"), role("dim")));
+            if let Some(monitor) = monitor {
+                // Keep the row stable while the countdown changes digits.
+                // A concurrent turn keeps its own controls on the editor rule.
+                let text = monitor_controls(
+                    monitor,
+                    count - monitor.count as usize,
+                    self.connection.is_none().then(|| self.clock.now_ms()),
+                    detach,
+                    width.saturating_sub(3),
+                );
+                let row = Line::from(vec![
+                    Span::styled(" ● ", role("accent")),
+                    Span::styled(text, role("dim")),
+                ]);
+                dock.push(clip_line(row, width));
             } else {
-                if let Some(row) = line.take() {
-                    dock.push(clip_line(row, width));
+                let full = job_controls(count, detach, width.saturating_sub(1));
+                if let Some(row) = &mut line
+                    && row.width() + 3 + full.width() <= width
+                {
+                    row.spans
+                        .push(Span::styled(format!(" · {full}"), role("dim")));
+                } else {
+                    if let Some(row) = line.take() {
+                        dock.push(clip_line(row, width));
+                    }
+                    dock.push(clip_line(
+                        Line::styled(format!(" {full}"), role("dim")),
+                        width,
+                    ));
+                    dock.push(Line::raw(""));
+                    return None;
                 }
-                dock.push(clip_line(
-                    Line::styled(format!(" {full}"), role("dim")),
-                    width,
-                ));
-                dock.push(Line::raw(""));
-                return None;
             }
         }
         let mut row = line?;
@@ -168,6 +210,87 @@ impl App {
         dock.push(Line::raw(""));
         None
     }
+}
+
+/// A scheduled tick is an estimate. The command can skip a slot if it is
+/// still busy. Only the age of a received reading indicates actual output.
+fn monitor_controls(
+    monitor: &MonitorProgress,
+    other_jobs: usize,
+    now: Option<u64>,
+    detach: bool,
+    width: usize,
+) -> String {
+    let Some(now) = now else {
+        return truncate("Monitor status unavailable", width, "…");
+    };
+    let mut label = if monitor.count > 1 {
+        format!("{} monitors", monitor.count)
+    } else {
+        "Monitoring".into()
+    };
+    if other_jobs > 0 {
+        let plural = if other_jobs == 1 { "" } else { "s" };
+        label.push_str(&format!(" + {other_jobs} job{plural}"));
+    }
+    if monitor.count > 1 {
+        label.push_str(&format!(" · {}", agents::short(monitor.job)));
+    }
+    let (last, next) = monitor_timing(monitor, now);
+    let mut status = format!("{label} · {last} · {next}");
+    if status.width() > width {
+        let brief = next.replace(" in ", " ");
+        let short = last.strip_prefix("last ").unwrap_or(&last);
+        let both = format!("{label} · {short} · {brief}");
+        status = if both.width() <= width {
+            both
+        } else {
+            truncate(&format!("{label} · {brief}"), width, "…")
+        };
+    }
+    for hint in [
+        Some("/ps"),
+        detach.then_some("/close to detach"),
+        Some("/stop ends all"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if status.width() + 3 + hint.width() <= width {
+            status.push_str(" · ");
+            status.push_str(hint);
+        }
+    }
+    status
+}
+
+fn monitor_timing(monitor: &MonitorProgress, now: u64) -> (String, String) {
+    if now < monitor.started_at || monitor.last_reading_at.is_some_and(|at| at > now) {
+        return ("clock mismatch".into(), "timing unavailable".into());
+    }
+    let left = monitor.timeout_at.saturating_sub(now);
+    if left == 0 {
+        return ("time elapsed".into(), "awaiting completion".into());
+    }
+    let last = monitor.last_reading_at.map_or_else(
+        || "waiting for output".to_owned(),
+        |at| format!("last {} ago", human_duration((now - at) / 1000)),
+    );
+    let countdown = |ms: u64| human_duration(ms.div_ceil(1000));
+    let next = if monitor.every_seconds == Some(0) {
+        "timing unavailable".into()
+    } else if let Some(seconds) = monitor.every_seconds {
+        let period = u64::from(seconds) * 1000;
+        let due = period - (now - monitor.started_at) % period;
+        if due < left {
+            format!("next in {}", countdown(due))
+        } else {
+            format!("ends in {}", countdown(left))
+        }
+    } else {
+        format!("stream · {} left", countdown(left))
+    };
+    (last, next)
 }
 
 /// Drop whole hints when space is tight. Never show /stop without its scope.
@@ -209,6 +332,91 @@ mod tests {
     use crate::app::tests::{attached, running};
     use crate::network::Update;
     use quip_types::MailboxSummary;
+
+    fn monitor() -> MonitorProgress {
+        MonitorProgress {
+            job: quip_types::JobId::new(),
+            count: 1,
+            started_at: 1_000,
+            timeout_at: 181_000,
+            every_seconds: Some(60),
+            last_reading_at: Some(3_000),
+        }
+    }
+
+    #[test]
+    fn monitor_countdown_follows_scheduled_ticks_and_reports_observed_output_separately() {
+        let mut check = monitor();
+        let text = |m: &MonitorProgress, now| monitor_controls(m, 0, now, false, 100);
+        assert!(text(&check, Some(13_999)).contains("last 10s ago · next in 48s"));
+        // A skipped tick does not reset the age of the last actual reading.
+        assert!(text(&check, Some(61_000)).contains("last 58s ago · next in 1m 00s"));
+        let end = text(&check, Some(121_000));
+        assert!(end.contains("ends in 1m 00s") && !end.contains("next"));
+        assert!(text(&check, Some(181_000)).contains("awaiting completion"));
+        assert!(text(&check, Some(2_000)).contains("clock mismatch"));
+        assert_eq!(text(&check, None), "Monitor status unavailable");
+        check.last_reading_at = None;
+        assert!(text(&check, Some(1_000)).contains("waiting for output · next in 1m 00s"));
+        check.every_seconds = None;
+        let stream = text(&check, Some(1_000));
+        assert!(stream.contains("waiting for output · stream · 3m 00s left"));
+        assert!(!stream.contains("next"));
+        check.last_reading_at = Some(3_000);
+        assert!(text(&check, Some(5_999)).contains("last 2s ago · stream"));
+    }
+
+    #[test]
+    fn monitor_controls_fit_with_other_jobs_and_keep_the_working_rule() {
+        let mut app = attached();
+        let mut check = monitor();
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: 13_000,
+        };
+        assert!(!app.refresh_monitor_clock());
+        app.mailbox = Some(Box::new(MailboxSummary {
+            monitor: Some(check),
+            running_jobs: 1,
+            ..Default::default()
+        }));
+        assert!(app.refresh_monitor_clock());
+        for width in 1..=120 {
+            let mut dock = Vec::new();
+            assert!(app.layout_progress(&mut dock, None, width).is_none());
+            assert_eq!(dock.len(), 1);
+            assert!(dock[0].width() <= usize::from(width));
+            let text = dock[0].to_string();
+            if width >= 45 {
+                assert!(text.contains("last 10s ago · next in 48s"), "{text}");
+            }
+            if width >= 80 {
+                assert!(text.contains("/ps · /close to detach"));
+            }
+            if text.contains("/stop") {
+                assert!(text.ends_with("/stop ends all"));
+            }
+        }
+        check.count = 2;
+        let summary = app.mailbox.as_mut().unwrap();
+        summary.monitor = Some(check);
+        summary.running_jobs = 3;
+        app.editor.set_text("still typing").unwrap();
+        app.update(Update::Run(Some(running(&app))));
+        assert!(!app.refresh_monitor_clock());
+        let mut dock = Vec::new();
+        let rule = app
+            .layout_progress(&mut dock, Some(("accent", app.working_label(100))), 100)
+            .unwrap();
+        assert!(rule.to_string().contains("esc to interrupt"));
+        let text = dock[0].to_string();
+        assert!(text.contains(&format!(
+            "2 monitors + 1 job · {}",
+            agents::short(check.job)
+        )));
+        assert!(text.contains("next in 48s") && !text.contains("/close"));
+        assert_eq!(app.editor.text(), "still typing");
+    }
 
     #[test]
     fn working_uses_the_editor_rule_without_moving_the_draft() {

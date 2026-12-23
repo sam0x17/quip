@@ -244,6 +244,8 @@ impl Store {
                 ),
                 params![id.to_string(), AgentSettings::MAX_FAN_OUT],
             )?,
+            monitor: monitor_progress(c, id, &jobs, cursor.accepted)?,
+            monitor_readings: monitor_readings(c, id, &cursor)?,
             cursor,
             sent,
             timer: turns::standalone_timer(c, id)?,
@@ -393,6 +395,126 @@ impl Store {
         }
         Ok((!badges.is_empty()).then_some(badges))
     }
+}
+
+// Look up only the bounded list of live jobs. A matching invocation
+// with no interval is a stream. An ordinary command returns no row.
+const MONITOR_CADENCE: &str = concat!(
+    "SELECT CASE WHEN json_type(monitor.record, '$.arguments.every_seconds') = 'integer'
+            AND json_extract(monitor.record, '$.arguments.every_seconds') BETWEEN 1 AND 1800
+            THEN json_extract(monitor.record, '$.arguments.every_seconds') END
+     FROM tools monitor WHERE monitor.id = ?1 AND monitor.run_id = ?2
+       AND monitor.session_id = ?3 AND ",
+    jobs::monitor_invocation!()
+);
+
+// Seek backward by recipient and sequence. Unary + keeps SQLite from
+// picking the sender index for self-mail. The typed system event gates
+// access to the body even if another message looks like a reading.
+macro_rules! monitor_mail {
+    () => {
+        " FROM mail m CROSS JOIN agent_mail a ON a.id = m.id
+          WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence <= ?3
+            AND +m.sender = m.recipient AND a.accepted_at IS NOT NULL
+            AND json_extract(a.record, '$.origin') = 'system'
+            AND json_extract(a.record, '$.event.kind') = 'monitor'"
+    };
+}
+
+const PENDING_READINGS: &str = concat!(
+    "SELECT json_object('id', m.id, 'accepted_at', a.accepted_at,
+                        'job', json_extract(a.record, '$.event.job'),
+                        'offset', json_extract(a.record, '$.event.offset'),
+                        'body', json_extract(m.record, '$.mail.body'))",
+    monitor_mail!(),
+    " ORDER BY m.sequence DESC LIMIT 120"
+);
+
+fn monitor_readings(
+    c: &Connection,
+    id: SessionId,
+    cursor: &MailboxCursor,
+) -> Result<Vec<MonitorReading>> {
+    if cursor.consumed == cursor.accepted {
+        return Ok(Vec::new());
+    }
+    let after = cursor.accepted.saturating_sub(u64::from(UNREAD_SCAN));
+    let mut readings = page_records(
+        c,
+        PENDING_READINGS,
+        params![
+            id.to_string(),
+            sql_integer(cursor.consumed.max(after))?,
+            sql_integer(cursor.accepted)?
+        ],
+    )?;
+    readings.reverse();
+    Ok(readings)
+}
+
+// Include already consumed observations in the clock. Match by job
+// even when several monitors have the same label.
+const LAST_READING: &str = concat!(
+    "SELECT a.accepted_at",
+    monitor_mail!(),
+    " AND json_extract(a.record, '$.event.job') = ?4 ORDER BY m.sequence DESC LIMIT 1"
+);
+
+fn monitor_progress(
+    c: &Connection,
+    id: SessionId,
+    jobs: &[JobRecord],
+    accepted: MailSequence,
+) -> Result<Option<MonitorProgress>> {
+    if jobs.is_empty() {
+        return Ok(None);
+    }
+    let key = id.to_string();
+    let mut cadence = c.prepare_cached(MONITOR_CADENCE)?;
+    let mut count = 0;
+    let mut selected: Option<(&JobRecord, Option<u32>)> = None;
+    for job in jobs {
+        let Some(interval) = cadence
+            .query_row(
+                params![job.tool_id.to_string(), job.run_id.to_string(), key],
+                |row| row.get::<_, Option<u32>>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        count += 1;
+        // Jobs arrive oldest first. Prefer a countdown over a stream.
+        if selected.is_none_or(|(_, current)| current.is_none() && interval.is_some()) {
+            selected = Some((job, interval));
+        }
+    }
+    let Some((job, every_seconds)) = selected else {
+        return Ok(None);
+    };
+    let last_reading_at = if accepted == 0 {
+        None
+    } else {
+        c.prepare_cached(LAST_READING)?
+            .query_row(
+                params![
+                    key,
+                    sql_integer(accepted.saturating_sub(u64::from(UNREAD_SCAN)))?,
+                    sql_integer(accepted)?,
+                    job.id.to_string()
+                ],
+                |row| crate::read_u64(row, 0),
+            )
+            .optional()?
+    };
+    Ok(Some(MonitorProgress {
+        job: job.id,
+        count,
+        started_at: job.started_at,
+        timeout_at: job.timeout_at,
+        every_seconds,
+        last_reading_at,
+    }))
 }
 
 /// Mail to `?1` after `?2` and before `?3`, at most `?4` messages: those
@@ -898,4 +1020,41 @@ fn unknown_call(c: &Connection, id: SessionId) -> Result<Option<String>> {
         Some(command) => format!("{name} `{}`", preview(&command, 48)),
         None => name,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_summary_seeks_by_mailbox_sequence_and_event_id() {
+        let store = Store::in_memory().unwrap();
+        let tx = store.connection.unchecked_transaction().unwrap();
+        schema::activate_jobs(&tx, None).unwrap();
+        for sql in [PENDING_READINGS, LAST_READING] {
+            let mut statement = tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let bindings = vec![0; statement.parameter_count()];
+            let plan = statement
+                .query_map(rusqlite::params_from_iter(bindings), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| {
+                    step.starts_with("SEARCH m ") && step.contains("recipient=? AND sequence>")
+                }),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH a ")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+    }
 }

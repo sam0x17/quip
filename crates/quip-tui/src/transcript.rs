@@ -281,12 +281,14 @@ pub(crate) enum Item {
     Saved { node: NodeId, bottom: bool },
     /// The `item`th message of a mail node: its row, or its card.
     Mail { node: NodeId, item: usize },
+    /// Observations can have a row before the model receives them.
+    Monitor(quip_types::MailId),
 }
 
 impl Item {
     fn node(&self) -> Option<NodeId> {
         match self {
-            Self::Tool(_) => None,
+            Self::Tool(_) | Self::Monitor(_) => None,
             Self::Row { node, .. }
             | Self::Thinking { node, .. }
             | Self::Skill { node, .. }
@@ -670,6 +672,8 @@ struct PreviewBlocks {
 /// Stores sanitized previews of one history window, never the entire session.
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
+    /// Read-only tail of mailbox readings. Never part of the node window.
+    monitor_readings: Vec<agent::MailView>,
     notices: VecDeque<Notice>,
     /// The tool calls of the reply streaming below the window, while one
     /// streams.
@@ -749,6 +753,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            monitor_readings: Vec::new(),
             notices: VecDeque::new(),
             reply: None,
             bytes: 0,
@@ -802,14 +807,89 @@ impl Transcript {
         for node in &nodes[start..] {
             self.append(node);
         }
-        // Clicks hold for items still in the window, as upstream keeps the
-        // components of the session it shows.
+        self.retain_clicks();
+    }
+
+    /// Preserve clicks on items still in the window or the pending tail.
+    fn retain_clicks(&mut self) {
         let mut overrides = std::mem::take(&mut self.overrides);
         overrides.retain(|item, _| match item.node() {
             Some(node) => self.contains_node(node),
-            None => matches!(item, Item::Tool(id) if self.shows_call(id)),
+            None => match item {
+                Item::Tool(id) => self.shows_call(id),
+                Item::Monitor(id) => self.shows_monitor(*id),
+                _ => false,
+            },
         });
         self.overrides = overrides;
+    }
+
+    fn delivered_monitors(&self) -> impl Iterator<Item = quip_types::MailId> + '_ {
+        self.entries
+            .iter()
+            .flat_map(|entry| match &entry.kind {
+                EntryKind::Mail(items) => items.as_slice(),
+                _ => &[],
+            })
+            .filter_map(agent::MailView::monitor_id)
+    }
+
+    pub(crate) fn shows_monitor(&self, id: quip_types::MailId) -> bool {
+        self.monitor_readings
+            .iter()
+            .any(|mail| mail.monitor_id() == Some(id))
+            || self.delivered_monitors().any(|saved| saved == id)
+    }
+
+    pub(crate) fn set_monitor_readings(
+        &mut self,
+        session: Option<SessionId>,
+        readings: &[quip_types::MonitorReading],
+    ) {
+        if readings.is_empty() && self.monitor_readings.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        if let Some(session) = session {
+            let mut seen = HashSet::new();
+            for reading in readings.iter().rev().take(120) {
+                if seen.insert(reading.id) {
+                    pending.push(agent::MailView::pending_monitor(session, reading));
+                }
+            }
+            pending.reverse();
+        }
+        if self.monitor_readings != pending {
+            self.monitor_readings = pending;
+            self.retain_clicks();
+            self.cached_width = None;
+        }
+    }
+
+    fn render_monitor_readings(&self, rows: &mut Rows, width: u16) {
+        if self.monitor_readings.is_empty() {
+            return;
+        }
+        // A history update and the next mailbox snapshot can arrive on
+        // different frames. The durable row always wins that overlap.
+        let delivered: HashSet<_> = self.delivered_monitors().collect();
+        for mail in &self.monitor_readings {
+            let Some(id) = mail.monitor_id().filter(|id| !delivered.contains(id)) else {
+                continue;
+            };
+            let target = Item::Monitor(id);
+            let open = !self.collapse.mail || self.display().expanded(&target);
+            let shown = if open {
+                agent::mail_card(rows, width, mail, &self.names)
+            } else {
+                let start = rows.pushed;
+                agent::mail_row(rows, width, mail, &self.names);
+                start..rows.pushed
+            };
+            if self.collapse.mail {
+                rows.region(shown, open, target, open);
+            }
+        }
     }
 
     /// Supplement a new entry if the daemon did not report the duration.
@@ -1527,7 +1607,7 @@ impl Transcript {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.monitor_readings.is_empty()
     }
 
     /// The first prompt's text, when the window starts where the chat does.
@@ -1768,6 +1848,7 @@ impl Transcript {
             }
             let pieces = self.group();
             self.assemble(&pieces, width, &mut rows);
+            self.render_monitor_readings(&mut rows, width);
             self.cache.last = pieces;
             let mut finished = rows.finish_with_marks(width);
             self.saved

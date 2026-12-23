@@ -3,7 +3,7 @@
 //! and the transcript keeps what it prepared for the nodes both windows
 //! hold instead of preparing the whole window again.
 
-use super::{Item, Transcript};
+use super::Transcript;
 use quip_types::ConversationNode;
 
 impl Transcript {
@@ -33,12 +33,7 @@ impl Transcript {
         }
         // `replace`'s rule for clicks: they hold for items still in the
         // window. The tests below compare the two after every step.
-        let mut overrides = std::mem::take(&mut self.overrides);
-        overrides.retain(|item, _| match item.node() {
-            Some(node) => self.contains_node(node),
-            None => matches!(item, Item::Tool(id) if self.shows_call(id)),
-        });
-        self.overrides = overrides;
+        self.retain_clicks();
     }
 }
 
@@ -59,6 +54,7 @@ fn continued(shown: &[ConversationNode], nodes: &[ConversationNode]) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Item;
     use quip_types::{BranchId, ContentBlock, Message, NodeId, NodePayload, Role, SessionId};
 
     fn node(payload: NodePayload) -> ConversationNode {

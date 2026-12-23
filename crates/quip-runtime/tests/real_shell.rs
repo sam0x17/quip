@@ -32,7 +32,15 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 9] = [
+const TESTS: [(&str, Test); 11] = [
+    (
+        "a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_window",
+        || Box::pin(a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_window()),
+    ),
+    (
+        "a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completion",
+        || Box::pin(a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completion()),
+    ),
     (
         "a_busy_chat_receives_a_monitor_batch_at_its_next_request",
         || Box::pin(a_busy_chat_receives_a_monitor_batch_at_its_next_request()),
@@ -228,6 +236,10 @@ async fn start() -> (Daemon, TcpListener, Client, Session) {
 }
 
 async fn start_with_limit(limit: usize) -> (Daemon, TcpListener, Client, Session) {
+    start_with_window(limit, 65_536).await
+}
+
+async fn start_with_window(limit: usize, window: u64) -> (Daemon, TcpListener, Client, Session) {
     let directory = tempfile::Builder::new()
         .prefix("quip-real-shell-")
         .tempdir_in("/tmp")
@@ -251,7 +263,7 @@ async fn start_with_limit(limit: usize) -> (Daemon, TcpListener, Client, Session
         &endpoint,
         "fixture-qwen",
         std::env::current_exe().unwrap(),
-        65_536,
+        window,
         4096,
     )
     .unwrap();
@@ -421,6 +433,169 @@ async fn a_busy_chat_receives_a_monitor_batch_at_its_next_request() {
     daemon.stop().await;
 }
 
+async fn a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_window() {
+    let (daemon, listener, mut client, session) = start_with_window(1, 32_768).await;
+    let path = daemon.cwd.join("readings");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    monitor_input(
+        &mut client,
+        &session,
+        "Watch traffic until the stream closes.",
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    let args = json!({"command":"cat readings", "monitor":"traffic", "timeout":60});
+    reply(&mut call, json!({"tool_calls":[{"index":0,"id":"watch","type":"function","function":{"name":"bash","arguments":args.to_string()}}]}), "tool_calls").await;
+    let (call, _) = request(&listener).await;
+    finish_answer(call, &mut client, session.id).await;
+    let mut writer = monitor_writer(&path).await;
+    writer.write_all(&b"healthy\n".repeat(70)).await.unwrap();
+    let summary = || ClientAction::GetMailboxSummary {
+        session_id: session.id,
+    };
+    bounded(async {
+        loop {
+            let ServerResult::MailboxSummary(state) = ask(&mut client, summary()).await else {
+                panic!("missing monitor summary")
+            };
+            if state.monitor_readings.len() == 70 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop(writer);
+    let (call, body) = request(&listener).await;
+    let text = body["messages"].to_string();
+    assert!(text.contains("64 quiet monitor readings"), "{text}");
+    assert!(text.contains("6 quiet monitor readings"), "{text}");
+    assert_eq!(
+        text.matches("Monitor event: healthy · traffic").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("Give one brief final summary").count(),
+        1,
+        "{text}"
+    );
+    finish_answer(call, &mut client, session.id).await;
+    let ServerResult::MailboxSummary(state) = ask(&mut client, summary()).await else {
+        panic!("missing monitor summary")
+    };
+    assert!(state.monitor_readings.is_empty() && state.monitor.is_none());
+    assert_eq!(state.cursor.accepted, state.cursor.consumed);
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+async fn a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completion() {
+    let (daemon, listener, mut client, session) = start().await;
+    let path = daemon.cwd.join("readings");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    monitor_input(&mut client, &session, "Watch traffic.").await;
+    let (mut call, _) = request(&listener).await;
+    let arguments = json!({"command":"cat readings", "monitor":"traffic", "timeout":60});
+    reply(&mut call, json!({"tool_calls":[{"index":0,"id":"traffic","type":"function","function":{"name":"bash","arguments":arguments.to_string()}}]}), "tool_calls").await;
+    let (call, _) = request(&listener).await;
+    finish_answer(call, &mut client, session.id).await;
+    let mut writer = monitor_writer(&path).await;
+    for (sample, pending) in [
+        ("02:55Z ok", 1),
+        ("02:56Z ok", 2),
+        ("02:57Z ! offline", 0),
+        ("02:58Z ! offline", 1),
+        ("02:59Z ok", 0),
+    ] {
+        writer
+            .write_all(format!("{sample}\n").as_bytes())
+            .await
+            .unwrap();
+        if pending == 0 {
+            let (call, body) = request(&listener).await;
+            let text = body["messages"].to_string();
+            assert_eq!(
+                text.matches(&format!("Monitor event: {sample} · traffic"))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert!(text.contains("Follow the user's reporting request here in chat."));
+            finish_answer(call, &mut client, session.id).await;
+            continue;
+        }
+        bounded(async {
+            loop {
+                let ServerResult::MailboxSummary(summary) = ask(
+                    &mut client,
+                    ClientAction::GetMailboxSummary {
+                        session_id: session.id,
+                    },
+                )
+                .await
+                else {
+                    panic!("missing monitor summary")
+                };
+                if summary.monitor_readings.len() == pending {
+                    let latest = &summary.monitor_readings[pending - 1];
+                    assert!(latest.body.contains(sample));
+                    assert_eq!(
+                        summary.monitor.unwrap().last_reading_at,
+                        Some(latest.accepted_at)
+                    );
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err()
+        );
+        if pending == 2 {
+            monitor_input(&mut client, &session, "Can you still hear me?").await;
+            let (call, body) = request(&listener).await;
+            let text = body["messages"].to_string();
+            assert!(text.contains("Can you still hear me?"));
+            assert!(text.contains("No separate reply for this reading."));
+            assert!(text.find("02:55Z ok").unwrap() < text.find("02:56Z ok").unwrap());
+            finish_answer(call, &mut client, session.id).await;
+        }
+    }
+    drop(writer);
+    let (call, body) = request(&listener).await;
+    let text = body["messages"].to_string();
+    assert_eq!(
+        text.matches("Give one brief final summary").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches(" · traffic").count(), 5, "{text}");
+    finish_answer(call, &mut client, session.id).await;
+    drop(client);
+    daemon.stop().await;
+}
+
 async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     let (daemon, listener, mut client, session) = start().await;
     let path = daemon.cwd.join("ticks");
@@ -431,10 +606,15 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
             .unwrap()
             .success()
     );
-    monitor_input(&mut client, &session, "Monitor the counts.").await;
+    monitor_input(
+        &mut client,
+        &session,
+        "Monitor the counts and report every reading.",
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     let arguments =
-        json!({"command":"cat ticks", "monitor":"fixture counts", "timeout":60}).to_string();
+        json!({"command":"cat ticks", "monitor":"fixture counts", "timeout":60, "report_each":true}).to_string();
     reply(&mut call, json!({"tool_calls":[{"index":0,"id":"watch","type":"function","function":{"name":"bash","arguments":arguments}}]}), "tool_calls").await;
     let (call, body) = request(&listener).await;
     let ServerResult::Jobs(jobs) = ask(

@@ -423,12 +423,13 @@ async fn run_client(
                 dirty = true;
             }
             _ = expiry.tick(), if app.refresh_agent_clock() || app.refresh_wake_clock()
+                || app.refresh_monitor_clock()
                 || app.anonymous.wait_since_ms.is_some()
                 || (app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral)) => {
                 if app.screen == Screen::Picker {
                     let _ = actions.try_send(Action::CheckEphemeral);
                 } else {
-                    // An idle parent or slow owner request needs one redraw per second.
+                    // Idle countdowns and long waits need one redraw per second.
                     frames.receive(Cause::Tick, dirty);
                     dirty = true;
                 }
@@ -1888,6 +1889,16 @@ impl App {
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
     }
 
+    fn sync_monitor_readings(&mut self) {
+        let readings = self
+            .mailbox
+            .as_ref()
+            .filter(|_| !self.older)
+            .map_or(&[][..], |summary| summary.monitor_readings.as_slice());
+        self.transcript
+            .set_monitor_readings(self.session.as_ref().map(|chat| chat.id), readings);
+    }
+
     fn update(&mut self, update: Update) {
         if matches!(
             update,
@@ -2048,6 +2059,7 @@ impl App {
                 }
                 self.agent = None;
                 self.mailbox = None;
+                self.sync_monitor_readings();
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
@@ -2131,6 +2143,9 @@ impl App {
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;
+                if !live {
+                    self.sync_monitor_readings();
+                }
                 if live {
                     self.retain_saved();
                 } else {
@@ -2734,7 +2749,12 @@ impl App {
                     if let Some(summary) = &summary {
                         self.transcript.fill_active_names(&summary.active_agents);
                     }
+                    let readings_changed = self.mailbox.as_ref().map(|m| &m.monitor_readings)
+                        != summary.as_ref().map(|m| &m.monitor_readings);
                     self.mailbox = summary;
+                    if readings_changed {
+                        self.sync_monitor_readings();
+                    }
                 }
             }
             Update::Upgrade { draft } => {
@@ -2962,6 +2982,7 @@ impl App {
             self.input.goal_pause = None;
             self.agent = None;
             self.mailbox = None;
+            self.sync_monitor_readings();
             self.agent_panel = Default::default();
             self.preview = None;
             self.stream = stream::Inspection::default();

@@ -609,7 +609,7 @@ pub(super) fn monitor_job(item: &quip_types::AgentInboxItem) -> Option<JobId> {
     }
 }
 
-/// One delivered message of a mail node, as its row and card show it.
+/// One saved message, including observations awaiting delivery to the model.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MailView {
     id: MailId,
@@ -634,6 +634,53 @@ pub(super) struct MailView {
 }
 
 impl MailView {
+    /// A reading has its own allowance for 2 KiB of output, a 120-byte
+    /// label, framing and a truncation marker. Use the same bounds before
+    /// and after delivery, including for imported records.
+    fn monitor_body(body: &str) -> String {
+        const LIMIT: usize = 2 * 1024 + 256;
+        let mut scan = LIMIT;
+        let (mut body, cut) = sanitize(body, LIMIT - TRUNCATED.len(), &mut scan);
+        if cut {
+            body.push_str(TRUNCATED);
+        }
+        body
+    }
+
+    /// Use the same expansion key before and after a model step consumes
+    /// the observation. A quiet reading does not yet have a history node.
+    pub(super) fn target(&self, node: quip_types::NodeId, item: usize) -> super::Item {
+        if self.monitor.is_some() {
+            super::Item::Monitor(self.id)
+        } else {
+            super::Item::Mail { node, item }
+        }
+    }
+
+    pub(super) fn monitor_id(&self) -> Option<MailId> {
+        self.monitor.map(|_| self.id)
+    }
+
+    /// A saved mailbox observation waiting to enter the transcript. Keep
+    /// command output literal and use only the daemon's typed metadata.
+    pub(super) fn pending_monitor(
+        session: SessionId,
+        reading: &quip_types::MonitorReading,
+    ) -> Self {
+        Self {
+            id: reading.id,
+            from: session,
+            from_name: None,
+            note: true,
+            monitor: Some((reading.job, Some(reading.accepted_at))),
+            kind: MailKind::Status,
+            origin: Some(AgentMailOrigin::System),
+            external: None,
+            sent_from: false,
+            body: Self::monitor_body(&reading.body),
+        }
+    }
+
     /// The agent the message names: its sender. A name the envelope
     /// recorded does not change with the name map.
     pub(super) fn from(&self) -> Option<SessionId> {
@@ -649,10 +696,10 @@ impl MailView {
         }
     }
 
-    /// The first `limit` messages of a mail node, their bodies within
-    /// `remaining` bytes, and the bytes they hold. A body that was cut, or
-    /// the last body when later messages were left out, ends with the
-    /// preview's truncation notice. Senders' names come from `envelope`.
+    /// The first `limit` messages of a mail node and the bytes they hold.
+    /// Ordinary mail shares `remaining` bytes. Each typed monitor reading
+    /// is bounded independently so that even a full batch keeps every row.
+    /// Both count against the transcript window.
     pub(super) fn of(
         items: &[quip_types::AgentInboxItem],
         envelope: Option<&MailEnvelope>,
@@ -662,17 +709,24 @@ impl MailView {
         let mut scan = MAX_SCAN_BYTES;
         let mut views: Vec<Self> = Vec::new();
         let mut bytes = 0;
-        let mut dropped = items.len() > limit;
+        let mut dropped = false;
         for item in items.iter().take(limit) {
-            if remaining < 64 + TRUNCATED.len() || scan == 0 {
-                dropped = true;
-                break;
-            }
             let mail = &item.item.mail;
-            let (mut body, cut) = sanitize(&mail.body, remaining - 64 - TRUNCATED.len(), &mut scan);
-            if cut {
-                body.push_str(TRUNCATED);
-            }
+            let monitor = monitor_job(item);
+            let body = if monitor.is_some() {
+                Self::monitor_body(&mail.body)
+            } else {
+                if remaining < 64 + TRUNCATED.len() || scan == 0 {
+                    dropped = true;
+                    continue;
+                }
+                let (mut body, cut) =
+                    sanitize(&mail.body, remaining - 64 - TRUNCATED.len(), &mut scan);
+                if cut {
+                    body.push_str(TRUNCATED);
+                }
+                body
+            };
             let origin = item.context.as_ref().map(|context| context.origin);
             let sender = item
                 .context
@@ -696,14 +750,16 @@ impl MailView {
                     .map(|party| fragment_of(&party.name, NAME_LIMIT)),
             };
             let size = body.len() + 64 + from_name.as_ref().map_or(0, String::len);
-            remaining = remaining.saturating_sub(size);
+            if monitor.is_none() {
+                remaining = remaining.saturating_sub(size);
+            }
             bytes += size;
             views.push(Self {
                 id: mail.id,
                 from: mail.from,
                 from_name,
                 note: mail.from == mail.to && origin != Some(AgentMailOrigin::External),
-                monitor: monitor_job(item).map(|job| {
+                monitor: monitor.map(|job| {
                     let accepted = envelope.and_then(|envelope| {
                         envelope
                             .accepted
@@ -727,8 +783,14 @@ impl MailView {
                 body,
             });
         }
-        if dropped
-            && let Some(last) = views.last_mut()
+        let omitted = if items.len() > limit {
+            views.last_mut()
+        } else if dropped {
+            views.iter_mut().rev().find(|view| view.monitor.is_none())
+        } else {
+            None
+        };
+        if let Some(last) = omitted
             && !last.body.ends_with(TRUNCATED)
         {
             last.body.push_str(TRUNCATED);

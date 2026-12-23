@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// The durable tool record distinguishes monitors from other shell jobs.
+/// Use the same check for recovery, delivery and the activity dashboard.
+macro_rules! monitor_invocation {
+    () => {
+        "json_extract(monitor.record, '$.name') = 'bash'
+         AND json_type(monitor.record, '$.arguments.monitor') = 'text'
+         AND length(trim(json_extract(monitor.record, '$.arguments.monitor'))) > 0"
+    };
+}
+
+pub(crate) use monitor_invocation;
+
 /// A job to record as its call detaches.
 #[derive(Clone, Debug)]
 pub struct NewJob {
@@ -170,6 +182,31 @@ impl Store {
         text: &str,
         now: TimestampMs,
     ) -> Result<bool> {
+        self.record_monitor_event(id, offset, label, text, now, false)
+    }
+
+    /// Save an observation for the terminal and the next natural model
+    /// request without starting a turn or releasing a wait.
+    pub fn quiet_monitor_event(
+        &mut self,
+        id: JobId,
+        offset: u64,
+        label: &str,
+        text: &str,
+        now: TimestampMs,
+    ) -> Result<bool> {
+        self.record_monitor_event(id, offset, label, text, now, true)
+    }
+
+    fn record_monitor_event(
+        &mut self,
+        id: JobId,
+        offset: u64,
+        label: &str,
+        text: &str,
+        now: TimestampMs,
+        quiet: bool,
+    ) -> Result<bool> {
         if offset == 0
             || label.len() > 120
             || label.trim().is_empty()
@@ -200,7 +237,12 @@ impl Store {
             system_headroom: 0,
             ..self.limits
         };
-        let sent = notices::send_notice(
+        let send = if quiet {
+            notices::send_quiet_notice
+        } else {
+            notices::send_notice
+        };
+        let sent = send(
             &tx,
             &limits,
             DEFAULT_PENDING_MAIL,
@@ -327,7 +369,7 @@ impl Store {
             return Ok(Some(job));
         }
         let monitor = monitor_for_session(&tx, &job)?;
-        let (event, body, attachments) = match ending {
+        let (event, mut body, attachments) = match ending {
             JobEnding::Exited {
                 exit_code,
                 timed_out,
@@ -389,6 +431,11 @@ impl Store {
                 sql_integer(job.ended_at.unwrap_or(now))?,
             ],
         )?;
+        // The provider recognizes this fixed prefix on system job endings
+        // only. Keep the summary instruction out of the saved output.
+        if monitor == Some(true) && !body.starts_with("Monitor ") {
+            body.insert_str(0, "Monitor stopped. ");
+        }
         if monitor != Some(false) {
             notices::send_job_notice(
                 &tx,
@@ -411,14 +458,14 @@ impl Store {
 /// command prefix, output or a label supplied by the caller.
 fn monitor_for_session(c: &Connection, job: &JobRecord) -> Result<Option<bool>> {
     Ok(c.query_row(
-        "SELECT s.archived = 0
+        concat!(
+            "SELECT s.archived = 0
                 AND NOT EXISTS(SELECT 1 FROM agents WHERE id = s.id AND state = 'cancelled')
-           FROM tools t JOIN runs r ON r.id = t.run_id AND r.session_id = t.session_id
+           FROM tools monitor JOIN runs r ON r.id = monitor.run_id AND r.session_id = monitor.session_id
            JOIN sessions s ON s.id = r.session_id
-          WHERE t.id = ?1 AND r.id = ?2 AND s.id = ?3
-            AND json_extract(t.record, '$.name') = 'bash'
-            AND json_type(t.record, '$.arguments.monitor') = 'text'
-            AND length(trim(json_extract(t.record, '$.arguments.monitor'))) > 0",
+          WHERE monitor.id = ?1 AND r.id = ?2 AND s.id = ?3 AND ",
+            monitor_invocation!()
+        ),
         params![
             job.tool_id.to_string(),
             job.run_id.to_string(),

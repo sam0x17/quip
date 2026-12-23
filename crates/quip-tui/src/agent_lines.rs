@@ -26,7 +26,11 @@ pub(crate) fn model_review(request: &ChildModelReview) -> [String; 6] {
 
 /// The pending area's agent lines, drawn below the upstream queued-input lines and
 /// their `Alt+Up` hint, in the same dim style.
-pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String> {
+pub(crate) fn pending(
+    summary: &MailboxSummary,
+    now: TimestampMs,
+    shows_monitor: impl Fn(MailId) -> bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for question in &summary.questions {
         lines.push(format!(
@@ -55,6 +59,9 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         // A note Quip wrote the chat about itself, such as a background
         // job's end, has no agent to name.
         if line.from == line.to {
+            if line.kind == MailKind::Status && shows_monitor(line.id) {
+                continue;
+            }
             lines.push(format!("Quip: {}", line.preview));
             continue;
         }
@@ -79,6 +86,9 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         lines.push(sent_line(sent));
     }
     for job in &summary.jobs {
+        if summary.monitor.as_ref().is_some_and(|m| m.job == job.id) {
+            continue;
+        }
         lines.push(format!(
             "Background: {} (job {}, {})",
             job.label,
@@ -434,7 +444,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0),
+            pending(&summary, 0, |_| false),
             [
                 "External · gent:alice (expects a reply): Can you review PR 12?",
                 "External · gent:alice: Can you review PR 12?",
@@ -480,7 +490,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0),
+            pending(&summary, 0, |_| false),
             [
                 format!("Agent question (Builder · {id}): Should I keep the old API?"),
                 "↳ /agents reply <answer>".into(),
@@ -496,7 +506,7 @@ mod tests {
             ..summary.clone()
         };
         assert_eq!(
-            pending(&two, 0)[1..3],
+            pending(&two, 0, |_| false)[1..3],
             [
                 format!(
                     "Agent question (Tester · {}): Which file?",
@@ -510,7 +520,7 @@ mod tests {
             ..two
         };
         assert_eq!(
-            pending(&three, 0)[2],
+            pending(&three, 0, |_| false)[2],
             "↳ 3 open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
         );
     }
@@ -572,7 +582,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0),
+            pending(&summary, 0, |_| false),
             [
                 "Quip: Your background command `make` (job 1) failed with exit code 7.",
                 "Held: chat paused. Resume to deliver 1 message.",

@@ -262,6 +262,7 @@ impl NativeTools {
                 background: false,
                 monitor: None,
                 every_seconds: None,
+                report_each: false,
             },
             context,
             cancellation,
@@ -368,8 +369,8 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run in this chat's directory with saved $SHELL (default /bin/sh). Quote globs in zsh, e.g. find . -name '*.yml'. Prefer background=true for long work. Keep final goal checks and commands inside the shell in the foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit. New sessions can survive. Detached jobs report automatically. For a requested watch in a saved chat set monitor to a label (1–120 bytes). Each line is data, up to 120 events. Stream once or repeat a read-only check with every_seconds, starting now. Monitors run in background for timeout seconds (whole 1–1800, default 300). Print concise lines and end your turn. Never sleep or poll just to wait. If offered use wake_timer for reminders, agent_wait kind=child for agents or kind=timer for delays. Otherwise omit timeout unless needed. Output is bounded.",
-            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"},"monitor":{"type":"string","minLength":1,"maxLength":120},"every_seconds":{"type":"integer","minimum":1,"maximum":1800}}),
+            "Chat directory, saved $SHELL (default /bin/sh). Quote zsh globs, e.g. find . -name '*.yml'. Use background=true for long jobs. Keep final checks and shell commands in foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit and reports job results. For a requested watch in a saved chat set monitor to a short label. Stream or repeat a read-only check with every_seconds starting now (background, timeout 1–1800s, default 300, 120 events). Print one stable line per check. Quip timestamps each. Prefix problems with '! ' from the first check. End turn. Quip shows all readings. Report only changes, problems and a final summary. Use report_each=true only if asked to comment on each. Never sleep or poll to wait. Use wake_timer or agent_wait kind=child or kind=timer if offered.",
+            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"},"monitor":{"type":"string","minLength":1,"maxLength":120},"every_seconds":{"type":"integer","minimum":1,"maximum":1800},"report_each":{"type":"boolean"}}),
             vec!["command"],
         ),
         (

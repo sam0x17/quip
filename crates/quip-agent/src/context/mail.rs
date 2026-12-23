@@ -38,6 +38,29 @@ pub(super) fn render(
         text.push_str(framing);
         text.push_str("\n\n");
     }
+    // Quiet samples establish or repeat a baseline. Changes and problems
+    // have their own waking entries. Keep those and all unrelated mail
+    // intact. The journal and terminal retain each individual reading.
+    let latest;
+    let items = if items.len() > 2 && items.iter().all(|i| i.quiet_monitor_job().is_some()) {
+        let mut jobs = std::collections::HashSet::new();
+        let mut selected: Vec<_> = items
+            .iter()
+            .rev()
+            .filter(|i| jobs.insert(i.quiet_monitor_job()))
+            .cloned()
+            .collect();
+        selected.reverse();
+        latest = selected;
+        let _ = writeln!(
+            text,
+            "Quip saved {} quiet monitor readings. Showing the latest per job. The chat has every reading.",
+            items.len()
+        );
+        &latest
+    } else {
+        items
+    };
     let plural = if items.len() == 1 { "" } else { "s" };
     let _ = writeln!(
         text,
@@ -260,14 +283,26 @@ fn entry(
         ),
         (MailKind::Redirect, None) => "Your new objective. No reply needed.".into(),
         (MailKind::Status, None)
+            if mail.from == mail.to && mail.body.starts_with("Monitor ")
+                && matches!(
+                    context.map(|item| (item.origin, item.event.as_ref())),
+                    Some((AgentMailOrigin::System, Some(MailEvent::JobExited { .. } | MailEvent::JobLost { .. })))
+                ) =>
+        {
+            "Give one brief final summary of this monitor in chat, including any problems or gaps. No mail reply.".into()
+        }
+        (MailKind::Status, None)
             if mail.from == mail.to
                 && matches!(
                     context.map(|item| (item.origin, item.event.as_ref())),
                     Some((AgentMailOrigin::System, Some(MailEvent::Monitor { .. })))
                 ) =>
         {
-            "Command output. Follow the user's reporting request here in chat. No mail reply."
-                .into()
+            if context.is_some_and(|item| item.quiet) {
+                "Monitor data for context. No separate reply for this reading.".into()
+            } else {
+                "Command output. Follow the user's reporting request here in chat. No mail reply.".into()
+            }
         }
         _ => "No reply needed.".into(),
     };

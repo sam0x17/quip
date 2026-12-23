@@ -2561,6 +2561,13 @@ during a one-off reply. Anonymous conversations stay out of this list.
 Scroll with the arrows, Page Up, Page Down or the mouse. Press R to refresh
 and Q, Escape or Ctrl+C to leave. Closing the view leaves all work running.
 
+Between turns, a chat with a command monitor shows `Monitoring` or
+`Monitor + bash` if another background command is also running. A named
+timer on the current branch shows `Wake scheduled`. That changes to
+`Wake due` when the deadline arrives. A due wake can wait for the chat to
+be available. Scheduled wakes alone use no model slot. Other work takes
+priority in the list. Open the chat and use `/ps` or `/timers` for details.
+
 On Linux the load bar covers the entire GPU. The VRAM bar shows total use,
 including Quip's share when the NVIDIA driver reports the worker's memory.
 The model shares those bytes across its slots. A placement such as
@@ -9016,9 +9023,33 @@ command permission to run. Standard output and error share the stream.
 Each nonblank line becomes an observation from Quip. The job ID and
 output offset identify it, so identical readings at different offsets
 remain distinct. Readings are filtered for known credentials and limited
-to 2 KiB each. They use ordinary mail delivery, including deferral during
+to 2 KiB each. If leading padding fills the preview before a reading,
+the event directs you to the saved output. Readings use ordinary mail
+delivery, including deferral during
 a pause and grouping at the next model request. End the turn after
 starting a monitor. The chat can take new input while it runs.
+
+Print one stable line per check. Quip adds the time. Prefix problems with
+`! ` so even the first reading can alert the chat. A healthy first line
+sets the baseline. Quip compares consecutive filtered previews, ignoring
+surrounding whitespace and an optional leading UTC minute like `02:55Z `.
+An unchanged reading stays visible without starting a model turn.
+A change, including a recovery, wakes the chat. Quip requests a final
+summary when the job ends. Set `report_each` to `true` when the user wants
+commentary on every reading.
+
+An unsuccessful check also reports its exit status. Quip compares this
+separately from the command's own line and reports when the command
+exits successfully again. For a long run of quiet samples, the model sees
+the count and latest reading per job in each batch. The chat keeps all
+the individual readings. A pending alert or ending reaches the same
+request even when the quiet samples span several batches.
+
+The chat shows the age of the last reading and counts down to the next
+scheduled check. A stream has no scheduled interval. With several monitors,
+the oldest scheduled monitor takes priority. The status line counts the
+others. The live view can show up to 120 pending readings from the latest
+512 mailbox entries. Older readings remain available in saved mail.
 
 Like other background jobs, monitors belong to the chat. Switching the
 active branch in that chat keeps the monitor and any pending readings.

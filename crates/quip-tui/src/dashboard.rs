@@ -506,7 +506,12 @@ impl Snapshot {
             let state = column(&chat.state, task_width);
             let state = if chat.state == "Idle" {
                 state.dark_gray()
-            } else if chat.state.starts_with("Wait") || chat.state == "Queued" {
+            } else if chat.state.starts_with("Wait")
+                || matches!(
+                    chat.state.as_str(),
+                    "Queued" | "Wake scheduled" | "Wake due"
+                )
+            {
                 state.yellow()
             } else {
                 state.green()
@@ -765,6 +770,32 @@ mod tests {
             wide.contains("Build") && wide.contains("finish downloading."),
             "{wide}"
         );
+    }
+
+    #[test]
+    fn wake_and_monitor_states_fit_compact_and_wide_screens() {
+        let states = ["Wake scheduled", "Wake due", "Monitoring", "Monitor + bash"];
+        let chats = states
+            .map(|state| ChatActivity {
+                state: state.into(),
+                started_at: None,
+                run_id: None,
+                ..activity("Watch")
+            })
+            .to_vec();
+        let mut view = View {
+            sample: Some(Snapshot {
+                chats: Some(chats),
+                ..Snapshot::default()
+            }),
+            ..Default::default()
+        };
+        for width in [44, 118] {
+            let text = screen(&mut view, width, 32);
+            for state in states {
+                assert!(text.contains(state), "{text}");
+            }
+        }
     }
 
     #[test]

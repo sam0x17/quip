@@ -21,93 +21,117 @@ pub(super) enum Staged {
 }
 
 impl Executor {
-    /// Stage a contiguous prefix of the session's unread mail in one node,
-    /// within the batch limits for a context window of `window` tokens. The
-    /// first message is always staged; the rest wait for a later request.
+    /// Stage one ordinary batch plus any quiet observations ahead of it.
+    /// A long watch must not spend the request on old samples while its
+    /// actual alert or completion notice is still waiting in the mailbox.
     pub(super) async fn stage_pending_mail(
         &self,
         lease: RunLease,
         branch: &Branch,
         window: u64,
-        framing: Option<String>,
+        mut framing: Option<String>,
         staging: MailStaging,
     ) -> Result<Staged, ExecutorError> {
-        let (cursor, pending) = self
-            .journal
-            .pending_agent_context(branch.session_id, MAIL_BATCH_ITEMS)
-            .await?;
-        let mut items = Vec::new();
-        // Leave space for the node, command and event envelopes.
-        let record = MAIL_BATCH_BYTES - 1024;
-        let budget = usize::try_from(crate::compaction::bytes_within(window / 5))
-            .unwrap_or(usize::MAX)
-            .min(record);
-        let mut used = MAIL_ENVELOPE_TEXT_BYTES;
-        let mut through = cursor.consumed;
-        for item in pending {
-            let limit = if items.is_empty() { record } else { budget };
-            let Some(bytes) =
-                serialized_size(&item, limit.saturating_sub(used + 1 + MAIL_ITEM_TEXT_BYTES))
-            else {
-                break;
-            };
-            used += bytes + 1 + MAIL_ITEM_TEXT_BYTES;
-            if through.checked_add(1) != Some(item.item.sequence) {
-                return Err(ExecutorError::Invariant(
-                    "pending agent mail contains a sequence gap".into(),
-                ));
+        let mut branch = branch.clone();
+        let mut snapshot = None;
+        loop {
+            let (cursor, pending) = self
+                .journal
+                .pending_agent_context(branch.session_id, MAIL_BATCH_ITEMS)
+                .await?;
+            // Only drain what was already waiting when we took the permit.
+            // A producer that keeps writing cannot delay dispatch indefinitely.
+            let end = *snapshot.get_or_insert(cursor.accepted);
+            let observations = pending
+                .first()
+                .is_some_and(|i| i.quiet_monitor_job().is_some());
+            let mut items = Vec::new();
+            // Leave space for the node, command and event envelopes.
+            let record = MAIL_BATCH_BYTES - 1024;
+            let budget = usize::try_from(crate::compaction::bytes_within(window / 5))
+                .unwrap_or(usize::MAX)
+                .min(record);
+            let mut used = MAIL_ENVELOPE_TEXT_BYTES;
+            let mut through = cursor.consumed;
+            for item in pending {
+                if item.item.sequence > end || (observations && item.quiet_monitor_job().is_none())
+                {
+                    break;
+                }
+                // A quiet-only node keeps all readings in history, but its
+                // provider projection only needs the latest sample per job.
+                let limit = if items.is_empty() || observations {
+                    record
+                } else {
+                    budget
+                };
+                let Some(bytes) =
+                    serialized_size(&item, limit.saturating_sub(used + 1 + MAIL_ITEM_TEXT_BYTES))
+                else {
+                    break;
+                };
+                used += bytes + 1 + MAIL_ITEM_TEXT_BYTES;
+                if through.checked_add(1) != Some(item.item.sequence) {
+                    return Err(ExecutorError::Invariant(
+                        "pending agent mail contains a sequence gap".into(),
+                    ));
+                }
+                through = item.item.sequence;
+                items.push(item);
             }
-            through = item.item.sequence;
-            items.push(item);
-        }
-        if items.is_empty() {
-            if cursor.accepted > cursor.consumed {
-                return Err(ExecutorError::Invariant(
-                    "the next pending agent message cannot be loaded within the journal limit"
-                        .into(),
-                ));
+            if items.is_empty() {
+                if cursor.accepted > cursor.consumed {
+                    return Err(ExecutorError::Invariant(
+                        "the next pending agent message cannot be loaded within the journal limit"
+                            .into(),
+                    ));
+                }
+                return Ok(Staged::Empty);
             }
-            return Ok(Staged::Empty);
-        }
-        let redirected = items.iter().any(|i| i.item.mail.kind == MailKind::Redirect);
-        if through > cursor.delivered {
-            self.command(Command::MarkMailDelivered {
-                session_id: branch.session_id,
-                through,
-            })
-            .await?;
-        }
-        let envelope = self
-            .journal
-            .mail_envelope(branch.session_id, items.clone())
-            .await?
-            .map(|mut envelope| {
-                crate::clock::date_mail(&mut envelope.accepted);
-                envelope.staging = Some(staging);
-                Box::new(envelope)
+            let redirected = items.iter().any(|i| i.item.mail.kind == MailKind::Redirect);
+            if through > cursor.delivered {
+                self.command(Command::MarkMailDelivered {
+                    session_id: branch.session_id,
+                    through,
+                })
+                .await?;
+            }
+            let envelope = self
+                .journal
+                .mail_envelope(branch.session_id, items.clone())
+                .await?
+                .map(|mut envelope| {
+                    crate::clock::date_mail(&mut envelope.accepted);
+                    envelope.staging = Some(staging);
+                    Box::new(envelope)
+                });
+            // Append and consume in one transaction. A failed append leaves the
+            // delivered prefix unread. After a successful append, retries rebuild
+            // this exact input from the branch instead of adding the batch again.
+            branch = self
+                .append_with_mail(
+                    lease,
+                    &branch,
+                    NodePayload::AgentMail {
+                        items,
+                        framing: framing.take(),
+                        envelope,
+                    },
+                    Some(MailConsumption {
+                        expected_consumed: cursor.consumed,
+                        through,
+                    }),
+                )
+                .await?;
+            if observations && through < end {
+                continue;
+            }
+            return Ok(if redirected {
+                Staged::Redirect
+            } else {
+                Staged::Messages
             });
-        // Append and consume in one transaction. A failed append leaves the
-        // delivered prefix unread. After a successful append, retries rebuild
-        // this exact input from the branch instead of adding the batch again.
-        self.append_with_mail(
-            lease,
-            branch,
-            NodePayload::AgentMail {
-                items,
-                framing,
-                envelope,
-            },
-            Some(MailConsumption {
-                expected_consumed: cursor.consumed,
-                through,
-            }),
-        )
-        .await?;
-        Ok(if redirected {
-            Staged::Redirect
-        } else {
-            Staged::Messages
-        })
+        }
     }
 
     /// Before the first model request of a full turn: asks the model for

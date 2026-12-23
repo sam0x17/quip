@@ -432,6 +432,11 @@ pub(super) async fn bash(
                 "Set monitor to a short label when using every_seconds".into(),
             ));
         }
+        if args.report_each {
+            return Err(refusal(
+                "Set monitor to a short label when using report_each".into(),
+            ));
+        }
         args.timeout.map(timeout_duration).transpose()?
     };
     if args.command.contains('\0') || args.command.len() > 1024 * 1024 {
@@ -478,7 +483,7 @@ pub(super) async fn execute_gated(
         GateSource::Agent(args) => (
             Some(args.command.as_str()),
             args.background,
-            args.monitor.as_deref(),
+            args.monitor.as_deref().map(|label| (label, args)),
         ),
         GateSource::User | GateSource::Git => (None, false, None),
     };
@@ -648,7 +653,7 @@ pub(super) async fn execute_gated(
     // byte. Keep the grant here while the host takes over the process and
     // its output pipe. Even a complete frame cannot execute on owner loss.
     if stop == Stop::Finished
-        && let Some(label) = monitor
+        && let Some((label, args)) = monitor
     {
         let mut grant = running.process.gate.take().expect("monitor gate");
         let identity = recorded.expect("monitor process recorded");
@@ -658,10 +663,8 @@ pub(super) async fn execute_gated(
             identity,
             command: detachable.expect("monitor command").into(),
             monitor: Some(label.into()),
-            every_seconds: match source {
-                GateSource::Agent(args) => args.every_seconds,
-                _ => None,
-            },
+            every_seconds: args.every_seconds,
+            report_each: args.report_each,
             deadline: execution_deadline,
             timeout,
             started,
@@ -754,6 +757,7 @@ pub(super) async fn execute_gated(
                 command: command.into(),
                 monitor: None,
                 every_seconds: None,
+                report_each: false,
                 deadline: execution_deadline,
                 started,
                 timeout,
@@ -1133,6 +1137,7 @@ pub struct BackgroundJob {
     command: String,
     monitor: Option<String>,
     every_seconds: Option<u32>,
+    report_each: bool,
     deadline: Option<Instant>,
     timeout: Option<Duration>,
     started: Instant,
@@ -1200,6 +1205,11 @@ impl BackgroundJob {
     /// Seconds between checks, absent for a streaming command.
     pub fn every_seconds(&self) -> Option<u32> {
         self.every_seconds
+    }
+
+    /// Whether the monitor requested commentary on every reading.
+    pub fn report_each(&self) -> bool {
+        self.report_each
     }
 
     /// The call’s timeout, or no execution deadline.
@@ -1348,6 +1358,7 @@ impl BackgroundJob {
             command,
             monitor,
             every_seconds: _,
+            report_each: _,
             deadline,
             timeout,
             helper: _,

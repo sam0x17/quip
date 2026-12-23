@@ -885,13 +885,9 @@ impl Transcript {
                         grouping.push_spaced(|spaced| Piece::Live { calls, spaced });
                     }
                 } else if let EntryKind::Mail(items) = &entry.kind {
-                    for item in 0..items.len() {
+                    for (item, mail) in items.iter().enumerate() {
                         let clickable = self.collapse.mail;
-                        let open = !clickable
-                            || display.expanded(&Item::Mail {
-                                node: entry.id,
-                                item,
-                            });
+                        let open = !clickable || display.expanded(&mail.target(entry.id, item));
                         // A card is spaced as custom cards are.
                         grouping.push_spaced(|spaced| Piece::Mail {
                             node: entry.id,
@@ -1318,10 +1314,7 @@ impl Transcript {
                         _ => None,
                     });
                 if let Some(mail) = mail {
-                    let region = Item::Mail {
-                        node: *node,
-                        item: *item,
-                    };
+                    let region = mail.target(*node, *item);
                     let shown = if *open {
                         agent::mail_card(&mut rows, width, mail, &self.names)
                     } else {

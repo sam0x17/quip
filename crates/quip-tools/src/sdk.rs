@@ -90,6 +90,9 @@ pub struct BashArgs {
     pub monitor: Option<String>,
     /// Run the monitored check immediately and again on this cadence.
     pub every_seconds: Option<u32>,
+    /// Request commentary on every monitor reading, including unchanged ones.
+    #[serde(default)]
+    pub report_each: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

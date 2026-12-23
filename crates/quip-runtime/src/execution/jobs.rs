@@ -389,6 +389,7 @@ impl JobMonitor {
             now.saturating_add(ms).min(JobRecord::NO_TIMEOUT - 1)
         });
         let process = job.identity().clone();
+        let report_each = job.report_each();
         let label = job
             .monitor()
             .map(|label| secrets.redact(label).into_owned());
@@ -477,6 +478,7 @@ impl JobMonitor {
                 job.monitor_reader(),
                 label,
                 secrets.clone(),
+                report_each,
             )),
             (Detached::Piped(_), Some(_)) => {
                 // The shell still holds the grant. Return the unstarted

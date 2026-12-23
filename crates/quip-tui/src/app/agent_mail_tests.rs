@@ -74,6 +74,106 @@ fn mailbox(app: &mut App, summary: MailboxSummary) {
     });
 }
 
+#[test]
+fn quiet_observations_arrive_between_turns_without_hiding_timers_or_the_draft() {
+    let mut app = super::tests::attached();
+    app.clock = render::Clock::Fixed {
+        since_start: Duration::ZERO,
+        now_ms: 10_515_000,
+    };
+    let session = app.session.as_ref().unwrap().id;
+    let job = JobId::new();
+    let id = MailId::new();
+    let mut summary = MailboxSummary {
+        running_jobs: 2,
+        jobs: vec![
+            BackgroundJob {
+                id: job,
+                label: "monitor-preview".into(),
+                started_at: 10_501_000,
+            },
+            BackgroundJob {
+                id: JobId::new(),
+                label: "cargo test".into(),
+                started_at: 10_501_000,
+            },
+        ],
+        monitor: Some(MonitorProgress {
+            job,
+            count: 1,
+            started_at: 10_501_000,
+            timeout_at: 10_681_000,
+            every_seconds: Some(60),
+            last_reading_at: Some(10_503_000),
+        }),
+        monitor_readings: vec![MonitorReading {
+            id,
+            job,
+            body: "Monitor event: 7/7 · requests".into(),
+            accepted_at: 10_503_000,
+            offset: 8,
+        }],
+        wake_timers: vec![WakeTimer {
+            invocation: ToolInvocationId::new(),
+            name: "reminder".into(),
+            prompt: "Check again".into(),
+            next_at: 10_575_000,
+            every_seconds: None,
+        }],
+        ..Default::default()
+    };
+    app.editor.set_text("a normal draft").unwrap();
+    mailbox(&mut app, summary.clone());
+    let rows = screen(&mut app).join("\n");
+    for expected in [
+        "Monitor event: 02:55Z 7/7 · requests",
+        "Monitoring + 1 job · last 12s ago · next in 46s",
+        "Background: cargo test",
+        "a normal draft",
+        "Wake in 1m 00s · reminder",
+    ] {
+        assert!(rows.contains(expected), "{expected}: {rows}");
+    }
+    assert!(!rows.contains("monitor-preview") && !rows.contains("Working ("));
+    assert!(!app.is_working());
+    assert!(app.refresh_monitor_clock());
+    // A waking observation can also appear in the normal unread list.
+    summary.unread = vec![MailLine {
+        id,
+        from: session,
+        to: session,
+        origin: AgentMailOrigin::System,
+        ..line(MailKind::Status, "", "", "7/7 · requests")
+    }];
+    mailbox(&mut app, summary.clone());
+    assert_eq!(screen(&mut app).join("\n").matches("7/7").count(), 1);
+    summary.unread.clear();
+    summary.monitor = None;
+    summary.running_jobs = 1;
+    summary.jobs.remove(0);
+    mailbox(&mut app, summary);
+    let rows = screen(&mut app).join("\n");
+    assert!(!rows.contains("Monitoring"));
+    assert!(rows.contains("7/7 · requests") && rows.contains("1 background terminal"));
+    assert!(!app.refresh_monitor_clock());
+    let history = |older| Update::History {
+        branch: app.branch.as_ref().unwrap().clone(),
+        nodes: Vec::new(),
+        older,
+        summaries: Vec::new(),
+        names: Default::default(),
+    };
+    let older = history(true);
+    let latest = history(false);
+    app.update(older);
+    assert!(!screen(&mut app).join("\n").contains("7/7"));
+    app.update(latest);
+    assert!(screen(&mut app).join("\n").contains("7/7"));
+    mailbox(&mut app, MailboxSummary::default());
+    assert!(!screen(&mut app).join("\n").contains("7/7"));
+    assert_eq!(app.editor.text(), "a normal draft");
+}
+
 /// The two queue sections and the editing shortcut.
 fn queue_block(screen: &[String]) -> Vec<String> {
     let hint = row(screen, "Alt+Up edit all queued messages");

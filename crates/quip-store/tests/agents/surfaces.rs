@@ -1263,3 +1263,168 @@ fn moving_a_finished_worktree_preserves_the_parents_pending_question() {
     assert!(claim.answer.is_some());
     assert_eq!(f.store.get_agent(child).unwrap(), moved);
 }
+
+fn detach_for_summary(
+    f: &mut Fixture,
+    lease: RunLease,
+    started_at: TimestampMs,
+    arguments: serde_json::Value,
+) -> JobId {
+    let tool = tool_call(f, lease, "bash", arguments, EffectKind::Unknown);
+    let mut job = jobs::job(f, lease, tool);
+    job.command = "Monitor · private-label".into();
+    job.started_at = started_at;
+    job.timeout_at = started_at + 120_000;
+    assert!(
+        f.store
+            .record_job(&job, quip_store::JobLimits::default(), 10)
+            .unwrap()
+    );
+    settle_wait_call(f, lease, tool);
+    job.id
+}
+
+#[test]
+fn monitor_progress_prefers_the_oldest_schedule_even_beyond_the_job_previews() {
+    use serde_json::json;
+
+    let mut f = Fixture::new();
+    let root = f.root;
+    let summary = |f: &Fixture| f.store.mailbox_summary(root, ENGINE, 30).unwrap();
+    let lease = f.run(root, f.branch);
+    detach_for_summary(
+        &mut f,
+        lease,
+        3,
+        json!({"command":"Monitor · private-label"}),
+    );
+    let empty = summary(&f);
+    let wire = serde_json::to_value(&empty).unwrap();
+    assert!(wire.get("monitor").is_none());
+    assert!(wire.get("monitor_readings").is_none());
+    assert_eq!(
+        serde_json::from_value::<MailboxSummary>(wire).unwrap(),
+        empty
+    );
+
+    let stream = detach_for_summary(
+        &mut f,
+        lease,
+        4,
+        json!({"command":"private-stream","monitor":"private-label"}),
+    );
+    let schedule = json!({"command":"private-check","monitor":"private-label","every_seconds":60});
+    let first = detach_for_summary(&mut f, lease, 5, schedule.clone());
+    let second = detach_for_summary(&mut f, lease, 6, schedule);
+    run_state(&mut f, lease, RunState::Completed);
+    let before = summary(&f);
+    assert_eq!(before.running_jobs, 4);
+    assert_eq!(before.jobs.len(), MailboxSummary::LINES);
+    assert!(!before.jobs.iter().any(|job| job.id == first));
+    assert_eq!(before.monitor.unwrap().last_reading_at, None);
+    for (job, now) in [(first, 12), (stream, 13)] {
+        assert!(
+            f.store
+                .quiet_monitor_event(job, 4, "private-label", "private-reading", now)
+                .unwrap()
+        );
+    }
+    f.reopen();
+    let progress = summary(&f).monitor.unwrap();
+    assert_eq!(
+        serde_json::to_value(progress).unwrap(),
+        json!({"job":first, "count":3, "started_at":5, "timeout_at":120_005,
+               "every_seconds":60, "last_reading_at":12})
+    );
+    let end = |f: &mut Fixture, id| {
+        let reason = "ended".into();
+        f.store
+            .end_job(id, &quip_store::JobEnding::Lost { reason }, 20)
+            .unwrap()
+            .unwrap();
+    };
+    end(&mut f, first);
+    let next = summary(&f).monitor.unwrap();
+    assert_eq!(
+        (next.job, next.count, next.last_reading_at),
+        (second, 2, None)
+    );
+    end(&mut f, second);
+    let live = summary(&f).monitor.unwrap();
+    assert_eq!(
+        (live.job, live.count, live.every_seconds),
+        (stream, 1, None)
+    );
+    assert_eq!(live.last_reading_at, Some(13));
+    end(&mut f, stream);
+    let after = summary(&f);
+    assert!(after.monitor.is_none());
+    assert_eq!(after.running_jobs, 1);
+    assert_eq!(after.monitor_readings.len(), 2);
+}
+
+#[test]
+fn pending_monitor_readings_show_only_recent_observations_until_consumed() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let job = detach_for_summary(
+        &mut f,
+        lease,
+        3,
+        serde_json::json!({"command":"private-command","monitor":"traffic"}),
+    );
+    run_state(&mut f, lease, RunState::Completed);
+    for offset in 1..=121 {
+        assert!(
+            f.store
+                .quiet_monitor_event(job, offset, "traffic", "ok", offset + 20)
+                .unwrap()
+        );
+    }
+    assert!(
+        f.store
+            .quiet_monitor_event(job, 121, "traffic", "retry", 142)
+            .unwrap()
+    );
+    f.reopen();
+    assert!(!f.store.agent_wake_pending(root).unwrap());
+    let quiet = f.store.mailbox_summary(root, ENGINE, 143).unwrap();
+    assert_eq!(quiet.monitor.unwrap().last_reading_at, Some(141));
+    assert_eq!(quiet.unread_count, 0);
+    let items = quiet.monitor_readings;
+    assert_eq!(items.len(), 120);
+    for (reading, offset) in items.iter().zip(2..=121) {
+        assert_eq!((reading.job, reading.offset), (job, offset));
+        assert_eq!(reading.accepted_at, offset + 20);
+        assert_eq!(reading.body, "Monitor event: ok · traffic");
+    }
+    let mail = f.store.read_agent_inbox(root, 120, 1).unwrap();
+    assert_eq!(items.last().unwrap().id, mail[0].item.mail.id);
+
+    let fake = ExternalMailRequest {
+        session_id: root,
+        sender: "outside".into(),
+        message_id: uuid::Uuid::now_v7(),
+        expects_reply: false,
+        body: "Monitor event: private-text · traffic".into(),
+    };
+    assert!(matches!(
+        f.store.deliver_external(&fake, &f.policy, 144).unwrap(),
+        ExternalMailOutcome::Accepted(_)
+    ));
+    assert!(
+        f.store
+            .monitor_event(job, 122, "traffic", "changed", 145)
+            .unwrap()
+    );
+    let pending = f.store.mailbox_summary(root, ENGINE, 146).unwrap();
+    assert_eq!(pending.monitor_readings.len(), 120);
+    assert_eq!(pending.monitor_readings[..119], items[1..]);
+    assert_eq!(pending.monitor_readings[119].offset, 122);
+    assert_eq!(pending.monitor.unwrap().last_reading_at, Some(145));
+    root_reads(&mut f, 147);
+    let consumed = f.store.mailbox_summary(root, ENGINE, 148).unwrap();
+    assert!(consumed.monitor_readings.is_empty());
+    assert_eq!(consumed.monitor.unwrap().last_reading_at, Some(145));
+}

@@ -216,6 +216,7 @@ fn repeat(request: RepeatRequest) -> io::Result<()> {
         .unwrap_or_default();
     let until = anchor + remaining.min(Duration::from_secs(u64::from(request.timeout_seconds)));
     let seconds = u64::from(request.every_seconds);
+    let mut failed = false;
     loop {
         let mut check = Command::new(&program);
         ssh_agent::refresh(&mut check);
@@ -230,7 +231,13 @@ fn repeat(request: RepeatRequest) -> io::Result<()> {
         writeln!(io::stdout().lock())?;
         if !status.success() {
             writeln!(io::stderr().lock(), "Monitor check failed ({status})")?;
+        } else if failed {
+            writeln!(
+                io::stdout().lock(),
+                "Monitor command exited successfully after a failure."
+            )?;
         }
+        failed = !status.success();
         super::shell::check_monitor_group()?;
         // Skip ticks missed by a slow command. Always keep the original
         // cadence, never launch checks concurrently or catch up in bursts.

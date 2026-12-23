@@ -10,9 +10,13 @@ journal format or the library APIs.
 
 ### Added
 
+- See active monitors and scheduled or due wakes between turns in
+  `quip status`. The dashboard keeps command output and reminders private.
 - Watch a command in a saved chat for up to 30 minutes. Quip can
   repeat a check or follow a stream and show each reading as a monitor
-  event while you keep chatting. Use `/ps` and `/stop JOB` to manage it.
+  event while you keep chatting. See the age of the latest reading and
+  the countdown to the next check. By default, Quip comments on changes
+  and problems and gives a final summary. Use `/ps` and `/stop JOB` to manage it.
 - See who's working without opening the agent list. The activity line
   names one to three agents and counts larger groups. Folded results
   also show names when space allows.

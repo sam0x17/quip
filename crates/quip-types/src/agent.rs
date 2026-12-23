@@ -1077,6 +1077,21 @@ pub struct AgentInboxItem {
 }
 
 impl AgentInboxItem {
+    /// A monitor sample saved for context that cannot wake its recipient.
+    pub fn quiet_monitor_job(&self) -> Option<JobId> {
+        let mail = &self.item.mail;
+        let context = self.context.as_ref()?;
+        if mail.from == mail.to
+            && mail.kind == MailKind::Status
+            && context.origin == AgentMailOrigin::System
+            && context.quiet
+            && let Some(MailEvent::Monitor { job, .. }) = context.event
+        {
+            return Some(job);
+        }
+        None
+    }
+
     /// An item as a mail node records it: the message and its provenance.
     pub fn new(item: MailItem, context: Option<AgentMailContext>) -> Self {
         Self {
@@ -1216,6 +1231,14 @@ pub struct MailboxSummary {
     /// Up to [`MailboxSummary::LINES`] of this chat's running jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<BackgroundJob>,
+    /// Timing for the oldest scheduled monitor, or the oldest stream.
+    /// These jobs also count toward `running_jobs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<MonitorProgress>,
+    /// Up to 120 pending readings in chronological order, including
+    /// quiet observations awaiting the next conversation step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitor_readings: Vec<MonitorReading>,
     /// The unclaimed timer of an idle root chat. A cancellation must name
     /// this exact invocation so a stale terminal cannot cancel a later wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1223,6 +1246,33 @@ pub struct MailboxSummary {
     /// Named reminders independent of the current turn and its waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wake_timers: Vec<WakeTimer>,
+}
+
+/// A live command monitor's timing, without its command, label or output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorProgress {
+    pub job: JobId,
+    /// All running monitors in this chat, including this one.
+    pub count: u32,
+    pub started_at: TimestampMs,
+    pub timeout_at: TimestampMs,
+    /// Streams have no scheduled interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_seconds: Option<u32>,
+    /// The latest observation in recent mail, even if it needed no reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reading_at: Option<TimestampMs>,
+}
+
+/// A reading awaiting consumption. Its mail ID also identifies the
+/// matching item once it reaches the saved conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorReading {
+    pub id: MailId,
+    pub job: JobId,
+    pub offset: u64,
+    pub body: String,
+    pub accepted_at: TimestampMs,
 }
 
 /// One future prompt on the branch where the user requested it.

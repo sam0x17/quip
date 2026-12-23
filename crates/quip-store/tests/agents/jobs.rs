@@ -52,6 +52,48 @@ fn monitor_deadline() -> JobEnding {
 }
 
 #[test]
+fn quiet_monitor_readings_survive_reopen_without_waking_or_duplicating() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let id = watch(&mut f, root, lease);
+    run_state(&mut f, lease, RunState::Completed);
+    for now in [12, 13] {
+        assert!(
+            f.store
+                .quiet_monitor_event(id, 6, "traffic", "23/23", now)
+                .unwrap()
+        );
+        f.reopen();
+        assert!(!f.store.agent_wake_pending(root).unwrap());
+        let summary = f.store.mailbox_summary(root, VIEW, now).unwrap();
+        assert_eq!(summary.monitor_readings.len(), 1);
+        assert_eq!(summary.monitor_readings[0].accepted_at, 12);
+    }
+    for now in [60_012, 60_013] {
+        assert!(
+            f.store
+                .monitor_event(id, 12, "traffic", "! 22/23", now)
+                .unwrap()
+        );
+        f.reopen();
+        assert!(f.store.agent_wake_pending(root).unwrap());
+    }
+    for now in [120_003, 120_004] {
+        f.store
+            .end_job(id, &monitor_deadline(), now)
+            .unwrap()
+            .unwrap();
+    }
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 3);
+    assert!(inbox[0].context.as_ref().unwrap().quiet);
+    assert!(!inbox[1].context.as_ref().unwrap().quiet);
+    assert!(inbox[2].item.mail.body.starts_with("Monitor ended"));
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
 fn a_monitor_wakes_the_chat_once_per_offset_and_reports_its_deadline_once() {
     let mut f = Fixture::new();
     let root = f.root;
@@ -285,6 +327,7 @@ fn a_monitor_that_exits_stops_or_is_lost_reports_the_actual_outcome() {
         let notices = f.store.read_agent_inbox(root, 0, 10).unwrap();
         assert_eq!(notices.len(), 1);
         let body = &notices[0].item.mail.body;
+        assert!(body.starts_with("Monitor "));
         assert!(body.contains(message), "{body}");
         assert!(!body.contains("last observation"));
         let summary = f.store.mailbox_summary(root, VIEW, 13).unwrap();

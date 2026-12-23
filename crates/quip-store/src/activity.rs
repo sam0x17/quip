@@ -182,17 +182,49 @@ fn activity_sql(version: u32) -> String {
         );
     }
     if version >= schema::JOB_SCHEMA_VERSION {
-        sources.push(
-            "SELECT session_id, 4, 'Running bash', min(started_at), NULL
-             FROM tool_jobs INDEXED BY tool_jobs_running
-             WHERE state='running' GROUP BY session_id",
-        );
+        // A plain command can imitate a monitor label. Check the durable
+        // invocation without exposing command text, arguments or job IDs.
+        sources.push(concat!(
+            "SELECT j.session_id, 4,
+                    CASE WHEN count(monitor.id)=0 THEN 'Running bash'
+                         WHEN count(monitor.id)=count(*) THEN 'Monitoring'
+                         ELSE 'Monitor + bash' END, min(j.started_at), NULL
+             FROM tool_jobs j INDEXED BY tool_jobs_running
+             LEFT JOIN tools monitor ON monitor.id=j.tool_id AND monitor.run_id=j.run_id
+                AND monitor.session_id=j.session_id
+                AND ",
+            agents::jobs::monitor_invocation!(),
+            "
+             WHERE j.state='running' GROUP BY j.session_id",
+        ));
     }
     if version >= schema::TIMER_SCHEMA_VERSION {
         sources.push(concat!(
             "SELECT w.session_id, 6, 'Waiting on timer', w.registered_at, NULL",
             standalone_timers!()
         ));
+    }
+    if version >= schema::WAKE_TIMER_SCHEMA_VERSION {
+        // Each chat can own 16 named schedules across all branches.
+        // Bound both scans before filtering held branches. Read only
+        // live schedules, never the historical invocation receipts.
+        sources.push(
+            "SELECT w.session_id, 7,
+                    CASE max(w.due) WHEN 1 THEN 'Wake due' ELSE 'Wake scheduled' END,
+                    NULL, NULL
+             FROM (
+               SELECT * FROM (
+                 SELECT session_id, branch_id, 1 AS due FROM wake_timers INDEXED BY wake_timers_due
+                 WHERE due=1 ORDER BY session_id, branch_id LIMIT ?1*16
+               ) UNION ALL SELECT * FROM (
+                 SELECT session_id, branch_id, 0 AS due FROM wake_timers INDEXED BY wake_timers_deadline
+                 WHERE due=0 ORDER BY next_at LIMIT ?1*16
+               )
+             ) w
+             CROSS JOIN sessions scheduled ON scheduled.id=w.session_id
+                  AND scheduled.active_branch=w.branch_id
+             WHERE scheduled.archived=0 AND scheduled.parent_id IS NULL GROUP BY w.session_id",
+        );
     }
     let mut excluded = "";
     if version >= schema::AGENT_SCHEMA_VERSION {
@@ -223,6 +255,7 @@ fn activity_sql(version: u32) -> String {
         .join(" UNION ALL ");
     // CROSS JOIN keeps the bounded work set on the outside of key lookups.
     // Only visible, genuinely active children contribute an idle root row.
+    // Order families with live work before roots that only have schedules.
     format!(
         "WITH work(id, priority, state, started_at, run_id) AS ({work}),
          ranked AS (
@@ -230,7 +263,7 @@ fn activity_sql(version: u32) -> String {
            FROM work w
          ),
          active AS (
-           SELECT w.id, s.root_id, w.state, w.started_at, w.run_id
+           SELECT w.id, s.root_id, w.state, w.started_at, w.run_id, w.priority
            FROM ranked w
            CROSS JOIN sessions s ON s.id=w.id
            CROSS JOIN sessions root ON root.id=s.root_id
@@ -247,7 +280,8 @@ fn activity_sql(version: u32) -> String {
                    'state', d.state, 'started_at', d.started_at, 'run_id', d.run_id,
                    {models})
          FROM display d CROSS JOIN sessions s ON s.id=d.id {joins}
-         ORDER BY s.root_id, s.id!=s.root_id, s.id LIMIT ?1"
+         ORDER BY s.root_id NOT IN (SELECT root_id FROM active WHERE priority<7),
+                  s.root_id, s.id!=s.root_id, s.id LIMIT ?1"
     )
 }
 
@@ -301,7 +335,7 @@ mod tests {
     fn activity_poll_uses_live_indexes_and_session_key_lookups() {
         let store = Store::in_memory().unwrap();
         let tx = store.connection.unchecked_transaction().unwrap();
-        schema::activate_timers(&tx, None).unwrap();
+        schema::activate_wake_timers(&tx, None).unwrap();
         let query = activity_sql(schema::version(&tx).unwrap());
         let plan = tx
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
@@ -318,6 +352,8 @@ mod tests {
             "user_shells_running",
             "tool_jobs_running",
             "agent_live_timers",
+            "wake_timers_due",
+            "wake_timers_deadline",
         ] {
             assert!(
                 plan.iter().any(|step| step.contains(index)),
@@ -325,7 +361,18 @@ mod tests {
             );
         }
         for alias in [
-            "s", "root", "closed", "a", "p", "e", "v", "owner", "source", "live",
+            "s",
+            "root",
+            "closed",
+            "a",
+            "p",
+            "e",
+            "v",
+            "owner",
+            "source",
+            "live",
+            "monitor",
+            "scheduled",
         ] {
             assert!(
                 plan.iter()
