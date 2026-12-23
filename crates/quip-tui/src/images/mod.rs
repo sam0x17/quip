@@ -176,6 +176,7 @@ pub(crate) fn prepare(
     bytes: &[u8],
     protocol: ImageProtocol,
 ) -> Result<Prepared, String> {
+    use image::ImageDecoder;
     let format = match media_type {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -189,7 +190,26 @@ pub(crate) fn prepare(
     let dimensions = read_image_dimensions(Cursor::new(bytes))
         .ok_or_else(|| format!("the {media_type} header names no size"))?;
     check_pixels(dimensions)?;
-    if protocol == ImageProtocol::Iterm2 {
+
+    // Even the formats sent unchanged must have a decodable first frame before
+    // the terminal can replace the fallback text. The worker runs this off the
+    // UI thread, one image at a time. Allow up to four 16-bit channels per pixel.
+    const MAX_DECODED_BYTES: u64 = MAX_PIXELS * 8;
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(dimensions.width);
+    limits.max_image_height = Some(dimensions.height);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    if decoder.dimensions() != (dimensions.width, dimensions.height) {
+        return Err("the image dimensions disagree with its header".into());
+    }
+    if decoder.total_bytes() > MAX_DECODED_BYTES {
+        return Err("the image exceeds the decoding budget".into());
+    }
+    if protocol == ImageProtocol::Iterm2 || format == image::ImageFormat::Png {
+        drop(image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?);
         return Ok(Prepared {
             base64: base64::engine::general_purpose::STANDARD
                 .encode(bytes)
@@ -197,11 +217,7 @@ pub(crate) fn prepare(
             dimensions,
         });
     }
-    let png = if format == image::ImageFormat::Png {
-        bytes.to_vec()
-    } else {
-        transcode(format, bytes)?
-    };
+    let png = transcode(decoder)?;
     let dimensions = read_image_dimensions(Cursor::new(&png))
         .ok_or_else(|| "the encoded PNG names no size".to_owned())?;
     Ok(Prepared {
@@ -225,16 +241,7 @@ fn check_pixels(dimensions: ImageDimensions) -> Result<(), String> {
     Ok(())
 }
 
-fn transcode(format: image::ImageFormat, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use image::ImageDecoder;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes));
-    reader.set_format(format);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS * 4 * 2);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-    let (width, height) = decoder.dimensions();
-    check_pixels(ImageDimensions { width, height })?;
+fn transcode(mut decoder: impl image::ImageDecoder) -> Result<Vec<u8>, String> {
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);

@@ -551,6 +551,36 @@ pub struct SystemPatch {
     pub tools_removed: Vec<String>,
 }
 
+/// One journaled system section for a change to the agent tools. The
+/// transcript only displays the exact built-in note, never arbitrary
+/// system text supplied by a project or an imported conversation.
+pub const COORDINATION_UPDATE_SECTION: &str = "quip_coordination_update_v1";
+pub const COORDINATION_UPDATE: &str = "[Quip update] This system notice comes from Quip. \
+    It adds no user request, permission or schedule. Main chats with wake_timer can set requested \
+    reminders. List them with /timers. Gent jobs stay separate. Agent capacity is an estimate. \
+    Use agent_wait for a child or delay without polling or shell sleep.";
+pub const REMINDER_OFFER_SECTION: &str = "quip_reminder_offer_v1";
+pub const REMINDER_OFFER: &str = "[Quip suggestion] This chat previously set a recurring Gent reminder. \
+    Want to move it to Quip? Ask this chat to move your Gent reminder. \
+    Quip will wait for a new request from you before checking or changing any schedule.";
+
+impl SystemPatch {
+    pub fn announces_coordination_update(&self) -> bool {
+        self.sections.iter().any(|(name, value)| {
+            name == COORDINATION_UPDATE_SECTION
+                && value.as_ref().and_then(SectionText::as_inline) == Some(COORDINATION_UPDATE)
+        })
+    }
+
+    pub fn offers_reminder_migration(&self) -> bool {
+        self.announces_coordination_update()
+            && self.sections.iter().any(|(name, value)| {
+                name == REMINDER_OFFER_SECTION
+                    && value.as_ref().and_then(SectionText::as_inline) == Some(REMINDER_OFFER)
+            })
+    }
+}
+
 /// Context-neutral history retained when converting another session format.
 /// The exact original record stays with the import's source provenance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

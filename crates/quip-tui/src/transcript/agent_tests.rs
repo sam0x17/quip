@@ -741,7 +741,10 @@ fn agent_list_and_result_fold_into_activity_rows() {
         );
     let mut transcript = chat.transcript(Appearance::default(), &family.names);
     let rows = text(&mut transcript, 120);
-    assert!(rows.contains(&" Checked agents".to_owned()), "{rows:#?}");
+    assert!(
+        rows.contains(&" Checked 2 agents (Reviewer, Tester)".to_owned()),
+        "{rows:#?}"
+    );
     assert!(
         rows.contains(&" Read Tester's result".to_owned()),
         "{rows:#?}"
@@ -763,7 +766,7 @@ fn agent_list_and_result_fold_into_activity_rows() {
     }
     assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
 
-    // In a group, one result read names whose it was, and more are counted.
+    // Several results name the agents in call order.
     let result = |call_id: &str, agent: SessionId, state: &str, reason: Value| {
         (
             call(call_id, "agent_result", json!({ "agent_id": agent })),
@@ -786,7 +789,7 @@ fn agent_list_and_result_fold_into_activity_rows() {
     let rows = text(&mut transcript, 120);
     for expected in [
         " [+] Checked agents, read Tester's result",
-        " [+] Read 2 agent results, checked agents",
+        " [+] Read 2 agent results, checked agents (Tester, Reviewer)",
     ] {
         assert!(
             rows.contains(&expected.to_owned()),
@@ -803,6 +806,78 @@ fn agent_list_and_result_fold_into_activity_rows() {
             "{expected:?} in {rows:#?}"
         );
     }
+}
+
+#[test]
+fn folded_agent_names_refresh_and_appear_once_per_small_group() {
+    let mut family = Family::new();
+    let builder = SessionId::new();
+    let fourth = SessionId::new();
+    let list = |ids: &[SessionId]| {
+        Value::Array(
+            ids.iter()
+                .map(|id| json!({"id":id,"objective":"test"}))
+                .collect(),
+        )
+        .to_string()
+    };
+    let children = [family.reviewer, family.tester, builder];
+    let result = json!([family.tester, "running", null, null]).to_string();
+    let read = |id| call(id, "agent_result", json!({"agent_id":family.tester}));
+    let mut chat = Chat::default();
+    chat.user("Who?")
+        .assistant(vec![
+            call("a", "agent_list", json!({})),
+            read("b"),
+            read("c"),
+        ])
+        .result("a", &list(&children), false)
+        .result("b", &result, false)
+        .result("c", &result, false)
+        .assistant(vec![ContentBlock::text("Checking once more.")])
+        .assistant(vec![call("d", "agent_list", json!({})), read("e")])
+        .result("d", &list(&children), false)
+        .result("e", &result, false)
+        .assistant(vec![ContentBlock::text("Another agent joined.")])
+        .assistant(vec![call("f", "agent_list", json!({}))])
+        .result(
+            "f",
+            &list(&[family.reviewer, family.tester, builder, fourth]),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 120);
+    assert!(
+        rows.contains(
+            &" [+] Checked 3 agents, read 2 agent results (Reviewer, Tester, +1)".to_owned()
+        ),
+        "{rows:#?}"
+    );
+    family.names.insert(builder, "Builder".into());
+    family.names.insert(fourth, "Fourth".into());
+    transcript.set_agent_names(&family.names);
+    let rows = text(&mut transcript, 120);
+    for expected in [
+        " [+] Checked 3 agents, read 2 agent results (Reviewer, Tester, Builder)",
+        " [+] Checked 3 agents, read Tester's result (also Reviewer, Builder)",
+        " Checked 4 agents",
+    ] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected} in {rows:#?}"
+        );
+    }
+    let narrow = text(&mut transcript, 48);
+    assert!(
+        narrow.contains(&" [+] Checked 3 agents, read 2 agent results".to_owned()),
+        "{narrow:#?}"
+    );
+    transcript.set_agent_names(&AgentNames::new());
+    let rows = text(&mut transcript, 120);
+    assert!(
+        rows.contains(&" [+] Checked 3 agents, read 2 agent results".to_owned()),
+        "{rows:#?}"
+    );
 }
 
 /// `agent_mail_read` reads whole messages and folds with the `reads`

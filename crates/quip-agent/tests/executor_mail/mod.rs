@@ -920,6 +920,8 @@ async fn controller_notes_restate_open_questions() {
         .to_string();
     assert!(checkpoint.contains("Questions you owe answers to:"));
     assert!(checkpoint.contains(&owed.to_string()));
+    assert!(checkpoint.contains("Child results arrive automatically."));
+    assert!(checkpoint.contains("Do not poll or use shell sleep."));
     // The question itself was unread, so it stays verbatim after the notes.
     assert!(retry.as_array().unwrap().iter().any(|message| {
         message["role"] == "tool"

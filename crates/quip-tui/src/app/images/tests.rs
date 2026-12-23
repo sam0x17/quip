@@ -1,4 +1,5 @@
 use super::*;
+mod viewer;
 use crate::{
     app::tests::{attached, redraw},
     images::{
@@ -175,13 +176,21 @@ fn anchor(app: &App) -> usize {
 /// A chat whose image the client holds, scrolled to show the image's first row at the top of
 /// the view from the next frame.
 fn ready(fill: char) -> (App, BlobRef, Arc<Prepared>, Terminal<TestBackend>) {
+    ready_for(fill, ImageProtocol::Kitty)
+}
+
+fn ready_for(
+    fill: char,
+    protocol: ImageProtocol,
+) -> (App, BlobRef, Arc<Prepared>, Terminal<TestBackend>) {
     let bytes = png(90, 45);
     let image = source(&bytes, fill);
     let mut app = chat(&[(image.clone(), SIZE)], 40);
-    let prepared = Arc::new(prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap());
+    app.capabilities.images = Some(protocol);
+    let prepared = Arc::new(prepare("image/png", &bytes, protocol).unwrap());
     app.update(Update::ImageFetched(
         image.sha256.clone(),
-        ImageProtocol::Kitty,
+        protocol,
         Ok(prepared.clone()),
     ));
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
@@ -946,12 +955,8 @@ fn the_regular_layout_prints_iterm2_images() {
     assert_eq!(plan, InlinePlan::Unchanged);
 }
 
-/// iTerm2 images are cells of the screen that a fullscreen redraw would erase, so in
-/// fullscreen, as in the reference agent's, tool results keep their fallback lines. The client
-/// still reads the images near the view, which the rows an exit leaves print, as the reference
-/// agent's do.
 #[test]
-fn fullscreen_keeps_iterm2_images_to_their_lines_and_the_exit_prints_them() {
+fn fullscreen_draws_iterm2_images_and_the_exit_prints_them() {
     let bytes = png(90, 45);
     let image = source(&bytes, 's');
     let mut app = chat(&[(image.clone(), SIZE)], 0);
@@ -959,12 +964,10 @@ fn fullscreen_keeps_iterm2_images_to_their_lines_and_the_exit_prints_them() {
     app.apply_appearance(expanded());
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
     redraw(&mut app, &mut terminal);
-    let fallback = |rows: &[String]| {
-        rows.iter()
-            .any(|row| row.starts_with(" [Image: [image/png] 90x45]"))
-    };
-    assert!(fallback(&screen(&terminal)), "{:#?}", screen(&terminal));
-    assert!(image_rows(&app).is_empty());
+    let row = anchor(&app) - app.view.shown.start;
+    assert!(screen(&terminal)[row].starts_with("[Image: [image/png] 90x45]"));
+    assert_eq!(image_rows(&app).len(), usize::from(FIT.rows));
+    assert!(app.take_image_commands().is_empty());
     assert_eq!(
         fetched_for(&mut app),
         Some((image.clone(), ImageProtocol::Iterm2))
@@ -976,12 +979,18 @@ fn fullscreen_keeps_iterm2_images_to_their_lines_and_the_exit_prints_them() {
         Ok(prepared.clone()),
     ));
     redraw(&mut app, &mut terminal);
-    // Held, it is still not drawn in fullscreen, and not read again.
-    assert!(fallback(&screen(&terminal)), "{:#?}", screen(&terminal));
-    assert!(image_rows(&app).is_empty());
+    let command = iterm2::display(&prepared.base64, FIT);
+    assert_eq!(
+        app.take_image_commands(),
+        format!("\x1b[{};1H{command}", row + 1)
+    );
+    assert!(app.images_engaged());
+    redraw(&mut app, &mut terminal);
     assert_eq!(fetched(&mut app), None);
     assert!(app.take_image_commands().is_empty());
+    app.before_terminal_stop();
     assert!(!app.images_engaged());
+    assert!(app.take_image_commands().is_empty());
     // The rows an exit leaves print it.
     let mut lines = app.exit_document(80, 40);
     let images = app.inline_images(&mut lines);
@@ -992,8 +1001,133 @@ fn fullscreen_keeps_iterm2_images_to_their_lines_and_the_exit_prints_them() {
     assert_eq!(lines[first].width(), 0);
 }
 
-/// A fullscreen chat on an iTerm2 terminal reads the images within a screen of the view, as it
-/// reads kitty's, though it does not draw them, and keeps them while the view wants them.
+/// iTerm2 places whole images. A partial view must fit them inside the visible rows.
+#[test]
+fn fullscreen_iterm2_preserves_the_dock_and_clears_vacated_cells() {
+    use ratatui::{backend::Backend, buffer::Cell};
+
+    let (mut app, _, prepared, mut terminal) = ready_for('i', ImageProtocol::Iterm2);
+    redraw(&mut app, &mut terminal);
+    let whole = iterm2::display(&prepared.base64, FIT);
+    assert_eq!(app.take_image_commands(), format!("\x1b[1;1H{whole}"));
+
+    // Simulate two cells of the image, which the terminal writes independently
+    // of ratatui. An unchanged frame must leave both in place.
+    let mut pixel = Cell::default();
+    pixel.set_symbol("#");
+    terminal
+        .backend_mut()
+        .draw([(0, 0, &pixel), (50, 0, &pixel)].into_iter())
+        .unwrap();
+    redraw(&mut app, &mut terminal);
+    assert!(app.take_image_commands().is_empty());
+    let top = |terminal: &Terminal<TestBackend>, x: u16| {
+        terminal.backend().buffer()[(x, 0)].symbol() == "#"
+    };
+    assert!(top(&terminal, 0) && top(&terminal, 50));
+
+    // Ten of fifteen rows fit. Its first cell remains and its 51st clears
+    // even though both frames had a blank cell beneath the image there.
+    let first = anchor(&app);
+    app.scroll.scroll_to(first + 5, true);
+    redraw(&mut app, &mut terminal);
+    let fit = Fit {
+        columns: 40,
+        rows: 10,
+    };
+    assert_eq!(
+        app.take_image_commands(),
+        format!("\x1b[1;1H{}", iterm2::display(&prepared.base64, fit))
+    );
+    assert!(top(&terminal, 0) && !top(&terminal, 50));
+    assert_eq!(app.images.placed[0].fit, fit);
+
+    // Only four rows of the image are visible above the composer.
+    let height = usize::from(app.view.area.height);
+    app.scroll.scroll_to(first + 4 - height, true);
+    redraw(&mut app, &mut terminal);
+    let placement = &app.images.placed[0];
+    assert_eq!(placement.fit.rows, 4);
+    assert_eq!(placement.fit.columns, 16);
+    assert_eq!(placement.y + placement.fit.rows, app.view.area.bottom());
+    assert!(app.take_image_commands().contains("width=16;height=4:"));
+    assert!(!top(&terminal, 0));
+}
+
+#[test]
+fn adjacent_iterm2_previews_draw_once_each_in_separate_rows() {
+    use crate::terminal::model::Screen;
+
+    let wide = png(90, 45);
+    let tall = png(37, 91);
+    let left = source(&wide, 'a');
+    let right = source(&tall, 'b');
+    let mut app = chat(&[(left.clone(), SIZE), (right.clone(), NARROW)], 0);
+    app.capabilities.images = Some(ImageProtocol::Iterm2);
+    let mut terminal = Terminal::new(TestBackend::new(80, 80)).unwrap();
+    let mut screen = Screen::new(80, 80);
+    redraw(&mut app, &mut terminal);
+    for (image, bytes) in [(left, wide), (right, tall)] {
+        app.update(Update::ImageFetched(
+            image.sha256,
+            ImageProtocol::Iterm2,
+            Ok(Arc::new(
+                prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap(),
+            )),
+        ));
+        redraw(&mut app, &mut terminal);
+        let commands = app.take_image_commands();
+        assert_eq!(commands.matches("]1337;").count(), 1);
+        screen.feed(commands.as_bytes());
+    }
+    let placed = screen.cell_images();
+    assert_eq!(placed.len(), 2);
+    assert_eq!((placed[0].columns, placed[0].rows), (60, 15));
+    assert_eq!((placed[1].columns, placed[1].rows), (25, 30));
+    assert!(placed[0].row + 15 < placed[1].row);
+    assert!(placed[1].row + 30 <= usize::from(app.view.area.bottom()));
+    redraw(&mut app, &mut terminal);
+    assert!(app.take_image_commands().is_empty());
+}
+
+#[test]
+fn iterm2_repaints_after_search_resize_or_protocol_change() {
+    let (mut app, image, _, mut terminal) = ready_for('j', ImageProtocol::Iterm2);
+    redraw(&mut app, &mut terminal);
+    let whole = app.take_image_commands();
+    assert!(whole.contains("]1337;"));
+    app.search = Some(Default::default());
+    redraw(&mut app, &mut terminal);
+    assert!(app.take_image_commands().is_empty());
+    assert!(!app.images_engaged());
+    app.search = None;
+    redraw(&mut app, &mut terminal);
+    assert_eq!(app.take_image_commands(), whole);
+    // A height-only resize keeps the width and the transcript wrapping.
+    terminal.backend_mut().resize(80, 42);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(app.take_image_commands(), whole);
+    app.preferences.ui.terminal.show_images = false;
+    redraw(&mut app, &mut terminal);
+    assert!(!app.images_engaged());
+    assert!(app.take_image_commands().is_empty());
+    assert_eq!(fetched(&mut app), None);
+    app.preferences.ui.terminal.show_images = true;
+    app.scroll.scroll_to(0, true);
+    redraw(&mut app, &mut terminal);
+    app.scroll.scroll_to(anchor(&app), true);
+    redraw(&mut app, &mut terminal);
+    assert_eq!(app.take_image_commands(), whole);
+
+    app.capabilities.images = Some(ImageProtocol::Kitty);
+    redraw(&mut app, &mut terminal);
+    assert!(!app.images_engaged());
+    assert!(app.take_image_commands().is_empty());
+    assert_eq!(fetched_for(&mut app), Some((image, ImageProtocol::Kitty)));
+}
+
+/// A fullscreen chat on an iTerm2 terminal reads images within a screen of the view
+/// and keeps them while the view wants them.
 #[test]
 fn fullscreen_reads_iterm2_images_near_the_view() {
     let bytes = png(90, 45);
@@ -1079,8 +1213,7 @@ fn a_new_image_protocol_reads_the_images_again_for_it() {
     assert!(Arc::ptr_eq(&shown.image, &iterm2));
 }
 
-/// Leaving kitty for iTerm2 in fullscreen deletes the images kitty holds, and the results show
-/// their fallback lines.
+/// Changing protocols deletes kitty's uploads before a fresh read for iTerm2.
 #[test]
 fn leaving_kitty_for_iterm2_in_fullscreen_deletes_its_images() {
     let (mut app, _, _, mut terminal) = ready('u');
@@ -1088,17 +1221,20 @@ fn leaving_kitty_for_iterm2_in_fullscreen_deletes_its_images() {
     redraw(&mut app, &mut terminal);
     assert!(app.take_image_commands().contains("a=p,"));
     app.capabilities.images = Some(ImageProtocol::Iterm2);
-    // The box above the image shows the fallback line now.
     let first = anchor(&app);
     app.scroll.scroll_to(first - 5, true);
     redraw(&mut app, &mut terminal);
     assert_eq!(app.take_image_commands(), kitty::DELETE_ALL);
     assert!(!app.images_engaged());
-    assert!(image_rows(&app).is_empty());
+    assert_eq!(image_rows(&app).len(), usize::from(FIT.rows));
     let rows = screen(&terminal);
     assert!(
         rows.iter()
-            .any(|row| row.starts_with(" [Image: [image/png] 90x45]")),
+            .any(|row| row.starts_with("[Image: [image/png] 90x45]")),
         "{rows:#?}"
     );
+    assert!(matches!(
+        fetched_for(&mut app),
+        Some((_, ImageProtocol::Iterm2))
+    ));
 }

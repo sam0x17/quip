@@ -73,7 +73,7 @@ pub(super) fn answer_run_refusal(text: String) -> ToolResult {
 
 /// The error result of a call refused before it did anything, with
 /// `denied` as its `permission_denied` content, when it has one.
-fn not_started(text: String, denied: Value) -> ToolResult {
+pub(super) fn not_started(text: String, denied: Value) -> ToolResult {
     let mut result = ToolResult::text(text);
     result.is_error = true;
     result.structured_content = if denied.is_null() {

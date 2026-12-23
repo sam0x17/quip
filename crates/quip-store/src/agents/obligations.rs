@@ -790,6 +790,18 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         if children.len() > NOTE_ENTRIES as usize {
             text.push_str("- and more; agent_list lists them all.\n");
         }
+        if children.iter().any(|child| {
+            matches!(
+                child.state,
+                AgentState::Pending | AgentState::Running | AgentState::Waiting
+            )
+        }) {
+            text.push_str(
+                "Child results arrive automatically. Answer outstanding questions first. \
+                 If blocked on a child, use agent_wait kind=child with its agent_id when available. \
+                 Do not poll or use shell sleep.\n",
+            );
+        }
         sections.push(text);
     }
     let held: Vec<(String, i64)> = {

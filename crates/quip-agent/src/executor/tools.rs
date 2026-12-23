@@ -7,6 +7,40 @@ pub(super) struct InspectedTools {
     pub pending: BTreeMap<String, ToolInvocation>,
     pub blocker: Option<String>,
     pub waiting: bool,
+    pub report: Option<ToolInvocationId>,
+}
+
+/// Recognize only a model's plain delay. Leave scripts, real commands,
+/// subsecond timing and explicit timeout tests to the shell. User shell
+/// commands have their own path and never pass through this check.
+fn delay_seconds(arguments: &serde_json::Value) -> Option<u32> {
+    use serde::Deserialize;
+
+    let args = quip_tools::BashArgs::deserialize(arguments).ok()?;
+    let command = args.command.trim();
+    if command.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut words = command
+        .strip_suffix(';')
+        .unwrap_or(command)
+        .split_ascii_whitespace();
+    if !matches!(words.next()?, "sleep" | "/bin/sleep" | "/usr/bin/sleep") {
+        return None;
+    }
+    let duration = words.next()?;
+    let (amount, scale) = match duration.as_bytes().last()? {
+        b's' => (&duration[..duration.len() - 1], 1),
+        b'm' => (&duration[..duration.len() - 1], 60),
+        b'h' => (&duration[..duration.len() - 1], 3600),
+        b'd' => (&duration[..duration.len() - 1], 86400),
+        _ => (duration, 1),
+    };
+    let seconds = amount.parse::<u32>().ok()?.checked_mul(scale)?;
+    (words.next().is_none()
+        && (1..=quip_types::AgentWait::MAX_TIMEOUT_SECONDS).contains(&seconds)
+        && args.timeout.is_none_or(|limit| limit >= f64::from(seconds)))
+    .then_some(seconds)
 }
 
 impl Executor {
@@ -132,8 +166,9 @@ impl Executor {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(decided) = self
-                .check_before_start(&name, &arguments, &self.tool_filter(&chain), &cancellation)
+            let filter = self.tool_filter(&chain);
+            let Some(mut decided) = self
+                .check_before_start(&name, &arguments, &filter, &cancellation)
                 .await?
             else {
                 return self
@@ -141,6 +176,23 @@ impl Executor {
                     .await
                     .map(Some);
             };
+            // Keep the original call and its outcome paired in the journal.
+            // A wait must be requested and registered as its own invocation.
+            if matches!(decided, Dispatch::Run)
+                && name == "bash"
+                && self.coordinated.is_some()
+                && filter.enables("agent_wait")
+                && let Some(seconds) = delay_seconds(&arguments)
+            {
+                decided = Dispatch::Refuse(super::refusal::not_started(
+                    format!(
+                        "Shell delay skipped. For a delay call agent_wait with kind=timer and timeout_seconds={seconds}. \
+                         For a child call agent_wait once with kind=child and agent_id. Background jobs report automatically. \
+                         If waiting is unavailable, end the turn."
+                    ),
+                    serde_json::Value::Null,
+                ));
+            }
             match decided {
                 Dispatch::Run => break chain,
                 Dispatch::Refuse(result) => {
@@ -549,6 +601,19 @@ impl Executor {
                 result.waiting |= tool.state == ToolState::Settled
                     && latest_group.contains(&tool.call_id)
                     && wait_registered(&tool);
+                // Only an isolated, successful send in this run can end it.
+                // A mixed batch may need its other results or error recovery.
+                if tool.state == ToolState::Settled
+                    && tool.name == "agent_send"
+                    && matches!(latest_group, [only] if only == &tool.call_id)
+                    && matches!(tool.arguments["kind"].as_str(), Some("result" | "answer"))
+                    && tool
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|outcome| !outcome.is_error)
+                {
+                    result.report = Some(tool.id);
+                }
                 if wanted.contains(tool.call_id.as_str()) {
                     result.pending.insert(tool.call_id.clone(), tool);
                 }
@@ -744,6 +809,46 @@ pub fn tool_effect(name: &str) -> EffectKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_standalone_shell_delays_that_fit_the_wait_timer_are_redirected() {
+        for (command, seconds) in [
+            ("sleep 5", 5),
+            (" /bin/sleep 14m; ", 840),
+            ("/usr/bin/sleep 1h", 3600),
+            ("sleep 1d", 86400),
+            ("sleep 2s", 2),
+        ] {
+            assert_eq!(delay_seconds(&json!({"command":command})), Some(seconds));
+        }
+        for command in [
+            "sleep 1 && make test",
+            "sleep 1; echo done",
+            "echo sleep 3",
+            "sleep 10 &",
+            "sleep $delay",
+            "sleep 0.1",
+            "sleep 86401",
+            "sleep 4294967295d",
+            "sleep 0",
+            "sleep 15\nexit 1",
+            "sleep\n30",
+        ] {
+            assert_eq!(delay_seconds(&json!({"command":command})), None);
+        }
+        assert_eq!(
+            delay_seconds(&json!({"command":"sleep 30","timeout":1})),
+            None
+        );
+        assert_eq!(
+            delay_seconds(&json!({"command":"sleep 30","timeout":30})),
+            Some(30)
+        );
+        assert_eq!(
+            delay_seconds(&json!({"command":"sleep 10","background":true,"timeout":12})),
+            Some(10)
+        );
+    }
 
     #[test]
     fn moved_details_keep_small_facts_beside_the_blob() {

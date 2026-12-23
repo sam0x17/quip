@@ -760,6 +760,7 @@ mod tests {
             summary: Some(Box::new(MailboxSummary {
                 active_agents: vec![ActiveAgent {
                     agent_id: id,
+                    assignment_event: Some(1),
                     name: "Kant".into(),
                     model: None,
                     effort: None,

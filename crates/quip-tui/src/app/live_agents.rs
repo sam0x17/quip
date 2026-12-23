@@ -2,7 +2,7 @@
 //! never a row number that could be reused as agents finish.
 use super::{Action, App, Screen, agents, render::truncate, safe_text};
 use crate::{keymap::Action::*, palette::role};
-use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use quip_types::{ActiveAgent, Session, SessionId, TurnPhase};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
@@ -13,6 +13,9 @@ mod label;
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) focus: Option<SessionId>,
+    // Opening the panel highlights a row for navigation only. An explicit
+    // selection pins cancellation to that assignment, even across refreshes.
+    selected: Option<(SessionId, u64)>,
     opened_child: Option<SessionId>,
     hits: Vec<Hit>,
 }
@@ -36,11 +39,19 @@ impl Panel {
         // leaves the panel and never interrupts the child on that press.
         self.opened_child = self.opened_child.filter(|&id| id == session.id);
         self.focus = session.parent_id.filter(|_| self.opened_child.is_some());
+        self.selected = None;
         self.clear_hits();
     }
 
     pub(super) fn clear_hits(&mut self) {
         self.hits.clear();
+    }
+
+    fn can_cancel(&self, child: &ActiveAgent) -> bool {
+        self.focus == Some(child.agent_id)
+            && self.selected.is_some_and(|(id, event)| {
+                id == child.agent_id && child.assignment_event == Some(event)
+            })
     }
 
     /// As for the composer, only rows left after top clipping receive clicks.
@@ -96,6 +107,34 @@ fn one_line(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn agent_name(child: &ActiveAgent) -> String {
+    let name = one_line(&child.name);
+    if name.is_empty() {
+        agents::short(child.agent_id)
+    } else {
+        name
+    }
+}
+
+/// Reserve room for each name before shortening any of them. A short
+/// name leaves its spare cells for the others, regardless of panel order.
+fn summary_names(groups: &[Vec<&ActiveAgent>], columns: usize) -> String {
+    let mut names: Vec<_> = groups
+        .iter()
+        .flatten()
+        .map(|child| agent_name(child))
+        .collect();
+    let mut order: Vec<_> = (0..names.len()).collect();
+    order.sort_by_key(|&i| names[i].width());
+    let mut budget = columns.saturating_sub(2 * names.len().saturating_sub(1));
+    for (index, i) in order.into_iter().enumerate() {
+        let width = budget / (names.len() - index);
+        names[i] = truncate(&names[i], width, "…");
+        budget = budget.saturating_sub(names[i].width());
+    }
+    names.join(", ")
 }
 
 /// Summary, rows and keyboard navigation use one order. Preserve first
@@ -243,7 +282,6 @@ impl App {
         let now = self.clock.now_ms();
         let elapsed = |start| Self::elapsed_label(now.saturating_sub(start) / 1_000);
         let count = children.len();
-        let plural = if count == 1 { "" } else { "s" };
         let mut oldest = first.started_at_ms;
         let mut phase = activity(first);
         for child in &children[1..] {
@@ -280,19 +318,56 @@ impl App {
         } else {
             format!("oldest {}", elapsed(oldest))
         };
-        let mut summary = format!("{marker} {count} sub-agent{plural} {phase} ({age}");
-        if available <= dock.len() + 8 && summary.width() + labels[0].width() + 6 > width {
-            summary = format!("{marker} {count} agent{plural} ({age}");
-        }
+        let summary = if count <= 3 {
+            // Leave space for the marker and padding. Move the timing
+            // onto the next row before shortening the names.
+            let names = summary_names(&groups, width.saturating_sub(7));
+            let full = format!("{marker} {names} · {phase} ({age}");
+            let columns = width.saturating_sub(5); // padding, comma and closing parenthesis
+            if full.width() <= columns {
+                Some(full)
+            } else if available > dock.len() + 8 && age.width() < columns {
+                self.agent_panel
+                    .row(dock, width, Target::Toggle, format!("{marker} {names}"));
+                if phase.width() + age.width() + 2 <= columns {
+                    Some(format!("{phase} ({age}"))
+                } else {
+                    Some(format!("({age}"))
+                }
+            } else if names.width() + age.width() + 6 <= columns {
+                Some(format!("{marker} {names} ({age}"))
+            } else {
+                self.agent_panel
+                    .row(dock, width, Target::Toggle, format!("{marker} {names}"));
+                None
+            }
+        } else {
+            let full = format!("{marker} {count} sub-agents {phase} ({age}");
+            if available <= dock.len() + 8 && full.width() + labels[0].width() + 6 > width {
+                Some(format!("{marker} {count} agents ({age}"))
+            } else {
+                Some(full)
+            }
+        };
         let hint = if let Some(index) = selected {
+            let close = if children
+                .iter()
+                .any(|child| self.agent_panel.can_cancel(child))
+            {
+                ""
+            } else {
+                &close
+            };
             format!(" · {}/{count}{open}{close}", index + 1)
         } else if expanded {
             format!(" · Selection ended{close}")
         } else {
             expand
         };
-        self.agent_panel
-            .summary(dock, width, available, summary, &labels, &hint);
+        if let Some(summary) = summary {
+            self.agent_panel
+                .summary(dock, width, available, summary, &labels, &hint);
+        }
         if !expanded {
             return;
         }
@@ -328,12 +403,29 @@ impl App {
                 dock.push(Line::styled(heading, role("accent")));
                 previous = Some(index);
             }
-            let mut name = one_line(&child.name);
-            if name.is_empty() {
-                name = agents::short(child.agent_id);
-            }
-            let name = truncate(&name, (width / 3).max(1), "…");
+            let name = truncate(&agent_name(child), (width / 3).max(1), "…");
             let mut row = format!("{name} · {} ({})", activity(child), times(child));
+            if self.agent_panel.can_cancel(child) {
+                let cancel = match self.keymap.text(AppInterrupt) {
+                    "escape" => "esc",
+                    key => key,
+                };
+                let close = match self.keymap.text(TuiEditorCursorLeft) {
+                    "left/ctrl+b" => "left",
+                    key => key,
+                };
+                let exit = if close.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {close} close")
+                };
+                let actions = format!("{cancel} cancel {name}{exit}");
+                if row.width() + actions.width() + 6 <= width {
+                    row.push_str(&format!(" · {actions}"));
+                } else {
+                    row = format!("{name} · {cancel} cancel{exit}");
+                }
+            }
             if rows == 1 {
                 row.push_str(" · ");
                 row.push_str(&labels[index]);
@@ -350,6 +442,7 @@ impl App {
     }
 
     pub(super) fn toggle_agents(&mut self) {
+        self.agent_panel.selected = None;
         let focus = self.agent_panel.focus.take();
         if focus.is_none() || focus == self.agent_parent() {
             self.focus = None;
@@ -422,20 +515,41 @@ impl App {
                 TuiSelectUp,
                 TuiSelectDown,
                 TuiSelectConfirm,
+                TuiEditorCursorLeft,
                 AppAgentsFocus,
             ],
             &key,
         ) {
-            Some(AppInterrupt | AppAgentsFocus) => self.agent_panel.focus = None,
+            Some(AppInterrupt) => {
+                if key.kind != KeyEventKind::Press {
+                    return true;
+                }
+                let cancel = self
+                    .active_agents()
+                    .iter()
+                    .any(|child| self.agent_panel.can_cancel(child));
+                self.agent_panel.focus = None;
+                self.agent_panel.selected = None;
+                if cancel {
+                    self.cancel_shown_agents(actions, Some(id));
+                }
+            }
+            Some(TuiEditorCursorLeft | AppAgentsFocus) => {
+                self.agent_panel.focus = None;
+                self.agent_panel.selected = None;
+            }
             Some(TuiSelectConfirm) => self.open_agent_chat(id, actions),
             Some(direction @ (TuiSelectUp | TuiSelectDown)) => {
+                if key.kind != KeyEventKind::Press {
+                    return true;
+                }
                 let parent = self.agent_parent();
                 let children: Vec<_> = grouped(self.active_agents())
                     .into_iter()
                     .flatten()
                     .collect();
                 let index = children.iter().position(|a| a.agent_id == id);
-                self.agent_panel.focus = if direction == TuiSelectDown {
+                let focus = if direction == TuiSelectDown {
                     let next = index.map_or(0, |i| i + 1);
                     Some(children.get(next).map_or(id, |a| a.agent_id))
                 } else if parent == Some(id) {
@@ -446,6 +560,12 @@ impl App {
                         .map(|i| children[i].agent_id)
                         .or(parent)
                 };
+                self.agent_panel.selected = children
+                    .iter()
+                    .find(|child| Some(child.agent_id) == focus)
+                    .filter(|_| !self.keymap.keys(AppInterrupt).is_empty())
+                    .and_then(|child| Some((child.agent_id, child.assignment_event?)));
+                self.agent_panel.focus = focus;
             }
             _ => {
                 self.agent_panel.focus = None;

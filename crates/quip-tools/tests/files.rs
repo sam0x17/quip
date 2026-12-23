@@ -611,6 +611,30 @@ async fn expired_mutation_deadline_prevents_file_or_directory_changes() {
 }
 
 #[tokio::test]
+async fn oversized_image_reads_explain_the_limit_and_allow_byte_ranges() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("chart.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(quip_types::MAX_UPLOAD_IMAGE_BYTES as u64 + 1)
+        .unwrap();
+    let result = fixture.call("read", json!({"path":"chart.png"})).await;
+    assert!(matches!(result, Err(ToolError::Invalid(note))
+        if note.contains("preview limit") && note.contains("byte_offset")));
+    let range = fixture
+        .call(
+            "read",
+            json!({"path":"chart.png","byte_offset":1,"byte_limit":3}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&range), "PNG");
+}
+
+#[tokio::test]
 async fn growing_image_still_obeys_the_smaller_artifact_limit() {
     use quip_tools::ArtifactSink;
     use quip_types::BlobRef;

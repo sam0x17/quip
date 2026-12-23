@@ -748,6 +748,20 @@ impl CoordinatedTools for ModelCoordination {
         self.wake_timers
     }
 
+    fn has_legacy_gent_reminder(
+        &self,
+        prefix: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let session = self.session;
+        Box::pin(async move {
+            self.coordination
+                .journal
+                .call(move |store| store.has_legacy_gent_reminder(session, &prefix))
+                .await
+                .unwrap_or(false)
+        })
+    }
+
     fn independent_child_room(&self, model: &str, tokens: u64) -> Option<(u16, u16)> {
         self.coordination
             .engine_routes
@@ -1436,7 +1450,7 @@ impl Supervisor {
 
 pub(crate) fn child_instruction(child: &AgentRecord) -> String {
     format!(
-        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message.\n\nDelegated task (JSON string): {}",
+        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Do this assignment yourself by default. Avoid delegating small steps or adding optional work. Parent messages arrive automatically. Never poll. After asking a question, you do not need agent_wait. End your turn and Quip wakes you with the answer. When done, finish with your final message or send agent_send kind result alone. Use kind answer for a question during work. Do not repeat an answer or send acknowledgements.\n\nDelegated task (JSON string): {}",
         child.id,
         child.parent_id,
         match child.workspace {

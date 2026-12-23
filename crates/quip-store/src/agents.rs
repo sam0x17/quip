@@ -834,6 +834,61 @@ impl Store {
         goal_child_states(&self.connection, id)
     }
 
+    /// Stop the direct assignments shown by the terminal and their subtrees.
+    /// A state change may advance the revision while the key is in flight.
+    /// A new assignment, even on the same child, invalidates the whole stop.
+    /// The count covers newly cancelled direct assignments only.
+    pub fn cancel_active_agents(
+        &mut self,
+        session_id: SessionId,
+        assignments: &[(AgentId, EventSequence)],
+        now: TimestampMs,
+    ) -> Result<u32> {
+        if assignments.is_empty() || assignments.len() > usize::from(AgentSettings::MAX_FAN_OUT) {
+            return Err(StoreError::Invalid(
+                "Invalid number of agents to stop.".into(),
+            ));
+        }
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        commands::writable_session(&tx, session_id)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cancelled = 0;
+        for &(id, assignment) in assignments {
+            if !seen.insert(id) {
+                return Err(StoreError::Invalid(
+                    "Duplicate agent in stop request.".into(),
+                ));
+            }
+            let mut child = find_agent(&tx, id)?.ok_or_else(|| missing_agent(id))?;
+            if child.parent_id != session_id || child.assignment_event != assignment {
+                return Err(StoreError::Conflict(
+                    "The agent assignments changed. Review /agents before stopping them.".into(),
+                ));
+            }
+            if child.state.is_terminal() {
+                continue;
+            }
+            // The keyboard stop itself tells the user. Sending cancellation
+            // mail or resolving a wait on this child would restart the chat.
+            tx.execute(
+                "UPDATE agent_waits SET retired=1
+                 WHERE session_id=?1 AND dependency_id=?2 AND retired=0",
+                params![session_id.to_string(), id.to_string()],
+            )?;
+            child.state = AgentState::Cancelled;
+            child.pause_cause = None;
+            child.reason = Some("Stopped by the user".into());
+            put_agent(&tx, &mut child, now)?;
+            cancel_children(&tx, Some(id), None, now)?;
+            cancelled += 1;
+        }
+        crate::txn::commit(tx, "agent.cancel_active", self.path.as_deref())?;
+        Ok(cancelled)
+    }
+
     pub fn agent_turn_permitted(&self, id: SessionId, branch: BranchId) -> Result<bool> {
         let Some(agent) = find_agent(&self.connection, id)? else {
             return Ok(true);
@@ -1523,6 +1578,7 @@ fn cancel_family(
         }
         for mut agent in agents {
             agent.state = AgentState::Cancelled;
+            agent.pause_cause = None;
             agent.reason = Some(reason.into());
             put_agent(connection, &mut agent, now)?;
         }

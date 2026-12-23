@@ -162,6 +162,9 @@ impl App {
             self.history_cells = Default::default();
             return;
         }
+        if self.draw_image_viewer(frame) {
+            return;
+        }
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
         let dock_height = (surface.dock.len() - from) as u16;
@@ -174,7 +177,13 @@ impl App {
 
         let rows = surface.document.len();
         let height = usize::from(document_height);
+        let previous_top = self.scroll.top();
         self.scroll.layout(rows, height);
+        // Keep the image in reach when the tail grew behind the viewer.
+        // With no new output the old following behaviour remains intact.
+        if std::mem::take(&mut self.images.restore_top) && self.scroll.top() > previous_top {
+            self.scroll.scroll_to(previous_top, true);
+        }
         if height > 0
             && self.focus_allowed()
             && let Some(hit) = &self.view.stream
@@ -315,6 +324,8 @@ impl App {
             .as_ref()
             .and_then(|_| super::search::overlay_rect(area));
         self.place_images(frame.buffer_mut(), (area.width, area.height), covered);
+        self.images.chat_frame = self.screen == Screen::Chat;
+        self.images.dismissed = false;
     }
 
     /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
@@ -1209,6 +1220,8 @@ impl App {
     /// `first_visible`. After the document shrinks the screen shows fewer
     /// than `height - 1` of its rows, and the rest are in scrollback.
     pub(super) fn inline_drawn(&mut self, width: u16, first_visible: usize) {
+        self.images.chat_frame = self.screen == Screen::Chat;
+        self.images.dismissed = false;
         // A shrink can leave more rows in scrollback than the size implies.
         for start in [
             &mut self.view.notice_start,
@@ -1307,7 +1320,15 @@ impl App {
         if let Some(session) = &self.session
             && !session.name.is_empty()
         {
-            cwd.push_str(&format!(" • {}", session.name));
+            if session.parent_id.is_some() {
+                let name = safe_text(&session.name)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                cwd = format!("{} • {cwd}", truncate(&name, (width / 2).max(1), "…"));
+            } else {
+                cwd.push_str(&format!(" • {}", session.name));
+            }
         }
         // Reserve room before appending the other controls. Their
         // status and any attachment transfer still take priority.
@@ -1571,7 +1592,18 @@ impl App {
         model.insert_str(0, prefix);
         let location = if self.input.closing {
             Line::styled(
-                truncate("Waiting for pause confirmation…", width, "..."),
+                truncate(
+                    if matches!(
+                        self.input.close_target,
+                        super::close::Target::CancellingAgents(_)
+                    ) {
+                        "Waiting for agent cancellation…"
+                    } else {
+                        "Waiting for pause confirmation…"
+                    },
+                    width,
+                    "...",
+                ),
                 role("accent"),
             )
         } else if self.input.close_hint_until.is_some() {
@@ -1582,6 +1614,8 @@ impl App {
                         self.keymap.text(AppClear),
                         if self.anonymous.active() {
                             "close and discard this anonymous chat"
+                        } else if self.input.close_agents.is_some() {
+                            "stop work, cancel agents and close · /close leaves work running"
                         } else if matches!(self.input.close_target, super::close::Target::Timer(_))
                         {
                             "cancel timer and close · /close leaves it running"

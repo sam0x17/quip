@@ -34,6 +34,8 @@ pub(super) struct Input {
     pub(super) suspend: bool,
     pub(super) close_hint_until: Option<Instant>,
     pub(super) close_target: super::close::Target,
+    pub(super) close_agents: Option<super::close::Agents>,
+    pub(super) interrupt_agents: Option<super::close::Agents>,
     pub(super) closing: bool,
     jump_forward: Option<bool>,
     /// The idle Escape on an empty editor that a second one within
@@ -45,6 +47,7 @@ impl Input {
     pub(super) fn disarm_close(&mut self) {
         self.close_hint_until = None;
         self.close_target = super::close::Target::Idle;
+        self.close_agents = None;
         self.closing = false;
     }
 
@@ -86,13 +89,17 @@ impl App {
         // A held Escape should dismiss only the foreground menu. A
         // remapped interrupt can also be a repeatable menu navigation key.
         if key.kind == KeyEventKind::Repeat
-            && key.code == KeyCode::Esc
-            && (self.keymap.matches(AppInterrupt, &key)
-                || self.keymap.matches(TuiSelectCancel, &key))
+            && (self.keymap.matches(AppImagesView, &key)
+                || (key.code == KeyCode::Esc
+                    && (self.keymap.matches(AppInterrupt, &key)
+                        || self.keymap.matches(TuiSelectCancel, &key))))
         {
             return false;
         }
         self.cancel_early_enter();
+        if self.image_viewer_key(key) {
+            return false;
+        }
         let clear = self.keymap.matches(AppClear, &key);
         if !clear {
             self.input.disarm_close();
@@ -382,7 +389,9 @@ impl App {
             AppInterrupt if self.saved.open() => self.close_saved(),
             AppInterrupt if self.stream.open() => self.close_stream(),
             AppInterrupt if self.is_working() => self.interrupt_or_steer(actions),
-            AppInterrupt if self.standalone_timer().is_some() => self.interrupt(actions),
+            AppInterrupt if self.standalone_timer().is_some() => {
+                self.interrupt_with_agents(actions)
+            }
             AppInterrupt if self.running_shell().is_some() => self.cancel_shell(actions),
             AppInterrupt if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions)
@@ -392,6 +401,9 @@ impl App {
             }
             AppInterrupt if self.shell_draft() => self.editor.cancel_recall_or_clear(),
             AppInterrupt if self.pending || self.switching => self.pause(actions),
+            AppInterrupt if !self.active_agents().is_empty() => {
+                self.cancel_shown_agents(actions, None);
+            }
             AppInterrupt if self.show_ssh_tip() => self.ssh_tip = false,
             AppInterrupt if self.editor.text().trim().is_empty() => {
                 self.double_escape(Instant::now(), actions)
@@ -441,6 +453,7 @@ impl App {
                 );
             }
             AppAgentsFocus => self.toggle_agents(),
+            AppImagesView => self.enlarge_image(None),
             AppItemsInspect => {
                 self.start_focus();
                 return false;
@@ -572,7 +585,7 @@ impl App {
     /// Escape before transcript search (env-robustness 4.5), so search does
     /// not open over it.
     pub(super) fn dialog_open(&self) -> bool {
-        self.tree.is_some() || self.modal_open()
+        self.tree.is_some() || self.modal_open() || self.viewing_image()
     }
 
     /// A running branch summary keeps the tree state, but displays the

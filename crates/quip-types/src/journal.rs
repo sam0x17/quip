@@ -181,6 +181,20 @@ impl Run {
             epoch: self.epoch,
         }
     }
+
+    /// The queue may be restored after a pause receipt, even if cleanup
+    /// fenced the attempt once while the client was stopping children.
+    pub fn matches_pause(&self, lease: RunLease) -> bool {
+        self.id == lease.run_id
+            && self.pause_requested
+            && match self.state {
+                RunState::Running | RunState::Waiting => self.epoch == lease.epoch,
+                RunState::Paused | RunState::Blocked | RunState::Interrupted => {
+                    lease.epoch.checked_add(1) == Some(self.epoch)
+                }
+                RunState::Cancelled | RunState::Completed => false,
+            }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -332,7 +332,7 @@ fn definitions() -> Vec<ToolDefinition> {
     let definitions = [
         (
             "read",
-            "Read a file or a full-output blob. Text offset is a 1-based line number. Images are returned as image content. Use offset/limit to continue lines, or byte_offset/byte_limit for giant lines and binary output; the two range modes cannot be combined.",
+            "Read a file or full-output blob. To preview an image for the user, read its path without byte ranges, even on text-only models. Use offset/limit for lines (1-based) or byte_offset/byte_limit for giant lines and binary output, never both.",
             json!({"path":{"type":"string"},"blob":blob,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"byte_limit":{"type":"integer","minimum":1}}),
             vec![],
         ),
@@ -350,7 +350,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run a command in this chat's working directory with its saved $SHELL (default /bin/sh). In zsh an unmatched glob can abort the command. Quote patterns for find, e.g. find . -name '*.yml'. For long work prefer background=true and keep the command in the foreground inside the shell. Keep final goal checks in the foreground. Avoid nohup, disown and trailing &. Quip stops remaining group members on shell exit. For terminal captures, bound the program inside the terminal too. A process that starts a new session can survive. In saved chats a user message can move a running command to the background. If detaching is unavailable the call waits. Respond to new input. Detached jobs report their exit automatically, so end your turn instead of polling or rerunning them. For user-requested reminders or recurring checks use wake_timer when offered. For a brief interruptible delay use agent_wait kind=timer instead of sleep. Omit timeout unless a deadline is needed (seconds). Output is bounded, with full captured output available by blob reference.",
+            "Run a command in this chat's working directory with its saved $SHELL (default /bin/sh). In zsh an unmatched glob can abort the command. Quote patterns for find, e.g. find . -name '*.yml'. For long work prefer background=true and keep the command in the foreground inside the shell. Keep final goal checks in the foreground. Avoid nohup, disown and trailing &. Quip stops remaining group members on shell exit. For terminal captures, bound the program inside the terminal too. A process that starts a new session can survive. In saved chats a user message can move a running command to the background. If detaching is unavailable the call waits. Respond to new input. Detached jobs report their exit automatically, so end your turn instead of polling or rerunning them. For user-requested reminders or recurring checks use wake_timer when offered. Never sleep or poll just to wait. If offered, use agent_wait kind=child for a child or kind=timer for a delay. Omit timeout unless a deadline is needed (seconds). Output is bounded, with full captured output available by blob reference.",
             json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"}}),
             vec!["command"],
         ),

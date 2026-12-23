@@ -744,6 +744,71 @@ async fn queued_image_attachments_dispatch_in_the_next_request() {
 }
 
 #[tokio::test]
+async fn native_read_saves_a_chat_preview_independently_of_model_vision() {
+    let qwen = ProviderProfile::qwen_omlx("fixture-qwen");
+    let text_only = ProviderProfile {
+        supports_images: false,
+        ..qwen.clone()
+    };
+    for (profile, blocked) in [
+        (qwen.clone(), false),
+        (qwen, true),
+        (text_only, false),
+        (
+            ProviderProfile::cascade_omlx("local-nemotron-cascade-3"),
+            false,
+        ),
+    ] {
+        let server = FakeServer::start(vec![
+            tool_reply("chart", "read", json!({"path":"chart.png"})),
+            answer("I attached the chart."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let vision = profile.supports_images && !blocked;
+        fixture.executor.provider =
+            OpenAiProvider::new(server.endpoint.clone(), profile, StreamLimits::default())
+                .unwrap()
+                .into();
+        fixture.executor.request_options.block_images = blocked;
+        let path = fixture.root.path().join("chart.png");
+        let bytes = png_file(960, 640, 1024, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+        std::fs::remove_file(path).unwrap();
+
+        let history = fixture.history();
+        let NodePayload::Message(result) = &history[history.len() - 2].payload else {
+            panic!("the read result should precede the answer");
+        };
+        assert_eq!(result.role, Role::Tool);
+        let ContentBlock::Image { source } = &result.content[0] else {
+            panic!("the saved tool result must still have its image");
+        };
+        assert_eq!(source.media_type, "image/png");
+        assert_eq!(
+            fixture
+                .executor
+                .blobs
+                .read_range(source, 0, bytes.len())
+                .unwrap(),
+            bytes
+        );
+
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(sent_images(&requests[1]).len(), usize::from(vision));
+        if !vision {
+            let messages = requests[1]["messages"].as_array().unwrap();
+            assert!(messages.iter().any(|message| {
+                message["role"] == "tool"
+                    && message_text(message).contains(quip_agent::bridge::BLOCKED_IMAGE_TEXT)
+            }));
+        }
+    }
+}
+
+#[tokio::test]
 async fn tool_result_images_dispatch_with_the_follow_up_request() {
     let server = FakeServer::start(vec![answer("The photo shows a desk.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());

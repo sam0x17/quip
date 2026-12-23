@@ -39,7 +39,7 @@ pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open
         .iter()
         .filter_map(|call| Some((call, call.exit_failure()?)))
         .collect();
-    let row = match calls {
+    let mut row = match calls {
         [call] => single(call),
         _ => {
             let mut row = Row::new(group_phrase(calls));
@@ -49,6 +49,9 @@ pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open
             row
         }
     };
+    if let Some(labels) = agent_names(calls) {
+        row.lines = Some(labels);
+    }
     row.push(rows, width, (calls.len() > 1).then_some(open));
     for (call, code) in failures {
         let last = last_line(call);
@@ -208,13 +211,12 @@ fn single(call: &CallView<'_>) -> Row {
         ToolKind::WebSearch => Row::target("Searched the web for", target),
         ToolKind::WebFetch => Row::target("Fetched", target),
         ToolKind::Skill => Row::target("Loaded skill", target),
-        ToolKind::AgentList => Row::new(vec![Phrase::text("Checked agents")]),
         ToolKind::AgentResult => Row::new(vec![Phrase::text(&format!(
             "Read {}",
             agent::result_words(call)
         ))]),
-        // Worded as a group of one: `Read mail 7f3a91c2`, `Read 2 messages`.
-        ToolKind::MailRead => Row::new(Vec::new()),
+        // Worded as a group of one, counting children or messages.
+        ToolKind::AgentList | ToolKind::MailRead => Row::new(Vec::new()),
         ToolKind::Shell => {
             let mut row = Row::target("Ran", target);
             row.lines = shell_lines(call);
@@ -240,6 +242,68 @@ fn single(call: &CallView<'_>) -> Row {
     row
 }
 
+/// Name each child once across the whole row, in order of appearance.
+/// The verb phrase already names a single result. This optional detail
+/// gives way to counts on narrow screens.
+fn agent_names(calls: &[CallView<'_>]) -> Option<String> {
+    let mut ids = Vec::new();
+    let mut results = 0;
+    let mut named = None;
+    for call in calls {
+        match call.agent() {
+            Some(agent::AgentCall::List) => {
+                let Some((count, children)) = call.listed_agents() else {
+                    continue;
+                };
+                if count > 3 || count != children.len() {
+                    return None;
+                }
+                for id in children {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            Some(agent::AgentCall::Result(id)) => {
+                results += 1;
+                let id = (*id)?;
+                named = Some(id);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            _ => continue,
+        }
+        if ids.len() > 3 {
+            return None;
+        }
+    }
+    let names = calls.first()?.names;
+    let shown = named.filter(|_| results == 1);
+    let shown_label = shown.and_then(|id| names.get(&id)).map(|s| s.trim());
+    let mut labels = Vec::new();
+    let mut missing = 0;
+    for id in ids {
+        if shown == Some(id) {
+            continue;
+        }
+        let label = names.get(&id).map_or("", |s| s.trim());
+        if label.is_empty() || Some(label) == shown_label || labels.contains(&label) {
+            missing += 1;
+        } else {
+            labels.push(label);
+        }
+    }
+    (!labels.is_empty()).then(|| {
+        let prefix = if shown.is_some() { "also " } else { "" };
+        let mut text = format!("{prefix}{}", labels.join(", "));
+        if missing > 0 {
+            text.push_str(&format!(", +{missing}"));
+        }
+        text
+    })
+}
+
 /// `Read 3 files, searched 2 patterns, ran 1 command`: each verb once, in
 /// the order its first call was made, with its count.
 fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
@@ -263,6 +327,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
     let mut mail = HashSet::new();
     // One result read names whose it was.
     let mut result = None;
+    let mut listed = None;
     for call in calls {
         let verb = match call.kind() {
             ToolKind::Read if call.image() => Verb::Image,
@@ -273,7 +338,10 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             ToolKind::WebFetch => Verb::Fetch,
             ToolKind::WebSearch => Verb::WebSearch,
             ToolKind::Skill => Verb::Skill,
-            ToolKind::AgentList => Verb::AgentList,
+            ToolKind::AgentList => {
+                listed = call.listed_agents().map(|(count, _)| count as u64);
+                Verb::AgentList
+            }
             ToolKind::AgentResult => {
                 result.get_or_insert(call);
                 Verb::AgentResult
@@ -318,7 +386,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             Verb::Fetch => ("fetched", "page", "pages"),
             Verb::WebSearch => ("made", "web search", "web searches"),
             Verb::Skill => ("loaded", "skill", "skills"),
-            Verb::AgentList => ("checked agents", "", ""),
+            Verb::AgentList => ("checked", "agent", "agents"),
             Verb::AgentResult => ("read", "agent result", "agent results"),
             Verb::Mail => ("read", "message", "messages"),
             Verb::Other => ("called", "tool", "tools"),
@@ -329,10 +397,16 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
         } else {
             phrase.push(Phrase::text(", "));
         }
-        if one.is_empty() {
-            phrase.push(Phrase::text(&word));
-            continue;
-        }
+        // Only one readable list has an unambiguous child count.
+        let count = if verb == Verb::AgentList {
+            let Some(children) = listed.filter(|&n| count == 1 && n > 0) else {
+                phrase.push(Phrase::text(&format!("{word} agents")));
+                continue;
+            };
+            children
+        } else {
+            count
+        };
         if let (Verb::AgentResult, 1, Some(call)) = (verb, count, result) {
             phrase.push(Phrase::text(&format!(
                 "{word} {}",
@@ -436,7 +510,7 @@ struct Row {
     /// Words after the target that belong to the verb phrase, which are cut
     /// with it.
     after: Option<String>,
-    /// The line or match count, or a detached command's job.
+    /// An optional detail such as a line count, agent names or a detached job.
     lines: Option<String>,
     time: Option<String>,
     diff: Option<Diff>,

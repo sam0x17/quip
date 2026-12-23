@@ -822,6 +822,11 @@ pub enum ClientAction {
         session_id: SessionId,
         invocation: ToolInvocationId,
     },
+    /// Cancel only the displayed direct assignments and their descendants.
+    CancelActiveAgents {
+        session_id: SessionId,
+        assignments: Vec<(AgentId, EventSequence)>,
+    },
     GoalCommand(Box<GoalRequest>),
     GetGoal {
         session_id: SessionId,
@@ -1226,6 +1231,7 @@ pub enum ServerResult {
     Jobs(Vec<JobRecord>),
     TimerCancelled(bool),
     WakeTimerCancelled(bool),
+    ActiveAgentsCancelled(u32),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

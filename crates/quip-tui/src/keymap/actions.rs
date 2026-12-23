@@ -258,6 +258,7 @@ actions! {
     AppSshLogin "app.ssh.login" App all(&["f6"]), "Sign in again while reconnecting over SSH";
     AppCopyRemoteDraft "app.session.copyRemoteDraft" SessionPicker all(&["f7"]), "Copy draft text after remote deletion";
     AppAgentsApproval "app.agents.approval" App all(&["alt+a"]), "Review a waiting approval";
+    AppImagesView "app.images.view" App all(&["alt+i"]), "Enlarge an image in view";
 }
 
 /// The number of upstream actions, which come first in [`Action::ALL`].
@@ -382,7 +383,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 6);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 7);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);
@@ -396,6 +397,7 @@ mod tests {
         for action in [
             Action::AppAgentsFocus,
             Action::AppItemsInspect,
+            Action::AppImagesView,
             Action::AppAgentsApproval,
         ] {
             assert!(!action.is_upstream());

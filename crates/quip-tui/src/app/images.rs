@@ -1,4 +1,4 @@
-//! Tool-result images on the terminal: which images to read in full, the kitty images that
+//! Tool-result images on the terminal: which images to read in full, the images that
 //! cover the rows the transcript reserved for them in fullscreen, and the images the regular
 //! layout prints.
 //!
@@ -9,10 +9,11 @@
 //! freed the images, so they are sent again. The client reads the images within a screen of the
 //! view and keeps them while the view wants them, whatever the cache's bounds, so that it never
 //! drops an image only to read it again; the bounds apply to the others, which stay in the
-//! terminal too, and an image the cache drops is deleted there. iTerm2 images are cells of the
-//! screen that a redraw erases, so the reference agent turns them off in fullscreen and its tool
-//! results show their fallback lines there, as Quip's do. The client still reads the iTerm2
-//! images near the view, which the call rows mark, for the rows an exit leaves.
+//! terminal too, and an image the cache drops is deleted there.
+//!
+//! iTerm2 draws images directly into cells. Reserve those cells in every frame so the terminal
+//! keeps the image until it moves or disappears. Unlike kitty, iTerm2 has no crop command.
+//! A partly visible image shrinks to fit the rows in view without covering the dock.
 //!
 //! In the regular layout an image is printed with its rows, as the reference agent prints it,
 //! with kitty's protocol or iTerm2's. Rows in scrollback cannot change without reprinting
@@ -34,6 +35,7 @@ use crate::{
     images::{
         CellSize, Fit, Prepared,
         cache::Cache,
+        iterm2,
         kitty::{self, Crop},
     },
     network::Action,
@@ -43,7 +45,11 @@ use crate::{
     transcript::ImageDisplay,
 };
 use quip_types::{BlobRef, image::ImageDimensions};
-use ratatui::{buffer::Buffer, layout::Rect, text::Line};
+use ratatui::{
+    buffer::{Buffer, CellDiffOption},
+    layout::Rect,
+    text::Line,
+};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -52,8 +58,17 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod viewer;
+
 /// The client's images and what the terminal holds of them.
 pub(super) struct Images {
+    viewer: Option<viewer::Viewer>,
+    /// Only the last chat frame can supply targets. A switch or a viewer
+    /// frame invalidates its hits before the next redraw.
+    pub(super) chat_frame: bool,
+    pub(super) dismissed: bool,
+    pub(super) restore_top: bool,
+    pressed: Option<(u16, u16, u32)>,
     cache: Cache,
     /// The image being read, by SHA-256. Images are read one at a time.
     fetching: Option<String>,
@@ -82,6 +97,11 @@ pub(super) struct Images {
 impl Default for Images {
     fn default() -> Self {
         Self {
+            viewer: None,
+            chat_frame: false,
+            dismissed: false,
+            restore_top: false,
+            pressed: None,
             cache: Cache::new(first_id()),
             fetching: None,
             failed: HashSet::new(),
@@ -131,20 +151,12 @@ impl App {
             .filter(|_| self.preferences.ui.terminal.show_images)
     }
 
-    /// How the transcript lays out tool-result images: inline while the client reads them,
-    /// except iTerm2's in fullscreen, which only the rows an exit leaves show, and outside
-    /// fullscreen only those the client holds. In fullscreen the client reads iTerm2 images
-    /// near the view all the same, so those rows show them.
+    /// Fullscreen keeps rows as soon as an image's size is known. In scrollback, keep
+    /// them only for images the client can already print.
     pub(super) fn image_display(&self) -> ImageDisplay {
         let terminal = self.preferences.ui.terminal;
-        let read = self.image_protocol();
-        let drawn = |protocol: &ImageProtocol| {
-            *protocol == ImageProtocol::Kitty || !self.fullscreen || self.images.leaving
-        };
-        let protocol = read.filter(drawn);
         ImageDisplay {
-            protocol,
-            marked: read.is_some() && protocol.is_none(),
+            protocol: self.image_protocol(),
             held_only: !self.fullscreen || self.images.leaving,
             width_cells: terminal.image_width_cells,
             cell: self.images.cell,
@@ -158,8 +170,12 @@ impl App {
         let Some(protocol) = self.capabilities.images else {
             return;
         };
-        let previous = self.images.protocol.replace(protocol);
-        if previous.is_none_or(|previous| previous == protocol) {
+        if self
+            .images
+            .protocol
+            .is_none_or(|previous| previous == protocol)
+        {
+            self.images.protocol = Some(protocol);
             return;
         }
         self.release_images();
@@ -225,14 +241,13 @@ impl App {
             }
         });
         let next = rows.into_iter().find_map(|row| {
-            row_images(&self.view.sources[row]).find_map(|source| {
-                let sha256 = &source.sha256;
-                // The regular layout also holds the images it printed.
-                let held = self.images.cache.contains(sha256)
-                    || (!self.fullscreen
-                        && self.images.printed.keys().any(|(key, _)| **key == **sha256));
-                (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(source))
-            })
+            let source = &self.view.sources[row].image.as_ref()?.source;
+            let sha256 = &source.sha256;
+            // The regular layout also holds the images it printed.
+            let held = self.images.cache.contains(sha256)
+                || (!self.fullscreen
+                    && self.images.printed.keys().any(|(key, _)| **key == **sha256));
+            (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(source))
         });
         if let Some(source) = next
             && let Ok(permit) = actions.try_reserve()
@@ -279,7 +294,10 @@ impl App {
     /// while the client holds it; until then its first row shows its fallback line.
     pub(super) fn find_images(&mut self, buffer: &mut Buffer, area: Rect, top: usize) {
         self.images.candidates.clear();
-        if self.image_display().protocol != Some(ImageProtocol::Kitty) {
+        let Some(protocol) = self.image_protocol() else {
+            return;
+        };
+        if area.is_empty() {
             return;
         }
         let mut y = 0;
@@ -311,20 +329,38 @@ impl App {
                 visible += 1;
             }
             if let Some((id, prepared)) = self.images.cache.get(&source.sha256) {
-                let columns = fit.columns.min(area.width);
-                let cells = Rect::new(area.x, area.y + y, columns, visible);
+                // Remove the whole fallback line even when the preview is narrower.
+                let cells = Rect::new(area.x, area.y + y, area.width, visible);
                 for position in cells.positions() {
                     if let Some(cell) = buffer.cell_mut(position) {
                         cell.reset();
                     }
                 }
+                let (fit, crop) = if protocol == ImageProtocol::Iterm2 {
+                    let fit = crate::images::fit(
+                        prepared.dimensions,
+                        fit.columns.min(area.width),
+                        Some(visible.min(iterm2::MAX_ROWS)),
+                        self.images.cell,
+                        false,
+                    );
+                    (
+                        fit,
+                        Crop {
+                            hidden: 0,
+                            visible: fit.rows,
+                        },
+                    )
+                } else {
+                    (fit, Crop { hidden, visible })
+                };
                 self.images.candidates.push(Placement {
                     key: source.sha256.as_str().into(),
                     id,
                     x: cells.x,
                     y: cells.y,
                     fit,
-                    crop: Crop { hidden, visible },
+                    crop,
                     dimensions: prepared.dimensions,
                     cells: 0,
                 });
@@ -340,11 +376,12 @@ impl App {
     /// the images go over the flashes, the selection and the jump button, as there.
     pub(super) fn place_images(
         &mut self,
-        buffer: &Buffer,
+        buffer: &mut Buffer,
         size: (u16, u16),
         covered: Option<Rect>,
     ) {
         let window = self.image_window();
+        let iterm = self.images.protocol == Some(ImageProtocol::Iterm2);
         let mut placements = std::mem::take(&mut self.images.candidates);
         placements.retain_mut(|placement| {
             let area = Rect::new(
@@ -358,6 +395,14 @@ impl App {
             );
             if covered.is_some_and(|covered| covered.intersects(area)) {
                 return false;
+            }
+            if iterm {
+                // The image owns these cells. Ratatui leaves them alone until a
+                // later frame drops the mark, when even blank cells are rewritten.
+                for position in area.positions() {
+                    buffer[position].set_diff_option(CellDiffOption::Skip);
+                }
+                return true;
             }
             let mut hasher = DefaultHasher::new();
             for position in area.positions() {
@@ -376,7 +421,24 @@ impl App {
             images.uploaded.clear();
             images.placed.clear();
         }
-        if cleared || placements != images.placed {
+        if iterm {
+            // iTerm2 cannot reuse an uploaded image by ID. Send only the
+            // placements that changed, even when their neighbours moved.
+            for placement in &placements {
+                if !images.placed.contains(placement)
+                    && let Some((_, prepared)) = images.cache.get(&placement.key)
+                {
+                    iterm2::place(
+                        &mut images.commands,
+                        placement.x,
+                        placement.y,
+                        &prepared.base64,
+                        placement.fit,
+                    );
+                }
+            }
+            images.placed = placements;
+        } else if cleared || placements != images.placed {
             if !images.placed.is_empty() {
                 images.commands.push_str(kitty::DELETE_PLACEMENTS);
             }
@@ -402,7 +464,9 @@ impl App {
             }
             images.placed = placements;
         }
-        let wanted = wanted(&self.view.sources, window);
+        let mut wanted = wanted(&self.view.sources, window);
+        // The enlarged image can stay onscreen as the transcript scrolls past it.
+        wanted.extend(images.placed.iter().map(|image| &*image.key));
         let dropped = images.cache.trim(|key| wanted.contains(key));
         for &id in &dropped {
             if images.uploaded.remove(&id) {
@@ -429,12 +493,18 @@ impl App {
     /// Delete every image the terminal holds for fullscreen, before it leaves fullscreen for a
     /// suspend, an external editor, the regular layout or the shell.
     pub(super) fn release_images(&mut self) {
+        self.images.pressed = None;
         if self.images.uploaded.is_empty() && self.images.placed.is_empty() {
             return;
         }
         self.images.uploaded.clear();
         self.images.placed.clear();
         self.images.size = None;
+        // Leaving the alternate screen removes iTerm2's cells. On a protocol
+        // switch the next frame replaces them just like any other moved image.
+        if self.images.protocol == Some(ImageProtocol::Iterm2) {
+            return;
+        }
         self.images.commands.push_str(kitty::DELETE_ALL);
         // Tests read the commands instead.
         #[cfg(not(test))]
@@ -531,23 +601,12 @@ impl App {
     }
 }
 
-/// The images a row covers or marks.
-fn row_images(source: &RowSource) -> impl Iterator<Item = &BlobRef> {
-    let covered = source.image.iter().map(|image| &*image.source);
-    let marked = source
-        .unshown_images
-        .iter()
-        .flat_map(|images| images.iter().map(|image| &**image));
-    covered.chain(marked)
-}
-
-/// The images with rows in `window` of the document whose rows come from `sources`, or marked
-/// on them, which the cache keeps whatever its bounds.
+/// Images with rows in `window` stay in the cache regardless of its bounds.
 fn wanted(sources: &super::render::DocumentView<RowSource>, window: Range<usize>) -> HashSet<&str> {
     window
         .filter_map(|row| sources.get(row))
-        .flat_map(row_images)
-        .map(|image| image.sha256.as_str())
+        .filter_map(|source| source.image.as_ref())
+        .map(|image| image.source.sha256.as_str())
         .collect()
 }
 

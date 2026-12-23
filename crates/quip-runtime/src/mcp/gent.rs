@@ -20,17 +20,21 @@ use std::{
 };
 
 /// Quip owns scheduled prompts. Identify the native integration by its
-/// capabilities, even under a custom server name. Incoming mail, including
-/// delivery of an existing Gent schedule, is independent of this catalog.
+/// capabilities, even under a custom server name. Old schedules belong to
+/// the originating chat. Leave it a way to inspect and retire those jobs.
 pub(super) fn omit_scheduling(raw: &HashMap<&str, &str>, tools: &mut Vec<ToolDefinition>) {
     if raw.values().any(|&name| name == "gent_file_paths")
         && raw.values().any(|&name| name == "gent_identity")
     {
-        tools.retain(|tool| {
-            !matches!(
-                raw.get(tool.name.as_str()).copied(),
-                Some("gent_wake_schedule" | "gent_wake_schedules" | "gent_wake_unschedule")
-            )
+        tools.retain_mut(|tool| {
+            let note = match raw.get(tool.name.as_str()).copied() {
+                Some("gent_wake_schedule") => return false,
+                Some("gent_wake_schedules") => "List legacy Gent jobs only on request. A queued message does not prove delivery. Before a requested move, check wake_timer list, capacity and compatibility. If unclear or duplicated, ask first.",
+                Some("gent_wake_unschedule") => "Remove one named legacy Gent job on request. A queued wake may still arrive. When migrating, verify removal before scheduling one matching check with wake_timer.",
+                _ => return true,
+            };
+            tool.description = note.into();
+            true
         });
     }
 }

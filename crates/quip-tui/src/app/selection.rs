@@ -1124,6 +1124,7 @@ impl App {
                 // press that selects no word or line can be such a click.
                 if self.selection.by_char() {
                     self.pressed_link = self.link_at(mouse.column, point);
+                    self.press_image(mouse);
                 }
                 Some(true)
             }
@@ -1179,7 +1180,9 @@ impl App {
                     match link {
                         Some(target) => self.open_link(&target, actions),
                         None => {
-                            if !self.click_stream(mouse.column, mouse.row, actions) {
+                            if !self.click_image(mouse)
+                                && !self.click_stream(mouse.column, mouse.row, actions)
+                            {
                                 self.click(mouse.column, mouse.row);
                             }
                         }

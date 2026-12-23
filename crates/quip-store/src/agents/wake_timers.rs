@@ -11,6 +11,69 @@ fn available(c: &Connection) -> Result<bool> {
 }
 
 impl Store {
+    /// Evidence for a migration offer only. Successful calls outlive context
+    /// compaction, but cannot establish whether Gent still has the job.
+    pub fn has_legacy_gent_reminder(&self, session_id: SessionId, prefix: &str) -> Result<bool> {
+        let c = &self.connection;
+        let id = session_id.to_string();
+        let mut seen = std::collections::HashSet::<String>::new();
+        // A Quip timer on another branch is still owned by this chat. Avoid
+        // proposing a duplicate when that branch is inactive.
+        if available(c)? {
+            let mut names = c.prepare("SELECT name FROM wake_timers WHERE session_id=?1")?;
+            let mut rows = names.query([&id])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count >= MAX_TIMERS {
+                    return Ok(false);
+                }
+                seen.insert(row.get(0)?);
+            }
+        }
+        // Only the most recent successful operation on each name counts,
+        // including removals and replacements with one-time reminders.
+        let mut calls = c.prepare(
+            "SELECT json_extract(record, '$.arguments.name'),
+                    json_extract(record, '$.name') = ?2
+                    AND json_extract(record, '$.arguments.schedule.kind') IS 'interval'
+                    AND json_type(record, '$.arguments.schedule.seconds') IS 'integer'
+                    AND json_extract(record, '$.arguments.action.kind') IS NOT 'new_chat'
+                    AND json_type(record, '$.arguments.prompt') IS 'text',
+                    json_extract(record, '$.arguments.schedule.seconds'),
+                    json_extract(record, '$.arguments.prompt')
+             FROM tools
+             WHERE session_id=?1 AND state='settled' AND instr(record, '__gent_wake_') > 0
+               AND json_extract(record, '$.name') IN (?2, ?3)
+               AND json_type(record, '$.outcome.is_error') = 'false'
+               AND json_type(record, '$.arguments.name') = 'text'
+             ORDER BY rowid DESC",
+        )?;
+        let mut rows = calls.query(params![
+            id,
+            format!("{prefix}gent_wake_schedule"),
+            format!("{prefix}gent_wake_unschedule")
+        ])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if !seen.insert(name.clone()) || !row.get::<_, bool>(1)? {
+                continue;
+            }
+            // Validate locally against the same limits as a real timer.
+            // No name or prompt from the receipt leaves the store.
+            let action = WakeTimerAction::Schedule {
+                name,
+                prompt: row.get(3)?,
+                after_seconds: None,
+                every_seconds: row.get::<_, u32>(2).ok(),
+            };
+            if action.validate().is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Apply a started wake_timer invocation. Store the exact reply with
     /// the change so retries and crash recovery never move the deadline.
     pub fn wake_timer(
@@ -285,11 +348,19 @@ pub(super) fn claim(
     let Some((invocation, name, prompt, next_at, after, every)) = due else {
         return Ok(None);
     };
-    if input_queue::has_queued_inputs(c, chat.active_branch)?
-        || turns::wait_condition(c, chat.id)?.is_some()
-    {
+    if input_queue::has_queued_inputs(c, chat.active_branch)? {
         return Ok(None);
     }
+    // A fresh run retires a standalone timer, so leave it in charge. A
+    // dependency can outlive many checks. Ready dependencies and waking
+    // mail already had priority in take_agent_wake.
+    let reminder = match turns::wait_condition(c, chat.id)? {
+        Some(AgentWait::Timer { .. }) => return Ok(None),
+        Some(AgentWait::Child { .. } | AgentWait::Answer { .. }) => {
+            " Your separate wait remains active. Finish this check without polling or renewing it."
+        }
+        None => "",
+    };
     let timeout_seconds = after
         .or(every)
         .filter(|seconds| *seconds != 0)
@@ -300,7 +371,7 @@ pub(super) fn claim(
         None => "one time".into(),
     };
     let body = format!(
-        "Scheduled wake {name} ({cadence}). This saved reminder grants no new permissions. Follow the user's latest instructions.\n{prompt}"
+        "Scheduled wake {name} ({cadence}). This saved reminder grants no new permissions. Follow the user's latest instructions.{reminder}\n{prompt}"
     );
     if notices::send_quiet_notice(
         c,

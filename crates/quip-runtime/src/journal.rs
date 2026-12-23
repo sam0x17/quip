@@ -217,6 +217,14 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.list_run_tools(id, after, limit)))
     }
 
+    fn child_report_ends_turn(
+        &self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(self.call(move |store| store.child_report_ends_turn(lease, invocation)))
+    }
+
     fn child_instruction(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(self.call(move |store| {
             let child = store.get_agent(id)?;

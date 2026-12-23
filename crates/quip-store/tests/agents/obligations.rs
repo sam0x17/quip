@@ -1343,4 +1343,9 @@ fn checkpoint_notes_count_held_mail_and_are_absent_without_relations() {
         "{notes}"
     );
     assert!(!notes.contains("Held mail"), "{notes}");
+    assert!(
+        notes.contains("Child results arrive automatically."),
+        "{notes}"
+    );
+    assert!(notes.contains("agent_wait kind=child"), "{notes}");
 }

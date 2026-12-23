@@ -1839,6 +1839,19 @@ impl CallView<'_> {
         }
     }
 
+    /// The full count, including any children outside the receipt's display budget.
+    pub(super) fn listed_agents(
+        &self,
+    ) -> Option<(usize, impl ExactSizeIterator<Item = SessionId> + '_)> {
+        let Receipt::List(children) = self.receipt()? else {
+            return None;
+        };
+        Some((
+            children.items.len() + children.more,
+            children.items.iter().map(|child| child.id),
+        ))
+    }
+
     fn spawned_id(&self) -> Option<SessionId> {
         match self.receipt()? {
             Receipt::Agent { id, .. } => *id,

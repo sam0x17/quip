@@ -3,7 +3,7 @@ use super::{
     resolve_read_path,
 };
 use crate::{EditArgs, ReadArgs, ToolError, ToolResult, WriteArgs};
-use quip_types::{ContentBlock, DiffCounter, DiffStat, ToolDisplay};
+use quip_types::{ContentBlock, DiffCounter, DiffStat, MAX_UPLOAD_IMAGE_BYTES, ToolDisplay};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -110,6 +110,14 @@ pub(crate) fn read(
                 "image exceeds the configured file limit".into(),
             ));
         }
+        // A larger image cannot be displayed or sent with the next request.
+        // Keep the turn usable and enforce the same bound if the file grows.
+        if length > MAX_UPLOAD_IMAGE_BYTES as u64 {
+            return Err(ToolError::Invalid(format!(
+                "image exceeds the {} MiB preview limit. Read a smaller copy or use byte_offset and byte_limit for raw bytes.",
+                MAX_UPLOAD_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
         let mut checked = CheckedReader {
             reader: &mut reader,
             cancel,
@@ -119,7 +127,10 @@ pub(crate) fn read(
         let reference = ctx.artifacts.store(
             media_type,
             &mut checked,
-            ctx.limits.max_file_bytes.min(ctx.limits.max_artifact_bytes),
+            ctx.limits
+                .max_file_bytes
+                .min(ctx.limits.max_artifact_bytes)
+                .min(MAX_UPLOAD_IMAGE_BYTES as u64),
         )?;
         return Ok(ToolResult {
             content: vec![ContentBlock::Image {

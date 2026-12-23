@@ -164,6 +164,14 @@ pub trait Journal: Send + Sync {
         after: Option<ToolInvocationId>,
         limit: u32,
     ) -> JournalFuture<'_, Vec<ToolInvocation>>;
+    /// Check a settled send against the current assignment and any questions still owed.
+    fn child_report_ends_turn(
+        &self,
+        _lease: RunLease,
+        _invocation: ToolInvocationId,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
     /// The current assignment after any consumed parent redirects.
     fn child_instruction(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
@@ -1064,7 +1072,8 @@ impl Executor {
                     &mut patch,
                     (permissions, &filter),
                     initialized_scope.as_ref(),
-                );
+                )
+                .await;
                 initialized_scope = Some((permissions, filter.clone()));
                 initialized_security = Some(security);
                 if patch != SystemPatch::default() {
@@ -1121,14 +1130,20 @@ impl Executor {
                 }
                 continue;
             }
-            // A registered wait ends the run like a final response, so queued
+            // A registered wait or a delivered report ends the run like a final response, so queued
             // input and unread mail are checked the same way. A run resumed
             // after its own final response checks that boundary again rather
             // than answer itself. A run that begins after an earlier run's
             // final response, such as a wake, still generates.
             let at_final_response = run.final_response.is_some()
                 && loaded.projection.message_source_ids().last() == run.final_response;
-            if (prior_tools.waiting || at_final_response) && !continuing {
+            let reported = match prior_tools.report {
+                Some(sent) if self.delegated && answer.is_none() && !continuing => {
+                    self.journal.child_report_ends_turn(lease, sent).await?
+                }
+                _ => false,
+            };
+            if (prior_tools.waiting || at_final_response || reported) && !continuing {
                 match self
                     .final_boundary(lease, self.queue_delivery(boundary_policy))
                     .await?
@@ -1553,10 +1568,10 @@ impl Executor {
                     .await?;
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
-                // Keep prior image-bearing conversations usable when switching to
-                // a text-only model. The live setting is still checked separately.
+                // Keep images in chat history for the client, including new tool
+                // previews requested by a text-only model.
                 let text_only = block_images
-                    || matches!(provider, ModelProvider::OpenAiChat(local) if local.profile().cascade);
+                    || matches!(provider, ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
                 let mut costs = perf::time(perf::Kind::ContextCosts, || {
                     if text_only {
                         blocked_image_costs(&loaded.projection, estimator)

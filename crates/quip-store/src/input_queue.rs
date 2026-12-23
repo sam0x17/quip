@@ -690,18 +690,7 @@ pub(super) fn take_paused(
 ) -> Result<CommandResult> {
     let chat = commands::writable_session(c, session_id)?;
     let run = commands::live_run(c, session_id)?;
-    let paused = run.is_some_and(|run| {
-        run.id == lease.run_id
-            && run.branch_id == branch
-            && run.pause_requested
-            && match run.state {
-                RunState::Running | RunState::Waiting => run.epoch == lease.epoch,
-                RunState::Paused | RunState::Blocked | RunState::Interrupted => {
-                    lease.epoch.checked_add(1) == Some(run.epoch)
-                }
-                RunState::Cancelled | RunState::Completed => false,
-            }
-    });
+    let paused = run.is_some_and(|run| run.branch_id == branch && run.matches_pause(lease));
     if chat.active_branch != branch || !paused {
         return Err(StoreError::Conflict("the paused turn has changed".into()));
     }

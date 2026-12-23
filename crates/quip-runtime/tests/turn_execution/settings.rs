@@ -1575,6 +1575,97 @@ async fn check_compaction_modes() {
     }
 }
 
+#[tokio::test]
+async fn history_pages_a_saved_tool_result_after_two_checkpoints_without_file_access() {
+    use super::{
+        chat_models::{compact, finish_turn_with},
+        permissions_live::{advertised, saved, set_permissions, start},
+    };
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    // Split a multibyte character at the page limit. The final marker
+    // also falls outside the journal's inline preview.
+    let text = format!("{}雪{}saved ending", "x".repeat(11_999), "y".repeat(5_000));
+    let file = fixture.cwd.join("saved.txt");
+    fs::write(&file, &text).unwrap();
+    let run = turn(&mut client, &session, "inspect").await;
+    let (mut stream, _) = request(&listener).await;
+    reply(&mut stream, &tool("a", "read", json!({"path":"saved.txt"}))).await;
+    let (mut stream, _) = request(&listener).await;
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let calls = invocations(&mut client, run.id).await;
+    let id = calls[0].result_node_id.unwrap();
+    let output = calls[0].outcome.as_ref().unwrap();
+    let [ContentBlock::TextBlob { preview, .. }] = output.content.as_slice() else {
+        panic!("expected a saved text blob");
+    };
+    assert!(!preview.contains("saved ending"));
+    Box::pin(compact(&mut client, &listener, &session, true))
+        .await
+        .unwrap();
+    finish_turn_with(&mut client, &listener, &session, &"later ".repeat(1_500)).await;
+    Box::pin(compact(&mut client, &listener, &session, true))
+        .await
+        .unwrap();
+
+    fs::write(file, "changed on disk").unwrap();
+    set_permissions(
+        &store,
+        AgentPermissions {
+            files: AgentFileAccess::None,
+            shell: false,
+            ..AgentPermissions::FULL
+        },
+    );
+    let run = turn(&mut client, &session, "recall").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!advertised(&body, "read") && advertised(&body, "read_history"));
+    let rebuilt = body["messages"].to_string();
+    assert!(rebuilt.contains(&format!("result id {id}")));
+    assert!(!rebuilt.contains("saved ending"));
+    let mut args = json!({"id":id});
+    let mut recovered = String::new();
+    for call in ["first", "next"] {
+        reply(&mut stream, &tool(call, "read_history", args.clone())).await;
+        let (next, body) = request(&listener).await;
+        stream = next;
+        let content = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|msg| msg["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let page = content
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .unwrap();
+        let row = &page["messages"][0];
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["offset"], recovered.len());
+        assert_eq!(row["visible_text_bytes"], text.len());
+        recovered.push_str(row["text"].as_str().unwrap());
+        args["offset"] = row["next_offset"].clone();
+    }
+    assert!(args["offset"].is_null());
+    assert_eq!(recovered, text);
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
 async fn check_repeated_receipt(
     client: &mut Client,
     listener: &TcpListener,

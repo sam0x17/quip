@@ -233,10 +233,17 @@ impl ProjectionBuilder {
         let excerpted = result.excerpted_mail;
         let mut unread = None;
         let mut system = None;
+        // A checkpoint is projected before its retained messages, which
+        // predate any pending notice in it. Only its new tail can read it.
+        let mut checkpoint = None;
+        let mut update_read = false;
         let current = |result: &mut NativeProjection| {
             SystemAccumulator::from(std::mem::take(&mut result.system))
         };
         for (index, node) in self.nodes.iter_mut().enumerate() {
+            if checkpoint.is_some() && node.parent == checkpoint {
+                checkpoint = None;
+            }
             let mut message = match &mut node.payload {
                 NodePayload::Message(message) if message.role == Role::System => {
                     if message
@@ -267,16 +274,25 @@ impl ProjectionBuilder {
                         });
                     None
                 }
-                NodePayload::Message(message) => Some(Message {
-                    role: message.role,
-                    content: std::mem::take(&mut message.content),
-                    tool_call_id: message.tool_call_id.take(),
-                    model: message.model.take(),
-                    usage: message.usage.take(),
-                }),
+                NodePayload::Message(message) => {
+                    // Editing a saved answer later does not renew the notice.
+                    if message.role == Role::Assistant && checkpoint.is_none() && !importing {
+                        update_read = true;
+                    }
+                    Some(Message {
+                        role: message.role,
+                        content: std::mem::take(&mut message.content),
+                        tool_call_id: message.tool_call_id.take(),
+                        model: message.model.take(),
+                        usage: message.usage.take(),
+                    })
+                }
                 NodePayload::UserShell(result) => user_shell_message(result),
                 NodePayload::InterruptedAssistant { .. } | NodePayload::ImportedMetadata(_) => None,
                 NodePayload::SystemPatch(patch) => {
+                    if patch.announces_coordination_update() {
+                        update_read = false;
+                    }
                     system.get_or_insert_with(|| current(result)).apply(patch);
                     None
                 }
@@ -287,6 +303,7 @@ impl ProjectionBuilder {
                     controller_notes,
                     ..
                 } if fresh && index == 0 => {
+                    checkpoint = Some(node.id);
                     result.checkpoint_summary = Some(summary.clone());
                     let kept = split_import_notices(summary);
                     let kept_open = !kept.starts.is_empty() && !kept.end;
@@ -482,6 +499,17 @@ impl ProjectionBuilder {
         }
         if let Some(system) = system {
             result.system = system.finish();
+        }
+        // Retire the notice in the projection. A clearing record after a
+        // final answer would hide it from the parent's reply capture.
+        if update_read {
+            result.system.sections.retain(|(name, value)| {
+                !matches!(
+                    (name.as_str(), value.as_inline()),
+                    (COORDINATION_UPDATE_SECTION, Some(COORDINATION_UPDATE))
+                        | (REMINDER_OFFER_SECTION, Some(REMINDER_OFFER))
+                )
+            });
         }
         if result
             .system

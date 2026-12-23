@@ -631,6 +631,42 @@ async fn reply_capture_answers_with_the_final_text() {
     acknowledge(&mut client, call, &run).await;
     let finished = child_at(&mut client, child.id, AgentState::Complete).await;
 
+    // Reopen a child with the pre-upgrade wait catalog. Its first
+    // answer must still be the final node for implicit reply capture.
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: child.branch_id,
+        },
+    )
+    .await
+    else {
+        panic!("expected child branch")
+    };
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id: child.id,
+                branch_id: child.branch_id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::SystemPatch(SystemPatch {
+                    tools_added: vec![ToolDefinition {
+                        name: "agent_wait".into(),
+                        description:
+                            "Yield your slot. Use kind=timer with timeout_seconds to wait.".into(),
+                        parameters: json!({"type":"object"}),
+                    }],
+                    ..Default::default()
+                }),
+                lease: None,
+                consume_mail: None,
+            }))),
+        )
+        .await,
+    );
+
     // Ordinary questions cannot wake a completed child. The refusal
     // reaches the parent so it can explicitly request one reply.
     let root_run = start_turn(&mut client, &root).await;
@@ -652,6 +688,12 @@ async fn reply_capture_answers_with_the_final_text() {
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (mut child_call, body) = turns.next().unwrap();
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert!(
+        body["messages"][0]
+            .to_string()
+            .contains(COORDINATION_UPDATE)
+    );
     let question = inbox(&mut client, child.id)
         .await
         .into_iter()

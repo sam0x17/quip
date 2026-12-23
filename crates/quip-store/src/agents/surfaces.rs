@@ -230,6 +230,7 @@ impl Store {
                     'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80), ",
                     chat_models::model_fields!(128),
                     ",
+                    'assignment_event', coalesce(json_extract(a.record, '$.assignment_event'), 0),
                     'state', coalesce(r.state, a.state), 'run_id', r.id,
                     'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),
                                               json_extract(a.record, '$.updated_at')))

@@ -218,7 +218,17 @@ impl App {
             };
             self.send(actions, Action::SteerTurn(request));
         } else {
-            self.interrupt(actions);
+            self.interrupt_with_agents(actions);
+        }
+    }
+
+    /// Pin the displayed assignments before asking for the pause. Let the
+    /// pause receipt release the command slot before cancelling children.
+    pub(super) fn interrupt_with_agents(&mut self, actions: &mpsc::Sender<Action>) {
+        let ready = !self.pending && !self.switching;
+        self.interrupt(actions);
+        if ready && self.pending {
+            self.input.interrupt_agents = self.shown_agents(None);
         }
     }
 
@@ -261,6 +271,11 @@ impl App {
     /// gives way to it.
     pub(super) fn follow_pause(&mut self, actions: &mpsc::Sender<Action>) {
         if !self.pending && !self.switching {
+            if let Some(agents) = self.input.interrupt_agents.take()
+                && self.stop_assignments(actions, agents)
+            {
+                return;
+            }
             match self.input.goal_pause.take() {
                 Some(GoalPause::AfterReceipt(session, id))
                     if self
@@ -320,7 +335,7 @@ impl App {
         let paused = self
             .run
             .as_ref()
-            .is_some_and(|run| run.lease() == restore.lease && run.pause_requested);
+            .is_some_and(|run| run.branch_id == restore.branch && run.matches_pause(restore.lease));
         let branch = self
             .branch
             .as_ref()

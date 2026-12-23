@@ -10,6 +10,14 @@ journal format or the library APIs.
 
 ### Added
 
+- See who's working without opening the agent list. The activity line
+  names one to three agents and counts larger groups. Folded results
+  also show names when space allows.
+- Click a tool image in fullscreen or press Alt-I in either layout to
+  enlarge it. Browse images on screen with the arrow keys and return
+  to the chat with Esc. iTerm2 previews now work in fullscreen too.
+- `read_history` identifies tool results with missing text or omitted
+  attachments and reports the visible text length on paged results.
 - `/engine restart` lets you restart the inference engine from a local
   or SSH chat. It asks before interrupting active work. If a model load
   stalls, the chat shows recovery steps, including which computer to
@@ -924,6 +932,21 @@ journal format or the library APIs.
   `connection_state` and writes `run_wait` records.
 
 ### Changed
+
+- Esc during work and double Ctrl+C cancel active agents and their
+  descendants. Move the selection in the agent list to stop just one
+  agent with Esc. Left closes the list. `/agents kill NAME` also works.
+- Scheduled checks can run during a wait for a child or an answer.
+  Chats can inspect and remove older Gent jobs before moving reminders
+  to Quip. Upgraded chats get a short Quip note at their next step
+  and can offer to move a recurring Gent reminder on request.
+- Only the main chat gets the automatic capacity hint. Children can
+  still delegate. A child that reports its result or answers a follow-up
+  about a delivered result can finish without another model request.
+- Quip treats available agent slots as an estimate. It asks the model to
+  handle focused tasks directly, wait for child reports without polling
+  and reply in the chat unless another route applies. A model that tries
+  a standalone shell delay gets instructions for the built-in wait.
 
 - A sub-agent waiting for a model shows the current wait separately from
   its total run time. A group reports the age of its oldest active run.

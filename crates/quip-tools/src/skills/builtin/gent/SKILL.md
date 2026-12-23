@@ -57,8 +57,10 @@ delivery from receipts. Never infer it from recent contact.
 
 Use `gent_file_paths` and `gent_file_import` for local files. Direct import
 of pasted host attachments is specific to Codex. Use Quip’s `wake_timer`
-for requested reminders when offered. Existing Gent schedules remain
-separate. Do not duplicate them.
+for requested reminders when offered. Existing Gent jobs remain separate.
+For a requested migration, list the old jobs in the originating chat,
+remove the matching job and verify removal before creating a Quip timer.
+A queued message may still arrive. Never infer delivery from a deadline.
 
 For files, secure transfers, permissions, dashboards, recovery,
 relay mode and detailed delivery rules, use `read` on `guide.md` beside this

@@ -140,6 +140,7 @@ impl Keymap {
         .unwrap();
         for action in [
             AppAgentsFocus,
+            AppImagesView,
             AppEditQueued,
             AppSessionNew,
             AppSessionTree,

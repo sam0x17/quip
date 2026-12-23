@@ -3,7 +3,7 @@
 //! worker alive until the daemon confirms the exact pause.
 use super::{App, Screen, interrupt::GoalPause};
 use crate::network::{Action, Timer, Update};
-use quip_types::RunLease;
+use quip_types::{RunLease, SessionId};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -15,11 +15,81 @@ pub(super) enum Target {
     Requested(RunLease),
     Timer(Timer),
     CancellingTimer(Timer),
+    CancellingAgents(SessionId),
     Goal,
     Confirmed,
 }
 
+pub(super) struct Agents {
+    session_id: SessionId,
+    assignments: Option<Vec<(SessionId, u64)>>,
+}
+
 impl App {
+    pub(super) fn shown_agents(&self, selected: Option<SessionId>) -> Option<Agents> {
+        let session_id = self.session.as_ref()?.id;
+        let assignments = self
+            .active_agents()
+            .iter()
+            .filter(|agent| selected.is_none_or(|id| agent.agent_id == id))
+            .map(|agent| Some((agent.agent_id, agent.assignment_event?)))
+            .collect::<Option<Vec<_>>>();
+        if assignments.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        Some(Agents {
+            session_id,
+            assignments,
+        })
+    }
+
+    pub(super) fn cancel_shown_agents(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        selected: Option<SessionId>,
+    ) -> bool {
+        self.shown_agents(selected)
+            .is_some_and(|agents| self.stop_assignments(actions, agents))
+    }
+
+    pub(super) fn stop_assignments(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        agents: Agents,
+    ) -> bool {
+        let Agents {
+            session_id,
+            assignments,
+        } = agents;
+        if self.pending
+            || self.switching
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|chat| chat.id != session_id)
+        {
+            self.status =
+                "Waiting for the current command. Check /agents before cancelling.".into();
+            return false;
+        }
+        let Some(assignments) = assignments else {
+            self.status = "Update the Quip daemon or use /agents cancel NAME.".into();
+            return false;
+        };
+        if !self.send(
+            actions,
+            Action::CancelAgents {
+                session_id,
+                assignments,
+            },
+        ) {
+            return false;
+        }
+        self.pending = true;
+        self.status = "Cancelling agents…".into();
+        true
+    }
+
     pub(super) fn standalone_timer(&self) -> Option<Timer> {
         let session = self.session.as_ref()?;
         if self.ephemeral
@@ -68,7 +138,9 @@ impl App {
             return false;
         }
         if self.input.press_clear(Instant::now()) {
-            if matches!(self.input.close_target, Target::Idle | Target::Confirmed) {
+            if matches!(self.input.close_target, Target::Idle | Target::Confirmed)
+                && self.input.close_agents.is_none()
+            {
                 return true;
             }
             self.input.closing = true;
@@ -76,6 +148,7 @@ impl App {
             self.pause_restore = None;
             return self.finish_close(actions);
         }
+        self.input.close_agents = self.shown_agents(None);
         if self.pause_goal(actions) {
             self.input.close_target = match self.input.goal_pause {
                 Some(GoalPause::BeforeCard(lease)) => Target::Turn(lease),
@@ -108,6 +181,7 @@ impl App {
         if self.input.closing
             || self.input.close_hint_until.is_some()
             || self.is_working()
+            || !self.active_agents().is_empty()
             || self.standalone_timer().is_some()
             || self.started_goal.is_some()
             || self.input.goal_pause.is_some()
@@ -123,6 +197,19 @@ impl App {
     // command. A goal receipt can precede the second key and a refresh of
     // its card can fail even after the daemon committed the pause.
     pub(super) fn observe_close(&mut self, update: &Update) {
+        // Releasing the command slot after a rejected interruption must
+        // not turn it into a child-only stop or hide the refusal.
+        if matches!(
+            update,
+            Update::Error { .. }
+                | Update::Upgrade { .. }
+                | Update::TimerCancelled {
+                    cancelled: false,
+                    ..
+                }
+        ) {
+            self.input.interrupt_agents = None;
+        }
         match update {
             Update::Attached {
                 session,
@@ -131,6 +218,11 @@ impl App {
             } if self.fresh.saving(session.id) => {}
             Update::Attached { .. } | Update::Picker(_) => {
                 self.input.disarm_close();
+                self.input.interrupt_agents = None;
+            }
+            Update::AgentsCancelled { session_id, .. } if matches!(self.input.close_target, Target::CancellingAgents(id) if *session_id == id) =>
+            {
+                self.input.close_target = Target::Confirmed;
             }
             Update::Accepted
                 if matches!(self.input.close_target, Target::Requested(lease)
@@ -151,10 +243,10 @@ impl App {
             {
                 self.input.close_target = Target::Confirmed;
             }
-            Update::Error { .. }
+            Update::Error { .. } | Update::Upgrade { .. }
                 if matches!(
                     self.input.close_target,
-                    Target::Requested(_) | Target::CancellingTimer(_)
+                    Target::Requested(_) | Target::CancellingTimer(_) | Target::CancellingAgents(_)
                 ) || matches!(self.input.goal_pause, Some(GoalPause::Sent)) =>
             {
                 self.input.disarm_close();
@@ -168,7 +260,22 @@ impl App {
             return false;
         }
         match self.input.close_target {
-            Target::Idle | Target::Confirmed => true,
+            Target::Idle | Target::Confirmed => {
+                if self.input.close_agents.is_none() {
+                    return true;
+                }
+                if self.pending || self.switching {
+                    return false;
+                }
+                let agents = self.input.close_agents.take().unwrap();
+                let id = agents.session_id;
+                if self.stop_assignments(actions, agents) {
+                    self.input.close_target = Target::CancellingAgents(id);
+                } else {
+                    self.input.disarm_close();
+                }
+                false
+            }
             Target::Goal if self.input.goal_pause.is_none() => {
                 // A deferred pause lost its target or could not be submitted.
                 self.input.disarm_close();
@@ -179,6 +286,11 @@ impl App {
             }
             _ if self.pending || self.switching => false,
             Target::Goal => false,
+            Target::CancellingAgents(_) => {
+                self.input.disarm_close();
+                self.status = "Agent cancellation unconfirmed. The chat is still open.".into();
+                false
+            }
             Target::Timer(timer) => {
                 if self.cancel_timer(actions, timer) {
                     self.input.close_target = Target::CancellingTimer(timer);
@@ -201,7 +313,8 @@ impl App {
                         .as_ref()
                         .is_none_or(|run| run.lease() != lease || run.pause_requested)
                 {
-                    return true;
+                    self.input.close_target = Target::Confirmed;
+                    return self.finish_close(actions);
                 }
                 // When the first goal card is late, the exact displayed
                 // lease is safe for either a goal or an ordinary turn.

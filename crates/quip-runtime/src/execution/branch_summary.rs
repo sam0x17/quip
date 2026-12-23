@@ -454,7 +454,7 @@ impl Supervisor {
                 // A large system prompt is counted as the chat's turn counts it.
                 let mut count_options = options.clone();
                 let block_images = block_images
-                    || matches!(&provider, quip_models::ModelProvider::OpenAiChat(local) if local.profile().cascade);
+                    || matches!(&provider, quip_models::ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
                 count_options.block_images = block_images;
                 count_options.reasoning = route.reasoning;
                 count_options.max_output_tokens =

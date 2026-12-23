@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 struct RecordingWait {
     lease: RunLease,
-    child: AgentId,
+    expected: AgentWait,
     calls: Mutex<Vec<ToolInvocationId>>,
 }
 
@@ -26,17 +26,62 @@ impl CoordinatedTools for RecordingWait {
     ) -> CoordinatedFuture<'a> {
         Box::pin(async move {
             assert_eq!(lease, self.lease);
-            assert!(
-                matches!(call, CoordinatedCall::Wait(AgentWait::Child { agent_id, .. }) if agent_id == self.child)
-            );
+            assert!(matches!(call, CoordinatedCall::Wait(wait) if wait == self.expected));
             self.calls.lock().unwrap().push(invocation);
-            let mut result = ToolResult::text("Recorded a dependency on the child.");
+            let mut result = ToolResult::text("Registered the wait.");
             result.structured_content = json!({"details": "x".repeat(33 * 1024)});
             Ok(CoordinatedResult {
                 result,
                 waiting: true,
             })
         })
+    }
+}
+
+#[tokio::test]
+async fn a_model_shell_delay_receives_an_actionable_wait_without_starting_a_process() {
+    for expected in [
+        AgentWait::Timer { timeout_seconds: 1 },
+        AgentWait::Child {
+            agent_id: AgentId::new(),
+            timeout_seconds: None,
+        },
+    ] {
+        let server = FakeServer::start(vec![
+            tool_reply("idle", "bash", json!({"command":"sleep 1"})),
+            tool_reply("wait", "agent_wait", json!(expected)),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.coordinated = Some(Arc::new(RecordingWait {
+            lease: fixture.run.lease(),
+            expected,
+            calls: Mutex::new(Vec::new()),
+        }));
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 2);
+        let text = requests[1]["messages"].to_string();
+        assert!(
+            text.contains("agent_wait with kind=timer and timeout_seconds=1"),
+            "{text}"
+        );
+        let tools = fixture.tools();
+        assert_eq!(tools.len(), 2);
+        let delay = tools.iter().find(|tool| tool.name == "bash").unwrap();
+        assert!(delay.outcome.as_ref().unwrap().not_started());
+        let wait = tools.iter().find(|tool| tool.name == "agent_wait").unwrap();
+        assert_eq!(
+            wait.outcome.as_ref().unwrap().structured_content["agent_wait_registered"],
+            true
+        );
     }
 }
 
@@ -60,7 +105,10 @@ async fn wait_finishes_the_tool_group_without_another_model_request() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     let coordinator = Arc::new(RecordingWait {
         lease: fixture.run.lease(),
-        child,
+        expected: AgentWait::Child {
+            agent_id: child,
+            timeout_seconds: None,
+        },
         calls: Mutex::new(Vec::new()),
     });
     fixture.executor.coordinated = Some(coordinator.clone());
@@ -93,7 +141,10 @@ async fn restoring_a_settled_wait_neither_restarts_the_tool_nor_invokes_the_mode
         let child = AgentId::new();
         let coordinator = Arc::new(RecordingWait {
             lease,
-            child,
+            expected: AgentWait::Child {
+                agent_id: child,
+                timeout_seconds: None,
+            },
             calls: Mutex::new(Vec::new()),
         });
         fixture.executor.coordinated = Some(coordinator.clone());
@@ -187,7 +238,10 @@ async fn narrowing_permissions_hides_existing_tool_schemas_and_refuses_stale_cal
     });
     fixture.executor.coordinated = Some(Arc::new(RecordingWait {
         lease: fixture.run.lease(),
-        child: AgentId::new(),
+        expected: AgentWait::Child {
+            agent_id: AgentId::new(),
+            timeout_seconds: None,
+        },
         calls: Mutex::new(Vec::new()),
     }));
     assert_eq!(
@@ -253,6 +307,175 @@ impl CoordinatedTools for RoomSamples {
 }
 
 #[tokio::test]
+async fn old_agent_guidance_gets_one_system_update_at_the_next_request() {
+    for old_tool in [
+        Some((
+            "agent_wait",
+            "Yield the model slot. Use kind=timer with timeout_seconds.",
+        )),
+        Some(("agent_spawn", "Give a child a clear task in fresh context.")),
+        None,
+    ] {
+        let server =
+            FakeServer::start(vec![tool_reply("first", "ls", json!({})), answer("Done.")]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.coordinated = Some(Refusing::new([]));
+        if let Some((name, description)) = old_tool {
+            fixture.append(NodePayload::SystemPatch(SystemPatch {
+                tools_added: vec![ToolDefinition {
+                    name: name.into(),
+                    description: description.into(),
+                    parameters: json!({"type": "object"}),
+                }],
+                ..Default::default()
+            }));
+        }
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 2);
+        for (step, request) in requests.iter().enumerate() {
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system");
+            assert_eq!(
+                messages[0].to_string().contains(COORDINATION_UPDATE),
+                old_tool.is_some() && step == 0
+            );
+            assert!(
+                messages[1..]
+                    .iter()
+                    .all(|message| !message.to_string().contains(COORDINATION_UPDATE))
+            );
+        }
+        let saved = fixture.history();
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|node| matches!(
+                    &node.payload,
+                    NodePayload::SystemPatch(patch) if patch.announces_coordination_update()
+                ))
+                .count(),
+            usize::from(old_tool.is_some())
+        );
+        let projected = project_native(&saved).unwrap();
+        assert!(
+            projected
+                .system
+                .section(COORDINATION_UPDATE_SECTION)
+                .is_none()
+        );
+        assert_eq!(projected.messages.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
+    for answered in [false, true] {
+        let server = FakeServer::start(vec![answer("Done.")]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.coordinated = Some(Refusing::new([]));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Older work.",
+        )));
+        let retained = fixture.history().last().unwrap().id;
+        fixture.append(NodePayload::Compaction {
+            summary: "Prompt update pending.".into(),
+            first_kept: Some(retained),
+            source_revision: fixture.history().len() as u64,
+            system_checkpoint: SystemPatch {
+                sections: vec![
+                    (
+                        COORDINATION_UPDATE_SECTION.into(),
+                        Some(COORDINATION_UPDATE.into()),
+                    ),
+                    (REMINDER_OFFER_SECTION.into(), Some(REMINDER_OFFER.into())),
+                ],
+                ..Default::default()
+            },
+            controller_notes: None,
+        });
+        if answered {
+            fixture.append(NodePayload::Message(Message::text(
+                Role::Assistant,
+                "Done.",
+            )));
+        }
+        fixture.append(NodePayload::Message(Message::text(Role::User, "Continue.")));
+        assert_eq!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new())
+                .await
+                .unwrap(),
+            TurnOutcome::Completed
+        );
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["messages"][0]
+                .to_string()
+                .contains(COORDINATION_UPDATE),
+            !answered
+        );
+        assert_eq!(
+            requests[0]["messages"][0]
+                .to_string()
+                .contains(REMINDER_OFFER),
+            !answered
+        );
+        let history = fixture.history();
+        // Implicit agent answers are captured from the branch tip.
+        assert!(matches!(
+            history.last().unwrap().payload,
+            NodePayload::Message(Message {
+                role: Role::Assistant,
+                ..
+            })
+        ));
+        let projected = project_native(&history).unwrap();
+        assert!(projected.system.section(REMINDER_OFFER_SECTION).is_none());
+        assert!(
+            projected
+                .system
+                .section(COORDINATION_UPDATE_SECTION)
+                .is_none()
+        );
+        assert!(
+            !projected
+                .system
+                .checkpoint()
+                .announces_coordination_update()
+        );
+        let mut edited = history;
+        let last = edited.last().unwrap();
+        edited.push(ConversationNode {
+            id: NodeId::new(),
+            parent: Some(last.id),
+            payload: NodePayload::ContextEdit {
+                target: last.id,
+                replacement: None,
+            },
+            ..last.clone()
+        });
+        assert!(
+            !project_native(&edited)
+                .unwrap()
+                .system
+                .checkpoint()
+                .announces_coordination_update()
+        );
+    }
+}
+
+#[tokio::test]
 async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_current_clock() {
     let server = FakeServer::start(vec![
         tool_reply("first", "ls", json!({})),
@@ -296,8 +519,12 @@ async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_cur
         let (_, clock) = text.split_once("[Quip current time ").unwrap();
         let (_, suffix) = clock.split_once(']').unwrap();
         if let Some(remaining) = expected {
-            assert!(suffix.starts_with("\n[Quip capacity. Optional side agents."));
-            assert!(suffix.contains(&remaining.to_string()), "{suffix}");
+            assert_eq!(
+                suffix,
+                format!(
+                    "\n[Quip capacity. Runtime estimate only | extra agents | parallel=unknown | total incl queued={remaining}]"
+                )
+            );
         } else {
             assert!(suffix.is_empty());
         }

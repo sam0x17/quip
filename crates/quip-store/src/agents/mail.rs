@@ -10,6 +10,64 @@ pub(super) struct AcceptedMail {
 }
 
 impl Store {
+    /// A delivered report can end the child's work turn. A question that
+    /// woke an already reported child can end with its answer too. Never
+    /// treat a mid-task clarification as the assignment's result.
+    pub fn child_report_ends_turn(
+        &self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+    ) -> Result<bool> {
+        let Some(turn) = self.agent_turn(lease.run_id)? else {
+            return Ok(false);
+        };
+        let Some(child) = turn.agent else {
+            return Ok(false);
+        };
+        if turn.run.lease() != lease || turn.answer.is_some() || child.state != AgentState::Running
+        {
+            return Ok(false);
+        }
+        let c = &self.connection;
+        let Some(sent) = lookup(c, MailId(invocation.0))? else {
+            return Ok(false);
+        };
+        let mail = &sent.envelope.item.mail;
+        if mail.from != child.id
+            || mail.to != child.parent_id
+            || sent.first_event <= child.assignment_event
+            || sent.envelope.context.origin != AgentMailOrigin::Agent
+            || !obligations::owed_questions(c, child.id, 1)?.is_empty()
+        {
+            return Ok(false);
+        }
+        match (mail.kind, turn.trigger) {
+            (MailKind::Result, _) => Ok(true),
+            (
+                MailKind::Answer,
+                AgentTurnTrigger::Mailbox {
+                    mail: Some(question),
+                    sequence,
+                },
+            ) if mail.reply_to == Some(question)
+                && self.mailbox_cursor(child.id)?.consumed == sequence =>
+            {
+                let Some(asked) = lookup(c, question)? else {
+                    return Ok(false);
+                };
+                let Some(report) = self.latest_result_mail(child.id, child.assignment_event)?
+                else {
+                    return Ok(false);
+                };
+                Ok(
+                    lookup(c, report.id)?
+                        .is_some_and(|prior| prior.first_event < asked.first_event),
+                )
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Read the mailbox in sequence order without marking anything delivered
     /// or consumed. Legacy positions remain visible with absent provenance.
     pub fn read_agent_inbox(

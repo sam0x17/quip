@@ -1433,6 +1433,7 @@ pub(super) mod tests {
                     summary: Some(Box::new(quip_types::MailboxSummary {
                         active_agents: vec![quip_types::ActiveAgent {
                             agent_id: id,
+                            assignment_event: Some(1),
                             name: "Kant".into(),
                             model: None,
                             effort: None,

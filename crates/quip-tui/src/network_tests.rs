@@ -2044,6 +2044,8 @@ async fn a_goal_conflict_stands_for_an_unmoved_goal_a_restless_one_and_an_edit()
 /// as almost every child has, shows nothing more.
 #[tokio::test]
 async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
+    use super::agents::CANCEL_HINT;
+
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (chat, _) = session();
@@ -2119,13 +2121,13 @@ async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
             format!(
                 "Fixer · {} · running · read files, no shell commands (limited by settings)\n\
                  Fix the fixture.\n\
-                 Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+                 Fixer · {} · running · read files, no shell commands\nRead the fixture.\n{CANCEL_HINT}",
                 records[0].id, records[1].id
             )
         );
         let expected = format!(
             "Fixer · {} · running\nFix the fixture.\n\
-             Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+             Fixer · {} · running · read files, no shell commands\nRead the fixture.\n{CANCEL_HINT}",
             records[0].id, records[1].id
         );
         assert_eq!(list(None).await, expected);
@@ -7223,6 +7225,60 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
 }
 
 #[tokio::test]
+async fn agents_kill_cancels_the_named_paused_child_at_its_current_revision() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let mut child = child_record(root, AgentState::Paused);
+        child.revision = 17;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            reply_children(&mut stream, root, &[(child.clone(), "Turing 2")]).await;
+            let request = read_request(&mut stream).await;
+            let ClientAction::AgentCommand(command) = &request.action else {
+                panic!("expected a cancellation");
+            };
+            assert_eq!(command.session_id, root);
+            assert_eq!(
+                command.command,
+                AgentUserCommand::Cancel {
+                    agent_id: child.id,
+                    expected_revision: child.revision,
+                }
+            );
+            child.state = AgentState::Cancelled;
+            child.revision += 1;
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::AgentCommand(Box::new(AgentOutcome {
+                    command_id: command.id,
+                    first_event: 1,
+                    last_event: 2,
+                    result: AgentCommandResult::Agent(Box::new(child)),
+                })),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "kill Turing 2").await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::AgentNotice(notice))
+                if notice == "Cancelled Turing 2 and the agents it started."
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn agents_follow_up_reopens_a_finished_child() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -7629,6 +7685,7 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
             reply(&mut stream, &summary, ServerResult::MailboxSummary(Box::new(MailboxSummary {
                 active_agents: vec![ActiveAgent {
                     agent_id: active, name: "Turing".into(), state: AgentState::Running, model: Some("fixture".into()),
+                    assignment_event: Some(1),
                     effort: Some("max".into()), started_at_ms: 3, model_wait_started_at_ms: None, phase: None, run_id: None
                 }],
                 ..Default::default()
@@ -7650,6 +7707,7 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
         agents_command(&mut worker, chat, "").await;
         let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
         assert!(notice.starts_with(&format!("Turing · {active} · running · fixture · max\nAgent history\n")));
+        assert!(notice.contains("/agents cancel NAME"));
         assert!(notice.ends_with(&format!("Next page /agents list {last}")));
         server.await.unwrap();
     }).await.unwrap();
@@ -7657,6 +7715,8 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
 
 #[tokio::test]
 async fn agents_list_separates_history_from_open_assignments() {
+    use super::agents::CANCEL_HINT;
+
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (mut chat, _) = session();
@@ -7724,7 +7784,7 @@ async fn agents_list_separates_history_from_open_assignments() {
             format!(
                 "Previous assignment · complete\nCheck results.\n\
                  Hume · {active} · running\nBuild the parser.\n\
-                 Agent history\nKant · {closed} · complete · unread: 3 to it, 0 from it · 1 open question\nBuild the parser."
+                 Agent history\nKant · {closed} · complete · unread: 3 to it, 0 from it · 1 open question\nBuild the parser.\n{CANCEL_HINT}"
             )
         );
         server.await.unwrap();
@@ -7870,6 +7930,7 @@ async fn agents_list_shows_pause_cause_answering_mail_unread_and_open_questions(
                 )
                 .as_str(),
                 "Build the parser.",
+                "Paused agents can reply. /agents cancel NAME stops the agent and its children.",
             ]
         );
         server.await.unwrap();

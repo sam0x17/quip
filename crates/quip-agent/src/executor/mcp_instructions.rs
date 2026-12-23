@@ -83,11 +83,30 @@ fn server_of(name: &str) -> Option<&str> {
         .map(|(server, _)| server)
 }
 
+/// Gent's shared guide can ask every registered chat to check its inbox
+/// on every step. Quip delivers child mail itself. Scope this advice to
+/// globally configured servers whose inbox tools the chat can actually use.
+fn gent_guidance(servers: &[(String, String)], offered: &BTreeSet<&str>) -> String {
+    let mut guide = gent_registration_guidance(servers, offered);
+    if servers.iter().any(|(name, _)| {
+        ["gent_inbox", "gent_user_context", "gent_user_post"]
+            .iter()
+            .any(|tool| offered.contains(format!("{MCP_TOOL_PREFIX}{name}__{tool}").as_str()))
+    }) {
+        guide.push_str(
+            "\n\nReply directly in Quip by default. Honor user routing and the specified reply route for Gent mail and relays. \
+             Skip automatic per-step Gent checks even if a generic server guide suggests them. Quip children report here automatically. Never poll Gent for them. \
+             Check routing before a relevant post. Standalone updates require Inbox enrollment, separate from registration.",
+        );
+    }
+    guide
+}
+
 /// Gent's Quip-specific instructions can fall beyond the server text limit.
 /// Identify a native connection by its offered tools (a remote connector
 /// has no gent_file_paths). Only consider global servers that supplied
 /// instructions, never a project's lookalike tool names or descriptions.
-fn gent_guidance(servers: &[(String, String)], offered: &BTreeSet<&str>) -> String {
+fn gent_registration_guidance(servers: &[(String, String)], offered: &BTreeSet<&str>) -> String {
     let mut native = servers
         .iter()
         .map(|(name, _)| format!("{MCP_TOOL_PREFIX}{name}__gent_"))
@@ -256,6 +275,27 @@ mod tests {
         assert!(!guide.contains("gent_register") && !guide.contains("gent_rename"));
         offered.insert("mcp__web__gent_file_paths");
         assert!(gent_guidance(&servers, &offered).contains("Several native"));
+    }
+
+    #[test]
+    fn gent_routing_tracks_offered_global_inbox_tools() {
+        let servers = [("relay".into(), "Guide".into())];
+        let mut offered =
+            BTreeSet::from(["mcp__project__gent_user_post", "mcp__relay__gent_reply"]);
+        assert!(gent_guidance(&servers, &offered).is_empty());
+        for tool in [
+            "mcp__relay__gent_inbox",
+            "mcp__relay__gent_user_context",
+            "mcp__relay__gent_user_post",
+        ] {
+            offered.insert(tool);
+            let guide = gent_guidance(&servers, &offered);
+            assert!(guide.contains("Reply directly in Quip"));
+            assert!(guide.contains("Never poll Gent for them"));
+            assert!(guide.contains("Standalone updates require Inbox enrollment"));
+            assert!(!guide.contains("gent_identity"));
+            offered.remove(tool);
+        }
     }
 
     #[test]

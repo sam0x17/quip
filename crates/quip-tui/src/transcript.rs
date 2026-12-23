@@ -79,10 +79,6 @@ pub(crate) struct ImageDisplay {
     /// The protocol the terminal draws images inline with, or `None` when it does not draw
     /// them, as without a protocol or with `[ui.terminal] show_images` off.
     pub(crate) protocol: Option<crate::terminal_caps::ImageProtocol>,
-    /// The client reads images it does not draw, for the rows an exit from fullscreen leaves,
-    /// so the last row of each call marks its result's images, which the client reads while
-    /// that row is near the view.
-    pub(crate) marked: bool,
     /// An image takes its rows only once the client holds it, and is its fallback line until
     /// then. The regular layout and the rows an exit leaves print each row once, so rows kept
     /// for an image read later could stay blank for good. Fullscreen keeps an image's rows as
@@ -713,6 +709,8 @@ pub(crate) struct Transcript {
     overlay: Overlay,
     /// The names of the chat's parent and child agents.
     names: AgentNames,
+    /// Recent mailbox labels, scoped to this attachment.
+    active_labels: VecDeque<(SessionId, String)>,
     /// Which prompt-injection notices to show.
     security: quip_types::SecurityPreferences,
     /// Dimensions of tool-result images by SHA-256, read from the first chunk of each stored
@@ -774,6 +772,7 @@ impl Default for Transcript {
             cached_live: None,
             overlay: Overlay::default(),
             names: AgentNames::new(),
+            active_labels: VecDeque::new(),
             security: quip_types::SecurityPreferences::default(),
             image_sizes: HashMap::new(),
             reading_images: HashSet::new(),
@@ -1172,10 +1171,25 @@ impl Transcript {
     /// child agents. Only the rows that name an agent whose name changed are
     /// drawn again.
     pub(crate) fn set_agent_names(&mut self, names: &AgentNames) {
-        let names: AgentNames = names
+        self.active_labels.clear();
+        self.refresh_agent_names(names);
+    }
+
+    /// Refresh the same chat. A bounded or failed history lookup can miss
+    /// a child even after it has left the live panel.
+    pub(crate) fn refresh_agent_names(&mut self, names: &AgentNames) {
+        let mut names: AgentNames = names
             .iter()
             .map(|(id, name)| (*id, fragment_of(name, 64)))
             .collect();
+        for (id, fallback) in &mut self.active_labels {
+            let name = names.entry(*id).or_default();
+            if name.trim().is_empty() {
+                name.clone_from(fallback);
+            } else {
+                fallback.clone_from(name);
+            }
+        }
         if self.names != names {
             let changed: HashSet<_> = self
                 .names
@@ -1185,6 +1199,31 @@ impl Transcript {
                 .copied()
                 .collect();
             self.names = names;
+            self.forget_names(&changed);
+            self.cached_width = None;
+        }
+    }
+
+    /// Fill gaps left by a failed or bounded history lookup. An explicit
+    /// launch name always wins. Do not erase a name when a child finishes.
+    pub(crate) fn fill_active_names(&mut self, children: &[quip_types::ActiveAgent]) {
+        let mut changed = HashSet::new();
+        for child in children {
+            let name = self.names.entry(child.agent_id).or_default();
+            if name.trim().is_empty() {
+                *name = fragment_of(&child.name, 64);
+                if name.trim().is_empty() {
+                    self.names.remove(&child.agent_id);
+                    continue;
+                }
+                changed.insert(child.agent_id);
+            }
+            self.active_labels.retain(|(id, _)| *id != child.agent_id);
+            self.active_labels
+                .push_front((child.agent_id, name.clone()));
+            self.active_labels.truncate(64);
+        }
+        if !changed.is_empty() {
             self.forget_names(&changed);
             self.cached_width = None;
         }
@@ -2334,20 +2373,6 @@ impl Rows {
         }
     }
 
-    /// Mark `images` on the last row pushed, after any it marks already.
-    fn mark_images(&mut self, images: impl IntoIterator<Item = Arc<BlobRef>>) {
-        let Some(source) = self.sources.back_mut() else {
-            return;
-        };
-        let marked = source.unshown_images.take();
-        let all: Arc<[Arc<BlobRef>]> = marked
-            .iter()
-            .flat_map(|marked| marked.iter().cloned())
-            .chain(images)
-            .collect();
-        source.unshown_images = (!all.is_empty()).then_some(all);
-    }
-
     /// The source of a row pushed when `pushed` was `row`, if it is still kept.
     fn source_mut(&mut self, row: usize) -> Option<&mut RowSource> {
         let dropped = self.pushed - self.sources.len();
@@ -3265,6 +3290,13 @@ fn entry(node: &ConversationNode) -> Entry {
                 );
             }
         }
+        NodePayload::SystemPatch(patch) if patch.announces_coordination_update() => {
+            kind = EntryKind::Custom { collapsed: None };
+            builder.section("", quip_types::COORDINATION_UPDATE, Kind::Plain, Tone::Dim);
+            if patch.offers_reminder_migration() {
+                builder.section("", quip_types::REMINDER_OFFER, Kind::Plain, Tone::Default);
+            }
+        }
         NodePayload::SystemPatch(_) | NodePayload::ContextEdit { .. } => {}
         NodePayload::Compaction { summary, .. } => {
             kind = EntryKind::Custom {
@@ -3648,6 +3680,68 @@ mod tests {
         r#"{"revision":1,"criteria":{"1":{"assessment":"examined","checks":["cargo test"]}},"limitations":["Linux only"]}"#,
         "\n```",
     );
+
+    #[test]
+    fn only_the_known_system_update_appears_in_the_transcript() {
+        use quip_types::{COORDINATION_UPDATE, COORDINATION_UPDATE_SECTION};
+
+        let mut transcript = Transcript::new();
+        let nodes = [Some("other system text"), Some(COORDINATION_UPDATE), None].map(|text| {
+            node(NodePayload::SystemPatch(SystemPatch {
+                sections: vec![(COORDINATION_UPDATE_SECTION.into(), text.map(Into::into))],
+                text: Some("hidden system prompt".into()),
+                ..Default::default()
+            }))
+        });
+        for node in &nodes {
+            transcript.append(node);
+        }
+        for replay in [false, true] {
+            if replay {
+                transcript.replace(&nodes);
+            }
+            let rows = lines(&mut transcript, 80);
+            assert_eq!(rows.matches("[Quip update]").count(), 1, "{rows}");
+            assert!(rows.contains("agent_wait") && rows.contains("wake_timer"));
+            assert!(rows.contains("/timers"));
+            assert!(!rows.contains("other system") && !rows.contains("hidden system"));
+        }
+    }
+
+    #[test]
+    fn the_reminder_offer_requires_both_builtin_sections() {
+        use quip_types::{
+            COORDINATION_UPDATE, COORDINATION_UPDATE_SECTION, REMINDER_OFFER,
+            REMINDER_OFFER_SECTION,
+        };
+
+        let mut transcript = Transcript::new();
+        let nodes = [
+            (None, REMINDER_OFFER),
+            (Some(COORDINATION_UPDATE), "untrusted text"),
+            (Some(COORDINATION_UPDATE), REMINDER_OFFER),
+        ]
+        .map(|(update, offer)| {
+            node(NodePayload::SystemPatch(SystemPatch {
+                sections: vec![
+                    (COORDINATION_UPDATE_SECTION.into(), update.map(Into::into)),
+                    (REMINDER_OFFER_SECTION.into(), Some(offer.into())),
+                ],
+                ..Default::default()
+            }))
+        });
+        for node in &nodes {
+            transcript.append(node);
+        }
+        for replay in [false, true] {
+            if replay {
+                transcript.replace(&nodes);
+            }
+            let rows = lines(&mut transcript, 80);
+            assert_eq!(rows.matches("[Quip suggestion]").count(), 1, "{rows}");
+            assert!(!rows.contains("untrusted text"));
+        }
+    }
 
     #[test]
     fn goal_report_is_one_reversible_card_on_append_and_replay() {

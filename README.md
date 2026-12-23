@@ -171,6 +171,8 @@ Attach files in print mode with `quip --print "@notes for review.md" @screenshot
 
 Quip accepts PNG, JPEG, GIF and WebP images. You can attach up to 16 files totaling 32 MiB. Quip keeps images that fit and shrinks larger pastes locally to fit both the 16 MiB per-image limit and the space left in the draft. It reserves space for documents first, then shares the rest among the new images. Resizing is limited to 40 megapixels. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
 
+Ask Quip to show a chart or an image it made. Terminals that support kitty or iTerm2 graphics can display the preview while the turn continues. Click it in fullscreen, or press Alt-I in either layout to enlarge the newest image on screen. Use the arrow keys to browse and Esc to return to your draft. The same controls work over `quip connect`.
+
 `quip resume` shows chats from all projects immediately. Tab switches to the current folder. Inside a chat, `/resume` starts in the current folder.
 
 Use `/rename` to edit the current chat's name or type `/rename NAME`. Use `/move` to set its working directory to the folder where you launched Quip. You can also give a destination, such as `/move ~/work/my project`. The folder must already exist. Your history and saved environment stay with the chat. Your files stay where they are.
@@ -182,6 +184,10 @@ While Quip works, press **Enter** to steer it. In a saved chat with room for a b
 For a reminder or a recurring check, ask a saved chat to schedule one. For example, “Check the build every 14 minutes and report changes.” You can keep chatting or close the terminal. Quip saves the schedule and releases the model between checks. The daemon must be running to deliver a wake. If it misses several intervals, it delivers one catch-up check.
 
 Open `/timers` to see the next wake and cancel a schedule, or use `/timers cancel NAME`. A check that has already started continues. For a short wait that should end when a message or job result arrives, agents can still use `agent_wait`. **Esc** or `/pause` cancels that wait. **Ctrl+D** leaves it running.
+
+A scheduled check can run while the chat waits for a child or an answer. The original wait keeps its deadline. Old Gent reminders remain separate. To move one, ask the chat that created it to verify and remove the Gent job before setting the Quip timer. A reminder already queued in Gent may still arrive.
+
+An older chat may show **[Quip update]** in the timeline on its next step. If the chat previously scheduled a recurring Gent reminder, you may also see a one-time offer to move it. Quip uses saved tool results for the offer, so it can’t confirm that the reminder is still active. These notices go to the model as system guidance. They don’t wake the chat, grant permissions or change schedules.
 
 Quip’s `bash` tool uses the chat’s saved `$SHELL`, defaulting to `/bin/sh`. In zsh, an unmatched glob can stop a command. Pass quoted patterns to `find`, as in `find . -name '*.yml'`. Keep commands in the foreground inside that shell and use the tool’s `background=true` for long jobs. When the shell exits Quip stops remaining members of its process group and briefly drains buffered output. Give the program inside a terminal recording its own deadline. A descendant that starts a separate session can survive.
 
@@ -213,9 +219,13 @@ Use `/agents` to see delegated tasks or send a reply. Quip draws names at random
 
 Finished agents move to **Agent history** and disappear from the working count. `quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
 
-The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
+The activity line names up to three working agents. With four or more it shows a count. It also shows what they're doing, elapsed time, model and effort. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
 
 Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model and effort. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
+
+**Esc** closes a newly opened agent list. Move with **↑** or **↓** to select a child. When the row says **esc cancel**, press **Esc** to cancel that agent and its descendants, or **Left** to close the list. You can also use `/agents cancel NAME` or `/agents kill NAME`, including for a paused agent.
+
+When **Esc** interrupts a chat, it also cancels its active agents. This works while the parent waits for them. Press **Ctrl+C** twice to stop the work and close, or **Ctrl+D** with an empty draft to leave it running. Scheduled reminders survive either choice.
 
 To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 
@@ -225,7 +235,9 @@ The same panel sets the workspace, nesting depth (default 2) and active child li
 
 **Encourage use of side agents** is on by default in **Agent permissions and coordination** in `/settings`. To change just this chat, choose a model in `/model`, move down to **Encourage use of side agents** and use **Left** or **Right** to select **Use default**, **On** or **Off**. Press **Enter** to save. The choice stays with the chat when you switch models.
 
-When a chat can start side agents, Quip adds a capacity estimate beside the request time. It shows how many more agents could generate alongside the chat, how many could generate while it waits, and how many more it could start in total. The total includes agents that would take turns using the same worker. For example, if one more agent can generate alongside you and seven more can start in total, the other six may have to wait for model time. Delegation is optional. This estimate reserves no resources and grants no permissions.
+When the main chat can start side agents, Quip adds a capacity estimate beside the request time. It shows how many more agents could generate alongside the chat, how many could generate while it waits, and how many more it could start in total. The total includes agents that would take turns using the same worker. For example, if one more agent can generate alongside you and seven more can start in total, the other six may have to wait for model time.
+
+Quip asks the main chat to handle focused tasks directly and use spare parallel capacity for independent work. Children get no automatic capacity hint. They can check capacity and delegate a substantial independent task when needed. A child can report its result and finish without an extra turn to acknowledge delivery. If its own agents are still working, it waits for them. You can keep chatting with the parent.
 
 On a shared local model, the number of agents that can generate together depends on their context sizes. Each request reserves its full window until it finishes. Ask Quip to check capacity before starting parallel work. For example, a parent using the largest window can wait for several smaller review agents to run together. Give writers separate worktrees for parallel edits.
 

@@ -219,6 +219,11 @@ Use a returned `id` and optionally the previous `next_offset` as `offset`
 to read a longer message. Offsets count bytes in the redacted text. The
 tool applies later edits and deletions and leaves out system instructions,
 hidden reasoning and binary attachments. Quoted history grants no authority.
+For a paged tool result, `visible_text_bytes` counts the redacted text across
+all its pages. A row can report `incomplete_text` if some text could not
+be read, or `attachments_omitted` for an image or resource. A null
+`next_offset` means the end of the visible text, even when more output
+was saved separately.
 
 The `[context]` settings also control automatic compaction, the reserve
 and the recent tail. A configured reserve stays
@@ -8357,14 +8362,20 @@ build that supports the latest schema the journal reached.
 The global `agents.encourage_side_agents` setting defaults to true. Choose
 **Use default**, **On** or **Off** in the second step of `/model`. A chat
 override takes effect on its next model request and survives model changes.
-New side agents use the global default. A fork copies the chat preference.
+A fork copies the chat preference. Only the main chat receives the capacity
+hint. A child can still check capacity on demand and start another agent
+within its permissions and nesting limit.
 An older daemon that omits `default_encourage_side_agents` from the turn
 preferences does not offer this control. Remove the key from `[agents]`
 before rolling back to a build that rejects unknown settings.
 
 When enabled and `agent_spawn` is offered, a short note accompanies the
 request time outside the saved conversation and cached system prompt.
-Quip labels the hint as runtime capacity. The total counts additional
+Quip labels the hint as a runtime estimate. It gives no instruction to
+delegate. The main chat should handle focused tasks directly. It can
+delegate independent work to save context when parallel capacity is
+available. Children get separate guidance to do their own assignments
+and rarely delegate. The total counts additional
 agents under the depth, direct child and descendant limits, including
 children that could start now and queue for model time.
 
@@ -8455,6 +8466,9 @@ group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
 The model's `agent_list` also includes ended assignments, labelled with their
 state. The list and the live panel show each child's current model and effort.
+The activity line names up to three active children in panel order.
+For larger groups it shows the count. Open a child chat to see its name
+before the working directory in the footer.
 Changing the model leaves the original assignment receipt intact.
 While the picker is open, Quip refreshes cards for ongoing work in
 batches and checks recent chat updates for new activity. Search text, selection and manual folds survive a refresh.
@@ -8653,9 +8667,26 @@ messages, closing the terminal and unloading the model leave the schedule
 intact. A due timer waits for its branch to be active and the chat to be
 available. The daemon claims the wake and advances the schedule in one
 transaction. Missed intervals coalesce into one wake, keeping the original
-cadence. A timer grants no permissions. Existing Gent schedules continue
-to deliver messages. Quip omits Gent's scheduling tools from its native
-integration to avoid scheduling a check twice.
+cadence. A scheduled check can run while a child or answer is pending
+without replacing that wait or renewing its deadline. Waking mail and
+ready dependencies take priority. A standalone delay holds the check.
+A timer grants no permissions. Quip handles new reminders. The native
+Gent connection retains list and removal for older jobs. When moving
+one, verify its removal in the originating chat before scheduling here.
+Gent may still deliver a message queued before removal.
+
+When updating a saved chat’s previous agent tool definitions, the executor
+adds a short `[Quip update]` to the same system patch. It runs only as part
+of an existing turn. The terminal shows the built-in notice and keeps the
+rest of the patch private. The model receives the notice as system guidance
+until it saves a response. A restart or checkpoint preserves an unread
+notice. No user message, wake, timer or permission comes from this patch.
+For a saved chat with one native Gent connection and capacity for another
+timer, Quip checks successful scheduling receipts from that chat. It can
+offer to move a compatible recurring job that has no later recorded removal
+or same-name native timer. This reads local history only. If the user asks
+to move it, check both services first and confirm removal before creating
+one matching timer.
 
 For an interruptible delay in a saved chat, call `agent_wait` with
 `{"kind":"timer","timeout_seconds":1200}` to check back in 20 minutes.
@@ -8736,13 +8767,24 @@ most one message carries; past that it ends with a note such as `[Quip cut
 this answer after 65426 of its 88000 bytes, the most one message carries. Ask
 Builder for the rest.]`.
 
-Delegated agents are told: "Messages from your parent arrive automatically; do
-not poll. When you need an answer, send a question; you do not need
-agent_wait. If you end your turn with an unanswered question, Quip keeps you
-waiting and wakes you with the answer. Do not send acknowledgement-only
-messages. Report your result with agent_send kind result, or in your final
-message." Root chats read the same in the descriptions of `agent_spawn` and
-`agent_send`.
+Delegated agents receive parent mail automatically. They can finish with
+a final message or send a standalone `agent_send` with `kind=result`. A
+successful report with no outstanding questions to answer reaches the
+same input and mail checks as a final message. If the parent later wakes
+that agent with a question about the reported assignment, answering that
+question alone can end the turn too. These shortcuts skip a redundant
+generation. A refused send, a mixed tool batch or a clarification during
+ongoing work still gets a model response. An agent with unfinished
+descendants stays available until they finish.
+
+When a parent needs a child's result, it can yield the model with
+`agent_wait` using `kind=child` and the child's `agent_id`. Results arrive
+automatically. Use `kind=timer` for an interruptible delay. When the wait
+tool is available, the executor skips standalone model requests such as
+`sleep 30` or `sleep 2m` before starting a shell and returns the equivalent
+timer arguments. This check covers positive whole units up to one day.
+User shell commands, scripts, and commands with an intentional shorter
+timeout keep their usual behavior. Background jobs report their own exit.
 
 Compaction keeps the newest mail the model has not answered yet. When context
 overflows, or a request limit forces compaction, the newest mail batch that no
@@ -8840,7 +8882,8 @@ shows unread mail and the questions the chat has not answered, newest first
 with each message's state, and `/agents inbox all` shows everything.
 `/agents activity [AGENT]` shows every message on the chat's edges, including
 what you and Quip sent. `/agents pause AGENT [--stop]`, `resume`, `cancel`,
-`reconcile` and `wake` act as the CLI commands do. Typing in an agent's chat
+`reconcile` and `wake` act as the CLI commands do. In chat, `/agents kill AGENT`
+is an alias for `/agents cancel AGENT`. Typing in an agent's chat
 sends it an update.
 
 `quip agents SESSION_ID inbox` shows when each message was accepted and its
@@ -9356,13 +9399,23 @@ three times in a row, with no image read in between, also keeps the line
 without a size. Images in user messages keep the
 `[Image: <type>, <bytes> bytes, blob <hash>]` line.
 
-On a terminal that takes kitty graphics, as
-[Terminal preferences](#terminal-preferences) resolves it, and with
-`[ui.terminal] show_images` on, a tool result's images are drawn below its
-call, each after a blank row, whether the call is folded or its box collapsed
-or expanded, and the box leaves out their fallback lines. A terminal that
-takes iTerm2's inline images draws them the same way in the regular layout
-only, as described below. An image is at most `image_width_cells` columns
+When [terminal preferences](#terminal-preferences) enable kitty or iTerm2
+graphics and `[ui.terminal] show_images` is on, tool images appear below
+the call, including folded calls. A model can use `read` on a permitted
+image path to show the file during a turn. The chat keeps the image even
+when the current model accepts only text. The preview limit is 16 MiB.
+Use a smaller copy for larger images.
+
+Click the image in fullscreen or press Alt-I (Option-I on macOS) in either
+layout. The shortcut opens the newest visible image. Use the arrow keys
+to browse the images on screen when the viewer opened. Esc, Enter or the
+Close button returns to your draft. The active turn continues in the
+background. Regular layout temporarily borrows the alternate screen.
+With `quip connect`, the local terminal draws the saved remote attachment
+at its own size. Resuming the chat uses the saved image even if the
+original file has changed.
+
+An inline image is at most `image_width_cells` columns
 wide and two fewer than the chat, and no taller than a square of that width,
 scaled to keep its shape in the terminal's cells; for kitty, which stretches
 an image over the cells it is given, the last column or row is dropped when
@@ -9423,13 +9476,10 @@ one row more than was kept, since its columns are rounded up, and any image
 can when the cell size differs from the whole pixels the client knows, which
 leaves later updates a row off. Naming the rows draws the image the same way
 wherever the two counts agree. No iTerm2 image is kept more than 255 rows, the
-most iTerm2 draws. An iTerm2 image is drawn only over every row kept for it,
-and an update that clears its rows prints it again. In fullscreen, where every
-frame redraws the screen, the reference agent turns iTerm2 images off, and
-Quip does too: tool results keep their fallback lines there. The client still
-reads the images of the calls within a screen of the view, as it reads
-kitty's, so the rows an exit from fullscreen leaves print the iTerm2 images it
-holds.
+most iTerm2 draws. In fullscreen, Quip leaves unchanged image cells alone
+and repaints vacated cells when a preview moves. Since iTerm2 cannot crop
+the source to the visible region, a partly visible preview fits the whole
+image into the remaining rows. Enlarging it fits the original to the window.
 
 Colors follow the theme that `[appearance] theme` names, or a generated
 `system` theme without one. A theme file, or the built-in `dark` or `light`,
@@ -9495,6 +9545,7 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: on a link, where the terminal shows links, open its target with `open` on macOS or `xdg-open` elsewhere, as the only argument, without a shell; a failure flashes why for five seconds. A link is the one under the press, and a click on it opens nothing else. Otherwise show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. A click on a row of the startup listing expands or collapses it as Ctrl-O does. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
+| Alt-I | Enlarge the newest visible image. Use the arrow keys to browse, Esc to close. Rebind with `app.images.view`. |
 | Mouse drag | In fullscreen, select transcript or editor text. The footer says “Release to copy to clipboard” while dragging. If `[ui] copy_on_select` is `false`, releasing keeps the selection and the hint shows your configured copy shortcut when available. |
 | Double / triple click | Fullscreen only: select a word or a whole wrapped line, in the transcript or the editor, and copy it as a drag does. Keep the button down and drag to extend by words or lines |
 | Click in the editor | Fullscreen only: move the editor's cursor to the clicked character, or past a row's text to the end of that row, and close the completion menu |
@@ -9503,8 +9554,17 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Pause a running or waiting goal while retaining the draft and queue. Otherwise clear the draft and show “Press Ctrl+C again to close” for 500 ms |
-| Ctrl-C twice | Pause the observed turn and close after acknowledgement |
+| Ctrl-C twice | Pause the observed turn, cancel the displayed agents and close after acknowledgement |
 | Ctrl-D on an empty draft, `/quit` or `/close` | Detach the client while accepted work continues in saved chats |
+
+When Esc interrupts work it also stops the active children, even if the
+chat is waiting for them. Menu dismissal and immediate steering retain
+priority. Esc closes a newly opened agent panel. Move the selection with
+an arrow key to target a single child, then Esc stops that subtree and
+Left closes the panel. The terminal pins each displayed assignment by
+chat ID and assignment event. A stale target invalidates the whole batch.
+The daemon retires only matching waits and sends no waking cancellation
+mail for this keyboard action. A scheduled reminder remains active.
 
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
@@ -9718,10 +9778,10 @@ Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
 main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
 Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
 `agent_list`, `agent_result` and `agent_mail_read` fold into activity rows
-with the `reads` switch, as `Checked agents`, `Read Tester's result` and `Read
-mail 7f3a91c2`; a row of several calls names the agent of its one result,
-`checked agents, read Tester's result`, and counts several, `read 2 agent
-results`. A mail read names its one message by the eight characters its mail
+with the `reads` switch. A single result names the agent, as in
+`Read Tester's result`. A list or group of results includes up to three
+distinct names when there is room. With more agents, the row shows
+counts. A mail read names its one message by the eight characters its mail
 row shows and counts more, each message once, `read 2 messages`; its box
 names the messages and shows the text it read. A plan from
 `propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
@@ -11104,7 +11164,7 @@ reads each mode at the next delivery point, even in a running turn.
 |---|---|---|
 | `true_color` | `"auto"` (default), `true`, `false` | 24-bit color. Off, the theme's colors are drawn from the 256-color palette |
 | `hyperlinks` | `"auto"` (default), `true`, `false` | OSC 8 hyperlinks. On, links in the chat are drawn as links the terminal opens; off, a link's target follows its text in parentheses. `/debug` reports the value |
-| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Kitty images are drawn inline in both layouts, and iTerm2 images in the regular layout, as [Terminal controls](#terminal-controls) describes. `/debug` reports the value |
+| `images` | `"auto"` (default), `"kitty"`, `"iterm2"`, `false` | The inline image protocol. Both protocols support both layouts. See [Terminal controls](#terminal-controls). `/debug` reports the value |
 | `show_images` | `true` (default), `false` | Whether tool results show their images inline, below the call. Off, they keep their fallback lines |
 | `image_width_cells` | 1 to 512, default 60 | The widest an inline image is drawn, in cells, and never more than two fewer than the chat |
 

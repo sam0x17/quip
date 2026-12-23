@@ -9,6 +9,8 @@ use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::
 mod activity;
 #[path = "agents/answers.rs"]
 mod answers;
+#[path = "agents/cancel_active.rs"]
+mod cancel_active;
 #[path = "agents/child_model.rs"]
 mod child_model;
 #[path = "agents/comms.rs"]

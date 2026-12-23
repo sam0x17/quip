@@ -41,6 +41,122 @@ fn timers(f: &Fixture) -> Vec<WakeTimer> {
         .wake_timers
 }
 
+const PREFIX: &str = "mcp__relay__";
+const SCHEDULE: &str = "mcp__relay__gent_wake_schedule";
+const UNSCHEDULE: &str = "mcp__relay__gent_wake_unschedule";
+
+fn legacy_interval(name: &str) -> Value {
+    json!({"name": name, "prompt": "Check progress.", "schedule": {"kind": "interval", "seconds": 840}})
+}
+
+fn legacy_call(f: &mut Fixture, lease: RunLease, tool: &str, arguments: Value) {
+    let id = tool_call(f, lease, tool, arguments, EffectKind::Mutating);
+    settle_wait_call(f, lease, id);
+}
+
+fn has_legacy(f: &Fixture) -> bool {
+    f.store.has_legacy_gent_reminder(f.root, PREFIX).unwrap()
+}
+
+#[test]
+fn legacy_reminder_evidence_requires_a_successful_interval_in_this_chat_and_server() {
+    let mut f = Fixture::new();
+    let lease = f.run(f.root, f.branch);
+    for arguments in [
+        legacy_interval(" "),
+        json!({"name":"zero", "schedule":{"kind":"interval","seconds":0}}),
+        json!({"name":"bad", "schedule":{"kind":"interval","seconds":"840"}}),
+        json!({"name":"once", "schedule":{"kind":"once","seconds":840}}),
+    ] {
+        legacy_call(&mut f, lease, SCHEDULE, arguments);
+    }
+    let id = tool_call(
+        &mut f,
+        lease,
+        SCHEDULE,
+        legacy_interval("failed"),
+        EffectKind::Mutating,
+    );
+    assert!(!has_legacy(&f));
+    f.store
+        .execute(
+            &CommandRequest::new(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Rejected")],
+                    is_error: true,
+                    structured_content: Value::Null,
+                },
+            }),
+            10,
+        )
+        .unwrap();
+    assert!(!has_legacy(&f));
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("build"));
+    run_state(&mut f, lease, RunState::Completed);
+    f.reopen();
+    assert!(has_legacy(&f));
+    assert!(
+        !f.store
+            .has_legacy_gent_reminder(f.root, "mcp__other__")
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .has_legacy_gent_reminder(SessionId::new(), PREFIX)
+            .unwrap()
+    );
+    assert_eq!(version(&f), 1);
+    assert!(timers(&f).is_empty());
+    assert!(f.store.active_run(f.root).unwrap().is_none());
+}
+
+#[test]
+fn legacy_reminder_offer_excludes_cancellations_replacements_and_native_timers() {
+    let mut f = Fixture::new();
+    let lease = f.run(f.root, f.branch);
+    for (key, value) in [
+        ("action", json!({"kind":"new_chat"})),
+        ("prompt", json!("x".repeat(4097))),
+        (
+            "schedule",
+            json!({"kind":"interval","seconds":4294967296_u64}),
+        ),
+    ] {
+        let mut args = legacy_interval("unavailable");
+        args[key] = value;
+        legacy_call(&mut f, lease, SCHEDULE, args);
+        assert!(!has_legacy(&f));
+    }
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("build"));
+    legacy_call(&mut f, lease, UNSCHEDULE, json!({"name":"build"}));
+    assert!(!has_legacy(&f));
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("build"));
+    assert!(has_legacy(&f));
+    legacy_call(
+        &mut f,
+        lease,
+        SCHEDULE,
+        json!({"name":"build","schedule":{"kind":"once"}}),
+    );
+    assert!(!has_legacy(&f));
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("build"));
+    apply(&mut f, lease, scheduled("build", true), 10);
+    assert!(!has_legacy(&f));
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("second"));
+    legacy_call(
+        &mut f,
+        lease,
+        "mcp__other__gent_wake_unschedule",
+        json!({"name":"second"}),
+    );
+    assert!(has_legacy(&f));
+    legacy_call(&mut f, lease, UNSCHEDULE, json!({"name":"second"}));
+    assert!(!has_legacy(&f));
+    assert_eq!(timers(&f).len(), 1);
+}
+
 #[test]
 fn scheduled_once_survives_restart_and_intervening_input_without_owning_a_run() {
     let mut f = Fixture::new();
@@ -282,6 +398,173 @@ fn only_matching_started_root_calls_with_a_current_lease_can_schedule() {
     assert_eq!(version(&f), 16);
 }
 
+fn wait_for(f: &mut Fixture, lease: RunLease, wait: AgentWait) {
+    let call = tool_call(f, lease, "agent_wait", json!(wait), EffectKind::Mutating);
+    assert!(f.store.register_agent_wait(lease, call, &wait, 20).unwrap());
+    settle_wait(f, lease, call);
+}
+
+#[test]
+fn recurring_checks_survive_restart_during_a_child_wait_without_swallowing_its_result() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let child = f.spawn(root);
+    let lease = f.run(root, branch);
+    apply(&mut f, lease, scheduled("build", true), 10);
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
+    wait_for(&mut f, lease, wait);
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), None);
+    assert!(candidates(&f).contains(&root));
+    let wake = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1010)
+        .unwrap()
+        .unwrap();
+    assert_eq!(timers(&f)[0].next_at, 2010);
+    assert_eq!(f.store.agent_wait(root).unwrap(), Some(wait));
+
+    f.reopen();
+    f.store.recover_interrupted(1100).unwrap();
+    let resumed = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1101)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.run.id, wake.run.id);
+    assert_eq!(resumed.trigger, wake.trigger);
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 1);
+    let check = resumed.run.lease();
+    consume(&mut f, root, branch, check, 1);
+    // A model trying to renew a wait during the check must not replace it.
+    let another = AgentWait::Timer {
+        timeout_seconds: 60,
+    };
+    let call = tool_call(
+        &mut f,
+        check,
+        "agent_wait",
+        json!(another),
+        EffectKind::Mutating,
+    );
+    assert!(matches!(
+        f.store.register_agent_wait(check, call, &another, 1102),
+        Err(StoreError::Conflict(_))
+    ));
+    settle_wait(&mut f, check, call);
+    f.store.settle_agent_turn(resumed.run.id, 1103).unwrap();
+    assert_eq!(f.store.agent_wait(root).unwrap(), Some(wait));
+    assert!(!candidates(&f).contains(&root));
+
+    // The child finishes as the next occurrence becomes due. Its report
+    // wins this turn, then the timer runs once on the original cadence.
+    let child_lease = f.run_agent(&child);
+    run_state(&mut f, child_lease, RunState::Completed);
+    let running = f.store.get_agent(child.id).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&running, AgentState::Complete),
+    )
+    .unwrap();
+    assert_eq!(f.store.send_due_agent_notices(2010).unwrap(), None);
+    let report = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 2010)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.trigger, AgentTurnTrigger::WaitResolved { wait });
+    assert_eq!(f.store.agent_wait(root).unwrap(), None);
+    assert_eq!(timers(&f)[0].next_at, 2010);
+    consume(&mut f, root, branch, report.run.lease(), 2);
+    run_state(&mut f, report.run.lease(), RunState::Completed);
+    f.store.settle_agent_turn(report.run.id, 2011).unwrap();
+    let next = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 4200)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.trigger, wake.trigger);
+    assert_eq!(timers(&f)[0].next_at, 5010);
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 3);
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
+fn a_one_shot_check_preserves_an_unanswered_question_and_its_deadline() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let child = f.spawn(root);
+    let lease = f.run(root, branch);
+    apply(&mut f, lease, scheduled("build", false), 10);
+    let question = accepted(
+        f.operation(
+            AgentActor::Session { id: root, lease },
+            &send(root, child.id, MailKind::Question, None, "Which test?"),
+        )
+        .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+        timeout_seconds: Some(10),
+    };
+    wait_for(&mut f, lease, wait);
+    f.reopen();
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), Some(10020));
+    let wake = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1010)
+        .unwrap()
+        .unwrap();
+    assert!(timers(&f).is_empty());
+    let inbox = f.store.read_agent_inbox(root, 0, 8).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let body = &inbox[0].item.mail.body;
+    assert!(body.contains("separate wait remains active"));
+    consume(&mut f, root, branch, wake.run.lease(), 1);
+    run_state(&mut f, wake.run.lease(), RunState::Completed);
+    f.store.settle_agent_turn(wake.run.id, 1100).unwrap();
+    assert_eq!(f.store.agent_wait(root).unwrap(), Some(wait));
+    assert_eq!(f.store.send_due_agent_notices(1101).unwrap(), Some(10020));
+    assert!(!candidates(&f).contains(&root));
+
+    let lease = f.run_agent(&child);
+    consume(
+        &mut f,
+        child.id,
+        child.branch_id,
+        lease,
+        question.item.sequence,
+    );
+    f.operation(
+        AgentActor::Session {
+            id: child.id,
+            lease,
+        },
+        &send(
+            child.id,
+            root,
+            MailKind::Answer,
+            Some(question.context.id),
+            "Build.",
+        ),
+    )
+    .unwrap();
+    let reply = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1102)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.trigger, AgentTurnTrigger::WaitResolved { wait });
+    consume(&mut f, root, branch, reply.run.lease(), 2);
+    run_state(&mut f, reply.run.lease(), RunState::Completed);
+    f.store.settle_agent_turn(reply.run.id, 1103).unwrap();
+    assert_eq!(f.store.send_due_agent_notices(10020).unwrap(), None);
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 2);
+    assert!(!candidates(&f).contains(&root));
+}
+
 #[test]
 fn an_unresolved_wait_and_a_paused_turn_hold_the_wake_without_retiring_it() {
     let mut f = Fixture::new();
@@ -375,6 +658,8 @@ fn switching_branch_holds_the_wake_and_deleting_the_chat_clears_all_branches() {
 fn only_sixteen_timers_may_be_active_but_existing_names_can_be_replaced() {
     let mut f = Fixture::new();
     let lease = f.run(f.root, f.branch);
+    legacy_call(&mut f, lease, SCHEDULE, legacy_interval("monitor"));
+    assert!(has_legacy(&f));
     for number in 0..16 {
         apply(
             &mut f,
@@ -384,6 +669,7 @@ fn only_sixteen_timers_may_be_active_but_existing_names_can_be_replaced() {
         );
     }
     let action = scheduled("another", false);
+    assert!(!has_legacy(&f));
     let id = start(&mut f, lease, &action);
     assert!(matches!(
         f.store.wake_timer(lease, id, action, 15),

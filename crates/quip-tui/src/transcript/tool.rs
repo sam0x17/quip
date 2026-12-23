@@ -308,20 +308,12 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
 /// call: the rows the image covers, the first holding its fallback line until the terminal
 /// draws the image over it. An image that cannot be drawn is its fallback line alone, and so
 /// is one whose size is not known yet, until it is, and, where the display lays out only the
-/// images the client holds, one it does not hold. Where the client reads images it does not
-/// draw, the call's last row marks them instead.
+/// images the client holds, one it does not hold.
 pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>) {
     let Some(result) = result else {
         return;
     };
     let Some(protocol) = rows.images.display.protocol else {
-        if rows.images.display.marked {
-            let images = result
-                .sections
-                .iter()
-                .filter_map(|section| section.image.clone());
-            rows.mark_images(images.map(Arc::new));
-        }
         return;
     };
     let display = rows.images.display;
@@ -330,7 +322,19 @@ pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>)
             continue;
         };
         let prepared = rows.images.prepared.get(&source.sha256).copied();
-        rows.spacer();
+        let shortcut = rows.hints.display(crate::keymap::Action::AppImagesView);
+        if matches!(prepared, Some(Some(_))) && !shortcut.is_empty() {
+            let hint = format!("{shortcut} to enlarge");
+            rows.push_with(
+                Line::styled(
+                    crate::app::render::truncate(&hint, usize::from(width), ""),
+                    rows.theme.dim,
+                ),
+                RowSource::SYNTHETIC,
+            );
+        } else {
+            rows.spacer();
+        }
         let fallback = Line::styled(
             crate::app::render::truncate(&section.body, usize::from(width), ""),
             rows.theme.tool_output,

@@ -481,6 +481,7 @@ async fn run_client(
                     && key.kind == KeyEventKind::Press => {
                     app.before_terminal_stop();
                     drop(events);
+                    terminal.switch_layout(layout)?;
                     terminal.suspend()?;
                     let (done, mut finished) = tokio::sync::oneshot::channel();
                     if let Some(login) = login {
@@ -612,7 +613,11 @@ async fn run_client(
                 title_at = next;
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     schedule.drew(Instant::now());
-                    if layout == TerminalMode::Regular {
+                    // The viewer borrows the alternate screen without changing
+                    // the chat layout or rewriting the terminal's scrollback.
+                    let display = if app.image_viewer_ready() { TerminalMode::Fullscreen } else { layout };
+                    terminal.switch_layout(display)?;
+                    if display == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         frames.draw_inline(app, size, dirty, |lines, links, images| {
                             terminal.draw_inline_linked(size.width, size.height, lines, links, images)
@@ -681,6 +686,7 @@ async fn run_client(
         if std::mem::take(&mut app.input.suspend) {
             app.before_terminal_stop();
             drop(events);
+            terminal.switch_layout(layout)?;
             terminal.suspend()?;
             crate::terminal::stop_job().await?;
             terminal = TerminalGuard::enter(layout)?;
@@ -733,7 +739,7 @@ async fn run_client(
         let _ = (&mut worker.0).await;
     }
     app.finish_preference_writes(&actions).await;
-    if layout == TerminalMode::Fullscreen {
+    if layout == TerminalMode::Fullscreen || app.viewing_image() {
         app.release_images();
     }
     let size = terminal.terminal.size()?;
@@ -1579,6 +1585,16 @@ impl App {
             self.before_terminal_stop();
             return (false, true);
         }
+        if self.images.dismissed && matches!(event, Event::Mouse(_)) {
+            return (false, true);
+        }
+        if self.viewing_image() {
+            match event {
+                Event::Paste(_) => return (false, false),
+                Event::Mouse(mouse) => return (false, self.image_viewer_mouse(mouse)),
+                _ => {}
+            }
+        }
         if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
             let cancel = matches!(&event, Event::Key(key)
                 if self.keymap.matches(KeyAction::TuiSelectCancel, key));
@@ -1732,6 +1748,7 @@ impl App {
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
+        self.close_image_viewer();
         self.cancel_early_enter();
         self.hide_terminal_notice();
         self.removal_visible(false);
@@ -1799,6 +1816,7 @@ impl App {
             && let Some((row, columns)) = &self.view.jump_button
             && mouse.row == *row
             && columns.contains(&mouse.column)
+            && self.image_at(mouse.column, mouse.row).is_none()
         {
             self.scroll.scroll_to_end();
             return true;
@@ -1875,6 +1893,7 @@ impl App {
             update,
             Update::Attached { .. } | Update::Picker(_) | Update::AnonymousOpened(_)
         ) {
+            self.leave_image_frame();
             self.reset_upgrade();
         }
         match update {
@@ -2072,6 +2091,9 @@ impl App {
                         .branch
                         .as_ref()
                         .is_some_and(|current| current.id == branch.id);
+                if !live {
+                    self.leave_image_frame();
+                }
                 if !older {
                     if self
                         .branch
@@ -2088,8 +2110,16 @@ impl App {
                     record.request.branch_id == branch.id
                         && !nodes.iter().any(|node| node.id.0 == record.request.id.0)
                 });
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == branch.session_id)
+                {
+                    self.transcript.refresh_agent_names(&names);
+                } else {
+                    self.transcript.set_agent_names(&names);
+                }
                 self.branch = Some(branch);
-                self.transcript.set_agent_names(&names);
                 if live {
                     self.transcript.follow(&self.nodes, &nodes);
                     self.finish_steps(&nodes);
@@ -2224,7 +2254,16 @@ impl App {
                 let notice = format!("Deleted chat {}.", self.chat_label(&session));
                 self.forget_deleted_chat(&session, &notice);
             }
-            Update::Branch(branch) => self.branch = Some(branch),
+            Update::Branch(branch) => {
+                if self
+                    .branch
+                    .as_ref()
+                    .is_none_or(|current| current.id != branch.id)
+                {
+                    self.leave_image_frame();
+                }
+                self.branch = Some(branch);
+            }
             Update::Totals {
                 session_id,
                 usage,
@@ -2655,6 +2694,31 @@ impl App {
                     .into();
                 }
             }
+            Update::AgentsCancelled {
+                session_id,
+                assignments,
+                count,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|chat| chat.id == session_id)
+                {
+                    self.pending = false;
+                    if let Some(summary) = &mut self.mailbox {
+                        summary.active_agents.retain(|child| {
+                            !child
+                                .assignment_event
+                                .is_some_and(|event| assignments.contains(&(child.agent_id, event)))
+                        });
+                    }
+                    self.status = match count {
+                        0 => "Those agents are no longer active.".into(),
+                        1 => "Cancelled one agent and its children.".into(),
+                        n => format!("Cancelled {n} agents and their children."),
+                    };
+                }
+            }
             Update::WakeTimerCancelled { timer, cancelled } => {
                 self.wake_cancelled(timer, cancelled);
             }
@@ -2667,10 +2731,14 @@ impl App {
                     .as_ref()
                     .is_some_and(|session| session.id == session_id)
                 {
+                    if let Some(summary) = &summary {
+                        self.transcript.fill_active_names(&summary.active_agents);
+                    }
                     self.mailbox = summary;
                 }
             }
             Update::Upgrade { draft } => {
+                self.close_image_viewer();
                 self.restart = Default::default();
                 self.upgrade_required = true;
                 // A background refresh can lose the connection after Enter
@@ -2752,6 +2820,7 @@ impl App {
             Update::Connection(view) => {
                 let changed = self.connection.is_some() != view.is_some();
                 if view.is_some() {
+                    self.close_image_viewer();
                     self.restart.cancel();
                 }
                 self.connection = view;
@@ -2882,6 +2951,7 @@ impl App {
         }
         let left = leaving.is_some();
         if left {
+            self.leave_image_frame();
             self.input.disarm_close();
             self.session = None;
             self.history_cells = Default::default();
@@ -2988,6 +3058,9 @@ impl App {
                 && !self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
             {
                 self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
+            }
+            if current.active_branch != session.active_branch {
+                self.leave_image_frame();
             }
             self.session = Some(session);
         }

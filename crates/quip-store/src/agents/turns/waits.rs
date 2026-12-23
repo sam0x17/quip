@@ -137,6 +137,22 @@ fn register(
             ));
         }
     }
+    // A scheduled check can run alongside a pending child or answer.
+    // It must not replace the chat's only wait row or reset its deadline.
+    if let Some(pending) = stored(c, run.session_id)?
+        && pending.lease.run_id != run.id
+        && let Some(turn) = recorded_turn(c, run.id)?
+        && matches!(
+            turn.trigger,
+            AgentTurnTrigger::WaitResolved {
+                wait: AgentWait::Timer { .. }
+            }
+        )
+    {
+        return Err(StoreError::Conflict(
+            "Your earlier wait is still registered. Finish this check without another wait.".into(),
+        ));
+    }
     let dependency = match condition {
         AgentWait::Timer { .. } => {
             if answer_record(c, run.id)?.is_some() {

@@ -1741,7 +1741,7 @@ async fn child_instruction_says_mail_arrives_by_itself() {
             .await
             .unwrap();
         assert!(agents::child_instruction(&record).contains(
-            "Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message."
+            "Do this assignment yourself by default. Avoid delegating small steps or adding optional work. Parent messages arrive automatically. Never poll. After asking a question, you do not need agent_wait. End your turn and Quip wakes you with the answer. When done, finish with your final message or send agent_send kind result alone. Use kind answer for a question during work. Do not repeat an answer or send acknowledgements."
         ));
         fixture.stop().await;
     })

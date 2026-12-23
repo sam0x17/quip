@@ -223,9 +223,34 @@ fn images_that_cannot_be_drawn_are_refused_with_the_reason() {
         prepare("image/png", &large, Kitty).unwrap_err(),
         "8000x6000 is more than 40 megapixels"
     );
-    // A GIF cut off after its header does not decode.
+}
+
+#[test]
+fn valid_image_headers_without_decodable_pixels_keep_the_fallback_on_both_terminals() {
+    let png = encoded(image::ImageFormat::Png, 4, 4);
     let gif = encoded(image::ImageFormat::Gif, 4, 4);
-    assert!(prepare("image/gif", &gif[..20], Kitty).is_err());
+    let data = png.windows(4).position(|chunk| chunk == b"IDAT").unwrap();
+    for (media_type, incomplete) in [
+        ("image/png", &png[..24]),
+        ("image/png", &png[..data + 5]),
+        ("image/gif", &gif[..20]),
+    ] {
+        assert_eq!(
+            read_image_dimensions(Cursor::new(incomplete)),
+            Some(ImageDimensions {
+                width: 4,
+                height: 4,
+            })
+        );
+        assert_eq!(quip_types::image_media_type(incomplete), Some(media_type));
+        for protocol in [Kitty, Iterm2] {
+            assert!(
+                prepare(media_type, incomplete, protocol).is_err(),
+                "{media_type} on {protocol:?} accepted {} bytes",
+                incomplete.len()
+            );
+        }
+    }
 }
 
 /// iTerm2 reads PNG, JPEG, GIF and WebP itself, so it is sent the stored bytes, sized by their

@@ -3,6 +3,7 @@
 //! over the cells it covers and leaves the cursor on the image's last row.
 
 use super::Fit;
+use std::fmt::Write as _;
 
 /// The most rows iTerm2 gives an inline image: it keeps an image's row within the image in eight
 /// bits, and shrinks a taller one to this height.
@@ -19,12 +20,25 @@ pub(crate) const MAX_ROWS: u16 = 255;
 /// kept ones, so the cursor ends on their last row; where the counts agree the image is drawn as
 /// with `height=auto`.
 pub(crate) fn display(base64: &str, fit: Fit) -> String {
-    format!(
+    let mut command = String::with_capacity(base64.len() + 64);
+    append(&mut command, base64, fit);
+    command
+}
+
+/// Draw a fullscreen image at its absolute position after the text frame.
+pub(crate) fn place(commands: &mut String, x: u16, y: u16, base64: &str, fit: Fit) {
+    let _ = write!(commands, "\x1b[{};{}H", y + 1, x + 1);
+    append(commands, base64, fit);
+}
+
+fn append(commands: &mut String, base64: &str, fit: Fit) {
+    let _ = write!(
+        commands,
         "\x1b]1337;File=inline=1;size={};width={};height={}:{base64}\x07",
         decoded_length(base64),
         fit.columns,
         fit.rows,
-    )
+    );
 }
 
 /// How many bytes `base64`, padded standard base64, decodes to.

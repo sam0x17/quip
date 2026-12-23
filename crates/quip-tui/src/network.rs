@@ -310,6 +310,10 @@ pub(crate) enum Action {
     Pause(RunLease),
     CancelTimer(Timer),
     CancelWakeTimer(Timer),
+    CancelAgents {
+        session_id: SessionId,
+        assignments: Vec<(SessionId, u64)>,
+    },
     SteerTurn(SteeringRequest),
     Resume(Run),
     Older(NodeId),
@@ -608,6 +612,11 @@ pub(crate) enum Update {
     WakeTimerCancelled {
         timer: Timer,
         cancelled: bool,
+    },
+    AgentsCancelled {
+        session_id: SessionId,
+        assignments: Vec<(SessionId, u64)>,
+        count: u32,
     },
     /// Delivery details can arrive after Accepted released the editor.
     MailDelivery(String),
@@ -2962,6 +2971,19 @@ impl Worker {
                     _ => return Err(TuiError::Message("Unexpected steering reply.".into())),
                 }
             }
+            Action::CancelAgents {
+                session_id,
+                assignments,
+            } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::CancelActiveAgents {
+                        session_id,
+                        assignments,
+                    },
+                    after: After::RunControl,
+                });
+                self.finish_pending().await?;
+            }
             Action::CancelTimer(timer) | Action::CancelWakeTimer(timer) => {
                 // A lost reply can retry only this invocation. It must never
                 // select a new timer or pause a turn that has since started.
@@ -3374,6 +3396,25 @@ impl Worker {
         };
         if let After::OpeningPrompt(opening) = pending.after {
             return Ok(self.opening_prompt_reply(*opening, reply).await);
+        }
+        if let ClientAction::CancelActiveAgents {
+            session_id,
+            assignments,
+        } = pending.action
+        {
+            let ServerResult::ActiveAgentsCancelled(count) = reply else {
+                return Err(TuiError::Message(
+                    "Unexpected agent cancellation reply.".into(),
+                ));
+            };
+            self.mailbox = None;
+            self.emit(Update::AgentsCancelled {
+                session_id,
+                assignments,
+                count,
+            })
+            .await;
+            return Ok(false);
         }
         if let ClientAction::CancelWakeTimer {
             session_id,

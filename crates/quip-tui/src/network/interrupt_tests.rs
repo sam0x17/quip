@@ -243,6 +243,45 @@ async fn idle_timer_cancellation_retries_the_same_invocation_after_a_lost_reply(
 }
 
 #[tokio::test]
+async fn a_lost_agent_stop_receipt_retries_only_the_original_assignments() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let id = SessionId::new();
+        let child = SessionId::new();
+        let server = tokio::spawn(async move {
+            for retry in [false, true] {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let request = read_request(&mut stream).await;
+                assert!(matches!(&request.action, ClientAction::CancelActiveAgents { session_id, assignments }
+                    if *session_id == id && assignments == &[(child, 43)]));
+                if retry {
+                    reply(&mut stream, &request, ServerResult::ActiveAgentsCancelled(0)).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.handle(Action::CancelAgents { session_id: id, assignments: vec![(child, 43)] }).await.unwrap();
+        assert!(worker.pending.is_some());
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        loop {
+            match rx.recv().await.unwrap() {
+                Update::Status(_) => {}
+                Update::AgentsCancelled { session_id, assignments, count: 0 } => {
+                    assert_eq!(id, session_id);
+                    assert_eq!(assignments, [(child,43)]);
+                    break;
+                }
+                _ => panic!("expected an agent cancellation receipt"),
+            }
+        }
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn wake_timer_poll_and_retry_leave_a_same_name_replacement_intact() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();

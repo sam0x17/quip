@@ -764,8 +764,13 @@ impl AgentMailEnvelope {
     /// the details.
     pub fn receipt_text(&self) -> String {
         let details = self.receipt_details().to_string();
+        let guidance = if self.item.mail.kind == MailKind::Answer {
+            " The answer was accepted. Do not repeat it. If your assignment is complete, finish now with a final message."
+        } else {
+            ""
+        };
         match &self.delivery {
-            Some(delivery) => format!("{}\n{details}", delivery.text),
+            Some(delivery) => format!("{}{guidance}\n{details}", delivery.text),
             None => details,
         }
     }
@@ -1141,6 +1146,10 @@ pub struct ChildModelReview {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveAgent {
     pub agent_id: AgentId,
+    /// Stable across phase changes, replaced on a new assignment. Older
+    /// daemons lack this field and cannot accept a keyboard cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_event: Option<EventSequence>,
     pub name: String,
     pub model: Option<String>,
     /// Selected local thinking level or provider effort, when known.

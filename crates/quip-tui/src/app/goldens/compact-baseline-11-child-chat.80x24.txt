@@ -20,5 +20,5 @@
 ────────────────────────────────────────────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────
-/work/fixture/project (main) • Surveyor • agent complete
+Surveyor • /work/fixture/project (main) • agent complete
 ◖░░░░░░◗ 0.2% (auto) ↑6.1k ↓192                          local-qwen4 • high • 1M

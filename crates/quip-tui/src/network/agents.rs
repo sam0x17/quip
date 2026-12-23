@@ -7,6 +7,8 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::time::Duration;
 
 const ACTIVITY_PAGE: u32 = 8;
+pub(super) const CANCEL_HINT: &str =
+    "Paused agents can reply. /agents cancel NAME stops the agent and its children.";
 /// The most messages the activity view shows, and reads from each mailbox.
 const ACTIVITY_ITEMS: u32 = 24;
 /// Bound name lookups across old assignments. Never act on a partial
@@ -1137,6 +1139,10 @@ impl Worker {
         }
         if rows.is_empty() {
             rows.push("No agent activity on this page.".into());
+        }
+        // Later pages can contain paused children absent from the live summary.
+        if more || records.iter().any(|child| !child.state.is_terminal()) {
+            rows.push(CANCEL_HINT.into());
         }
         if let Some(last) = records.last().filter(|_| more) {
             rows.push(format!("Next page /agents list {}", last.id));

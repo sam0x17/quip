@@ -2293,7 +2293,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 // the last queued input returns to the editor.
                 // Signal after commit, even if the terminal disconnects.
                 let (destination, wake) = match &request.action {
-                    ClientAction::CancelTimer { .. } | ClientAction::CancelWakeTimer { .. } => {
+                    ClientAction::CancelTimer { .. }
+                    | ClientAction::CancelWakeTimer { .. }
+                    | ClientAction::CancelActiveAgents { .. } => {
                         (None, mail_views.as_ref().map(|views| views.signal_handle()))
                     }
                     ClientAction::Execute(request) => match &request.command {
@@ -2521,6 +2523,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         | ClientAction::CancelScheduledRetry { session_id }
         | ClientAction::CancelTimer { session_id, .. }
         | ClientAction::CancelWakeTimer { session_id, .. }
+        | ClientAction::CancelActiveAgents { session_id, .. }
         | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
@@ -2562,6 +2565,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::KillJob { .. }
         | ClientAction::CancelTimer { .. }
         | ClientAction::CancelWakeTimer { .. }
+        | ClientAction::CancelActiveAgents { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
@@ -2817,6 +2821,14 @@ fn dispatch(
             session_id,
             invocation,
         } => ServerResult::WakeTimerCancelled(store.cancel_wake_timer(session_id, invocation)?),
+        ClientAction::CancelActiveAgents {
+            session_id,
+            assignments,
+        } => ServerResult::ActiveAgentsCancelled(store.cancel_active_agents(
+            session_id,
+            &assignments,
+            now_ms(),
+        )?),
         ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
             store.mailbox_summary(session_id, view, now_ms())?,
         )),

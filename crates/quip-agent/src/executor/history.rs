@@ -239,7 +239,9 @@ impl Scan {
             {
                 let role = message.role;
                 let content = history_content(message, edit)?;
-                let text = visible(&content, blobs, secrets, &mut self.incomplete, cancellation);
+                let mut incomplete = false;
+                let text = visible(&content, blobs, secrets, &mut incomplete, cancellation);
+                self.incomplete |= incomplete;
                 if cancellation.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
@@ -250,7 +252,7 @@ impl Scan {
                     {
                         *count += 1;
                     }
-                    self.add(node.id, node.created_at, role, &text)?;
+                    self.add(node.id, node.created_at, role, &text, &content, incomplete)?;
                 }
             }
             _ => {}
@@ -280,6 +282,8 @@ impl Scan {
         created_at: TimestampMs,
         role: Role,
         text: &str,
+        content: &[ContentBlock],
+        incomplete: bool,
     ) -> Result<(), ToolError> {
         let mut offset = self.args.offset.unwrap_or(0);
         if let Some(term) = &self.args.keyword {
@@ -305,12 +309,31 @@ impl Scan {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.messages.push(json!({
+        let mut row = json!({
             "id": id, "role": role, "timestamp_ms": created_at,
             "time": crate::clock::from_epoch((created_at / 1000) as i64),
             "offset": offset, "text": &text[offset..end],
             "next_offset": (end < text.len()).then_some(end),
-        }));
+        });
+        if role == Role::Tool {
+            // Reaching the end of visible text says nothing about the
+            // completeness of a command's output or its raw attachments.
+            if offset != 0 || end < text.len() {
+                row["visible_text_bytes"] = text.len().into();
+            }
+            if incomplete {
+                row["incomplete_text"] = true.into();
+            }
+            if content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentBlock::Image { .. } | ContentBlock::Resource { .. }
+                )
+            }) {
+                row["attachments_omitted"] = true.into();
+            }
+        }
+        self.messages.push(row);
         Ok(())
     }
 
@@ -620,6 +643,102 @@ mod tests {
     }
 
     #[test]
+    fn history_marks_only_the_tool_rows_with_unavailable_text_or_omitted_attachments() {
+        let mut path = branch();
+        let source = BlobStore::in_memory()
+            .put(&b"private content"[..], "text/plain", 100)
+            .unwrap();
+        let result = |content| {
+            NodePayload::Message(Message {
+                content,
+                ..Message::text(Role::Tool, "")
+            })
+        };
+        let literal = push(
+            &mut path,
+            result(vec![ContentBlock::text(
+                "[Resource omitted][Text unavailable]",
+            )]),
+        );
+        let attached = push(
+            &mut path,
+            result(vec![
+                ContentBlock::text("tail"),
+                ContentBlock::Resource {
+                    source: source.clone(),
+                    description: "private details".into(),
+                },
+            ]),
+        );
+        let missing = push(
+            &mut path,
+            result(vec![ContentBlock::TextBlob {
+                source: source.clone(),
+                kind: TextBlobKind::Text,
+                seal: None,
+                preview: "private preview".into(),
+                item: None,
+            }]),
+        );
+        let data = page(&path, &[missing, attached, literal], json!({}));
+        assert_eq!(data["incomplete_text"], true);
+        let rows = &data["messages"];
+        assert_eq!(rows[0]["incomplete_text"], true);
+        assert!(rows[0].get("attachments_omitted").is_none());
+        assert_eq!(rows[1]["attachments_omitted"], true);
+        assert!(rows[1].get("incomplete_text").is_none());
+        assert_eq!(rows[1]["text"], "tail[Resource omitted]");
+        assert!(rows[1]["next_offset"].is_null());
+        assert!(rows[2].get("attachments_omitted").is_none());
+        assert!(rows[2].get("incomplete_text").is_none());
+        assert!(rows[2].get("visible_text_bytes").is_none());
+        let output = data.to_string();
+        assert!(!output.contains("private") && !output.contains(&source.sha256));
+    }
+
+    #[test]
+    fn history_tool_continuations_recheck_edits_before_reporting_details() {
+        let mut path = branch();
+        let source = BlobStore::in_memory()
+            .put(&b"private"[..], "image/png", 100)
+            .unwrap();
+        let original = push(
+            &mut path,
+            NodePayload::Message(Message {
+                content: vec![
+                    ContentBlock::text("x".repeat(12_000)),
+                    ContentBlock::Image { source },
+                ],
+                ..Message::text(Role::Tool, "")
+            }),
+        );
+        let id = original.id;
+        let first = page(&path, std::slice::from_ref(&original), json!({"id":id}));
+        let row = &first["messages"][0];
+        assert_eq!(row["attachments_omitted"], true);
+        assert_eq!(row["next_offset"], 12_000);
+        let edited = push(
+            &mut path,
+            NodePayload::ContextEdit {
+                target: id,
+                replacement: Some(vec![ContentBlock::text(format!(
+                    "{}new",
+                    "x".repeat(12_000)
+                ))]),
+            },
+        );
+        let data = page(
+            &path,
+            &[edited, original],
+            json!({"id":id, "offset":row["next_offset"]}),
+        );
+        let row = &data["messages"][0];
+        assert_eq!(row["text"], "new");
+        assert_eq!(row["visible_text_bytes"], 12_003);
+        assert!(row.get("attachments_omitted").is_none());
+    }
+
+    #[test]
     fn history_can_address_skill_and_silent_results_without_exposing_hidden_content() {
         let mut path = branch();
         let result = |call: &str, content| {
@@ -751,7 +870,7 @@ mod tests {
         let id = NodeId::new();
         let excerpt = |args| {
             let mut scan = Scan::new(Args::parse(args).unwrap(), &branch());
-            scan.add(id, 1_000, Role::User, &text)?;
+            scan.add(id, 1_000, Role::User, &text, &body, incomplete)?;
             Ok::<_, ToolError>(scan.messages.pop())
         };
         assert!(excerpt(json!({"keyword":"long-value"})).unwrap().is_none());
