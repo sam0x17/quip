@@ -204,28 +204,35 @@ fn activity_sql(version: u32) -> String {
             standalone_timers!()
         ));
     }
-    if version >= schema::WAKE_TIMER_SCHEMA_VERSION {
-        // Each chat can own 16 named schedules across all branches.
-        // Bound both scans before filtering held branches. Read only
-        // live schedules, never the historical invocation receipts.
+    let state = if version >= schema::WAKE_TIMER_SCHEMA_VERSION {
+        // Walk each live index until the outer LIMIT has enough distinct
+        // roots. Archived chats, held branches and multiple timers in one
+        // chat must not use up the available rows.
         sources.push(
-            "SELECT w.session_id, 7,
-                    CASE max(w.due) WHEN 1 THEN 'Wake due' ELSE 'Wake scheduled' END,
-                    NULL, NULL
-             FROM (
-               SELECT * FROM (
-                 SELECT session_id, branch_id, 1 AS due FROM wake_timers INDEXED BY wake_timers_due
-                 WHERE due=1 ORDER BY session_id, branch_id LIMIT ?1*16
-               ) UNION ALL SELECT * FROM (
-                 SELECT session_id, branch_id, 0 AS due FROM wake_timers INDEXED BY wake_timers_deadline
-                 WHERE due=0 ORDER BY next_at LIMIT ?1*16
-               )
-             ) w
+            "SELECT DISTINCT w.session_id, 7, NULL, NULL, NULL
+             FROM wake_timers w INDEXED BY wake_timers_due
+             CROSS JOIN sessions due_owner ON due_owner.id=w.session_id
+                  AND due_owner.active_branch=w.branch_id
+             WHERE w.due=1 AND due_owner.archived=0 AND due_owner.parent_id IS NULL
+             ORDER BY w.session_id",
+        );
+        sources.push(
+            "SELECT DISTINCT w.session_id, 7, NULL, NULL, NULL
+             FROM wake_timers w INDEXED BY wake_timers_deadline
              CROSS JOIN sessions scheduled ON scheduled.id=w.session_id
                   AND scheduled.active_branch=w.branch_id
-             WHERE scheduled.archived=0 AND scheduled.parent_id IS NULL GROUP BY w.session_id",
+             WHERE w.due=0 AND scheduled.archived=0 AND scheduled.parent_id IS NULL
+             ORDER BY w.next_at",
         );
-    }
+        // A working child can bring a root into view beyond either limit.
+        // Resolve each otherwise idle root from its own branch, including
+        // due wakes that fell outside the first page of the due index.
+        "coalesce(d.state, CASE (SELECT max(wake.due) FROM wake_timers wake
+                                  WHERE wake.session_id=s.id AND wake.branch_id=s.active_branch)
+                       WHEN 1 THEN 'Wake due' WHEN 0 THEN 'Wake scheduled' ELSE 'Idle' END)"
+    } else {
+        "coalesce(d.state, 'Idle')"
+    };
     let mut excluded = "";
     if version >= schema::AGENT_SCHEMA_VERSION {
         sources.push(
@@ -272,12 +279,12 @@ fn activity_sql(version: u32) -> String {
          display AS (
            SELECT id, state, started_at, run_id FROM active
            UNION ALL
-           SELECT DISTINCT root_id, 'Idle', NULL, NULL FROM active
+           SELECT DISTINCT root_id, NULL, NULL, NULL FROM active
            WHERE id!=root_id AND root_id NOT IN (SELECT id FROM active)
          )
          SELECT json_object('id', s.id, 'root_id', s.root_id, 'parent_id', s.parent_id,
                    'name', substr(json_extract(s.record, '$.name'), 1, 128),
-                   'state', d.state, 'started_at', d.started_at, 'run_id', d.run_id,
+                   'state', {state}, 'started_at', d.started_at, 'run_id', d.run_id,
                    {models})
          FROM display d CROSS JOIN sessions s ON s.id=d.id {joins}
          ORDER BY s.root_id NOT IN (SELECT root_id FROM active WHERE priority<7),
@@ -331,6 +338,92 @@ mod tests {
         }
     }
 
+    fn seed_dashboard_wakes(tx: &rusqlite::Transaction<'_>) {
+        schema::activate_wake_timers(tx, None).unwrap();
+        // In either index, 32 timers on archived chats and 32 on
+        // inactive branches precede three roots with two timers apiece.
+        tx.execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<35),
+                  roots(id,n) AS (SELECT printf('00000000-0000-7000-8000-%012d',n),n FROM seq)
+             INSERT INTO sessions(id,root_id,active_branch,metadata_revision,updated_at,archived,record)
+             SELECT id,id,CASE WHEN n BETWEEN 17 AND 32 THEN 'other-'||id ELSE id END,
+                    0,n,n<=16,json_object('name','chat-'||n) FROM roots;
+             INSERT INTO branches(id,session_id,context_revision,record)
+             SELECT id,id,0,'{}' FROM sessions
+             UNION ALL SELECT active_branch,id,0,'{}' FROM sessions WHERE active_branch!=id;
+             INSERT INTO runs(id,session_id,branch_id,epoch,state,record)
+             SELECT id,id,id,1,'completed','{}' FROM sessions;
+             INSERT INTO tools(id,run_id,session_id,call_id,state,record)
+             SELECT id||suffix,id,id,suffix,'settled','{}' FROM sessions
+             CROSS JOIN (SELECT 'a' AS suffix UNION ALL SELECT 'b');
+             INSERT INTO wake_timers(session_id,branch_id,name,invocation_id,prompt,after_seconds,next_at)
+             SELECT t.session_id,t.session_id,t.call_id,t.id,'private',1,s.updated_at
+             FROM tools t JOIN sessions s ON t.session_id=s.id;",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dashboard_limits_distinct_wake_roots_after_excluding_archived_and_held_timers() {
+        let store = Store::in_memory().unwrap();
+        let tx = store.connection.unchecked_transaction().unwrap();
+        seed_dashboard_wakes(&tx);
+        let sql = activity_sql(schema::version(&tx).unwrap());
+        for (due, state) in [(0, "Wake scheduled"), (1, "Wake due")] {
+            tx.execute("UPDATE wake_timers SET due=?1", [due]).unwrap();
+            let rows: Vec<ChatActivity> = page_records(&tx, &sql, [2]).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].name, "chat-33");
+            assert_eq!(rows[1].name, "chat-34");
+            assert!(rows.iter().all(|row| row.state == state));
+        }
+    }
+
+    #[test]
+    fn dashboard_checks_parent_wakes_beyond_the_timer_limit_for_active_children() {
+        let store = Store::in_memory().unwrap();
+        let tx = store.connection.unchecked_transaction().unwrap();
+        seed_dashboard_wakes(&tx);
+        // The two earlier roots fill the timer page. Only the running
+        // child brings chat-35 back into this two-row dashboard.
+        tx.execute_batch(
+            "INSERT INTO sessions(id,root_id,parent_id,active_branch,metadata_revision,updated_at,archived,record)
+             SELECT '00000000-0000-7000-8000-000000000036',id,id,'child',0,36,0,json_object('name','child')
+             FROM sessions WHERE updated_at=35;
+             INSERT INTO branches(id,session_id,context_revision,record)
+             SELECT active_branch,id,0,'{}' FROM sessions WHERE parent_id IS NOT NULL;
+             INSERT INTO agents(id,parent_id,root_id,branch_id,depth,state,revision,record)
+             SELECT id,parent_id,root_id,active_branch,1,'running',1,'{}' FROM sessions WHERE parent_id IS NOT NULL;",
+        )
+        .unwrap();
+        let sql = activity_sql(schema::version(&tx).unwrap());
+        let check = |state: &str| {
+            let rows: Vec<ChatActivity> = page_records(&tx, &sql, [2]).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].name, "chat-35");
+            assert_eq!(rows[0].state, state);
+            assert_eq!(rows[1].parent_id, Some(rows[0].id));
+            assert_eq!(rows[1].state, "Working");
+        };
+        check("Wake scheduled");
+        tx.execute("UPDATE wake_timers SET due=1", []).unwrap();
+        check("Wake due");
+        // A future wake on the page must not mask an earlier due wake.
+        tx.execute(
+            "UPDATE wake_timers SET due=0 WHERE next_at=35 AND name='b'",
+            [],
+        )
+        .unwrap();
+        check("Wake due");
+        tx.execute_batch(
+            "INSERT INTO branches(id,session_id,context_revision,record)
+             SELECT 'new',id,0,'{}' FROM sessions WHERE updated_at=35;
+             UPDATE sessions SET active_branch='new' WHERE updated_at=35;",
+        )
+        .unwrap();
+        check("Idle");
+    }
+
     #[test]
     fn activity_poll_uses_live_indexes_and_session_key_lookups() {
         let store = Store::in_memory().unwrap();
@@ -372,7 +465,9 @@ mod tests {
             "source",
             "live",
             "monitor",
+            "due_owner",
             "scheduled",
+            "wake",
         ] {
             assert!(
                 plan.iter()

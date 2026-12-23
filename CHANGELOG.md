@@ -1264,6 +1264,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A timer can reach its reminder behind a full page of messages, even
+  after a restart. Quiet copies of messages to agents no longer split a
+  short watch across unnecessary replies.
+- The monitor countdown stays visible on narrow screens with several jobs.
+  `quip status` keeps active timers visible when other chats are archived
+  or their timers are on inactive branches.
 - `/goal clear` removes the canceled goal from the footer and chat picker,
   even after you reconnect. You can still find it in `/goal list`.
 - An ordinary Linux update keeps the daemon enabled during shutdown. If

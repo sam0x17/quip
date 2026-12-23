@@ -205,7 +205,8 @@ pub(in crate::agents) fn ends_chatter(
 
 /// Whether unread mail continues the session's run at a final boundary. See
 /// `wakes!`. Before waking mail, any unread mail continued it.
-pub(crate) fn continuing_mail(c: &Connection, limits: &MailLimits, id: SessionId) -> Result<bool> {
+pub(crate) fn continuing_mail(c: &Connection, limits: &MailLimits, run: &Run) -> Result<bool> {
+    let id = run.session_id;
     if !schema_available(c)? {
         return Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
@@ -214,6 +215,10 @@ pub(crate) fn continuing_mail(c: &Connection, limits: &MailLimits, id: SessionId
             |row| row.get(0),
         )?);
     }
+    // A timer claim saves its prompt and starts the work turn together.
+    // Earlier mail can fill the first request. Keep that turn alive until
+    // it reads the prompt, without waking a stopped chat. Recovery retains
+    // the claim's original start time.
     Ok(c.query_row(
         concat!(
             "SELECT EXISTS(SELECT 1 FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
@@ -221,9 +226,18 @@ pub(crate) fn continuing_mail(c: &Connection, limits: &MailLimits, id: SessionId
              WHERE m.recipient = ?1 AND m.sequence > b.consumed
                AND (a.id IS NULL OR (",
             wakes!("?2"),
-            ")))"
+            ") OR (m.sender=m.recipient
+                    AND json_extract(m.record, '$.mail.kind')='status'
+                    AND json_extract(a.record, '$.origin')='system'
+                    AND json_extract(a.record, '$.event.kind')='wait_timed_out'
+                    AND json_extract(a.record, '$.event.wait.kind')='timer'
+                    AND EXISTS(SELECT 1 FROM agent_turns t
+                               WHERE t.run_id=?3 AND t.session_id=m.recipient AND t.settled=0
+                                 AND t.kind='work' AND t.started_at=a.accepted_at
+                                 AND json_extract(t.cause, '$.kind')='wait_resolved'
+                                 AND json_extract(t.cause, '$.wait.kind')='timer'))))"
         ),
-        params![id.to_string(), limits.chatter_limit],
+        params![id.to_string(), limits.chatter_limit, run.id.to_string()],
         |row| row.get(0),
     )?)
 }

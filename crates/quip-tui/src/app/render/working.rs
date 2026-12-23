@@ -224,29 +224,37 @@ fn monitor_controls(
     let Some(now) = now else {
         return truncate("Monitor status unavailable", width, "…");
     };
-    let mut label = if monitor.count > 1 {
+    let name = if monitor.count > 1 {
         format!("{} monitors", monitor.count)
     } else {
         "Monitoring".into()
     };
-    if other_jobs > 0 {
+    let jobs = if other_jobs > 0 {
         let plural = if other_jobs == 1 { "" } else { "s" };
-        label.push_str(&format!(" + {other_jobs} job{plural}"));
-    }
-    if monitor.count > 1 {
-        label.push_str(&format!(" · {}", agents::short(monitor.job)));
-    }
+        format!(" + {other_jobs} job{plural}")
+    } else {
+        String::new()
+    };
+    let id = if monitor.count > 1 {
+        format!(" · {}", agents::short(monitor.job))
+    } else {
+        String::new()
+    };
     let (last, next) = monitor_timing(monitor, now);
-    let mut status = format!("{label} · {last} · {next}");
+    let mut status = format!("{name}{jobs}{id} · {last} · {next}");
     if status.width() > width {
         let brief = next.replace(" in ", " ");
         let short = last.strip_prefix("last ").unwrap_or(&last);
-        let both = format!("{label} · {short} · {brief}");
-        status = if both.width() <= width {
-            both
-        } else {
-            truncate(&format!("{label} · {brief}"), width, "…")
-        };
+        // A wide job count or a clipped ID can otherwise hide the clock
+        // entirely. Keep the selected ID intact while there is room.
+        status = [
+            format!("{name}{jobs}{id} · {short} · {brief}"),
+            format!("{name}{jobs}{id} · {brief}"),
+            format!("{name}{id} · {brief}"),
+        ]
+        .into_iter()
+        .find(|text| text.width() <= width)
+        .unwrap_or_else(|| truncate(&format!("{name} · {brief}"), width, "…"));
     }
     for hint in [
         Some("/ps"),
@@ -416,6 +424,56 @@ mod tests {
         )));
         assert!(text.contains("next in 48s") && !text.contains("/close"));
         assert_eq!(app.editor.text(), "still typing");
+    }
+
+    #[test]
+    fn narrow_working_turns_keep_the_clock_as_monitors_change() {
+        let mut app = attached();
+        app.editor.set_text("draft").unwrap();
+        let mut run = running(&app);
+        run.attempt_started_at = Some(13_000);
+        app.update(Update::Run(Some(run)));
+        let mut show = |check: MonitorProgress, now_ms| {
+            app.clock = Clock::Fixed {
+                since_start: Duration::ZERO,
+                now_ms,
+            };
+            app.update(Update::MailboxSummary {
+                session_id: app.session.as_ref().unwrap().id,
+                summary: Some(Box::new(MailboxSummary {
+                    monitor: Some(check),
+                    running_jobs: check.count + 1,
+                    ..Default::default()
+                })),
+            });
+            let surface = app.surface(40, 24);
+            let editor = usize::from(surface.cursor.unwrap().1);
+            assert!(surface.dock[editor].to_string().contains("draft"));
+            let mut rows = surface.dock[..editor].iter().map(ToString::to_string);
+            let row = rows.find(|row| row.contains("2 monitors")).unwrap();
+            assert!(row.width() <= 40);
+            assert!(rows.any(|line| line.contains("Working") && line.contains("esc to interrupt")));
+            row
+        };
+        let mut first = monitor();
+        first.count = 2;
+        let row = show(first, 13_000);
+        assert!(row.contains(&format!(
+            "2 monitors · {} · next 48s",
+            agents::short(first.job)
+        )));
+        let mut second = monitor();
+        second.count = 2;
+        second.last_reading_at = None;
+        let row = show(second, 14_000);
+        assert!(row.contains(&format!(
+            "2 monitors · {} · next 47s",
+            agents::short(second.job)
+        )));
+        second.every_seconds = None;
+        assert!(show(second, 15_000).contains("stream · 2m 46s left"));
+        let ended = show(second, second.timeout_at);
+        assert!(ended.contains("awaiting completion") && !ended.contains("next"));
     }
 
     #[test]

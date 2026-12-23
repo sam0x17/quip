@@ -68,7 +68,10 @@ fn status_tracks_named_wakes_without_counting_them_as_jobs() {
     assert!(!reader.has_running_jobs().unwrap());
     assert!(reader.session_card(f.root).unwrap().background.is_empty());
     assert_eq!(f.store.send_due_agent_notices(1020).unwrap(), Some(1030));
-    assert_eq!(reader.list_activity().unwrap()[0].state, "Wake due");
+    // The two live timer indexes now both contain this root.
+    let rows = reader.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Wake due");
     assert!(f.store.cancel_wake_timer(f.root, second).unwrap());
     assert_eq!(reader.list_activity().unwrap()[0].state, "Wake scheduled");
     assert!(f.store.cancel_wake_timer(f.root, third).unwrap());
@@ -116,6 +119,12 @@ fn a_scheduled_wake_does_not_displace_an_active_family_from_status() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, newer);
     assert_eq!(rows[1].id, f.root);
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), None);
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, newer);
+    assert_eq!(rows[1].id, f.root);
+    assert_eq!(rows[1].state, "Wake due");
 }
 
 #[test]
@@ -378,6 +387,102 @@ fn scheduled_once_survives_restart_and_intervening_input_without_owning_a_run() 
     f.store.settle_agent_turn(claim.run.id, 2002).unwrap();
     assert_eq!(f.store.send_due_agent_notices(9999).unwrap(), None);
     assert!(!candidates(&f).contains(&root));
+}
+
+#[test]
+fn a_claimed_wake_behind_a_full_page_of_quiet_copies_continues_only_its_own_run() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let child = f.spawn(root);
+    let lease = f.run(root, branch);
+    apply(&mut f, lease, scheduled("build", false), 10);
+    run_state(&mut f, lease, RunState::Completed);
+    let copy = || send(root, child.id, MailKind::Update, None, "Review the build.");
+    for _ in 0..64 {
+        f.operation(AgentActor::User, &copy()).unwrap();
+    }
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), None);
+    let claim = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1011)
+        .unwrap()
+        .unwrap();
+    assert!(timers(&f).is_empty());
+    let (_, pending) = f.store.pending_agent_context(root, 64).unwrap();
+    assert_eq!(pending.len(), 64);
+    assert!(
+        pending
+            .iter()
+            .all(|i| i.quiet_status().is_some_and(MailEvent::quiet))
+    );
+    consume(&mut f, root, branch, claim.run.lease(), 64);
+    assert!(matches!(
+        f.store
+            .advance_input(claim.run.lease(), true, 1012)
+            .unwrap(),
+        InputAdvance::Mail
+    ));
+
+    // Recovery keeps the original claim even though the timer is gone.
+    f.reopen();
+    f.store.recover_interrupted(1050).unwrap();
+    let resumed = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1060)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.run.id, claim.run.id);
+    let lease = resumed.run.lease();
+    let (_, pending) = f.store.pending_agent_context(root, 64).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending[0].quiet_status(),
+        Some(MailEvent::WaitTimedOut {
+            wait: AgentWait::Timer { .. }
+        })
+    ));
+    assert!(pending[0].item.mail.body.contains("Check the build"));
+    assert!(matches!(
+        f.store.advance_input(lease, true, 1061).unwrap(),
+        InputAdvance::Mail
+    ));
+    consume(&mut f, root, branch, lease, 65);
+    f.operation(AgentActor::User, &copy()).unwrap();
+    assert!(matches!(
+        f.store.advance_input(lease, true, 1062).unwrap(),
+        InputAdvance::Finished(_)
+    ));
+    f.store.settle_agent_turn(lease.run_id, 1063).unwrap();
+    assert!(!candidates(&f).contains(&root));
+}
+
+#[test]
+fn a_claimed_wake_does_not_override_a_user_pause() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    apply(&mut f, lease, scheduled("build", false), 10);
+    run_state(&mut f, lease, RunState::Completed);
+    f.store.send_due_agent_notices(1010).unwrap();
+    let claim = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1011)
+        .unwrap()
+        .unwrap();
+    let lease = claim.run.lease();
+    f.store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease }),
+            1012,
+        )
+        .unwrap();
+    assert!(matches!(
+        f.store.advance_input(lease, true, 1013).unwrap(),
+        InputAdvance::Finished(run) if run.state == RunState::Paused
+    ));
+    f.store.settle_agent_turn(lease.run_id, 1014).unwrap();
+    assert!(!candidates(&f).contains(&root));
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().consumed, 0);
 }
 
 #[test]

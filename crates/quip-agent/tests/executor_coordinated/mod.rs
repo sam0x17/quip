@@ -1085,6 +1085,126 @@ fn staged_mail(requests: &[Value]) -> Vec<usize> {
         .collect()
 }
 
+/// The user can speak to a child while a monitor is running. Copies of
+/// those messages are quiet too, but must not obscure the monitor's end.
+#[tokio::test]
+async fn quiet_copies_before_and_between_readings_do_not_delay_the_monitor_summary() {
+    use quip_store::{JobEnding, JobLimits, NewJob};
+
+    let server = FakeServer::start(vec![answer("The watch ended.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let root = fixture.run.session_id;
+    let child = child_of(&fixture);
+    let lease = fixture.run.lease();
+    let job = JobId::new();
+    {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let id = ToolInvocationId::new();
+        for command in [
+            Command::PrepareTool {
+                lease,
+                id,
+                call_id: id.to_string(),
+                name: "bash".into(),
+                arguments: json!({"command":"traffic", "monitor":"traffic", "timeout":120}),
+                effect: EffectKind::Unknown,
+            },
+            Command::StartTool { lease, id },
+        ] {
+            store.execute(&CommandRequest::new(command), 1_001).unwrap();
+        }
+        let watch = NewJob {
+            id: job,
+            session_id: root,
+            run_id: lease.run_id,
+            tool_id: id,
+            command: "traffic".into(),
+            process: ProcessIdentity {
+                pid: 4123,
+                start_identity: "start".into(),
+                boot_identity: "boot".into(),
+                process_group: Some(4123),
+            },
+            started_at: 1_001,
+            timeout_at: 121_001,
+        };
+        assert!(
+            store
+                .record_job(&watch, JobLimits::default(), 1_001)
+                .unwrap()
+        );
+        store
+            .execute(
+                &CommandRequest::new(Command::SettleTool {
+                    lease,
+                    id,
+                    outcome: ToolOutcome {
+                        content: vec![ContentBlock::text("Monitoring traffic.")],
+                        is_error: false,
+                        structured_content: json!({"status":"detached","job":job}),
+                    },
+                }),
+                1_001,
+            )
+            .unwrap();
+        for (i, note) in ["Check the queue.", "Check the totals."]
+            .into_iter()
+            .enumerate()
+        {
+            send_mail(
+                &mut store,
+                &fixture.executor.blobs,
+                (root, child),
+                MailKind::Update,
+                note,
+            );
+            for sample in 1..=35 {
+                let offset = 35 * i as u64 + sample;
+                assert!(
+                    store
+                        .quiet_monitor_event(job, offset, "traffic", "healthy", 1_001 + offset)
+                        .unwrap()
+                );
+            }
+        }
+        store
+            .end_job(
+                job,
+                &JobEnding::Exited {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    killed: false,
+                    by_user: false,
+                    tail: String::new(),
+                    output: None,
+                    notes: Vec::new(),
+                },
+                1_100,
+            )
+            .unwrap()
+            .unwrap();
+        let cursor = store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (73, 0));
+    }
+    let outcome = fixture
+        .executor
+        .execute(lease, Cancellation::new())
+        .await
+        .unwrap();
+    let requests = server.finish().await;
+    let text = requests[0]["messages"].to_string();
+    assert_eq!(text.matches("Give one brief final summary").count(), 1);
+    assert_eq!(text.matches("Check the queue.").count(), 1);
+    assert_eq!(text.matches("Check the totals.").count(), 1);
+    assert_eq!(text.matches("Monitor event: healthy").count(), 2);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let store = fixture.journal.store.lock().unwrap();
+    assert_eq!(store.mailbox_cursor(root).unwrap().consumed, 73);
+    assert_eq!(store.read_agent_inbox(root, 0, 100).unwrap().len(), 73);
+}
+
 #[tokio::test]
 async fn staging_budget_splits_a_large_backlog_without_overflow() {
     // 70 short questions exceed the 64 messages one request stages. Six

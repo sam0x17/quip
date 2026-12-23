@@ -4,6 +4,13 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+A simulated provider receives a monitor's final summary instruction in
+one request with two messages sent to a child and 70 quiet readings.
+The journal retains all 73 entries. Store tests cover a claimed reminder
+behind 64 earlier messages, recovery, user pause and the wake status of
+a parent displayed alongside a working child. A 40-column terminal test
+checks the countdown while a chat is working and a draft is open.
+
 Canceled goals stay in history. The terminal hides them from the footer
 and chat picker on both a live update and a fresh connection. A queued
 successor can still appear there.

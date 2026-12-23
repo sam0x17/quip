@@ -34,6 +34,12 @@ impl Executor {
     ) -> Result<Staged, ExecutorError> {
         let mut branch = branch.clone();
         let mut snapshot = None;
+        // Leave space for the node, command and event envelopes.
+        let record = MAIL_BATCH_BYTES - 1024;
+        let budget = usize::try_from(crate::compaction::bytes_within(window / 5))
+            .unwrap_or(usize::MAX)
+            .min(record);
+        let mut notice_budget = budget;
         loop {
             let (cursor, pending) = self
                 .journal
@@ -45,17 +51,25 @@ impl Executor {
             let observations = pending
                 .first()
                 .is_some_and(|i| i.quiet_monitor_job().is_some());
-            let mut items = Vec::new();
-            // Leave space for the node, command and event envelopes.
-            let record = MAIL_BATCH_BYTES - 1024;
-            let budget = usize::try_from(crate::compaction::bytes_within(window / 5))
-                .unwrap_or(usize::MAX)
-                .min(record);
+            let mut items: Vec<AgentInboxItem> = Vec::new();
+            let mut before_readings = false;
             let mut used = MAIL_ENVELOPE_TEXT_BYTES;
             let mut through = cursor.consumed;
             for item in pending {
                 if item.item.sequence > end || (observations && item.quiet_monitor_job().is_none())
                 {
+                    break;
+                }
+                // Keep copies and reconciliation notes out of the sample
+                // node so the model sees only the latest reading per job.
+                // Scheduled wakes also arrive quietly, but carry a task.
+                if !observations
+                    && item.quiet_monitor_job().is_some()
+                    && items
+                        .iter()
+                        .all(|i| i.quiet_status().is_some_and(MailEvent::quiet))
+                {
+                    before_readings = true;
                     break;
                 }
                 // A quiet-only node keeps all readings in history, but its
@@ -123,6 +137,12 @@ impl Executor {
                     }),
                 )
                 .await?;
+            // Share one allowance across all passive prefixes. Alternating
+            // large notices and samples cannot earn a fresh budget each time.
+            if before_readings && used <= notice_budget {
+                notice_budget -= used;
+                continue;
+            }
             if observations && through < end {
                 continue;
             }

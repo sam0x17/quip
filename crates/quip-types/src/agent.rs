@@ -504,8 +504,8 @@ pub struct AgentMailContext {
     /// Set on mail sent from a one-turn answer run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
-    /// Quiet mail never starts or continues a turn by itself; it is read at the
-    /// recipient's next model request for another reason.
+    /// Quiet mail never starts a turn. It waits for the next model request.
+    /// A timer's own turn must read its reminder before it can finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
     /// An answer Quip took from its sender's final message.
@@ -1077,19 +1077,27 @@ pub struct AgentInboxItem {
 }
 
 impl AgentInboxItem {
-    /// A monitor sample saved for context that cannot wake its recipient.
-    pub fn quiet_monitor_job(&self) -> Option<JobId> {
+    /// A quiet status Quip delivered to the chat about itself. A scheduled
+    /// wake also uses this channel and still carries a task for the model.
+    pub fn quiet_status(&self) -> Option<&MailEvent> {
         let mail = &self.item.mail;
         let context = self.context.as_ref()?;
         if mail.from == mail.to
             && mail.kind == MailKind::Status
             && context.origin == AgentMailOrigin::System
             && context.quiet
-            && let Some(MailEvent::Monitor { job, .. }) = context.event
         {
-            return Some(job);
+            return context.event.as_ref();
         }
         None
+    }
+
+    /// A monitor sample saved for context that cannot wake its recipient.
+    pub fn quiet_monitor_job(&self) -> Option<JobId> {
+        match self.quiet_status()? {
+            MailEvent::Monitor { job, .. } => Some(*job),
+            _ => None,
+        }
     }
 
     /// An item as a mail node records it: the message and its provenance.

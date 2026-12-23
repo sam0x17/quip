@@ -2566,7 +2566,10 @@ Between turns, a chat with a command monitor shows `Monitoring` or
 timer on the current branch shows `Wake scheduled`. That changes to
 `Wake due` when the deadline arrives. A due wake can wait for the chat to
 be available. Scheduled wakes alone use no model slot. Other work takes
-priority in the list. Open the chat and use `/ps` or `/timers` for details.
+priority in the list. Archived chats and timers on inactive branches
+do not count toward the limit. A parent listed alongside an active child
+still shows its own wake status. Open the chat and use `/ps` or `/timers`
+for details.
 
 On Linux the load bar covers the entire GPU. The VRAM bar shows total use,
 including Quip's share when the NVIDIA driver reports the worker's memory.
@@ -8570,11 +8573,12 @@ the run ends either reaches that run or arrives after it, as mail to an idle
 session. A pause still ends the run and leaves the mail for the turn that
 resumes it.
 
-One request reads at most 64 messages, and at most 512 KiB of them or 20% of
-the model's context window, whichever is smaller. Quip measures the window with
-the same conservative estimate it uses to decide when to compact, so a large
-backlog never pushes the request past its window; the rest is read in later
-requests of the same run.
+An ordinary mail batch holds up to 64 messages. Quip budgets the smaller
+of 512 KiB or 20% of the model's context window using the same conservative
+estimate it uses for compaction. The first message can exceed the window
+allowance within the record limit. Remaining messages wait for later
+requests. A turn started by a timer keeps reading until it reaches its
+reminder, even after recovery. A user pause still takes priority.
 
 Agents that only acknowledge each other cannot keep each other busy. Quip
 counts update-only turns on each parent/child edge: a turn, or a continuation
@@ -9042,13 +9046,17 @@ An unsuccessful check also reports its exit status. Quip compares this
 separately from the command's own line and reports when the command
 exits successfully again. For a long run of quiet samples, the model sees
 the count and latest reading per job in each batch. The chat keeps all
-the individual readings. A pending alert or ending reaches the same
-request even when the quiet samples span several batches.
+the individual readings. Quip can include several batches of quiet samples
+ahead of an alert or ending in one request. Copies of messages you sent
+to agents and notices about resolved tool calls stay in order between
+those batches. They share one extra mail allowance. A larger backlog
+can take more requests.
 
 The chat shows the age of the last reading and counts down to the next
 scheduled check. A stream has no scheduled interval. With several monitors,
 the oldest scheduled monitor takes priority. The status line counts the
-others. The live view can show up to 120 pending readings from the latest
+others. On narrow screens the countdown takes priority over job counts
+and identifiers. The live view can show up to 120 pending readings from the latest
 512 mailbox entries. Older readings remain available in saved mail.
 
 Like other background jobs, monitors belong to the chat. Switching the

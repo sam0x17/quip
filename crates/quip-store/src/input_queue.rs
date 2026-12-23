@@ -174,7 +174,7 @@ impl Store {
             InputAdvance::Appended
         } else if final_response
             && !run.pause_requested
-            && agents::delivery::continuing_mail(&tx, &limits, run.session_id)?
+            && agents::delivery::continuing_mail(&tx, &limits, &run)?
         {
             InputAdvance::Mail
         } else if final_response && answering && !run.pause_requested {
