@@ -81,6 +81,11 @@ pub trait JobHost: Send + Sync {
         false
     }
 
+    /// This host can deliver a monitor's output while the job runs.
+    fn allows_monitor(&self) -> bool {
+        false
+    }
+
     /// Filter a provisional preview before the shell quotes it as JSON.
     /// The command can still be writing, including part of a credential.
     fn filter_preview(&self, _text: &mut String, _cut_start: bool) {}
@@ -93,7 +98,9 @@ pub trait JobHost: Send + Sync {
     fn wanted(&self) -> JobFuture<'_, ()>;
 
     /// Takes the running command and returns the job's ID, or gives the
-    /// command back when it may not detach. Only a definite capacity
+    /// command back when it may not detach. Monitor commands wait for
+    /// launch until this returns. Set up the reader without waiting for
+    /// its first byte. A refused monitor never runs. Only a definite capacity
     /// refusal marked with [BackgroundJob::wait_for_slot] may be retried.
     fn adopt(&self, job: BackgroundJob) -> JobFuture<'_, Result<String, BackgroundJob>>;
 }
@@ -253,6 +260,8 @@ impl NativeTools {
                 command,
                 timeout: None,
                 background: false,
+                monitor: None,
+                every_seconds: None,
             },
             context,
             cancellation,
@@ -303,6 +312,15 @@ impl NativeTools {
                 }
             }
             "bash" => {
+                if arguments
+                    .get("monitor")
+                    .is_some_and(|label| !label.is_null())
+                    && arguments.get("background") == Some(&Value::Bool(false))
+                {
+                    return Err(shell::preflight_error(ToolError::Invalid(
+                        "A monitor runs in the background. Omit background=false".into(),
+                    )));
+                }
                 shell::bash(
                     parse(arguments).map_err(shell::preflight_error)?,
                     context,
@@ -350,8 +368,8 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run a command in this chat's working directory with its saved $SHELL (default /bin/sh). In zsh an unmatched glob can abort the command. Quote patterns for find, e.g. find . -name '*.yml'. For long work prefer background=true and keep the command in the foreground inside the shell. Keep final goal checks in the foreground. Avoid nohup, disown and trailing &. Quip stops remaining group members on shell exit. For terminal captures, bound the program inside the terminal too. A process that starts a new session can survive. In saved chats a user message can move a running command to the background. If detaching is unavailable the call waits. Respond to new input. Detached jobs report their exit automatically, so end your turn instead of polling or rerunning them. For user-requested reminders or recurring checks use wake_timer when offered. Never sleep or poll just to wait. If offered, use agent_wait kind=child for a child or kind=timer for a delay. Omit timeout unless a deadline is needed (seconds). Output is bounded, with full captured output available by blob reference.",
-            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"}}),
+            "Run in this chat's directory with saved $SHELL (default /bin/sh). Quote globs in zsh, e.g. find . -name '*.yml'. Prefer background=true for long work. Keep final goal checks and commands inside the shell in the foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit. New sessions can survive. Detached jobs report automatically. For a requested watch in a saved chat set monitor to a label (1–120 bytes). Each line is data, up to 120 events. Stream once or repeat a read-only check with every_seconds, starting now. Monitors run in background for timeout seconds (whole 1–1800, default 300). Print concise lines and end your turn. Never sleep or poll just to wait. If offered use wake_timer for reminders, agent_wait kind=child for agents or kind=timer for delays. Otherwise omit timeout unless needed. Output is bounded.",
+            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"},"monitor":{"type":"string","minLength":1,"maxLength":120},"every_seconds":{"type":"integer","minimum":1,"maximum":1800}}),
             vec!["command"],
         ),
         (

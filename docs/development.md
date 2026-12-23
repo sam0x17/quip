@@ -8987,6 +8987,52 @@ background terminals in this chat. The count stays visible after the turn.
 `/ps` lists this chat's jobs. `/stop` stops them all and `/stop JOB`
 stops one.
 
+#### Monitor events
+
+For a user-requested short watch in a saved chat, give `bash` a
+single-line `monitor` label of 1 to 120 UTF-8 bytes. It uses the usual
+shell permissions, command environment and background job limits.
+For example, a project with a read-only `./check-counts` script can
+report once a minute for half an hour.
+
+```json
+{"command":"./check-counts","monitor":"Requests by account","every_seconds":60,"timeout":1800}
+```
+
+The first invocation starts immediately. Later starts follow the original
+schedule, skipping intervals missed during an earlier check. There is no
+catch-up burst or check at the deadline. Omit `every_seconds` for one
+streaming command. Both time values are positive whole seconds. The
+timeout defaults to 300 and tops out at 1800. The interval must fit in the
+timeout. The monitor always runs in the background. Keep individual
+checks in the foreground and have them flush one short line per reading.
+Only use commands that are safe to repeat. Keep them in the inherited
+process group so Quip can stop them. For a shorter per-check deadline,
+prefer a program's built-in timeout. GNU `timeout` creates a separate
+process group by default, which can outlive the monitor.
+
+Quip records the job and connects output capture before granting the
+command permission to run. Standard output and error share the stream.
+Each nonblank line becomes an observation from Quip. The job ID and
+output offset identify it, so identical readings at different offsets
+remain distinct. Readings are filtered for known credentials and limited
+to 2 KiB each. They use ordinary mail delivery, including deferral during
+a pause and grouping at the next model request. End the turn after
+starting a monitor. The chat can take new input while it runs.
+
+Like other background jobs, monitors belong to the chat. Switching the
+active branch in that chat keeps the monitor and any pending readings.
+The final notice links the captured output, including bytes that arrived
+just before a stop.
+
+Monitoring stops at 120 events, the command output limit, the deadline
+or a delivery failure. An interrupted daemon loses the in-memory filter
+that protected these readings. The command guard stops the monitor and
+recovery reports the interruption without replaying the command. A client
+disconnect leaves it running. Use `wake_timer` for a persistent schedule.
+
+#### Background job controls
+
 The pending area previews up to two running jobs as `Background: cargo
 build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job
 3c4d5e6f failed with exit code 101: cargo build` until the chat reads it. A

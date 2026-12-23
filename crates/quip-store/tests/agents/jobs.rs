@@ -6,6 +6,295 @@ use quip_store::{JobEnding, JobLimits, MailView, NewJob};
 
 const VIEW: MailView = MailView::running(PausedRootMail::Hold);
 
+fn watch(f: &mut Fixture, session: SessionId, lease: RunLease) -> JobId {
+    let id = tool_call(
+        f,
+        lease,
+        "bash",
+        serde_json::json!({"command":"traffic", "monitor":"traffic", "every_seconds":60, "timeout":120}),
+        EffectKind::Unknown,
+    );
+    let mut detached = job(f, lease, id);
+    detached.session_id = session;
+    detached.command = "traffic".into();
+    assert!(
+        f.store
+            .record_job(&detached, JobLimits::default(), 10)
+            .unwrap()
+    );
+    f.store
+        .execute(
+            &CommandRequest::new(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Monitoring traffic.")],
+                    is_error: false,
+                    structured_content: serde_json::json!({"status":"detached","job":detached.id}),
+                },
+            }),
+            11,
+        )
+        .unwrap();
+    detached.id
+}
+
+fn monitor_deadline() -> JobEnding {
+    JobEnding::Exited {
+        exit_code: Some(137),
+        timed_out: true,
+        killed: false,
+        by_user: false,
+        tail: "23/23\n23/23\n".into(),
+        output: None,
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn a_monitor_wakes_the_chat_once_per_offset_and_reports_its_deadline_once() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let id = watch(&mut f, root, lease);
+    run_state(&mut f, lease, RunState::Completed);
+    assert!(!f.store.agent_wake_pending(root).unwrap());
+    for (offset, now) in [(6, 12), (6, 13), (12, 60_012)] {
+        assert!(
+            f.store
+                .monitor_event(id, offset, "traffic", "23/23", now)
+                .unwrap()
+        );
+        f.reopen();
+        assert!(f.store.agent_wake_pending(root).unwrap());
+    }
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 2);
+    for (item, offset) in inbox.iter().zip([6, 12]) {
+        let mail = &item.item.mail;
+        assert_eq!(
+            (mail.from, mail.to, mail.kind),
+            (root, root, MailKind::Status)
+        );
+        assert_eq!(mail.body, "Monitor event: 23/23 · traffic");
+        assert!(mail.attachments.is_empty());
+        let context = item.context.as_ref().unwrap();
+        assert_eq!(context.origin, AgentMailOrigin::System);
+        assert!(!context.quiet);
+        assert_eq!(context.event, Some(MailEvent::Monitor { job: id, offset }));
+    }
+
+    for now in [120_003, 120_004] {
+        let ended = f
+            .store
+            .end_job(id, &monitor_deadline(), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.ended_at, Some(120_003));
+    }
+    assert!(
+        !f.store
+            .monitor_event(id, 18, "traffic", "late", 120_005)
+            .unwrap()
+    );
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 3);
+    let end = &inbox[2];
+    assert!(end.item.mail.body.starts_with("Monitor ended"));
+    for absent in ["timeout", "failure", "23/23", "printed nothing"] {
+        assert!(!end.item.mail.body.contains(absent));
+    }
+    assert!(matches!(
+        &end.context.as_ref().unwrap().event,
+        Some(MailEvent::JobExited { job, tail, .. }) if *job == id && tail.is_empty()
+    ));
+    let summary = f.store.mailbox_summary(root, VIEW, 120_006).unwrap();
+    assert!(summary.unread[0].preview.starts_with("Monitor ended"));
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
+fn monitor_events_follow_the_job_across_branches_in_one_chat() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let id = watch(&mut f, root, lease);
+    let ordinary = started_bash(&mut f, lease, "ordinary");
+    let ordinary = job(&f, lease, ordinary);
+    assert!(
+        f.store
+            .record_job(&ordinary, JobLimits::default(), 12)
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .is_monitor_job(&f.store.get_job(ordinary.id).unwrap().unwrap())
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .is_monitor_job(&f.store.get_job(id).unwrap().unwrap())
+            .unwrap()
+    );
+    for (target, offset, label, text) in [
+        (JobId::new(), 1, "traffic", "ok"),
+        (ordinary.id, 1, "traffic", "ok"),
+        (id, 0, "traffic", "ok"),
+        (id, 2, "traffic", "hello\u{2029}second"),
+        (id, 1, "traffic", "  "),
+        (id, 1, "traffic\n", "ok"),
+        (id, 1, "traffic", &"x".repeat(4097)),
+    ] {
+        assert!(
+            !f.store
+                .monitor_event(target, offset, label, text, 13)
+                .unwrap()
+        );
+    }
+    assert!(
+        f.store
+            .monitor_event(id, 1, "traffic", "first branch", 13)
+            .unwrap()
+    );
+    run_state(&mut f, lease, RunState::Cancelled);
+    let other = BranchId::new();
+    f.store
+        .execute(
+            &CommandRequest::new(Command::ForkBranch {
+                session_id: root,
+                id: other,
+                from: None,
+            }),
+            14,
+        )
+        .unwrap();
+    let revision = f.store.get_session(root).unwrap().metadata_revision;
+    f.store
+        .execute(
+            &CommandRequest::new(Command::SelectBranch {
+                session_id: root,
+                branch_id: other,
+                expected_revision: revision,
+            }),
+            15,
+        )
+        .unwrap();
+    assert!(
+        f.store
+            .is_monitor_job(&f.store.get_job(id).unwrap().unwrap())
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .monitor_event(id, 2, "traffic", "other branch", 16)
+            .unwrap()
+    );
+    f.store
+        .end_job(id, &monitor_deadline(), 120_003)
+        .unwrap()
+        .unwrap();
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 3);
+    assert!(inbox[0].item.mail.body.contains("first branch"));
+    assert!(inbox[1].item.mail.body.contains("other branch"));
+    assert!(inbox[2].item.mail.body.contains("Monitor ended"));
+}
+
+#[test]
+fn monitor_events_reserve_notice_space_for_the_end() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let id = watch(&mut f, root, lease);
+    for offset in 1..=256 {
+        assert!(
+            f.store
+                .monitor_event(id, offset, "traffic", "ok", offset + 20)
+                .unwrap()
+        );
+    }
+    assert!(
+        !f.store
+            .monitor_event(id, 257, "traffic", "held", 300)
+            .unwrap()
+    );
+    assert!(
+        f.store
+            .monitor_event(id, 256, "traffic", "ok", 301)
+            .unwrap()
+    );
+    f.store
+        .end_job(id, &monitor_deadline(), 120_003)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 257);
+}
+
+#[test]
+fn cancelling_an_agent_fences_its_monitor_before_the_process_is_reaped() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let child = f.spawn(root);
+    let lease = f.run_agent(&child);
+    let id = watch(&mut f, child.id, lease);
+    f.store
+        .cancel_active_agents(root, &[(child.id, child.assignment_event)], 12)
+        .unwrap();
+    let before = f.store.mailbox_cursor(child.id).unwrap().accepted;
+    assert!(!f.store.monitor_event(id, 3, "traffic", "ok", 13).unwrap());
+    f.store
+        .end_job(id, &monitor_deadline(), 120_003)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, before);
+}
+
+#[test]
+fn a_monitor_that_exits_stops_or_is_lost_reports_the_actual_outcome() {
+    let exited = |code, by_user| JobEnding::Exited {
+        exit_code: Some(code),
+        timed_out: false,
+        killed: by_user,
+        by_user,
+        tail: "last observation".into(),
+        output: None,
+        notes: Vec::new(),
+    };
+    for (ending, state, message) in [
+        (exited(0, false), JobState::Exited, "Monitor ended"),
+        (
+            exited(3, false),
+            JobState::Exited,
+            "failed with exit code 3",
+        ),
+        (exited(137, true), JobState::Killed, "The user killed"),
+        (
+            JobEnding::Lost {
+                reason: "no process".into(),
+            },
+            JobState::Lost,
+            "outcome is unknown",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let root = f.root;
+        let lease = f.run(root, f.branch);
+        let id = watch(&mut f, root, lease);
+        let ended = f.store.end_job(id, &ending, 12).unwrap().unwrap();
+        assert_eq!(ended.state, state);
+        let notices = f.store.read_agent_inbox(root, 0, 10).unwrap();
+        assert_eq!(notices.len(), 1);
+        let body = &notices[0].item.mail.body;
+        assert!(body.contains(message), "{body}");
+        assert!(!body.contains("last observation"));
+        let summary = f.store.mailbox_summary(root, VIEW, 13).unwrap();
+        assert_eq!(
+            summary.unread[0].preview.starts_with("Monitor ended"),
+            message == "Monitor ended",
+        );
+    }
+}
+
 pub(super) fn started_bash(fixture: &mut Fixture, lease: RunLease, call: &str) -> ToolInvocationId {
     let id = ToolInvocationId::new();
     for command in [

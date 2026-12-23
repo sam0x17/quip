@@ -375,6 +375,141 @@ async fn old_agent_guidance_gets_one_system_update_at_the_next_request() {
     }
 }
 
+struct LegacyReminder {
+    ordinary: AtomicBool,
+    still_active: bool,
+    lookups: AtomicUsize,
+}
+
+impl CoordinatedTools for LegacyReminder {
+    fn supports_wake_timers(&self) -> bool {
+        self.ordinary.load(Ordering::SeqCst)
+    }
+
+    fn has_legacy_gent_reminder(
+        &self,
+        prefix: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        assert_eq!(prefix, "mcp__relay__");
+        let first = self.lookups.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move { first || self.still_active })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _: RunLease,
+        _: ToolInvocationId,
+        _: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        panic!("an upgrade must not invoke a tool")
+    }
+}
+
+#[tokio::test]
+async fn a_restricted_reply_defers_a_reminder_offer_until_the_next_ordinary_step() {
+    for still_active in [true, false] {
+        let server = FakeServer::start(vec![
+            answer("I'm paused."),
+            tool_reply("first", "ls", json!({})),
+            answer("Done."),
+            answer("Still done."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let probe = Arc::new(LegacyReminder {
+            ordinary: AtomicBool::new(false),
+            still_active,
+            lookups: AtomicUsize::new(0),
+        });
+        fixture.executor.coordinated = Some(probe.clone());
+        let definition = |name: &str, description: &str| ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object"}),
+        };
+        fixture.append(NodePayload::SystemPatch(SystemPatch {
+            tools_added: vec![
+                definition("agent_wait", "Yield your slot. Use kind=timer to wait."),
+                definition("mcp__relay__gent_identity", "Identity."),
+                definition("mcp__relay__gent_file_paths", "List file paths."),
+            ],
+            ..Default::default()
+        }));
+        let mode = answer_run(&mut fixture, paused);
+        assert!(matches!(
+            execute_answer(&fixture, mode).await,
+            TurnOutcome::Paused { .. }
+        ));
+        assert_eq!(probe.lookups.load(Ordering::SeqCst), 1);
+        let paused = fixture.saved_run();
+        {
+            let mut store = fixture.journal.store.lock().unwrap();
+            store.settle_agent_turn(paused.id, 2_001).unwrap();
+            let CommandResult::Run(run) = store
+                .execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: paused.id,
+                        expected_epoch: paused.epoch,
+                    }),
+                    2_002,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected an ordinary resume");
+            };
+            fixture.run = run;
+        }
+        // Restricted discovery removed the old connection from the catalog.
+        // A checkpoint must carry the pending offer without showing it yet.
+        let history = fixture.history();
+        let system = project_native(&history).unwrap().system;
+        assert!(
+            !system
+                .tools
+                .iter()
+                .any(|tool| tool.name.starts_with("mcp__relay__"))
+        );
+        fixture.append(NodePayload::Compaction {
+            summary: "Answered a question while paused.".into(),
+            first_kept: None,
+            source_revision: history.len() as u64,
+            system_checkpoint: system.checkpoint(),
+            controller_notes: None,
+        });
+        fixture.append(NodePayload::Message(Message::text(Role::User, "Continue.")));
+        probe.ordinary.store(true, Ordering::SeqCst);
+        for step in 0..2 {
+            if step == 1 {
+                skill_execution::begin_followup(&mut fixture, "Check again.");
+            }
+            assert_eq!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), Cancellation::new())
+                    .await
+                    .unwrap(),
+                TurnOutcome::Completed
+            );
+        }
+        assert_eq!(probe.lookups.load(Ordering::SeqCst), 2);
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 4);
+        for (step, request) in requests.iter().enumerate() {
+            let messages = &request["messages"];
+            let system = messages[0].to_string();
+            assert!(!system.contains("mcp__relay__"));
+            assert_eq!(system.contains(COORDINATION_UPDATE), step == 1);
+            assert_eq!(system.contains(REMINDER_OFFER), still_active && step == 1);
+            assert_eq!(
+                messages.to_string().matches(REMINDER_OFFER).count(),
+                usize::from(still_active && step == 1)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
     for answered in [false, true] {

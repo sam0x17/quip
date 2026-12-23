@@ -507,6 +507,7 @@ enum TurnMark {
     /// answer run: its start label and the state it returns to.
     Mail {
         senders: Vec<String>,
+        monitor_only: bool,
         answer: Option<(String, &'static str)>,
         staging: Option<MailStaging>,
     },
@@ -571,6 +572,7 @@ impl Turns {
             }
             TurnMark::Mail {
                 senders,
+                monitor_only,
                 answer,
                 staging,
             } => {
@@ -590,7 +592,9 @@ impl Turns {
                     }
                     // Mail at a final boundary continues the turn before it
                     // rather than starting one.
-                    if !self.open && *staging != Some(MailStaging::FinalBoundary) {
+                    // The monitor row already identifies what started this turn.
+                    if !self.open && !*monitor_only && *staging != Some(MailStaging::FinalBoundary)
+                    {
                         labels.push(crate::agent_lines::mail_turn(senders));
                     }
                 }
@@ -3120,6 +3124,9 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             }
             TurnMark::Mail {
                 senders,
+                monitor_only: !items.is_empty()
+                    && items.len() <= MAX_BLOCKS
+                    && items.iter().all(|item| agent::monitor_job(item).is_some()),
                 answer: framing.as_deref().map(crate::agent_lines::answer_run),
                 staging: envelope.as_ref().and_then(|envelope| envelope.staging),
             }

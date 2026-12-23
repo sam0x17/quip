@@ -294,6 +294,7 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
         | MailEvent::WaitTimedOut { .. }
         | MailEvent::Cycle { .. }
         | MailEvent::Reminder { .. }
+        | MailEvent::Monitor { .. }
         | MailEvent::JobExited { .. }
         | MailEvent::JobLost { .. } => {
             return Err(StoreError::Invalid(

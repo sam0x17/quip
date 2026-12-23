@@ -596,6 +596,8 @@ async fn side_agent_hint_follows_live_defaults_and_chat_overrides_between_tool_c
         );
         assert_eq!(text.contains("total incl queued=3"), enabled);
         assert!(!text.contains("more allowed"));
+        assert!(!text.contains("parallel now="));
+        assert!(!text.contains("favor independent work"));
         if enabled {
             assert!(text.contains("]\\n[Quip capacity. Runtime estimate only | extra agents | parallel=unknown | total incl queued=3]"));
         }
@@ -2437,7 +2439,7 @@ async fn a_reported_child_answers_once_then_waits_for_its_grandchild() {
     assert!(
         body["tools"]
             .to_string()
-            .contains("With spare parallel capacity")
+            .contains("If Quip shows parallel now > 0")
     );
     let root_run = assert_woken_by(
         &mut client,

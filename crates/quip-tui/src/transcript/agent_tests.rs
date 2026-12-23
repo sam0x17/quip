@@ -1632,6 +1632,159 @@ fn mail_rows_name_the_sender_and_show_questions_and_instructions() {
     assert!(rows[first..].iter().all(|row| !row.is_empty()), "{rows:#?}");
 }
 
+fn reading(chat: &Chat, job: quip_types::JobId, body: &str) -> AgentInboxItem {
+    let mut item = inbox(
+        MailId::new(),
+        chat.session,
+        MailKind::Status,
+        body,
+        Some(AgentMailOrigin::System),
+    );
+    item.item.mail.to = chat.session;
+    item.context.as_mut().unwrap().event = Some(quip_types::MailEvent::Monitor { job, offset: 8 });
+    item
+}
+
+#[test]
+fn monitor_previews_stamp_identical_readings_at_their_own_receipt_minute() {
+    let mut chat = Chat::default();
+    let job = quip_types::JobId::new();
+    let items: Vec<_> = (0..2)
+        .map(|_| reading(&chat, job, "Monitor event: 7/7 · requests"))
+        .collect();
+    let accepted = items
+        .iter()
+        .zip([10_503_000, 10_563_000])
+        .map(|(item, at)| quip_types::MailTime {
+            mail: item.item.mail.id,
+            at,
+            clock: None,
+        })
+        .collect();
+    chat.push(NodePayload::AgentMail {
+        items,
+        framing: None,
+        envelope: Some(Box::new(MailEnvelope {
+            format: MailEnvelope::FORMAT,
+            staged_at: 10_700_000,
+            accepted,
+            ..MailEnvelope::default()
+        })),
+    });
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    assert_eq!(
+        shown(&mut transcript, 80, "⏺"),
+        [
+            " ⏺ Monitor event: 02:55Z 7/7 · requests",
+            " ⏺ Monitor event: 02:56Z 7/7 · requests",
+        ]
+    );
+}
+
+#[test]
+fn monitor_readings_wrap_with_their_label_and_expand_as_literal_text() {
+    let job = quip_types::JobId::new();
+    let mut chat = Chat::default();
+    chat.user("Watch this for 30 minutes.")
+        .assistant(vec![ContentBlock::text("Watching.")]);
+    let body =
+        "Monitor event: 02:55Z A=23/23 B=7/7 C=4/4 D=1/1 **ok** · requests per minute, 30 min";
+    let item = reading(&chat, job, &body.replace("**ok**", "\x1b[32m**ok**\x1b[0m"));
+    let id = item.item.mail.id;
+    chat.push(NodePayload::AgentMail {
+        items: vec![item],
+        framing: None,
+        envelope: Some(Box::new(MailEnvelope {
+            format: MailEnvelope::FORMAT,
+            staged_at: 10_540_000,
+            accepted: vec![quip_types::MailTime {
+                mail: id,
+                at: 10_503_000,
+                clock: None,
+            }],
+            ..MailEnvelope::default()
+        })),
+    });
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let wide = text(&mut transcript, 120);
+    assert!(!wide.join("\n").contains("Woken by mail"));
+    assert_eq!(shown(&mut transcript, 120, "⏺"), [format!(" ⏺ {body}")]);
+    let rows = text(&mut transcript, 56);
+    let first = rows.iter().position(|row| row.contains('⏺')).unwrap();
+    let sources = transcript.row_sources();
+    assert_eq!(sources[first].start, 3);
+    assert_eq!(sources[first].wraps, Some(1));
+    assert_eq!(sources[first + 1].start, 3);
+    assert_eq!(sources[first + 1].wraps, None);
+    let start = rows[first].strip_prefix(" ⏺ ").unwrap();
+    let end = rows[first + 1].strip_prefix("   ").unwrap();
+    assert_eq!(format!("{start} {end}"), body);
+    click(&mut transcript, 56, "requests per minute");
+    let card = shown(&mut transcript, 120, "Monitor activity");
+    assert_eq!(
+        card[1],
+        format!(
+            " Quip status · {} · job {} · received 1970-01-01 02:55:03 UTC",
+            short(id),
+            short(job)
+        )
+    );
+    assert_eq!(card[2], format!(" {body}"));
+    click(&mut transcript, 120, "**ok**");
+    assert_eq!(text(&mut transcript, 120), wide);
+}
+
+#[test]
+fn long_monitor_readings_have_a_bounded_preview_and_clickable_remainder() {
+    let mut chat = Chat::default();
+    let body = format!("Monitor event: {} · final label", "OK ".repeat(200));
+    let item = reading(&chat, quip_types::JobId::new(), &body);
+    chat.push(NodePayload::AgentMail {
+        items: vec![item],
+        framing: None,
+        envelope: None,
+    });
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let rows = shown(&mut transcript, 64, "⏺");
+    assert_eq!(rows.len(), 4);
+    assert!(rows[3].contains("ctrl+o to expand"));
+    click(&mut transcript, 64, "ctrl+o to expand");
+    let card = text(&mut transcript, 64).join("\n");
+    assert!(card.contains("label"));
+    assert!(!card.contains("received"));
+}
+
+#[test]
+fn monitor_shaped_mail_keeps_its_sender_and_mixed_batches_keep_their_wake_label() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let event = reading(
+        &chat,
+        quip_types::JobId::new(),
+        "Monitor event: 12 · counts",
+    );
+    let mut other = inbox(
+        MailId::new(),
+        family.tester,
+        MailKind::Status,
+        "Monitor event: 13 · counts",
+        Some(AgentMailOrigin::Agent),
+    );
+    other.item.mail.to = chat.session;
+    chat.push(NodePayload::AgentMail {
+        items: vec![event, other],
+        framing: None,
+        envelope: None,
+    });
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 80).join("\n");
+    assert!(rows.contains("Woken by mail from"), "{rows}");
+    assert!(
+        rows.contains("⏺ Tester: Monitor event: 13 · counts"),
+        "{rows}"
+    );
+}
+
 /// AR-04 and 3.2: with `mail` off, as in the full preset, each message is
 /// a custom card titled `Agent activity` with its origin, kind, sender
 /// and short ID; with it on, Ctrl+O or a click opens a row into that card.

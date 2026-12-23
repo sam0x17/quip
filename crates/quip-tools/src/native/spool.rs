@@ -137,7 +137,7 @@ impl Drop for SharedLock {
 /// A job's output spool, as the daemon watching the job reads it.
 pub struct Spool {
     path: PathBuf,
-    file: File,
+    file: std::sync::Arc<File>,
 }
 
 /// What a spool holds once its job ended.
@@ -158,12 +158,16 @@ impl Spool {
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             path: path.to_owned(),
-            file: File::open(path)?,
+            file: std::sync::Arc::new(File::open(path)?),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn reader(&self) -> std::sync::Arc<File> {
+        self.file.clone()
     }
 
     /// How many bytes it holds.
@@ -178,9 +182,9 @@ impl Spool {
     /// Whether the spooler has released its lock. A failed spooler also
     /// releases its lock, so this alone cannot establish a successful copy.
     pub fn complete(&self) -> io::Result<bool> {
-        match flock(&self.file, FlockOperation::NonBlockingLockExclusive) {
+        match flock(self.file.as_ref(), FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
-                flock(&self.file, FlockOperation::Unlock)?;
+                flock(self.file.as_ref(), FlockOperation::Unlock)?;
                 Ok(true)
             }
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
@@ -226,8 +230,14 @@ impl Spool {
         let mut bytes = Vec::with_capacity(tail_bytes);
         let read = self
             .file
+            .as_ref()
             .seek(SeekFrom::Start(skip))
-            .and_then(|_| (&self.file).take(length - skip).read_to_end(&mut bytes));
+            .and_then(|_| {
+                self.file
+                    .as_ref()
+                    .take(length - skip)
+                    .read_to_end(&mut bytes)
+            });
         if let Err(error) = read {
             report
                 .notes
@@ -250,12 +260,13 @@ impl Spool {
         if !whole {
             let stored = self
                 .file
+                .as_ref()
                 .seek(SeekFrom::Start(0))
                 .map_err(Into::into)
                 .and_then(|_| {
                     artifacts.store(
                         "application/octet-stream",
-                        &mut (&self.file).take(length),
+                        &mut self.file.as_ref().take(length),
                         limit,
                     )
                 });

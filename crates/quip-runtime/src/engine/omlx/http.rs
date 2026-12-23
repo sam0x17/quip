@@ -191,6 +191,16 @@ impl Control {
         }
     }
 
+    /// The fixed-row probe raises a server-wide limit for one model.
+    /// Require exactly its alias, even if the discovery count looks right.
+    pub(super) async fn check_only_alias(&self, alias: &str) -> Result<(), OmlxError> {
+        let models: Models = self.get("/v1/models", true).await?;
+        if !matches!(&models.data[..], [model] if model.id == alias) {
+            return Err(OmlxError::MissingAliases);
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_aliases(&self, aliases: &[String]) -> Result<(), OmlxError> {
         let models: Models = self.get("/v1/models", true).await?;
         if !aliases

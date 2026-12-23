@@ -86,6 +86,10 @@ pub struct BashArgs {
     /// Ask the runtime to supervise this call as a background job.
     #[serde(default)]
     pub background: bool,
+    /// Label the command's output as monitor events. Requires a job host.
+    pub monitor: Option<String>,
+    /// Run the monitored check immediately and again on this cadence.
+    pub every_seconds: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

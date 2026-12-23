@@ -121,27 +121,71 @@ impl Oracle for OmlxOracle {
     /// Send `prompt`. A guard refusal reports the guard's numbers, and a
     /// model unloaded by the time the response ends is an eviction.
     async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
-        self.ask_observed(prompt, |_| {}).await
+        let answer = self.collect(prompt, |_| {}).await?;
+        if self.status().await?.loaded_models == 0 {
+            return Err(OracleError::Evicted);
+        }
+        Ok(answer)
     }
 }
 
 impl OmlxOracle {
-    /// Row probes also time text deltas. Keep the model and memory
-    /// checks identical to those for an ordinary recall request.
-    pub(crate) async fn ask_observed(
+    async fn collect(
         &self,
         prompt: &RecallPrompt,
         text_delta: impl FnMut(Instant),
     ) -> Result<Answer, OracleError> {
-        let answer = collect_observed(&self.provider, prompt, text_delta)
+        collect_observed(&self.provider, prompt, text_delta)
             .await
             .map_err(|error| match guard_rejection(&error) {
                 Some(rejection) => OracleError::Guard(rejection),
                 None => error.into(),
-            })?;
-        if self.status().await?.loaded_models == 0 {
-            return Err(OracleError::Evicted);
+            })
+    }
+
+    /// Fixed rows are measured after warmup on a dedicated, single-model
+    /// generation. Other rows in the batch may still be answering.
+    async fn check_row_status(&self) -> Result<(), OracleError> {
+        let status = self.status().await?;
+        if status.discovered_models != 1 || status.loaded_models != 1 || status.loading_models != 0
+        {
+            return Err(OracleError::Backend(
+                "expected one resident model during the Mac rows check".into(),
+            ));
         }
+        Ok(())
+    }
+
+    /// Bind both inventory reads to the process whose footprint is sampled.
+    /// Check the authenticated listener on either side of the model list.
+    pub(crate) async fn check_row_model(
+        &self,
+        sampled_pid: Option<u32>,
+        alias: &str,
+    ) -> Result<(), OracleError> {
+        if self.pid == 0 || sampled_pid != Some(self.pid) || self.provider.profile().model != alias
+        {
+            return Err(OracleError::Backend(
+                "the Mac rows check targets a different process or model".into(),
+            ));
+        }
+        self.check_row_status().await?;
+        self.control
+            .check_only_alias(alias)
+            .await
+            .map_err(|error| OracleError::Backend(error.to_string()))?;
+        self.check_row_status().await
+    }
+
+    /// Reuse the ordinary post-answer status request so the timed burst
+    /// and its immediate refill stay adjacent.
+    pub(crate) async fn ask_row(
+        &self,
+        prompt: &RecallPrompt,
+        text_delta: impl FnMut(Instant),
+    ) -> Result<Answer, OracleError> {
+        let answer = self.collect(prompt, text_delta).await?;
+        self.check_row_status().await?;
         Ok(answer)
     }
 }

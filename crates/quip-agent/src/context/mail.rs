@@ -259,6 +259,16 @@ fn entry(
             mail.id
         ),
         (MailKind::Redirect, None) => "Your new objective. No reply needed.".into(),
+        (MailKind::Status, None)
+            if mail.from == mail.to
+                && matches!(
+                    context.map(|item| (item.origin, item.event.as_ref())),
+                    Some((AgentMailOrigin::System, Some(MailEvent::Monitor { .. })))
+                ) =>
+        {
+            "Command output. Follow the user's reporting request here in chat. No mail reply."
+                .into()
+        }
         _ => "No reply needed.".into(),
     };
     let _ = writeln!(text, "   {instruction}");

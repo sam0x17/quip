@@ -179,6 +179,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::WaitTimedOut { .. }
                 | MailEvent::Cycle { .. }
                 | MailEvent::Reminder { .. }
+                | MailEvent::Monitor { .. }
                 | MailEvent::JobExited { .. }
                 | MailEvent::JobLost { .. }
         )

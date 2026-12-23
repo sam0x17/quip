@@ -99,6 +99,11 @@ impl SecretRedactor {
         self.current().redact_values(text)
     }
 
+    /// Filter a line that will be delivered separately from its neighbors.
+    pub fn redact_line<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.current().redact_line(text)
+    }
+
     /// A job's output can start in the middle of a credential or end
     /// while more bytes are still arriving.
     pub fn redact_excerpt<'a>(

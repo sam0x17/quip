@@ -20,7 +20,7 @@ use super::{
 use crate::row_source::RowSource;
 use quip_types::{
     AgentFileAccess, AgentMailOrigin, AgentPermissions, AgentState, ContentBlock, ConversationNode,
-    MailEnvelope, MailId, MailKind, NodePayload, Role, SessionId,
+    JobId, MailEnvelope, MailEvent, MailId, MailKind, NodePayload, Role, SessionId, TimestampMs,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -594,6 +594,21 @@ fn outcome(value: &Value) -> Outcome {
     }
 }
 
+/// Identify a reading by its saved event and origin, never its display text.
+pub(super) fn monitor_job(item: &quip_types::AgentInboxItem) -> Option<JobId> {
+    let mail = &item.item.mail;
+    let context = item.context.as_ref()?;
+    if mail.kind == MailKind::Status
+        && mail.from == mail.to
+        && context.origin == AgentMailOrigin::System
+        && let Some(MailEvent::Monitor { job, .. }) = &context.event
+    {
+        Some(*job)
+    } else {
+        None
+    }
+}
+
 /// One delivered message of a mail node, as its row and card show it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MailView {
@@ -605,6 +620,8 @@ pub(super) struct MailView {
     /// A chat's note to itself, such as the copy of what the user sent as
     /// it, which names no sender.
     note: bool,
+    /// The observed job and its reading's acceptance time, when recorded.
+    monitor: Option<(JobId, Option<TimestampMs>)>,
     kind: MailKind,
     origin: Option<AgentMailOrigin>,
     /// For mail from outside Quip: whether its sender expects a reply, and
@@ -686,6 +703,16 @@ impl MailView {
                 from: mail.from,
                 from_name,
                 note: mail.from == mail.to && origin != Some(AgentMailOrigin::External),
+                monitor: monitor_job(item).map(|job| {
+                    let accepted = envelope.and_then(|envelope| {
+                        envelope
+                            .accepted
+                            .iter()
+                            .take(limit)
+                            .find(|time| time.mail == mail.id)
+                    });
+                    (job, accepted.map(|time| time.at))
+                }),
                 kind: mail.kind,
                 origin,
                 external: (origin == Some(AgentMailOrigin::External)).then(|| {
@@ -1688,10 +1715,78 @@ fn more(lines: &mut Vec<String>, count: usize, one: &str, many: &str) {
     }
 }
 
+fn monitor_time(at: TimestampMs) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).ok()
+}
+
+/// Give each observation its own receipt minute even when the model
+/// receives a batch. Leave the original reading intact in the card.
+fn monitor_preview(body: &str, accepted: Option<TimestampMs>) -> String {
+    const PREFIX: &str = "Monitor event: ";
+    if let Some(time) = accepted.and_then(monitor_time)
+        && let Some(reading) = body.strip_prefix(PREFIX)
+    {
+        let minute = format!("{:02}:{:02}Z", time.hour(), time.minute());
+        if reading.split_whitespace().next() != Some(&minute) {
+            return format!("{PREFIX}{minute} {reading}");
+        }
+    }
+    body.to_owned()
+}
+
+/// Keep typical readings and their labels together. A large burst must
+/// still leave room for the chat. A click opens the reading in a card.
+fn monitor_row(rows: &mut Rows, width: u16, body: &str) {
+    const LIMIT: usize = 3;
+    let styles = Styles::of(rows);
+    let mut wrapped = rows.nested();
+    let (inner, indent) = if width >= 6 {
+        (width - 4, 3)
+    } else {
+        (width, 0)
+    };
+    let base = Style::default();
+    wrapped.wrap_spans(
+        &[styles.text(body.replace('\n', " "))],
+        &[],
+        inner,
+        base,
+        true,
+        false,
+    );
+    let hidden = wrapped.rows.len().saturating_sub(LIMIT);
+    if hidden > 0 {
+        wrapped.rows.truncate(LIMIT);
+        wrapped.sources.truncate(LIMIT);
+        if let Some(source) = wrapped.sources.back_mut() {
+            source.wraps = None;
+        }
+    }
+    if indent > 0 {
+        // Continuations line up with the reading, and selection skips
+        // the mark and indentation.
+        for (index, line) in wrapped.rows.iter_mut().enumerate() {
+            if index == 0 {
+                line.spans.insert(0, styles.mark());
+                line.spans.insert(0, Span::raw(" "));
+            } else {
+                line.spans.insert(0, Span::raw("   "));
+            }
+        }
+    }
+    rows.take_rows(wrapped, 0, indent);
+    if hidden > 0 {
+        super::tool::expand_hint(rows, width, &format!("... ({hidden} more lines,"), base);
+    }
+}
+
 /// One message's row: `⏺ Tester: <first line>` and the like. A question,
 /// a parent's instruction and the user's own message follow theirs with
 /// the body, a question's up to ten lines.
 pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &AgentNames) {
+    if let Some((_, accepted)) = mail.monitor {
+        return monitor_row(rows, width, &monitor_preview(&mail.body, accepted));
+    }
     let styles = Styles::of(rows);
     let who = styles.bold(mail.sender(names));
     let mut lead = vec![styles.mark()];
@@ -1791,7 +1886,12 @@ pub(super) fn mail_card(
     rows.blank(crate::palette::role("text"));
     rows.blank(card);
     let start = rows.pushed;
-    rows.padded("Agent activity", width, label, card, true);
+    let heading = if mail.monitor.is_some() {
+        "Monitor activity"
+    } else {
+        "Agent activity"
+    };
+    rows.padded(heading, width, label, card, true);
     rows.blank(card);
     let from = if mail.note {
         String::new()
@@ -1815,11 +1915,30 @@ pub(super) fn mail_card(
     if mail.sent_from {
         title.push_str(" · sent from a one-turn answer run");
     }
+    if let Some((job, accepted)) = mail.monitor {
+        title.push_str(&format!(" · job {}", short(job)));
+        // Use the envelope's acceptance time in UTC, independent of the
+        // command's own output, delays in delivery and the client's zone.
+        if let Some(time) = accepted.and_then(monitor_time) {
+            title.push_str(&format!(
+                " · received {} {:02}:{:02}:{:02} UTC",
+                time.date(),
+                time.hour(),
+                time.minute(),
+                time.second()
+            ));
+        }
+    }
     rows.padded(&title, width, label, card, true);
     rows.blank(card);
-    // A card colors its Markdown text, not its headings, quotes or code.
-    let options = crate::markdown::MarkdownOptions::default().text(text);
-    rows.markdown_with(mail.body.trim(), width, card, options);
+    if mail.monitor.is_some() {
+        // Keep command output literal, including markup and potential links.
+        rows.padded(mail.body.trim(), width, text, card, true);
+    } else {
+        // A card colors its Markdown text, not its headings, quotes or code.
+        let options = crate::markdown::MarkdownOptions::default().text(text);
+        rows.markdown_with(mail.body.trim(), width, card, options);
+    }
     let end = rows.pushed;
     rows.blank(card);
     start..end

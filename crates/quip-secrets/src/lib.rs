@@ -385,6 +385,28 @@ impl KnownSecrets {
         self.redact_known(text)
     }
 
+    /// Filter one line before delivering it independently of adjacent
+    /// lines. A line break can divide a known value into fragments shorter
+    /// than the usual excerpt threshold. Hide a possible boundary in full.
+    pub fn redact_line<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if text.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        for value in &self.values {
+            if let Some((first, rest)) = value.split_once('\n') {
+                let mut parts = rest.rsplit('\n');
+                let last = parts.next().unwrap_or_default();
+                if (!first.is_empty() && text.ends_with(first))
+                    || (!last.is_empty() && text.starts_with(last))
+                    || parts.any(|part| part == text)
+                {
+                    return Cow::Borrowed(REDACTED);
+                }
+            }
+        }
+        self.redact_excerpt(text, true, true)
+    }
+
     /// Redact a bounded excerpt of tool output. When either edge was cut,
     /// also hide fragments of known credentials there. Match on the raw
     /// text, before escaping it for a structured tool result.
@@ -670,6 +692,16 @@ mod tests {
         for text in ["sk-short", "ghp_short", "AKIA1234", "eyJabc.def.ghi"] {
             assert_eq!(secrets.redact(text), text);
         }
+    }
+
+    #[test]
+    fn splitting_a_known_value_on_newlines_does_not_reveal_short_components() {
+        let secrets = KnownSecrets::from_vars([("FIXTURE_TOKEN", "abc\nx\nq\n12")]);
+        for part in ["prefix abc", "x", "q", "12 suffix"] {
+            assert_eq!(secrets.redact_line(part), REDACTED);
+        }
+        assert_eq!(secrets.redact_line("prefix 12 suffix"), "prefix 12 suffix");
+        assert_eq!(secrets.redact_line(""), "");
     }
 
     #[test]

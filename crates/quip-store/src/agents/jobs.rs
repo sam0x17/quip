@@ -152,6 +152,68 @@ impl Store {
         get_job(&self.connection, id)
     }
 
+    /// Only a live monitor has the output filter needed to forward lines.
+    /// Identify one on recovery by its durable invocation, even if the chat
+    /// has since switched branches.
+    pub fn is_monitor_job(&self, job: &JobRecord) -> Result<bool> {
+        Ok(monitor_for_session(&self.connection, job)?.is_some())
+    }
+
+    /// Deliver a filtered observation while its command runs in this chat.
+    /// Like other job mail it follows the session across branch changes. The spool's exclusive end offset is the retry key.
+    /// A true result includes an earlier delivery of that same offset.
+    pub fn monitor_event(
+        &mut self,
+        id: JobId,
+        offset: u64,
+        label: &str,
+        text: &str,
+        now: TimestampMs,
+    ) -> Result<bool> {
+        if offset == 0
+            || label.len() > 120
+            || label.trim().is_empty()
+            || label
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            || text.len() > 4096
+            || text.trim().is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Ok(false);
+        }
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(job) = get_job(&tx, id)? else {
+            return Ok(false);
+        };
+        if job.state != JobState::Running || monitor_for_session(&tx, &job)? != Some(true) {
+            return Ok(false);
+        }
+        // Leave system headroom for cancellation and the final notice,
+        // even when a verbose command fills the ordinary mailbox.
+        let limits = MailLimits {
+            system_headroom: 0,
+            ..self.limits
+        };
+        let sent = notices::send_notice(
+            &tx,
+            &limits,
+            DEFAULT_PENDING_MAIL,
+            (job.session_id, job.session_id),
+            MailEvent::Monitor { job: id, offset },
+            &format!("monitor:{id}:{offset}"),
+            format!("Monitor event: {text} · {label}"),
+            now,
+        )?;
+        crate::txn::commit(tx, "agent.monitor_event", self.path.as_deref())?;
+        Ok(sent.is_some())
+    }
+
     /// Whether any chat has a running job, without loading commands or process details.
     pub fn has_running_jobs(&self) -> Result<bool> {
         if !available(&self.connection)? {
@@ -264,6 +326,7 @@ impl Store {
         if job.state != JobState::Running {
             return Ok(Some(job));
         }
+        let monitor = monitor_for_session(&tx, &job)?;
         let (event, body, attachments) = match ending {
             JobEnding::Exited {
                 exit_code,
@@ -283,15 +346,18 @@ impl Store {
                 };
                 job.exit_code = *exit_code;
                 job.output = output.clone();
+                // Monitor lines already reached the chat individually.
+                // Keep the actual stop and capture on the job for inspection.
+                let tail = if monitor.is_some() { "" } else { tail.as_str() };
                 let event = MailEvent::JobExited {
                     job: id,
                     exit_code: *exit_code,
                     timed_out: *timed_out,
                     killed_by_user: *killed && *by_user,
-                    tail: tail.clone(),
+                    tail: tail.to_owned(),
                     output: output.clone(),
                 };
-                let body = exit_text(&job, *by_user, tail, notes);
+                let body = exit_text(&job, *by_user, tail, notes, monitor.is_some());
                 (event, body, output.iter().cloned().collect())
             }
             JobEnding::Lost { reason } => {
@@ -323,20 +389,44 @@ impl Store {
                 sql_integer(job.ended_at.unwrap_or(now))?,
             ],
         )?;
-        notices::send_job_notice(
-            &tx,
-            &limits,
-            DEFAULT_PENDING_MAIL,
-            job.session_id,
-            event,
-            &format!("job:{id}"),
-            body,
-            attachments,
-            now,
-        )?;
+        if monitor != Some(false) {
+            notices::send_job_notice(
+                &tx,
+                &limits,
+                DEFAULT_PENDING_MAIL,
+                job.session_id,
+                event,
+                &format!("job:{id}"),
+                body,
+                attachments,
+                now,
+            )?;
+        }
         crate::txn::commit(tx, "agent.end_job", self.path.as_deref())?;
         Ok(Some(job))
     }
+}
+
+/// None for an ordinary job. Check the recorded invocation, never a
+/// command prefix, output or a label supplied by the caller.
+fn monitor_for_session(c: &Connection, job: &JobRecord) -> Result<Option<bool>> {
+    Ok(c.query_row(
+        "SELECT s.archived = 0
+                AND NOT EXISTS(SELECT 1 FROM agents WHERE id = s.id AND state = 'cancelled')
+           FROM tools t JOIN runs r ON r.id = t.run_id AND r.session_id = t.session_id
+           JOIN sessions s ON s.id = r.session_id
+          WHERE t.id = ?1 AND r.id = ?2 AND s.id = ?3
+            AND json_extract(t.record, '$.name') = 'bash'
+            AND json_type(t.record, '$.arguments.monitor') = 'text'
+            AND length(trim(json_extract(t.record, '$.arguments.monitor'))) > 0",
+        params![
+            job.tool_id.to_string(),
+            job.run_id.to_string(),
+            job.session_id.to_string()
+        ],
+        |row| row.get(0),
+    )
+    .optional()?)
 }
 
 /// Whether the journal has taken the jobs step.
@@ -478,7 +568,20 @@ pub(crate) fn notice_preview(
             killed_by_user,
             ..
         } => {
-            let killed = get_job(c, *job)?.is_some_and(|job| job.state == JobState::Killed);
+            let record = get_job(c, *job)?;
+            if let Some(record) = &record
+                && matches!(
+                    (record.state, record.exit_code),
+                    (JobState::TimedOut, _) | (JobState::Exited, Some(0))
+                )
+                && monitor_for_session(c, record)?.is_some()
+            {
+                return Ok(Some(preview(
+                    &format!("Monitor ended (job {})", short_id(*job)),
+                    chars,
+                )));
+            }
+            let killed = record.is_some_and(|job| job.state == JobState::Killed);
             let outcome = match exit_code {
                 _ if *timed_out => "timed out".to_owned(),
                 _ if *killed_by_user => "was killed by you".to_owned(),
@@ -505,7 +608,13 @@ fn quoted(command: &str) -> String {
 
 /// The notice for a job that ended: how, what the stop could not verify,
 /// the end of its output, and whether all of it is attached.
-fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> String {
+fn exit_text(
+    job: &JobRecord,
+    by_user: bool,
+    tail: &str,
+    notes: &[String],
+    monitor: bool,
+) -> String {
     let name = format!(
         "background command {} (job {})",
         quoted(&job.command),
@@ -513,6 +622,11 @@ fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> St
     );
     let seconds = job.timeout_at.saturating_sub(job.started_at).div_ceil(1000);
     let mut text = match (job.state, job.exit_code) {
+        (JobState::TimedOut, _) if monitor => {
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            format!("Monitor ended after {seconds} {unit} (job {}).", job.id)
+        }
+        (JobState::Exited, Some(0)) if monitor => format!("Monitor ended (job {}).", job.id),
         (JobState::TimedOut, _) => format!(
             "Your {name} reached its timeout and was stopped, a failure. Its call's {seconds}-second limit still applied after it moved to the background. Changes it made before the stop remain."
         ),
@@ -532,7 +646,7 @@ fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> St
         text.push_str(note);
     }
     if tail.trim().is_empty() {
-        if notes.is_empty() && job.output.is_none() && job.exit_code.is_some() {
+        if !monitor && notes.is_empty() && job.output.is_none() && job.exit_code.is_some() {
             text.push_str("\nIt printed nothing.");
         }
     } else {

@@ -389,7 +389,51 @@ pub(super) async fn bash(
     cancellation: Cancellation,
     shell: Shell,
 ) -> Result<ToolResult, ToolError> {
-    let timeout = args.timeout.map(timeout_duration).transpose()?;
+    let timeout = if let Some(label) = &args.monitor {
+        if label.trim().is_empty()
+            || label.len() > 120
+            || label
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(refusal(
+                "Use a single-line monitor label of 1 to 120 bytes".into(),
+            ));
+        }
+        if args.command.trim().is_empty() {
+            return Err(refusal("Give the monitor a command".into()));
+        }
+        let seconds = args.timeout.unwrap_or(300.0);
+        if !(1.0..=1800.0).contains(&seconds) || seconds.fract() != 0.0 {
+            return Err(refusal(
+                "Use a whole monitor timeout from 1 to 1800 seconds".into(),
+            ));
+        }
+        if args
+            .every_seconds
+            .is_some_and(|n| n == 0 || f64::from(n) > seconds)
+        {
+            return Err(refusal(
+                "Use positive every_seconds at most the monitor timeout".into(),
+            ));
+        }
+        if !matches!(shell, Shell::Agent { .. })
+            || !context
+                .jobs
+                .as_ref()
+                .is_some_and(|host| host.allows_monitor())
+        {
+            return Err(refusal("This chat cannot run command monitors".into()));
+        }
+        Some(Duration::from_secs(seconds as u64))
+    } else {
+        if args.every_seconds.is_some() {
+            return Err(refusal(
+                "Set monitor to a short label when using every_seconds".into(),
+            ));
+        }
+        args.timeout.map(timeout_duration).transpose()?
+    };
     if args.command.contains('\0') || args.command.len() > 1024 * 1024 {
         return Err(refusal(
             "shell command contains NUL or exceeds 1 MiB".into(),
@@ -402,10 +446,15 @@ pub(super) async fn bash(
     }
     let (guarded, source) = match shell {
         Shell::User => (true, GateSource::User),
-        Shell::Agent { guarded } => (guarded, GateSource::Agent(&args)),
+        Shell::Agent { guarded } => (guarded || args.monitor.is_some(), GateSource::Agent(&args)),
     };
-    let frame =
-        super::encode_exec_gate(&context.shell, &args.command, guarded).map_err(preflight_error)?;
+    let frame = match (args.every_seconds, timeout) {
+        (Some(interval), Some(duration)) => {
+            super::gate::encode_repeat_gate(&context.shell, &args.command, interval, duration)
+        }
+        _ => super::encode_exec_gate(&context.shell, &args.command, guarded),
+    }
+    .map_err(preflight_error)?;
     execute_gated(frame, context, cancellation, timeout, guarded, source).await
 }
 
@@ -425,9 +474,13 @@ pub(super) async fn execute_gated(
     source: GateSource<'_>,
 ) -> Result<ToolResult, ToolError> {
     let model_tool = !matches!(source, GateSource::User);
-    let (detachable, background) = match source {
-        GateSource::Agent(args) => (Some(args.command.as_str()), args.background),
-        GateSource::User | GateSource::Git => (None, false),
+    let (detachable, background, monitor) = match source {
+        GateSource::Agent(args) => (
+            Some(args.command.as_str()),
+            args.background,
+            args.monitor.as_deref(),
+        ),
+        GateSource::User | GateSource::Git => (None, false, None),
     };
     // Until the gate receives a frame the helper has no command to execute.
     // A cancelled model invocation here is a known refusal. User shells
@@ -582,24 +635,6 @@ pub(super) async fn execute_gated(
             stop = Stop::TimedOut;
         }
     }
-    if stop == Stop::Finished && guarded {
-        // EOF can also mean the daemon died. A guarded shell needs this
-        // explicit grant after its complete frame before EOF may release it.
-        stop = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Stop::Cancelled,
-            _ = sleep_until(deadline) => Stop::TimedOut,
-            write = process.gate.as_mut().expect("owned execution gate").write_all(&[super::gate::SHELL_GRANT]) => {
-                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
-            }
-        };
-    }
-    if stop == Stop::Finished {
-        // A complete, authorized frame plus EOF grants execution. On cancellation the pipe
-        // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
-        drop(process.gate.take());
-    }
-    let running_setup = stop != Stop::Finished;
     let mut running = Running {
         process,
         stdout,
@@ -609,6 +644,66 @@ pub(super) async fn execute_gated(
         stdout_open: true,
         shell_exited: false,
     };
+    // A monitor must be recorded and have an output reader before its first
+    // byte. Keep the grant here while the host takes over the process and
+    // its output pipe. Even a complete frame cannot execute on owner loss.
+    if stop == Stop::Finished
+        && let Some(label) = monitor
+    {
+        let mut grant = running.process.gate.take().expect("monitor gate");
+        let identity = recorded.expect("monitor process recorded");
+        let pid = identity.pid;
+        let job = BackgroundJob {
+            running,
+            identity,
+            command: detachable.expect("monitor command").into(),
+            monitor: Some(label.into()),
+            every_seconds: match source {
+                GateSource::Agent(args) => args.every_seconds,
+                _ => None,
+            },
+            deadline: execution_deadline,
+            timeout,
+            started,
+            helper: context.exec_helper.clone(),
+            slot: None,
+        };
+        let id = host.expect("monitor host").adopt(job).await.map_err(|_| {
+            refusal("Quip could not start a monitor job. Check available background slots".into())
+        })?;
+        if Instant::now() >= deadline {
+            return Err(refusal("Monitor setup timed out before launch".into()));
+        }
+        let granted = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            _ = sleep_until(deadline) => false,
+            written = grant.write(&[super::gate::SHELL_GRANT]) => matches!(written, Ok(1)),
+        };
+        drop(grant);
+        if !granted {
+            return Err(refusal("Monitor cancelled before launch".into()));
+        }
+        return Ok(detached(id, pid, String::new(), started));
+    }
+    if stop == Stop::Finished && guarded {
+        // EOF can also mean the daemon died. A guarded shell needs this
+        // explicit grant after its complete frame before EOF may release it.
+        stop = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Stop::Cancelled,
+            _ = sleep_until(deadline) => Stop::TimedOut,
+            write = running.process.gate.as_mut().expect("owned execution gate").write_all(&[super::gate::SHELL_GRANT]) => {
+                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
+            }
+        };
+    }
+    if stop == Stop::Finished {
+        // A complete, authorized frame plus EOF grants execution. On cancellation the pipe
+        // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
+        drop(running.process.gate.take());
+    }
+    let running_setup = stop != Stop::Finished;
     if stop == Stop::Finished {
         let mut wanted: Option<JobFuture<'_, ()>> = host.as_ref().map(|host| {
             if background && host.allows_background_request() {
@@ -657,6 +752,8 @@ pub(super) async fn execute_gated(
                 running,
                 identity,
                 command: command.into(),
+                monitor: None,
+                every_seconds: None,
                 deadline: execution_deadline,
                 started,
                 timeout,
@@ -1034,6 +1131,8 @@ pub struct BackgroundJob {
     running: Running,
     identity: ProcessIdentity,
     command: String,
+    monitor: Option<String>,
+    every_seconds: Option<u32>,
     deadline: Option<Instant>,
     timeout: Option<Duration>,
     started: Instant,
@@ -1069,10 +1168,14 @@ impl BackgroundJob {
         self
     }
 
-    /// Call only after the journal has committed the job. Losing the daemon
-    /// may now leave the command running for a replacement to reattach.
+    /// Call only after the journal has committed the job. Ordinary jobs may
+    /// continue for a replacement daemon. Monitors need the original event
+    /// reader, credential filter and deadline, so the guard stops those
+    /// groups as soon as the daemon's lifeline closes.
     pub fn keep_on_restart(&mut self) {
-        if let Some(guard) = &mut self.running.process.guard {
+        if self.monitor.is_none()
+            && let Some(guard) = &mut self.running.process.guard
+        {
             // If the guard already exited, its cleanup is underway and
             // the monitor must still report the recorded job's outcome.
             let _ = guard.keep_job(&self.identity);
@@ -1087,6 +1190,16 @@ impl BackgroundJob {
     /// The command's text.
     pub fn command(&self) -> &str {
         &self.command
+    }
+
+    /// The requested event label, only for a monitored command.
+    pub fn monitor(&self) -> Option<&str> {
+        self.monitor.as_deref()
+    }
+
+    /// Seconds between checks, absent for a streaming command.
+    pub fn every_seconds(&self) -> Option<u32> {
+        self.every_seconds
     }
 
     /// The call’s timeout, or no execution deadline.
@@ -1107,7 +1220,7 @@ impl BackgroundJob {
 
     /// Run until the command exits, its timeout or output limit stops it, or
     /// `kill` is cancelled; then stop its process group and report. When
-    /// `release` is cancelled first, leave the command running, as
+    /// `release` is cancelled first, release the command, as
     /// [`BackgroundJob::release`] does, and report nothing. Cleanup can block
     /// this thread for about two seconds.
     pub async fn finish(mut self, kill: Cancellation, release: Cancellation) -> Option<JobEnd> {
@@ -1181,8 +1294,8 @@ impl BackgroundJob {
         })
     }
 
-    /// Leave the command running without an owner, as when the daemon
-    /// stops. Its output pipes close: a command that writes again ends.
+    /// Release the command when the daemon stops. The guard stops monitors.
+    /// The output pipes close, so a command that writes again ends.
     /// A spooled job keeps its output; see [`BackgroundJob::spool`].
     pub fn release(self) {
         self.running.process.release_job();
@@ -1190,8 +1303,8 @@ impl BackgroundJob {
 
     /// Hand the command's output to a spooler process that appends it,
     /// after the output so far, to a new file at `path`. The command then
-    /// keeps writing whether or not this daemon runs, and the daemon that
-    /// watches it reads its output from the file. Gives the job back
+    /// writes while its guard permits, and the daemon that watches it
+    /// reads its output from the file. Gives the job back
     /// unchanged, with the file removed, when that fails.
     #[allow(clippy::result_large_err)]
     pub fn spool(mut self, path: &Path) -> Result<SpooledJob, (BackgroundJob, io::Error)> {
@@ -1233,6 +1346,8 @@ impl BackgroundJob {
             running,
             identity,
             command,
+            monitor,
+            every_seconds: _,
             deadline,
             timeout,
             helper: _,
@@ -1244,6 +1359,7 @@ impl BackgroundJob {
             spool,
             spooler,
             identity,
+            capture_all: monitor.is_some(),
             command,
             deadline,
             timeout,
@@ -1259,6 +1375,7 @@ pub struct SpooledJob {
     process: OwnedProcess,
     spool: super::Spool,
     spooler: Option<tokio::process::Child>,
+    capture_all: bool,
     identity: ProcessIdentity,
     command: String,
     deadline: Option<Instant>,
@@ -1288,10 +1405,16 @@ impl SpooledJob {
         self.spool.path()
     }
 
+    /// A handle to the original spool for positional reads only. The
+    /// monitor must leave the output collector's file offset untouched.
+    pub fn monitor_reader(&self) -> std::sync::Arc<std::fs::File> {
+        self.spool.reader()
+    }
+
     /// Run until the command exits and its output is spooled, its timeout
     /// or output limit stops it, or `kill` is cancelled; then stop its
-    /// process group and report. When `release` is cancelled first, leave
-    /// the command and its spooler running, as [`SpooledJob::release`]
+    /// process group and report. When `release` is cancelled first, release
+    /// the command and its spooler, as [`SpooledJob::release`]
     /// does, and report nothing. Cleanup can block this thread for about
     /// two seconds.
     pub async fn finish(mut self, kill: Cancellation, release: Cancellation) -> Option<JobEnd> {
@@ -1377,9 +1500,10 @@ impl SpooledJob {
         if stop == Stop::CaptureFailed {
             notes.push("Quip could not verify the process or save all its output.".to_owned());
         }
-        let output = self
-            .spool
-            .output(&*self.artifacts, self.limit, JOB_TAIL_BYTES);
+        // Monitors never repeat the tail in exit mail. Preserve even a
+        // short reading that arrived just before a stop or delivery error.
+        let tail = if self.capture_all { 0 } else { JOB_TAIL_BYTES };
+        let output = self.spool.output(&*self.artifacts, self.limit, tail);
         if stop == Stop::OutputLimit && !output.limited {
             // The final read failed or the file shrank since the limit poll.
             notes.push(super::spool::CAPTURE_LIMIT_NOTE.to_owned());
@@ -1395,8 +1519,8 @@ impl SpooledJob {
         })
     }
 
-    /// Leave the command and its spooler running without an owner, as when
-    /// the daemon stops. Its output keeps going to the spool.
+    /// Release the command and its spooler when the daemon stops. The guard
+    /// stops monitors. Other commands can keep writing to the spool.
     pub fn release(mut self) {
         self.process.release_job();
         // The spooler runs on; whoever outlives this daemon reaps it.
@@ -1612,6 +1736,36 @@ struct GroupMember {
 pub(super) fn group_idle(group: Pid) -> io::Result<bool> {
     let first = group_snapshot(group, group)?;
     Ok(!first.iter().any(|member| member.runnable) && first == group_snapshot(group, group)?)
+}
+
+/// The repeat gate just reaped the shell. Only the guard's placeholder
+/// and this gate may still run in the group. As in ordinary shell cleanup,
+/// require two complete, matching snapshots before allowing more work.
+/// Returning an error ends the gate so its owner can stop the whole group.
+pub(super) fn check_monitor_group() -> io::Result<()> {
+    let placeholder = rustix::process::getpgrp();
+    let gate = rustix::process::getpid();
+    let deadline = std::time::Instant::now() + INSPECTION_TIMEOUT;
+    let mut previous = None;
+    loop {
+        match group_snapshot(placeholder, gate) {
+            Ok(members) if members.iter().any(|member| member.runnable) => {
+                return Err(io::Error::other(
+                    "Monitor stopped because a check left a process running. Keep checks in the foreground.",
+                ));
+            }
+            Ok(members) if previous.as_ref() == Some(&members) => return Ok(()),
+            Ok(members) => previous = Some(members),
+            // A disappearing unrelated process can invalidate a scan.
+            Err(_) => previous = None,
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "Monitor stopped because Quip could not verify that the previous check ended.",
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 #[cfg(target_os = "linux")]

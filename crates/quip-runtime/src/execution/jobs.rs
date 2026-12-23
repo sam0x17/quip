@@ -7,7 +7,8 @@
 //! A detached command's output goes to a spool file through a spooler
 //! process, so a daemon restart, which every update makes, neither closes
 //! the command's output nor loses it: the next daemon re-attaches the job
-//! and reads its output from the spool.
+//! and reads its output from the spool. A watch needs its original filter
+//! to deliver new lines. Recovery stops it and reports the interruption.
 //!
 //! Generation preemption and the skipping of prepared calls (the old M9) are
 //! deliberately not implemented. Quip never cancels a model stream or a
@@ -16,6 +17,8 @@
 //! boundary. `bash` is the one call long enough for that wait to matter, and
 //! it detaches instead of being stopped. Revisit only if live use shows that
 //! stream latency matters.
+
+mod events;
 
 use super::*;
 use quip_agent::redact::SecretRedactor;
@@ -213,14 +216,15 @@ impl JobMonitor {
                     .into_iter()
                     .map(|job| {
                         let place = job_place(store, job.session_id)?;
-                        Ok((job, place))
+                        let watch = store.is_monitor_job(&job)?;
+                        Ok((job, place, watch))
                     })
                     .collect::<quip_store::Result<Vec<_>>>()
             })
             .await
             .map_err(runtime_error)?;
         self.remove_stale_spools(&jobs);
-        for (job, place) in jobs {
+        for (job, place, watch) in jobs {
             // Only definite absence identifies a job without a spool.
             let spooled = match self.spool_path(job.id).try_exists() {
                 Ok(present) => present,
@@ -230,12 +234,12 @@ impl JobMonitor {
                 // A transient inspection error is not evidence that a command
                 // has left its workspace. Keep watching until we know.
                 Liveness::Running | Liveness::Unknown(_) => {
-                    self.reattach(job, place, spooled);
+                    self.reattach(job, place, spooled, watch);
                     continue;
                 }
                 // Its output tells how it went, without its exit code.
                 Liveness::Exited | Liveness::Reused if spooled => {
-                    self.reattach(job, place, spooled);
+                    self.reattach(job, place, spooled, watch);
                     continue;
                 }
                 Liveness::Exited | Liveness::Reused => {
@@ -260,7 +264,7 @@ impl JobMonitor {
 
     /// Remove the spools of jobs that are no longer running, which a daemon
     /// that stopped right after recording their ends left behind.
-    fn remove_stale_spools(&self, running: &[(JobRecord, JobPlace)]) {
+    fn remove_stale_spools(&self, running: &[(JobRecord, JobPlace, bool)]) {
         let Ok(entries) = std::fs::read_dir(&self.spools) else {
             return;
         };
@@ -273,7 +277,7 @@ impl JobMonitor {
             else {
                 continue;
             };
-            if !running.iter().any(|(job, _)| job.id == id) {
+            if !running.iter().any(|(job, _, _)| job.id == id) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -385,7 +389,25 @@ impl JobMonitor {
             now.saturating_add(ms).min(JobRecord::NO_TIMEOUT - 1)
         });
         let process = job.identity().clone();
-        let command = secrets.redact(job.command()).into_owned();
+        let label = job
+            .monitor()
+            .map(|label| secrets.redact(label).into_owned());
+        if label
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty() || text.len() > 120)
+        {
+            return Err(job);
+        }
+        let command = if let Some(label) = &label {
+            let interval = job.every_seconds().map_or_else(
+                || "stream".to_owned(),
+                |seconds| format!("every {seconds}s"),
+            );
+            let duration = job.timeout().unwrap_or_default().as_secs();
+            format!("Monitor · {interval} for {duration}s · {label}")
+        } else {
+            secrets.redact(job.command()).into_owned()
+        };
         let started_at = now.saturating_sub(job.elapsed().as_millis() as u64);
         let limits = self.config.limits;
         // Subscribe before the transaction so a vacancy between a full
@@ -435,7 +457,9 @@ impl JobMonitor {
             Ok(JobAdmission::Full) => return Err(job.wait_for_slot(freed)),
             Ok(JobAdmission::Refused) | Err(_) => return Err(job),
         }
-        job.keep_on_restart();
+        if label.is_none() {
+            job.keep_on_restart();
+        }
         // Spool its output, so that it outlives this daemon; failing that,
         // read its pipe here, as a call does.
         let path = self.spool_path(id);
@@ -447,6 +471,39 @@ impl JobMonitor {
             Err(_) => Detached::Piped(Box::new(job)),
         };
         let spooled = matches!(job, Detached::Spooled(_));
+        let events = match (&job, label) {
+            (_, None) => None,
+            (Detached::Spooled(job), Some(label)) => Some(events::Events::new(
+                job.monitor_reader(),
+                label,
+                secrets.clone(),
+            )),
+            (Detached::Piped(_), Some(_)) => {
+                // The shell still holds the grant. Return the unstarted
+                // command for cleanup and settle the recorded job separately.
+                let Detached::Piped(command) = job else {
+                    unreachable!()
+                };
+                self.track(
+                    id,
+                    session,
+                    Some(place),
+                    move |_, release, _, jobs| async move {
+                        let ending = JobEnding::Exited {
+                            exit_code: None,
+                            timed_out: false,
+                            killed: true,
+                            by_user: false,
+                            tail: String::new(),
+                            output: None,
+                            notes: vec!["Monitor output was unavailable. No command ran.".into()],
+                        };
+                        jobs.report(id, ending, false, &release).await;
+                    },
+                );
+                return Err(*command);
+            }
+        };
         self.track(
             id,
             session,
@@ -456,8 +513,9 @@ impl JobMonitor {
                 // A job's whole life runs on a blocking thread: its cleanup
                 // blocks while it inspects and signals the process group.
                 let released = release.clone();
-                let end = tokio::task::spawn_blocking(move || {
-                    let mut end = handle.block_on(job.finish(kill, released))?;
+                let stop = kill.clone();
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let mut end = handle.block_on(job.finish(stop, released))?;
                     // Use the launch snapshot and refresh provider credentials
                     // before either the structured event or its body is saved.
                     let incomplete = !end.notes.is_empty();
@@ -471,8 +529,15 @@ impl JobMonitor {
                         secrets.redact_string(note);
                     }
                     Some(end)
-                })
-                .await;
+                });
+                let end = match events {
+                    Some(events) => {
+                        events
+                            .follow(&monitor, id, &kill, &release, &mut task)
+                            .await
+                    }
+                    None => task.await,
+                };
                 let ending = match end {
                     Ok(Some(end)) => JobEnding::Exited {
                         exit_code: end.exit_code,
@@ -500,7 +565,7 @@ impl JobMonitor {
     /// output is spooled, its timeout or output limit passes, or it is
     /// killed. Its exit code is not observable; its output is read from the
     /// spool, which a job from before spooling lacks.
-    fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace, expected: bool) {
+    fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace, expected: bool, watch: bool) {
         let poll = self.config.poll;
         let (id, session) = (job.id, job.session_id);
         let path = self.spool_path(id);
@@ -520,6 +585,13 @@ impl JobMonitor {
                     )
                 };
                 let mut notes = Vec::new();
+                if watch {
+                    // The launch-time credentials were held only in memory.
+                    // Stop via the usual identity checks. Never re-run a check
+                    // or send the unfiltered output back as an observation.
+                    notes.push("Monitoring was interrupted by a Quip restart. Start a new monitor to continue.".into());
+                    kill.cancel();
+                }
                 let (timed_out, killed) = loop {
                     let cancelled = tokio::select! {
                         biased;
@@ -870,6 +942,10 @@ impl JobHost for RunJobs {
     }
 
     fn allows_background_request(&self) -> bool {
+        true
+    }
+
+    fn allows_monitor(&self) -> bool {
         true
     }
 

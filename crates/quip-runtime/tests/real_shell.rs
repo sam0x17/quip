@@ -32,7 +32,15 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 7] = [
+const TESTS: [(&str, Test); 9] = [
+    (
+        "a_busy_chat_receives_a_monitor_batch_at_its_next_request",
+        || Box::pin(a_busy_chat_receives_a_monitor_batch_at_its_next_request()),
+    ),
+    (
+        "monitor_lines_wake_a_saved_chat_while_it_accepts_messages",
+        || Box::pin(monitor_lines_wake_a_saved_chat_while_it_accepts_messages()),
+    ),
     (
         "cancelling_a_first_shell_during_preparation_prevents_late_execution",
         || Box::pin(cancelling_a_first_shell_during_preparation_prevents_late_execution()),
@@ -66,6 +74,11 @@ fn main() {
     match args.next().as_deref() {
         Some("__exec-gate") => return helper(quip_tools::exec_shell_gate()),
         Some("__shell-guard") => return helper(quip_tools::run_shell_guard()),
+        Some("__job-spool") => {
+            return helper(quip_tools::run_job_spool(
+                args.next().unwrap().parse().unwrap(),
+            ));
+        }
         _ => {}
     }
     let (list, selected) = selection(std::env::args().skip(1));
@@ -291,6 +304,203 @@ async fn start_with_limit(limit: usize) -> (Daemon, TcpListener, Client, Session
         server,
     };
     (daemon, listener, client, session)
+}
+
+async fn monitor_input(client: &mut Client, session: &Session, text: &str) {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("missing chat branch")
+    };
+    ask(
+        client,
+        ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: session.active_branch,
+            expected_revision: branch.context_revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, text),
+            from_queue: None,
+            supersede: None,
+        }))),
+    )
+    .await;
+}
+async fn finish_answer(mut call: TcpStream, client: &mut Client, session_id: SessionId) {
+    reply(&mut call, json!({"content":"Noted."}), "stop").await;
+    bounded(async {
+        loop {
+            if matches!(
+                ask(client, ClientAction::GetActiveRun { session_id }).await,
+                ServerResult::ActiveRun(None)
+            ) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn monitor_writer(path: &std::path::Path) -> tokio::net::unix::pipe::Sender {
+    bounded(async {
+        loop {
+            match tokio::net::unix::pipe::OpenOptions::new().open_sender(path) {
+                Ok(sender) => break sender,
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) =>
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("could not send a sample: {error}"),
+            }
+        }
+    })
+    .await
+}
+
+/// While the provider is answering, two readings and a clean finish
+/// accumulate. A single follow-up brings both observations to this turn.
+async fn a_busy_chat_receives_a_monitor_batch_at_its_next_request() {
+    let (daemon, listener, mut client, session) = start().await;
+    let fifo = daemon.cwd.join("events");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    monitor_input(&mut client, &session, "Report health while we chat.").await;
+    let (mut call, _) = request(&listener).await;
+    let arguments = json!({"command":"cat events", "monitor":"cluster", "timeout":60});
+    reply(&mut call, json!({"tool_calls":[{"index":0,"id":"observe","type":"function","function":{"name":"bash","arguments":arguments.to_string()}}]}), "tool_calls").await;
+
+    let (mut current, body) = request(&listener).await;
+    assert!(!body["messages"].to_string().contains("Monitor event:"));
+    let mut writer = monitor_writer(&fifo).await;
+    writer.write_all(b"healthy\ndegraded").await.unwrap();
+    drop(writer);
+    bounded(async {
+        loop {
+            let ServerResult::Jobs(jobs) = ask(
+                &mut client,
+                ClientAction::ListJobs {
+                    session_id: Some(session.id),
+                },
+            )
+            .await
+            else {
+                panic!("missing job list")
+            };
+            if jobs.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    reply(&mut current, json!({"content":"Reading."}), "stop").await;
+    let (next, request) = request(&listener).await;
+    let text = request["messages"].to_string();
+    let first = "Monitor event: healthy · cluster";
+    let later = "Monitor event: degraded · cluster";
+    assert_eq!(text.matches(first).count(), 1, "{text}");
+    assert_eq!(text.matches(later).count(), 1, "{text}");
+    assert!(text.find(first) < text.find(later));
+    assert_eq!(text.matches("Monitor ended (job ").count(), 1, "{text}");
+    assert!(!text.contains("Captured output:"));
+    finish_answer(next, &mut client, session.id).await;
+    drop(client);
+    daemon.stop().await;
+}
+
+async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
+    let (daemon, listener, mut client, session) = start().await;
+    let path = daemon.cwd.join("ticks");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    monitor_input(&mut client, &session, "Monitor the counts.").await;
+    let (mut call, _) = request(&listener).await;
+    let arguments =
+        json!({"command":"cat ticks", "monitor":"fixture counts", "timeout":60}).to_string();
+    reply(&mut call, json!({"tool_calls":[{"index":0,"id":"watch","type":"function","function":{"name":"bash","arguments":arguments}}]}), "tool_calls").await;
+    let (call, body) = request(&listener).await;
+    let ServerResult::Jobs(jobs) = ask(
+        &mut client,
+        ClientAction::ListJobs {
+            session_id: Some(session.id),
+        },
+    )
+    .await
+    else {
+        panic!("expected a monitor job: {body}");
+    };
+    let [job] = jobs.as_slice() else {
+        panic!("expected one job: {body}")
+    };
+    assert!(job.command.contains("fixture counts"));
+    assert_eq!(job.state, JobState::Running);
+    assert!(!body["messages"].to_string().contains("Monitor event:"));
+    finish_answer(call, &mut client, session.id).await;
+
+    let mut writer = monitor_writer(&path).await;
+    writer.write_all(b"first ha").await.unwrap();
+    monitor_input(&mut client, &session, "Still taking messages?").await;
+    let (call, body) = request(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("Still taking messages?")
+    );
+    assert!(!body["messages"].to_string().contains("first ha"));
+    finish_answer(call, &mut client, session.id).await;
+    for (index, chunk) in [b"lf\n\n".as_slice(), b"first half\n"]
+        .into_iter()
+        .enumerate()
+    {
+        writer.write_all(chunk).await.unwrap();
+        let (call, body) = request(&listener).await;
+        let text = body["messages"].to_string();
+        assert!(text.contains("Follow the user's reporting request here in chat."));
+        assert_eq!(
+            text.matches("Monitor event: first half · fixture counts")
+                .count(),
+            index + 1,
+            "{text}"
+        );
+        finish_answer(call, &mut client, session.id).await;
+    }
+    let ServerResult::Jobs(stopped) =
+        ask(&mut client, ClientAction::KillJob { job_id: job.id }).await
+    else {
+        panic!("missing stop result");
+    };
+    assert_eq!(stopped[0].state, JobState::Killed);
+    assert!(stopped[0].output.is_some());
+    let (call, body) = request(&listener).await;
+    assert_eq!(
+        body["messages"]
+            .to_string()
+            .matches("Monitor event: first half · fixture counts")
+            .count(),
+        2
+    );
+    finish_answer(call, &mut client, session.id).await;
+    drop(writer);
+    drop(client);
+    daemon.stop().await;
 }
 
 async fn root_continues_after_a_bash_timeout() {

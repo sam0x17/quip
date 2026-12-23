@@ -152,7 +152,7 @@ macro_rules! replies_to_awaited {
 /// completion, failure or cancellation, a pause by Quip (after an unknown
 /// outcome, or because its chat could not run), mail that will not be read,
 /// a wait that timed out, a question nobody would answer, a reminder of one
-/// and the end of a background job need their recipient's attention. See
+/// and monitor output or a job ending need their recipient's attention. See
 /// `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
     () => {
@@ -161,7 +161,7 @@ macro_rules! chatter_mail {
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
                       NOT IN ('completed','failed','cancelled','undelivered','held',
-                              'wait_timed_out','cycle','reminder','job_exited','job_lost')
+                              'wait_timed_out','cycle','reminder','monitor','job_exited','job_lost')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '')
                                IN ('system','environment'))))"

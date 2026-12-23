@@ -520,7 +520,20 @@ impl Rows {
         // Size all prompts before the first batch so another full request
         // can follow the burst without a token-counting round trip.
         let mut watch = RowWatch::new(budget_bytes, stepper.sample().await);
+        let sampled_pid = watch.initial.engine;
+        let alias = quip_models::catalog::catalog_entry(&cx.profile.model)
+            .ok_or_else(failed)?
+            .mac_profile
+            .model_alias;
+        let inventory = || async {
+            oracle.check_row_model(sampled_pid, alias).await.map_err(|_| {
+                End::Failed(
+                    "The Mac rows check could not confirm the probe process and its single model. The previous limits stay in place.".into(),
+                )
+            })
+        };
         let ((mut prompts, mixed), _) = guarded(stepper, &mut watch, async {
+            inventory().await?;
             let calibration = Calibration::measure(oracle.provider(), &spec)
                 .await
                 .map_err(|_| failed())?;
@@ -637,6 +650,10 @@ impl Rows {
                 peak,
             )?)
         };
+        // Keep the last inventory read outside all timed batches, under
+        // the same deadline and original resource and process checks.
+        watch.next_batch(stepper.sample().await);
+        guarded(stepper, &mut watch, inventory()).await?;
         let mut check = Check {
             rows: self,
             mixed,
@@ -687,7 +704,7 @@ async fn collect_batch<S: ProbeSampler<Sample = MacSample> + 'static>(
                 // tasks start late or finish in a different order.
                 let mut timing = None;
                 let answer = oracle
-                    .ask_observed(&prompt, |sent| {
+                    .ask_row(&prompt, |sent| {
                         let at = sent.elapsed();
                         let (_, _, last) =
                             timing.get_or_insert((sent.duration_since(start), at, at));

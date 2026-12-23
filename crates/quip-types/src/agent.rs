@@ -706,6 +706,12 @@ pub enum MailEvent {
         asked_at: TimestampMs,
         notice: u8,
     },
+    /// A bounded observation from a running command. The byte offset
+    /// after this observation distinguishes equal readings on later ticks.
+    Monitor {
+        job: JobId,
+        offset: u64,
+    },
     /// A background command the recipient's `bash` call detached into
     /// ended. `exit_code` is `None` when it could not be observed, as after
     /// a restart. `tail` is a filtered preview, empty after reattachment.
@@ -740,7 +746,10 @@ impl MailEvent {
     pub fn wakes_its_subject(&self) -> bool {
         matches!(
             self,
-            Self::WaitTimedOut { .. } | Self::JobExited { .. } | Self::JobLost { .. }
+            Self::WaitTimedOut { .. }
+                | Self::Monitor { .. }
+                | Self::JobExited { .. }
+                | Self::JobLost { .. }
         )
     }
 }

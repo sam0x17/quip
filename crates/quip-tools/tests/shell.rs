@@ -372,6 +372,8 @@ fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
         "find . -name '*.yml'",
         "background=true",
         "kind=timer",
+        "monitor",
+        "every_seconds",
     ] {
         assert!(shell.description.contains(hint), "missing {hint}");
     }
@@ -1333,6 +1335,8 @@ struct TestJobs {
     printed: Option<(Arc<Printed>, &'static str)>,
     offered: std::sync::atomic::AtomicUsize,
     adopted: std::sync::Mutex<Vec<quip_tools::BackgroundJob>>,
+    spool_before_grant: Option<std::path::PathBuf>,
+    spooled: std::sync::Mutex<Option<quip_tools::SpooledJob>>,
 }
 
 impl TestJobs {
@@ -1352,6 +1356,8 @@ impl TestJobs {
             printed,
             offered: Default::default(),
             adopted: Default::default(),
+            spool_before_grant: None,
+            spooled: Default::default(),
         })
     }
 
@@ -1373,6 +1379,10 @@ impl TestJobs {
 
 impl quip_tools::JobHost for TestJobs {
     fn allows_background_request(&self) -> bool {
+        true
+    }
+
+    fn allows_monitor(&self) -> bool {
         true
     }
 
@@ -1409,7 +1419,13 @@ impl quip_tools::JobHost for TestJobs {
             }
             let mut job = job;
             job.keep_on_restart();
-            self.adopted.lock().unwrap().push(job);
+            if let Some(path) = &self.spool_before_grant {
+                let job = job.spool(path).map_err(|(_, error)| error).unwrap();
+                assert!(fs::read(path).unwrap().is_empty());
+                *self.spooled.lock().unwrap() = Some(job);
+            } else {
+                self.adopted.lock().unwrap().push(job);
+            }
             Ok("job-1".into())
         })
     }
@@ -1800,6 +1816,321 @@ async fn invalid_background_flag_never_starts_a_shell() {
     assert!(matches!(result, Err(ToolError::Refused(_))));
     assert!(fixture.observer.processes.lock().unwrap().is_empty());
     assert!(!fixture.root.path().join("forbidden").exists());
+}
+
+#[tokio::test]
+async fn invalid_or_unsupported_monitors_never_start_a_shell() {
+    let mut fixture = Fixture::new();
+    let command = "touch forbidden";
+    let unsupported = json!({"command":command,"monitor":"queue"});
+    assert!(matches!(
+        fixture.call("bash", unsupported).await,
+        Err(ToolError::Refused(_))
+    ));
+    let host = TestJobs::new(Duration::ZERO, false);
+    fixture.context.jobs = Some(host.clone());
+    for mut args in [
+        json!({"every_seconds":60}),
+        json!({"monitor":""}),
+        json!({"monitor":"   "}),
+        json!({"monitor":"a\nb"}),
+        json!({"monitor":"é".repeat(61)}),
+        json!({"monitor":"x","timeout":0}),
+        json!({"monitor":"x","timeout":1.5}),
+        json!({"monitor":"x","timeout":1801}),
+        json!({"monitor":"x","every_seconds":0}),
+        json!({"monitor":"x","every_seconds":-1}),
+        json!({"monitor":"x","every_seconds":1.5}),
+        json!({"monitor":"x","every_seconds":301}),
+        json!({"monitor":"x","every_seconds":5,"timeout":4}),
+        json!({"monitor":"x","background":false}),
+    ] {
+        args["command"] = command.into();
+        let result = fixture.call("bash", args).await;
+        assert!(matches!(result, Err(ToolError::Refused(_))));
+    }
+    assert_eq!(host.offered.load(Ordering::SeqCst), 0);
+    assert!(fixture.observer.processes.lock().unwrap().is_empty());
+    assert!(!fixture.root.path().join("forbidden").exists());
+}
+
+#[tokio::test]
+async fn a_declined_monitor_never_grants_the_command_or_waits_for_a_slot() {
+    for full in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut host = TestJobs::new(Duration::from_secs(60), !full);
+        Arc::get_mut(&mut host).unwrap().full = usize::from(full);
+        fixture.context.jobs = Some(host.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.call(
+                "bash",
+                json!({
+                    "command":"touch forbidden", "monitor":"jobs", "every_seconds":1
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ToolError::Refused(_))));
+        assert_eq!(host.offered.load(Ordering::SeqCst), 1);
+        assert!(!fixture.root.path().join("forbidden").exists());
+        assert_reaped(fixture.observer.processes.lock().unwrap()[0].pid);
+    }
+}
+
+#[tokio::test]
+async fn a_fast_monitor_detaches_before_the_first_line_and_preserves_its_exit_code() {
+    let mut fixture = Fixture::new();
+    let host = TestJobs::new(Duration::from_secs(60), false);
+    fixture.context.jobs = Some(host.clone());
+    let command = "printf 'first\\n'; printf 'second\\n' >&2; exit 3";
+    let started = fixture
+        .call("bash", json!({"command":command,"monitor":"build"}))
+        .await
+        .unwrap();
+    assert_eq!(started.structured_content["status"], "detached");
+    assert_eq!(started.structured_content["output_so_far"], "");
+    let job = host.take();
+    assert_eq!(job.monitor(), Some("build"));
+    assert_eq!(job.timeout(), Some(Duration::from_secs(300)));
+    let pid = job.identity().pid;
+    let end = job
+        .finish(Cancellation::new(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(end.exit_code, Some(3));
+    assert_eq!(end.tail, "first\nsecond\n");
+    assert_reaped(pid);
+}
+
+#[test]
+fn an_expired_or_ungranted_monitor_frame_cannot_execute() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::SystemTime,
+    };
+    let fixture = Fixture::new();
+    for (deadline, tail) in [
+        (SystemTime::UNIX_EPOCH, b"G".as_slice()),
+        (SystemTime::now() + Duration::from_secs(30), b"".as_slice()),
+        (
+            SystemTime::now() + Duration::from_secs(30),
+            b"GG".as_slice(),
+        ),
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "version":5,
+            "check":{"version":3,"shell":b"/bin/sh","command":"touch forbidden"},
+            "every_seconds":1,
+            "timeout_seconds":1,
+            "deadline":deadline
+        }))
+        .unwrap();
+        let mut gate = Command::new(&fixture.context.exec_helper)
+            .arg("__exec-gate")
+            .current_dir(&fixture.context.cwd)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = gate.stdin.take().unwrap();
+        input
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        input.write_all(&payload).unwrap();
+        input.write_all(tail).unwrap();
+        drop(input);
+        assert_eq!(
+            gate.wait().unwrap().success(),
+            deadline == SystemTime::UNIX_EPOCH
+        );
+        assert!(!fixture.root.path().join("forbidden").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_stops_if_a_check_leaves_a_worker_running() {
+    for redirect in ["", ">/dev/null 2>&1"] {
+        let mut fixture = Fixture::new();
+        let path = fixture.root.path().join("monitor.out");
+        let mut host = TestJobs::new(Duration::ZERO, false);
+        Arc::get_mut(&mut host).unwrap().spool_before_grant = Some(path);
+        fixture.context.jobs = Some(host.clone());
+        let _gate = fifo(&fixture);
+        // A redirected worker can outlive the shell without holding a
+        // writer on the spool. Both kinds must prevent the next sample.
+        let command = format!(
+            "if [ -e child.pid ]; then touch repeated; exit 0; fi; \
+             /bin/sh -c 'read line < gate' {redirect} & echo $! > child.pid"
+        );
+        fixture
+            .call(
+                "bash",
+                json!({
+                    "command":command, "monitor":"workers", "timeout":30, "every_seconds":1
+                }),
+            )
+            .await
+            .unwrap();
+        let job = host.spooled.lock().unwrap().take().unwrap();
+        let identity = job.identity().clone();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            job.finish(Cancellation::new(), Cancellation::new()),
+        )
+        .await
+        .expect("the gate must stop after the first check")
+        .unwrap();
+        assert!(end.exit_code.is_some_and(|code| code != 0), "{end:?}");
+        let captured = fixture.artifacts.bytes(end.output.as_ref().unwrap());
+        assert!(
+            String::from_utf8_lossy(&captured).contains("left a process running"),
+            "{end:?}"
+        );
+        assert!(!fixture.root.path().join("repeated").exists());
+        assert_ne!(identity.process_group, Some(identity.pid));
+        release_after_cleanup(&fixture).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_monitor_preserves_a_short_unfinished_line_without_replaying_it() {
+    let mut fixture = Fixture::new();
+    let path = fixture.root.path().join("monitor.out");
+    let mut host = TestJobs::new(Duration::ZERO, false);
+    Arc::get_mut(&mut host).unwrap().spool_before_grant = Some(path.clone());
+    fixture.context.jobs = Some(host.clone());
+    let _gate = fifo(&fixture);
+    fixture
+        .call(
+            "bash",
+            json!({
+                "command":"printf sample; read line < gate", "monitor":"counts", "timeout":30
+            }),
+        )
+        .await
+        .unwrap();
+    let job = host.spooled.lock().unwrap().take().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fs::read(&path).unwrap() != b"sample" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("partial line in the spool");
+    let stop = Cancellation::new();
+    stop.cancel();
+    let end = job.finish(stop, Cancellation::new()).await.unwrap();
+    assert!(end.killed && end.tail.is_empty());
+    assert_eq!(
+        fixture.artifacts.bytes(end.output.as_ref().unwrap()),
+        b"sample"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_owner_stops_a_monitor_during_and_between_checks() {
+    use quip_tools::process::{Liveness, kill_group, liveness};
+    for (command, interval, expected) in [
+        ("echo ready; read line < gate", None, "ready\n"),
+        ("echo ready; read line < gate", Some(60), "ready\n"),
+        ("echo ready", Some(60), "ready\n\n"),
+    ] {
+        let mut fixture = Fixture::new();
+        let _gate = fifo(&fixture);
+        let path = fixture.root.path().join("monitor.out");
+        let mut host = TestJobs::new(Duration::ZERO, false);
+        Arc::get_mut(&mut host).unwrap().spool_before_grant = Some(path.clone());
+        fixture.context.jobs = Some(host.clone());
+        let mut arguments = json!({"command":command, "monitor":"readings", "timeout":180});
+        if let Some(seconds) = interval {
+            arguments["every_seconds"] = seconds.into();
+        }
+        fixture.call("bash", arguments).await.unwrap();
+        let job = host.spooled.lock().unwrap().take().unwrap();
+        let identity = job.identity().clone();
+        let spool = quip_tools::Spool::open(&path).unwrap();
+        // A second newline comes only from the gate after it reaped the
+        // shell. The other two cases hold the streaming or recurring shell.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fs::read_to_string(&path).unwrap().starts_with(expected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first check started");
+        assert_eq!(liveness(&identity), Liveness::Running);
+        assert!(!spool.complete().unwrap());
+        // The host tried keep_on_restart. Closing the guard's lifeline
+        // still has to stop a monitor even if no new daemon takes over.
+        job.release();
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            while liveness(&identity) != Liveness::Exited || !spool.complete().unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if stopped.is_err() {
+            // Do not strand a blocked fixture if the guard regresses.
+            let _ = kill_group(&identity);
+        }
+        wait_until_reaped(identity.pid).await;
+        stopped.expect("the monitor and its output writers stopped with the owner");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recurring_monitor_delimits_each_check_and_stops_with_its_group() {
+    let mut fixture = Fixture::new();
+    let path = fixture.root.path().join("monitor.out");
+    let mut host = TestJobs::new(Duration::from_secs(60), false);
+    Arc::get_mut(&mut host).unwrap().spool_before_grant = Some(path.clone());
+    fixture.context.jobs = Some(host.clone());
+    let _gate = fifo(&fixture);
+    let command = "if [ ! -e first ]; then : > first; printf one; exit 3; fi; printf 'two\\n'; read line < gate";
+    let result = fixture
+        .call(
+            "bash",
+            json!({
+                "command":command, "monitor":"requests", "timeout":1800, "every_seconds":1
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["status"], "detached");
+    let job = host.spooled.lock().unwrap().take().unwrap();
+    let identity = job.identity().clone();
+    let kill = Cancellation::new();
+    let end = tokio::spawn(job.finish(kill.clone(), Cancellation::new()));
+    let observations = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fs::read_to_string(&path).unwrap().ends_with("two\n") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    kill.cancel();
+    let end = end.await.unwrap().unwrap();
+    observations.expect("second monitor check");
+    assert!(end.killed && !end.timed_out);
+    assert!(end.tail.is_empty());
+    let captured = fixture.artifacts.bytes(end.output.as_ref().unwrap());
+    assert!(
+        captured.starts_with(b"one\nMonitor check failed ("),
+        "{end:?}"
+    );
+    assert!(captured.ends_with(b"two\n"), "{end:?}");
+    assert_eq!(
+        quip_tools::process::liveness(&identity),
+        quip_tools::process::Liveness::Exited
+    );
+    assert_reaped(identity.pid);
 }
 
 #[tokio::test(flavor = "multi_thread")]

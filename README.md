@@ -183,6 +183,10 @@ While Quip works, press **Enter** to steer it. In a saved chat with room for a b
 
 For a reminder or a recurring check, ask a saved chat to schedule one. For example, “Check the build every 14 minutes and report changes.” You can keep chatting or close the terminal. Quip saves the schedule and releases the model between checks. The daemon must be running to deliver a wake. If it misses several intervals, it delivers one catch-up check.
 
+For a short watch, ask a saved chat to “Monitor request counts once a minute for 30 minutes. Show successes and failures for each account.” Quip can run a command immediately and repeat it on schedule while you keep chatting. Each nonblank output line appears as a **Monitor event** with its UTC receipt time. A busy chat can respond to several readings together. Expand a reading to see the original line and job ID. Use `/ps` to find the monitor and `/stop JOB` to end just that watch.
+
+Monitors last up to 30 minutes or 120 events. Closing the terminal leaves them running. A daemon restart interrupts them. For checks that need to survive a restart or run for longer, ask for a wake timer.
+
 Open `/timers` to see the next wake and cancel a schedule, or use `/timers cancel NAME`. A check that has already started continues. For a short wait that should end when a message or job result arrives, agents can still use `agent_wait`. **Esc** or `/pause` cancels that wait. **Ctrl+D** leaves it running.
 
 A scheduled check can run while the chat waits for a child or an answer. The original wait keeps its deadline. Old Gent reminders remain separate. To move one, ask the chat that created it to verify and remove the Gent job before setting the Quip timer. A reminder already queued in Gent may still arrive.

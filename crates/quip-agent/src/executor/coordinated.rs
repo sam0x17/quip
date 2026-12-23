@@ -77,15 +77,24 @@ pub(super) fn hint_crosses_limit(
     .any(|limit| without <= limit && input > limit)
 }
 
+// A goal or one-turn reply can replace the old tool catalog before the
+// chat can use wake_timer. Keep its original server prefix in the name of
+// an empty section. Checkpoints retain it, rendered prompts omit it.
+const DEFERRED_UPDATE: &str = "quip_deferred_update_v1:";
+
+fn native_prefix(prefix: &str) -> bool {
+    prefix
+        .strip_prefix(super::browser::MCP_TOOL_PREFIX)
+        .and_then(|suffix| suffix.strip_suffix("__"))
+        .is_some_and(|server| !server.is_empty() && !server.contains("__"))
+}
+
 fn legacy_gent_prefix(existing: &[ToolDefinition]) -> Option<&str> {
     let mut matches = existing
         .iter()
         .filter_map(|tool| tool.name.strip_suffix("gent_identity"))
         .filter(|prefix| {
-            prefix
-                .strip_prefix(super::browser::MCP_TOOL_PREFIX)
-                .and_then(|suffix| suffix.strip_suffix("__"))
-                .is_some_and(|server| !server.is_empty() && !server.contains("__"))
+            native_prefix(prefix)
                 && existing
                     .iter()
                     .any(|tool| tool.name.strip_suffix("gent_file_paths") == Some(*prefix))
@@ -340,7 +349,7 @@ impl ModelTool {
         let delegation = if delegated {
             "Do your own assignment. Rarely delegate, only for a substantial independent part. Skip optional extensions."
         } else {
-            "Do focused tasks yourself. Delegate on request. With spare parallel capacity, favor independent subtasks to save context."
+            "Do focused tasks yourself. Delegate on request. If Quip shows parallel now > 0, favor independent work to save context."
         };
         let id = || json!({"type": "string", "format": "uuid"});
         let text = || json!({"type": "string", "minLength": 1});
@@ -680,28 +689,54 @@ impl Executor {
                 _ => false,
             }
         });
-        if legacy
-            && projection
+        let deferred = projection.system.sections.iter().find_map(|(name, text)| {
+            let prefix = name.strip_prefix(DEFERRED_UPDATE)?;
+            (text.as_inline() == Some("") && native_prefix(prefix)).then_some(prefix)
+        });
+        if (!legacy && deferred.is_none())
+            || projection
                 .system
                 .section(COORDINATION_UPDATE_SECTION)
-                .is_none()
+                .is_some()
         {
-            patch.sections.push((
-                COORDINATION_UPDATE_SECTION.into(),
-                Some(COORDINATION_UPDATE.into()),
-            ));
-            // These older catalogs may have hidden all three Gent scheduling
-            // tools. Match the native connection by its other capabilities.
-            if ModelTool::WakeTimer.available(self)
-                && self.tool_enabled("wake_timer", permissions, filter)
-                && let Some(tools) = &self.coordinated
-                && let Some(prefix) = legacy_gent_prefix(existing)
-                && tools.has_legacy_gent_reminder(prefix.to_owned()).await
-            {
+            return;
+        }
+        let eligible = ModelTool::WakeTimer.available(self)
+            && self.tool_enabled("wake_timer", permissions, filter);
+        if let Some(prefix) = deferred {
+            if !eligible {
+                return;
+            }
+            patch
+                .sections
+                .push((format!("{DEFERRED_UPDATE}{prefix}"), None));
+        }
+        // Recheck the same chat and connection at delivery in case an
+        // intervening operation retired or replaced the reminder.
+        let mut offer = false;
+        if !self.private
+            && !self.delegated
+            && let Some(tools) = &self.coordinated
+            && (eligible || !tools.supports_wake_timers())
+            && let Some(prefix) = deferred.or_else(|| legacy_gent_prefix(existing))
+            && tools.has_legacy_gent_reminder(prefix.to_owned()).await
+        {
+            if !eligible {
                 patch
                     .sections
-                    .push((REMINDER_OFFER_SECTION.into(), Some(REMINDER_OFFER.into())));
+                    .push((format!("{DEFERRED_UPDATE}{prefix}"), Some("".into())));
+                return;
             }
+            offer = true;
+        }
+        patch.sections.push((
+            COORDINATION_UPDATE_SECTION.into(),
+            Some(COORDINATION_UPDATE.into()),
+        ));
+        if offer {
+            patch
+                .sections
+                .push((REMINDER_OFFER_SECTION.into(), Some(REMINDER_OFFER.into())));
         }
     }
 
@@ -886,7 +921,7 @@ mod tests {
         let root = ModelTool::Spawn.definition();
         let child = ModelTool::Spawn.definition_for(true);
         assert_eq!(root.parameters, child.parameters);
-        assert!(root.description.contains("With spare parallel capacity"));
+        assert!(root.description.contains("If Quip shows parallel now > 0"));
         assert!(child.description.contains("Rarely delegate"));
         assert!(!child.description.contains("save context"));
         assert!(child.description.contains("explicitly asks"));

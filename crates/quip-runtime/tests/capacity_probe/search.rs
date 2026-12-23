@@ -4,7 +4,7 @@
 //! footprint the admitted requests imply.
 
 use crate::{
-    fake_omlx::{FakeOmlx, GIB, Script, TextDeltas},
+    fake_omlx::{FakeOmlx, GIB, RowCase, RowCheck, Script, TextDeltas},
     recall::{oracle, spec},
 };
 use quip_runtime::{
@@ -39,7 +39,7 @@ const MODEL_LIMIT: u64 = 1_048_576;
 struct Engines {
     server: FakeOmlx,
     rows: Option<(u8, u64)>,
-    row_reply: Option<(u64, TextDeltas)>,
+    row_case: Option<RowCase>,
 }
 
 impl ProbeEngines for Engines {
@@ -55,11 +55,16 @@ impl ProbeEngines for Engines {
         };
         // Arm after warmup. The first short row identifies the mixed
         // batch regardless of dispatch or completion order.
-        if let Some((window, shape)) = self.row_reply {
-            let target = window - VALIDATION_MARGIN_TOKENS;
-            self.server
-                .with(|s| s.next_reply = Some((target - SIZING_WINDOW_TOKENS..=target, shape)));
-        }
+        self.server.with(|s| {
+            s.row_check = Some(RowCheck {
+                case: self.row_case,
+                ..Default::default()
+            });
+            if let Some(RowCase::Reply(window, shape)) = self.row_case {
+                let target = window - VALIDATION_MARGIN_TOKENS;
+                s.next_reply = Some((target - SIZING_WINDOW_TOKENS..=target, shape));
+            }
+        });
         Some((oracle(&self.server), spec(false)))
     }
 
@@ -108,11 +113,15 @@ impl Sampler for Footprints {
 
     fn sample(&mut self) -> MacSample {
         self.clock.advance(Duration::from_millis(250));
-        let (loaded, resident, admitted) = self.server.with(|script| {
+        let (loaded, resident, admitted, wrong_process) = self.server.with(|script| {
             (
                 script.loaded,
                 script.resident_bytes,
                 script.admitted[self.seen.min(script.admitted.len())..].to_vec(),
+                script
+                    .row_check
+                    .as_ref()
+                    .is_some_and(|check| matches!(check.case, Some(RowCase::WrongProcess))),
             )
         });
         self.seen += admitted.len();
@@ -131,7 +140,8 @@ impl Sampler for Footprints {
             at: self.clock.now(),
             free_percent: Some(85),
             swap_used_bytes: Some(0),
-            engine: Some(std::process::id()),
+            // Keep all row samples internally consistent even for the wrong PID.
+            engine: Some(std::process::id() + u32::from(wrong_process)),
             footprint: Some(ProcessFootprint {
                 current_bytes: peak,
                 lifetime_max_bytes: Some(self.lifetime),
@@ -196,6 +206,7 @@ fn target() -> CapacityTarget {
 struct Probed {
     outcome: ProbeOutcome,
     admitted: Vec<u64>,
+    row_check: Option<RowCheck>,
     receipt: Option<CapacityReceipt>,
     validations: Vec<(Option<u64>, ProbeStepOutcome)>,
 }
@@ -227,7 +238,7 @@ async fn probe_with_rows(
     runaway_above: Option<u64>,
     per_token_above_calibration: u64,
     rows: Option<(u8, u64)>,
-    row_reply: Option<(u64, TextDeltas)>,
+    row_case: Option<RowCase>,
 ) -> Probed {
     let server = FakeOmlx::start(Script {
         resident_bytes: 58 * GIB,
@@ -241,7 +252,7 @@ async fn probe_with_rows(
     let mut measurement = MacMeasurement::new(
         Engines {
             rows,
-            row_reply,
+            row_case,
             server: server.clone(),
         },
         Footprints {
@@ -285,6 +296,10 @@ async fn probe_with_rows(
         assert_eq!(server.with(|s| s.peak_active), n);
         assert!(server.with(|s| s.arrived_during_burst_store));
     }
+    let row_check = server.with(|script| script.row_check.take());
+    if rows.is_none() {
+        assert!(row_check.is_none());
+    }
     assert!(
         server.with(|s| s.next_reply.is_none()),
         "scripted reply was not sent"
@@ -309,6 +324,7 @@ async fn probe_with_rows(
     Probed {
         outcome,
         admitted: server.with(|script| script.admitted.clone()),
+        row_check,
         receipt,
         validations,
     }
@@ -490,6 +506,65 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
     );
 }
 
+fn saved_rows(state: &Path) -> Vec<u8> {
+    let mut records = std::fs::read_dir(state.join("capacity"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("rows-"));
+    let bytes = std::fs::read(records.next().unwrap().path()).unwrap();
+    assert!(records.next().is_none());
+    bytes
+}
+
+#[tokio::test]
+async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
+    let (_root, state) = state();
+    let probe = |case| {
+        probe_with_rows(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Some((2, 32_768)),
+            case,
+        )
+    };
+    let good = probe(None).await;
+    assert_eq!(
+        good.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        good.outcome
+    );
+    assert_eq!(good.row_check.unwrap().inventory_at, [0, 5]);
+    let before = saved_rows(&state);
+
+    // Two rows give one half-batch request, two full-batch requests
+    // and two immediate refills. Only the end checks read the alias list.
+    for (case, sent, inventory) in [
+        (RowCase::WrongProcess, 0, vec![]),
+        (RowCase::ReplacedAlias, 0, vec![0]),
+        (RowCase::ChangedDiscovery, 1, vec![0]),
+        (RowCase::ExtraAlias, 5, vec![0, 5]),
+        (RowCase::DuplicateAlias, 5, vec![0, 5]),
+    ] {
+        let failed = probe(Some(case)).await;
+        assert_eq!(
+            failed.outcome.phase,
+            ProbePhase::Failed,
+            "{case:?} {:?}",
+            failed.outcome
+        );
+        let check = failed.row_check.unwrap();
+        assert_eq!(check.chats, sent, "{case:?}");
+        assert_eq!(check.inventory_at, inventory, "{case:?}");
+        assert_eq!(check.token_counts == 0, sent == 0, "{case:?}");
+        assert_eq!(failed.receipt, good.receipt, "{case:?}");
+        assert_eq!(saved_rows(&state), before, "{case:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
     use quip_runtime::{
@@ -525,15 +600,6 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
             .unwrap()
             .unwrap()
     };
-    let rows = || {
-        let mut records = std::fs::read_dir(state.join("capacity"))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("rows-"));
-        let bytes = std::fs::read(records.next().unwrap().path()).unwrap();
-        assert!(records.next().is_none());
-        bytes
-    };
     // The mixed batch follows the immediate and sequential full-size
     // checks. Its three requests can arrive in any order.
     let check_batch = |admitted: &[u64]| {
@@ -553,9 +619,10 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
         applied.outcome
     );
     let sent = check_batch(&applied.admitted);
+    assert_eq!(applied.row_check.unwrap().inventory_at, [0, 9]);
     let checked = resolve();
     assert_eq!((checked.0, checked.1.context_tokens), (3, LONG));
-    let before = rows();
+    let before = saved_rows(&state);
     let record: serde_json::Value = serde_json::from_slice(&before).unwrap();
     assert_eq!(record["schema_version"], 2);
     let mut prompts = record["check"]["mixed"]["prompts"]
@@ -572,7 +639,7 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
 
     // Only the final batch has a short request. A single text delta
     // there cannot prove overlap, even after every fixed check passed.
-    let failed = probe(Some((SHORT, TextDeltas::One))).await;
+    let failed = probe(Some(RowCase::Reply(SHORT, TextDeltas::One))).await;
     check_batch(&failed.admitted);
     assert_eq!(
         failed.outcome.phase,
@@ -588,7 +655,7 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
             .is_some_and(|detail| detail.contains("overlapping replies"))
     );
     assert_eq!(failed.receipt, applied.receipt);
-    assert_eq!(rows(), before);
+    assert_eq!(saved_rows(&state), before);
     assert_eq!(resolve(), checked);
 }
 
@@ -612,7 +679,7 @@ async fn one_combined_delta_cannot_prove_row_overlap() {
             None,
             BYTES_PER_TOKEN,
             Some((2, WINDOW)),
-            Some((WINDOW, shape)),
+            Some(RowCase::Reply(WINDOW, shape)),
         )
         .await;
         assert_eq!(

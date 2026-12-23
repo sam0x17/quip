@@ -38,6 +38,25 @@ pub enum TextDeltas {
     Two,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum RowCase {
+    Reply(u64, TextDeltas),
+    WrongProcess,
+    ReplacedAlias,
+    ExtraAlias,
+    DuplicateAlias,
+    ChangedDiscovery,
+}
+
+/// Starts after the row engine's warmup, before prompt sizing.
+#[derive(Default, Debug)]
+pub struct RowCheck {
+    pub case: Option<RowCase>,
+    pub chats: usize,
+    pub token_counts: usize,
+    pub inventory_at: Vec<usize>,
+}
+
 pub struct Script {
     /// Shape just the first reply in the given prompt size range.
     pub next_reply: Option<(std::ops::RangeInclusive<u64>, TextDeltas)>,
@@ -70,6 +89,7 @@ pub struct Script {
     /// Nonzero only for the explicit row check. Each finished stream
     /// occupies a cache store until the single writer drains it.
     pub rows: u8,
+    pub row_check: Option<RowCheck>,
     pub active: u8,
     pub peak_active: u8,
     pub storing: u8,
@@ -98,6 +118,7 @@ impl Default for Script {
             chats: 0,
             admitted: Vec::new(),
             rows: 0,
+            row_check: None,
             active: 0,
             peak_active: 0,
             storing: 0,
@@ -180,8 +201,12 @@ impl FakeOmlx {
             _ if !authorized => ("401 Unauthorized", "application/json", "{}".into()),
             ("GET", "/api/status") => {
                 let status = self.with(|script| {
+                    // Change only the status of the first measured reply.
+                    let changed = script.row_check.as_ref().is_some_and(|check| {
+                        check.chats == 1 && matches!(check.case, Some(RowCase::ChangedDiscovery))
+                    });
                     json!({
-                        "status": "ok", "version": "0.8.5", "models_discovered": 1,
+                        "status": "ok", "version": "0.8.5", "models_discovered": if changed { 2 } else { 1 },
                         "models_loaded": u8::from(script.loaded), "models_loading": 0,
                         "active_requests": script.active, "waiting_requests": 0,
                         "model_memory_used": if script.loaded { script.resident_bytes } else { 0 },
@@ -189,15 +214,36 @@ impl FakeOmlx {
                 });
                 ("200 OK", "application/json", status.to_string())
             }
-            ("GET", "/v1/models") => (
-                "200 OK",
-                "application/json",
-                json!({"data": [{"id": ALIAS}]}).to_string(),
-            ),
+            ("GET", "/v1/models") => {
+                let data = self.with(|script| {
+                    if let Some(check) = &mut script.row_check {
+                        check.inventory_at.push(check.chats);
+                        match check.case {
+                            Some(RowCase::ReplacedAlias) => return json!([{"id": "other"}]),
+                            Some(RowCase::ExtraAlias) if check.chats > 0 => {
+                                return json!([{"id": ALIAS}, {"id": "other"}]);
+                            }
+                            Some(RowCase::DuplicateAlias) if check.chats > 0 => {
+                                return json!([{"id": ALIAS}, {"id": ALIAS}]);
+                            }
+                            _ => {}
+                        }
+                    }
+                    json!([{"id": ALIAS}])
+                });
+                (
+                    "200 OK",
+                    "application/json",
+                    json!({"data": data}).to_string(),
+                )
+            }
             ("POST", "/v1/tokenize") => {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let count = self.with(|script| {
                     script.token_counts += 1;
+                    if let Some(check) = &mut script.row_check {
+                        check.token_counts += 1;
+                    }
                     prompt_tokens(script, &request)
                 });
                 let tokens = vec![0; count as usize];
@@ -228,6 +274,9 @@ impl FakeOmlx {
         }
         let reply = self.with(|script| {
             script.chats += 1;
+            if let Some(check) = &mut script.row_check {
+                check.chats += 1;
+            }
             if std::mem::take(&mut script.pressure) {
                 script.loaded = false;
                 let error = json!({"error": {"message": "Request aborted before scheduling because process memory pressure requested this model to unload. Retry with a shorter context or after memory pressure drops."}});
