@@ -2901,7 +2901,7 @@ fn active_model_shows_the_client_version_in_the_directory_style() {
         .commit()
         .filter(|hash| hash.len() >= 8 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
     {
-        expected.push_str(&format!("-{}", &hash[..8]));
+        expected.push_str(&format!("-{}", hash[..8].to_ascii_lowercase()));
     }
     for idle in [false, true] {
         if idle {
@@ -2930,8 +2930,11 @@ fn active_model_shows_the_client_version_in_the_directory_style() {
                     stats.ends_with(" • automatically unloading in 4:57"),
                     "{stats}"
                 );
-            } else if !idle {
-                assert!(!stats.contains("unload"));
+            } else {
+                assert!(
+                    !stats.contains("unload") && !stats.contains("4:57"),
+                    "{stats}"
+                );
             }
         }
     }

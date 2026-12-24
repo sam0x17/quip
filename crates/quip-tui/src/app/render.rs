@@ -2767,7 +2767,7 @@ fn client_version(build: quip_runtime::BuildIdentity) -> String {
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         text.push('-');
-        text.push_str(&hash[..8]);
+        text.push_str(&hash[..8].to_ascii_lowercase());
     }
     text
 }
@@ -2807,7 +2807,7 @@ fn model_status_line(
 fn footer_stats(
     counters: &str,
     meter: String,
-    mut gauge: &str,
+    gauge: &str,
     model: &str,
     window: &str,
     idle: Option<&str>,
@@ -2815,31 +2815,22 @@ fn footer_stats(
 ) -> Line<'static> {
     // Drop whole counters before clipping the model. Neither a clipped
     // window nor half a percentage would be a truthful number.
-    let separator = if window.is_empty() { "" } else { " • " };
-    let timed = idle.and_then(|time| {
-        // Reserve the meter and the complete numbers first. Shorten the
-        // model before letting the countdown displace the context bar.
-        let fixed =
-            meter.width() + 2 + separator.width() + window.width() + " • ".width() + time.width();
-        let numeric = gauge.strip_suffix(" (auto)").unwrap_or(gauge);
-        let label = if fixed + gauge.width() + model.width() + "automatically unloading in ".width()
-            <= width
-        {
-            "automatically unloading in"
-        } else if fixed + gauge.width() + 3 + "unload in ".width() <= width {
-            "unload in"
-        } else if fixed + numeric.width() + 3 + "unload ".width() <= width {
-            gauge = numeric;
-            "unload"
-        } else {
-            return None;
-        };
-        Some(format!("{window}{separator}{label} {time}"))
-    });
+    const BULLET: &str = " • ";
+    let between = if window.is_empty() { "" } else { BULLET };
+    let model_width = model.width();
+    // Keep the ordinary layout on narrow terminals. A countdown is
+    // optional and must fit beside the whole model and context meter.
+    let timed = idle
+        .filter(|_| width > 80)
+        .map(|time| format!("{window}{between}automatically unloading in {time}"))
+        .filter(|label| {
+            meter.width() + gauge.width() + 2 + model_width + BULLET.width() + label.width()
+                <= width
+        });
     let window = timed.as_deref().unwrap_or(window);
-    let right_width = model.width() + separator.width() + window.width();
-    let show_meter = !meter.is_empty()
-        && (timed.is_some() || meter.width() + 1 + gauge.width() + right_width < width);
+    let separator = if window.is_empty() { "" } else { BULLET };
+    let right_width = model_width + separator.width() + window.width();
+    let show_meter = !meter.is_empty() && meter.width() + 1 + gauge.width() + right_width < width;
     let meter_width = if show_meter { meter.width() + 1 } else { 0 };
     let gauge = if gauge.width() + window.width() + 2 > width {
         gauge.strip_suffix(" (auto)").unwrap_or(gauge)
@@ -2875,7 +2866,8 @@ fn footer_stats(
         left_width += extra;
     }
     let room = width.saturating_sub(left_width + gap + separator.width() + window.width());
-    let right = if room < 3 && !window.is_empty() {
+    // Short names can fit in fewer columns than a useful abbreviation.
+    let right = if room < model_width.min(3) && !window.is_empty() {
         window.to_owned()
     } else {
         format!("{}{separator}{window}", truncate(model, room, "…"))
@@ -3011,35 +3003,43 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
 
 #[test]
 fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
-    for width in 0..=180 {
-        let line = footer_stats(
-            "↑56 ↓10 R162M W12k CH80.0%",
-            context_meter(1, 2),
-            "50.0% (auto)",
-            "qwen4-abliterated • xhigh",
-            "256K",
-            Some("4:57"),
-            width,
-        );
-        assert!(line.width() <= width);
-        let text = line.to_string();
-        if width >= 40 {
-            assert!(text.starts_with("◖███░░░◗ 50.0%"), "{width} {text}");
-            assert!(
-                text.contains(" • 256K • ") && text.ends_with("4:57"),
-                "{width} {text}"
-            );
-        }
-        if width == 64 {
-            assert!(text.ends_with(" • unload in 4:57"), "{text}");
-        }
-        if width >= 90 {
-            assert!(
-                text.ends_with(
-                    "qwen4-abliterated • xhigh • 256K • automatically unloading in 4:57"
-                ),
-                "{text}"
-            );
+    let unknown = footer_stats("", String::new(), "?/0", "Q", "", Some("4:57"), 100);
+    assert!(
+        unknown
+            .to_string()
+            .ends_with("Q • automatically unloading in 4:57")
+    );
+    for model in [
+        "Q",
+        "Q2",
+        "qwen4-abliterated • xhigh",
+        "長いモデル名 • high",
+    ] {
+        for width in 0..=180 {
+            let stats = |idle| {
+                footer_stats(
+                    "↑56 ↓10 R162M W12k CH80.0%",
+                    context_meter(1, 2),
+                    "50.0% (auto)",
+                    model,
+                    "256K",
+                    idle,
+                    width,
+                )
+            };
+            let line = stats(Some("4:57"));
+            assert!(line.width() <= width);
+            let text = line.to_string();
+            let suffix = format!("{model} • 256K • automatically unloading in 4:57");
+            let prefix = "◖███░░░◗ 50.0% (auto)";
+            if width <= 80 || width < prefix.width() + 1 + suffix.width() {
+                assert_eq!(line, stats(None), "{width} {text}");
+            } else {
+                assert!(
+                    text.starts_with(prefix) && text.ends_with(&suffix),
+                    "{width} {text}"
+                );
+            }
         }
     }
 }
@@ -3705,6 +3705,7 @@ mod editor_logo_tests {
         for (source, expected) in [
             (None, "v0.1.0"),
             (Some("packaged"), "v0.1.0"),
+            (Some("16AA3CC68C81"), "v0.1.0-16aa3cc6"),
             (
                 Some("0698d8eafcb2f5d332c27ab96320fcfddd8b51d3"),
                 "v0.1.0-0698d8ea",
