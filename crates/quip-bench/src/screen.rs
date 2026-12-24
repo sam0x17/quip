@@ -4,9 +4,8 @@
 //! The screen model, the terminal replies and the generic predicates are
 //! `quip_test_support::pty`'s; this module knows Quip's layout:
 //!
-//! - Two full-width rules surround the editor. The upper rule can carry status.
-//!   The last two such rows on the screen bound it, in fullscreen and in
-//!   regular mode.
+//! - The last two rules bound the editor. The upper rule can carry status.
+//!   They span the screen or end at rounded corners beside the rotating Q.
 //! - Quip hides the hardware cursor and draws its own as one cell in inverse
 //!   video, in the editor, in the transcript search box and in the picker's
 //!   query. An input is read from where its text starts to that cell.
@@ -34,47 +33,105 @@ fn progress_text(row: &str) -> Option<&str> {
     (frame.chars().count() == 1 && "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(frame)).then_some(message)
 }
 
-/// Full-width strokes, optionally interrupted by a progress message.
+/// The closing border, a space and the nine-cell mark. The editor keeps
+/// at least 40 columns when the mark is shown.
+const DOCK: u16 = 11;
+
+fn rounded(screen: &Screen, row: u16) -> bool {
+    let cols = screen.size().1.get();
+    cols >= 40 + DOCK
+        && screen
+            .cell(row, cols - DOCK)
+            .is_some_and(|cell| matches!(cell.contents(), "╮" | "╯"))
+}
+
+fn rule(text: &str) -> bool {
+    text.chars().all(|c| c == '─')
+        || (text.starts_with("── ")
+            && text.ends_with("──")
+            && text.trim_end_matches('─').ends_with(' ')
+            && progress_text(text).is_some())
+}
+
+/// Strokes across the editor, optionally interrupted by a progress message.
 pub fn rule_rows(screen: &Screen) -> Vec<u16> {
     let (_, cols) = screen.size();
-    let cols = usize::from(cols.get());
+    let cols = cols.get();
     rows(screen)
         .iter()
         .enumerate()
-        .filter(|(_, row)| {
-            row.chars().count() == cols
-                && (row.chars().all(|c| c == '─')
-                    || (row.starts_with("── ")
-                        && row.ends_with("──")
-                        && row.trim_end_matches('─').ends_with(' ')
-                        && progress_text(row).is_some()))
+        .filter(|&(index, row)| {
+            if let Some((text, _)) = row.rsplit_once(['╮', '╯'])
+                && rounded(screen, index as u16)
+            {
+                return rule(text);
+            }
+            row.chars().count() == usize::from(cols) && rule(row)
         })
         .map(|(index, _)| index as u16)
         .collect()
 }
 
-/// The editor's rows, first and last, between the last two rules.
-pub fn editor_rows(screen: &Screen) -> Option<(u16, u16)> {
+/// Require a continuous edge with the Q beside the last three rows.
+/// The terminal model trims trailing blanks, including those in a turned Q.
+fn editor(screen: &Screen) -> Option<(u16, u16, u16)> {
     let rules = rule_rows(screen);
     let [.., top, bottom] = rules.as_slice() else {
         return None;
     };
-    (bottom - top >= 2).then(|| (top + 1, bottom - 1))
+    if bottom - top < 2 {
+        return None;
+    }
+    let cols = screen.size().1.get();
+    if !rounded(screen, *top) && !rounded(screen, *bottom) {
+        return Some((top + 1, bottom - 1, cols));
+    }
+    let width = cols.checked_sub(DOCK)?;
+    let mut ends = screen.rows(width, DOCK).skip(usize::from(*top));
+    for y in *top..=*bottom {
+        let border = if y == *top {
+            '╮'
+        } else if y == *bottom {
+            '╯'
+        } else {
+            '│'
+        };
+        let suffix = ends.next()?;
+        let mark = suffix.trim_end().strip_prefix(border)?;
+        if bottom - y < 3 {
+            let dots = mark.strip_prefix(' ')?;
+            if dots.is_empty() || !dots.chars().all(|c| c == ' ' || ('⠁'..='⣿').contains(&c)) {
+                return None;
+            }
+        } else if !mark.is_empty() {
+            return None;
+        }
+    }
+    Some((top + 1, bottom - 1, width))
+}
+
+/// The editor's rows, first and last, between the last two rules.
+pub fn editor_rows(screen: &Screen) -> Option<(u16, u16)> {
+    editor(screen).map(|(first, last, _)| (first, last))
+}
+
+fn cursor(screen: &Screen) -> Option<(u16, u16, u16)> {
+    let (first, last, width) = editor(screen)?;
+    inverse_cells(screen)
+        .into_iter()
+        .find(|(row, col)| (first..=last).contains(row) && *col < width)
+        .map(|(row, col)| (row, col, width))
 }
 
 /// The editor's cursor: the first inverse cell between its rules.
 pub fn editor_cursor(screen: &Screen) -> Option<(u16, u16)> {
-    let (first, last) = editor_rows(screen)?;
-    inverse_cells(screen)
-        .into_iter()
-        .find(|(row, _)| (first..=last).contains(row))
+    cursor(screen).map(|(row, col, _)| (row, col))
 }
 
 /// The cursor row's text in the editor and the cursor's column.
 pub fn editor_line(screen: &Screen) -> Option<(String, u16)> {
-    let (row, col) = editor_cursor(screen)?;
-    let (_, cols) = screen.size();
-    Some((row_text(screen, row, 0, cols.get()), col))
+    let (row, col, width) = cursor(screen)?;
+    Some((row_text(screen, row, 0, width), col))
 }
 
 fn width(text: &str) -> u16 {
@@ -316,6 +373,73 @@ mod tests {
             assert!(editor_text("abc").holds(screen));
             assert_eq!(working().holds(screen), active);
         }
+    }
+
+    #[test]
+    fn the_dotted_logo_is_outside_the_draft_and_its_progress_rule() {
+        for cols in [51, 80, 120] {
+            let width = usize::from(cols - DOCK);
+            let title = "── ⠋ Working (2s • esc to interrupt) ";
+            let strokes = "─".repeat(width - title.chars().count());
+            let rule = "─".repeat(width);
+            let data = format!(
+                "answer marker\r\n{title}{strokes}╮  ⣠⣴⠶⠶⣦⣄\r\nabc  \x1b[7m \x1b[27m\x1b[{}G│  ⣿⣇ ⢤⣬⡻\r\n{rule}╯  ⠉⠻⠿⠿⠿⠿⠄",
+                width + 1
+            );
+            let parser = parse(cols, 8, data.as_bytes());
+            let screen = parser.screen();
+            assert!(attached("marker").holds(screen));
+            assert!(working().holds(screen));
+            assert_eq!(editor_rows(screen), Some((2, 2)));
+            assert_eq!(editor_line(screen), Some(("abc".into(), 5)));
+            assert!(editor_text("abc  ").holds(screen));
+            assert!(!editor_text("abc").holds(screen));
+        }
+    }
+
+    #[test]
+    fn only_the_last_three_rows_of_a_tall_editor_carry_the_logo() {
+        let rule = "─".repeat(40);
+        let data = format!(
+            "{rule}╮\r\n{}\x1b[7m \x1b[27m│\r\nnext\x1b[41G│     ⣿\r\n\x1b[41G│     ⣿\r\n{rule}╯     ⣿",
+            "x".repeat(39)
+        );
+        let mut parser = parse(51, 10, data.as_bytes());
+        assert_eq!(editor_rows(parser.screen()), Some((1, 3)));
+        assert!(editor_text(&"x".repeat(39)).holds(parser.screen()));
+        // Move the cursor to the final blank line, leaving the Q in place.
+        parser.process(b"\x1b[2;40H \x1b[4;1H\x1b[7m \x1b[27m");
+        assert_eq!(editor_cursor(parser.screen()), Some((3, 0)));
+        assert!(editor_empty().holds(parser.screen()));
+        // A reversed mark is never an editor cursor.
+        parser.process("\x1b[4;1H \x1b[4;47H\x1b[7m⣿\x1b[27m".as_bytes());
+        assert_eq!(editor_cursor(parser.screen()), None);
+        assert!(!editor_empty().holds(parser.screen()));
+    }
+
+    #[test]
+    fn malformed_or_misaligned_edges_cannot_start_a_sample() {
+        let rule = "─".repeat(40);
+        let data = format!("{rule}╮  ⣿\r\n\x1b[7m \x1b[27m\x1b[41G│  ⣿\r\n{rule}╯  ⣿");
+        for change in [
+            "\x1b[1;41H╯",  // reversed corner
+            "\x1b[2;41H ",  // missing edge
+            "\x1b[2;42H⣿",  // missing gap
+            "\x1b[3;44Hx",  // unrelated text
+            "\x1b[3;43H  ", // incomplete mark
+        ] {
+            let mut parser = parse(51, 8, data.as_bytes());
+            assert!(editor_empty().holds(parser.screen()));
+            parser.process(change.as_bytes());
+            assert!(editor_rows(parser.screen()).is_none(), "{change:?}");
+        }
+        for cols in [50, 52] {
+            let parser = parse(cols, 8, data.as_bytes());
+            assert!(!editor_border().holds(parser.screen()));
+        }
+        let narrow = "─".repeat(50);
+        let plain = format!("{narrow}\r\n\x1b[7m \x1b[27m\r\n{narrow}");
+        assert!(editor_empty().holds(parse(50, 8, plain.as_bytes()).screen()));
     }
 
     #[test]

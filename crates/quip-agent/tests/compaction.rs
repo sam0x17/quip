@@ -3511,6 +3511,204 @@ async fn a_tiny_follow_up_can_surrender_extra_output_and_resume_with_the_same_al
 }
 
 #[tokio::test]
+async fn a_short_suffix_of_a_long_handoff_can_use_the_remaining_reply_room() {
+    let prior = "p".repeat(12_000);
+    let history = checkpoint_projection(&prior, vec![Message::text(Role::User, "Continue.")]);
+    let cutoff = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![ContentBlock::text("discarded draft")],
+    };
+    for (window, provider_limit, checkpoint_limit, expected) in [
+        (262_144, 32_768, 32_768, 32_768),
+        (262_144, 16_384, 32_768, 16_384),
+        (131_072, 32_768, 32_768, 16_384),
+        (262_144, 32_768, 15_000, 15_000),
+    ] {
+        let policy = CompactionPolicy::for_capacity(window, provider_limit).unwrap();
+        let mut plan = manual(&history, policy);
+        plan.maximum_summary_tokens = plan.maximum_summary_tokens.min(checkpoint_limit);
+        let mut provider =
+            Scripted::new([Ok(cutoff.clone()), Ok(SummaryResponse::text("Complete."))]);
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(saved.summary, "Complete.");
+        assert_eq!((saved.chunks, saved.requests), (1, 2));
+        let calls = provider.requests;
+        assert_eq!(calls[0].0, calls[1].0);
+        assert_eq!(calls[0].1, prior);
+        assert_eq!(calls[1].1, prior);
+        assert!(calls[0].2 < expected);
+        assert_eq!(calls[1].2, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_length_split_frees_reply_room_until_capacity_requires_a_smaller_request() {
+    let prior = "p".repeat(12_000);
+    let history =
+        checkpoint_projection(&prior, vec![Message::text(Role::User, "x".repeat(105_000))]);
+    let policy = CompactionPolicy::for_capacity(131_072, 32_768).unwrap();
+    let plan = manual(&history, policy);
+    let source = transcript(plan.messages_to_summarize());
+    let length = Ok(SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![],
+    });
+    let mut provider = Scripted::new([
+        length.clone(),
+        length.clone(),
+        Err(SummaryFailure::Capacity("smaller request needed".into())),
+        length.clone(),
+        length,
+        Ok(SummaryResponse::text("Caught up.")),
+        Ok(SummaryResponse::text("Finished.")),
+    ]);
+    let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!((saved.chunks, saved.requests), (2, 7));
+    let calls = provider.requests;
+    assert!(calls[1].2 < policy.output_tokens);
+    assert_eq!(calls[2].2, policy.output_tokens);
+    assert_eq!(calls[3].2, policy.summary_initial_output_tokens);
+    assert_eq!(calls[4].2, policy.summary_retry_output_tokens);
+    assert_eq!(calls[5].2, policy.summary_retry_output_tokens);
+    assert_eq!(calls[6].1, "Caught up.");
+    assert_eq!(calls[6].2, policy.output_tokens);
+    assert_eq!(format!("{}{}", calls[5].0, calls[6].0), source);
+}
+
+#[tokio::test]
+async fn a_shorter_rewrite_after_an_oversized_stop_can_still_recover_a_cutoff() {
+    let prior = "p".repeat(12_000);
+    let history = checkpoint_projection(&prior, vec![Message::text(Role::User, "x".repeat(2_000))]);
+    let policy = retry_policy();
+    let plan = manual(&history, policy);
+    let source = transcript(plan.messages_to_summarize());
+    let mut provider = Scripted::new([
+        Ok(SummaryResponse::text("z".repeat(32_768))),
+        Ok(SummaryResponse {
+            finish: SummaryFinish::Length,
+            content: vec![ContentBlock::text("discarded draft")],
+        }),
+        Ok(SummaryResponse::text("Recovered.")),
+        Ok(SummaryResponse::text("Finished.")),
+    ]);
+    let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!((saved.chunks, saved.requests), (2, 4));
+    assert_eq!(saved.summary, "Finished.");
+    let calls = provider.requests;
+    assert_eq!(calls[0].0, calls[1].0);
+    assert!(calls[..3].iter().all(|(_, summary, _)| summary == &prior));
+    assert_eq!(calls[2].2, policy.output_tokens);
+    assert_eq!(calls[3].1, "Recovered.");
+    assert_eq!(format!("{}{}", calls[2].0, calls[3].0), source);
+}
+
+#[tokio::test]
+async fn a_split_length_retry_preserves_a_large_handoff_and_its_output_through_pressure() {
+    let history = projection(vec![Message::text(Role::User, "💡".repeat(1_800))]);
+    let policy = retry_policy();
+    let plan = || manual(&history, policy);
+    let source = transcript(plan().messages_to_summarize());
+    let prior = "p".repeat(18_000);
+    let cutoff = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![ContentBlock::text("discarded draft")],
+    };
+    let mut provider = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([
+            Ok(SummaryResponse::text(&prior)),
+            Ok(cutoff.clone()),
+            Ok(cutoff),
+            pressure(),
+            Ok(SummaryResponse::text("Recovered.")),
+            Ok(SummaryResponse::text("Complete.")),
+        ]),
+    };
+    let token = Cancellation::default();
+    assert_eq!(
+        prepare_checkpoint(plan(), &mut provider, &token)
+            .await
+            .unwrap_err(),
+        CompactionError::Provider(pressure().unwrap_err())
+    );
+    let saved = prepare_checkpoint(plan(), &mut provider, &token)
+        .await
+        .unwrap();
+    assert_eq!(saved.summary, "Complete.");
+    assert_eq!((saved.chunks, saved.requests), (3, 6));
+    assert_eq!(saved.summarized_bytes as usize, source.len());
+    let calls = provider.calls;
+    assert_eq!(calls[1], calls[2]);
+    assert!(calls[3].0.len() < calls[2].0.len());
+    assert_eq!(calls[3], calls[4]);
+    assert!(calls[1..=4].iter().all(|(_, summary)| summary == &prior));
+    assert_eq!(calls[5].1, "Recovered.");
+    assert_eq!(
+        format!("{}{}{}", calls[0].0, calls[4].0, calls[5].0),
+        source
+    );
+    assert_eq!(&provider.outputs[2..=4], &[policy.output_tokens; 3]);
+}
+
+#[tokio::test]
+async fn capacity_recovery_never_repeats_a_refused_expanded_rewrite() {
+    let history = checkpoint_projection(
+        &"p".repeat(18_000),
+        vec![Message::text(Role::User, "Continue.")],
+    );
+    let policy = retry_policy();
+    let cutoff = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![],
+    };
+    let refusal = Err(SummaryFailure::Capacity("reply too large".into()));
+    for (first, second, expected) in [
+        (Ok(cutoff.clone()), refusal.clone(), policy.output_tokens),
+        (
+            refusal,
+            Ok(cutoff.clone()),
+            policy.summary_initial_output_tokens,
+        ),
+    ] {
+        let mut provider = RetrySummary {
+            resume: SummaryRetry::default(),
+            calls: Vec::new(),
+            outputs: Vec::new(),
+            responses: VecDeque::from([first, second, pressure(), Ok(cutoff.clone())]),
+        };
+        let token = Cancellation::default();
+        let plan = || manual(&history, policy);
+        assert_eq!(
+            prepare_checkpoint(plan(), &mut provider, &token)
+                .await
+                .unwrap_err(),
+            CompactionError::Provider(pressure().unwrap_err())
+        );
+        assert_eq!(
+            prepare_checkpoint(plan(), &mut provider, &token)
+                .await
+                .unwrap_err(),
+            CompactionError::TruncatedSummary
+        );
+        assert_eq!(provider.calls.len(), 4);
+        assert!(provider.calls.iter().all(|call| call == &provider.calls[0]));
+        assert_eq!(provider.outputs[1], expected);
+        assert_eq!(
+            &provider.outputs[2..],
+            &[policy.summary_retry_output_tokens; 2]
+        );
+    }
+}
+
+#[tokio::test]
 async fn pressure_retries_the_exact_chunk_after_both_size_and_length_recovery() {
     let history = projection(vec![Message::text(Role::User, "x".repeat(5_000))]);
     let plan = || manual(&history, retry_policy());

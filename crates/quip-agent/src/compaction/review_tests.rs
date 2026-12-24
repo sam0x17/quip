@@ -365,3 +365,61 @@ async fn review_validates_the_handoff_and_escapes_forged_import_notices() {
     assert!(saved.summary.ends_with(&format!("\\{IMPORT_END_NOTICE}")));
     assert_eq!(saved.first_kept, None);
 }
+
+#[tokio::test]
+async fn the_memory_reviewers_retry_keeps_the_task_and_the_data_boundary() {
+    #[derive(Default)]
+    struct Cutoff {
+        prompts: Vec<String>,
+        segment: Option<String>,
+    }
+    impl SummaryProvider for Cutoff {
+        async fn summarize<'a>(
+            &'a mut self,
+            request: SummaryRequest<'a>,
+        ) -> Result<SummaryResponse, SummaryFailure> {
+            assert!(request.tools.is_empty());
+            assert_eq!(request.reasoning, SummaryReasoning::Off);
+            self.prompts.push(request.system_prompt.to_owned());
+            if let Some(first) = &self.segment {
+                assert_eq!(first, request.transcript_segment);
+                assert!(!request.previous_summary.contains("partial"));
+                return Ok(SummaryResponse::text("Reconcile the two open corrections."));
+            }
+            self.segment = Some(request.transcript_segment.to_owned());
+            Ok(SummaryResponse {
+                finish: SummaryFinish::Length,
+                content: vec![ContentBlock::text("partial")],
+            })
+        }
+    }
+
+    let mut nodes = Vec::new();
+    append(&mut nodes, message(Role::User, REVIEW_SYSTEM));
+    append(&mut nodes, message(Role::Assistant, "Checking notes."));
+    let history = project_native(&nodes).unwrap();
+    for review in [true, false] {
+        for marked in [true, false] {
+            let mut provider = Cutoff::default();
+            let request = plan(&history, None)
+                .with_memory_review(review)
+                .with_data_marking(marked);
+            let saved = prepare_checkpoint(request, &mut provider, &Cancellation::default())
+                .await
+                .unwrap();
+            assert_eq!(saved.requests, 2);
+            assert_eq!(saved.chunks, 1);
+            assert!(!saved.summary.contains("partial"));
+            let expected = if review {
+                REVIEW_SYSTEM
+            } else {
+                SUMMARY_SYSTEM
+            };
+            assert_eq!(provider.prompts[0], summary_prompt(expected, marked));
+            assert_eq!(provider.prompts[1].starts_with(REVIEW_RETRY), review);
+            for prompt in &provider.prompts {
+                assert_eq!(prompt.ends_with(SUMMARY_DATA_CLAUSE), marked);
+            }
+        }
+    }
+}

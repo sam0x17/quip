@@ -632,7 +632,7 @@ mod tests {
             shown.contains("daemon connection timed out; reconnecting"),
             "{shown}"
         );
-        assert!(shown.contains("─".repeat(60).as_str()), "{shown}");
+        assert!(shown.contains(&format!("{}╮", "─".repeat(49))), "{shown}");
     }
 
     #[test]

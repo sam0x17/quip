@@ -558,6 +558,7 @@ mod tests {
         let plain = "Auto-compacting (20s)... (escape to cancel)";
         assert!(screen(&mut app).contains(plain));
         preview.revision += 1;
+        let before = app.inline_document(80, 40).len();
         preview.summarized_bytes = Some(192_000);
         app.update(Update::Preview(preview));
         assert!(
@@ -569,6 +570,9 @@ mod tests {
                 .iter()
                 .any(|row| row.to_string().contains(plain))
         );
+        let after = app.inline_document(80, 40);
+        assert_eq!(after.len(), before);
+        assert!(after.iter().any(|row| row.to_string().contains(plain)));
         append(&mut app, NodeId::new(), checkpoint(), Some(23_456));
         app.update(Update::Run(None));
         assert!(screen(&mut app).contains("[compaction] (23s)"));

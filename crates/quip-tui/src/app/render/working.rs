@@ -91,6 +91,10 @@ impl App {
             if both.width() + 8 <= usize::from(width) {
                 return both;
             }
+            let compact = status(&format!("{controls}{separator}{exit} to detach"));
+            if compact.width() + 8 <= usize::from(width) {
+                return compact;
+            }
         }
         let short = status(&controls);
         if elapsed.is_none() || short.width() + 3 <= usize::from(width) {
@@ -134,6 +138,7 @@ impl App {
         dock: &mut Vec<Line<'static>>,
         progress: Option<(&str, String)>,
         width: u16,
+        rule_width: u16,
     ) -> Option<Line<'static>> {
         let monitor = self.monitor();
         let count = self
@@ -197,11 +202,15 @@ impl App {
         // The spinner already starts with a space. Leave two strokes
         // on each side and one space between the message and the rule.
         let used = row.width() + 3;
-        if !self.mcp.is_open() && self.reload.is_none() && used + 2 <= width {
-            let style = self.border_style();
+        // Standalone activity rows can use every column. Only the line
+        // embedded in the editor border shares space with the logo.
+        let beside_logo = usize::from(rule_width) < width;
+        let rule_width = usize::from(rule_width);
+        if !self.mcp.is_open() && self.reload.is_none() && used + 2 <= rule_width {
+            let style = self.input_border(beside_logo);
             row.spans.insert(0, Span::styled("──", style));
             row.spans.push(Span::styled(
-                format!(" {}", "─".repeat(width - used)),
+                format!(" {}", "─".repeat(rule_width - used)),
                 style,
             ));
             return Some(row);
@@ -391,7 +400,7 @@ mod tests {
         assert!(app.refresh_monitor_clock());
         for width in 1..=120 {
             let mut dock = Vec::new();
-            assert!(app.layout_progress(&mut dock, None, width).is_none());
+            assert!(app.layout_progress(&mut dock, None, width, width).is_none());
             assert_eq!(dock.len(), 1);
             assert!(dock[0].width() <= usize::from(width));
             let text = dock[0].to_string();
@@ -414,7 +423,12 @@ mod tests {
         assert!(!app.refresh_monitor_clock());
         let mut dock = Vec::new();
         let rule = app
-            .layout_progress(&mut dock, Some(("accent", app.working_label(100))), 100)
+            .layout_progress(
+                &mut dock,
+                Some(("accent", app.working_label(100))),
+                100,
+                100,
+            )
             .unwrap();
         assert!(rule.to_string().contains("esc to interrupt"));
         let text = dock[0].to_string();
@@ -510,12 +524,15 @@ mod tests {
         assert!(label.contains("esc to interrupt"));
         let width = u16::try_from(label.width() + 3).unwrap();
         let message = || Some(("accent", label.clone()));
-        assert!(app.layout_progress(&mut dock, message(), width).is_none());
+        assert!(
+            app.layout_progress(&mut dock, message(), width, width)
+                .is_none()
+        );
         assert!(dock[0].to_string().ends_with(&label));
         assert_eq!(dock[1].width(), 0);
         dock.clear();
         let rule = app
-            .layout_progress(&mut dock, message(), width + 5)
+            .layout_progress(&mut dock, message(), width + 5, width + 5)
             .unwrap();
         assert_eq!(rule.width(), usize::from(width + 5));
         assert!(rule.to_string().ends_with(" ──"));
@@ -571,14 +588,19 @@ mod tests {
         }));
         let mut dock = Vec::new();
         let rule = app
-            .layout_progress(&mut dock, Some(("accent", app.working_label(160))), 160)
+            .layout_progress(
+                &mut dock,
+                Some(("accent", app.working_label(160))),
+                160,
+                160,
+            )
             .unwrap();
         assert_eq!(rule.width(), 160);
         assert!(dock.is_empty());
         assert!(rule.to_string().contains("Working (0s • esc to interrupt, ctrl+d to close without stopping) · 3 background terminals running · /ps to view · /stop ends all"));
         dock.clear();
         assert!(
-            app.layout_progress(&mut dock, Some(("accent", app.working_label(80))), 80)
+            app.layout_progress(&mut dock, Some(("accent", app.working_label(80))), 80, 80)
                 .is_none()
         );
         assert!(dock[0].to_string().contains("esc to interrupt"));
@@ -586,14 +608,14 @@ mod tests {
         assert!(dock.iter().all(|row| row.width() <= 80));
         dock.clear();
         app.mailbox.as_mut().unwrap().running_jobs = 1;
-        assert!(app.layout_progress(&mut dock, None, 80).is_none());
+        assert!(app.layout_progress(&mut dock, None, 80, 80).is_none());
         assert_eq!(
             dock[0].to_string(),
             " 1 background terminal · /close keeps it running · /ps view · /stop ends all"
         );
         dock.clear();
         app.mailbox = None;
-        assert!(app.layout_progress(&mut dock, None, 80).is_none());
+        assert!(app.layout_progress(&mut dock, None, 80, 80).is_none());
         assert!(dock.is_empty());
     }
 
@@ -611,7 +633,7 @@ mod tests {
         }));
         let row = |app: &App, width| {
             let mut dock = Vec::new();
-            assert!(app.layout_progress(&mut dock, None, width).is_none());
+            assert!(app.layout_progress(&mut dock, None, width, width).is_none());
             assert!(dock[0].width() <= usize::from(width));
             dock[0].to_string()
         };
@@ -701,5 +723,6 @@ mod tests {
         assert_eq!(app.border_style(), ordinary);
         app.editor.set_text("  !example").unwrap();
         assert_eq!(app.border_style(), role("bashMode"));
+        assert_eq!(app.input_border(true), role("bashMode"));
     }
 }

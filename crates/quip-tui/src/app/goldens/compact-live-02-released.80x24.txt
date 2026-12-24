@@ -17,8 +17,8 @@
 
  [+] Read 1 file, ran 1 command
 
-── ⠸ Working (0s • esc to interrupt, ctrl+d to close without stopping) ─────────
-
-────────────────────────────────────────────────────────────────────────────────
+── ⠸ Working (0s • esc to interrupt, ctrl+d to detach) ──────────────╮  ⣠⣴⠶⠶⣦⣄
+                                                                     │  ⣿⣇ ⢤⣬⡻
+─────────────────────────────────────────────────────────────────────╯  ⠉⠻⠿⠿⠿⠿⠄
 /work/fixture/project (main)
 ◖░░░░░░◗ 0.2% (auto) ↑16k ↓512                           local-qwen4 • high • 1M

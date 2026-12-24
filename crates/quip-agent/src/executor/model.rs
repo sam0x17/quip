@@ -251,6 +251,7 @@ impl Executor {
         let maximum = plan.maximum_summary_tokens;
         let plan = plan
             .with_blob_store(&self.blobs)
+            .with_memory_review(self.memory_migration())
             .with_data_marking(summarizer.marks());
         let summary_cancellation = compaction::Cancellation::default();
         let prepared = {

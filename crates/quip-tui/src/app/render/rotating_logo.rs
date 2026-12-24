@@ -1,4 +1,4 @@
-//! The header Q, extruded from its terminal glyphs and turned about its vertical axis.
+//! The header and footer Q, extruded and turned about the vertical axis.
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -16,6 +16,23 @@ const FACE: [[&str; 3]; 5] = [
     ["   ⠉⠉⠉⠉", "⠉⠛⠛⠂", ""],
 ];
 const COMPACT_FACE: [[&str; 3]; 2] = [[" ▟▀▀▙", "", ""], [" ▜▄▄", "▚▖", ""]];
+
+// At three rows, several cells straddle the violet ring and the blue tail.
+// Keep both colors at dot resolution until the rotated view is encoded.
+const FOOTER_FACE: [[u8; 18]; 12] = [
+    *b"..................",
+    *b".....VVVVVV.......",
+    *b"...VVVVVVVVVV.....",
+    *b"..VVVV....VVVV....",
+    *b"..VVV......VVV....",
+    *b"..VVV.......VV....",
+    *b"..VVV...BBBB.V....",
+    *b"..VVVV...BBBB.....",
+    *b"..VVVVVVVVVBBB....",
+    *b"....VVVVVVVBBB....",
+    *b".....VVVVVVBBBB...",
+    *b"..................",
+];
 
 #[derive(Clone, Copy)]
 enum Cells {
@@ -63,11 +80,21 @@ enum Ink {
 
 type Frame<const R: usize> = [Vec<(Ink, String)>; R];
 
-// The axes bisect the visible dots, which occupy x=2..21 and x=2..11.
+// The axes bisect the visible dots of each front view.
 static FRAMES: LazyLock<[Frame<5>; FRAME_COUNT]> =
     LazyLock::new(|| prepare::<26, 20, 5>(FACE, Cells::Braille, 11.5, 2.5));
 static COMPACT_FRAMES: LazyLock<[Frame<2>; FRAME_COUNT]> =
     LazyLock::new(|| prepare::<14, 4, 2>(COMPACT_FACE, Cells::Quadrants, 6.5, 1.5));
+static FOOTER_FRAMES: LazyLock<[Frame<3>; FRAME_COUNT]> = LazyLock::new(|| {
+    let face = FOOTER_FACE.map(|row| {
+        row.map(|dot| match dot {
+            b'V' => Ink::Violet,
+            b'B' => Ink::Blue,
+            _ => Ink::Empty,
+        })
+    });
+    rotate(&face, Cells::Braille, 8.5, 1.7)
+});
 
 fn prepare<const W: usize, const H: usize, const R: usize>(
     front: [[&str; 3]; R],
@@ -93,9 +120,18 @@ fn prepare<const W: usize, const H: usize, const R: usize>(
             }
         }
     }
+    rotate(&face, cells, axis, half_depth)
+}
+
+fn rotate<const W: usize, const H: usize, const R: usize>(
+    face: &[[Ink; W]; H],
+    cells: Cells,
+    axis: f32,
+    half_depth: f32,
+) -> [Frame<R>; FRAME_COUNT] {
     array::from_fn(|step| {
         let angle = TAU * step as f32 / FRAME_COUNT as f32;
-        let image = project(&face, angle, axis, half_depth);
+        let image = project(face, angle, axis, half_depth);
         array::from_fn(|row| {
             let mut runs: Vec<(Ink, String)> = Vec::new();
             for column in 0..W / 2 {
@@ -237,6 +273,10 @@ pub(super) fn render_compact_frame(step: usize, violet: Style, blue: Style) -> [
     styled(&COMPACT_FRAMES[step % FRAME_COUNT], violet, blue)
 }
 
+pub(super) fn render_footer_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 3] {
+    styled(&FOOTER_FRAMES[step % FRAME_COUNT], violet, blue)
+}
+
 fn styled<const R: usize>(
     frame: &'static Frame<R>,
     violet: Style,
@@ -265,7 +305,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_violet_shoulder_stays_violet_throughout_both_rotations() {
+    fn the_violet_shoulder_stays_violet_at_every_size() {
         fn check<const R: usize>(frames: &[Frame<R>; FRAME_COUNT], cells: Cells) {
             let masks = cells.masks();
             for (step, frame) in frames.iter().enumerate() {
@@ -289,5 +329,27 @@ mod tests {
         }
         check(&FRAMES, Cells::Braille);
         check(&COMPACT_FRAMES, Cells::Quadrants);
+        check(&FOOTER_FRAMES, Cells::Braille);
+    }
+
+    #[test]
+    fn footer_turns_inside_the_same_nine_columns() {
+        let frame = |step| {
+            render_footer_frame(
+                step,
+                Style::new().fg(Color::Magenta),
+                Style::new().fg(Color::Blue),
+            )
+        };
+        for step in 0..FRAME_COUNT {
+            assert!(frame(step).iter().all(|row| row.width() == 9));
+        }
+        assert_eq!(frame(FRAME_COUNT), frame(0));
+        let text = |step| frame(step).map(|line| line.to_string());
+        assert_eq!(text(0), [" ⣠⣴⠶⠶⣦⣄  ", " ⣿⣇ ⢤⣬⡻  ", " ⠉⠻⠿⠿⠿⠿⠄ "]);
+        assert_eq!(
+            text(FRAME_COUNT / 4),
+            ["   ⢰⣶    ", "   ⢸⣿    ", "   ⠸⠿    "]
+        );
     }
 }

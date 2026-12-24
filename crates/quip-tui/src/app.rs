@@ -355,9 +355,8 @@ async fn run_client(
     'ui: loop {
         preview_update.sync(&app, &actions);
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
-        if app.logo_visible && app.logo_frame != frame {
+        if app.advance_logos(frame) {
             frames.receive(Cause::Logo, dirty);
-            app.logo_frame = frame;
             dirty = true;
         }
         if app.screen != Screen::Picker {
@@ -377,7 +376,7 @@ async fn run_client(
                 terminal.set_title(title)?;
                 title_at = next;
             }
-            _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
+            _ = tokio::time::sleep(next_logo_frame), if app.animating_logo() => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
                 frames.receive(Cause::Tick, dirty);
                 dirty |= app.poll_pointer(Instant::now());
@@ -1031,6 +1030,7 @@ struct App {
     /// scrollback, where a change would take a reprint.
     live_drawn: HashMap<String, (usize, Duration)>,
     logo_frame: usize,
+    editor_logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
     /// until it attaches, even when the chat will be fullscreen.
@@ -1223,6 +1223,7 @@ impl Default for App {
             thinking_drawn: None,
             live_drawn: HashMap::new(),
             logo_frame: 0,
+            editor_logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
             terminal_unfocused: false,
@@ -7034,11 +7035,11 @@ mod tests {
             assert_eq!(at(&version).fg, Some(color("dim")), "{setting}");
             let border = rows
                 .iter()
-                .rposition(|row| row.chars().all(|ch| ch == '─'))
+                .rposition(|row| row.starts_with("──") && row.contains('╯'))
                 .unwrap();
             assert_eq!(
                 terminal.backend().buffer()[(0, border as u16)].style().fg,
-                Some(color("thinkingOff")),
+                crate::palette::logo()[0].fg,
                 "{setting}"
             );
             let themed = cells(&terminal);

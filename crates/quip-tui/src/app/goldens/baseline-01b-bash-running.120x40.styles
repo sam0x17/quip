@@ -84,12 +84,20 @@ cursor hidden
 32 3..65 bg=#2b2b2b bold
 32 65..120 bg=#2b2b2b
 33 0..120 bg=#2b2b2b
-35 0..2 fg=#d51dd4
+35 0..2 fg=#a178ff
 35 3..4 fg=#e45be2
 35 5..70 fg=#9d9d9d
-35 70..120 fg=#d51dd4
+35 70..110 fg=#a178ff
+35 112..118 fg=#a178ff bold
 36 0..1 reversed
-37 0..120 fg=#d51dd4
+36 109..110 fg=#a178ff
+36 112..114 fg=#a178ff bold
+36 115..116 fg=#49a7ff bold
+36 116..118 fg=#a178ff bold
+37 0..112 fg=#a178ff
+37 112..117 fg=#a178ff bold
+37 117..119 fg=#49a7ff bold
+37 119..120 fg=#a178ff
 38 0..120 fg=#7f7f7f
 39 0..8 fg=#e45be2
 39 8..120 fg=#7f7f7f

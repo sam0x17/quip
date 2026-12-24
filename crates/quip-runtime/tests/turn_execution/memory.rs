@@ -753,16 +753,72 @@ async fn exercise_migration() {
 
 #[tokio::test]
 async fn reviewer_resumes_after_actual_compaction_even_when_the_summary_forgets_the_cursor() {
-    Box::pin(review_across_compaction()).await;
+    Box::pin(review_across_compaction(Review::Incomplete)).await;
 }
 
-async fn review_across_compaction() {
+#[tokio::test]
+async fn reviewer_recovers_a_cutoff_and_installs_only_its_final_approved_handoff() {
+    Box::pin(review_across_compaction(Review::Recover)).await;
+}
+
+#[tokio::test]
+async fn repeated_reviewer_cutoffs_keep_saved_notes_and_reoffer_the_unchanged_parent() {
+    Box::pin(review_across_compaction(Review::Exhaust)).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    Incomplete,
+    Recover,
+    Exhaust,
+}
+
+const REVIEW_NOTE: &str = "- Historical reader is cedar-stream.";
+const PARTIAL: &str = "Discard this unfinished continuation.";
+const CONTINUATION: &str = "Read the remaining history.";
+const HANDOFF: &str =
+    "Use cedar-stream for historical queries and willow-stream for live requests.";
+
+// Handle any internal compaction calls before the next step of the review.
+// The child summary deliberately omits all progress and cursor information.
+async fn reviewer_step(
+    listener: &TcpListener,
+    case: Review,
+    summaries: &mut usize,
+) -> (TcpStream, Value) {
+    loop {
+        let (mut stream, body) = Box::pin(wire(listener)).await;
+        assert!(!body["messages"].to_string().contains(PARTIAL));
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let normal = system.starts_with("Maintain a short continuation for the memory reviewer.");
+        let concise = system.starts_with("Shorten the memory reviewer’s continuation.");
+        if !normal && !concise {
+            assert!(!system.starts_with(quip_agent::compaction::SUMMARY_SYSTEM));
+            return (stream, body);
+        }
+        *summaries += 1;
+        assert!(*summaries < 24, "reviewer failed to make progress");
+        assert!(body["tools"].is_null() || body["tools"] == json!([]));
+        if *summaries == 1 {
+            assert!(normal);
+        } else if *summaries == 2 && case != Review::Incomplete {
+            assert!(concise);
+        }
+        if case == Review::Exhaust || (case == Review::Recover && *summaries == 1) {
+            let partial = delta(json!({"content":PARTIAL}), json!("length")) + "data: [DONE]\n\n";
+            reply(&mut stream, &partial).await;
+        } else {
+            agents::say(&mut stream, CONTINUATION).await;
+        }
+    }
+}
+
+async fn review_across_compaction(case: Review) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
-    // Fill more than the 65,536 token reviewer window. The child alone
-    // compacts. Its summarizer deliberately omits all progress information.
+    // Fill more than the 65,536 token reviewer window.
     for index in 0..80 {
         let text = format!("Entry {index}. {}", "history ".repeat(115));
         command(
@@ -788,13 +844,15 @@ async fn review_across_compaction() {
             .await,
         );
     }
+    let before = Box::pin(history(&mut client, parent.active_branch)).await;
+    assert_eq!(before.len(), 84);
     let ServerResult::MemoryMigrationDecided {
         agent_id: Some(child),
     } = ask(
         &mut client,
         ClientAction::DecideMemoryMigration {
             session_id: parent.id,
-            prompt,
+            prompt: prompt.clone(),
             run: true,
         },
     )
@@ -805,70 +863,109 @@ async fn review_across_compaction() {
     let (mut stream, _) = Box::pin(wire(&listener)).await;
     let reviewer = Box::pin(agents::active_run(&mut client, child)).await;
     let mut summaries = 0;
-    for page in 0..9 {
-        reply(
-            &mut stream,
-            &tool(&format!("page-{page}"), "read_history", json!({"limit":10})),
-        )
-        .await;
-        loop {
-            let (next, body) = Box::pin(wire(&listener)).await;
+    let mut pages = 0;
+    let responses = async {
+        for page in 0..9 {
+            reply(
+                &mut stream,
+                &tool(&format!("page-{page}"), "read_history", json!({"limit":10})),
+            )
+            .await;
+            pages += 1;
+            let (next, body) = Box::pin(reviewer_step(&listener, case, &mut summaries)).await;
             stream = next;
-            if body["messages"][0]["content"]
-                .as_str()
-                .is_some_and(|text| text.starts_with(quip_agent::compaction::SUMMARY_SYSTEM))
-            {
-                summaries += 1;
-                assert!(summaries < 24, "reviewer failed to make progress");
-                agents::say(&mut stream, "Read the remaining history.").await;
-                continue;
-            }
-            // The latest result itself may have been folded into a
-            // checkpoint. The next live hint is based on journal receipts.
+            // The latest page may already be in a checkpoint. Only
+            // successful journal receipts should advance the live hint.
             let expected = format!(
-                "Parent history fetched in {} pages ({} messages)",
-                page + 1,
-                ((page + 1) * 10).min(84)
+                "Parent history fetched in {pages} pages ({} messages)",
+                (pages * 10).min(before.len())
             );
             assert!(suffix(&body).contains(&expected), "missing {expected}");
-            break;
-        }
-    }
-    assert!(summaries > 0);
-    agents::say(&mut stream, "Stopped before submitting my handoff.").await;
-    agents::child_at(&mut client, child, AgentState::Complete).await;
-    // A result sentence cannot stand in for an approved checkpoint tool.
-    let resources = bounded(async {
-        loop {
-            if let ServerResult::SessionResources(resources) = ask(
-                &mut client,
-                ClientAction::GetSessionResources {
-                    session_id: parent.id,
-                },
-            )
-            .await
-                && resources.memory_migration.is_some()
-            {
-                break resources;
+            if page == 0 {
+                reply(
+                    &mut stream,
+                    &tool(
+                        "save-note",
+                        "write",
+                        json!({"path":working_path(&body),"content":REVIEW_NOTE}),
+                    ),
+                )
+                .await;
+                let (next, after) = Box::pin(reviewer_step(&listener, case, &mut summaries)).await;
+                stream = next;
+                assert!(suffix(&after).contains(REVIEW_NOTE));
             }
-            sleep(Duration::from_millis(5)).await;
         }
-    })
-    .await;
+        if case == Review::Recover {
+            reply(
+                &mut stream,
+                &tool(
+                    "handoff",
+                    "finish_memory_review",
+                    json!({"summary":HANDOFF}),
+                ),
+            )
+            .await;
+            let (next, accepted) = Box::pin(reviewer_step(&listener, case, &mut summaries)).await;
+            stream = next;
+            assert!(suffix(&accepted).contains("Handoff received."));
+            agents::say(&mut stream, "Submitted the review.").await;
+        } else {
+            agents::say(&mut stream, "Stopped before submitting my handoff.").await;
+        }
+    };
+    if case == Review::Exhaust {
+        // The failed child makes no further request. Observe its actual
+        // terminal state instead of inferring failure from a quiet socket.
+        let failed = tokio::select! {
+            _ = Box::pin(responses) => panic!("review continued after repeated cutoffs"),
+            failed = Box::pin(agents::child_at(&mut client, child, AgentState::Failed)) => failed,
+        };
+        assert_eq!(
+            failed.reason.as_deref(),
+            Some(quip_agent::compaction::SUMMARY_LENGTH_LIMIT)
+        );
+    } else {
+        Box::pin(responses).await;
+        agents::child_at(&mut client, child, AgentState::Complete).await;
+        assert_eq!(pages, 9);
+    }
+    let minimum = if case == Review::Incomplete { 1 } else { 2 };
     assert!(
-        resources
-            .memory_migration
-            .unwrap()
-            .contains("finish_memory_review")
+        summaries >= minimum,
+        "expected at least {minimum} summary requests"
     );
-    let saved = history(&mut client, parent.active_branch).await;
-    assert_eq!(saved.len(), 84, "{:?}", saved.last().unwrap().payload);
-    // The reviewer may no longer see every page in its context. Check the
-    // actual IDs in the saved responses, in delivery order across compactions.
+    let notes = fixture
+        .paths
+        .state
+        .join("memory")
+        .join(parent.id.to_string())
+        .join("MEMORY.md");
+    assert_eq!(fs::read_to_string(notes).unwrap().trim_end(), REVIEW_NOTE);
+
+    // Compare the actual page results in delivery order, even if compaction
+    // removed earlier pages from the active context. On failure expect just
+    // the prefix fetched before the failed compaction.
+    let calls = invocations(&mut client, reviewer.id).await;
     let mut reviewed = Vec::new();
-    for node in Box::pin(history(&mut client, reviewer.branch_id)).await {
+    let child_history = Box::pin(history(&mut client, reviewer.branch_id)).await;
+    assert!(
+        !serde_json::to_string(&child_history)
+            .unwrap()
+            .contains(PARTIAL)
+    );
+    assert_eq!(
+        child_history
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
+        case != Review::Exhaust
+    );
+    for node in child_history {
         if let NodePayload::Message(message) = node.payload
             && message.role == Role::Tool
+            && calls
+                .iter()
+                .any(|call| call.name == "read_history" && call.result_node_id == Some(node.id))
         {
             let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
                 panic!("expected a history page");
@@ -881,14 +978,83 @@ async fn review_across_compaction() {
     }
     assert_eq!(
         reviewed,
-        saved.iter().map(|node| json!(node.id)).collect::<Vec<_>>()
-    );
-    assert!(
-        !saved
+        before
             .iter()
-            .any(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .take(pages * 10)
+            .map(|node| json!(node.id))
+            .collect::<Vec<_>>()
+    );
+    Box::pin(check_review_parent(
+        &mut client,
+        &parent,
+        &before,
+        prompt,
+        case,
+    ))
+    .await;
+    assert!(
+        timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err()
     );
     daemon.stop().await;
+}
+
+async fn check_review_parent(
+    client: &mut Client,
+    parent: &Session,
+    before: &[ConversationNode],
+    prompt: String,
+    case: Review,
+) {
+    let session_id = parent.id;
+    if case == Review::Recover {
+        let after = bounded(async {
+            loop {
+                let nodes = history(client, parent.active_branch).await;
+                if nodes.len() > before.len() {
+                    break nodes;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(&after[..before.len()], before);
+        assert_eq!(after.len(), before.len() + 1);
+        let NodePayload::Compaction {
+            summary,
+            source_revision,
+            ..
+        } = &after[before.len()].payload
+        else {
+            panic!("expected only the approved checkpoint");
+        };
+        assert_eq!(*source_revision, before.len() as u64);
+        assert!(summary.contains(HANDOFF));
+        assert!(!summary.contains(CONTINUATION) && !summary.contains(PARTIAL));
+        no_offer(client, session_id).await;
+    } else {
+        // An incomplete report or an exhausted summary cannot replace the
+        // parent context. Both should allow another explicit review.
+        let offered = bounded(async {
+            loop {
+                if let ServerResult::SessionResources(resources) =
+                    ask(client, ClientAction::GetSessionResources { session_id }).await
+                    && let Some(prompt) = resources.memory_migration
+                {
+                    break prompt;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(offered, prompt);
+        assert_eq!(history(client, parent.active_branch).await, before);
+    }
+    assert!(matches!(
+        ask(client, ClientAction::GetActiveRun { session_id }).await,
+        ServerResult::ActiveRun(None)
+    ));
 }
 
 #[tokio::test]

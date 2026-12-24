@@ -190,8 +190,13 @@ fn double_and_triple_clicks_and_drags_select_in_the_editor_and_copy_on_release()
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
     app.key(key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
     assert_eq!(app.editor.text(), "alpha mma");
+    // The right edge and logo are outside the editable area.
+    for col in 49..60 {
+        click(&mut app, &tx, (col, beta.1));
+        assert_eq!(after_cursor(&app), "mma");
+    }
     for _ in 0..3 {
-        click(&mut app, &tx, (50, beta.1));
+        click(&mut app, &tx, (48, beta.1));
     }
     assert_eq!(app.editor.selected_text(), None);
     assert_eq!(after_cursor(&app), "");
@@ -281,7 +286,10 @@ fn a_click_closes_the_completion_menu_so_enter_completes_nothing() {
     // The editor's row, above the menu's commands.
     let row = screen(&terminal)
         .iter()
-        .position(|row| row.trim_end() == "/mod")
+        .position(|row| {
+            row.split_once('│')
+                .is_some_and(|(draft, _)| draft.trim_end() == "/mod")
+        })
         .unwrap() as u16;
     click(&mut app, &tx, (1, row));
     assert!(!app.input.menu.open());

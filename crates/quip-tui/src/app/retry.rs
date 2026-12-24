@@ -355,7 +355,9 @@ mod tests {
         progress(app).map(|line| {
             assert_eq!(line.width(), 100);
             let text = line.to_string();
-            text.strip_prefix("──")
+            let (rule, mark) = text.split_once("╮ ").unwrap();
+            assert_eq!(mark.chars().count(), 9);
+            rule.strip_prefix("──")
                 .unwrap()
                 .trim_end_matches('─')
                 .strip_suffix(' ')
@@ -450,6 +452,7 @@ mod tests {
         let spans: Vec<_> = row
             .spans
             .iter()
+            .take_while(|span| span.content != "╮")
             .filter(|span| !span.content.trim().is_empty())
             .collect();
         assert_eq!(spans.len(), 4, "{row:?}");

@@ -465,9 +465,18 @@ cursor hidden
 189 1..12 fg=#969696 italic
 191 47..55 bold
 193 1..24 fg=#7f7f7f
-195 0..120 fg=#d51dd4
+195 0..112 fg=#a178ff
+195 112..118 fg=#a178ff bold
+195 118..120 fg=#a178ff
 196 0..1 reversed
-197 0..120 fg=#d51dd4
+196 109..110 fg=#a178ff
+196 112..114 fg=#a178ff bold
+196 115..116 fg=#49a7ff bold
+196 116..118 fg=#a178ff bold
+197 0..112 fg=#a178ff
+197 112..117 fg=#a178ff bold
+197 117..119 fg=#49a7ff bold
+197 119..120 fg=#a178ff
 198 0..120 fg=#7f7f7f
 199 0..8 fg=#e45be2
 199 8..120 fg=#7f7f7f

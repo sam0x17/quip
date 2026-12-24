@@ -108,6 +108,9 @@ pub(super) struct TranscriptView {
     /// The editor's text rows in the dock the surface built, before the frame placed them:
     /// the first dock row and how many follow.
     composer_dock: Option<(u16, u16)>,
+    /// First row of the three-row Q. In regular mode this becomes an
+    /// absolute row once we know the final document height.
+    editor_logo: Option<usize>,
     /// The frame drew the editor taking keys: no dialog, picker or focus replaced it.
     pub editor_keys: bool,
     /// First row of a complete privacy panel in the composed document.
@@ -154,10 +157,37 @@ impl Clock {
 }
 
 impl App {
+    pub(super) fn animating_logo(&self) -> bool {
+        // An established chat must stop writing to the terminal at rest.
+        // While the header is on screen it already owns a frame timer.
+        self.logo_visible
+            || (self.view.editor_logo.is_some()
+                && (self.is_working()
+                    || self.running_shell().is_some()
+                    || self.compaction.is_some()
+                    || self.branch_summary_working()))
+    }
+
+    /// Both marks use one clock. The header can stop independently when
+    /// it reaches scrollback, even as the editor continues to animate.
+    pub(super) fn advance_logos(&mut self, frame: usize) -> bool {
+        let header = self.logo_visible && self.logo_frame != frame;
+        let editor_frame = if self.animating_logo() { frame } else { 0 };
+        let editor = self.view.editor_logo.is_some() && self.editor_logo_frame != editor_frame;
+        if header {
+            self.logo_frame = frame;
+        }
+        if editor {
+            self.editor_logo_frame = editor_frame;
+        }
+        header || editor
+    }
+
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.note_size(area.width, area.height);
         self.logo_visible = false;
+        self.view.editor_logo = None;
         if area.width == 0 || area.height == 0 {
             self.history_cells = Default::default();
             return;
@@ -167,6 +197,7 @@ impl App {
         }
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
+        self.view.editor_logo = self.view.editor_logo.filter(|&row| row >= from);
         let dock_height = (surface.dock.len() - from) as u16;
         let standalone_picker = self.dock_only();
         let document_height = if standalone_picker {
@@ -358,7 +389,7 @@ impl App {
         }
         let x = area.x + composer.text_x.min(area.width.saturating_sub(1));
         composer.text_x = x;
-        composer.area = Rect::new(area.x, dock_y + row - from, area.width, rows);
+        composer.area = Rect::new(area.x, dock_y + row - from, composer.area.width, rows);
         for (line, cells) in &composer.selected {
             let y = composer.area.y + line;
             for column in cells.clone() {
@@ -477,6 +508,7 @@ impl App {
         self.view.model_tab = None;
         self.view.composer = None;
         self.view.composer_dock = None;
+        self.view.editor_logo = None;
         self.agent_panel.clear_hits();
         self.view.editor_keys = false;
         self.view.focus = None;
@@ -738,7 +770,17 @@ impl App {
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));
-        let columns = self.editor_columns(width);
+        // Keep at least 40 editor cells, including the cursor column.
+        // A narrow terminal keeps the original full-width editor.
+        let editor_width = if width >= 40 + EDITOR_LOGO_COLUMNS
+            && height >= 5 + u16::from(!self.fullscreen)
+            && self.input.queue_picker.is_none()
+        {
+            width - EDITOR_LOGO_COLUMNS
+        } else {
+            width
+        };
+        let columns = self.editor_columns(editor_width);
         let mut view = columns.view(&self.editor, max_visible_lines);
         let lines_count = view.lines.len() as u16;
         let working = self.is_working();
@@ -767,7 +809,7 @@ impl App {
                             let detail = format!(" {size} summarized");
                             // Keep room for the spinner, editor rule and cancel key.
                             let used = label.width() + detail.width() + hint.width() + 8;
-                            if used <= usize::from(width) {
+                            if used <= usize::from(editor_width) {
                                 label.push_str(&detail);
                             }
                         }
@@ -787,13 +829,13 @@ impl App {
                             preview.settings_keys.as_deref().unwrap_or_default()
                         ),
                     ),
-                    _ => match self.wait_progress(width) {
+                    _ => match self.wait_progress(editor_width) {
                         Some(message) => ("accent", message),
-                        None => ("accent", self.working_label(width)),
+                        None => ("accent", self.working_label(editor_width)),
                     },
                 })
             });
-        let upper_rule = self.layout_progress(&mut dock, progress, width);
+        let upper_rule = self.layout_progress(&mut dock, progress, width, editor_width);
         // The reference agent's `/mcp` manager and selector replace the editor
         // and keep the loader above.
         if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
@@ -876,14 +918,27 @@ impl App {
                 role("warning"),
             ));
         }
-        dock.push(upper_rule.unwrap_or_else(|| rule(width, self.border_style())));
+        let border = self.input_border(editor_width < width);
+        dock.push(upper_rule.unwrap_or_else(|| rule(editor_width, border)));
         let editor_row = dock.len() as u16;
         dock.extend(
             std::mem::take(&mut view.lines)
                 .into_iter()
                 .map(|line| columns.indent(Line::raw(line))),
         );
-        dock.push(rule(width, self.border_style()));
+        dock.push(rule(editor_width, border));
+        if editor_width < width {
+            // Anchor the Q at the bottom of a multiline draft. The rule,
+            // prompt and cursor never move as its apparent width changes.
+            let first = usize::from(editor_row) - 1;
+            self.view.editor_logo = Some(dock.len() - 3);
+            close_editor(
+                &mut dock[first..],
+                editor_width,
+                border,
+                self.editor_logo_frame,
+            );
+        }
         dock.extend(
             self.completion_rows(columns.content, role("accent"), role("muted"))
                 .into_iter()
@@ -898,7 +953,7 @@ impl App {
         if self.focus.is_none() {
             self.view.editor_keys = true;
             self.view.composer = Some(super::selection::ComposerArea {
-                area: Rect::new(0, 0, width, 0),
+                area: Rect::new(0, 0, editor_width, 0),
                 text_x: columns.padding,
                 size: (columns.layout, max_visible_lines, columns.cursor_column()),
                 selected: view.selected,
@@ -1178,6 +1233,11 @@ impl App {
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.view.shown = first_visible.min(surface.document.len())..surface.document.len();
+        self.view.editor_logo = self
+            .view
+            .editor_logo
+            .map(|row| row + surface.document.len())
+            .filter(|&row| row >= first_visible);
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
         // A logo that stops turning goes back to its front face while its
         // rows can still be rewritten. Otherwise a turned frame would freeze
@@ -1266,6 +1326,7 @@ impl App {
         let end = self.view.shown.end;
         self.view.shown = first_visible.clamp(self.view.shown.start, end)..end;
         self.logo_visible &= self.logo_in_view(width, first_visible);
+        self.view.editor_logo = self.view.editor_logo.filter(|&row| row >= first_visible);
     }
 
     /// Whether the last regular-mode draw left the document's first row,
@@ -1310,6 +1371,9 @@ impl App {
         }
         if self.session.is_none() {
             return Vec::new();
+        }
+        if self.fullscreen || self.view.editor_logo.is_some() {
+            self.editor_logo_frame = 0;
         }
         self.input.disarm_close();
         self.lay_out_images_for_exit();
@@ -1713,6 +1777,18 @@ impl App {
                 width,
             ),
         ]
+    }
+
+    fn input_border(&self, beside_logo: bool) -> Style {
+        if beside_logo && !self.shell_draft() {
+            // Match the ring without applying the mark's bold face to the rule.
+            Style {
+                fg: logo()[0].fg,
+                ..Style::default()
+            }
+        } else {
+            self.border_style()
+        }
     }
 
     fn border_style(&self) -> Style {
@@ -2384,6 +2460,35 @@ pub(super) fn visible_status(status: &str) -> bool {
 pub(super) fn spinner_at(elapsed: Duration, frame_ms: u128) -> char {
     const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     FRAMES[(elapsed.as_millis() / frame_ms) as usize % FRAMES.len()]
+}
+
+// One closing border, one blank column, and the nine-column dotted Q.
+const EDITOR_LOGO_COLUMNS: u16 = 11;
+
+fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: usize) {
+    let last = lines.len() - 1;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let spaces = usize::from(width).saturating_sub(line.width());
+        if spaces != 0 {
+            line.spans.push(Span::raw(" ".repeat(spaces)));
+        }
+        let edge = if i == 0 {
+            "╮"
+        } else if i == last {
+            "╯"
+        } else {
+            "│"
+        };
+        line.spans.push(Span::styled(edge, border));
+    }
+    let [violet, blue] = logo();
+    for (row, mark) in lines[last - 2..]
+        .iter_mut()
+        .zip(rotating_logo::render_footer_frame(frame, violet, blue))
+    {
+        row.spans.push(Span::raw(" "));
+        row.spans.extend(mark.spans);
+    }
 }
 
 fn rule(width: u16, style: Style) -> Line<'static> {
@@ -3453,5 +3558,122 @@ mod editor_padding_tests {
         assert_eq!(rows[2], "x".repeat(39));
         assert!(rows[3].starts_with('─'));
         assert_eq!(surface.cursor, Some((39, 2)));
+    }
+}
+
+#[cfg(test)]
+mod editor_logo_tests {
+    use super::*;
+    use crate::app::tests::{attached, running};
+    use crate::network::Update;
+
+    #[test]
+    fn three_rows_stay_flush_with_the_editor_above_a_full_width_footer() {
+        let mut app = attached();
+        app.status.clear();
+        app.editor.set_text("show the index").unwrap();
+        for width in [51, 60, 80, 120, 180] {
+            let original = app.footer_with_jobs(width, true);
+            let first = app.surface(width, 24);
+            assert!(
+                !first.dock[4]
+                    .to_string()
+                    .contains(concat!("Quip ", env!("CARGO_PKG_VERSION")))
+            );
+            assert_eq!(first.dock.len(), 6);
+            assert_eq!(first.dock[4..], original);
+            assert_eq!(first.cursor, Some((14, 2)));
+            assert_eq!(first.dock[1].style.fg, logo()[0].fg);
+            assert_eq!(first.dock[2].style, Style::default());
+            assert_eq!(first.dock[2].spans[0].style, Style::default());
+            let side = first.dock[2]
+                .spans
+                .iter()
+                .find(|span| span.content == "│")
+                .unwrap();
+            assert_eq!(side.style.fg, logo()[0].fg);
+            assert!(side.style.add_modifier.is_empty());
+            let edge = usize::from(width - EDITOR_LOGO_COLUMNS);
+            for frame in 0..LOGO_FRAMES {
+                app.editor_logo_frame = frame;
+                let current = app.surface(width, 24);
+                assert_eq!(current.cursor, first.cursor);
+                assert_eq!(current.dock[4..], original);
+                for (line, corner) in current.dock[1..4].iter().zip(['╮', '│', '╯']) {
+                    let text = line.to_string();
+                    assert_eq!(line.width(), usize::from(width));
+                    assert_eq!(text.chars().nth(edge), Some(corner));
+                    assert_eq!(text.chars().nth(edge + 1), Some(' '));
+                }
+            }
+        }
+        for (width, height) in [(50, 24), (28, 12), (80, 4)] {
+            let surface = app.surface(width, height);
+            assert_eq!(surface.dock[1].to_string(), "─".repeat(usize::from(width)));
+            assert!(app.view.editor_logo.is_none());
+        }
+    }
+
+    #[test]
+    fn a_wide_padded_draft_wraps_before_the_edge_and_the_mark_stays_at_the_bottom() {
+        let mut app = attached();
+        app.preferences.ui.editor_padding_x = 2;
+        let draft = format!("{}\nsecond\nthird", "漢".repeat(34));
+        app.editor.set_text(&draft).unwrap();
+        let surface = app.surface(80, 24);
+        let start = app.view.editor_logo.unwrap();
+        let lines = &surface.dock[1..=start + 2];
+        assert_eq!(lines.len(), 6);
+        for line in lines {
+            let text = line.to_string();
+            let edge = text.find(['│', '╮', '╯']).unwrap();
+            assert_eq!(text[..edge].width(), 69);
+        }
+        assert_eq!(surface.cursor, Some((7, 5)));
+        assert_eq!(app.editor.text(), draft);
+    }
+
+    #[test]
+    fn working_in_eighty_columns_keeps_both_shortcuts_on_the_input_border() {
+        let mut app = attached();
+        app.update(Update::Run(Some(running(&app))));
+        let surface = app.surface(80, 24);
+        let rule = surface.dock[1].to_string();
+        assert!(rule.starts_with("── "), "{rule}");
+        assert!(
+            rule.contains("esc to interrupt, ctrl+d to detach"),
+            "{rule}"
+        );
+        assert_eq!(rule.chars().nth(69), Some('╮'));
+        assert_eq!(surface.dock.len(), 6);
+    }
+
+    #[test]
+    fn regular_editor_animates_only_while_visible_and_rests_without_an_idle_timer() {
+        let mut app = attached();
+        app.fullscreen = false;
+        app.update(Update::Run(Some(running(&app))));
+        let at_rest = app.inline_document(80, 8);
+        let top = app.view.editor_logo.unwrap();
+        assert!(!app.logo_visible);
+        assert!(app.animating_logo());
+        assert!(app.advance_logos(LOGO_FRAMES / 4));
+        assert_eq!(app.logo_frame, 0);
+        let rotated = app.inline_document(80, 8);
+        assert_eq!(at_rest[..top], rotated[..top]);
+        assert_ne!(at_rest[top..top + 3], rotated[top..top + 3]);
+        assert_eq!(at_rest[top + 3..], rotated[top + 3..]);
+        app.inline_drawn(80, top + 1);
+        assert!(!app.animating_logo());
+        assert!(!app.advance_logos(LOGO_FRAMES / 2));
+        app.inline_document(80, 8);
+        app.update(Update::Run(None));
+        app.inline_document(80, 8);
+        assert!(!app.is_working());
+        assert!(!app.logo_visible);
+        assert!(!app.animating_logo());
+        assert!(app.advance_logos(LOGO_FRAMES / 2));
+        assert_eq!(app.editor_logo_frame, 0);
+        assert!(!app.advance_logos(LOGO_FRAMES - 1));
     }
 }

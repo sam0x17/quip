@@ -695,10 +695,12 @@ async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
             screen.contains("(llama.cpp) Qwen4 35B A3B Uncensored (8-bit) • xhigh • 256K"),
             "{screen}"
         );
-        assert!(
-            screen.contains("ctrl+d to close without stopping"),
-            "{screen}"
-        );
+        let shortcut = if width == 80 {
+            "ctrl+d to detach"
+        } else {
+            "ctrl+d to close without stopping"
+        };
+        assert!(screen.contains(shortcut), "{screen}");
         assert!(session.saved.lock().unwrap().is_empty());
         assert!(session.probed.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_err());

@@ -68,9 +68,16 @@ async fn tui_survives_daemon_sigkill_and_shows_the_interrupted_turn() {
     assert_eq!(screen.matches("Error:").count(), 1);
     assert!(terminal.screen(|screen| {
         let lines = rows(screen);
-        inverse_cells(screen)
-            .iter()
-            .any(|&(row, col)| lines[row as usize].trim_end() == "draft text" && col == 10)
+        inverse_cells(screen).iter().any(|&(row, col)| {
+            col == 10
+                && lines[row as usize]
+                    .split_once('│')
+                    .is_some_and(|(draft, logo)| {
+                        draft.trim_end() == "draft text"
+                            && draft.chars().count() == 113
+                            && logo.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                    })
+        })
     }));
     assert_eq!(provider.request_bodies().len(), 1);
     drop(terminal);

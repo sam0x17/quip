@@ -189,7 +189,7 @@ impl Frames {
     ) -> Result<(), B::Error> {
         let mut frame = self.begin(dirty);
         terminal.draw(|surface| frame.build(|| app.draw(surface)))?;
-        self.end(frame, &app.transcript, app.logo_visible);
+        self.end(frame, &app.transcript, app.animating_logo());
         Ok(())
     }
 
@@ -212,7 +212,7 @@ impl Frames {
         let length = document.len();
         let on_screen = write(document, links, images)?;
         app.inline_drawn(size.width, length - on_screen);
-        self.end(frame, &app.transcript, app.logo_visible);
+        self.end(frame, &app.transcript, app.animating_logo());
         Ok(())
     }
 }
