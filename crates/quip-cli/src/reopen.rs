@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions, Permissions},
     io::{self, BufWriter, IsTerminal, Seek, Write},
+    os::fd::AsFd,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
@@ -217,6 +218,9 @@ fn handoff(
     drafts: Option<&Drafts>,
     expected: Option<&Path>,
 ) -> Result<()> {
+    // A terminal descriptor alone does not establish a controlling tty.
+    // Fail while the current client can still recover its draft.
+    drop(terminal_input()?);
     let transfer = Transfer {
         state: paths.state.clone(),
         config: paths.config.clone(),
@@ -247,7 +251,9 @@ fn handoff(
     // The SSH tunnel and terminal have been released, and a large paste
     // could have taken time to encode. Never exec the earlier path on
     // trust. A later activation may now be pending or complete.
-    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    // A failed exec can overwrite fd 0. Keep the original terminal, including
+    // its file status flags, until exec succeeds.
+    let tty = io::stdin().as_fd().try_clone_to_owned()?;
     let mut waiting = false;
     loop {
         file.rewind()?;
@@ -304,6 +310,32 @@ async fn local_ready(paths: &RuntimePaths) -> Result<()> {
     Ok(())
 }
 
+/// The handoff occupies fd 0. Reopen the actual terminal device for the
+/// event reader. On macOS, /dev/tty accepts reads but kqueue rejects it.
+/// Derive the name from the output descriptor, never from the transfer.
+fn terminal_input() -> io::Result<File> {
+    use rustix::{
+        fs::{Mode, OFlags, fstat, open},
+        termios::{tcgetpgrp, ttyname},
+    };
+    let output = io::stdout();
+    let name = ttyname(&output, Vec::new())?;
+    let control = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let input = open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    if fstat(&input)?.st_rdev != fstat(&output)?.st_rdev
+        || tcgetpgrp(&input)? != tcgetpgrp(&control)?
+    {
+        return Err(io::Error::other(
+            "the terminal changed while reopening Quip",
+        ));
+    }
+    Ok(File::from(input))
+}
+
 /// Before argument normalization or any reads of piped prompts. Require
 /// Quip's private, unlinked descriptor and the controlling terminal.
 pub(super) fn resume() -> Result<()> {
@@ -317,7 +349,7 @@ pub(super) fn resume() -> Result<()> {
     {
         return Err("missing private Quip terminal handoff".into());
     }
-    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let tty = terminal_input()?;
     let transfer: Transfer = serde_json::from_reader(input.lock())
         .map_err(|_| "could not restore the updated terminal's draft")?;
     rustix::stdio::dup2_stdin(&tty)?;
@@ -388,6 +420,81 @@ mod tests {
         assert!(check_target(checked, None).is_err());
         // Mandatory recovery negotiates again and may cross several versions.
         assert!(check_target(None, later).is_ok());
+    }
+
+    #[test]
+    fn terminal_handoff_restores_the_actual_device_for_input() {
+        use rustix::{
+            fs::{Mode, OFlags, open},
+            pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+        };
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = open(
+            ptsname(&master, Vec::new()).unwrap().as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+        rustix::fs::fcntl_setfl(
+            &master,
+            rustix::fs::fcntl_getfl(&master).unwrap() | OFlags::NONBLOCK,
+        )
+        .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::restored_device_fixture"),
+                "--ignored",
+            ])
+            .env_clear()
+            .env("QUIP_TEST_RESTORE_TTY", "1")
+            .stdin(tempfile::tempfile().unwrap())
+            .stdout(slave)
+            .spawn()
+            .unwrap();
+        // Darwin waits for the terminal's output queue to drain on exit.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        let mut buf = [0; 2048];
+        loop {
+            let status = child.try_wait().unwrap();
+            if let Ok(n) = rustix::io::read(&master, &mut buf[..]) {
+                output.extend_from_slice(&buf[..n]);
+            }
+            if let Some(status) = status {
+                assert!(status.success(), "{}", String::from_utf8_lossy(&output));
+                break;
+            }
+            if std::time::Instant::now() >= end {
+                drop(master);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("terminal restore timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(String::from_utf8_lossy(&output).contains("running 1 test"));
+    }
+
+    #[test]
+    #[ignore = "subprocess of terminal_handoff_restores_the_actual_device_for_input"]
+    fn restored_device_fixture() {
+        if std::env::var_os("QUIP_TEST_RESTORE_TTY").is_none() {
+            return;
+        }
+        rustix::process::setsid().unwrap();
+        assert!(terminal_input().is_err());
+        rustix::process::ioctl_tiocsctty(io::stdout()).unwrap();
+        assert!(!io::stdin().is_terminal());
+        rustix::stdio::dup2_stdin(terminal_input().unwrap()).unwrap();
+        assert_eq!(
+            rustix::termios::ttyname(io::stdin(), Vec::new()).unwrap(),
+            rustix::termios::ttyname(io::stdout(), Vec::new()).unwrap()
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@ impl std::fmt::Debug for Reopen {
 
 #[derive(Serialize, Deserialize)]
 pub struct Drafts {
+    // Older clients omitted this. Use the normal ANSI fallback rather
+    // than emitting a second batch of terminal queries during an update.
+    #[serde(default)]
+    pub(super) colors: crate::palette::Reports,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tools: Option<ToolFlags>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -494,6 +498,7 @@ impl App {
             self.editor_selection()
         };
         Some(Drafts {
+            colors: self.theme.reports().clone(),
             tools: None,
             no_approve: false,
             active,
@@ -776,6 +781,31 @@ mod tests {
             summaries: Vec::new(),
             names: Default::default(),
         }
+    }
+
+    #[test]
+    fn reopening_inherits_colors_without_probing_again_even_on_legacy_handoffs() {
+        let mut original = attached();
+        let colors = crate::palette::fixtures::dark();
+        original.theme.on_reports(colors.clone());
+        let drafts = transfer(&original);
+        assert_eq!(drafts.colors, colors);
+        let mut json = serde_json::to_value(&drafts).unwrap();
+        json.as_object_mut().unwrap().remove("colors").unwrap();
+        let legacy: Drafts = serde_json::from_value(json).unwrap();
+        for remote in [false, true] {
+            for incoming in [&drafts, &legacy] {
+                let mut next = attached();
+                let (probe, on_attach) = next.start_palette(Some(incoming), remote);
+                assert!(!on_attach);
+                assert!(probe.can_handoff());
+                assert_eq!(next.theme.reports(), &incoming.colors);
+            }
+        }
+        assert_eq!(legacy.colors, crate::palette::Reports::default());
+        let (probe, on_attach) = attached().start_palette(None, true);
+        assert!(probe.can_handoff());
+        assert!(on_attach);
     }
 
     #[test]

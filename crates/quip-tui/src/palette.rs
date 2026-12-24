@@ -299,7 +299,7 @@ pub(crate) fn detect_appearance(reports: &Reports, colorfgbg: Option<&str>) -> A
 }
 
 /// The colors the terminal reported. The system theme uses the palette only when all 16 are known.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Reports {
     foreground: Option<Rgb>,
     background: Option<Rgb>,
@@ -387,6 +387,7 @@ fn parse_channel(channel: &str) -> Option<u8> {
 /// with typing, paste and resize events without a competing stdin reader.
 pub(crate) struct Probe {
     started: Instant,
+    last_reply: Option<Instant>,
     deadline: Option<Instant>,
     pending: Vec<Event>,
     payload: String,
@@ -403,10 +404,27 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// Ask the terminal for its colors. Run after entering raw mode so terminal replies arrive
-    /// without line buffering.
-    pub(crate) fn query() -> Self {
-        Self::send(Reports::default())
+    /// A replacement client inherits the same terminal. Asking again at
+    /// startup can leave replies queued for the shell or the next SSH login.
+    pub(crate) fn restored() -> Self {
+        let mut probe = Self::new(Instant::now(), Reports::default());
+        probe.complete = true;
+        probe
+    }
+
+    /// Keep the reader through a split reply. A terminal that ignores
+    /// color queries must still be able to upgrade.
+    pub(crate) fn can_handoff(&self) -> bool {
+        self.can_handoff_at(Instant::now())
+    }
+
+    fn can_handoff_at(&self, now: Instant) -> bool {
+        !self.needs_tick()
+            && (self.complete
+                || (now.duration_since(self.started) >= INITIAL_WAIT
+                    && self
+                        .last_reply
+                        .is_none_or(|at| now.duration_since(at) >= REPLY_GAP)))
     }
 
     /// Ask again, as `/reload` does, keeping the previous foreground or background when the
@@ -445,6 +463,7 @@ impl Probe {
     fn new(started: Instant, previous: Reports) -> Self {
         Self {
             started,
+            last_reply: None,
             deadline: None,
             pending: Vec::new(),
             payload: String::new(),
@@ -476,6 +495,7 @@ impl Probe {
                     self.payload.clear();
                     self.deadline = None;
                     self.changed = self.reports.over(&self.previous) != self.previous;
+                    self.last_reply = Some(now);
                     self.received |= bit;
                     self.complete = self.received == ALL_REPLIES;
                     return;
@@ -1059,6 +1079,51 @@ mod tests {
         probe.release_expired(later, &mut |event| delivered.push(event));
         assert_eq!(delivered.last(), Some(&alt_bracket));
         assert_eq!(probe.take_changed_at(later + INITIAL_WAIT), None);
+    }
+
+    #[test]
+    fn handoff_waits_for_a_split_report_and_a_quiet_gap_without_swallowing_input() {
+        let start = Instant::now();
+        let mut probe = Probe::new(start, Reports::default());
+        let deadline = start + INITIAL_WAIT;
+        assert!(!probe.can_handoff_at(start));
+        assert!(
+            probe.can_handoff_at(deadline),
+            "a silent terminal never blocks an update"
+        );
+
+        let color = fixtures::reports(None, Some([243; 3]));
+        let events = fixtures::replies(&color);
+        let (first, second) = events.split_at(5);
+        let mut delivered = Vec::new();
+        for event in first {
+            probe.filter_at(event.clone(), deadline - Duration::from_millis(1), |e| {
+                delivered.push(e)
+            });
+        }
+        assert!(!probe.can_handoff_at(deadline));
+        for event in second {
+            probe.filter_at(event.clone(), deadline, |e| delivered.push(e));
+        }
+        assert_eq!(probe.take_changed_at(deadline), Some(color));
+        assert!(!probe.can_handoff_at(deadline));
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        probe.filter_at(key.clone(), deadline, |e| delivered.push(e));
+        assert_eq!(delivered, [key]);
+        assert!(probe.can_handoff_at(deadline + REPLY_GAP));
+    }
+
+    #[test]
+    fn handoff_requires_applying_the_last_color_but_no_extra_delay() {
+        let now = Instant::now();
+        let mut probe = Probe::new(now, Reports::default());
+        let colors = fixtures::dark();
+        for event in fixtures::replies(&colors) {
+            probe.filter_at(event, now, |e| panic!("unexpected input {e:?}"));
+        }
+        assert!(!probe.can_handoff_at(now));
+        assert_eq!(probe.take_changed_at(now), Some(colors));
+        assert!(probe.can_handoff_at(now));
     }
 
     #[test]

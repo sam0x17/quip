@@ -324,9 +324,14 @@ async fn run_client(
     // `App::capabilities` asks it when they are first needed.
     app.detect_terminal(terminal_caps::Detector::current());
     app.measure_cells();
-    let mut probe = Probe::query();
-    app.apply_theme();
+    // Set up the reader before issuing any query. During an update the
+    // terminal is unchanged, so reuse its reports across process replacement.
     let mut events = Events::new()?;
+    // The decoder initializes lazily. A poll leaves queued input intact.
+    crate::terminal::events::input_ready()?;
+    let remote = app.paths.as_ref().is_some_and(RuntimePaths::is_remote);
+    let (mut probe, mut query_on_attach) = app.start_palette(options.drafts.as_ref(), remote);
+    app.apply_theme();
     let mut schedule = schedule::Schedule::default();
     let mut title_at = None;
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
@@ -338,7 +343,7 @@ async fn run_client(
     let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
     // Check for an installed generation independently of source discovery.
     // A working SSH session also needs a fresh compatibility check.
-    let observe_installed = if app.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+    let observe_installed = if remote {
         options.remote_refresh.is_some()
     } else {
         options.updated_client.is_some()
@@ -386,9 +391,10 @@ async fn run_client(
         let pointer_deadline = app.pointer_deadline();
         let upgrade_at = upgrade.retry_at();
         let gent_at = app.gent.deadline();
+        let palette_ready = probe.can_handoff();
         let tick_at = schedule.deadline(
             dirty,
-            app.ticking() || probe.needs_tick(),
+            app.ticking() || !palette_ready,
             Instant::now(),
             || !app.gent.reader_paused() && schedule::input_ready(),
         );
@@ -601,10 +607,11 @@ async fn run_client(
             _ = sleep_until(upgrade_at), if upgrade_at.is_some() => {
                 upgrade.check(options.updated_client.as_ref(), &mut app);
             }
-            executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() => {
+            executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() && palette_ready => {
                 if let Some(executable) = executable
                     && upgrade.may_reopen(&app)
-                    && (upgrade.required() || (update_rx.is_empty() && !schedule::input_ready()))
+                    && (upgrade.required() || update_rx.is_empty())
+                    && !schedule::input_ready()
                     && let Some(drafts) = app.handoff(&mut options.drafts)
                 {
                     app.hide_terminal_notice();
@@ -674,6 +681,9 @@ async fn run_client(
                         upgrade.check(options.updated_client.as_ref(), &mut app);
                     } else if attached {
                         upgrade.cancel();
+                        if std::mem::take(&mut query_on_attach) {
+                            probe.requery(app.theme.reports().clone());
+                        }
                         if let Some(drafts) = options.drafts.take() {
                             app.restore_after_update(drafts);
                         }
@@ -1352,6 +1362,20 @@ impl App {
         }
         self.keybinding_file = loaded.path;
         self.keybinding_issues = issues;
+    }
+
+    /// Only a fresh client asks the terminal for colors. SSH can fail or
+    /// negotiate an upgrade before a chat or picker has even opened.
+    fn start_palette(&mut self, drafts: Option<&crate::Drafts>, remote: bool) -> (Probe, bool) {
+        let mut probe = Probe::restored();
+        if let Some(drafts) = drafts {
+            self.theme.on_reports(drafts.colors.clone());
+            return (probe, false);
+        }
+        if !remote {
+            probe.requery(self.theme.reports().clone());
+        }
+        (probe, remote)
     }
 
     /// Apply the terminal's color reports when they changed. Returns whether the styles did.
