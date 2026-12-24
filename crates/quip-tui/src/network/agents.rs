@@ -125,10 +125,18 @@ impl Worker {
             return;
         }
         if let Ok(ServerResult::MailboxSummary(summary)) = self
-            .ask(ClientAction::GetMailboxSummary { session_id })
+            .ask(ClientAction::GetMailboxSummary {
+                session_id,
+                gent_secrets: true,
+            })
             .await
             && self.mailbox.as_ref() != Some(&summary)
         {
+            // An unrelated summary change cannot rearm a consumed ticket.
+            let previous = self.mailbox.as_ref().and_then(|m| m.gent_secret.as_ref());
+            if previous != summary.gent_secret.as_ref() {
+                self.gent_review = summary.gent_secret.as_ref().map(|review| review.id);
+            }
             self.mailbox = Some(summary.clone());
             self.emit(Update::MailboxSummary {
                 session_id,
@@ -1050,6 +1058,7 @@ impl Worker {
         if after.is_none() && more {
             let ServerResult::MailboxSummary(summary) = self
                 .ask(ClientAction::GetMailboxSummary {
+                    gent_secrets: false,
                     session_id: session.id,
                 })
                 .await?

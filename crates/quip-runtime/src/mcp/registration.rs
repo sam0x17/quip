@@ -18,6 +18,7 @@ impl McpServers {
         if self.gent == Discovery::default() || self.registration.is_some() {
             return;
         }
+        self.native = Some((journal.clone(), paths.clone()));
         let (tx, rx) = mpsc::channel(64);
         self.registration = Some(tx);
         let directory = Directory {
@@ -169,9 +170,30 @@ async fn eligible(
     id: SessionId,
     config: &Path,
 ) -> bool {
+    eligible_for(journal, settings, id, config, None).await
+}
+
+pub(super) async fn eligible_for(
+    journal: &JournalHandle,
+    settings: &SettingsStore,
+    id: SessionId,
+    config: &Path,
+    call: Option<(quip_types::RunLease, &str)>,
+) -> bool {
+    let lease = call.map(|(lease, _)| lease);
     let Ok(Some((cwd, chain))) = journal
         .call(move |store| {
             let session = store.get_session(id)?;
+            if let Some(lease) = lease
+                && !store.active_run(id)?.is_some_and(|run| {
+                    run.lease() == lease
+                        && run.branch_id == session.active_branch
+                        && !run.pause_requested
+                        && run.state == quip_types::RunState::Running
+                })
+            {
+                return Ok(None);
+            }
             if session.archived || session.parent_id.is_some() || !store.has_saved_message(id)? {
                 return Ok(None);
             }
@@ -188,7 +210,9 @@ async fn eligible(
         return false;
     };
     let filter = ToolFilter::resolve(&tools, &chain);
-    if !filter.enables("mcp__gent__gent_identity") || !filter.enables("mcp__gent__gent_register") {
+    if !filter.enables("mcp__gent__gent_identity")
+        || !filter.enables(call.map_or("mcp__gent__gent_register", |(_, name)| name))
+    {
         return false;
     }
     let config = config.to_owned();

@@ -1755,6 +1755,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
         RunState::Completed
     );
     let poll = || ClientAction::GetMailboxSummary {
+        gent_secrets: false,
         session_id: parent.id,
     };
     if decision.is_some() {

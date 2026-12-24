@@ -10,6 +10,7 @@ mod engine;
 mod environment;
 mod extensions;
 mod fresh;
+mod gent;
 mod goals;
 mod images;
 mod interrupt;
@@ -38,6 +39,7 @@ pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_
 #[cfg(test)]
 pub(crate) use environment::compare;
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
+pub(crate) use gent::GentEntry;
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
@@ -150,6 +152,11 @@ pub(crate) enum Action {
     /// Reads the attached chat's inventory again, as after a `/settings`
     /// save, without a status. It arrives as [`Update::Resources`].
     ReadResources(SessionId),
+    GentDecision {
+        session_id: SessionId,
+        review: CommandId,
+        decision: GentSecretDecision,
+    },
     DecideMemoryMigration {
         session_id: SessionId,
         prompt: String,
@@ -423,6 +430,12 @@ pub(crate) enum SummaryUpdate {
 }
 
 pub(crate) enum Update {
+    GentEntry(Box<GentEntry>),
+    GentFinished {
+        session_id: SessionId,
+        review: CommandId,
+        acknowledged: bool,
+    },
     /// The daemon specifically refused this client's older protocol. Never
     /// act on a version hint in ordinary error text.
     Upgrade {
@@ -1075,6 +1088,7 @@ async fn run_worker(
         goal_card: None,
         agent_card: None,
         mailbox: None,
+        gent_review: None,
         goal_refresh: None,
         chat_model_state: None,
         retry_model_read: false,
@@ -1229,6 +1243,8 @@ struct Worker {
     goal_card: Option<Option<GoalCard>>,
     agent_card: Option<AgentCard>,
     mailbox: Option<Box<MailboxSummary>>,
+    /// Only a live poll on this exact connection can enable a decision.
+    gent_review: Option<CommandId>,
     goal_refresh: Option<Instant>,
     chat_model_state: Option<Box<ChatModelState>>,
     /// Keep polling after a transient first read failure. A refused
@@ -1534,6 +1550,9 @@ impl Worker {
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
+        if self.client.is_none() || scope_change {
+            self.gent_review = None;
+        }
         let mut action = action;
         if self.client.is_none() {
             // While the daemon is away, connections are tried with a
@@ -2076,6 +2095,20 @@ impl Worker {
             }
             Action::PrepareDraftImage(file, protocol, scope) => {
                 self.prepare_draft_image(file, protocol, scope);
+                Ok(())
+            }
+            Action::GentDecision {
+                session_id,
+                review,
+                decision,
+            } => {
+                let acknowledged = Box::pin(self.gent_decision(session_id, review, decision)).await;
+                self.emit(Update::GentFinished {
+                    session_id,
+                    review,
+                    acknowledged,
+                })
+                .await;
                 Ok(())
             }
             Action::DecideMemoryMigration {
@@ -2743,6 +2776,7 @@ impl Worker {
             | Action::InspectSaved { .. }
             | Action::InspectPrompt { .. }
             | Action::AgentActivity { .. }
+            | Action::GentDecision { .. }
             | Action::DecideMemoryMigration { .. }
             | Action::ReadResources(_)
             | Action::Reload(_)
@@ -2908,7 +2942,7 @@ impl Worker {
                         from_queue.and_then(QueuedText::id),
                     ) {
                         Ok(pending) => {
-                            self.pending = Some(pending);
+                            self.stage_interactive_prompt(pending).await;
                             self.finish_pending().await?;
                         }
                         Err(error) => self.error(error, Some(prompt.text)).await,

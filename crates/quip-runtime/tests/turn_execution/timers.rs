@@ -290,6 +290,7 @@ async fn the_terminal_can_cancel_only_the_idle_timer_it_saw() {
     let ServerResult::MailboxSummary(summary) = ask(
         &mut client,
         ClientAction::GetMailboxSummary {
+            gent_secrets: false,
             session_id: root.id,
         },
     )
@@ -318,8 +319,14 @@ async fn the_terminal_can_cancel_only_the_idle_timer_it_saw() {
 }
 
 async fn scheduled(client: &mut Client, session_id: SessionId) -> Vec<WakeTimer> {
-    let ServerResult::MailboxSummary(summary) =
-        ask(client, ClientAction::GetMailboxSummary { session_id }).await
+    let ServerResult::MailboxSummary(summary) = ask(
+        client,
+        ClientAction::GetMailboxSummary {
+            gent_secrets: false,
+            session_id,
+        },
+    )
+    .await
     else {
         panic!("expected a mailbox summary");
     };
@@ -458,6 +465,7 @@ async fn due_behind_wait(
     let ServerResult::MailboxSummary(summary) = ask(
         client,
         ClientAction::GetMailboxSummary {
+            gent_secrets: false,
             session_id: root.id,
         },
     )

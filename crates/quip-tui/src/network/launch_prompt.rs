@@ -89,7 +89,7 @@ impl Worker {
         }
         let branch = self.branch.clone().expect("attached branch");
         match prompt_pending(session, branch, &prompt, expanded.as_deref(), None, None) {
-            Ok(pending) => self.pending = Some(pending),
+            Ok(pending) => self.stage_interactive_prompt(pending).await,
             Err(error) => self.error(error, Some(prompt.text)).await,
         }
         Ok(())

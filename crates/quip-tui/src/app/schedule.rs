@@ -115,15 +115,9 @@ impl Schedule {
     }
 }
 
-/// Whether the terminal has sent an event the loop has not read yet. This
-/// reads what the terminal has sent without waiting, takes no event, which
-/// the loop's event stream returns next, and answers no while the stream's
-/// own thread waits for input, which then wakes the loop. Polling the
-/// stream itself with a waker that does nothing, as `now_or_never` does,
-/// would not do: the stream's thread keeps the first waker it is given, so
-/// the loop would not wake for the next key.
+/// Check for pending input without consuming the next event.
 pub(super) fn input_ready() -> bool {
-    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+    crate::terminal::events::input_ready().unwrap_or(false)
 }
 
 /// Waits until `deadline`, or forever without one. A deadline that has

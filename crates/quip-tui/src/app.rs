@@ -21,6 +21,7 @@ mod extensions;
 mod focus;
 mod frame_trace;
 mod fresh;
+mod gent;
 mod git;
 mod goal_commands;
 #[cfg(test)]
@@ -65,6 +66,7 @@ mod tree;
 mod trust;
 pub(crate) mod upgrade;
 
+use crate::terminal::events::Events;
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES, QueuedText},
@@ -81,11 +83,10 @@ use crate::{
     },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
-use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+use crossterm::event::{Event, KeyEventKind, MouseEventKind};
 #[cfg(test)]
 use crossterm::event::{KeyCode, KeyModifiers};
 use frame_trace::Cause;
-use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
 use std::{
@@ -325,7 +326,7 @@ async fn run_client(
     app.measure_cells();
     let mut probe = Probe::query();
     app.apply_theme();
-    let mut events = EventStream::new();
+    let mut events = Events::new()?;
     let mut schedule = schedule::Schedule::default();
     let mut title_at = None;
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
@@ -353,6 +354,26 @@ async fn run_client(
     let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
+        if let Some(check) = app.gent_check() {
+            let mut target = Box::pin(crate::terminal::gent::target()).await.ok();
+            if matches!(check, gent::Check::Open(_)) {
+                // Refuse before claiming Open if focus, attachment or
+                // queued input could have changed during the check.
+                drop(events);
+                if target.is_none()
+                    || paste_read.is_some()
+                    || upgrade.required()
+                    || probe.needs_tick()
+                    || !crate::terminal::gent::reader_idle()
+                    || !update_rx.is_empty()
+                {
+                    target = None;
+                }
+                events = Events::new()?;
+            }
+            app.gent_checked(check, target, &actions);
+            dirty = true;
+        }
         preview_update.sync(&app, &actions);
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.advance_logos(frame) {
@@ -364,11 +385,12 @@ async fn run_client(
         }
         let pointer_deadline = app.pointer_deadline();
         let upgrade_at = upgrade.retry_at();
+        let gent_at = app.gent.deadline();
         let tick_at = schedule.deadline(
             dirty,
             app.ticking() || probe.needs_tick(),
             Instant::now(),
-            schedule::input_ready,
+            || !app.gent.reader_paused() && schedule::input_ready(),
         );
         tokio::select! {
             _ = sleep_until(title_at), if title_at.is_some() => {
@@ -382,12 +404,18 @@ async fn run_client(
                 dirty |= app.poll_pointer(Instant::now());
             }
             _ = interrupts.recv() => {
-                if app.interrupt_signal(&actions) {
+                if !app.gent.intercept_signal() && app.interrupt_signal(&actions) {
                     break;
                 }
                 dirty = true;
             }
-            _ = suspends.recv() => app.input.suspend = true,
+            _ = suspends.recv() => {
+                if app.gent.intercept_signal() {
+                    dirty = true;
+                } else {
+                    app.input.suspend = true;
+                }
+            }
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
                 frames.receive(Cause::Update, dirty);
                 if insert_single {
@@ -487,8 +515,29 @@ async fn run_client(
                 // also change its label once without an incoming message.
                 dirty |= app.models.refresh_load_label(&mut model_label, Instant::now());
             }
-            event = events.next() => match event {
-                Some(Ok(Event::Key(key))) if login.is_some() && app.connection.is_some()
+            _ = sleep_until(gent_at), if gent_at.is_some() => {
+                // Poll can report an empty queue halfway through a paste.
+                // Check the decoder before releasing any Gent review.
+                let idle = if app.gent.needs_probe() {
+                    drop(events);
+                    let clean = crate::terminal::gent::reader_idle();
+                    events = Events::new()?;
+                    clean
+                } else {
+                    // Leave arriving bytes in the kernel during detach or
+                    // an explicit manual return without cursor reports.
+                    (!app.gent.reader_paused() || rustix::io::ioctl_fionread(std::io::stdin()).is_ok_and(|n| n == 0))
+                        && matches!(crate::terminal::events::input_ready(), Ok(false))
+                };
+                if app.gent.check_idle(Instant::now(), idle && !probe.needs_tick()) {
+                    break 'ui;
+                }
+                dirty = true;
+            }
+            // F10 and the final Esc both leave the reader idle for a
+            // synchronous check. No asynchronous read may race either one.
+            event = events.next(), if !app.gent.reader_paused() => match event {
+                Some(Ok(Event::Key(key))) if !app.gent.busy() && login.is_some() && app.connection.is_some()
                     && app.keymap.first_match(&[KeyAction::AppSuspend, KeyAction::AppSshLogin], &key) == Some(KeyAction::AppSshLogin)
                     && key.kind == KeyEventKind::Press => {
                     app.before_terminal_stop();
@@ -509,7 +558,7 @@ async fn run_client(
                         }
                     }
                     terminal = TerminalGuard::enter(layout)?;
-                    events = EventStream::new();
+                    events = Events::new()?;
                     frames.resumed();
                     dirty = true;
                 }
@@ -572,6 +621,29 @@ async fn run_client(
                 }
             }
             update = update_rx.recv() => match update {
+                Some(Update::GentEntry(mut entry)) => {
+                    // Relinquish the only event reader before the verified
+                    // helper takes the foreground terminal. Keep the editor,
+                    // draft and original layout in this process.
+                    if paste_read.is_none() && !upgrade.required() && app.gent_can_launch(&entry) {
+                        drop(events);
+                        if crate::terminal::gent::reader_idle() && update_rx.is_empty() && app.gent_can_launch(&entry)
+                            && let Some(target) = app.gent.take_target(entry.review.id) {
+                            app.before_terminal_stop();
+                            terminal.switch_layout(layout)?;
+                            let mut spawned = false;
+                            terminal.private_entry(gent::handoff(
+                                &mut entry, &target, &mut interrupts, &mut suspends, &mut spawned
+                            )).await?;
+                            app.gent.handed_off(spawned);
+                            frames.resumed();
+                        }
+                        events = Events::new()?;
+                    }
+                    app.gent.require_resume();
+                    let _ = entry.finished.send(());
+                    dirty = true;
+                }
                 Some(update) if app.unchanged_mcp_view(&update) => {}
                 Some(update @ Update::ModelLoad { .. }) => {
                     app.update(update);
@@ -699,7 +771,7 @@ async fn run_client(
             ));
             dirty = true;
         }
-        if std::mem::take(&mut app.input.suspend) {
+        if std::mem::take(&mut app.input.suspend) && !app.gent.intercept_signal() {
             upgrade.cancel_remote();
             app.before_terminal_stop();
             drop(events);
@@ -707,7 +779,7 @@ async fn run_client(
             terminal.suspend()?;
             crate::terminal::stop_job().await?;
             terminal = TerminalGuard::enter(layout)?;
-            events = EventStream::new();
+            events = Events::new()?;
             dirty = true;
             frames.resumed();
         }
@@ -730,7 +802,7 @@ async fn run_client(
                     )
                     .await;
                     terminal = TerminalGuard::enter(layout)?;
-                    events = EventStream::new();
+                    events = Events::new()?;
                     app.finish_external_edit(result);
                 }
                 Err(error) => app.notice(error),
@@ -925,6 +997,7 @@ struct App {
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
+    gent: gent::Panel,
     agent_panel: live_agents::Panel,
     preview: Option<TurnPreview>,
     stream: stream::Inspection,
@@ -1153,6 +1226,7 @@ impl Default for App {
             started_goal: None,
             agent: None,
             mailbox: None,
+            gent: Default::default(),
             agent_panel: Default::default(),
             preview: None,
             stream: stream::Inspection::default(),
@@ -1614,6 +1688,9 @@ impl App {
         event: Event,
         actions: &mpsc::Sender<Action>,
     ) -> (bool, bool) {
+        if self.gent_input(&event, actions) {
+            return (false, true);
+        }
         if let Event::Key(key) = &event
             && self.keymap.matches(KeyAction::AppSuspend, key)
         {
@@ -1771,11 +1848,18 @@ impl App {
                 (false, self.focus_lost())
             }
             Event::FocusGained => {
-                let redraw = std::mem::take(&mut self.terminal_unfocused)
-                    && (self.models.removal.is_some()
-                        || self.restart.open()
-                        || self.reduction_open()
-                        || self.terminal_notice().is_some());
+                let was_unfocused = std::mem::take(&mut self.terminal_unfocused);
+                let redraw = self.gent.checked_for_focus()
+                    || (was_unfocused
+                        && (self
+                            .mailbox
+                            .as_ref()
+                            .is_some_and(|m| m.gent_secret.is_some())
+                            || self.gent.busy()
+                            || self.models.removal.is_some()
+                            || self.restart.open()
+                            || self.reduction_open()
+                            || self.terminal_notice().is_some()));
                 (false, redraw)
             }
             _ => (false, false),
@@ -1786,6 +1870,7 @@ impl App {
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
+        self.gent.lost_terminal();
         self.close_image_viewer();
         self.cancel_early_enter();
         self.hide_terminal_notice();
@@ -1951,6 +2036,7 @@ impl App {
             update,
             Update::Attached { .. } | Update::Picker(_) | Update::AnonymousOpened(_)
         ) {
+            self.gent.invalidate();
             self.leave_image_frame();
             self.reset_upgrade();
         }
@@ -2487,6 +2573,16 @@ impl App {
                     }
                     self.resources = inventory;
                 }
+            }
+            // Only the event loop can hand off the real terminal. Dropping
+            // an unhandled entry returns it to the worker for reconciliation.
+            Update::GentEntry(_) => {}
+            Update::GentFinished {
+                session_id,
+                review,
+                acknowledged,
+            } => {
+                self.gent_finished(session_id, review, acknowledged);
             }
             Update::MemoryMigration { session_id, result } => {
                 self.migration_answered(session_id, result)

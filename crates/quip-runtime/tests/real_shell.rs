@@ -457,6 +457,7 @@ async fn a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_w
     let mut writer = monitor_writer(&path).await;
     writer.write_all(&b"healthy\n".repeat(70)).await.unwrap();
     let summary = || ClientAction::GetMailboxSummary {
+        gent_secrets: false,
         session_id: session.id,
     };
     bounded(async {
@@ -547,6 +548,7 @@ async fn a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completio
                 let ServerResult::MailboxSummary(summary) = ask(
                     &mut client,
                     ClientAction::GetMailboxSummary {
+                        gent_secrets: false,
                         session_id: session.id,
                     },
                 )

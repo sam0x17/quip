@@ -292,7 +292,7 @@ async fn wake_timer_poll_and_retry_leave_a_same_name_replacement_intact() {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
             for invocation in [timer.invocation, replacement] {
                 let query = read_request(&mut stream).await;
-                assert!(matches!(query.action, ClientAction::GetMailboxSummary { session_id } if session_id == id));
+                assert!(matches!(query.action, ClientAction::GetMailboxSummary { session_id, .. } if session_id == id));
                 let summary = MailboxSummary {
                     wake_timers: vec![WakeTimer {
                         invocation, name: "monitor".into(), prompt: "Check".into(),

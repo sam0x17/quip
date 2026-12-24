@@ -523,6 +523,7 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
                 _activity: None,
                 first: None,
                 mcp_review: None,
+                gent_submission: None,
                 caller: crate::perf_trace::daemon::Caller::current(),
             })
             .await
@@ -593,6 +594,7 @@ async fn a_control_reaps_an_already_returned_actor_before_resuming() {
                 _activity: None,
                 first: None,
                 mcp_review: None,
+                gent_submission: None,
                 caller: crate::perf_trace::daemon::Caller::current(),
             })
             .await
@@ -638,7 +640,12 @@ async fn a_new_run_id_waits_for_the_completed_actor_even_with_spare_slots() {
         });
         let error = fixture
             .supervisor
-            .start(request.clone(), TurnStart::Prompt, None, Default::default())
+            .start(
+                request.clone(),
+                TurnStart::Prompt(None),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Busy);
@@ -658,7 +665,7 @@ async fn a_new_run_id_waits_for_the_completed_actor_even_with_spare_slots() {
         fixture.supervisor.finished(completion).await.unwrap();
         let ServerResult::Command(receipt) = fixture
             .supervisor
-            .start(request, TurnStart::Prompt, None, Default::default())
+            .start(request, TurnStart::Prompt(None), None, Default::default())
             .await
             .unwrap()
         else {

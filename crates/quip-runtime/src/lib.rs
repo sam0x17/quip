@@ -38,8 +38,12 @@ mod ephemeral;
 mod execution;
 #[cfg(feature = "server")]
 mod extensions;
+#[cfg(feature = "client")]
+mod gent_paths;
 #[cfg(feature = "server")]
 mod interchange;
+#[cfg(feature = "client")]
+pub use gent_paths::{VerifiedGentLaunch, trusted_gent_launch};
 #[cfg(feature = "client")]
 pub mod interchange_client;
 #[cfg(feature = "client")]

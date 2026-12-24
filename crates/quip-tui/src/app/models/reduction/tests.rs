@@ -332,3 +332,25 @@ fn reattaching_discards_the_previous_answer_and_waits_for_current_rows() {
             .any(|action| matches!(action, Action::Resume(_) | Action::Goal { .. }))
     );
 }
+
+#[test]
+fn gent_resume_keeps_the_keyboard_until_a_delayed_context_offer_can_show() {
+    let mut app = blocked(false);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.gent.handed_off(true);
+    app.gent.require_resume();
+    assert!(draw(&mut app).contains("Waiting for input"));
+    assert!(!app.reduction_open());
+    app.gent.check_idle(app.gent.deadline().unwrap(), true);
+    let rows = draw(&mut app);
+    assert!(rows.contains("Esc to resume"));
+    assert!(!rows.contains("Reduce context"));
+    app.event(Event::Key(key(KeyCode::Esc, KeyModifiers::NONE)), &tx);
+    assert!(app.gent.needs_probe());
+    assert!(!app.reduction_open());
+    app.gent.check_idle(app.gent.deadline().unwrap(), true);
+    assert!(draw(&mut app).contains("Reduce context"));
+    assert!(!app.gent.busy());
+    assert!(app.reduction_open());
+    assert!(rx.try_recv().is_err());
+}

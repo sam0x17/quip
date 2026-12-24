@@ -17,9 +17,9 @@ pub struct Card {
     pub worker: bool,
 }
 
+use crate::terminal::events::Events;
 use crate::{TerminalMode, TuiError, app::render::truncate, terminal::TerminalGuard};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
-use futures_util::StreamExt;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use quip_types::{
     ChatActivity, EngineBackend, EnginePool, EngineStatus, EventSequence, GpuBudget,
     MAX_ACTIVITY_ROWS,
@@ -629,7 +629,7 @@ impl View {
 /// a slow driver read, and dropping the view cancels the outstanding read.
 pub async fn watch(mut sample: impl AsyncFnMut() -> Option<Snapshot>) -> Result<(), TuiError> {
     let mut terminal = TerminalGuard::enter(TerminalMode::Fullscreen)?;
-    let mut events = EventStream::new();
+    let mut events = Events::new()?;
     let mut interrupts = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;

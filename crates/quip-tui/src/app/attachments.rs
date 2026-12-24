@@ -47,6 +47,10 @@ pub(super) enum Paste {
 }
 
 impl Attachments {
+    pub(super) fn pending_input(&self) -> bool {
+        self.reading || self.paste.is_some() || !self.queued.is_empty() || self.submitted.is_some()
+    }
+
     /// Even a label erased from the editor can still have a staged file.
     pub(super) fn is_empty(&self) -> bool {
         self.drafts.is_empty()

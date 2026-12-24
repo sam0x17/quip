@@ -273,7 +273,8 @@ impl App {
     }
 
     fn can_reopen(&self) -> bool {
-        !self.anonymous.active()
+        !self.gent.busy()
+            && !self.anonymous.active()
             && !self.anonymous.lost
             && (!self.ephemeral || self.blank_for_update().is_some())
             && self.orphaned_draft.is_none()

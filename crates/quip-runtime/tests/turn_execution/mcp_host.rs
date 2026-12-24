@@ -660,6 +660,7 @@ async fn gent_dashboard_refresh(
     let ServerResult::MailboxSummary(summary) = ask(
         client,
         ClientAction::GetMailboxSummary {
+            gent_secrets: false,
             session_id: session.id,
         },
     )

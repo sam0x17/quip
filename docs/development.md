@@ -3723,6 +3723,49 @@ Turning discovery off stops new registrations. Existing entries remain
 in Gent. To enable incoming delivery while a chat is closed, Gent also
 requires its Quip host integration to be installed.
 
+**Gent Secrets.** Quip accepts private entry only through the trusted
+global chat-scoped Gent server. The chat needs the identity tool and the
+requested secret tool. The daemon checks the original executable, node,
+settings, project, tool permissions, active run and a fresh native identity
+on the same connection. It reads the bounded first text block directly.
+Only validated public fields can reach tool history. The MCP reply never
+selects an executable or supplies a command for Quip to run.
+
+A terminal opts in with `gent_secrets` on its mailbox poll. The offer
+belongs to the one connection that submitted the fresh user turn. A
+replay, competing terminal, rebind or disconnect cannot claim it. A
+client with an eligible local terminal can ask once for the Gent helper.
+It resolves the local installation independently, checks the registered
+file identity and passes the exact request, chat, registration generation
+and node as arguments. Linux uses the open executable through its file
+descriptor. On macOS the entire helper path must be protected from
+replacement by other users. Both require a protected node path. Gent claims
+the request and handles all value input. Even on success Quip checks
+the result through the original MCP call.
+
+**F10** requires positive focus evidence from the terminal or the
+foreground tmux client. A failed preflight leaves manual entry available.
+After launch, a lost connection or helper failure never triggers another
+launch. Quip discards buffered input before resuming. If the cursor
+check fails, **Esc** retries that check and **Ctrl+D** detaches after
+a quiet interval, discarding the draft. Neither key reopens Gent.
+A manual review also checks for a partial paste. If the terminal cannot
+confirm a clean return, wait for the prompt and press **Esc** to resume.
+
+Use manual entry on the named host with `quip connect` or when local
+entry is unavailable. A first message in a new chat changes connections
+as the chat is saved, so it cannot authorize a helper. To approve sending
+to another chat, use a new message in an already saved conversation.
+Skipping a prompt leaves a pending request to expire. The daemon keeps
+skips and declines in memory through idle connection cleanup until the
+request expires. A restart clears those local decisions. Cancelling inside
+Gent ends entry. Once submitted, a disconnect cannot recall delivery.
+
+Gent stores a private file readable by tools with the same OS access.
+Use the file by path. Treat `sent` as the collector’s final receipt for
+direct delivery. Only the recipient can install it with
+`gent_secret_accept`. Check application use separately.
+
 Set up a named server in the global settings file. Stdio uses an absolute
 executable path and working directory and passes arguments directly.
 
@@ -14814,9 +14857,11 @@ together, which one read of the terminal returns (a paste in a terminal
 without bracketed paste, an input method's text, keys that queued up during
 a stall), share one frame drawn after the last of them. The loop asks with
 crossterm's `event::poll` and a zero timeout, which reads what the terminal
-has sent without waiting and takes no event. Polling the event stream with
-`now_or_never` instead would hand the stream's thread a waker that does
-nothing, which it keeps, so the loop would not wake for the next key. Every
+has sent without waiting and takes no event. The foreground loop reads events
+synchronously after checking readiness. A worker signals readiness without
+reading input. Tokio listens for window changes. Quip joins the worker
+before a helper takes the terminal. If the terminal descriptor exceeds
+the platform limit for `select`, the loop checks the decoder every 16 ms. Every
 other change, such as an update from the network worker, the
 logo's next face, a settings outcome, a new terminal size or the mouse, is
 drawn at most once per 16 ms: at once when the last frame is older, otherwise

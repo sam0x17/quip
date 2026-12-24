@@ -67,6 +67,125 @@ fn tool_context() -> ToolContext {
     }
 }
 
+#[test]
+fn control_replies_require_plain_text_and_do_not_reflect_invalid_content() {
+    let context = tool_context();
+    let text = json!({"type":"text","text":"fixture-sentinel"});
+    for value in [
+        json!({"content":[]}),
+        json!({"content":[text],"isError":true}),
+        json!({"content":[text],"structuredContent":null}),
+        json!({"content":[text],"_meta":{"note":"fixture-sentinel"}}),
+        json!({"content":[{"type":"text","text":"fixture-sentinel","annotations":{}}]}),
+        json!({"content":[text, {"type":"text","text":"more","_meta":{}}]}),
+        json!({"content":[{"type":"audio","data":"YQ==","mimeType":"audio/wav"},text]}),
+    ] {
+        let error = control_text(serde_json::from_value(value).unwrap(), &context).unwrap_err();
+        assert!(matches!(error, McpError::Protocol(_)));
+        assert!(!format!("{error:?}").contains("fixture-sentinel"));
+    }
+}
+
+#[test]
+fn control_reply_limits_include_every_discarded_reminder() {
+    let mut context = tool_context();
+    context.limits.max_inline_bytes = 128 * 1024;
+    let full = McpContent::text("é".repeat(MAX_CONTROL_TEXT_BYTES / 2));
+    let read = |blocks| control_text(CallToolResult::success(blocks), &context);
+    assert_eq!(
+        read(vec![full.clone()]).unwrap().len(),
+        MAX_CONTROL_TEXT_BYTES
+    );
+    for blocks in [
+        vec![full, McpContent::text("x")],
+        vec![
+            McpContent::text("x"),
+            McpContent::text("\n".repeat(context.limits.max_inline_lines)),
+        ],
+        vec![McpContent::text("x"); 65],
+    ] {
+        assert!(matches!(read(blocks), Err(McpError::ResponseLimit)));
+    }
+    context.limits.max_inline_bytes = 128;
+    let result = CallToolResult::success(vec![McpContent::text("x".repeat(129))]);
+    assert!(matches!(
+        control_text(result, &context),
+        Err(McpError::ResponseLimit)
+    ));
+}
+
+#[tokio::test]
+async fn advertised_text_calls_do_not_rediscover_or_capture_artifacts() {
+    struct NoArtifacts;
+    impl ArtifactSink for NoArtifacts {
+        fn store(&self, _: &str, _: &mut dyn Read, _: u64) -> Result<BlobRef, ToolError> {
+            panic!("control responses must never store artifacts")
+        }
+
+        fn open(&self, _: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError> {
+            panic!("control responses must never open artifacts")
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id";;
+      *'"method":"tools/call"'*'"audio":true'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fixture-sentinel"},{"type":"audio","data":"YQ==","mimeType":"audio/wav"}]}}\n' "$id";;
+      *'"method":"tools/call"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"first"},{"type":"text","text":"reminder"}]}}\n' "$id";;
+    esac
+done
+"#;
+    let mut session = recording_session(
+        root.path(),
+        "/bin/sh".into(),
+        vec!["-c".into(), script.into()],
+        vec![],
+    )
+    .unwrap();
+    session.timeout = Duration::from_secs(5);
+    let token = Cancellation::new();
+    let mut context = tool_context();
+    context.artifacts = Arc::new(NoArtifacts);
+    let name = "mcp__fixture__echo";
+    assert!(matches!(
+        session
+            .call_advertised_text_if(name, &json!({}), &context, &token, || true)
+            .await,
+        Err(McpError::StaleDiscovery)
+    ));
+    assert!(!session.is_connected());
+    session.definitions(&token).await.unwrap();
+    let permitted = Cell::new(true);
+    assert!(matches!(
+        session
+            .call_advertised_text_if(name, &json!({}), &context, &token, || permitted
+                .replace(false))
+            .await,
+        Err(McpError::Disabled)
+    ));
+    let text = session
+        .call_advertised_text_if(name, &json!({}), &context, &token, || true)
+        .await
+        .unwrap();
+    assert_eq!(text, "first");
+    let error = session
+        .call_advertised_text_if(name, &json!({"audio":true}), &context, &token, || true)
+        .await
+        .unwrap_err();
+    assert!(error.effect_uncertain());
+    assert!(!format!("{error:?}").contains("fixture-sentinel"));
+    assert!(session.close());
+}
+
 #[tokio::test]
 async fn stdio_tracks_notifications_results_and_policy() {
     let root = tempfile::tempdir().unwrap();

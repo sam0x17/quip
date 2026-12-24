@@ -1,7 +1,9 @@
+mod entry;
 use super::*;
 use crate::{Settings, SettingsStore, mcp::registration::Bindings};
 use quip_types::{AgentPermissions, SessionId};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::{ffi::OsStr, fs, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 
 const PROGRAM: &str = r#"#!/bin/sh
@@ -408,6 +410,7 @@ async fn discovery_reuses_only_the_exact_idle_connection_at_capacity() {
     let mut open = slot.open.lock().await;
     let last_used = std::time::Instant::now();
     *open = Some(ServerSession {
+        gent: Some(registration.clone()),
         config: settings.clone(),
         endpoint: settings.endpoint(&[]).unwrap(),
         session,

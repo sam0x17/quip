@@ -5,9 +5,9 @@
 //! so these lines use the palette's fallback ANSI roles. The caller decides
 //! what each choice does; this module knows nothing about Cargo.
 
+use crate::terminal::events::Events;
 use crate::{TerminalMode, TuiError, palette::role, terminal::TerminalGuard};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures_util::StreamExt;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::{Line, Span};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
@@ -185,7 +185,7 @@ async fn inline<S, T>(
     // Keys typed before the prompt appeared were meant for something else.
     let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
     let mut interrupts = signal(SignalKind::interrupt())?;
-    let mut events = EventStream::new();
+    let mut events = Events::new()?;
     let shown = Instant::now();
     loop {
         let (width, height) = size(&terminal)?;

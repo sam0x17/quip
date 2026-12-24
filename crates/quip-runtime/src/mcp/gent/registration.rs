@@ -9,7 +9,9 @@ use quip_tools::{
     Cancellation, ObserverFuture, ProcessObserver, ToolContext, ToolError, ToolResult,
     mcp::McpSession,
 };
-use quip_types::{AgentPermissions, ContentBlock, ProcessIdentity, SessionId};
+use quip_types::{
+    AgentPermissions, ContentBlock, GentFileStamp as FileStamp, ProcessIdentity, SessionId,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -32,25 +34,6 @@ const STATUS_BYTES: usize = 8 * 1024 * 1024;
 struct Status {
     chat_discovery: bool,
     enabled: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    size: u64,
-    changed: (i64, i64),
-}
-
-impl From<fs::Metadata> for FileStamp {
-    fn from(file: fs::Metadata) -> Self {
-        Self {
-            device: file.dev(),
-            inode: file.ino(),
-            size: file.size(),
-            changed: (file.ctime(), file.ctime_nsec()),
-        }
-    }
 }
 
 /// Only retain identity and change stamps. Neither the discovery catalog
@@ -88,7 +71,7 @@ struct Database {
 pub(in crate::mcp) struct Unavailable;
 
 impl Discovery {
-    fn candidate(&self, settings: &SettingsStore) -> Option<Registration> {
+    pub(in crate::mcp) fn candidate(&self, settings: &SettingsStore) -> Option<Registration> {
         let (mcp, profile, policy) = match settings.load_cached() {
             Ok(snapshot) if snapshot.settings.agents.permissions == AgentPermissions::FULL => (
                 snapshot.settings.mcp.clone(),
@@ -203,6 +186,24 @@ impl Discovery {
 }
 
 impl Registration {
+    pub(super) fn binary(&self) -> FileStamp {
+        self.target.binary
+    }
+
+    pub(super) fn matches(&self, server: &McpServerSettings) -> bool {
+        &self.target.server == server
+    }
+
+    pub(super) fn paths(&self) -> (&Path, &Path) {
+        let McpServerSettings::Stdio {
+            executable, cwd, ..
+        } = &self.target.server
+        else {
+            unreachable!("native registration requires stdio")
+        };
+        (executable, cwd)
+    }
+
     pub(in crate::mcp) fn same_target(&self, other: &Self) -> bool {
         self.target == other.target
     }
@@ -374,7 +375,7 @@ fn confirmed(result: &ToolResult) -> Option<()> {
     .then_some(())
 }
 
-struct NoShell;
+pub(super) struct NoShell;
 
 impl ProcessObserver for NoShell {
     fn spawned(&self, _: ProcessIdentity) -> ObserverFuture<'_> {

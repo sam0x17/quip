@@ -87,8 +87,13 @@ impl App {
             self.view.removal_start = None;
             self.view.restart_start = None;
             self.view.reduction_start = None;
+            self.view.gent_start = None;
+            self.gent.drawn = None;
             let result = draw(self, frames, dirty);
             let visible = result.is_ok() && !self.terminal_unfocused;
+            let uncovered = visible && self.gent_uncovered();
+            self.gent
+                .frame(uncovered, uncovered && self.view.gent_start.is_some());
             self.removal_visible(visible && self.view.removal_start.is_some());
             self.restart
                 .visible(visible && self.view.restart_start.is_some());

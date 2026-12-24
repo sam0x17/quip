@@ -32,6 +32,10 @@ impl MailViews {
         self.0.signal_handle()
     }
 
+    pub(crate) fn gent_reviews(&self) -> Option<(&crate::mcp::Reviews, &crate::SettingsStore)> {
+        Some((&self.0.gent_reviews, self.0.saved_settings.as_ref()?))
+    }
+
     pub(crate) fn view(&self) -> quip_store::MailView {
         self.0.policy(self.0.settings()).mail_view()
     }
@@ -54,6 +58,7 @@ pub(super) struct Coordination {
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
     approvals: approval::Pending,
+    pub(super) gent_reviews: crate::mcp::Reviews,
     spawn_lock: Mutex<()>,
     engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
 }
@@ -88,6 +93,7 @@ impl Coordination {
             blobs,
             signal: Arc::new(Notify::new()),
             approvals: approval::Pending::default(),
+            gent_reviews: crate::mcp::Reviews::default(),
             spawn_lock: Mutex::new(()),
             engine_routes: config.engine_routes.clone(),
         }

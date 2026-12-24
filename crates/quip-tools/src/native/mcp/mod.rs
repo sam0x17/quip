@@ -11,7 +11,10 @@ use super::{
 use crate::{ToolError, ToolResult};
 use connection::{Connection, ServerTarget, map_service_error};
 use quip_types::ToolDefinition;
-use rmcp::model::{CallToolRequestParams, CallToolResponse, PaginatedRequestParams, Tool};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock as McpContent,
+    PaginatedRequestParams, Tool,
+};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -40,6 +43,7 @@ pub const INSTRUCTIONS_CUT: &str = "[Instructions cut at 16 KiB.]";
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 512 * 1024;
+const MAX_CONTROL_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 128 * 1024;
 const MAX_PAGES: usize = 16;
 const MAX_TOOLS: usize = 256;
@@ -247,8 +251,10 @@ impl McpSession {
         cancellation: &Cancellation,
         dispatch: impl Fn() -> bool,
     ) -> Result<ToolResult, McpError> {
-        self.call(name, arguments, context, cancellation, dispatch, true)
-            .await
+        let result = self
+            .call(name, arguments, context, cancellation, dispatch, true)
+            .await?;
+        output::convert(result, context).map_err(|error| McpError::Uncertain(Box::new(error)))
     }
 
     /// Dispatch only from a currently connected and unchanged discovery session.
@@ -260,8 +266,28 @@ impl McpSession {
         cancellation: &Cancellation,
         dispatch: impl Fn() -> bool,
     ) -> Result<ToolResult, McpError> {
-        self.call(name, arguments, context, cancellation, dispatch, false)
-            .await
+        let result = self
+            .call(name, arguments, context, cancellation, dispatch, false)
+            .await?;
+        output::convert(result, context).map_err(|error| McpError::Uncertain(Box::new(error)))
+    }
+
+    /// Read the first text block of a bounded, text-only control reply
+    /// on the existing advertised connection. Discard any trailing reminders.
+    /// Bypass output capture entirely so an invalid reply cannot create
+    /// artifacts. The caller must validate the text before exposing any fields.
+    pub async fn call_advertised_text_if(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        context: &ToolContext,
+        cancellation: &Cancellation,
+        dispatch: impl Fn() -> bool,
+    ) -> Result<String, McpError> {
+        let result = self
+            .call(name, arguments, context, cancellation, dispatch, false)
+            .await?;
+        control_text(result, context).map_err(|error| McpError::Uncertain(Box::new(error)))
     }
 
     async fn call(
@@ -272,7 +298,7 @@ impl McpSession {
         cancellation: &Cancellation,
         dispatch: impl Fn() -> bool,
         allow_rediscovery: bool,
-    ) -> Result<ToolResult, McpError> {
+    ) -> Result<CallToolResult, McpError> {
         if !dispatch() {
             return Err(McpError::Disabled);
         }
@@ -331,8 +357,8 @@ impl McpSession {
             }
         })
         .await;
-        let result = match result {
-            Ok(result) => result,
+        match result {
+            Ok(result) => Ok(result),
             Err(error) => {
                 if matches!(
                     error,
@@ -342,13 +368,12 @@ impl McpSession {
                 }
                 // JSON-RPC method/parameter rejections and authentication refusals
                 // report that the tool request was rejected before execution.
-                return Err(match error {
+                Err(match error {
                     McpError::Remote(-32601 | -32602) | McpError::Authentication => error,
                     _ => McpError::Uncertain(Box::new(error)),
-                });
+                })
             }
-        };
-        output::convert(result, context).map_err(|error| McpError::Uncertain(Box::new(error)))
+        }
     }
 
     async fn discover(
@@ -382,6 +407,38 @@ impl McpSession {
             }
         }
     }
+}
+
+fn control_text(result: CallToolResult, context: &ToolContext) -> Result<String, McpError> {
+    const INVALID: &str = "expected a successful plain text reply";
+    if result.is_error == Some(true) || result.meta.is_some() || result.structured_content.is_some()
+    {
+        return Err(McpError::Protocol(INVALID));
+    }
+    if result.content.len() > 64 {
+        return Err(McpError::ResponseLimit);
+    }
+    // Gent may append Inbox reminders as separate blocks. Only the first
+    // block carries the reply. Charge all blocks against the same limits.
+    let mut first = None;
+    let mut bytes = MAX_CONTROL_TEXT_BYTES.min(context.limits.max_inline_bytes);
+    let mut lines = context.limits.max_inline_lines;
+    for item in result.content {
+        let McpContent::Text(block) = item else {
+            return Err(McpError::Protocol(INVALID));
+        };
+        if block.meta.is_some() || block.annotations.is_some() {
+            return Err(McpError::Protocol(INVALID));
+        }
+        bytes = bytes
+            .checked_sub(block.text.len())
+            .ok_or(McpError::ResponseLimit)?;
+        lines = lines
+            .checked_sub(block.text.lines().count())
+            .ok_or(McpError::ResponseLimit)?;
+        first.get_or_insert(block.text);
+    }
+    first.ok_or(McpError::Protocol(INVALID))
 }
 
 type DiscoveredTools = (BTreeMap<String, String>, Vec<ToolDefinition>);

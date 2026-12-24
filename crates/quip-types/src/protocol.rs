@@ -872,6 +872,15 @@ pub enum ClientAction {
     /// shows.
     GetMailboxSummary {
         session_id: SessionId,
+        /// Advertise support on the submitting terminal connection only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gent_secrets: bool,
+    },
+    /// Available only in response to a review on this connection.
+    GentSecretDecision {
+        session_id: SessionId,
+        review: CommandId,
+        decision: GentSecretDecision,
     },
     /// Background jobs still running: one chat's, or every chat's.
     ListJobs {
@@ -1238,6 +1247,9 @@ pub enum ServerResult {
     Agents(Vec<AgentRecord>),
     AgentInbox(Vec<AgentInboxItem>),
     MailboxSummary(Box<MailboxSummary>),
+    GentSecretReviewed {
+        launch: Option<Box<GentSecretLaunch>>,
+    },
     Jobs(Vec<JobRecord>),
     TimerCancelled(bool),
     WakeTimerCancelled(bool),

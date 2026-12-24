@@ -846,6 +846,7 @@ async fn recover_a_long_child_report_in_pages() {
     let ServerResult::MailboxSummary(active) = ask(
         &mut client,
         ClientAction::GetMailboxSummary {
+            gent_secrets: false,
             session_id: root.id,
         },
     )

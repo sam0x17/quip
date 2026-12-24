@@ -563,8 +563,14 @@ async fn a_direct_parent_question_gets_one_prose_answer_and_leaves_the_child_clo
     assert_eq!(after.state, AgentState::Complete);
     assert_eq!(after.result, child.result);
     for session_id in [root.id, child.id] {
-        let ServerResult::MailboxSummary(view) =
-            ask(&mut client, ClientAction::GetMailboxSummary { session_id }).await
+        let ServerResult::MailboxSummary(view) = ask(
+            &mut client,
+            ClientAction::GetMailboxSummary {
+                gent_secrets: false,
+                session_id,
+            },
+        )
+        .await
         else {
             panic!("expected a mailbox summary");
         };

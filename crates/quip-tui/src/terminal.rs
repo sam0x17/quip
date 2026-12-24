@@ -28,8 +28,11 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) mod events;
+pub(crate) mod gent;
 #[cfg(test)]
 pub(crate) mod model;
+mod readiness;
 mod synchronized;
 mod title;
 
@@ -458,8 +461,8 @@ impl TerminalGuard {
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
-            // Like the upstream alternate screen, fullscreen also reports focus
-            // changes, so a drag the terminal loses ends there.
+            // Track focus in both layouts. A foreground handoff in regular
+            // mode must also notice a focus change during approval.
             if mode == TerminalMode::Fullscreen {
                 execute!(
                     output,
@@ -469,6 +472,8 @@ impl TerminalGuard {
                     EnableFocusChange
                 )?;
                 capture_mouse(&mut output)?;
+            } else {
+                execute!(output, EnableFocusChange)?;
             }
             enable_keyboard(&mut output)?;
             keyboard = true;
@@ -526,9 +531,9 @@ impl TerminalGuard {
         self.mode = TerminalMode::Regular;
         execute!(
             output,
-            DisableFocusChange,
             DisableMouseCapture,
             LeaveAlternateScreen,
+            EnableFocusChange,
             Hide
         )?;
         enable_keyboard(&mut output)?;
@@ -643,14 +648,34 @@ impl TerminalGuard {
         Ok(())
     }
 
-    pub fn suspend(&mut self) -> Result<(), TuiError> {
+    fn clear_for_handoff(&mut self) -> Result<(), TuiError> {
         if self.mode == TerminalMode::Regular {
             let size = self.terminal.size()?;
             self.draw_inline(size.width, size.height, Vec::new())?;
         }
         self.title.restore(&mut io::stdout().lock())?;
+        Ok(())
+    }
+
+    pub fn suspend(&mut self) -> Result<(), TuiError> {
+        self.clear_for_handoff()?;
         restore(self.mode, &mut self.keyboard)?;
         self.active = false;
+        Ok(())
+    }
+
+    /// Keep the tty raw and echo disabled even in the gaps before and
+    /// after Gent owns it. The original guard restores the shell on error.
+    pub(crate) async fn private_entry(
+        &mut self,
+        handoff: impl Future<Output = ()>,
+    ) -> Result<(), TuiError> {
+        self.clear_for_handoff()?;
+        restore_display(self.mode, &mut self.keyboard)?;
+        handoff.await;
+        let resumed = Self::enter(self.mode)?;
+        self.active = false;
+        *self = resumed;
         Ok(())
     }
 }
@@ -913,7 +938,10 @@ fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
 }
 
 fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
-    let raw = disable_raw_mode();
+    disable_raw_mode().and(restore_display(mode, keyboard))
+}
+
+fn restore_display(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
     let mut output = io::stdout();
     // A frame cut short by a panic or a failed write can leave a synchronized
     // update open. End it first, as the upstream exit restore does, so the
@@ -925,22 +953,18 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         Ok(())
     };
     let alternate = if mode == TerminalMode::Fullscreen {
-        execute!(
-            output,
-            DisableFocusChange,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        )
+        execute!(output, DisableMouseCapture, LeaveAlternateScreen)
     } else {
         Ok(())
     };
     let screen = execute!(
         output,
+        DisableFocusChange,
         DisableBracketedPaste,
         SetAttribute(Attribute::Reset),
         Show
     );
-    raw.and(synchronized)
+    synchronized
         .and(restored_keyboard)
         .and(alternate)
         .and(screen)

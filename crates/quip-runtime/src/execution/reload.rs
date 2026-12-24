@@ -97,6 +97,7 @@ async fn restart(
         _activity: None,
         first: None,
         mcp_review: None,
+        gent_submission: None,
         caller: crate::perf_trace::daemon::Caller::current(),
     });
     if let Err(error) = sent {

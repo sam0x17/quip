@@ -499,7 +499,16 @@ fn polls(
                         };
                         black_box(ask(client, preview).await);
                     }
-                    black_box(ask(client, ClientAction::GetMailboxSummary { session_id }).await);
+                    black_box(
+                        ask(
+                            client,
+                            ClientAction::GetMailboxSummary {
+                                gent_secrets: false,
+                                session_id,
+                            },
+                        )
+                        .await,
+                    );
                 }
                 client
             });

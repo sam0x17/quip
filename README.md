@@ -207,6 +207,16 @@ Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the
 
 Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. To pause the work and close, press Ctrl-C twice within half a second.
 
+### Give a chat a key through Gent
+
+In a saved chat registered with Gent, tell Quip what the key is for. **Keep the value out of the chat.** If your Gent installation supports private entry, Quip shows the request, the host and any receiving chat. Check the destination before authorizing a transfer with **F6** and confirming with **Enter**.
+
+When Quip can confirm that this local terminal has focus, press **F10** to open Gent. Wait for Gent’s masked prompt, then press **Enter** to submit or **Esc** to cancel. When Quip invites you to resume typing, press **Esc**. If the terminal stops reporting its cursor position, **Esc** retries the check and **Ctrl+D** detaches and discards your draft.
+
+With `quip connect`, or if Quip only offers manual entry, run the displayed `gent secret enter REQUEST_ID` in another terminal on the named host. Press **F8** in Quip to check the result. Requests expire after five minutes. Quip never reopens the helper automatically.
+
+Gent saves the value in a private file on the receiving host. The chat receives a file path on installation. **Programs running as the same OS user, including full-access tools, can read that file.** A delivery receipt alone doesn’t establish that the application accepted the key.
+
 ### Goals and agents
 
 Start a goal in a chat with `/goal` followed by an objective. Quip continues across turns. To add acceptance criteria, use Shift+Enter or Ctrl+J to insert a newline and start each criterion with `- `.

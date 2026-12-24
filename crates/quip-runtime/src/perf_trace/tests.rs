@@ -245,7 +245,10 @@ fn action_names_come_from_the_frame_tag() {
             newest_first: false,
             before: None,
         },
-        ClientAction::GetMailboxSummary { session_id },
+        ClientAction::GetMailboxSummary {
+            gent_secrets: false,
+            session_id,
+        },
         ClientAction::ListJobs { session_id: None },
         ClientAction::KillJob {
             job_id: JobId::new(),

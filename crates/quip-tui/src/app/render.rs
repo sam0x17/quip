@@ -121,6 +121,8 @@ pub(super) struct TranscriptView {
     pub restart_start: Option<usize>,
     /// First row of a complete context choice, before inline clipping.
     pub reduction_start: Option<usize>,
+    /// First row of the entire Gent decision, including its destination.
+    pub gent_start: Option<usize>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -192,7 +194,7 @@ impl App {
             self.history_cells = Default::default();
             return;
         }
-        if self.draw_image_viewer(frame) {
+        if !self.gent.busy() && self.draw_image_viewer(frame) {
             return;
         }
         let mut surface = self.surface(area.width, area.height);
@@ -489,6 +491,7 @@ impl App {
                 &mut self.view.removal_start,
                 &mut self.view.restart_start,
                 &mut self.view.reduction_start,
+                &mut self.view.gent_start,
             ]
             .into_iter()
             .flatten()
@@ -512,6 +515,24 @@ impl App {
         self.agent_panel.clear_hits();
         self.view.editor_keys = false;
         self.view.focus = None;
+        // Gent consumes all typing during handoff and return. Give the
+        // instructions for releasing input priority over delayed dialogs.
+        if let Some(dock) = self.gent_transition(width) {
+            let (document, prompts) = if self.dock_only() {
+                (DocumentView::default(), Vec::new())
+            } else {
+                self.document_view(width)
+            };
+            if dock.len() + usize::from(!self.fullscreen) <= usize::from(height) {
+                self.view.gent_start = Some(document.len());
+            }
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         // Before any chat is shown, the trust question is the whole screen.
         if self.trust_startup() {
             return Surface {
@@ -852,6 +873,14 @@ impl App {
         if let Some(rows) = self.reload_rows(width) {
             dock.extend(rows);
             dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        if let Some(dock) = self.gent_panel(width, height, document.len()) {
             return Surface {
                 document,
                 prompts,
@@ -1320,6 +1349,7 @@ impl App {
             &mut self.view.removal_start,
             &mut self.view.restart_start,
             &mut self.view.reduction_start,
+            &mut self.view.gent_start,
         ] {
             *start = start.filter(|row| *row >= first_visible);
         }

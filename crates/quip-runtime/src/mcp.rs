@@ -26,6 +26,7 @@
 //! applying the saved enabled flag clears it.
 
 mod gent;
+pub(crate) use gent::reviews::Reviews;
 mod project_view;
 mod registration;
 pub(crate) mod view;
@@ -129,6 +130,8 @@ pub(crate) enum Access {
 }
 
 pub(crate) struct McpServers {
+    reviews: Reviews,
+    native: Option<(crate::journal::JournalHandle, crate::RuntimePaths)>,
     settings: SettingsStore,
     settings_path: String,
     agents_from_settings: bool,
@@ -154,6 +157,10 @@ pub(crate) struct McpServers {
 
 #[derive(Default)]
 struct Chat {
+    /// Last authorized transfer on this chat. Identical status reads never
+    /// infer fresh authorization from a saved tool result.
+    transfer: SyncMutex<Option<gent::Transfer>>,
+    entry_attempts: SyncMutex<HashMap<String, gent::secrets::EntryAttempt>>,
     /// One slot per global server the chat has used.
     slots: SyncMutex<BTreeMap<String, Arc<Slot>>>,
     health: SyncMutex<BTreeMap<String, Health>>,
@@ -421,6 +428,8 @@ impl<K> Slot<K> {
 }
 
 struct ServerSession<K = McpServerSettings> {
+    /// Native target as it was when this process was started.
+    gent: Option<gent::Registration>,
     /// What the session was opened for: a global server's settings, or the
     /// project server a trust decision admitted.
     config: K,
@@ -601,6 +610,8 @@ fn record<K: Clone + PartialEq>(
 }
 
 struct TurnTools {
+    reviews: Reviews,
+    native: Option<(crate::journal::JournalHandle, crate::RuntimePaths)>,
     ephemeral: bool,
     /// A child chat's adapter, which serves only servers with one connection
     /// per chat, never a root chat's connection.
@@ -649,8 +660,10 @@ impl McpServers {
         agents_from_settings: bool,
         added: Arc<Notify>,
         trust: Arc<ProjectTrust>,
+        reviews: Reviews,
     ) -> Self {
         Self {
+            reviews,
             trust: Some(trust),
             // An embedded execution without a settings profile keeps its
             // caller's explicit configuration.
@@ -683,6 +696,8 @@ impl McpServers {
             settings,
             settings_path,
             agents_from_settings,
+            reviews: Reviews::default(),
+            native: None,
             gent: gent::Discovery::default(),
             registration: None,
             chats: Chats::default(),
@@ -755,6 +770,8 @@ impl McpServers {
             let _ = chat.set(existing);
         }
         TurnTools {
+            reviews: self.reviews.clone(),
+            native: self.native.clone(),
             ephemeral,
             child: false,
             trust: self.trust.clone().zip(trust),
@@ -1380,6 +1397,7 @@ impl McpServers {
         let (now, idle_timeout) = (self.clock.now(), self.idle_timeout);
         let idle = |since: Instant| now.saturating_duration_since(since) >= idle_timeout;
         let admitted = self.admitted_projects();
+        let now_secs = crate::now_ms() / 1000;
         let mut closed = Vec::new();
         let mut closed_project = Vec::new();
         self.chats().retain(|session, chat| {
@@ -1458,7 +1476,18 @@ impl McpServers {
                 settings.get(name) == Some(&status.config)
                     && (turn_running || slots.contains_key(name) || !idle(status.observed))
             });
-            project_kept || !health.is_empty() || !slots.is_empty() || Arc::strong_count(chat) > 1
+            // A Gent request outlives the MCP idle timeout. Retain its
+            // one-shot decisions until expiry without keeping a connection.
+            project_kept
+                || !health.is_empty()
+                || !slots.is_empty()
+                || Arc::strong_count(chat) > 1
+                || chat
+                    .entry_attempts
+                    .lock()
+                    .expect("Gent entry attempts")
+                    .values()
+                    .any(|attempt| attempt.live(now_secs))
         });
         if !closed.is_empty() || !closed_project.is_empty() {
             self.cleanup = Some(tokio::task::spawn_blocking(move || {
@@ -1557,7 +1586,7 @@ impl McpServers {
         }
     }
 
-    /// Whether the chat has an entry: connections, statuses or a turn.
+    /// Whether this chat has a turn, connections, statuses or pending Gent decisions.
     pub(crate) fn tracks(&self, session: SessionId) -> bool {
         self.chats().contains_key(&session)
     }
@@ -1650,6 +1679,9 @@ impl AttemptJob {
             Err(error) => return Some((false, Outcome::Failed(error.to_string()))),
         };
         let cancellation = Cancellation::new();
+        let gent = (self.name == "gent")
+            .then(|| self.gent.candidate(&self.store))
+            .flatten();
         // The server starts when discovery is first polled, so a slot
         // retired before then starts nothing.
         let discovered = tokio::select! {
@@ -1680,6 +1712,7 @@ impl AttemptJob {
         );
         let instructions = session.instructions().map(str::to_owned);
         let fresh = ServerSession {
+            gent,
             config: self.settings.clone(),
             endpoint: self.endpoint.clone(),
             session,
@@ -1980,6 +2013,7 @@ impl TurnTools {
             let session = McpSession::new(name.to_owned(), endpoint.clone())
                 .map_err(|error| error.to_string())?;
             *open = Some(ServerSession {
+                gent: None,
                 config: config.clone(),
                 endpoint,
                 session,
@@ -1998,6 +2032,9 @@ impl TurnTools {
             return Ok(definitions);
         }
         slot.withdraw();
+        if !entry.session.is_connected() && scope == McpServerScope::Global && name == "gent" {
+            entry.gent = self.gent.candidate(&self.settings);
+        }
         let result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(cancellation)).await;
         let connected = entry.session.is_connected();
         let error = match result {
@@ -2267,6 +2304,9 @@ impl ExternalTools for TurnTools {
             }
             // A project server's instructions come from the repository, not
             // the user, so they never reach the system prompt.
+            if self.child || self.native.is_none() || self.project_defines("gent") {
+                definitions.retain(|tool| gent::secret_tool(&tool.name).is_none());
+            }
             *self.instructions.lock().expect("MCP instructions lock") = instructions;
             definitions
         })
@@ -2315,6 +2355,14 @@ impl ExternalTools for TurnTools {
                         &cause,
                     ));
                 }
+            }
+            if let Some(raw) = gent::secret_tool(name) {
+                if server != "gent" || self.child || self.project_defines(server) {
+                    return refusal(gent::UNAVAILABLE);
+                }
+                return self
+                    .call_gent(name, raw, arguments, context, cancellation)
+                    .await;
             }
             let chat = self.chat.get();
             // A project server that offered this run the tool serves it,
@@ -2444,7 +2492,19 @@ fn chat_tools(
     mut definitions: Vec<ToolDefinition>,
 ) -> (Vec<ToolDefinition>, Vec<McpToolView>) {
     let raw: HashMap<&str, &str> = session.offered_tools().collect();
-    if scope == McpServerScope::Global && matches!(endpoint, McpEndpoint::Stdio { .. }) {
+    // Private operations never fall through to generic MCP conversion,
+    // including when a long alias causes a provider name to be shortened.
+    let global_stdio =
+        scope == McpServerScope::Global && matches!(endpoint, McpEndpoint::Stdio { .. });
+    definitions.retain(|tool| {
+        !raw.get(tool.name.as_str())
+            .is_some_and(|name| gent::reserved(name))
+            || (global_stdio
+                && !ephemeral
+                && tool.name.starts_with("mcp__gent__")
+                && gent::secret_tool(&tool.name).is_some())
+    });
+    if global_stdio {
         gent::configure_wakes(&raw, &mut definitions, ephemeral);
     }
     let views = definitions

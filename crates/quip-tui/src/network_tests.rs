@@ -57,6 +57,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         goal_card: None,
         agent_card: None,
         mailbox: None,
+        gent_review: None,
         goal_refresh: None,
         chat_model_state: None,
         retry_model_read: false,
@@ -960,6 +961,21 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
     })
     .await
     .expect("the held prompt must be accepted");
+}
+
+/// An immediate saved-chat submission opts in on the submitting socket
+/// before any upload or turn. A queue mutation skips this exchange.
+async fn after_prompt_opt_in(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    poll: &ClientRequest,
+    id: SessionId,
+) -> ClientRequest {
+    assert!(matches!(
+        poll.action,
+        ClientAction::GetMailboxSummary { session_id, gent_secrets: true } if session_id == id
+    ));
+    reply(stream, poll, ServerResult::MailboxSummary(Box::default())).await;
+    read_request(stream).await
 }
 
 async fn reply_to_template(
@@ -2209,7 +2225,8 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             assert!(matches!(&request.action, ClientAction::ExpandPromptTemplate { input, .. } if input == "/review first"));
             reply_result(&mut stream, &request, Err(ProtocolError::new(ErrorCode::Conflict, "template unavailable"))).await;
             reply_to_template(&mut stream, id, "/review second", "expanded body").await;
-            let request = read_request(&mut stream).await;
+            let poll = read_request(&mut stream).await;
+            let request = after_prompt_opt_in(&mut stream, &poll, id).await;
             let ClientAction::StartTurn(ref start) = request.action else { panic!() };
             let Command::BeginTurn { ref message, session_id, .. } = start.command else { panic!() };
             assert_eq!(session_id, id);
@@ -2249,6 +2266,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             supersede: None,
             from_queue: None,
         }).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::MailboxSummary { session_id, summary: Some(_) }) if session_id == id));
         assert!(matches!(rx.recv().await, Some(Update::Error {draft: Some(draft), ..}) if draft == corrected));
         server.await.unwrap();
     }).await.expect("attachment and template retry must finish");
@@ -2471,7 +2489,8 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             reply_to_template(&mut stream, id, draft, &expected).await;
-            let request = read_request(&mut stream).await;
+            let poll = read_request(&mut stream).await;
+            let request = after_prompt_opt_in(&mut stream, &poll, id).await;
             let ClientAction::StoreTextBlob { base64 } = request.action else {
                 panic!()
             };
@@ -5504,6 +5523,10 @@ async fn expand_twice_then_send(
     let (_directory, paths, listener) = fixture();
     let (session, branch) = session();
     let id = session.id;
+    let action = action(session.clone(), branch.clone());
+    // Only an expansion has connected this fixture before submission.
+    // A restored literal opens a new socket with the turn itself.
+    let opt_in = !answers.is_empty() && matches!(action, Action::Submit { .. });
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(socket);
@@ -5522,6 +5545,11 @@ async fn expand_twice_then_send(
             return None;
         }
         let request: ClientRequest = serde_json::from_str(&line).unwrap();
+        let request = if opt_in {
+            after_prompt_opt_in(&mut stream, &request, id).await
+        } else {
+            request
+        };
         let refusal = ProtocolError::new(ErrorCode::Conflict, "fixture refusal");
         reply_result(&mut stream, &request, Err(refusal)).await;
         Some(request.action)
@@ -5529,9 +5557,9 @@ async fn expand_twice_then_send(
     let mut worker = worker(paths);
     let (updates, mut rx) = mpsc::channel(16);
     worker.updates = updates;
-    worker.attached = Some(session.clone());
-    worker.branch = Some(branch.clone());
-    worker.handle(action(session, branch)).await.unwrap();
+    worker.attached = Some(session);
+    worker.branch = Some(branch);
+    worker.handle(action).await.unwrap();
     drop(worker);
     let sent = server.await.unwrap();
     let mut emitted = Vec::new();
@@ -5904,7 +5932,8 @@ async fn a_skill_command_waits_for_a_slow_expansion_on_the_same_connection() {
         // Only the daemon's refusal of the turn is an error.
         assert!(matches!(
             updates.as_slice(),
-            [Update::Error { message, .. }] if message.ends_with("fixture refusal")
+            [Update::MailboxSummary { summary: Some(_), .. }, Update::Error { message, .. }]
+                if message.ends_with("fixture refusal")
         ));
     })
     .await
@@ -7578,7 +7607,7 @@ async fn mailbox_summary_is_polled_on_the_tick() {
                 reply(&mut stream, &request, ServerResult::ActiveRun(None)).await;
                 let request = read_request(&mut stream).await;
                 assert!(
-                    matches!(request.action, ClientAction::GetMailboxSummary { session_id } if session_id == id),
+                    matches!(request.action, ClientAction::GetMailboxSummary { session_id, gent_secrets: true } if session_id == id),
                     "{:?}",
                     request.action
                 );
@@ -7740,7 +7769,7 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
                 reply(&mut stream, &list, ServerResult::Agents(records[range].to_vec())).await;
             }
             let summary = read_request(&mut stream).await;
-            assert!(matches!(summary.action, ClientAction::GetMailboxSummary { session_id } if session_id == root));
+            assert!(matches!(summary.action, ClientAction::GetMailboxSummary { session_id, gent_secrets: false } if session_id == root));
             reply(&mut stream, &summary, ServerResult::MailboxSummary(Box::new(MailboxSummary {
                 active_agents: vec![ActiveAgent {
                     agent_id: active, name: "Turing".into(), state: AgentState::Running, model: Some("fixture".into()),
@@ -10156,6 +10185,9 @@ async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_f
     .await
     .unwrap();
 }
+
+#[path = "network/gent_tests.rs"]
+mod gent;
 
 #[path = "network/summaries_tests.rs"]
 mod summaries;

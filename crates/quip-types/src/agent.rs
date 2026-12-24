@@ -1208,6 +1208,8 @@ pub struct MailboxSummary {
     pub active_agents: Vec<ActiveAgent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_model_review: Option<ChildModelReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gent_secret: Option<Box<GentSecretReview>>,
     pub cursor: MailboxCursor,
     /// Unanswered questions this chat was asked, oldest first, at most
     /// [`MailboxSummary::LINES`].
@@ -1969,4 +1971,66 @@ pub struct AgentControlRequest {
     pub id: CommandId,
     pub session_id: SessionId,
     pub command: AgentUserCommand,
+}
+
+/// File identity at the time of the native Gent registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GentFileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl From<std::fs::Metadata> for GentFileStamp {
+    fn from(file: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: file.dev(),
+            inode: file.ino(),
+            size: file.size(),
+            changed: (file.ctime(), file.ctime_nsec()),
+        }
+    }
+}
+
+/// Local helper arguments from the authenticated native Gent binding.
+/// These identify a request. The helper alone reads the submitted value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GentSecretLaunch {
+    pub binary: GentFileStamp,
+    pub executable: std::path::PathBuf,
+    pub home: std::path::PathBuf,
+    pub request_id: String,
+    pub chat_id: String,
+    pub registration_generation: u64,
+    pub node_id: String,
+    pub expires_at: u64,
+}
+
+/// Transient review for one native Gent request on its submitting connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GentSecretReview {
+    pub id: CommandId,
+    pub request_id: String,
+    pub purpose: String,
+    pub chat_id: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub registration_generation: u64,
+    pub expires_at: u64,
+    pub recipient: Option<String>,
+    /// True only before a collector asks Gent to send to another chat.
+    pub authorize: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GentSecretDecision {
+    Allow,
+    Open,
+    Skip,
+    /// Check status on the original connection, including after cancellation.
+    Done,
 }

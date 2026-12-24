@@ -170,6 +170,12 @@ pub(super) struct Copying {
     pub(super) last_error: Option<String>,
 }
 
+impl Copying {
+    pub(super) fn in_progress(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 /// A transient message at the top right of the fullscreen view, an entry of the upstream
 /// `AltScreenFlashContainer`.
 #[derive(Clone, Debug, PartialEq, Eq)]

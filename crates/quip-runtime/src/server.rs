@@ -1343,6 +1343,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     if peer.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
+    let gent = mail_views
+        .as_ref()
+        .and_then(|views| views.gent_reviews())
+        .map(|(reviews, settings)| reviews.connection(&durable, settings));
     let mut binding = Binding::default();
     let mut anonymous_count = AnonymousCount::default();
     // Persistent binds share a journal, so remember the exact session too.
@@ -1371,6 +1375,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let request: ClientRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
+                if let Some(gent) = &gent {
+                    gent.disconnect();
+                }
                 let Some(response) = undecodable(&frame, &error) else {
                     return Err(error.into());
                 };
@@ -1390,6 +1397,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         }
         if let Some(traced) = &mut traced {
             traced.decoded();
+        }
+        if let Some(gent) = &gent {
+            if request.version != PROTOCOL_VERSION {
+                gent.disconnect();
+            } else {
+                gent.observe(&request.action);
+            }
         }
         // Session references always name persistent chats. Looking one up
         // must not change which chat subsequent requests use.
@@ -1436,6 +1450,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
                 | ClientAction::DecideMemoryMigration { .. }
+                | ClientAction::GentSecretDecision { .. }
                 | ClientAction::KillJob { .. }
                 | ClientAction::StoreBlobPart { .. }
                 | ClientAction::StoreImageBlob { .. }
@@ -1466,8 +1481,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let accepts_lifecycle = request.version == LIFECYCLE_PROTOCOL_VERSION
             && matches!(request.action, ClientAction::Lifecycle(_));
         let may_set_launch = std::mem::take(&mut first_request);
+        let gent_poll = matches!(&request.action, ClientAction::GetMailboxSummary { session_id, gent_secrets: true }
+            if inspection_session.is_none_or(|id| id == *session_id));
         let poll = match &request.action {
-            ClientAction::GetMailboxSummary { session_id } if bound.is_none() => Some(*session_id),
+            ClientAction::GetMailboxSummary { session_id, .. } if bound.is_none() => {
+                Some(*session_id)
+            }
             _ => None,
         };
         let decision = match &request.action {
@@ -1529,6 +1548,39 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "Only a user terminal can change chat models, start or approve a child through this interface",
             ))
+        } else if let ClientAction::GentSecretDecision {
+            session_id,
+            review,
+            decision,
+        } = request.action
+        {
+            let reviewed = if bound.is_none()
+                && !tool_connection
+                && !quip_tools::is_tool_process(pid)
+                && let Some(gent) = &gent
+            {
+                tokio::select! {
+                    biased;
+                    () = hung_up(&mut stream) => return Ok(()),
+                    answer = tokio::time::timeout(Duration::from_secs(5), gent.decide(session_id, review, decision)) => {
+                        match answer {
+                            Ok(answer) if !quip_tools::is_tool_process(pid) => answer,
+                            _ => {
+                                gent.disconnect();
+                                None
+                            }
+                        }
+                    },
+                }
+            } else {
+                None
+            };
+            reviewed.ok_or_else(|| {
+                protocol(
+                    ErrorCode::Conflict,
+                    "This terminal has no current Gent request for that chat.",
+                )
+            })
         } else if let Some((session, id, allow)) = decision {
             if bound.is_none()
                 && offered == Some((session, id))
@@ -2231,7 +2283,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     } else {
                         None
                     };
+                    let gent_submission = match (&gent, &request.action) {
+                        (Some(gent), ClientAction::StartTurn(command))
+                            if bound.is_none()
+                                && !tool_connection
+                                && !quip_tools::is_tool_process(pid) =>
+                        {
+                            gent.submit(command)
+                        }
+                        _ => None,
+                    };
                     match control.try_send(Control {
+                        gent_submission,
                         action: request.action,
                         first,
                         mcp_review,
@@ -2428,6 +2491,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     child.model_wait_started_at_ms = since;
                 }
             }
+            if gent_poll && let Some(gent) = &gent {
+                summary.gent_secret = gent.poll(session).await;
+            }
             summary.child_model_review = views.poll_review(session);
             offered = summary.child_model_review.as_ref().map(|r| (session, r.id));
         }
@@ -2560,7 +2626,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
-        ClientAction::DecideMemoryMigration { session_id, .. } => Some(*session_id),
+        ClientAction::DecideMemoryMigration { session_id, .. }
+        | ClientAction::GentSecretDecision { session_id, .. } => Some(*session_id),
         ClientAction::SessionEnvironment(request) => match &request.command {
             Command::RefreshSessionEnvironment { session_id, .. }
             | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
@@ -2589,6 +2656,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::DecideMemoryMigration { .. }
+        | ClientAction::GentSecretDecision { .. }
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
         | ClientAction::CancelTimer { .. }
@@ -2751,6 +2819,7 @@ fn dispatch(
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::DecideMemoryMigration { .. }
+        | ClientAction::GentSecretDecision { .. }
         | ClientAction::KillJob { .. }
         | ClientAction::Mcp(_)
         | ClientAction::DeliverExternalMail(_) => {
@@ -2858,9 +2927,9 @@ fn dispatch(
             &assignments,
             now_ms(),
         )?),
-        ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
-            store.mailbox_summary(session_id, view, now_ms())?,
-        )),
+        ClientAction::GetMailboxSummary { session_id, .. } => ServerResult::MailboxSummary(
+            Box::new(store.mailbox_summary(session_id, view, now_ms())?),
+        ),
         ClientAction::ListJobs { session_id } => {
             ServerResult::Jobs(store.running_jobs(session_id)?)
         }
