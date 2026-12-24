@@ -50,6 +50,27 @@ fn chat_notes_are_private_lazy_and_inherited_only_once() {
 }
 
 #[test]
+fn full_size_notes_survive_oversized_edits_and_can_be_shortened_in_place() {
+    let (_temp, memory, id, _) = fixture();
+    let copy = memory.working(id).unwrap();
+    let line = "- Keep this ★\n";
+    let notes = line.repeat(1024 * 1024 / line.len());
+    assert_eq!(notes.len(), 1024 * 1024);
+    fs::write(copy.path(), &notes).unwrap();
+    copy.flush().unwrap();
+
+    fs::write(copy.path(), format!("{notes}x")).unwrap();
+    assert_eq!(copy.flush().unwrap_err(), FULL);
+    assert_eq!(memory.read(id).unwrap(), notes);
+
+    let revised = notes.strip_suffix(line).unwrap();
+    fs::write(copy.path(), revised).unwrap();
+    copy.flush().unwrap();
+    let reopened = Memory::new(&memory.state).working(id).unwrap();
+    assert_eq!(fs::read_to_string(reopened.path()).unwrap(), revised);
+}
+
+#[test]
 fn recall_refreshes_a_clean_copy_and_keeps_a_conflicting_edit_private() {
     let (_temp, memory, id, _) = fixture();
     let parent = memory.working(id).unwrap();

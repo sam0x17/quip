@@ -840,14 +840,15 @@ impl CoordinatedTools for ModelCoordination {
                 .await
                 .ok()?
                 .ok()?;
-            if notes.len() > 4096 {
-                let mut end = 4096;
+            const PREVIEW_BYTES: usize = 4 * 1024;
+            if notes.len() > PREVIEW_BYTES {
+                let mut end = PREVIEW_BYTES;
                 while !notes.is_char_boundary(end) {
                     end -= 1;
                 }
                 let boundary = notes[..end].rfind('\n').filter(|n| *n > 0).unwrap_or(end);
                 notes.truncate(boundary);
-                notes.push_str("\n[More notes in MEMORY.md. Use read or grep.]");
+                notes.push_str("\n[More notes in MEMORY.md. Use grep or read by line range.]");
             }
             Some(notes)
         })

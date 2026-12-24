@@ -20,10 +20,12 @@ pub(crate) use working::Working;
 const NOTES: &str = "MEMORY.md";
 const DECISION: &str = "migration.json";
 const LOCK: &str = "memory.lock";
-const MAX_BYTES: usize = 24 * 1024;
+// Storage and temporary edits use this limit. Only a short preview goes
+// into the model request. File tools can search the full document.
+const MAX_BYTES: usize = 1024 * 1024;
 const MAX_DECISION: usize = 1024;
 const FORMAT: &str = "Use UTF-8 Markdown without control characters in MEMORY.md.";
-const FULL: &str = "Chat memory is full (24 KiB). Consolidate older notes first.";
+const FULL: &str = "MEMORY.md exceeds 1 MiB. The saved copy is unchanged. Shorten the temporary file and try again.";
 const CONFLICT: &str = "Another writer changed chat memory. Your unsaved edits remain only in this turn's temporary file. Review them now and reconcile with the saved notes in a new turn.";
 const STORAGE: &str = "Cannot access private chat memory. Check the Quip state directory, file ownership, permissions and sizes.";
 

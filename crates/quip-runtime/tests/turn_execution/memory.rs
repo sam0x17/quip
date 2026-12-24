@@ -195,6 +195,74 @@ async fn ordinary_search_and_in_place_edit_sync_through_the_daemon() {
 }
 
 #[tokio::test]
+async fn large_memory_has_a_small_preview_and_a_searchable_editable_tail() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    store_note(&mut client, &listener, &session).await;
+    let saved = fixture
+        .paths
+        .state
+        .join("memory")
+        .join(session.id.to_string())
+        .join("MEMORY.md");
+    // Seed a long document without putting its contents into the transcript.
+    let index = "## Index\n- Archive location\n";
+    let prefix = format!("{index}{}End\n", "- Search notes.\n".repeat(254));
+    assert_eq!(prefix.len(), 4096);
+    let body = "- Use the local feed for live reads.\n".repeat(2048);
+    let notes = format!("{prefix}{body}- Archive location is cedar.\n");
+    fs::write(&saved, &notes).unwrap();
+
+    let run = settings::turn(
+        &mut client,
+        &session,
+        "Find and correct the archive location.",
+    )
+    .await;
+    let (mut stream, first) = wire(&listener).await;
+    let path = working_path(&first);
+    let preview = suffix(&first);
+    assert!(preview.contains(prefix.trim_end()));
+    assert!(preview.contains("More notes in MEMORY.md"));
+    assert!(!preview.contains("local feed"));
+    assert!(!first["messages"].to_string().contains("cedar"));
+    reply(
+        &mut stream,
+        &tool(
+            "search-tail",
+            "grep",
+            json!({"path":path, "pattern":"Archive location is"}),
+        ),
+    )
+    .await;
+    let (mut stream, found) = wire(&listener).await;
+    assert!(
+        found["messages"]
+            .to_string()
+            .contains("Archive location is cedar")
+    );
+    reply(
+        &mut stream,
+        &tool(
+            "edit-tail",
+            "edit",
+            json!({"path":path,"edits":[{"oldText":"cedar","newText":"birch"}]}),
+        ),
+    )
+    .await;
+    let (mut stream, after) = wire(&listener).await;
+    assert!(!suffix(&after).contains("birch"));
+    finish(&mut client, &run, &mut stream).await;
+    assert_eq!(
+        fs::read_to_string(saved).unwrap(),
+        notes.replace("cedar", "birch")
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn private_chats_neither_advertise_nor_save_notes() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
