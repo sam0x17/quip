@@ -590,7 +590,7 @@ impl Executor {
             .coordinated
             .as_ref()
             .and_then(|tools| tools.migration_branch());
-        let mut pages = ReviewPages::default();
+        let mut pages = ReviewPages::new(self.review_index().is_some());
         let mut after = None;
         loop {
             let page = self

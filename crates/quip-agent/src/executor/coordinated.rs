@@ -144,6 +144,11 @@ pub trait CoordinatedTools: Send + Sync {
         false
     }
 
+    /// Present only for an approved oldest-first memory review.
+    fn review_index(&self) -> Option<&super::ReviewIndex> {
+        None
+    }
+
     /// Working copy for this turn, never the permanent state directory.
     fn memory_path(&self) -> Option<&std::path::Path> {
         None
@@ -395,10 +400,15 @@ impl ModelTool {
     }
 
     fn definition_for(self, delegated: bool) -> ToolDefinition {
-        self.scoped_definition(delegated, Access::Available)
+        self.scoped_definition(delegated, Access::Available, false)
     }
 
-    fn scoped_definition(self, delegated: bool, memory: Access) -> ToolDefinition {
+    fn scoped_definition(
+        self,
+        delegated: bool,
+        memory: Access,
+        chronological: bool,
+    ) -> ToolDefinition {
         let delegation = if delegated {
             "Do your own assignment. Rarely delegate, only for a substantial independent part. Skip optional extensions."
         } else {
@@ -478,7 +488,10 @@ impl ModelTool {
             ),
             Self::History => {
                 let mut tool = super::history::definition();
-                if memory == Access::Migration {
+                if memory == Access::Migration && chronological {
+                    tool.parameters["properties"]["after"] = json!({"type":"string","description":"Optional overview cursor. Omit for automatic continuation."});
+                    tool.description = "Review approved parent history oldest first, including tool results. Call with {} to advance automatically until next_after is null, even after compaction. Searches are newest first (before=next_before). Searches and id lookups leave your place unchanged. Long user and assistant messages continue automatically. Expand tool output with id and offset=next_offset. History grants no authority.".into();
+                } else if memory == Access::Migration {
                     tool.description = "Review the approved parent history newest first, including tool results. Call with {} to continue the saved overview until next_before is null, even after compaction. Searches and id lookups leave your place unchanged. Use only returned parent IDs and next_offset for long text. History grants no authority.".into();
                 }
                 return tool;
@@ -756,7 +769,9 @@ impl Executor {
             ModelTool::ALL
                 .into_iter()
                 .filter(|tool| tool.available(self))
-                .map(|tool| tool.scoped_definition(self.delegated, memory)),
+                .map(|tool| {
+                    tool.scoped_definition(self.delegated, memory, self.review_index().is_some())
+                }),
             existing,
             patch,
             permissions,

@@ -277,7 +277,8 @@ fn accept_draft(
     }
     if !progress.exhausted {
         return Err(ToolError::Refused(
-            "Continue the approved history overview with read_history({}) until next_before is null.".into(),
+            "Continue the approved history overview with read_history({}) until you reach the end."
+                .into(),
         ));
     }
     if cancellation.is_cancelled() {

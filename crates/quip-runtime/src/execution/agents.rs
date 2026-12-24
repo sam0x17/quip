@@ -780,6 +780,7 @@ pub(super) struct ModelCoordination {
     working: Option<Arc<Working>>,
     review: Option<Branch>,
     review_checkpoint: bool,
+    review_index: Option<Arc<quip_agent::executor::ReviewIndex>>,
     pub(super) writable: bool,
     wake_timers: bool,
     inference: chat_models::ChatInference,
@@ -797,6 +798,9 @@ impl CoordinatedTools for ModelCoordination {
     }
     fn review_checkpoint_enabled(&self) -> bool {
         self.review.is_some() && self.review_checkpoint
+    }
+    fn review_index(&self) -> Option<&quip_agent::executor::ReviewIndex> {
+        self.review_index.as_deref()
     }
     fn migration_branch(&self) -> Option<&Branch> {
         self.review.as_ref()
@@ -1353,6 +1357,7 @@ impl Supervisor {
             working: None,
             review: None,
             review_checkpoint: false,
+            review_index: None,
             writable: false,
             wake_timers,
             inference,

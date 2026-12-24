@@ -5,7 +5,9 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Progress {
-    before: Option<NodeId>,
+    cursor: Option<NodeId>,
+    pub(super) offset: usize,
+    pub(crate) chronological: bool,
     pages: usize,
     messages: usize,
     pub(crate) exhausted: bool,
@@ -16,11 +18,19 @@ pub(crate) struct Progress {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default)]
+    chronological: bool,
     parent: SessionId,
     branch: BranchId,
     head: NodeId,
     start: Option<NodeId>,
     end: Option<NodeId>,
+    // Zero is a boundary after a whole node. Nonzero points into a
+    // UTF-8 message that must be finished before visiting the next node.
+    #[serde(default)]
+    start_offset: usize,
+    #[serde(default)]
+    end_offset: usize,
     count: usize,
     incomplete: bool,
 }
@@ -29,11 +39,20 @@ struct Receipt {
 // cannot certify the end of the walk. A replay cannot add its count twice.
 #[derive(Default)]
 pub struct ReviewPages {
-    pages: HashMap<Option<NodeId>, Receipt>,
+    chronological: bool,
+    pages: HashMap<(Option<NodeId>, usize), Receipt>,
     draft: Option<String>,
 }
 
 impl ReviewPages {
+    /// The approved assignment fixes the direction, including across upgrades.
+    pub fn new(chronological: bool) -> Self {
+        Self {
+            chronological,
+            ..Self::default()
+        }
+    }
+
     /// Feed only tools from the approved child's initial run. A result saved
     /// after an append race counts only once it is attached to the chat.
     pub fn observe(&mut self, source: &Branch, tool: &ToolInvocation) {
@@ -55,26 +74,32 @@ impl ReviewPages {
         }
         let page = match result.structured_content.get("memory_review_page") {
             Some(value) => serde_json::from_value::<Receipt>(value.clone()).ok(),
-            None if result
-                .structured_content
-                .get("memory_review_done")
-                .is_none() =>
+            None if !self.chronological
+                && result
+                    .structured_content
+                    .get("memory_review_done")
+                    .is_none() =>
             {
                 legacy(source, &tool.arguments, result)
             }
             None => None,
         };
         if let Some(page) = page
+            && page.chronological == self.chronological
+            && (page.start_offset == 0 || (self.chronological && page.start.is_some()))
+            && (page.end_offset == 0 || (self.chronological && page.end.is_some()))
             && source.session_id == page.parent
             && source.id == page.branch
             && source.head == Some(page.head)
         {
-            self.pages.entry(page.start).or_insert(page);
+            self.pages
+                .entry((page.start, page.start_offset))
+                .or_insert(page);
         }
     }
 
     /// True only for a continuous set of delivered overview pages extending
-    /// from the approved head to the end. Not a claim of understanding.
+    /// across the entire approved history. Not a claim of understanding.
     pub fn fetched_all(&self) -> bool {
         self.progress().exhausted
     }
@@ -86,19 +111,24 @@ impl ReviewPages {
 
     pub(crate) fn progress(&self) -> Progress {
         let mut p = Progress {
+            chronological: self.chronological,
             submitted: self.draft.is_some(),
             ..Progress::default()
         };
-        while let Some(page) = self.pages.get(&p.before) {
+        while let Some(page) = self.pages.get(&(p.cursor, p.offset)) {
             if p.pages >= self.pages.len() {
                 // Invalid cycle. Do not attest to completion.
-                return Progress::default();
+                return Progress {
+                    chronological: self.chronological,
+                    ..Progress::default()
+                };
             }
-            p.before = page.end;
+            p.cursor = page.end;
+            p.offset = page.end_offset;
             p.pages += 1;
             p.messages = p.messages.saturating_add(page.count);
             p.incomplete |= page.incomplete;
-            if p.before.is_none() {
+            if p.cursor.is_none() {
                 p.exhausted = true;
                 break;
             }
@@ -126,9 +156,12 @@ fn legacy(source: &Branch, arguments: &Value, result: &ToolOutcome) -> Option<Re
     }
     let page: Legacy = serde_json::from_str(text).ok()?;
     Some(Receipt {
+        chronological: false,
         parent: source.session_id,
         branch: source.id,
         head: source.head?,
+        start_offset: 0,
+        end_offset: 0,
         start: args.before.map(|cursor| cursor.id),
         end: serde_json::from_value(page.next_before).ok()?,
         count: page.messages.len(),
@@ -159,13 +192,13 @@ impl Progress {
     }
 
     pub(super) fn cursor(self) -> Option<Cursor> {
-        self.before.map(|id| Cursor { id, tools_seen: 0 })
+        self.cursor.map(|id| Cursor { id, tools_seen: 0 })
     }
 
     pub(super) fn done(self) -> ToolResult {
         let mut result = ToolResult::text(json!({
             "notice": "End of the approved history overview. Finish any outstanding lookups and report gaps.",
-            "messages": [], "next_before": null, "incomplete_text": self.incomplete,
+            "messages": [], (if self.chronological { "next_after" } else { "next_before" }): null, "incomplete_text": self.incomplete,
         }).to_string());
         result.structured_content = json!({"memory_review_done":true});
         result
@@ -178,17 +211,21 @@ impl Progress {
         scan: &Scan,
     ) -> Result<(), ToolError> {
         let page = Receipt {
+            chronological: self.chronological,
             parent: source.session_id,
             branch: source.id,
             head: source.head.ok_or_else(unavailable)?,
-            start: self.before,
+            start: self.cursor,
+            start_offset: self.offset,
+            end_offset: scan.next_part,
             end: scan
-                .next_before
+                .continuation
                 .as_deref()
                 .map(str::parse)
                 .transpose()
                 .map_err(|_| unavailable())?,
-            count: scan.messages.len(),
+            // A multi-page message counts once, when its last part arrives.
+            count: scan.messages.len() - usize::from(scan.next_part != 0),
             incomplete: scan.incomplete,
         };
         result.structured_content = json!({"memory_review_page":page});
@@ -232,16 +269,49 @@ mod tests {
     fn page(source: &Branch, start: Option<NodeId>, end: Option<NodeId>) -> ToolInvocation {
         let mut tool = invocation();
         let page = Receipt {
+            chronological: false,
             parent: source.session_id,
             branch: source.id,
             head: source.head.unwrap(),
             start,
             end,
+            start_offset: 0,
+            end_offset: 0,
             count: 10,
             incomplete: false,
         };
         tool.outcome.as_mut().unwrap().structured_content = json!({"memory_review_page":page});
         tool
+    }
+
+    #[test]
+    fn review_only_accepts_pages_in_the_approved_direction() {
+        let source = source();
+        let reverse = page(&source, None, None);
+        let mut forward = reverse.clone();
+        forward.outcome.as_mut().unwrap().structured_content["memory_review_page"]["chronological"] =
+            true.into();
+        let mut legacy = reverse.clone();
+        legacy.outcome.as_mut().unwrap().structured_content = Value::Null;
+        legacy.outcome.as_mut().unwrap().content = vec![ContentBlock::text(
+            json!({"messages":[],"next_before":null,"incomplete_text":false}).to_string(),
+        )];
+        let mut pages = ReviewPages::new(true);
+        pages.observe(&source, &reverse);
+        pages.observe(&source, &legacy);
+        assert!(!pages.fetched_all());
+        pages.observe(&source, &forward);
+        assert!(pages.fetched_all());
+        let mut older = ReviewPages::default();
+        older.observe(&source, &forward);
+        assert!(!older.fetched_all());
+        let mut prior = reverse;
+        prior.outcome.as_mut().unwrap().structured_content["memory_review_page"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chronological");
+        older.observe(&source, &prior);
+        assert!(older.fetched_all());
     }
 
     #[test]
@@ -269,7 +339,7 @@ mod tests {
         bad.state = ToolState::OutcomeUnknown;
         pages.observe(&source, &bad);
         assert!(!pages.fetched_all());
-        assert_eq!(pages.progress().before, one);
+        assert_eq!(pages.progress().cursor, one);
         assert_eq!(pages.progress().messages, 10);
         pages.observe(&source, &bridge);
         assert!(pages.fetched_all());
@@ -295,7 +365,7 @@ mod tests {
             "messages":[{"text":"{\"next_before\":null}"}],"next_before":cursor,"incomplete_text":false,
         }).to_string())];
         pages.observe(&source, &old);
-        assert_eq!(pages.progress().before, Some(cursor));
+        assert_eq!(pages.progress().cursor, Some(cursor));
         for lookup in [
             json!({"id":cursor}),
             json!({"keyword":"x","before":cursor}),
@@ -307,7 +377,7 @@ mod tests {
             )];
             pages.observe(&source, &old);
         }
-        assert_eq!(pages.progress().before, Some(cursor));
+        assert_eq!(pages.progress().cursor, Some(cursor));
         assert!(!pages.fetched_all());
         pages.observe(&source, &page(&source, Some(cursor), Some(cursor)));
         assert!(!pages.fetched_all());

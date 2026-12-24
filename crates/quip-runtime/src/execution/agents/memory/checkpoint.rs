@@ -19,6 +19,7 @@ struct Source {
     target: Branch,
     run: RunId,
     notes: String,
+    chronological: bool,
 }
 
 impl Supervisor {
@@ -103,8 +104,10 @@ impl Supervisor {
                     return Ok(Err(Outcome::Waiting));
                 }
                 let chat = store.get_session(parent)?;
+                let Some(prompt) = checkpoint_prompt(&reviewer.objective, branch) else {
+                    return Ok(Err(Outcome::Incomplete));
+                };
                 if reviewer.parent_id != parent
-                    || reviewer.objective != task(branch)
                     || reviewer.state != AgentState::Complete
                     || chat.active_branch != branch
                     || chat.parent_id.is_some()
@@ -145,6 +148,7 @@ impl Supervisor {
                     target,
                     run: run.id,
                     notes,
+                    chronological: prompt == REVIEW,
                 }))
             })
             .await?;
@@ -153,6 +157,7 @@ impl Supervisor {
             target,
             run,
             notes,
+            chronological,
         } = match source {
             Ok(source) => source,
             Err(outcome) => return Ok(outcome),
@@ -164,7 +169,7 @@ impl Supervisor {
             head: Some(head),
             ..target.clone()
         };
-        let mut pages = ReviewPages::default();
+        let mut pages = ReviewPages::new(chronological);
         let mut after = None;
         loop {
             let page = self

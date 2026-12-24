@@ -322,7 +322,8 @@ async fn legacy_chat(fixture: &Fixture, client: &mut Client) -> (Session, String
         panic!()
     };
     let prompt = resources.memory_migration.expect("offer on old root");
-    assert!(prompt.contains("next_before") && prompt.contains("MEMORY.md"));
+    assert!(prompt.contains("oldest first"));
+    assert!(prompt.contains("next_after") && prompt.contains("MEMORY.md"));
     assert!(agents::list(client, session.id).await.is_empty());
     (session, prompt)
 }
@@ -355,6 +356,26 @@ async fn exercise_review_pages() {
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
+    // Split inside a UTF-8 character. Even at the approved head, a
+    // delivered prefix alone must never count as a completed walk.
+    let long = format!("{}雪 changed the rule.", "a".repeat(11_999));
+    for (revision, role) in [(4, Role::User), (5, Role::Assistant)] {
+        command(
+            ask(
+                &mut client,
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                    session_id: parent.id,
+                    branch_id: parent.active_branch,
+                    expected_revision: revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(role, &long)),
+                    lease: None,
+                    consume_mail: None,
+                }))),
+            )
+            .await,
+        );
+    }
     let ServerResult::MemoryMigrationDecided {
         agent_id: Some(child),
     } = ask(
@@ -370,46 +391,65 @@ async fn exercise_review_pages() {
         panic!("expected an approved reviewer");
     };
     let (mut stream, _) = wire(&listener).await;
-    let first = page(&listener, &mut stream, "newest", json!({"limit":1})).await;
+    let first = page(&listener, &mut stream, "oldest", json!({"limit":1})).await;
     assert_eq!(first["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(first["messages"][0]["text"], "Live reader: willow-stream.");
-    let cursor = first["next_before"].as_str().unwrap();
-
-    // Looking ahead to the oldest entry must not advance the overview.
-    let found = page(
-        &listener,
-        &mut stream,
-        "find",
-        json!({"keyword":"historical"}),
-    )
-    .await;
-    let oldest = found["messages"][0]["id"].as_str().unwrap();
     assert_eq!(
-        found["messages"][0]["text"],
+        first["messages"][0]["text"],
         "Remember the historical reader."
     );
+    let cursor = first["next_after"].as_str().unwrap();
+
+    // Searches still show the newest match first and do not advance the overview.
+    let found = page(&listener, &mut stream, "find", json!({"keyword":"reader"})).await;
+    let newest = found["messages"][0]["id"].as_str().unwrap();
+    assert_eq!(found["messages"][0]["text"], "Live reader: willow-stream.");
     let second = page(&listener, &mut stream, "resume", json!({"limit":1})).await;
     assert_eq!(
         second["messages"][0]["text"],
-        "Keep the live reader separate."
+        "Previously verified: cedar-stream."
     );
-    assert_ne!(second["next_before"].as_str().unwrap(), cursor);
+    assert_ne!(second["next_after"].as_str().unwrap(), cursor);
 
-    let lookup = page(&listener, &mut stream, "lookup", json!({"id":oldest})).await;
-    assert_eq!(lookup["messages"][0]["id"], oldest);
+    let lookup = page(&listener, &mut stream, "lookup", json!({"id":newest})).await;
+    assert_eq!(lookup["messages"][0]["id"], newest);
     // A reviewer may remember only its first cursor after compaction.
-    let stale = json!({"before":cursor,"limit":1});
+    let stale = json!({"after":cursor,"limit":1});
     let third = page(&listener, &mut stream, "stale", stale.clone()).await;
     assert_eq!(
         third["messages"][0]["text"],
-        "Previously verified: cedar-stream."
+        "Keep the live reader separate."
     );
-    let last = page(&listener, &mut stream, "repeat", stale).await;
-    assert_eq!(last["messages"][0]["id"], oldest);
-    assert_eq!(last.get("next_before"), Some(&Value::Null));
-    let done = page(&listener, &mut stream, "done", json!({"limit":1})).await;
+    let fourth = page(&listener, &mut stream, "repeat", stale).await;
+    assert_eq!(fourth["messages"][0]["id"], newest);
+    for role in ["user", "assistant"] {
+        let first = page(&listener, &mut stream, &format!("{role}-first"), json!({})).await;
+        let part = &first["messages"][0];
+        assert_eq!(part["role"], role);
+        assert_eq!(part["continues_automatically"], true);
+        assert!(first["next_after"].is_string());
+        let last = page(
+            &listener,
+            &mut stream,
+            &format!("{role}-last"),
+            json!({"limit":1}),
+        )
+        .await;
+        let tail = &last["messages"][0];
+        assert_eq!(tail["id"], part["id"]);
+        assert_eq!(tail["offset"], part["next_offset"]);
+        assert_eq!(
+            format!(
+                "{}{}",
+                part["text"].as_str().unwrap(),
+                tail["text"].as_str().unwrap()
+            ),
+            long
+        );
+        assert_eq!(last["next_after"].is_null(), role == "assistant");
+    }
+    let done = page(&listener, &mut stream, "done", json!({})).await;
     assert_eq!(done["messages"], json!([]));
-    assert_eq!(done.get("next_before"), Some(&Value::Null));
+    assert_eq!(done.get("next_after"), Some(&Value::Null));
     agents::say(&mut stream, "Reviewed the branch.").await;
     agents::child_at(&mut client, child, AgentState::Complete).await;
     daemon.stop().await;
@@ -656,7 +696,7 @@ async fn review_across_compaction() {
     // Fill more than the 65,536 token reviewer window. The child alone
     // compacts. Its summarizer deliberately omits all progress information.
     for index in 0..80 {
-        let text = format!("Entry {index}. {}", "history ".repeat(135));
+        let text = format!("Entry {index}. {}", "history ".repeat(115));
         command(
             ask(
                 &mut client,
@@ -694,7 +734,8 @@ async fn review_across_compaction() {
     else {
         panic!("expected approved reviewer")
     };
-    let (mut stream, _) = wire(&listener).await;
+    let (mut stream, _) = Box::pin(wire(&listener)).await;
+    let reviewer = Box::pin(agents::active_run(&mut client, child)).await;
     let mut summaries = 0;
     for page in 0..9 {
         reply(
@@ -703,7 +744,7 @@ async fn review_across_compaction() {
         )
         .await;
         loop {
-            let (next, body) = wire(&listener).await;
+            let (next, body) = Box::pin(wire(&listener)).await;
             stream = next;
             if body["messages"][0]["content"]
                 .as_str()
@@ -754,6 +795,26 @@ async fn review_across_compaction() {
     );
     let saved = history(&mut client, parent.active_branch).await;
     assert_eq!(saved.len(), 84, "{:?}", saved.last().unwrap().payload);
+    // The reviewer may no longer see every page in its context. Check the
+    // actual IDs in the saved responses, in delivery order across compactions.
+    let mut reviewed = Vec::new();
+    for node in Box::pin(history(&mut client, reviewer.branch_id)).await {
+        if let NodePayload::Message(message) = node.payload
+            && message.role == Role::Tool
+        {
+            let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+                panic!("expected a history page");
+            };
+            let page: Value = serde_json::from_str(text).unwrap();
+            for row in page["messages"].as_array().unwrap() {
+                reviewed.push(row["id"].clone());
+            }
+        }
+    }
+    assert_eq!(
+        reviewed,
+        saved.iter().map(|node| json!(node.id)).collect::<Vec<_>>()
+    );
     assert!(
         !saved
             .iter()

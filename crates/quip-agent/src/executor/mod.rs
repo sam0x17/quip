@@ -33,7 +33,7 @@ pub use coordinated::{
 };
 use fixed::{FixedCount, FixedPrompt};
 pub use fixed::{SystemCount, measure_system_costs, measure_system_costs_with_pool};
-pub use history::review::ReviewPages;
+pub use history::{forward::ReviewIndex, review::ReviewPages};
 pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
