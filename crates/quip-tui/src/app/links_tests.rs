@@ -361,6 +361,50 @@ fn cached_history_keeps_link_selection_and_search_overlays_out_of_the_next_frame
 }
 
 #[test]
+fn hand_pointer_tracks_clickable_cells_without_opening_or_selecting() {
+    let mut app = chat(true, true);
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut terminal = drawn(&mut app);
+    let (column, row) = link_cell(&terminal, "Read ", TARGET);
+    for (x, hand) in [
+        (column - 1, false),
+        (column, true),
+        (column + 7, true),
+        (column + 8, false),
+    ] {
+        assert_eq!(
+            app.event(wheel(MouseEventKind::Moved, x, row), &tx),
+            (false, false)
+        );
+        assert_eq!(app.hand_pointer(), hand);
+    }
+    let hover = wheel(MouseEventKind::Moved, column, row);
+    app.event(hover.clone(), &tx);
+    app.event(Event::FocusLost, &tx);
+    assert!(!app.hand_pointer());
+    app.event(Event::FocusGained, &tx);
+    assert!(!app.hand_pointer());
+    app.event(hover.clone(), &tx);
+    assert!(app.hand_pointer());
+    app.event(
+        wheel(MouseEventKind::Drag(MouseButton::Left), column, row),
+        &tx,
+    );
+    assert!(!app.hand_pointer());
+    app.event(hover.clone(), &tx);
+    app.event(Event::Resize(60, 16), &tx);
+    assert!(!app.hand_pointer());
+    app.event(hover, &tx);
+    assert!(app.hand_pointer());
+    // Repaint under a stationary pointer.
+    show(&mut app, "Plain text.");
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(!app.hand_pointer());
+    assert!(opened(&mut rx).is_empty());
+    assert!(app.selection.bounds().is_none());
+}
+
+#[test]
 fn a_click_on_a_link_opens_its_target() {
     let mut app = chat(true, true);
     let (tx, mut rx) = mpsc::channel(16);
@@ -409,6 +453,8 @@ fn a_link_opens_before_the_row_it_is_on_toggles() {
     let (mut app, mut terminal) = file_call("read");
     let (tx, mut rx) = mpsc::channel(16);
     let (column, row) = link_cell(&terminal, "Read ", LIB);
+    app.event(wheel(MouseEventKind::Moved, 2, row), &tx);
+    assert!(app.hand_pointer());
     let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         // The row's box has the tool's name for a title.
@@ -654,6 +700,10 @@ fn overlays_over_links_reach_the_terminal_whole() {
             .all(|(_, link)| link.is_none())
     );
     assert_eq!(screen.row(0)[..53], before[..53]);
+    app.hover_cell = Some((53, 0));
+    assert!(!app.hand_pointer());
+    app.hover_cell = Some((51, 0));
+    assert!(app.hand_pointer());
     // Without the flash, the link is written again where it was.
     app.flashes.clear();
     assert_eq!(terminal.draw(&mut app).row(0), before.as_slice());
@@ -692,6 +742,15 @@ fn overlays_over_links_reach_the_terminal_whole() {
         &tx,
     );
     let shown = terminal.draw(&mut app).clone();
+    for (column, visible) in [(25, true), (27, false), (30, false)] {
+        app.event(wheel(MouseEventKind::Moved, column, 1), &tx);
+        assert_eq!(app.hand_pointer(), visible);
+    }
+    let (click_tx, mut clicks) = mpsc::channel(4);
+    click(&mut app, &click_tx, 30, 1);
+    assert!(opened(&mut clicks).is_empty());
+    click(&mut app, &click_tx, 25, 1);
+    assert_eq!(opened(&mut clicks), [WIDE]);
     let panel = overlay_text(&mut app, 1..4, 28);
     for (row, panel) in (1..4).zip(panel) {
         assert_eq!(text_from(&shown, row, 27), format!(" {panel}"), "row {row}");

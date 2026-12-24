@@ -67,7 +67,7 @@ const PANEL_CHROME_ROWS: u16 = 15;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum LoadLabel {
-    Active,
+    VersionOnly,
     Idle(String),
     Status(String),
 }
@@ -529,10 +529,9 @@ impl Controls {
             return Some(LoadLabel::Status("Model status pending".into()));
         }
         Some(LoadLabel::Status(match *load {
-            ModelLoad::Unloaded => "Unloaded".into(),
+            ModelLoad::Active | ModelLoad::Unloaded => return Some(LoadLabel::VersionOnly),
             ModelLoad::IdleExpired => "Idle timeout reached".into(),
             ModelLoad::Loading => "Loading model…".into(),
-            ModelLoad::Active => return Some(LoadLabel::Active),
             ModelLoad::Loaded => "Loaded".into(),
             ModelLoad::Unloading => "Unloading…".into(),
             ModelLoad::Checking => "Checking model…".into(),

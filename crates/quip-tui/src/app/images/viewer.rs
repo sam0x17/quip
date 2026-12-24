@@ -219,13 +219,18 @@ impl App {
         true
     }
 
+    pub(in crate::app) fn image_close_at(&self, column: u16, row: u16) -> bool {
+        self.images
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.close.contains(Position::new(column, row)))
+    }
+
     pub(in crate::app) fn image_viewer_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let close = self.image_close_at(mouse.column, mouse.row);
         let Some(viewer) = &mut self.images.viewer else {
             return false;
         };
-        let close = viewer
-            .close
-            .contains(Position::new(mouse.column, mouse.row));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => viewer.closing = close,
             MouseEventKind::Drag(MouseButton::Left) => viewer.closing = false,

@@ -166,6 +166,9 @@ mod tests {
         use ratatui::{TerminalOptions, Viewport, layout::Rect};
         super::super::TerminalGuard {
             title: Default::default(),
+            pointer: super::super::pointer::Pointer::new(&crate::terminal_caps::Environment::of(
+                &[("TERM_PROGRAM", "iTerm.app")],
+            )),
             terminal: Terminal::with_options(
                 CrosstermBackend::new(io::stdout()),
                 TerminalOptions {
@@ -198,7 +201,8 @@ mod tests {
             output.flush().unwrap();
         };
         mark("panic");
-        let guard = stdout_guard(TerminalMode::Fullscreen);
+        let mut guard = stdout_guard(TerminalMode::Fullscreen);
+        guard.set_pointer(true).unwrap();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut guard = guard;
             guard.draw_synchronized(|terminal| {
@@ -213,7 +217,8 @@ mod tests {
             ("regular", TerminalMode::Regular),
         ] {
             mark(name);
-            let guard = stdout_guard(mode);
+            let mut guard = stdout_guard(mode);
+            guard.set_pointer(true).unwrap();
             queue!(io::stdout(), BeginSynchronizedUpdate).unwrap();
             drop(guard);
         }
@@ -256,6 +261,12 @@ mod tests {
             let end = begin + sent[begin..].find(END).expect(name);
             let pop = sent.find(POP_KEYBOARD).expect(name);
             assert!(end < pop, "{name}: {sent:?}");
+            if alternate {
+                assert!(sent.contains("\x1b]22;hand2\x1b\\"));
+                assert!(sent[end..pop].contains("\x1b]22;\x1b\\"));
+            } else {
+                assert!(!sent.contains("\x1b]22;"));
+            }
             match sent.find(LEAVE_ALTERNATE) {
                 Some(leave) => assert!(alternate && end < leave, "{name}: {sent:?}"),
                 None => assert!(!alternate, "{name}: {sent:?}"),

@@ -134,6 +134,10 @@ fn image_click_uses_the_placed_rectangle_and_a_drag_never_opens_the_viewer() {
     let (tx, _) = mpsc::channel(8);
     redraw(&mut app, &mut terminal);
     let y = app.images.placed[0].y + 3;
+    app.event(wheel(MouseEventKind::Moved, 2, y), &tx);
+    assert!(app.hand_pointer());
+    app.event(wheel(MouseEventKind::Moved, FIT.columns, y), &tx);
+    assert!(!app.hand_pointer());
     click(&mut app, FIT.columns, y, &tx);
     assert!(!app.viewing_image());
     app.event(wheel(MouseEventKind::Down(LEFT), 2, y), &tx);
@@ -147,6 +151,9 @@ fn image_click_uses_the_placed_rectangle_and_a_drag_never_opens_the_viewer() {
     redraw(&mut app, &mut terminal);
     assert!(app.viewing_image());
     assert_eq!(app.images.placed[0].crop.hidden, 0);
+    assert!(!app.hand_pointer());
+    app.event(wheel(MouseEventKind::Moved, 1, 39), &tx);
+    assert!(app.hand_pointer());
     click(&mut app, 1, 39, &tx);
     assert!(!app.viewing_image());
 }

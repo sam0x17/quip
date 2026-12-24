@@ -2857,12 +2857,15 @@ fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
     app.update(sample(state.session_id, ModelLoad::Active));
     assert!(matches!(
         app.models.load_label(now),
-        Some(LoadLabel::Active)
+        Some(LoadLabel::VersionOnly)
     ));
     app.update(sample(state.session_id, ModelLoad::IdleExpired));
     assert_eq!(label(&app, now).as_deref(), Some("Idle timeout reached"));
     app.update(sample(state.session_id, ModelLoad::Unloaded));
-    assert_eq!(label(&app, now).as_deref(), Some("Unloaded"));
+    assert!(matches!(
+        app.models.load_label(now),
+        Some(LoadLabel::VersionOnly)
+    ));
     let mut displayed = None;
     assert!(app.models.refresh_load_label(&mut displayed, now));
     assert!(
@@ -2886,15 +2889,10 @@ fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
 
 #[test]
 fn active_model_shows_the_client_version_in_the_directory_style() {
+    use quip_types::ModelLoad;
     let mut app = attached();
     let state = installed_state(&app);
     chat_model_update(&mut app, &state, None);
-    app.update(Update::ModelLoad {
-        session_id: state.session_id,
-        model: state.display.model.clone(),
-        observed: Instant::now(),
-        load: quip_types::ModelLoad::Active,
-    });
     let build = quip_runtime::build_identity();
     let mut expected = format!("v{}", build.version());
     if let Some(hash) = build
@@ -2903,17 +2901,20 @@ fn active_model_shows_the_client_version_in_the_directory_style() {
     {
         expected.push_str(&format!("-{}", hash[..8].to_ascii_lowercase()));
     }
-    for idle in [false, true] {
-        if idle {
-            app.update(Update::ModelLoad {
-                session_id: state.session_id,
-                model: state.display.model.clone(),
-                observed: Instant::now(),
-                load: quip_types::ModelLoad::Idle {
-                    remaining_ms: 297_000,
-                },
-            });
-        }
+    for load in [
+        ModelLoad::Active,
+        ModelLoad::Idle {
+            remaining_ms: 297_000,
+        },
+        ModelLoad::Unloaded,
+    ] {
+        let idle = matches!(load, ModelLoad::Idle { .. });
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            observed: Instant::now(),
+            load,
+        });
         for width in [40, 80, 120, 180] {
             let lines = app.inline_document(width, 24);
             let status = &lines[lines.len() - 2];
@@ -2923,7 +2924,7 @@ fn active_model_shows_the_client_version_in_the_directory_style() {
             assert_eq!(version.style, status.spans[0].style);
             assert_eq!(version.style, crate::palette::role("dim"));
             assert!(!version.style.add_modifier.contains(Modifier::BOLD));
-            assert!(!status.to_string().contains("unload"));
+            assert!(!status.to_string().to_ascii_lowercase().contains("unload"));
             let stats = lines.last().unwrap().to_string();
             if idle && width >= 120 {
                 assert!(
@@ -2938,4 +2939,43 @@ fn active_model_shows_the_client_version_in_the_directory_style() {
             }
         }
     }
+}
+
+#[test]
+fn model_unload_clears_the_notice_without_hiding_the_version() {
+    use quip_types::ModelLoad;
+    let mut app = attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let mut status = |load| {
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            observed: Instant::now(),
+            load,
+        });
+        let lines = app.inline_document(120, 24);
+        lines[lines.len() - 2].to_string()
+    };
+    let active = status(ModelLoad::Active);
+    assert!(status(ModelLoad::Unloading).contains("Unloading…"));
+    assert_eq!(status(ModelLoad::Unloaded), active);
+    assert!(status(ModelLoad::Loading).contains("Loading model…"));
+}
+
+#[test]
+fn custom_context_is_short_only_in_the_footer() {
+    let mut app = attached();
+    let mut state = installed_state(&app);
+    state.display.context_tokens = 726_400;
+    state.preferences.context_tokens = Some(726_400);
+    chat_model_update(&mut app, &state, None);
+    for width in [40, 80, 120, 180] {
+        let lines = app.inline_document(width, 24);
+        let stats = lines.last().unwrap();
+        assert!(stats.to_string().ends_with("726.4k"), "{stats}");
+        assert!(stats.width() <= usize::from(width));
+    }
+    assert_eq!(app.effective_profile().unwrap().context_tokens, 726_400);
+    assert_eq!(context_window(726_400), "726400");
 }

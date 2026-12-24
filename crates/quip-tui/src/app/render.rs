@@ -77,6 +77,8 @@ impl Surface {
 pub(super) struct TranscriptView {
     /// Document rows where prompt jumps stop.
     pub prompts: Vec<usize>,
+    /// Cells obscured by transient notices, including any clipped wide glyph.
+    pub flashes: Vec<Rect>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
     pub model_tab: Option<(u16, std::ops::Range<usize>)>,
@@ -1661,7 +1663,7 @@ impl App {
             let auto = if auto { " (auto)" } else { "" };
             format!("{:.1}%{auto}", used as f64 / context as f64 * 100.0)
         };
-        let window = context_window(context);
+        let window = footer_context_window(context);
         let load = if self.service_notice.is_none() && self.connection.is_none() {
             self.models.load_label(Instant::now())
         } else {
@@ -2746,18 +2748,39 @@ fn context_meter_tracks_usage_even_at_large_or_overfull_windows() {
     assert_eq!(context_meter(u64::MAX / 2, u64::MAX), "◖███░░░◗");
 }
 
-/// Managed windows use powers of two. Providers also advertise decimal
-/// windows. Keep irregular sizes exact instead of rounding up capacity.
-pub(super) fn context_window(tokens: u64) -> String {
+/// Keep exact binary and decimal window sizes in their familiar units.
+fn exact_window_label(tokens: u64) -> Option<String> {
     if tokens == 0 {
-        return String::new();
+        return Some(String::new());
     }
     for (unit, label) in [(1 << 20, "M"), (1_000_000, "M"), (1024, "K"), (1000, "K")] {
         if tokens.is_multiple_of(unit) {
-            return format!("{}{label}", tokens / unit);
+            return Some(format!("{}{label}", tokens / unit));
         }
     }
-    tokens.to_string()
+    None
+}
+
+/// Keep the exact setting available in the picker and change notices.
+pub(super) fn context_window(tokens: u64) -> String {
+    exact_window_label(tokens).unwrap_or_else(|| tokens.to_string())
+}
+
+fn footer_context_window(tokens: u64) -> String {
+    if let Some(label) = exact_window_label(tokens) {
+        return label;
+    }
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    // Round to tenths, promoting 1000.0k to 1.0M.
+    let (unit, suffix) = if tokens < 999_950 {
+        (1_000, "k")
+    } else {
+        (1_000_000, "M")
+    };
+    let tenths = (u128::from(tokens) * 10 + unit / 2) / unit;
+    format!("{}.{}{suffix}", tenths / 10, tenths % 10)
 }
 
 fn client_version(build: quip_runtime::BuildIdentity) -> String {
@@ -2784,7 +2807,7 @@ fn model_status_line(
         std::sync::LazyLock::new(|| client_version(quip_runtime::build_identity()));
     const MIN_LEFT: usize = 12;
     let mut right = match load {
-        LoadLabel::Active | LoadLabel::Idle(_) => Line::default(),
+        LoadLabel::VersionOnly | LoadLabel::Idle(_) => Line::default(),
         LoadLabel::Status(text) => Line::from(Span::styled(text, role("accent"))),
     };
     let gap = if right.spans.is_empty() { "" } else { "  " };
@@ -3046,6 +3069,21 @@ fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
 
 #[test]
 fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
+    for (tokens, expected) in [
+        (0, ""),
+        (999, "999"),
+        (262_144, "256K"),
+        (200_000, "200K"),
+        (726_400, "726.4k"),
+        (726_449, "726.4k"),
+        (726_450, "726.5k"),
+        (999_949, "999.9k"),
+        (999_950, "1.0M"),
+        (1_048_576, "1M"),
+        (1_234_567, "1.2M"),
+    ] {
+        assert_eq!(footer_context_window(tokens), expected);
+    }
     for (tokens, expected) in [
         (0, ""),
         (131_072, "128K"),

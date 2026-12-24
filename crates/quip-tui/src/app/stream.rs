@@ -156,35 +156,27 @@ impl App {
         row: u16,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
+        self.stream_button_at(column, row) && self.toggle_stream(actions)
+    }
+
+    pub(super) fn stream_button_at(&self, column: u16, row: u16) -> bool {
         let Some(hit) = &self.view.stream else {
             return false;
         };
-        let Some(y) = row.checked_sub(self.view.area.y) else {
+        let Some(row) = self.clickable_row(column, row) else {
             return false;
         };
-        let row = self.view.shown.start + usize::from(y);
-        if !self.fullscreen
-            || column
-                >= self
-                    .view
-                    .width
-                    .saturating_sub(u16::from(self.view.scrollbar))
-            || !self.view.shown.contains(&row)
-            || (row != hit.rows.start && !(hit.bottom && row == hit.rows.end))
-            || self
+        (row == hit.rows.start || (hit.bottom && row == hit.rows.end))
+            && self
                 .view
                 .document
                 .get(row)
-                .is_none_or(|line| usize::from(column) >= line.width())
-            || self
+                .is_some_and(|line| usize::from(column) < line.width())
+            && self
                 .preview
                 .as_ref()
-                .is_none_or(|p| p.stream_id != hit.stream || p.lease != hit.lease)
-            || hit.open != self.stream.open()
-        {
-            return false;
-        }
-        self.toggle_stream(actions)
+                .is_some_and(|p| p.stream_id == hit.stream && p.lease == hit.lease)
+            && hit.open == self.stream.open()
     }
 
     pub(super) fn toggle_stream(&mut self, actions: &mpsc::Sender<Action>) -> bool {

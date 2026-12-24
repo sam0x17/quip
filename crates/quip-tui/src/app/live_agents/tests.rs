@@ -664,6 +664,8 @@ fn click_to_expand_open_child_and_return_preserves_parent_draft() {
             .iter()
             .position(|row| row.contains(text))
             .unwrap_or_else(|| panic!("missing {text} in {}", rows.join("\n")));
+        assert!(app.agent_hit_at(4, row as u16));
+        assert!(!app.agent_hit_at(95, row as u16));
         app.event(
             wheel(MouseEventKind::Down(MouseButton::Left), 4, row as u16),
             &tx,

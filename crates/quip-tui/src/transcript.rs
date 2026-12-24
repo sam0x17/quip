@@ -1109,6 +1109,15 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn region_at(&self, row: usize, column: u16, width: u16) -> Option<&Region> {
+        self.drawn()
+            .find(|drawn| {
+                drawn.rows.contains(&row)
+                    && (!drawn.region.inner || (1..width.saturating_sub(1)).contains(&column))
+            })
+            .map(|drawn| drawn.region)
+    }
+
     /// Show one more level of the item drawn at `column` of transcript row
     /// `row`, as the last `rows` call drew it `width` columns wide, or the
     /// least once it shows everything (design 3.1). A row opens into the
@@ -1119,14 +1128,7 @@ impl Transcript {
     /// Rows count from the transcript's first as drawn with the live
     /// calls ([`Transcript::live_rows`]).
     pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
-        let Some(region) = self
-            .drawn()
-            .find(|drawn| {
-                drawn.rows.contains(&row)
-                    && (!drawn.region.inner || (1..width.saturating_sub(1)).contains(&column))
-            })
-            .map(|drawn| drawn.region.clone())
-        else {
+        let Some(region) = self.region_at(row, column, width).cloned() else {
             return false;
         };
         self.open_one_more(&region);

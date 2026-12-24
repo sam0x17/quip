@@ -1232,7 +1232,9 @@ pub struct MailboxSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred: Option<MailDeferral>,
     /// Messages the user wrote on this chat's edges in the last few minutes
-    /// or still unread, newest first, with whether each was read. Mail
+    /// or still unread, newest first, with whether each was read. For a
+    /// completed or failed assignment, only a question that reopens it
+    /// stays beyond those few minutes while unread. Mail
     /// whose recipient was cancelled or deleted before reading it stays for
     /// the same few minutes after that, as not delivered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

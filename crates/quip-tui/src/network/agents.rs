@@ -345,7 +345,9 @@ impl Worker {
                 .await;
             }
             agents::Action::Pause { child, stop } => {
-                let (child, name) = self.resolve_agent(session.id, &child).await?;
+                let Some((child, name)) = self.control_target(session.id, &child).await? else {
+                    return Ok(());
+                };
                 self.agent_command(
                     child.parent_id,
                     AgentUserCommand::Pause {
@@ -365,7 +367,9 @@ impl Worker {
                 .await;
             }
             agents::Action::Resume(child) => {
-                let (child, name) = self.resolve_agent(session.id, &child).await?;
+                let Some((child, name)) = self.control_target(session.id, &child).await? else {
+                    return Ok(());
+                };
                 self.agent_command(
                     child.parent_id,
                     AgentUserCommand::Resume {
@@ -378,7 +382,9 @@ impl Worker {
                     .await;
             }
             agents::Action::Cancel(child) => {
-                let (child, name) = self.resolve_agent(session.id, &child).await?;
+                let Some((child, name)) = self.control_target(session.id, &child).await? else {
+                    return Ok(());
+                };
                 self.agent_command(
                     child.parent_id,
                     AgentUserCommand::Cancel {
@@ -582,6 +588,25 @@ impl Worker {
         }
         self.emit(Update::AgentNotice(rows.join("\n"))).await;
         Ok(())
+    }
+
+    /// A closed assignment has no pause, resume or cancel transition. Keep
+    /// the outcome in the transcript instead of restoring a rejected command.
+    async fn control_target(
+        &mut self,
+        chat: SessionId,
+        reference: &agents::AgentRef,
+    ) -> Result<Option<(AgentRecord, String)>, TuiError> {
+        let (child, name) = self.resolve_agent(chat, reference).await?;
+        if child.state.is_terminal() {
+            let state = agents::state_label(child.state);
+            self.emit(Update::AgentNotice(format!(
+                "{name}’s assignment is already {state}."
+            )))
+            .await;
+            return Ok(None);
+        }
+        Ok(Some((child, name)))
     }
 
     async fn agent_command(

@@ -24,12 +24,13 @@ pub(crate) const IMAGE_PROTOCOL_VAR: &str = "QUIP_IMAGE_PROTOCOL";
 const TMUX_FEATURES_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The variables detection reads.
-const VARIABLES: [&str; 17] = [
+const VARIABLES: [&str; 18] = [
     "TERM",
     "TERM_PROGRAM",
     "TERMINAL_EMULATOR",
     "COLORTERM",
     "TMUX",
+    "STY",
     "ORCA_IMAGE_PROTOCOL",
     "KITTY_WINDOW_ID",
     "GHOSTTY_RESOURCES_DIR",
@@ -125,6 +126,31 @@ impl Environment {
     /// Whether the variable is set and not empty.
     fn present(&self, name: &str) -> bool {
         self.get(name).is_some_and(|value| !value.is_empty())
+    }
+
+    /// OSC 22 names for a pointing hand on direct terminal connections.
+    /// Multiplexers may inherit the outer terminal's environment.
+    pub(crate) fn hand_cursor(&self) -> Option<&'static str> {
+        let term = self.lower("TERM");
+        if self.present("TMUX")
+            || self.present("STY")
+            || term.starts_with("tmux")
+            || term.starts_with("screen")
+        {
+            return None;
+        }
+        match self.lower("TERM_PROGRAM").as_str() {
+            "iterm.app" => Some("hand2"),
+            "kitty" | "ghostty" => Some("pointer"),
+            "" if matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
+                || self.present("KITTY_WINDOW_ID")
+                || self.present("GHOSTTY_RESOURCES_DIR") =>
+            {
+                Some("pointer")
+            }
+            "" if self.present("ITERM_SESSION_ID") => Some("hand2"),
+            _ => None,
+        }
     }
 
     /// The value in lower case, or empty when unset.

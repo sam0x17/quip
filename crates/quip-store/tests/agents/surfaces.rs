@@ -989,6 +989,59 @@ fn a_malformed_user_timestamp_cannot_silently_hide_a_mail_badge() {
 }
 
 #[test]
+fn finished_agent_notes_leave_the_summary_but_keep_explicit_questions() {
+    for state in [AgentState::Failed, AgentState::Complete] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, actor) = running_child(&mut fixture);
+        let AgentActor::Session { lease, .. } = actor else {
+            unreachable!()
+        };
+        run_state(&mut fixture, lease, RunState::Completed);
+        let current = fixture.store.get_agent(child.id).unwrap();
+        fixture
+            .operation(AgentActor::Controller, &change(&current, state))
+            .unwrap();
+        fixture.store.settle_agent_turn(lease.run_id, 13).unwrap();
+        let note = mail(
+            &mut fixture,
+            AgentActor::User,
+            (root, child.id),
+            MailKind::Update,
+            None,
+            "Carry on.",
+        );
+        let recent = fixture.store.mailbox_summary(root, ENGINE, 20).unwrap();
+        assert_eq!(recent.sent[0].id, note.context.id);
+        fixture.reopen();
+        assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
+        let later = 360_000;
+        for id in [root, child.id] {
+            let summary = fixture.store.mailbox_summary(id, ENGINE, later).unwrap();
+            assert!(summary.sent.is_empty());
+        }
+        let cursor = fixture.store.mailbox_cursor(child.id).unwrap();
+        assert_eq!((cursor.accepted, cursor.read), (1, 0));
+        assert_eq!(
+            page(&fixture, child.id, all(), ENGINE, later)[0].0,
+            "Carry on."
+        );
+        let question = mail(
+            &mut fixture,
+            AgentActor::User,
+            (root, child.id),
+            MailKind::Question,
+            None,
+            "What was the result?",
+        );
+        let summary = fixture.store.mailbox_summary(root, ENGINE, later).unwrap();
+        assert_eq!(summary.sent.len(), 1);
+        assert_eq!(summary.sent[0].id, question.context.id);
+        assert!(!summary.sent[0].read);
+    }
+}
+
+#[test]
 fn unread_mail_to_a_cancelled_agent_is_reported_undelivered() {
     let mut fixture = Fixture::new();
     let root = fixture.root;

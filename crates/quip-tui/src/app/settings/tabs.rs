@@ -219,16 +219,25 @@ impl Modal {
             Effect::Stay
         }
     }
+    fn tab_at(&self, column: u16, row: u16) -> Option<Tab> {
+        if self.result.is_some() || !matches!(self.mode, Mode::Main) {
+            return None;
+        }
+        let y = usize::try_from(i64::from(row) - self.body_origin).ok()?;
+        self.tab_hits
+            .iter()
+            .find(|(line, range, _)| *line == y && range.contains(&usize::from(column)))
+            .map(|&(_, _, tab)| tab)
+    }
+
+    pub(in crate::app) fn clickable_at(&self, column: u16, row: u16) -> bool {
+        // Each GPU slider lies inside a clickable choice row.
+        self.tab_at(column, row).is_some_and(|tab| tab != self.tab) || self.choice_at(row).is_some()
+    }
+
     pub(in crate::app) fn click_at(&mut self, column: u16, row: u16) -> Effect {
-        if self.result.is_none()
-            && matches!(self.mode, Mode::Main)
-            && let Ok(y) = usize::try_from(i64::from(row) - self.body_origin)
-            && let Some((_, _, tab)) = self
-                .tab_hits
-                .iter()
-                .find(|(line, range, _)| *line == y && range.contains(&usize::from(column)))
-        {
-            return self.switch_tab(*tab);
+        if let Some(tab) = self.tab_at(column, row) {
+            return self.switch_tab(tab);
         }
         if self.click_gpu(column, row) {
             return Effect::Stay;

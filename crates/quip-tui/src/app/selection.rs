@@ -1083,6 +1083,70 @@ impl App {
         ))
     }
 
+    /// Use the same last-frame hit regions as a plain left click. A modal
+    /// may cover a link or replace the document without clearing its rows.
+    pub(super) fn hand_pointer(&self) -> bool {
+        let Some((column, row)) = self.hover_cell else {
+            return false;
+        };
+        if self.terminal_unfocused
+            || self.gent.busy()
+            || self.switching
+            || self.screen != super::Screen::Chat
+        {
+            return false;
+        }
+        if self.viewing_image() {
+            return self.image_close_at(column, row);
+        }
+        if !self.fullscreen || self.images.dismissed {
+            return false;
+        }
+        if self.flash_at(column, row) {
+            return false;
+        }
+        if let Some(search) = &self.search
+            && search.covers(column, row)
+        {
+            return search.button_at(column, row);
+        }
+        if self.allocation_tab_at(column, row) {
+            return true;
+        }
+        if let Some(settings) = &self.settings {
+            return settings.clickable_at(column, row);
+        }
+        if self.dialog_open() {
+            return false;
+        }
+        if self.agent_hit_at(column, row)
+            || self
+                .view
+                .jump_button
+                .as_ref()
+                .is_some_and(|(y, columns)| *y == row && columns.contains(&column))
+        {
+            return true;
+        }
+        if self.image_at(column, row).is_some() {
+            return self.image_frame_ready()
+                && self.can_open_delayed_dialog()
+                && !self.reduction_open();
+        }
+        let Some(index) = self.clickable_row(column, row) else {
+            return false;
+        };
+        self.document_point(column, row)
+            .is_some_and(|point| self.link_at(column, point).is_some())
+            || self.stream_button_at(column, row)
+            || self.listing_button(index)
+            || (self.view.transcript.contains(&index)
+                && self
+                    .transcript
+                    .region_at(index - self.view.transcript.start, column, self.view.width)
+                    .is_some())
+    }
+
     /// Selection's part of `mouse()`, after the settings modal and the jump button. Returns
     /// `None` for events it leaves to the wheel arms, and otherwise whether to redraw.
     pub(super) fn select_mouse(
@@ -1541,10 +1605,18 @@ impl App {
         }
     }
 
+    pub(super) fn flash_at(&self, column: u16, row: u16) -> bool {
+        self.view
+            .flashes
+            .iter()
+            .any(|rect| rect.contains(Position::new(column, row)))
+    }
+
     /// The upstream `compositeFlashes`, the last layer of a frame: each flash takes a row from the top,
     /// right-aligned, as ` {text} ` in reverse video, cut to the width. Only the newest flashes
     /// that fit are shown.
-    pub(super) fn draw_flashes(&self, buffer: &mut Buffer, area: Rect) {
+    pub(super) fn draw_flashes(&mut self, buffer: &mut Buffer, area: Rect) {
+        self.view.flashes.clear();
         // A copy still running shows last, until the worker reports it.
         let copying = self.copying.pending.as_ref().map(|_| "Copying…");
         let texts: Vec<&str> = self
@@ -1562,9 +1634,14 @@ impl App {
             }
             let x = area.right() - width;
             // A wide character cut by the flash's left edge leaves a blank cell.
+            let mut start = x;
             if x > area.x && buffer[(x - 1, y)].symbol().width() > 1 {
-                buffer[(x - 1, y)].set_symbol(" ");
+                start -= 1;
+                buffer[(start, y)].set_symbol(" ");
             }
+            self.view
+                .flashes
+                .push(Rect::new(start, y, area.right() - start, 1));
             for column in x..area.right() {
                 buffer[(column, y)].reset();
             }
@@ -1606,6 +1683,7 @@ impl App {
 
     /// Upstream drops the selection and its flashes before the terminal leaves fullscreen.
     pub(super) fn reset_pointer(&mut self) {
+        self.hover_cell = None;
         self.selection.reset();
         self.composer_pointer = ComposerPointer::default();
         self.editor.clear_selection();

@@ -367,6 +367,8 @@ async fn slider_hit_targets_follow_rendered_rows_and_drag_stays_on_the_clicked_c
     let (prefix, _) = text.split_once('━').unwrap();
     let x = prefix.width() as u16;
     let y = y as u16 + 4;
+    assert!(!modal.clickable_at(x + 10, 3));
+    assert!(modal.clickable_at(x + 10, y));
     assert!(!modal.drag_gpu(0));
     modal.click_at(x + 10, y);
     assert_eq!(modal.selected, 1);
@@ -510,6 +512,7 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
                     Some((prefix.width() as u16, y as u16))
                 })
                 .unwrap_or_else(|| panic!("Missing {text} in {frame}"));
+            assert_eq!(app.allocation_tab_at(x + offset, y), offset == 0);
             assert!(app.mouse(
                 MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),

@@ -255,7 +255,7 @@ impl App {
             .then_some((session.id, branch.id))
     }
 
-    fn image_frame_ready(&self) -> bool {
+    pub(super) fn image_frame_ready(&self) -> bool {
         self.images.chat_frame
             && !self.switching
             && !self.upgrade_required

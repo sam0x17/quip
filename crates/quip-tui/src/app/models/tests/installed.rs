@@ -335,7 +335,7 @@ fn context_above_auto_selects_the_exact_fit_and_restores_auto() {
     state.preferences.revision += 1;
     chat_model_update(&mut app, &state, Some(change));
     assert_eq!(app.status, "Context ceiling: 657152");
-    assert!(footer(&mut app).contains("• 657152"));
+    assert!(footer(&mut app).contains("• 657.2k"));
 
     app.command("/effort", &tx);
     for code in [KeyCode::End, KeyCode::Home, KeyCode::Enter] {

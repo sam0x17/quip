@@ -77,7 +77,7 @@ pub struct InboxQuery {
     pub newest_first: bool,
 }
 
-/// How long the user's own messages stay in a summary after they were read.
+/// How long a sent message stays visible when it no longer needs attention.
 const SENT_WINDOW_MS: u64 = 5 * 60 * 1_000;
 /// The most unread messages whose state one read classifies by waking rule.
 const UNREAD_SCAN: u32 = 512;
@@ -561,8 +561,9 @@ const UNREAD_LINES: &str = concat!(
 );
 
 /// What the user wrote on `?1`'s edges since `?2`, or that is still unread,
-/// newest first. Unread mail whose recipient was cancelled or deleted is
-/// never read, so it stays only until `?2` passes the end of its recipient.
+/// newest first. Cancelled or deleted recipients get a final notice. Once
+/// an assignment ends, only an explicit question for that assignment can
+/// still wake it. Other notes stay in the inbox without pinning a preview.
 const SENT_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
          LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
          JOIN sessions s ON s.id = m.recipient
@@ -574,6 +575,9 @@ const SENT_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.
                 AND CASE WHEN s.archived = 1 OR g.state = 'cancelled'
                          THEN max(s.updated_at,
                                   coalesce(json_extract(g.record, '$.updated_at'), 0)) >= ?2
+                         WHEN g.state IN ('complete','failed')
+                         THEN json_extract(a.record, '$.reopened_assignment')
+                              IS coalesce(json_extract(g.record, '$.assignment_event'), 0)
                          ELSE 1 END))
      ORDER BY a.first_event DESC LIMIT ?3";
 

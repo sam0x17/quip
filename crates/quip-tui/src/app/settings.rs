@@ -798,26 +798,29 @@ impl Modal {
         Some(outcome)
     }
 
+    fn choice_at(&self, row: u16) -> Option<usize> {
+        if self.result.is_some() || matches!(self.mode, Mode::Edit(_) | Mode::Prompt(_)) {
+            return None;
+        }
+        let relative = usize::try_from(i64::from(row) - self.body_origin).ok()?;
+        self.hit_rows
+            .iter()
+            .find(|(y, _)| *y == relative)
+            .map(|&(_, index)| index)
+    }
+
     pub(super) fn click(&mut self, row: u16) -> Effect {
-        let Ok(relative) = usize::try_from(i64::from(row) - self.body_origin) else {
+        let Some(index) = self.choice_at(row) else {
             return Effect::Stay;
         };
-        if let Some(&(_, index)) = self.hit_rows.iter().find(|(y, _)| *y == relative) {
-            if self.result.is_none()
-                && let Mode::Theme(menu) = &mut self.mode
-            {
-                let outcome = menu.click(index);
-                self.theme_outcome(outcome);
-                return Effect::Stay;
-            }
-            if self.result.is_some() || matches!(self.mode, Mode::Edit(_) | Mode::Prompt(_)) {
-                return Effect::Stay;
-            }
-            self.error = None;
-            self.selected = index;
-            return self.activate(true, false);
+        if let Mode::Theme(menu) = &mut self.mode {
+            let outcome = menu.click(index);
+            self.theme_outcome(outcome);
+            return Effect::Stay;
         }
-        Effect::Stay
+        self.error = None;
+        self.selected = index;
+        self.activate(true, false)
     }
 
     /// The wheel invokes movement directly, even with the arrow keys unbound.
@@ -3377,6 +3380,8 @@ mod tests {
         let (_, mut modal) = fixture(false);
         let lines = screen(&mut modal, 100, 32);
         let x = lines[2].find("Prompt & skills").unwrap();
+        assert!(!modal.clickable_at(0, 2));
+        assert!(modal.clickable_at(x as u16, 2));
         assert_eq!(modal.click_at(x as u16, 2), Effect::InspectPrompt);
         let (tx, _) = tokio::sync::mpsc::channel(1);
         modal.inspection.read(None, &tx);

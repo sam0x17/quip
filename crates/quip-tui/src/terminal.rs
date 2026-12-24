@@ -32,6 +32,7 @@ pub(crate) mod events;
 pub(crate) mod gent;
 #[cfg(test)]
 pub(crate) mod model;
+mod pointer;
 mod readiness;
 mod synchronized;
 mod title;
@@ -109,6 +110,7 @@ pub(crate) struct TerminalGuard {
     keyboard: bool,
     active: bool,
     title: title::Title,
+    pointer: pointer::Pointer,
 }
 
 /// How regular mode brings the terminal from the last document it printed to
@@ -457,6 +459,7 @@ impl TerminalGuard {
                     .into(),
             ));
         }
+        let mut pointer = pointer::Pointer::new(&crate::terminal_caps::Environment::current());
         enable_raw_mode()?;
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
@@ -488,9 +491,10 @@ impl TerminalGuard {
                 keyboard,
                 active: true,
                 title: title::Title::default(),
+                pointer,
             }),
             Err(error) => {
-                let _ = restore(mode, &mut keyboard);
+                let _ = restore(mode, &mut keyboard, &mut pointer);
                 Err(error.into())
             }
         }
@@ -498,6 +502,13 @@ impl TerminalGuard {
 
     pub(crate) fn set_title(&mut self, text: String) -> io::Result<()> {
         self.title.set(&mut io::stdout().lock(), text)
+    }
+
+    pub(crate) fn set_pointer(&mut self, hand: bool) -> io::Result<()> {
+        if self.active && self.mode == TerminalMode::Fullscreen {
+            self.pointer.set(&mut io::stdout().lock(), hand)?;
+        }
+        Ok(())
     }
 
     pub fn activate_fullscreen(&mut self) -> Result<(), TuiError> {
@@ -523,6 +534,7 @@ impl TerminalGuard {
     /// what changed since, as the upstream main-screen renderer restores its render
     /// state.
     pub fn activate_regular(&mut self) -> Result<(), TuiError> {
+        self.set_pointer(false)?;
         let mut output = io::stdout();
         if self.keyboard {
             execute!(output, PopKeyboardEnhancementFlags)?;
@@ -639,7 +651,7 @@ impl TerminalGuard {
             (lines, links, images)
         };
         self.title.restore(&mut io::stdout().lock())?;
-        let result = restore(self.mode, &mut self.keyboard);
+        let result = restore(self.mode, &mut self.keyboard, &mut self.pointer);
         self.active = result.is_err();
         result?;
         let mut output = io::stdout().lock();
@@ -659,7 +671,7 @@ impl TerminalGuard {
 
     pub fn suspend(&mut self) -> Result<(), TuiError> {
         self.clear_for_handoff()?;
-        restore(self.mode, &mut self.keyboard)?;
+        restore(self.mode, &mut self.keyboard, &mut self.pointer)?;
         self.active = false;
         Ok(())
     }
@@ -671,7 +683,7 @@ impl TerminalGuard {
         handoff: impl Future<Output = ()>,
     ) -> Result<(), TuiError> {
         self.clear_for_handoff()?;
-        restore_display(self.mode, &mut self.keyboard)?;
+        restore_display(self.mode, &mut self.keyboard, &mut self.pointer)?;
         handoff.await;
         let resumed = Self::enter(self.mode)?;
         self.active = false;
@@ -937,16 +949,25 @@ fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
     )
 }
 
-fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
-    disable_raw_mode().and(restore_display(mode, keyboard))
+fn restore(
+    mode: TerminalMode,
+    keyboard: &mut bool,
+    pointer: &mut pointer::Pointer,
+) -> io::Result<()> {
+    disable_raw_mode().and(restore_display(mode, keyboard, pointer))
 }
 
-fn restore_display(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
+fn restore_display(
+    mode: TerminalMode,
+    keyboard: &mut bool,
+    pointer: &mut pointer::Pointer,
+) -> io::Result<()> {
     let mut output = io::stdout();
     // A frame cut short by a panic or a failed write can leave a synchronized
     // update open. End it first, as the upstream exit restore does, so the
     // terminal shows the restored screen.
     let synchronized = execute!(output, EndSynchronizedUpdate);
+    let reset_pointer = pointer.set(&mut output, false);
     let restored_keyboard = if *keyboard {
         execute!(output, PopKeyboardEnhancementFlags).map(|()| *keyboard = false)
     } else {
@@ -965,6 +986,7 @@ fn restore_display(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         Show
     );
     synchronized
+        .and(reset_pointer)
         .and(restored_keyboard)
         .and(alternate)
         .and(screen)
@@ -974,7 +996,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
             let _ = self.title.restore(&mut io::stdout().lock());
-            let _ = restore(self.mode, &mut self.keyboard);
+            let _ = restore(self.mode, &mut self.keyboard, &mut self.pointer);
         }
     }
 }

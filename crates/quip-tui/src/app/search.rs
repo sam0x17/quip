@@ -70,6 +70,7 @@ pub(super) struct Search {
     /// viewport's top row when nothing was selected.
     anchor: Option<usize>,
     hover: Option<Direction>,
+    covered: Vec<Rect>,
     buttons: Option<Buttons>,
     previous_label: String,
     next_label: String,
@@ -95,6 +96,7 @@ impl Search {
             mode: Mode::Retain,
             anchor: None,
             hover: None,
+            covered: Vec::new(),
             buttons: None,
             previous_label: String::new(),
             next_label: String::new(),
@@ -360,6 +362,7 @@ impl Search {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.buttons = None;
+        self.covered.clear();
         let Some(rect) = overlay_rect(area) else {
             return;
         };
@@ -371,9 +374,13 @@ impl Search {
                 break;
             }
             // A wide grapheme straddling the left edge would otherwise hide the border.
-            if rect.x > area.x && buffer[(rect.x - 1, y)].symbol().width() > 1 {
-                buffer[(rect.x - 1, y)].set_symbol(" ");
+            let mut start = rect.x;
+            if start > area.x && buffer[(start - 1, y)].symbol().width() > 1 {
+                start -= 1;
+                buffer[(start, y)].set_symbol(" ");
             }
+            self.covered
+                .push(Rect::new(start, y, rect.right() - start, 1));
             for x in rect.x..rect.right() {
                 buffer[(x, y)].reset();
             }
@@ -386,6 +393,29 @@ impl Search {
                 previous: rect.x + buttons.previous.start..rect.x + buttons.previous.end,
                 next: rect.x + buttons.next.start..rect.x + buttons.next.end,
             });
+    }
+
+    fn direction_at(&self, column: u16, row: u16) -> Option<Direction> {
+        let buttons = self.buttons.as_ref()?;
+        if row != buttons.row {
+            None
+        } else if buttons.previous.contains(&column) {
+            Some(Direction::Previous)
+        } else if buttons.next.contains(&column) {
+            Some(Direction::Next)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn covers(&self, column: u16, row: u16) -> bool {
+        self.covered
+            .iter()
+            .any(|rect| rect.contains((column, row).into()))
+    }
+
+    pub(super) fn button_at(&self, column: u16, row: u16) -> bool {
+        self.direction_at(column, row).is_some()
     }
 
     /// Hover and click the navigation labels. Returns whether the event was
@@ -401,23 +431,18 @@ impl Search {
         ) {
             return (false, false);
         }
-        let direction = self.buttons.as_ref().and_then(|buttons| {
-            if event.row != buttons.row {
-                None
-            } else if buttons.previous.contains(&event.column) {
-                Some(Direction::Previous)
-            } else if buttons.next.contains(&event.column) {
-                Some(Direction::Next)
-            } else {
-                None
-            }
-        });
+        let direction = self.direction_at(event.column, event.row);
         let redraw = direction != self.hover;
         self.hover = direction;
         match direction {
             Some(direction) if event.kind == MouseEventKind::Down(MouseButton::Left) => {
                 self.navigate(direction);
                 (true, true)
+            }
+            _ if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && self.covers(event.column, event.row) =>
+            {
+                (true, redraw)
             }
             _ => (false, redraw),
         }

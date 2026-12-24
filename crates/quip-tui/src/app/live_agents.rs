@@ -483,29 +483,34 @@ impl App {
         }
     }
 
+    fn agent_clicks_enabled(&self) -> bool {
+        self.fullscreen && self.focus_allowed() && !self.dialog_open()
+    }
+
+    fn agent_target_at(&self, column: u16, row: u16) -> Option<Target> {
+        self.agent_panel
+            .hits
+            .iter()
+            .find(|hit| hit.row == usize::from(row) && hit.columns.contains(&usize::from(column)))
+            .map(|hit| hit.target)
+    }
+
+    pub(super) fn agent_hit_at(&self, column: u16, row: u16) -> bool {
+        self.agent_clicks_enabled() && self.agent_target_at(column, row).is_some()
+    }
+
     pub(super) fn agent_click(
         &mut self,
         mouse: MouseEvent,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        if !self.fullscreen
-            || mouse.kind != MouseEventKind::Down(MouseButton::Left)
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left)
             || !mouse.modifiers.is_empty()
-            || !self.focus_allowed()
-            || self.dialog_open()
+            || !self.agent_clicks_enabled()
         {
             return false;
         }
-        let hit = self
-            .agent_panel
-            .hits
-            .iter()
-            .find(|hit| {
-                hit.row == usize::from(mouse.row)
-                    && hit.columns.contains(&usize::from(mouse.column))
-            })
-            .map(|hit| hit.target);
-        match hit {
+        match self.agent_target_at(mouse.column, mouse.row) {
             Some(Target::Toggle) => self.toggle_agents(),
             Some(Target::Chat(id)) => self.open_agent_chat(id, actions),
             Some(Target::WakeTimers) => self.open_wake_picker(),

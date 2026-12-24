@@ -171,14 +171,17 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn click_allocation_tab(&mut self, x: u16, y: u16) -> bool {
-        if self.has_allocation_tab()
+    pub(in crate::app) fn allocation_tab_at(&self, column: u16, row: u16) -> bool {
+        self.has_allocation_tab()
             && self
                 .view
                 .model_tab
                 .as_ref()
-                .is_some_and(|(row, columns)| *row == y && columns.contains(&usize::from(x)))
-        {
+                .is_some_and(|(y, columns)| *y == row && columns.contains(&usize::from(column)))
+    }
+
+    pub(in crate::app) fn click_allocation_tab(&mut self, x: u16, y: u16) -> bool {
+        if self.allocation_tab_at(x, y) {
             self.switch_allocation_tab();
             return true;
         }

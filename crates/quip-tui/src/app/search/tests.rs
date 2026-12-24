@@ -391,6 +391,11 @@ fn navigation_labels_hover_and_click_while_wheel_events_fall_through() {
         row: 3,
         modifiers: KeyModifiers::NONE,
     };
+    assert!(search.button_at(73, 3));
+    assert!(!search.button_at(86, 3));
+    assert!(search.button_at(95, 3));
+    assert!(!search.button_at(95, 2));
+    assert_eq!(search.hover, None);
     assert_eq!(search.mouse(at(MouseEventKind::Moved, 74)), (false, true));
     assert_eq!(search.hover, Some(Direction::Previous));
     assert_eq!(search.mouse(at(MouseEventKind::Moved, 75)), (false, false));

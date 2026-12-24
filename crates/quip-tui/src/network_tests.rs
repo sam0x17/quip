@@ -7313,6 +7313,45 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
 }
 
 #[tokio::test]
+async fn closed_agent_controls_report_the_outcome_without_sending_a_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for state in [
+                AgentState::Failed,
+                AgentState::Complete,
+                AgentState::Cancelled,
+            ] {
+                reply_children(&mut stream, root, &[(child_record(root, state), "Builder")]).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        for (command, outcome) in [
+            ("kill", "failed"),
+            ("resume", "complete"),
+            ("pause", "cancelled"),
+        ] {
+            agents_command(&mut worker, chat.clone(), &format!("{command} Builder")).await;
+            assert!(matches!(
+                rx.recv().await,
+                Some(Update::AgentNotice(notice))
+                    if notice == format!("Builder’s assignment is already {outcome}.")
+            ));
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn agents_kill_cancels_the_named_paused_child_at_its_current_revision() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();

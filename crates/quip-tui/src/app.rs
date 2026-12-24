@@ -359,6 +359,8 @@ async fn run_client(
     let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
+        let previous_hover = app.hover_cell;
+        let mut painted = false;
         if let Some(check) = app.gent_check() {
             let mut target = Box::pin(crate::terminal::gent::target()).await.ok();
             if matches!(check, gent::Check::Open(_)) {
@@ -709,6 +711,7 @@ async fn run_client(
                 terminal.set_title(title)?;
                 title_at = next;
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
+                    painted = true;
                     schedule.drew(Instant::now());
                     // The viewer borrows the alternate screen without changing
                     // the chat layout or rewriting the terminal's scrollback.
@@ -825,6 +828,11 @@ async fn run_client(
         {
             dirty = true;
             frames.resumed();
+        }
+        // Mouse movement alone need not repaint. Recheck the last position
+        // after drawing too, since streaming or scrolling moves the targets.
+        if previous_hover != app.hover_cell || (painted && app.hover_cell.is_some()) {
+            terminal.set_pointer(app.hand_pointer())?;
         }
     }
     // The worker checks this before a first submission can commit. Closing
@@ -1121,6 +1129,8 @@ struct App {
     /// Terminals may report focus changes. Until the first event, treat the
     /// terminal as active so prompts also work without focus reporting.
     terminal_unfocused: bool,
+    /// Last unmodified mouse position, for the controls in the current frame.
+    hover_cell: Option<(u16, u16)>,
     /// The terminal's last known columns and rows. A zero width during a resize keeps the
     /// previous size.
     screen_size: Option<(u16, u16)>,
@@ -1311,6 +1321,7 @@ impl Default for App {
             logo_visible: false,
             fullscreen: false,
             terminal_unfocused: false,
+            hover_cell: None,
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
@@ -1702,6 +1713,14 @@ impl App {
     }
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        self.hover_cell = match &event {
+            Event::Mouse(mouse)
+                if mouse.modifiers.is_empty() && !matches!(mouse.kind, MouseEventKind::Drag(_)) =>
+            {
+                Some((mouse.column, mouse.row))
+            }
+            _ => None,
+        };
         let result = self.handle_terminal_event(event, actions);
         self.retire_stale_read();
         result
@@ -1841,6 +1860,11 @@ impl App {
                 (false, true)
             }
             Event::Mouse(mouse) => {
+                if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    && self.flash_at(mouse.column, mouse.row)
+                {
+                    return (false, false);
+                }
                 let (consumed, hover) = self
                     .search
                     .as_mut()
@@ -1997,32 +2021,40 @@ impl App {
         true
     }
 
+    fn clickable_row(&self, column: u16, row: u16) -> Option<usize> {
+        let width = self
+            .view
+            .width
+            .saturating_sub(u16::from(self.view.scrollbar));
+        if self.screen != Screen::Chat || !self.fullscreen || column >= width {
+            return None;
+        }
+        let row = self.view.shown.start + usize::from(row.checked_sub(self.view.area.y)?);
+        self.view.shown.contains(&row).then_some(row)
+    }
+
+    fn listing_button(&self, row: usize) -> bool {
+        // Blank lines between expanded sections do not toggle the listing.
+        self.view.listing.contains(&row)
+            && self.view.document.get(row).is_some_and(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            })
+    }
+
     /// Show one more level of the transcript item at a fullscreen cell: a
     /// row opens into its boxes, and a settled tool box, thinking run, or
     /// skill, compaction or branch-summary card toggles as the upstream click does.
     /// A row of the startup listing, collapsed or expanded, expands or
     /// collapses it as Ctrl+O does. Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
-        let clickable = self.view.width - u16::from(self.view.scrollbar);
-        if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
+        let Some(row) = self.clickable_row(column, row) else {
             return false;
-        }
-        let row = self.view.shown.start + usize::from(row);
-        if row >= self.view.shown.end {
-            return false;
-        }
-        if self.view.listing.contains(&row) {
-            // The rows as this frame drew them, so a blank row between the
-            // expanded sections, or after the collapsed rows, is not one.
-            let text = self.view.document.get(row).is_some_and(|line| {
-                line.spans
-                    .iter()
-                    .any(|span| !span.content.trim().is_empty())
-            });
-            if text {
-                self.toggle_tool_output();
-            }
-            return text;
+        };
+        if self.listing_button(row) {
+            self.toggle_tool_output();
+            return true;
         }
         if !self.view.transcript.contains(&row) {
             return false;
@@ -7860,6 +7892,7 @@ mod tests {
             app.event(wheel(MouseEventKind::Moved, previous, 3), &tx),
             (false, true)
         );
+        assert!(app.hand_pointer());
         assert_eq!(app.event(wheel(left, previous, 3), &tx), (false, true));
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 10/12 │"));
@@ -7882,6 +7915,7 @@ mod tests {
             app.event(wheel(MouseEventKind::Moved, 2, 10), &tx),
             (false, true)
         );
+        assert!(!app.hand_pointer());
         assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, true));
         assert!(app.search.is_some());
     }

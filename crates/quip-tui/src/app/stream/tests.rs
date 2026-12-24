@@ -79,6 +79,9 @@ async fn inspecting_a_long_stream_reveals_its_start_and_both_controls_collapse_i
                 .to_string()
                 .contains("Show earlier output")
         );
+        let y = (first - app.view.shown.start) as u16;
+        app.event(wheel(MouseEventKind::Moved, 2, y), &tx);
+        assert!(app.hand_pointer());
         click(&mut app, first, &tx);
         let Action::InspectTurnPreview {
             reply,

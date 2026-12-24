@@ -8918,7 +8918,11 @@ why mail waits, for example `Held: chat paused. Resume to deliver 2
 messages.`, `Held: the engine is stopped. Start it to deliver 1 message.` or
 `Deferred until 14:02:10: rate limit (Builder)`. A message you sent shows as
 `Sent to Builder: ...` until Builder reads it and `Read by Builder: ...`
-after, for 5 minutes after you sent it or until it is read. If Builder is
+after. The preview stays for five minutes after sending and longer while unread.
+When an assignment completes or fails, ordinary notes stop appearing after those
+five minutes. They remain in the inbox. A question that explicitly reopens that
+assignment stays visible until read. Trying to pause, resume or cancel a closed
+assignment shows its outcome and leaves it unchanged. If Builder is
 cancelled or its chat deleted before it reads it, it shows as `Not delivered
 to Builder (cancelled): ...` for 5 minutes, and `/agents` and `quip agents
 inbox` report it as undelivered instead of unread. In the transcript, a turn
@@ -10170,6 +10174,12 @@ while a modifier is held: Shift in most terminals (Kitty, WezTerm, Alacritty,
 Ghostty, GNOME Terminal, Windows Terminal), Option in iTerm2, and Fn in
 Terminal.app, whose View ▸ Allow Mouse Reporting also turns reporting off. A
 terminal without mouse reporting keeps its own selection.
+
+In fullscreen, Quip asks iTerm2, Kitty and Ghostty for a pointing hand
+over clickable items using OSC 22. iTerm2 3.7 or later honors the request
+during mouse reporting. `quip connect` uses the client terminal. Regular
+chat layout leaves the mouse to the terminal. Quip skips pointer changes
+inside tmux and GNU Screen.
 
 `/move` sets the current saved chat's directory to Quip's launch folder.
 A path after the command may be absolute, relative to that launch folder,
