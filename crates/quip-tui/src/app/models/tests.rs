@@ -2814,6 +2814,10 @@ fn context_save_adds_one_timeline_entry_even_when_a_refresh_arrives_first() {
 #[test]
 fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
     use quip_types::ModelLoad;
+    let label = |app: &App, now| match app.models.load_label(now) {
+        Some(LoadLabel::Status(text) | LoadLabel::Idle(text)) => Some(text),
+        _ => None,
+    };
     let mut app = attached();
     let state = installed_state(&app);
     chat_model_update(&mut app, &state, None);
@@ -2832,41 +2836,33 @@ fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
         },
     ));
     let lines = app.inline_document(120, 32);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.to_string().contains("Loaded · unload in 14:00"))
-    );
+    assert!(lines.iter().any(|l| {
+        l.to_string()
+            .contains(" • automatically unloading in 14:00")
+    }));
     assert_eq!(
-        app.models
-            .load_label(now + Duration::from_secs(2))
-            .as_deref(),
-        Some("Loaded · unload in 13:58")
+        label(&app, now + Duration::from_secs(2)).as_deref(),
+        Some("13:58")
     );
     app.update(sample(SessionId::new(), ModelLoad::Unloaded));
-    assert_eq!(
-        app.models.load_label(now).as_deref(),
-        Some("Loaded · unload in 14:00")
-    );
+    assert_eq!(label(&app, now).as_deref(), Some("14:00"));
     app.update(sample(
         state.session_id,
         ModelLoad::Idle { remaining_ms: 800 },
     ));
     assert_eq!(
-        app.models
-            .load_label(now + Duration::from_secs(1))
-            .as_deref(),
+        label(&app, now + Duration::from_secs(1)).as_deref(),
         Some("Checking model…")
     );
     app.update(sample(state.session_id, ModelLoad::Active));
-    assert_eq!(app.models.load_label(now).as_deref(), Some("Model in use"));
+    assert!(matches!(
+        app.models.load_label(now),
+        Some(LoadLabel::Active)
+    ));
     app.update(sample(state.session_id, ModelLoad::IdleExpired));
-    assert_eq!(
-        app.models.load_label(now).as_deref(),
-        Some("Idle timeout reached")
-    );
+    assert_eq!(label(&app, now).as_deref(), Some("Idle timeout reached"));
     app.update(sample(state.session_id, ModelLoad::Unloaded));
-    assert_eq!(app.models.load_label(now).as_deref(), Some("Unloaded"));
+    assert_eq!(label(&app, now).as_deref(), Some("Unloaded"));
     let mut displayed = None;
     assert!(app.models.refresh_load_label(&mut displayed, now));
     assert!(
@@ -2877,7 +2873,7 @@ fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
         app.models
             .refresh_load_label(&mut displayed, now + Duration::from_secs(11))
     );
-    assert_eq!(displayed.as_deref(), Some("Model status pending"));
+    assert!(matches!(&displayed, Some(LoadLabel::Status(text)) if text == "Model status pending"));
     assert!(
         !app.models
             .refresh_load_label(&mut displayed, now + Duration::from_secs(12))
@@ -2886,4 +2882,57 @@ fn managed_model_idle_countdown_stays_local_to_the_displayed_chat_and_model() {
     other.display.model = other.models.last().unwrap().id.clone();
     chat_model_update(&mut app, &other, None);
     assert!(app.models.load_label(now).is_none());
+}
+
+#[test]
+fn active_model_shows_the_client_version_in_the_directory_style() {
+    let mut app = attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.update(Update::ModelLoad {
+        session_id: state.session_id,
+        model: state.display.model.clone(),
+        observed: Instant::now(),
+        load: quip_types::ModelLoad::Active,
+    });
+    let build = quip_runtime::build_identity();
+    let mut expected = format!("v{}", build.version());
+    if let Some(hash) = build
+        .commit()
+        .filter(|hash| hash.len() >= 8 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        expected.push_str(&format!("-{}", &hash[..8]));
+    }
+    for idle in [false, true] {
+        if idle {
+            app.update(Update::ModelLoad {
+                session_id: state.session_id,
+                model: state.display.model.clone(),
+                observed: Instant::now(),
+                load: quip_types::ModelLoad::Idle {
+                    remaining_ms: 297_000,
+                },
+            });
+        }
+        for width in [40, 80, 120, 180] {
+            let lines = app.inline_document(width, 24);
+            let status = &lines[lines.len() - 2];
+            assert_eq!(status.width(), usize::from(width));
+            let version = status.spans.last().unwrap();
+            assert_eq!(version.content, expected);
+            assert_eq!(version.style, status.spans[0].style);
+            assert_eq!(version.style, crate::palette::role("dim"));
+            assert!(!version.style.add_modifier.contains(Modifier::BOLD));
+            assert!(!status.to_string().contains("unload"));
+            let stats = lines.last().unwrap().to_string();
+            if idle && width >= 120 {
+                assert!(
+                    stats.ends_with(" • automatically unloading in 4:57"),
+                    "{stats}"
+                );
+            } else if !idle {
+                assert!(!stats.contains("unload"));
+            }
+        }
+    }
 }

@@ -65,6 +65,13 @@ const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
 const PANEL_CHROME_ROWS: u16 = 15;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum LoadLabel {
+    Active,
+    Idle(String),
+    Status(String),
+}
+
 pub(super) struct FooterModel<'a> {
     pub label: &'a str,
     pub expanded: Option<&'a str>,
@@ -500,7 +507,7 @@ impl Controls {
     }
 
     /// Consume every sample, but only request a frame for a visible change.
-    pub(super) fn refresh_load_label(&self, last: &mut Option<String>, now: Instant) -> bool {
+    pub(super) fn refresh_load_label(&self, last: &mut Option<LoadLabel>, now: Instant) -> bool {
         let next = self.load_label(now);
         if *last == next {
             return false;
@@ -509,7 +516,7 @@ impl Controls {
         true
     }
 
-    pub(super) fn load_label(&self, now: Instant) -> Option<String> {
+    pub(super) fn load_label(&self, now: Instant) -> Option<LoadLabel> {
         use quip_types::ModelLoad;
         let (id, load, observed) = self.load.as_ref()?;
         let model = current_model(self.state.as_deref()?)?;
@@ -519,13 +526,13 @@ impl Controls {
         // Do not assume the terminal and daemon share a wall clock.
         let age = now.saturating_duration_since(*observed);
         if age > Duration::from_secs(10) {
-            return Some("Model status pending".into());
+            return Some(LoadLabel::Status("Model status pending".into()));
         }
-        Some(match *load {
+        Some(LoadLabel::Status(match *load {
             ModelLoad::Unloaded => "Unloaded".into(),
             ModelLoad::IdleExpired => "Idle timeout reached".into(),
             ModelLoad::Loading => "Loading model…".into(),
-            ModelLoad::Active => "Model in use".into(),
+            ModelLoad::Active => return Some(LoadLabel::Active),
             ModelLoad::Loaded => "Loaded".into(),
             ModelLoad::Unloading => "Unloading…".into(),
             ModelLoad::Checking => "Checking model…".into(),
@@ -533,17 +540,17 @@ impl Controls {
                 let seconds = remaining_ms
                     .saturating_sub(age.as_millis() as u64)
                     .div_ceil(1000);
-                match seconds {
-                    0 => "Checking model…".into(),
-                    1..3600 => format!("Loaded · unload in {}:{:02}", seconds / 60, seconds % 60),
-                    _ => format!(
-                        "Loaded · unload in {}h {:02}m",
-                        seconds / 3600,
-                        seconds / 60 % 60
-                    ),
+                if seconds == 0 {
+                    "Checking model…".into()
+                } else {
+                    return Some(LoadLabel::Idle(if seconds < 3600 {
+                        format!("{}:{:02}", seconds / 60, seconds % 60)
+                    } else {
+                        format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)
+                    }));
                 }
             }
-        })
+        }))
     }
 
     /// Read the current row once per frame. Qualify its label only when

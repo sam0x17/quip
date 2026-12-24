@@ -1662,6 +1662,11 @@ impl App {
             format!("{:.1}%{auto}", used as f64 / context as f64 * 100.0)
         };
         let window = context_window(context);
+        let load = if self.service_notice.is_none() && self.connection.is_none() {
+            self.models.load_label(Instant::now())
+        } else {
+            None
+        };
 
         let current = self.models.footer_model();
         let mut model = self
@@ -1703,6 +1708,10 @@ impl App {
         } else {
             ""
         };
+        let idle = match &load {
+            Some(super::models::LoadLabel::Idle(time)) => Some(time.as_str()),
+            _ => None,
+        };
         let reserved = prefix.width()
             + counters.width()
             + usize::from(!counters.is_empty())
@@ -1729,6 +1738,15 @@ impl App {
             .or_else(|| expanded.filter(|name| fits(name)))
             .unwrap_or(model);
         model.insert_str(0, prefix);
+        let stats = footer_stats(
+            &counters,
+            meter,
+            &context_stat,
+            &safe_text(&model),
+            &window,
+            idle,
+            width,
+        );
         let location = if self.input.closing {
             Line::styled(
                 truncate(
@@ -1780,33 +1798,15 @@ impl App {
             } else {
                 cwd
             };
-            if self.service_notice.is_none()
-                && self.connection.is_none()
-                && let Some(label) = self.models.load_label(Instant::now())
-                && label.width() + 12 <= width
+            if let Some(load) = load
+                && let Some(line) = model_status_line(&cwd, load, width)
             {
-                let left = truncate(&safe_text(&cwd), width - label.width() - 2, "…");
-                let gap = " ".repeat(width.saturating_sub(left.width() + label.width()));
-                Line::from(vec![
-                    Span::styled(left, role("dim")),
-                    Span::raw(gap),
-                    Span::styled(label, role("accent")),
-                ])
+                line
             } else {
                 Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
             }
         };
-        [
-            location,
-            footer_stats(
-                &counters,
-                meter,
-                &context_stat,
-                &safe_text(&model),
-                &window,
-                width,
-            ),
-        ]
+        [location, stats]
     }
 
     fn input_border(&self, beside_logo: bool) -> Style {
@@ -2760,21 +2760,86 @@ pub(super) fn context_window(tokens: u64) -> String {
     tokens.to_string()
 }
 
+fn client_version(build: quip_runtime::BuildIdentity) -> String {
+    let mut text = format!("v{}", build.version());
+    if let Some(hash) = build.commit()
+        && hash.len() >= 8
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        text.push('-');
+        text.push_str(&hash[..8]);
+    }
+    text
+}
+
+/// The Q signals activity. Keep the version at the right edge and
+/// prioritize loading and error notices on narrow screens.
+fn model_status_line(
+    cwd: &str,
+    load: super::models::LoadLabel,
+    width: usize,
+) -> Option<Line<'static>> {
+    use super::models::LoadLabel;
+    static VERSION: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| client_version(quip_runtime::build_identity()));
+    const MIN_LEFT: usize = 12;
+    let mut right = match load {
+        LoadLabel::Active | LoadLabel::Idle(_) => Line::default(),
+        LoadLabel::Status(text) => Line::from(Span::styled(text, role("accent"))),
+    };
+    let gap = if right.spans.is_empty() { "" } else { "  " };
+    if right.width() + gap.len() + VERSION.len() + MIN_LEFT <= width {
+        if !gap.is_empty() {
+            right.push_span(gap);
+        }
+        right.push_span(Span::styled(VERSION.as_str(), role("dim")));
+    }
+    if right.spans.is_empty() || right.width() + MIN_LEFT > width {
+        return None;
+    }
+    let left = truncate(&safe_text(cwd), width - right.width() - 2, "…");
+    let padding = " ".repeat(width - left.width() - right.width());
+    let mut line = Line::from(vec![Span::styled(left, role("dim")), Span::raw(padding)]);
+    line.spans.extend(right.spans);
+    Some(line)
+}
+
 fn footer_stats(
     counters: &str,
     meter: String,
-    gauge: &str,
+    mut gauge: &str,
     model: &str,
     window: &str,
+    idle: Option<&str>,
     width: usize,
 ) -> Line<'static> {
     // Drop whole counters before clipping the model. Neither a clipped
     // window nor half a percentage would be a truthful number.
     let separator = if window.is_empty() { "" } else { " • " };
+    let timed = idle.and_then(|time| {
+        // Reserve the meter and the complete numbers first. Shorten the
+        // model before letting the countdown displace the context bar.
+        let fixed =
+            meter.width() + 2 + separator.width() + window.width() + " • ".width() + time.width();
+        let numeric = gauge.strip_suffix(" (auto)").unwrap_or(gauge);
+        let label = if fixed + gauge.width() + model.width() + "automatically unloading in ".width()
+            <= width
+        {
+            "automatically unloading in"
+        } else if fixed + gauge.width() + 3 + "unload in ".width() <= width {
+            "unload in"
+        } else if fixed + numeric.width() + 3 + "unload ".width() <= width {
+            gauge = numeric;
+            "unload"
+        } else {
+            return None;
+        };
+        Some(format!("{window}{separator}{label} {time}"))
+    });
+    let window = timed.as_deref().unwrap_or(window);
     let right_width = model.width() + separator.width() + window.width();
-    // If the full bar would displace the model, keep the numeric
-    // reading. On the narrowest terminals show it without the auto label.
-    let show_meter = !meter.is_empty() && meter.width() + 1 + gauge.width() + right_width < width;
+    let show_meter = !meter.is_empty()
+        && (timed.is_some() || meter.width() + 1 + gauge.width() + right_width < width);
     let meter_width = if show_meter { meter.width() + 1 } else { 0 };
     let gauge = if gauge.width() + window.width() + 2 > width {
         gauge.strip_suffix(" (auto)").unwrap_or(gauge)
@@ -2927,6 +2992,7 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
                 "50.0% (auto)",
                 "Qwen4 • high",
                 "256K",
+                None,
                 width,
             )
             .to_string()
@@ -2940,6 +3006,41 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
         let narrow = stats(exact.width() - 1);
         assert!(narrow.starts_with("50.0% (auto) "), "{narrow}");
         assert!(!narrow.contains(['◖', '◗']));
+    }
+}
+
+#[test]
+fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
+    for width in 0..=180 {
+        let line = footer_stats(
+            "↑56 ↓10 R162M W12k CH80.0%",
+            context_meter(1, 2),
+            "50.0% (auto)",
+            "qwen4-abliterated • xhigh",
+            "256K",
+            Some("4:57"),
+            width,
+        );
+        assert!(line.width() <= width);
+        let text = line.to_string();
+        if width >= 40 {
+            assert!(text.starts_with("◖███░░░◗ 50.0%"), "{width} {text}");
+            assert!(
+                text.contains(" • 256K • ") && text.ends_with("4:57"),
+                "{width} {text}"
+            );
+        }
+        if width == 64 {
+            assert!(text.ends_with(" • unload in 4:57"), "{text}");
+        }
+        if width >= 90 {
+            assert!(
+                text.ends_with(
+                    "qwen4-abliterated • xhigh • 256K • automatically unloading in 4:57"
+                ),
+                "{text}"
+            );
+        }
     }
 }
 
@@ -2963,6 +3064,7 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
             "23.5% (auto)",
             "長いモデル • high",
             "256K",
+            None,
             width,
         );
         assert!(line.width() <= width);
@@ -3596,6 +3698,24 @@ mod editor_logo_tests {
     use super::*;
     use crate::app::tests::{attached, running};
     use crate::network::Update;
+
+    #[test]
+    fn client_version_uses_eight_hex_digits_and_omits_missing_metadata() {
+        use quip_runtime::BuildIdentity;
+        for (source, expected) in [
+            (None, "v0.1.0"),
+            (Some("packaged"), "v0.1.0"),
+            (
+                Some("0698d8eafcb2f5d332c27ab96320fcfddd8b51d3"),
+                "v0.1.0-0698d8ea",
+            ),
+        ] {
+            assert_eq!(
+                client_version(BuildIdentity::from_parts("0.1.0", source)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn three_rows_stay_flush_with_the_editor_above_a_full_width_footer() {
