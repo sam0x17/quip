@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct InspectedTools {
+    pub review: history::review::Progress,
     pub pending: BTreeMap<String, ToolInvocation>,
     pub blocker: Option<String>,
     pub waiting: bool,
@@ -51,6 +52,7 @@ impl Executor {
         branch: &mut Branch,
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
+        review: history::review::Progress,
         (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
         neutralised: Option<&'static [&'static str]>,
@@ -285,8 +287,10 @@ impl Executor {
                 let started = std::time::Instant::now();
                 let result = if let Some(refused) = refused {
                     Ok(refused)
+                } else if name == super::memory::FINISH_REVIEW {
+                    owner.finish_review(review, &worker_cancellation)
                 } else if name == "read_history" && (owner.coordinated.is_some() || owner.private) {
-                    super::history::read(&owner, &worker_branch, arguments, &worker_cancellation)
+                    super::history::read(&owner, &worker_branch, arguments, review, &worker_cancellation)
                         .await
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
@@ -582,6 +586,11 @@ impl Executor {
             .map(|(id, _, _)| id.as_str())
             .collect::<BTreeSet<_>>();
         let mut result = InspectedTools::default();
+        let source = self
+            .coordinated
+            .as_ref()
+            .and_then(|tools| tools.migration_branch());
+        let mut pages = ReviewPages::default();
         let mut after = None;
         loop {
             let page = self
@@ -593,6 +602,9 @@ impl Executor {
             }
             after = page.last().map(|tool| tool.id);
             for tool in page {
+                if let Some(source) = source {
+                    pages.observe(source, &tool);
+                }
                 // An answer run gave an unknown outcome a placeholder result;
                 // it stays unknown until the user reconciles it.
                 if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_some() {
@@ -631,6 +643,7 @@ impl Executor {
                 }
             }
         }
+        result.review = pages.progress();
         Ok(result)
     }
 }
@@ -808,8 +821,16 @@ fn answer_refusal(tools: AnswerTools) -> String {
 /// executor does not know are `Unknown`.
 pub fn tool_effect(name: &str) -> EffectKind {
     match name {
-        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
-        | "agent_mail_read" | "read_history" => EffectKind::ReadOnly,
+        "read"
+        | "grep"
+        | "find"
+        | "ls"
+        | "load_skill"
+        | "agent_list"
+        | "agent_result"
+        | "agent_mail_read"
+        | "read_history"
+        | super::memory::FINISH_REVIEW => EffectKind::ReadOnly,
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "wake_timer"
         | "agent_interrupt" | "agent_follow_up" | "git_integrate" | "git_worktree" => {
             EffectKind::Mutating

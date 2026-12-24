@@ -38,7 +38,33 @@ impl Store {
         now: TimestampMs,
         step_ms: Option<u64>,
     ) -> Result<CompactionStatus> {
-        let hash = compaction_hash(request)?;
+        self.publish_checkpoint(request, prepared, now, step_ms, None)
+    }
+
+    /// An approved history review may refresh the checkpoint it reviewed.
+    /// It cannot supersede a newer checkpoint or bypass normal idle checks.
+    pub fn commit_review_checkpoint(
+        &mut self,
+        request: &CompactionRequest,
+        reviewed_head: NodeId,
+        prepared: NodePayload,
+        now: TimestampMs,
+    ) -> Result<CompactionStatus> {
+        self.publish_checkpoint(request, Some(prepared), now, None, Some(reviewed_head))
+    }
+
+    fn publish_checkpoint(
+        &mut self,
+        request: &CompactionRequest,
+        prepared: Option<NodePayload>,
+        now: TimestampMs,
+        step_ms: Option<u64>,
+        reviewed_head: Option<NodeId>,
+    ) -> Result<CompactionStatus> {
+        let hash = match reviewed_head {
+            Some(head) => intent_hash(&("review_checkpoint_v1", head, request))?,
+            None => compaction_hash(request)?,
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -48,7 +74,8 @@ impl Store {
         sql_integer(now)?;
         let (branch, checkpoint_at_head) = source(&tx, request)?;
         let before = last_sequence(&tx)?;
-        let status = if checkpoint_at_head {
+        let refresh = reviewed_head.is_some() && branch.head == reviewed_head;
+        let status = if checkpoint_at_head && !refresh {
             CompactionStatus::AlreadyCompacted
         } else if let Some(payload) = prepared {
             validate_checkpoint(&payload)?;
@@ -252,6 +279,24 @@ mod tests {
         );
         assert_eq!(store.last_event_sequence().unwrap(), events);
         assert_eq!(store.read_branch(branch_id, None, 10).unwrap().len(), 2);
+        let review = prepare(2);
+        let result = store
+            .commit_review_checkpoint(&review, current.summary_node_id, checkpoint(2), 6)
+            .unwrap();
+        assert!(matches!(result, CompactionStatus::Completed(_)));
+        assert_eq!(
+            store
+                .commit_review_checkpoint(&review, current.summary_node_id, checkpoint(2), 7)
+                .unwrap(),
+            result
+        );
+        assert_eq!(
+            store
+                .commit_review_checkpoint(&prepare(3), current.summary_node_id, checkpoint(3), 8)
+                .unwrap(),
+            CompactionStatus::AlreadyCompacted
+        );
+        assert_eq!(store.read_branch(branch_id, None, 10).unwrap().len(), 3);
         assert_eq!(store.active_run(session_id).unwrap(), None);
     }
 }

@@ -256,7 +256,11 @@ impl Executor {
         Some(match name {
             "read" | "grep" | "find" | "ls" | "load_skill" => &[FileRead],
             // Only the pinned working file passes the migration checks below.
-            "read_history" | "write" | "edit" if self.memory_migration() => &[FileRead],
+            "read_history" | "write" | "edit" | super::memory::FINISH_REVIEW
+                if self.memory_migration() =>
+            {
+                &[FileRead]
+            }
             "agent_spawn" if arguments.is_some_and(|args| args["inherit_memory"] == true) => {
                 &[Spawn, FileRead]
             }
@@ -295,9 +299,25 @@ impl Executor {
                 Value::Null,
             ));
         }
-        if self.memory_migration() && !self.permits_review_call(name, arguments) {
+        // Check this even for an unrestricted SDK executor. A stale tool
+        // schema or a model-supplied target can never grant a checkpoint.
+        if name == super::memory::FINISH_REVIEW {
+            let refusal = if self.permits_review_call(name, arguments) {
+                super::memory::summary_error(arguments, self.secrets.as_deref())
+            } else {
+                Some(
+                    "Only a dedicated reviewer with approval for a final checkpoint can submit a summary.",
+                )
+            };
+            if let Some(reason) = refusal {
+                return Dispatch::Refuse(not_started(reason.into(), Value::Null));
+            }
+            if let Some(reason) = super::memory::size_error(arguments, self.policy) {
+                return Dispatch::Refuse(not_started(reason, Value::Null));
+            }
+        } else if self.memory_migration() && !self.permits_review_call(name, arguments) {
             return Dispatch::Refuse(not_started(
-                "Review only the approved history and the exact MEMORY.md working path, then send your parent a final result.".into(),
+                "Review only the approved history and the exact MEMORY.md working path, then finish with a short report.".into(),
                 Value::Null,
             ));
         }

@@ -292,6 +292,8 @@ async fn legacy_chat(fixture: &Fixture, client: &mut Client) -> (Session, String
     for (revision, role, text) in [
         (0, Role::User, "Remember the historical reader."),
         (1, Role::Assistant, "Previously verified: cedar-stream."),
+        (2, Role::User, "Keep the live reader separate."),
+        (3, Role::Assistant, "Live reader: willow-stream."),
     ] {
         command(
             ask(
@@ -326,7 +328,99 @@ async fn legacy_chat(fixture: &Fixture, client: &mut Client) -> (Session, String
 }
 
 #[tokio::test]
+async fn migration_resumes_the_overview_after_missing_and_stale_cursors() {
+    Box::pin(exercise_review_pages()).await;
+}
+
+async fn exercise_review_pages() {
+    // Inspect each new tool result in isolation. Earlier pages remain in
+    // the prompt and must not satisfy assertions about the current page.
+    async fn page(
+        listener: &TcpListener,
+        stream: &mut TcpStream,
+        call: &str,
+        args: Value,
+    ) -> Value {
+        reply(stream, &tool(call, "read_history", args)).await;
+        let (next, body) = Box::pin(wire(listener)).await;
+        *stream = next;
+        let result = child_permissions::last_result(&body);
+        result
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .unwrap_or_else(|| panic!("expected a history page for {call}, got {result}"))
+    }
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
+    let ServerResult::MemoryMigrationDecided {
+        agent_id: Some(child),
+    } = ask(
+        &mut client,
+        ClientAction::DecideMemoryMigration {
+            session_id: parent.id,
+            prompt,
+            run: true,
+        },
+    )
+    .await
+    else {
+        panic!("expected an approved reviewer");
+    };
+    let (mut stream, _) = wire(&listener).await;
+    let first = page(&listener, &mut stream, "newest", json!({"limit":1})).await;
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(first["messages"][0]["text"], "Live reader: willow-stream.");
+    let cursor = first["next_before"].as_str().unwrap();
+
+    // Looking ahead to the oldest entry must not advance the overview.
+    let found = page(
+        &listener,
+        &mut stream,
+        "find",
+        json!({"keyword":"historical"}),
+    )
+    .await;
+    let oldest = found["messages"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        found["messages"][0]["text"],
+        "Remember the historical reader."
+    );
+    let second = page(&listener, &mut stream, "resume", json!({"limit":1})).await;
+    assert_eq!(
+        second["messages"][0]["text"],
+        "Keep the live reader separate."
+    );
+    assert_ne!(second["next_before"].as_str().unwrap(), cursor);
+
+    let lookup = page(&listener, &mut stream, "lookup", json!({"id":oldest})).await;
+    assert_eq!(lookup["messages"][0]["id"], oldest);
+    // A reviewer may remember only its first cursor after compaction.
+    let stale = json!({"before":cursor,"limit":1});
+    let third = page(&listener, &mut stream, "stale", stale.clone()).await;
+    assert_eq!(
+        third["messages"][0]["text"],
+        "Previously verified: cedar-stream."
+    );
+    let last = page(&listener, &mut stream, "repeat", stale).await;
+    assert_eq!(last["messages"][0]["id"], oldest);
+    assert_eq!(last.get("next_before"), Some(&Value::Null));
+    let done = page(&listener, &mut stream, "done", json!({"limit":1})).await;
+    assert_eq!(done["messages"], json!([]));
+    assert_eq!(done.get("next_before"), Some(&Value::Null));
+    agents::say(&mut stream, "Reviewed the branch.").await;
+    agents::child_at(&mut client, child, AgentState::Complete).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_child() {
+    Box::pin(exercise_migration()).await;
+}
+
+async fn exercise_migration() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
@@ -361,7 +455,14 @@ async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_chil
         panic!()
     };
     assert!(client.request(run).await.is_err());
-    let (mut stream, first) = wire(&listener).await;
+    let decision = fixture
+        .paths
+        .state
+        .join("memory")
+        .join(parent.id.to_string())
+        .join("migration.json");
+    let approval = fs::read(&decision).unwrap();
+    let (mut stream, first) = Box::pin(wire(&listener)).await;
     assert_eq!(agents::list(&mut client, parent.id).await.len(), 1);
     assert_eq!(
         child_permissions::delegated(&first).as_deref(),
@@ -375,14 +476,42 @@ async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_chil
         assert!(
             matches!(
                 tool["function"]["name"].as_str(),
-                Some("read" | "read_history" | "write" | "edit" | "grep" | "agent_send")
+                Some("read" | "read_history" | "write" | "edit" | "grep" | "finish_memory_review")
             ),
             "{tool}"
         );
     }
-    reply(&mut stream, &tool("history", "read_history", json!({}))).await;
-    let (mut stream, body) = wire(&listener).await;
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "finish_memory_review")
+    );
+    assert!(prompt.contains("finish_memory_review"));
+    let submit = |id| {
+        tool(
+            id,
+            "finish_memory_review",
+            json!({"summary": "Historical queries use cedar-stream. Keep live requests on willow-stream."}),
+        )
+    };
+    reply(&mut stream, &submit("too-early")).await;
+    let (mut stream, early) = Box::pin(wire(&listener)).await;
+    assert!(child_permissions::last_result(&early).contains("Continue the approved history"));
+    // Seeing the end of the scan in the journal is insufficient when
+    // this same response predicted a summary before reading that page.
+    let mixed = delta(
+        json!({"tool_calls":[
+            {"index":0,"id":"history","type":"function","function":{"name":"read_history","arguments":"{}"}},
+            {"index":1,"id":"guess","type":"function","function":{"name":"finish_memory_review","arguments":json!({"summary":"Unseen final page."}).to_string()}}
+        ]}),
+        json!("tool_calls"),
+    ) + "data: [DONE]\n\n";
+    reply(&mut stream, &mixed).await;
+    let (mut stream, body) = Box::pin(wire(&listener)).await;
     assert!(body["messages"].to_string().contains("cedar-stream"));
+    assert!(child_permissions::last_result(&body).contains("on its own"));
     reply(
         &mut stream,
         &tool(
@@ -392,7 +521,7 @@ async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_chil
         ),
     )
     .await;
-    let (mut stream, _) = wire(&listener).await;
+    let (mut stream, _) = Box::pin(wire(&listener)).await;
     assert!(!fixture.cwd.join("other.md").exists());
     reply(
         &mut stream,
@@ -403,7 +532,7 @@ async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_chil
         ),
     )
     .await;
-    let (mut stream, _) = wire(&listener).await;
+    let (mut stream, _) = Box::pin(wire(&listener)).await;
     assert_eq!(
         fs::read_to_string(
             fixture
@@ -425,8 +554,266 @@ async fn migration_is_passive_skip_persists_and_run_binds_only_the_approved_chil
             .join("MEMORY.md")
             .exists()
     );
+    // Parent messages arriving during review stay outside the checkpoint.
+    let before = history(&mut client, parent.active_branch).await;
+    assert_eq!(before.len(), 4);
+    let later = NodeId::new();
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id: parent.id,
+                branch_id: parent.active_branch,
+                expected_revision: 4,
+                id: later,
+                payload: NodePayload::Message(Message::text(
+                    Role::User,
+                    "New instruction during the review.",
+                )),
+                lease: None,
+                consume_mail: None,
+            }))),
+        )
+        .await,
+    );
+    reply(&mut stream, &submit("handoff")).await;
+    let (mut stream, accepted) = Box::pin(wire(&listener)).await;
+    assert!(child_permissions::last_result(&accepted).contains("Draft accepted"));
+    reply(&mut stream, &submit("again")).await;
+    let (mut stream, duplicate) = Box::pin(wire(&listener)).await;
+    assert!(child_permissions::last_result(&duplicate).contains("already accepted"));
+    assert_eq!(history(&mut client, parent.active_branch).await.len(), 5);
     agents::say(&mut stream, "Reviewed the branch.").await;
     agents::child_at(&mut client, child, AgentState::Complete).await;
+    let nodes = bounded(async {
+        loop {
+            let nodes = history(&mut client, parent.active_branch).await;
+            if nodes.len() > 5 {
+                break nodes;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(nodes.len(), 6);
+    assert_eq!(&nodes[..4], before);
+    let NodePayload::Compaction {
+        summary,
+        first_kept: Some(kept),
+        source_revision,
+        ..
+    } = &nodes[5].payload
+    else {
+        panic!("expected the review checkpoint")
+    };
+    assert!(summary.contains("Historical queries use cedar-stream."));
+    assert_eq!(*source_revision, 5);
+    assert!(nodes[..5].iter().any(|node| node.id == *kept));
+    assert_eq!(nodes[4].id, later);
     no_offer(&mut client, parent.id).await;
+    drop(client);
+    daemon.stop().await;
+    // Recreate the crash window after SQLite commits the new checkpoint
+    // and before the separate migration decision is marked applied.
+    fs::write(&decision, approval).unwrap();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    bounded(async {
+        loop {
+            let marker: Value = serde_json::from_slice(&fs::read(&decision).unwrap()).unwrap();
+            if marker["status"] == "applied" {
+                assert_eq!(marker["checkpoint"], nodes[5].id.to_string());
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(history(&mut client, parent.active_branch).await, nodes);
+    no_offer(&mut client, parent.id).await;
+
+    // The first ordinary parent turn should see all three sources together.
+    let run = Box::pin(settings::turn(&mut client, &parent, "Continue the work.")).await;
+    let (mut stream, next) = Box::pin(wire(&listener)).await;
+    let sent = next["messages"].to_string();
+    assert!(sent.contains("Historical queries use cedar-stream."));
+    assert!(sent.contains("New instruction during the review."));
+    assert!(suffix(&next).contains("Historical reader is cedar-stream."));
+    assert!(!next["tools"].to_string().contains("finish_memory_review"));
+    Box::pin(finish(&mut client, &run, &mut stream)).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn reviewer_resumes_after_actual_compaction_even_when_the_summary_forgets_the_cursor() {
+    Box::pin(review_across_compaction()).await;
+}
+
+async fn review_across_compaction() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
+    // Fill more than the 65,536 token reviewer window. The child alone
+    // compacts. Its summarizer deliberately omits all progress information.
+    for index in 0..80 {
+        let text = format!("Entry {index}. {}", "history ".repeat(135));
+        command(
+            ask(
+                &mut client,
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                    session_id: parent.id,
+                    branch_id: parent.active_branch,
+                    expected_revision: 4 + index,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(
+                        if index % 2 == 0 {
+                            Role::User
+                        } else {
+                            Role::Assistant
+                        },
+                        text,
+                    )),
+                    lease: None,
+                    consume_mail: None,
+                }))),
+            )
+            .await,
+        );
+    }
+    let ServerResult::MemoryMigrationDecided {
+        agent_id: Some(child),
+    } = ask(
+        &mut client,
+        ClientAction::DecideMemoryMigration {
+            session_id: parent.id,
+            prompt,
+            run: true,
+        },
+    )
+    .await
+    else {
+        panic!("expected approved reviewer")
+    };
+    let (mut stream, _) = wire(&listener).await;
+    let mut summaries = 0;
+    for page in 0..9 {
+        reply(
+            &mut stream,
+            &tool(&format!("page-{page}"), "read_history", json!({"limit":10})),
+        )
+        .await;
+        loop {
+            let (next, body) = wire(&listener).await;
+            stream = next;
+            if body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(quip_agent::compaction::SUMMARY_SYSTEM))
+            {
+                summaries += 1;
+                assert!(summaries < 24, "reviewer failed to make progress");
+                agents::say(&mut stream, "Read the remaining history.").await;
+                continue;
+            }
+            // The latest result itself may have been folded into a
+            // checkpoint. The next live hint is based on journal receipts.
+            let expected = format!(
+                "Parent history fetched in {} pages ({} messages)",
+                page + 1,
+                ((page + 1) * 10).min(84)
+            );
+            assert!(suffix(&body).contains(&expected), "missing {expected}");
+            break;
+        }
+    }
+    assert!(summaries > 0);
+    agents::say(&mut stream, "Stopped before submitting my handoff.").await;
+    agents::child_at(&mut client, child, AgentState::Complete).await;
+    // A result sentence cannot stand in for an approved checkpoint tool.
+    let resources = bounded(async {
+        loop {
+            if let ServerResult::SessionResources(resources) = ask(
+                &mut client,
+                ClientAction::GetSessionResources {
+                    session_id: parent.id,
+                },
+            )
+            .await
+                && resources.memory_migration.is_some()
+            {
+                break resources;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        resources
+            .memory_migration
+            .unwrap()
+            .contains("finish_memory_review")
+    );
+    let saved = history(&mut client, parent.active_branch).await;
+    assert_eq!(saved.len(), 84, "{:?}", saved.last().unwrap().payload);
+    assert!(
+        !saved
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_approved_reviewer_keeps_the_parent_idle_and_allows_a_retry() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
+    let ServerResult::MemoryMigrationDecided {
+        agent_id: Some(child),
+    } = ask(
+        &mut client,
+        ClientAction::DecideMemoryMigration {
+            session_id: parent.id,
+            prompt: prompt.clone(),
+            run: true,
+        },
+    )
+    .await
+    else {
+        panic!("expected an approved reviewer")
+    };
+    let (stream, _) = Box::pin(wire(&listener)).await;
+    let record = agents::child_at(&mut client, child, AgentState::Running).await;
+    ask(
+        &mut client,
+        ClientAction::AgentCommand(Box::new(AgentControlRequest {
+            id: CommandId::new(),
+            session_id: parent.id,
+            command: AgentUserCommand::Cancel {
+                agent_id: child,
+                expected_revision: record.revision,
+            },
+        })),
+    )
+    .await;
+    drop(stream);
+    agents::child_at(&mut client, child, AgentState::Cancelled).await;
+    let ServerResult::SessionResources(resources) = ask(
+        &mut client,
+        ClientAction::GetSessionResources {
+            session_id: parent.id,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(resources.memory_migration, Some(prompt));
+    assert!(
+        timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(history(&mut client, parent.active_branch).await.len(), 4);
     daemon.stop().await;
 }

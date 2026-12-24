@@ -515,6 +515,7 @@ pub(crate) struct Supervisor {
     binding_skips: std::collections::HashSet<(SessionId, &'static str)>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
+    review_parents: HashMap<SessionId, SessionId>,
     user_shells: user_shell::UserShells,
     pub(crate) previews: LivePreviews,
 }
@@ -644,6 +645,7 @@ impl Supervisor {
             binding_skips: std::collections::HashSet::new(),
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
+            review_parents: HashMap::new(),
             user_shells: Default::default(),
             previews: LivePreviews::default(),
         })

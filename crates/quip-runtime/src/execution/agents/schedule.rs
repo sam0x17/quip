@@ -83,6 +83,7 @@ impl Supervisor {
             })
             .await
             .map_err(runtime_error)?;
+        self.restore_memory_reviews().await;
         let mut after = None;
         loop {
             let page = self
@@ -133,6 +134,9 @@ impl Supervisor {
         // The turns it would start wait until the settings read again.
         if self.settings_held() {
             return Ok(());
+        }
+        if !self.review_parents.is_empty() {
+            Box::pin(self.finish_memory_reviews()).await;
         }
         let mut after = None;
         loop {
@@ -498,7 +502,8 @@ impl Supervisor {
         recover: bool,
     ) -> Result<()> {
         let coordination = &self.coordination;
-        let policy = coordination.policy(coordination.settings());
+        let mut policy = coordination.policy(coordination.settings());
+        let reviews = self.review_parents.clone();
         let blobs = self.blobs.clone();
         let git_result = self.inspect_agent_result(run_id).await?;
         self.journal
@@ -652,6 +657,11 @@ impl Supervisor {
                             ));
                         }
                     };
+                    if claim.trigger == AgentTurnTrigger::Initial
+                        && reviews.get(&child.parent_id) == Some(&child.id)
+                    {
+                        policy.quiet_review = Some(child.id);
+                    }
                     let update = child_update(&child, state, reason, result);
                     store.execute_agent(&update, AgentActor::Controller, &policy, &blobs, now)?;
                 }

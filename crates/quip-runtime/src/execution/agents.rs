@@ -618,10 +618,11 @@ impl Coordination {
             })),
         })
     }
+}
 
+impl Supervisor {
     async fn change_child(
         &self,
-        actor: AgentActor,
         parent: SessionId,
         operation: CommandId,
         id: AgentId,
@@ -632,11 +633,15 @@ impl Coordination {
             .journal
             .call(move |store| direct_child(store, parent, id))
             .await?;
-        self.apply(
-            actor,
-            change_request(operation, id, expected_revision, state),
-        )
-        .await
+        let mut policy = self.coordination.policy(self.coordination.settings());
+        policy.quiet_review = self.review_parents.get(&parent).copied();
+        self.coordination
+            .apply_with_policy(
+                AgentActor::User,
+                change_request(operation, id, expected_revision, state),
+                policy,
+            )
+            .await
     }
 }
 
@@ -774,6 +779,7 @@ struct SpawnCheckout<'a> {
 pub(super) struct ModelCoordination {
     working: Option<Arc<Working>>,
     review: Option<Branch>,
+    review_checkpoint: bool,
     pub(super) writable: bool,
     wake_timers: bool,
     inference: chat_models::ChatInference,
@@ -788,6 +794,9 @@ impl CoordinatedTools for ModelCoordination {
     }
     fn memory_migration(&self) -> bool {
         self.review.is_some()
+    }
+    fn review_checkpoint_enabled(&self) -> bool {
+        self.review.is_some() && self.review_checkpoint
     }
     fn migration_branch(&self) -> Option<&Branch> {
         self.review.as_ref()
@@ -1343,6 +1352,7 @@ impl Supervisor {
         ModelCoordination {
             working: None,
             review: None,
+            review_checkpoint: false,
             writable: false,
             wake_timers,
             inference,
@@ -1459,15 +1469,7 @@ impl Supervisor {
                 stop,
             } => {
                 let result = self
-                    .coordination
-                    .change_child(
-                        actor,
-                        parent,
-                        id,
-                        agent_id,
-                        expected_revision,
-                        AgentState::Paused,
-                    )
+                    .change_child(parent, id, agent_id, expected_revision, AgentState::Paused)
                     .await;
                 // A stop aborts the child's turn now, as Esc does; a plain
                 // pause lets it reach its boundary.
@@ -1480,31 +1482,21 @@ impl Supervisor {
                 agent_id,
                 expected_revision,
             } => {
-                self.coordination
-                    .change_child(
-                        actor,
-                        parent,
-                        id,
-                        agent_id,
-                        expected_revision,
-                        AgentState::Pending,
-                    )
+                self.change_child(parent, id, agent_id, expected_revision, AgentState::Pending)
                     .await
             }
             User::Cancel {
                 agent_id,
                 expected_revision,
             } => {
-                self.coordination
-                    .change_child(
-                        actor,
-                        parent,
-                        id,
-                        agent_id,
-                        expected_revision,
-                        AgentState::Cancelled,
-                    )
-                    .await
+                self.change_child(
+                    parent,
+                    id,
+                    agent_id,
+                    expected_revision,
+                    AgentState::Cancelled,
+                )
+                .await
             }
             User::Workspace { agent_id, change } => {
                 let session = self

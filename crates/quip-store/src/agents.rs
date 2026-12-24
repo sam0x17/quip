@@ -389,6 +389,9 @@ pub struct ChildModelSelection {
 pub struct AgentPolicy {
     /// Pick a display name only after matching any existing spawn receipt.
     pub automatic_name: bool,
+    /// Report status changes of this approved memory reviewer without
+    /// starting an unsolicited model turn in the parent.
+    pub quiet_review: Option<SessionId>,
     pub child_model: Option<ChildModelSelection>,
     /// One model-issued request to an existing child, checked by the runtime.
     pub follow_up: Option<Box<ChildFollowUp>>,
@@ -427,6 +430,7 @@ impl AgentPolicy {
     pub fn new(model: String) -> Self {
         Self {
             automatic_name: false,
+            quiet_review: None,
             child_model: None,
             follow_up: None,
             context_grants: None,
@@ -1504,10 +1508,18 @@ fn update(
         if matches!(actor, AgentActor::Session { .. }) {
             retire_child_wait(connection, &child)?;
         } else {
-            notices::cancelled(connection, limits, cap, &child, now)?;
+            notices::cancelled(
+                connection,
+                limits,
+                cap,
+                &child,
+                policy.quiet_review == Some(child.id),
+                now,
+            )?;
         }
     } else if !(was_paused && child.state == AgentState::Paused && lowers) {
-        notices::transition(connection, limits, cap, actor, &child, now)?;
+        let quiet = policy.quiet_review == Some(child.id);
+        notices::transition(connection, limits, cap, actor, &child, quiet, now)?;
     }
     Ok(child)
 }

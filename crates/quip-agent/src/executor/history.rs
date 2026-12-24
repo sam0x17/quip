@@ -2,6 +2,8 @@
 //! Walk from the head even for a cursor or an ID. A later edit or deletion
 //! can be arbitrarily far from its target, including across checkpoints.
 
+pub(super) mod review;
+
 use super::*;
 use crate::redact::SecretRedactor;
 use serde::Deserialize;
@@ -9,6 +11,11 @@ use serde_json::{Value, json};
 use std::io::Read;
 
 const SCAN_LIMIT: usize = 512;
+// Use spare room on short overview pages instead of requiring an extra
+// model turn every ten messages. Honor smaller explicit limits and keep
+// large replies near the cost of the original ten 1,200-byte excerpts.
+const REVIEW_ROWS: usize = 48;
+const REVIEW_BYTES: usize = 12_000;
 const TEXT_LIMIT: usize = 32 * 1024 * 1024;
 const EDIT_LIMIT: usize = 8 * 1024 * 1024;
 use crate::compaction::RECENT_TOOLS;
@@ -69,6 +76,10 @@ impl TryFrom<String> for Cursor {
 }
 
 impl Args {
+    fn overview(&self) -> bool {
+        self.id.is_none() && self.role.is_none() && self.keyword.is_none()
+    }
+
     fn parse(value: Value) -> Result<Self, ToolError> {
         if !value.is_object() {
             return Err(ToolError::Invalid("expected read_history options".into()));
@@ -110,13 +121,15 @@ pub(super) async fn read(
     executor: &Executor,
     branch: &Branch,
     arguments: Value,
+    progress: review::Progress,
     cancellation: &Cancellation,
 ) -> Result<ToolResult, ToolError> {
     let review = executor
         .coordinated
         .as_ref()
         .and_then(|tools| tools.migration_branch());
-    let args = Args::parse(arguments)?;
+    let mut args = Args::parse(arguments)?;
+    let overview = review.filter(|_| args.overview());
     let current;
     let branch = if let Some(approved) = review {
         // Re-walk from the current head for edits/deletions made since
@@ -128,6 +141,15 @@ pub(super) async fn read(
             .map_err(|_| unavailable())?;
         if current.session_id != approved.session_id || approved.head.is_none() {
             return Err(unavailable());
+        }
+        if overview.is_some() {
+            if progress.exhausted {
+                return Ok(progress.done());
+            }
+            // Never let a missing, duplicated or guessed cursor restart
+            // the walk or silently skip a page. Searches remain stateless.
+            args.before = progress.cursor();
+            args.limit.get_or_insert(REVIEW_ROWS);
         }
         &current
     } else {
@@ -167,7 +189,11 @@ pub(super) async fn read(
     if cancellation.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    scan.finish()
+    let mut result = scan.finish()?;
+    if let Some(approved) = overview {
+        progress.attach(&mut result, approved, &scan)?;
+    }
+    Ok(result)
 }
 
 fn unavailable() -> ToolError {
@@ -188,6 +214,7 @@ struct Scan {
     tools_seen: Option<usize>,
     inspected: usize,
     scanned_bytes: usize,
+    overview_bytes: usize,
     messages: Vec<Value>,
     next_before: Option<String>,
     incomplete: bool,
@@ -195,7 +222,7 @@ struct Scan {
 
 impl Scan {
     fn new(args: Args, branch: &Branch) -> Self {
-        let overview = args.id.is_none() && args.role.is_none() && args.keyword.is_none();
+        let overview = args.overview();
         let tools_seen =
             overview.then(|| args.before.as_ref().map_or(0, |cursor| cursor.tools_seen));
         Self {
@@ -208,6 +235,7 @@ impl Scan {
             tools_seen,
             inspected: 0,
             scanned_bytes: 0,
+            overview_bytes: 0,
             messages: vec![],
             next_before: None,
             incomplete: false,
@@ -301,6 +329,7 @@ impl Scan {
             self.inspected += 1;
             if self.args.id.is_some()
                 || self.messages.len() >= self.args.limit.unwrap_or(6)
+                || self.overview_bytes >= REVIEW_BYTES
                 || self.inspected >= SCAN_LIMIT
                 || self.scanned_bytes >= TEXT_LIMIT
             {
@@ -373,11 +402,14 @@ impl Scan {
                 row["attachments_omitted"] = true.into();
             }
         }
+        if self.args.limit == Some(REVIEW_ROWS) {
+            self.overview_bytes += row.to_string().len();
+        }
         self.messages.push(row);
         Ok(())
     }
 
-    fn finish(self) -> Result<ToolResult, ToolError> {
+    fn finish(&self) -> Result<ToolResult, ToolError> {
         if self.until.is_some() {
             return Err(unavailable());
         }
@@ -553,6 +585,43 @@ mod tests {
                 .visit(node, &blobs, None, &Cancellation::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn migration_overview_packs_short_rows_and_bounds_long_pages() {
+        let blobs = BlobStore::in_memory();
+        for (text, limit) in [("ok".to_string(), REVIEW_ROWS), ("a".repeat(1200), 10)] {
+            let mut path = branch();
+            let nodes = (0..60)
+                .map(|_| {
+                    push(
+                        &mut path,
+                        NodePayload::Message(Message::text(Role::User, &text)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut args = Args::parse(json!({})).unwrap();
+            args.limit = Some(REVIEW_ROWS);
+            let mut scan = Scan::new(args, &path);
+            for node in nodes.iter().rev() {
+                if scan
+                    .visit(node.clone(), &blobs, None, &Cancellation::new())
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            assert!(scan.messages.len() <= limit);
+            if text.len() == 2 {
+                assert_eq!(scan.messages.len(), REVIEW_ROWS);
+            } else {
+                assert!(scan.overview_bytes >= REVIEW_BYTES);
+            }
+            assert_eq!(
+                scan.next_before.unwrap(),
+                nodes[nodes.len() - scan.messages.len()].id.to_string()
+            );
+        }
     }
 
     #[test]

@@ -58,11 +58,22 @@ impl Snapshot {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Migration {
     Skipped,
+    // A pre-checkpoint approval remains limited to editing notes.
     Approved {
         child: SessionId,
         branch: BranchId,
         head: NodeId,
     },
+    Review {
+        child: SessionId,
+        branch: BranchId,
+        head: NodeId,
+        checkpoint: NodeId,
+    },
+    Applied {
+        checkpoint: NodeId,
+    },
+    Incomplete,
 }
 
 impl Memory {
@@ -174,6 +185,31 @@ impl Memory {
             Some(_) => Err("Child memory already exists. No notes were copied.".into()),
             None => Ok(Some(Snapshot { dir, _lock, text })),
         }
+    }
+
+    // Discover pending reviews only on startup. Directory names are hints,
+    // never authority. Read the decision through the normal pinned path.
+    pub(crate) fn pending_reviews(&self) -> Vec<(SessionId, SessionId)> {
+        let Some(dir) = Directory::open(&self.state)
+            .ok()
+            .flatten()
+            .and_then(|state| state.child("memory", false).ok().flatten())
+        else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(dir.path()) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let parent = entry.file_name().to_str()?.parse().ok()?;
+                match self.migration(parent).ok()?? {
+                    Migration::Review { child, .. } => Some((parent, child)),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn migration(&self, id: SessionId) -> Result<Option<Migration>, String> {

@@ -1,10 +1,67 @@
 //! Saved chats get an ordinary temporary Markdown file. A user-approved
 //! migration reviewer has a narrower scope than ordinary research agents.
 
-use super::{Executor, ToolError, ToolResult, tool_effect};
+use super::{Executor, ToolError, ToolResult, history::review::Progress, tool_effect};
+use crate::{redact::SecretRedactor, secrets::KnownSecrets};
+use quip_tools::native::Cancellation;
 use quip_types::{AgentFileAccess, AgentPermissions, ContentBlock, EffectKind, ToolDefinition};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
+
+pub(super) const FINISH_REVIEW: &str = "finish_memory_review";
+const MAX_SUMMARY_BYTES: usize = 24 * 1024;
+
+/// Only a new, explicitly approved review has this tool. Never include it
+/// in the default coordination catalog or let a model select its target.
+pub(super) fn finish_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: FINISH_REVIEW.into(),
+        description: "After the full history overview and all MEMORY.md edits, call this tool alone to submit one parent compaction summary (up to 24 KiB). Preserve intent, standing rules, decisions, current state, unresolved work and next steps. Omit secrets and logs. Report to your parent after acceptance.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES}},
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub(super) fn size_error(
+    args: &Value,
+    policy: crate::compaction::CompactionPolicy,
+) -> Option<String> {
+    let text = args["summary"].as_str()?;
+    let bytes = crate::compaction::bytes_within(policy.summary_ceiling());
+    (text.len() as u64 > bytes).then(|| format!(
+        "Shorten the handoff to at most {bytes} UTF-8 bytes for this context window. Keep the key decisions, user instructions and next steps."
+    ))
+}
+
+pub(super) fn summary_error(
+    args: &Value,
+    secrets: Option<&SecretRedactor>,
+) -> Option<&'static str> {
+    let Some(summary) = args
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("summary")?.as_str())
+    else {
+        return Some("Pass only a summary string. Quip selects the approved parent.");
+    };
+    if summary.len() > MAX_SUMMARY_BYTES
+        || crate::compaction::validate_review_summary(summary).is_err()
+    {
+        return Some(
+            "Use a nonempty summary of at most 24 KiB. Omit control characters, model delimiters and Quip notices.",
+        );
+    }
+    if KnownSecrets::default().redact_generated(summary) != summary
+        || secrets.is_some_and(|known| known.redact(summary) != summary)
+    {
+        return Some("Remove credentials from the summary before submitting it.");
+    }
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
@@ -34,6 +91,37 @@ impl Executor {
         self.coordinated
             .as_ref()
             .is_some_and(|tools| tools.memory_migration())
+    }
+
+    pub(super) fn can_finish_review(&self) -> bool {
+        self.memory_migration()
+            && self.review_path().is_some()
+            && self.coordinated.as_ref().is_some_and(|tools| {
+                tools.review_checkpoint_enabled()
+                    && tools
+                        .migration_branch()
+                        .is_some_and(|branch| branch.head.is_some())
+            })
+    }
+
+    /// This tool only prepares a draft. The daemon can publish it after
+    /// successful child completion, from the appended journal receipt.
+    pub(super) fn finish_review(
+        &self,
+        progress: Progress,
+        cancellation: &Cancellation,
+    ) -> Result<ToolResult, ToolError> {
+        if !self.safe_review_file() {
+            return Err(ToolError::Refused(
+                "The approved MEMORY.md is unavailable or unsafe. Stop and report the problem."
+                    .into(),
+            ));
+        }
+        let tools = self
+            .coordinated
+            .as_ref()
+            .ok_or_else(|| ToolError::Refused("The approved review is unavailable.".into()))?;
+        accept_draft(progress, cancellation, || tools.sync_memory())
     }
 
     pub(super) fn memory_access(&self, permissions: Option<AgentPermissions>) -> Access {
@@ -83,8 +171,10 @@ impl Executor {
     /// expansion, blob reads, directory search or alternate spelling.
     pub(super) fn permits_review_call(&self, name: &str, args: &Value) -> bool {
         match name {
+            FINISH_REVIEW => self.can_finish_review(),
             "agent_send" => {
-                plain_result(args)
+                !self.can_finish_review()
+                    && plain_result(args)
                     && self
                         .coordinated
                         .as_ref()
@@ -170,6 +260,40 @@ impl Executor {
     }
 }
 
+fn accept_draft(
+    progress: Progress,
+    cancellation: &Cancellation,
+    sync: impl FnOnce() -> Result<(), String>,
+) -> Result<ToolResult, ToolError> {
+    if progress.batched {
+        return Err(ToolError::Refused(
+            "Read the other tool results first. Call finish_memory_review on its own in a new response.".into(),
+        ));
+    }
+    if progress.submitted {
+        return Err(ToolError::Refused(
+            "Quip already accepted a summary. Finish with a short report to your parent.".into(),
+        ));
+    }
+    if !progress.exhausted {
+        return Err(ToolError::Refused(
+            "Continue the approved history overview with read_history({}) until next_before is null.".into(),
+        ));
+    }
+    if cancellation.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    sync().map_err(|reason| ToolError::Refused(format!("Could not save MEMORY.md. {reason}")))?;
+    if cancellation.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let mut result = ToolResult::text(
+        "Draft accepted. Finish now with a short report to your parent, including any gaps.",
+    );
+    result.structured_content = json!({"memory_review_ready": true});
+    Ok(result)
+}
+
 fn safe_file(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -189,7 +313,7 @@ fn safe_file(path: &Path) -> bool {
 pub(super) fn allows(name: &str) -> bool {
     matches!(
         name,
-        "read" | "grep" | "write" | "edit" | "read_history" | "agent_send"
+        "read" | "grep" | "write" | "edit" | "read_history" | "agent_send" | FINISH_REVIEW
     )
 }
 
@@ -229,6 +353,101 @@ pub(super) fn restrict_definition(tool: &mut ToolDefinition) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_checkpoint_takes_only_bounded_handoff_text() {
+        let definition = finish_definition();
+        assert_eq!(definition.name, FINISH_REVIEW);
+        assert_eq!(definition.parameters["additionalProperties"], false);
+        assert_eq!(definition.parameters["required"], json!(["summary"]));
+        assert_eq!(
+            definition.parameters["properties"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let small = crate::compaction::CompactionPolicy::for_capacity(65_536, 4096).unwrap();
+        assert!(
+            size_error(&json!({"summary":"猫".repeat(5000)}), small)
+                .unwrap()
+                .contains("14563")
+        );
+        assert!(size_error(&json!({"summary":"Short enough."}), small).is_none());
+        let exact = "猫".repeat(MAX_SUMMARY_BYTES / 3);
+        assert!(summary_error(&json!({"summary":exact}), None).is_none());
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"summary":true}),
+            json!({"summary":"   \t\n"}),
+            json!({"summary":"contains\u{001b}control"}),
+            json!({"summary":format!("{exact}x")}),
+            json!({"summary":"Legitimate report", "session_id":quip_types::SessionId::new()}),
+            json!({"summary":"Legitimate report", "branch":null}),
+        ] {
+            assert!(summary_error(&invalid, None).is_some());
+        }
+        let secrets = SecretRedactor::new(
+            [("REVIEW_TOKEN", "private-test-value")],
+            &crate::secrets::Credentials::default(),
+        );
+        assert!(
+            summary_error(
+                &json!({"summary":"Keep private-test-value"}),
+                Some(&secrets)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn migration_draft_requires_paging_and_sync_before_its_only_receipt() {
+        let mut progress = Progress::default();
+        let cancel = Cancellation::new();
+        assert!(accept_draft(progress, &cancel, || panic!("premature save")).is_err());
+        progress.exhausted = true;
+        assert!(accept_draft(progress, &cancel, || Err("changed".into())).is_err());
+        let ready = accept_draft(progress, &cancel, || Ok(())).unwrap();
+        assert!(!ready.is_error);
+        assert_eq!(
+            ready.structured_content,
+            json!({"memory_review_ready":true})
+        );
+        progress.submitted = true;
+        assert!(accept_draft(progress, &cancel, || panic!("repeated save")).is_err());
+    }
+
+    #[test]
+    fn migration_draft_cannot_complete_on_cancellation_or_an_answer_turn() {
+        let mut progress = Progress::default();
+        let cancel = Cancellation::new();
+        assert!(!progress.submitted);
+        progress.exhausted = true;
+        assert!(matches!(
+            accept_draft(progress, &cancel, || {
+                cancel.cancel();
+                Ok(())
+            }),
+            Err(ToolError::Cancelled)
+        ));
+        assert!(matches!(
+            accept_draft(progress, &cancel, || panic!("cancelled save")),
+            Err(ToolError::Cancelled)
+        ));
+        // An interrupted draft has no parent effect to reconcile.
+        assert_eq!(tool_effect(FINISH_REVIEW), EffectKind::ReadOnly);
+        assert!(!super::super::answer_permits(
+            quip_types::AnswerTools::ReadAndMail,
+            FINISH_REVIEW,
+            &json!({"summary":"task"})
+        ));
+        assert!(
+            !super::super::coordinated_tool_definitions()
+                .iter()
+                .any(|tool| tool.name == FINISH_REVIEW)
+        );
+    }
 
     #[test]
     fn migration_reports_only_plain_final_results() {

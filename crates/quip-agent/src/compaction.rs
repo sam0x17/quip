@@ -31,6 +31,8 @@ mod checkout;
 mod facts;
 pub(crate) mod history;
 mod ledger;
+mod review;
+pub use review::prepare_review_checkpoint;
 
 mod observation;
 pub use observation::Observation;
@@ -918,6 +920,20 @@ impl CompactionPolicy {
         fixed_tokens.saturating_add(self.summary_room()) <= self.trigger_tokens()
     }
 
+    fn summary_context_room(self) -> Option<u64> {
+        self.context_window
+            .checked_sub(summary_fixed_tokens())
+            .and_then(|value| value.checked_sub(self.summary_retry_output_tokens))
+            .and_then(|value| value.checked_sub(8))
+    }
+
+    /// The upper bound before reserving the actual retained tail.
+    pub(crate) fn summary_ceiling(self) -> u64 {
+        32_768
+            .min(self.context_window / 4)
+            .min(self.summary_context_room().unwrap_or(0))
+    }
+
     fn validate(self) -> Result<(), CompactionError> {
         if self.context_window < 2
             || self.reserve_tokens >= self.context_window
@@ -1376,7 +1392,55 @@ pub fn plan_compaction<'a>(
     estimator: &'a dyn ContextEstimator,
     reason: CompactionReason,
 ) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
-    let costs = costs.into();
+    plan_checkpoint(
+        projection,
+        source_revision,
+        policy,
+        costs.into(),
+        estimator,
+        CheckpointSource::Model(reason),
+    )
+}
+
+/// Plan a checkpoint written by the approved reviewer. `preserve_from`
+/// names the first message source newer than the reviewed history. Keep
+/// that source and all later ones verbatim, even beyond the usual tail
+/// target. The caller must establish that boundary from the journal.
+pub fn plan_review_checkpoint<'a>(
+    projection: &'a NativeProjection,
+    source_revision: Revision,
+    policy: CompactionPolicy,
+    costs: ContextCosts,
+    estimator: &'a dyn ContextEstimator,
+    preserve_from: Option<NodeId>,
+) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
+    plan_checkpoint(
+        projection,
+        source_revision,
+        policy,
+        costs,
+        estimator,
+        CheckpointSource::Review(preserve_from),
+    )
+}
+
+enum CheckpointSource {
+    Model(CompactionReason),
+    Review(Option<NodeId>),
+}
+
+fn plan_checkpoint<'a>(
+    projection: &'a NativeProjection,
+    source_revision: Revision,
+    policy: CompactionPolicy,
+    costs: ContextCosts,
+    estimator: &'a dyn ContextEstimator,
+    source: CheckpointSource,
+) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
+    let (reason, review, preserve_from) = match source {
+        CheckpointSource::Model(reason) => (reason, false, None),
+        CheckpointSource::Review(first) => (CompactionReason::Manual, true, first),
+    };
     let fixed = costs.fixed;
     policy.validate()?;
     if !projection.issues.is_empty() || projection.tool_groups.iter().any(|group| !group.complete) {
@@ -1419,6 +1483,25 @@ pub fn plan_compaction<'a>(
             "tool groups omit messages",
         ));
     }
+    // A result may be the first new message. Round back to its call and
+    // never split a multi-message node. A missing source is not permission
+    // to cover the rest of the chat.
+    let preserve = if let Some(id) = preserve_from {
+        let Some(first) = ids.iter().position(|&node| node == id) else {
+            return Err(CompactionError::InvalidProjection(
+                "the review boundary is no longer visible",
+            ));
+        };
+        let boundary = boundaries[boundaries.partition_point(|&i| i <= first) - 1];
+        if boundary == 0 {
+            return Err(CompactionError::InvalidProjection(
+                "no closed prefix precedes the new messages",
+            ));
+        }
+        Some(boundary)
+    } else {
+        None
+    };
     let positions = &projection.reply_notices.positions;
     if positions.iter().any(|&index| {
         boundaries.binary_search(&index).is_err()
@@ -1471,15 +1554,9 @@ pub fn plan_compaction<'a>(
         ));
     }
     let summary_room = policy
-        .context_window
-        .checked_sub(summary_fixed_tokens())
-        .and_then(|value| value.checked_sub(policy.summary_retry_output_tokens))
-        .and_then(|value| value.checked_sub(8))
+        .summary_context_room()
         .ok_or(CompactionError::NoSummaryCapacity)?;
-    let mut summary_limit = 32_768
-        .min(policy.context_window / 4)
-        .min(summary_room)
-        .min(available);
+    let mut summary_limit = policy.summary_ceiling().min(available);
     if summary_limit == 0 {
         return Err(CompactionError::FixedContextTooLarge);
     }
@@ -1505,8 +1582,11 @@ pub fn plan_compaction<'a>(
     };
     let mut keep = count;
     let mut retained = 0;
+    // On a short review leave a closed prefix to replace. Otherwise the
+    // manual fallback below would fold even the newest group into it.
+    let oldest_tail = start.max(usize::from(review));
     for &boundary in boundaries.iter().rev().skip(1) {
-        if boundary < start {
+        if boundary < oldest_tail {
             break;
         }
         let candidate = estimate(boundary..keep).saturating_add(retained);
@@ -1520,7 +1600,7 @@ pub fn plan_compaction<'a>(
         && let Some(&last) = boundaries
             .iter()
             .rev()
-            .find(|&&boundary| boundary >= start && boundary < count)
+            .find(|&&boundary| boundary >= oldest_tail && boundary < count)
     {
         let candidate = estimate(last..count);
         if reason != CompactionReason::CapacityRecovery && candidate <= retain_capacity {
@@ -1592,6 +1672,20 @@ pub fn plan_compaction<'a>(
         retained = tokens;
         keep = first;
     }
+    if let Some(first) = preserve
+        && first < keep
+    {
+        let tokens = estimate(first..count);
+        let limit = available - policy.summary_initial_output_tokens.min(summary_limit);
+        if tokens > limit {
+            return Err(CompactionError::CeilingTooSmall(format!(
+                "Messages since review approval need about {tokens} tokens. Only {limit} fit beside a summary."
+            )));
+        }
+        summary_limit = summary_limit.min(available - tokens);
+        retained = tokens;
+        keep = first;
+    }
     // Apply the shared tool budget even to the newest-group exception
     // above. Unread mail below follows the last assistant response, so
     // restoring it cannot bring a tool group back into the live tail.
@@ -1603,6 +1697,11 @@ pub fn plan_compaction<'a>(
         estimate,
     );
     if floor > keep {
+        if preserve.is_some_and(|first| floor > first) {
+            return Err(CompactionError::InvalidProjection(
+                "keeping all new calls would exceed the checkpoint tool budget",
+            ));
+        }
         keep = floor;
         retained = estimate(keep..count);
     }
@@ -1641,7 +1740,7 @@ pub fn plan_compaction<'a>(
     // estimates above counted its excerpts.
     let excerpted_mail = excerpted_mail.or_else(|| kept_excerpt(keep));
     if keep == start {
-        if carry_prior && (reason == CompactionReason::Threshold || batch.is_some()) {
+        if carry_prior && (review || reason == CompactionReason::Threshold || batch.is_some()) {
             // The newer tail can all remain while an older summary itself
             // needs shrinking, particularly after reducing profile capacity.
             start = 0;
@@ -1961,6 +2060,64 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         cursor = cursor.with_data_provenance(plan.provenance[start..].to_vec());
     }
     let result = summarize_transcript(cursor, options, provider, cancellation, progress).await?;
+    assemble_checkpoint(plan, result)
+}
+
+/// Check the draft both at submission and when replaying a saved handoff.
+pub(crate) fn validate_review_summary(summary: &str) -> Result<(), CompactionError> {
+    use quip_models::control_tokens::{
+        CASCADE_CONTROL_TOKENS, QWEN_CONTROL_TOKENS, contains_control_token,
+    };
+
+    if summary
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n'))
+        || contains_control_token(summary, QWEN_CONTROL_TOKENS)
+        || contains_control_token(summary, CASCADE_CONTROL_TOKENS)
+        || summary.contains("</summary>")
+        || summary.contains("<summary>")
+        || summary
+            .lines()
+            .any(|line| line.trim_start().starts_with("[Quip"))
+    {
+        return Err(CompactionError::InvalidSummary);
+    }
+    if summary.trim().is_empty() {
+        return Err(CompactionError::EmptySummary);
+    }
+    Ok(())
+}
+
+fn assemble_review_checkpoint(
+    plan: CompactionPlan<'_>,
+    summary: &str,
+    recovered: &[(&str, &str)],
+) -> Result<PreparedCheckpoint, CompactionError> {
+    let limit = plan.maximum_summary_tokens;
+    let prior =
+        split_import_notices(plan.projection.checkpoint_summary.as_deref().unwrap_or("")).body;
+    let turns = history::native_turns(plan.projection, plan.messages.len())
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let text = facts::merge_checked(prior, summary.to_owned(), limit, &turns, recovered);
+    assemble_checkpoint(
+        plan,
+        TranscriptSummary {
+            text,
+            // No transcript chunks or provider requests in this preparation.
+            progress: CompactionProgress {
+                completed_chunks: 0,
+                summarized_bytes: 0,
+                requests: 0,
+            },
+        },
+    )
+}
+
+fn assemble_checkpoint(
+    plan: CompactionPlan<'_>,
+    result: TranscriptSummary,
+) -> Result<PreparedCheckpoint, CompactionError> {
     // The model's text cannot pose as a kept notice: a line that starts like
     // one is escaped before the real notices are put on top.
     let summary = with_import_notices_and_end(
@@ -3111,3 +3268,6 @@ impl<'a> Iterator for Fragments<'a> {
         None
     }
 }
+
+#[cfg(test)]
+mod review_tests;

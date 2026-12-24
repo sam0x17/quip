@@ -311,7 +311,11 @@ Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon'
 
 Quip supplies the current temporary path and a preview of the notes to the model when permissions and context space allow. The agent can use ordinary file tools to search and edit Markdown there. Put the most useful facts first. The daemon watches the working copy during the turn and saves validated changes atomically outside the checkout. If another writer changed the saved copy, Quip refuses to overwrite it. Keep secrets out of memory. As with other tool use, explicit reads and edits can remain in saved history even after a note is removed.
 
-Older chats offer a one-time review. Press **F9** or click the offer to see the exact assignment. **Later** dismisses the preview. **Skip** declines the migration for this chat. **Run** starts a dedicated child that can review the visible history of the approved branch across compactions and update this chat's memory as it goes. The review uses the chat's model and can take several turns on long histories. Opening the chat starts no review.
+Older chats offer an optional memory review. Press **F9** or click the offer to see the exact assignment. **Later** dismisses the preview. **Skip** declines the migration for this chat. Opening the chat starts no review.
+
+**Run** starts a dedicated child using the chat's model. It reads the visible history of the approved branch across earlier compactions and updates the parent's `MEMORY.md` as it goes. Quip records each page it delivers. When the reviewer’s own context compacts, its next history request continues from that position. Searches and individual lookups leave the position unchanged. A long review can take many model requests.
+
+Only a child approved for this task can submit a parent summary with `finish_memory_review`. Once the overview has reached the end and the reviewer finishes, Quip installs its summary as a compaction checkpoint when the chat is idle. Quip retains recent messages, including any that arrived during the review. You can still search the full saved history. If the branch changes, earlier text is edited, or the new messages would no longer fit, Quip leaves the context alone. Cancel the reviewer from the parent chat with `/agents cancel NAME` to keep saved notes without applying the handoff. Use `/reload` to check for a new offer after an incomplete review.
 
 ### Connecting over SSH
 

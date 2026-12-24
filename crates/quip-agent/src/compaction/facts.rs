@@ -164,6 +164,27 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
 /// from the native user in the newly covered messages. Historical quotes
 /// cannot bring back a forgotten rule. Project facts may be synthesized.
 pub(super) fn merge(previous: &str, complete: String, limit: u64, user_turns: &[&str]) -> String {
+    merge_checked(previous, complete, limit, user_turns, &[])
+}
+
+pub(super) fn requested_rules(draft: &str) -> Vec<Entry<'_>> {
+    Handoff::draft(draft).rules
+}
+
+pub(super) fn accepted_rules(summary: &str) -> Vec<Entry<'_>> {
+    Handoff::parse(summary).unwrap_or_default().rules
+}
+
+/// A full review can additionally supply missing key/value pairs verified
+/// against original messages. Never reuse them for withdrawals, even if a
+/// second entry happens to quote the same line.
+pub(super) fn merge_checked(
+    previous: &str,
+    complete: String,
+    limit: u64,
+    user_turns: &[&str],
+    recovered: &[Entry<'_>],
+) -> String {
     let mut next = Handoff::draft(&complete);
     let old = Handoff::parse(previous).unwrap_or_default();
     if next.rest == complete
@@ -180,6 +201,9 @@ pub(super) fn merge(previous: &str, complete: String, limit: u64, user_turns: &[
             return true;
         }
         let withdrawal = entry.1.strip_prefix("RETIRED ");
+        if withdrawal.is_none() && recovered.contains(entry) {
+            return true;
+        }
         let line = withdrawal.unwrap_or(entry.1);
         if !user_turns
             .iter()

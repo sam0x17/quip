@@ -352,17 +352,20 @@ pub(in crate::agents) fn transition(
     cap: u16,
     actor: AgentActor,
     child: &AgentRecord,
+    quiet: bool,
     now: TimestampMs,
 ) -> Result<()> {
     let key = |event: &str| format!("{event}:{}", child.revision);
     let send = |event, name: &str| {
-        send_status(
+        send_with_body(
             c,
             limits,
             cap,
             (child.id, child.parent_id),
             event,
             &key(name),
+            None,
+            quiet,
             now,
         )
         .map(drop)
@@ -582,13 +585,14 @@ pub(in crate::agents) fn cancelled(
     limits: &MailLimits,
     cap: u16,
     recipient: &AgentRecord,
+    quiet: bool,
     now: TimestampMs,
 ) -> Result<()> {
     let reason = recipient
         .reason
         .clone()
         .unwrap_or_else(|| "no reason recorded".into());
-    send_status(
+    send_with_body(
         c,
         limits,
         cap,
@@ -597,6 +601,8 @@ pub(in crate::agents) fn cancelled(
             reason: reason.clone(),
         },
         &format!("cancelled:{}", recipient.revision),
+        None,
+        quiet,
         now,
     )?;
     let read = mailbox(c, recipient.id)?.read;

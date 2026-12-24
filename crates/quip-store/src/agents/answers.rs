@@ -512,6 +512,7 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
                 DEFAULT_PENDING_MAIL,
                 AgentActor::Controller,
                 &agent,
+                false,
                 now,
             )?;
         }
@@ -592,6 +593,7 @@ fn end_busy(c: &Connection, run: &Run, stopped: bool, now: TimestampMs) -> Resul
             DEFAULT_PENDING_MAIL,
             AgentActor::User,
             &agent,
+            false,
             now,
         )?;
     }
