@@ -395,9 +395,12 @@ impl Supervisor {
         }
         // Another refusal is the scheduler's to handle once the agent is
         // pending again, as for any pending agent.
+        let policy = self.coordination.policy(self.coordination.settings());
         match self
             .journal
-            .call(move |store| store.resume_agent_after_environment(id, crate::now_ms()))
+            .call(move |store| {
+                store.resume_agent_after_environment_with_policy(id, &policy, crate::now_ms())
+            })
             .await
         {
             Ok(resumed) => {
@@ -406,6 +409,8 @@ impl Supervisor {
                 }
                 false
             }
+            // Another assignment may be using the released slot.
+            Err(StoreError::Busy(_)) => true,
             Err(error) => {
                 eprintln!(
                     "quip: agent {id} could not be resumed after its directory and snapshot could be used ({:?})",

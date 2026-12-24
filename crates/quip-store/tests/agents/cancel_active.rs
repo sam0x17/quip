@@ -6,6 +6,99 @@ fn assignment(child: &AgentRecord) -> (AgentId, EventSequence) {
 }
 
 #[test]
+fn parent_close_cancels_paused_child_and_descendants_and_recovers_exact_receipt() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let child = f.spawn(root);
+    let nested = f.spawn(child.id);
+    let sibling = f.spawn(root);
+    let lease = f.run(root, f.branch);
+    let actor = AgentActor::Session { id: root, lease };
+    f.operation(actor, &change(&child, AgentState::Paused))
+        .unwrap();
+    let paused = f.store.get_agent(child.id).unwrap();
+    let call = tool_call(
+        &mut f,
+        lease,
+        "agent_interrupt",
+        serde_json::json!({"agent_id": child.id, "mode": "close"}),
+        EffectKind::Mutating,
+    );
+    let request = AgentRequest {
+        id: CommandId(call.0),
+        command: AgentCommand::Update {
+            id: child.id,
+            expected_revision: paused.revision,
+            state: AgentState::Cancelled,
+            reason: Some(REQUESTED_CANCELLATION_REASON.into()),
+            result: None,
+        },
+    };
+    let receipt = f.operation(actor, &request).unwrap().outcome;
+    f.reopen();
+    assert_eq!(
+        f.store.recover_interrupted(13).unwrap()[0].state,
+        RunState::Interrupted
+    );
+    let tool = f.store.get_tool(call).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    let outcome = tool.outcome.unwrap();
+    assert!(!outcome.is_error);
+    assert_eq!(outcome.structured_content, serde_json::json!(receipt));
+    for id in [child.id, nested.id] {
+        let closed = f.store.get_agent(id).unwrap();
+        assert_eq!(closed.state, AgentState::Cancelled);
+        assert_eq!(closed.pause_cause, None);
+    }
+    assert_eq!(f.store.get_agent(sibling.id).unwrap(), sibling);
+    let event = f.store.last_event_sequence().unwrap();
+    assert!(f.store.recover_interrupted(14).unwrap().is_empty());
+    assert_eq!(f.store.last_event_sequence().unwrap(), event);
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
+fn an_old_pause_call_cannot_recover_from_a_close_receipt_or_vice_versa() {
+    for close in [false, true] {
+        let mut f = Fixture::new();
+        let root = f.root;
+        let child = f.spawn(root);
+        let lease = f.run(root, f.branch);
+        let mut args = serde_json::json!({"agent_id": child.id, "reason": "Requested."});
+        let state = if close {
+            args["mode"] = "close".into();
+            AgentState::Paused
+        } else {
+            AgentState::Cancelled
+        };
+        let call = tool_call(&mut f, lease, "agent_interrupt", args, EffectKind::Mutating);
+        f.operation(
+            AgentActor::Session { id: root, lease },
+            &AgentRequest {
+                id: CommandId(call.0),
+                command: AgentCommand::Update {
+                    id: child.id,
+                    expected_revision: child.revision,
+                    state,
+                    reason: Some("Requested.".into()),
+                    result: None,
+                },
+            },
+        )
+        .unwrap();
+        f.reopen();
+        assert_eq!(
+            f.store.recover_interrupted(13).unwrap()[0].state,
+            RunState::Blocked
+        );
+        assert_eq!(
+            f.store.get_tool(call).unwrap().state,
+            ToolState::OutcomeUnknown
+        );
+    }
+}
+
+#[test]
 fn stop_follows_displayed_assignments_across_phase_changes_and_fences_descendants() {
     let mut f = Fixture::new();
     let root = f.root;
@@ -141,6 +234,15 @@ fn stop_rejects_a_changed_or_invalid_batch_without_cancelling_any_child() {
 
 #[test]
 fn stop_retires_only_the_matching_wait_and_does_not_wake_the_parent() {
+    check_matching_wait(false);
+}
+
+#[test]
+fn parent_close_retires_only_its_own_child_or_answer_wait_without_waking() {
+    check_matching_wait(true);
+}
+
+fn check_matching_wait(parent_close: bool) {
     for answer in [false, true] {
         let mut f = Fixture::new();
         let root = f.root;
@@ -174,13 +276,26 @@ fn stop_retires_only_the_matching_wait_and_does_not_wake_the_parent() {
         );
         assert!(f.store.register_agent_wait(lease, call, &wait, 9).unwrap());
         settle_wait(&mut f, lease, call);
-        f.store
-            .cancel_active_agents(root, &[assignment(&other)], 11)
-            .unwrap();
+        let next = parent_close.then(|| f.run(root, f.branch));
+        let close = |f: &mut Fixture, agent: &AgentRecord, now| {
+            if let Some(lease) = next {
+                f.operation(
+                    AgentActor::Session { id: root, lease },
+                    &change(agent, AgentState::Cancelled),
+                )
+                .unwrap();
+            } else {
+                f.store
+                    .cancel_active_agents(root, &[assignment(agent)], now)
+                    .unwrap();
+            }
+        };
+        close(&mut f, &other, 11);
         assert_eq!(f.store.agent_wait(root).unwrap(), Some(wait));
-        f.store
-            .cancel_active_agents(root, &[assignment(&child)], 12)
-            .unwrap();
+        close(&mut f, &child, 12);
+        if let Some(lease) = next {
+            run_state(&mut f, lease, RunState::Completed);
+        }
         f.reopen();
         assert_eq!(f.store.agent_wait(root).unwrap(), None);
         assert_eq!(f.store.send_due_agent_notices(20_000).unwrap(), None);

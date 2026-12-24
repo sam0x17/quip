@@ -19,8 +19,9 @@ use super::{
 };
 use crate::row_source::RowSource;
 use quip_types::{
-    AgentFileAccess, AgentMailOrigin, AgentPermissions, AgentState, ContentBlock, ConversationNode,
-    JobId, MailEnvelope, MailEvent, MailId, MailKind, NodePayload, Role, SessionId, TimestampMs,
+    AgentFileAccess, AgentInterruptMode, AgentMailOrigin, AgentPermissions, AgentState,
+    ContentBlock, ConversationNode, JobId, MailEnvelope, MailEvent, MailId, MailKind, NodePayload,
+    Role, SessionId, TimestampMs,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -80,7 +81,7 @@ pub(super) enum AgentCall {
     WaitChild(Option<SessionId>),
     WaitAnswer(Option<MailId>),
     WaitTimer(String),
-    Interrupt(Option<SessionId>),
+    Interrupt(Option<SessionId>, AgentInterruptMode),
     FollowUp {
         agent: Option<SessionId>,
         objective: String,
@@ -150,7 +151,13 @@ impl AgentCall {
                 })
             }
             "agent_wait" => Self::WaitChild(id("agent_id")),
-            "agent_interrupt" => Self::Interrupt(id("agent_id")),
+            "agent_interrupt" => Self::Interrupt(
+                id("agent_id"),
+                match args.get("mode") {
+                    Some(value) => serde_json::from_value(value.clone()).ok()?,
+                    None => AgentInterruptMode::Pause,
+                },
+            ),
             "agent_follow_up" => Self::FollowUp {
                 agent: id("agent_id"),
                 objective: bounded(
@@ -252,7 +259,7 @@ impl AgentCall {
             }
             Self::WaitChild(_)
             | Self::WaitAnswer(_)
-            | Self::Interrupt(_)
+            | Self::Interrupt(_, _)
             | Self::List
             | Self::Result(_) => 16,
         }
@@ -909,7 +916,7 @@ pub(crate) fn names_in(
                         }
                         Some(
                             AgentCall::Send { recipient: id, .. }
-                            | AgentCall::Interrupt(id)
+                            | AgentCall::Interrupt(id, _)
                             | AgentCall::FollowUp { agent: id, .. }
                             | AgentCall::Result(id),
                         ) => refer(id),
@@ -1291,8 +1298,19 @@ fn single(rows: &mut Rows, width: u16, call: &CallView<'_>) {
             }
             tail = said(&mut lead, body);
         }
-        Some(AgentCall::Interrupt(id)) => {
-            lead.extend([styles.text("Paused "), styles.bold(name(names, *id))]);
+        Some(AgentCall::Interrupt(id, mode)) => {
+            let verb = match mode {
+                AgentInterruptMode::Pause => "Paused ",
+                AgentInterruptMode::Close => match call.receipt() {
+                    Some(Receipt::Agent {
+                        id: actual,
+                        state: Some(AgentState::Cancelled),
+                        ..
+                    }) if id.is_some() && actual == id => "Closed ",
+                    _ => "Requested closure of ",
+                },
+            };
+            lead.extend([styles.text(verb), styles.bold(name(names, *id))]);
         }
         Some(AgentCall::FollowUp { agent, objective }) => {
             let who = styles.bold(name(names, *agent));
@@ -1435,7 +1453,8 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
         Some(AgentCall::WaitChild(id)) => named("Waiting for", id),
         Some(AgentCall::WaitAnswer(_)) => ("Waiting for an answer".into(), None),
         Some(AgentCall::WaitTimer(label)) => ("Setting".into(), Some(label.clone())),
-        Some(AgentCall::Interrupt(id)) => named("Pausing", id),
+        Some(AgentCall::Interrupt(id, AgentInterruptMode::Pause)) => named("Pausing", id),
+        Some(AgentCall::Interrupt(id, AgentInterruptMode::Close)) => named("Closing", id),
         Some(AgentCall::FollowUp { agent, objective }) if objective.trim().is_empty() => {
             named("Resuming", agent)
         }
@@ -1476,7 +1495,7 @@ pub(super) fn title(call: &CallView<'_>) -> (String, String) {
         ),
         Some(
             AgentCall::WaitChild(id)
-            | AgentCall::Interrupt(id)
+            | AgentCall::Interrupt(id, _)
             | AgentCall::FollowUp { agent: id, .. }
             | AgentCall::Result(id),
         ) => (name(names, *id), String::new()),
@@ -1625,10 +1644,20 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 });
             }
         }
-        Some(AgentCall::Interrupt(id)) => {
+        Some(AgentCall::Interrupt(id, mode)) => {
             let who = name(names, *id);
-            asked.push(format!("Pauses {who} and stops its active turn"));
-            if let Some(Receipt::Agent { state, .. }) = receipt {
+            asked.push(match mode {
+                AgentInterruptMode::Pause => format!("Pauses {who} once running tools finish"),
+                AgentInterruptMode::Close => {
+                    format!("Permanently stops {who} and its unfinished descendants")
+                }
+            });
+            if let Some(Receipt::Agent {
+                id: actual, state, ..
+            }) = receipt
+                && actual == id
+                && id.is_some()
+            {
                 done.push(state_sentence(&who, *state));
             }
         }
@@ -2055,7 +2084,7 @@ impl CallView<'_> {
             Some(
                 AgentCall::Send { recipient: id, .. }
                 | AgentCall::WaitChild(id)
-                | AgentCall::Interrupt(id)
+                | AgentCall::Interrupt(id, _)
                 | AgentCall::FollowUp { agent: id, .. }
                 | AgentCall::Result(id),
             ) => *id,

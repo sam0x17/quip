@@ -614,7 +614,7 @@ fn follow_up(
         )));
     }
     if let ChildCapacity::Full(reason) =
-        policy.child_capacity(Some(c), child.parent_id, child.root_id)?
+        policy.child_capacity(Some(c), child.parent_id, child.root_id, None)?
     {
         return Err(StoreError::Busy(format!(
             "Not sent: reopening {} needs a free agent slot, and {reason}.",

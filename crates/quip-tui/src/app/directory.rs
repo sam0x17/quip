@@ -371,11 +371,12 @@ impl App {
                     .add_error("This message is still queued in the original chat.".into());
                 return;
             }
-            self.attachments.forget(source);
-            self.attachments.restore(target, files.clone());
+            self.attachments
+                .transfer_files(source, target, files.clone());
             if let Some(keep) = &next_files {
-                self.attachments.restore(source, keep.clone());
+                self.attachments.replace(source, keep.clone());
             } else {
+                self.attachments.forget(source);
                 self.drafts.remove(&source);
                 self.saved_queue_sources.remove(&source);
             }

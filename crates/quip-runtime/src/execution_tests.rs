@@ -1723,6 +1723,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 ToolInvocationId::new(),
                 CoordinatedCall::Interrupt(AgentInterruptArgs {
                     agent_id: stranger,
+                    mode: AgentInterruptMode::Pause,
                     reason: Some("Wait for the schema.".into()),
                 }),
             ),
@@ -1808,6 +1809,15 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
                 "Not paused",
                 CoordinatedCall::Interrupt(AgentInterruptArgs {
                     agent_id: child,
+                    mode: AgentInterruptMode::Pause,
+                    reason: None,
+                }),
+            ),
+            (
+                "Not closed",
+                CoordinatedCall::Interrupt(AgentInterruptArgs {
+                    agent_id: child,
+                    mode: AgentInterruptMode::Close,
                     reason: None,
                 }),
             ),
@@ -1832,6 +1842,7 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
             .await
             .unwrap();
         assert_ne!(record.state, AgentState::Paused);
+        assert_ne!(record.state, AgentState::Cancelled);
         fixture.stop().await;
     })
     .await

@@ -65,6 +65,22 @@ impl Fixture {
     }
 }
 
+#[test]
+fn connect_protocol_check_runs_without_a_profile_or_daemon() {
+    let result = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .args(["--version", "--connect-protocol-v1"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        result.stdout,
+        format!("{}\n", quip_types::PROTOCOL_VERSION).as_bytes()
+    );
+}
+
 /// Each flag of the reference CLI that Quip does not implement says so and
 /// exits 1, in print mode, before the terminal would start, and after
 /// `resume` or `continue`.

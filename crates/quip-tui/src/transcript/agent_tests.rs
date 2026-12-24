@@ -654,6 +654,42 @@ fn each_agent_tool_is_one_row_with_names_and_no_ids() {
     assert_eq!(shown(&mut full, 120, "⏺"), rows);
 }
 
+#[test]
+fn agent_interrupt_close_distinguishes_requests_from_confirmed_cancellation() {
+    let family = Family::new();
+    for (receipt, expected) in [
+        (
+            agent_record(family.tester, SPAWNER, "cancelled"),
+            " ⏺ Closed Tester",
+        ),
+        (
+            agent_record(family.tester, SPAWNER, "paused"),
+            " ⏺ Requested closure of Tester",
+        ),
+        (
+            agent_record(family.reviewer, SPAWNER, "cancelled"),
+            " ⏺ Requested closure of Tester",
+        ),
+    ] {
+        let mut chat = Chat::default();
+        chat.user("Stop Tester.")
+            .assistant(vec![call(
+                "close",
+                "agent_interrupt",
+                json!({"agent_id":family.tester, "mode":"close"}),
+            )])
+            .result("close", &receipt, false);
+        let mut transcript = chat.transcript(Appearance::default(), &family.names);
+        assert_eq!(shown(&mut transcript, 120, "⏺"), [expected]);
+        transcript.set_visibility(false, true);
+        let expanded = shown(&mut transcript, 120, "agent_interrupt");
+        assert_eq!(
+            expanded[1],
+            " Permanently stops Tester and its unfinished descendants"
+        );
+    }
+}
+
 /// A timer can end early. Its row records the requested duration and
 /// registration, even when replayed after a newer message.
 #[test]
@@ -1421,6 +1457,14 @@ fn pending_agent_calls_are_live_rows() {
         (
             call("p", "agent_interrupt", json!({ "agent_id": family.tester })),
             "Pausing Tester",
+        ),
+        (
+            call(
+                "p",
+                "agent_interrupt",
+                json!({ "agent_id": family.tester, "mode": "close" }),
+            ),
+            "Closing Tester",
         ),
         (
             call(

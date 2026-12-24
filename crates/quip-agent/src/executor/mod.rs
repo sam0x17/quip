@@ -2483,8 +2483,15 @@ impl Executor {
                     // Backend call IDs can repeat in later generations. Give
                     // every accepted call a durable identity before execution.
                     for block in &mut message.content {
-                        if let ContentBlock::ToolCall { call_id, .. } = block {
+                        if let ContentBlock::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                            ..
+                        } = block
+                        {
                             *call_id = format!("call_{}", ToolInvocationId::new());
+                            coordinated::record_interrupt_mode(name, arguments);
                         }
                     }
                     if let Err(error) = self.bound_message(&mut message) {

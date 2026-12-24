@@ -42,6 +42,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
         paths,
+        connect_command: None,
         chat_flags: Default::default(),
         ephemeral_launch: false,
         fresh: Default::default(),
@@ -6905,6 +6906,7 @@ async fn remote_chat_jobs_include_the_host_argument_in_the_reattach_hint() {
         .await;
     });
     let mut worker = worker(paths);
+    worker.connect_command = Some("quip connect -p 2200 user@dev".into());
     let (updates, mut rx) = mpsc::channel(8);
     worker.updates = updates;
     worker.attached = Some(chat.clone());
@@ -6921,10 +6923,8 @@ async fn remote_chat_jobs_include_the_host_argument_in_the_reattach_hint() {
         let Update::AgentNotice(message) = rx.recv().await.unwrap() else {
             panic!("expected the remote job list");
         };
-        assert!(
-            message.contains("Reattach with quip connect HOST."),
-            "{message}"
-        );
+        let command = format!("quip connect -p 2200 user@dev {id}");
+        assert!(message.lines().any(|line| line == command), "{message}");
         server.await.unwrap();
     })
     .await
@@ -9773,6 +9773,14 @@ async fn images_a_lost_connection_left_are_read_once_the_worker_reaches_the_daem
     .unwrap();
 }
 
+fn attach_image_reader(worker: &mut Worker) -> std::sync::Arc<(SessionId, BranchId)> {
+    let (chat, branch) = session();
+    let owner = std::sync::Arc::new((chat.id, branch.id));
+    worker.attached = Some(chat);
+    worker.branch = Some(branch);
+    owner
+}
+
 /// A whole image is read in chunks of at most 64 KiB, each from where the last ended, and made
 /// ready for the terminal off the worker. An image larger than an upload is not read, and one
 /// the daemon refuses cannot be drawn.
@@ -9847,13 +9855,18 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
             reply_result(&mut stream, &request, Err(missing)).await;
         });
         let mut worker = worker(paths);
+        let owner = attach_image_reader(&mut worker);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker
-            .handle(Action::FetchImage(whole.clone(), ImageProtocol::Kitty))
+            .handle(Action::FetchImage(
+                whole.clone(),
+                ImageProtocol::Kitty,
+                std::sync::Arc::downgrade(&owner),
+            ))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Ok(prepared))) =
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Ok(prepared), _)) =
             rx.recv().await
         else {
             panic!("expected the image ready");
@@ -9875,20 +9888,30 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
         );
         let large = source('d', quip_types::MAX_UPLOAD_IMAGE_BYTES as u64 + 1);
         worker
-            .handle(Action::FetchImage(large.clone(), ImageProtocol::Kitty))
+            .handle(Action::FetchImage(
+                large.clone(),
+                ImageProtocol::Kitty,
+                std::sync::Arc::downgrade(&owner),
+            ))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason), _)) =
+            rx.recv().await
         else {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(sha256, large.sha256);
         assert_eq!(reason, "the image is larger than 16 MiB");
         worker
-            .handle(Action::FetchImage(refused.clone(), ImageProtocol::Kitty))
+            .handle(Action::FetchImage(
+                refused.clone(),
+                ImageProtocol::Kitty,
+                std::sync::Arc::downgrade(&owner),
+            ))
             .await
             .unwrap();
-        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason), _)) =
+            rx.recv().await
         else {
             panic!("expected an image that cannot be drawn");
         };
@@ -9926,11 +9949,16 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         let (_directory, paths, listener) = fixture();
         drop(listener);
         let mut away = worker(paths);
+        let away_owner = attach_image_reader(&mut away);
         let (updates, mut rx) = mpsc::channel(8);
         away.updates = updates;
-        away.handle(Action::FetchImage(image.clone(), ImageProtocol::Iterm2))
-            .await
-            .unwrap();
+        away.handle(Action::FetchImage(
+            image.clone(),
+            ImageProtocol::Iterm2,
+            std::sync::Arc::downgrade(&away_owner),
+        ))
+        .await
+        .unwrap();
         away.retry_image_fetch().await;
         assert!(rx.try_recv().is_err());
 
@@ -9968,10 +9996,15 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
             listener
         });
         let mut worker = worker(paths);
+        let owner = attach_image_reader(&mut worker);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker
-            .handle(Action::FetchImage(image.clone(), ImageProtocol::Iterm2))
+            .handle(Action::FetchImage(
+                image.clone(),
+                ImageProtocol::Iterm2,
+                std::sync::Arc::downgrade(&owner),
+            ))
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
@@ -9981,7 +10014,7 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         worker.client = Some(connect(&worker.paths).await.unwrap());
         worker.retry_image_fetch().await;
         // The read made again keeps the protocol it was asked for.
-        let Some(Update::ImageFetched(sha256, ImageProtocol::Iterm2, Ok(prepared))) =
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Iterm2, Ok(prepared), _)) =
             rx.recv().await
         else {
             panic!("expected the image ready");
@@ -9996,7 +10029,11 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         );
         // The next image loses its connection three times in a row and is given up.
         worker
-            .handle(Action::FetchImage(other.clone(), ImageProtocol::Kitty))
+            .handle(Action::FetchImage(
+                other.clone(),
+                ImageProtocol::Kitty,
+                std::sync::Arc::downgrade(&owner),
+            ))
             .await
             .unwrap();
         worker.client = Some(connect(&worker.paths).await.unwrap());
@@ -10004,7 +10041,8 @@ async fn a_whole_image_read_that_loses_its_connection_waits_for_the_daemon() {
         assert!(rx.try_recv().is_err());
         worker.client = Some(connect(&worker.paths).await.unwrap());
         worker.retry_image_fetch().await;
-        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason))) = rx.recv().await
+        let Some(Update::ImageFetched(sha256, ImageProtocol::Kitty, Err(reason), _)) =
+            rx.recv().await
         else {
             panic!("expected an image that cannot be drawn");
         };
@@ -15379,4 +15417,147 @@ async fn reduction_scenario(scenario: &'static str) {
     }
     assert!(worker.pending.is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn draft_image_preparation_uses_the_clipboard_bytes_without_a_daemon() {
+    let mut bytes = Vec::new();
+    ::image::RgbImage::new(64, 32)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            ::image::ImageFormat::Png,
+        )
+        .unwrap();
+    let file = Attachment::image("[Image 1]".to_owned(), bytes).unwrap();
+    let source = file.item.source.clone();
+    let (_directory, paths, listener) = fixture();
+    drop(listener);
+    let mut client = worker(paths);
+    let (updates, mut rx) = mpsc::channel(2);
+    client.updates = updates;
+    let owner = std::sync::Arc::new((SessionId::new(), BranchId::new()));
+    client
+        .handle(Action::PrepareDraftImage(
+            file,
+            ImageProtocol::Kitty,
+            std::sync::Arc::downgrade(&owner),
+        ))
+        .await
+        .unwrap();
+    let Some(Update::ImageFetched(id, ImageProtocol::Kitty, Ok(prepared), scope)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected a locally decoded picture")
+    };
+    assert!(scope.ptr_eq(&std::sync::Arc::downgrade(&owner)));
+    assert_eq!(id, source.sha256);
+    assert_eq!(prepared.dimensions.width, 64);
+    assert_eq!(prepared.dimensions.height, 32);
+}
+/// A retry must still belong to the requesting frame, chat and branch.
+/// Simulate a drop after the request, then reconnect a worker that no
+/// longer owns that image. No byte may be sent on the fresh connection.
+#[tokio::test]
+async fn image_retries_stop_for_a_retired_draft_or_changed_binding() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        use std::sync::Arc;
+        for change in ["draft", "branch", "chat", "switch"] {
+            let (_directory, paths, listener) = fixture();
+            let mut worker = worker(paths);
+            let owner = attach_image_reader(&mut worker);
+            let scope = Arc::downgrade(&owner);
+            let (tx, mut rx) = mpsc::channel(8);
+            worker.updates = tx;
+            let source = BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 20,
+                media_type: "image/png".into(),
+            };
+            let dropped = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut BufReader::new(socket)).await;
+                assert!(matches!(request.action, ClientAction::ReadBlob { .. }));
+            };
+            let (result, _) = tokio::join!(
+                worker.handle(Action::FetchImage(
+                    source,
+                    ImageProtocol::Kitty,
+                    scope.clone()
+                )),
+                dropped
+            );
+            result.unwrap();
+            assert!(rx.try_recv().is_err());
+            match change {
+                "draft" => drop(owner),
+                "branch" => worker.attached.as_mut().unwrap().active_branch = BranchId::new(),
+                "chat" => worker.attached = Some(session().0),
+                _ => worker.pending_attach = Some(SessionId::new()),
+            }
+            worker.client = Some(connect(&worker.paths).await.unwrap());
+            worker.retry_image_fetch().await;
+            worker.retry_image_fetch().await;
+            if change != "draft" {
+                assert!(
+                    matches!(rx.try_recv(), Ok(Update::ImageReadStopped(old)) if old.ptr_eq(&scope))
+                );
+            }
+            assert!(rx.try_recv().is_err());
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(worker);
+            assert_eq!(
+                BufReader::new(socket)
+                    .read_line(&mut String::new())
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_draft_mid_read_retires_the_following_image_chunks() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let mut worker = worker(paths);
+        let owner = attach_image_reader(&mut worker);
+        let scope = std::sync::Arc::downgrade(&owner);
+        let (tx, mut rx) = mpsc::channel(8);
+        worker.updates = tx;
+        let source = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: u64::from(MAX_BLOB_CHUNK_BYTES) + 1,
+            media_type: "image/png".into(),
+        };
+        let response = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action,
+                ClientAction::ReadBlob { reference, offset:0, length:MAX_BLOB_CHUNK_BYTES } if reference == &source));
+            drop(owner);
+            reply(&mut stream, &request, ServerResult::BlobChunk {
+                reference: source.clone(),
+                offset: 0,
+                bytes: vec![0;MAX_BLOB_CHUNK_BYTES as usize],
+            }).await;
+            stream
+        };
+        let (result, mut stream) = tokio::join!(
+            worker.handle(Action::FetchImage(source.clone(), ImageProtocol::Kitty, scope)),
+            response
+        );
+        result.unwrap();
+        assert!(worker.client.is_some());
+        assert!(rx.try_recv().is_err());
+        drop(worker);
+        assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
 }

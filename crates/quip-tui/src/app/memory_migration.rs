@@ -45,15 +45,19 @@ impl Review {
     }
 
     pub(super) fn rows(&mut self, width: u16, height: u16, keys: &Keymap) -> Vec<Line<'static>> {
-        let mut rows = text_rows(
+        let rule = || Line::styled("─".repeat(usize::from(width)), role("border"));
+        let mut rows = vec![rule()];
+        rows.extend(text_rows(
             "Quip upgrade · A side agent will review this chat and update its MEMORY.md in Quip storage.",
             width,
             role("accent"),
-        );
+        ));
         let prompt = text_rows(&self.prompt, width, role("text"));
         let choices = self.choices.render_within(width, 3).0;
-        // Leave one line each for the prompt heading and selector hints.
-        self.page = usize::from(height).saturating_sub(rows.len() + choices.len() + 2);
+        // Keep the choices and their boundaries fixed while paging the prompt.
+        // The prompt heading doubles as a divider on small screens.
+        let fixed = rows.len() + choices.len() + 4;
+        self.page = usize::from(height).saturating_sub(fixed);
         if self.page == 0 || width < 16 {
             self.page = 0;
             self.choices.set_selected_index(0);
@@ -69,18 +73,24 @@ impl Review {
             let up = keys.text(TuiSelectPageUp);
             let down = keys.text(TuiSelectPageDown);
             let end = self.offset + self.page;
-            format!(
-                " {}–{end}/{} · {up}/{down} scroll",
-                self.offset + 1,
-                prompt.len()
-            )
+            let range = format!("{}–{end}/{}", self.offset + 1, prompt.len());
+            let hint = format!("{range} · {up}/{down} scroll");
+            if hint.width() + 5 <= usize::from(width) {
+                hint
+            } else {
+                range
+            }
         } else {
-            " Agent prompt".into()
+            "Agent prompt".into()
         };
-        rows.push(Line::styled(heading, role("muted")));
+        let heading = format!("── {heading} ");
+        let tail = "─".repeat(usize::from(width).saturating_sub(heading.width()));
+        rows.push(Line::styled(heading + &tail, role("muted")));
         rows.extend(prompt.into_iter().skip(self.offset).take(self.page));
+        rows.push(rule());
         rows.extend(choices);
         rows.push(Line::from(dialog::selector_hints(keys, "choose")));
+        rows.push(rule());
         rows
     }
 }

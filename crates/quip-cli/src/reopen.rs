@@ -161,7 +161,7 @@ pub(super) fn replace(
     if let Some(options) = &mut remote {
         options.resume(drafts.session());
     }
-    handoff(paths, remote, Some(terminal), offline, Some(drafts))
+    handoff(paths, remote, Some(terminal), offline, Some(drafts), None)
 }
 
 /// A verified upgrade can precede the first remote selection. In that
@@ -182,7 +182,31 @@ pub(super) fn connect(
             drafts,
         );
     }
-    handoff(paths, Some(options), terminal, false, None)
+    handoff(paths, Some(options), terminal, false, None, None)
+}
+
+/// Voluntary SSH refresh. The caller retains the draft and can reconnect
+/// in the current process if activation changed or writing the handoff failed.
+pub(super) fn refresh(
+    paths: &RuntimePaths,
+    options: connect_cli::Options,
+    change: &quip_tui::Reopen,
+) -> Result<()> {
+    handoff(
+        paths,
+        Some(options),
+        Some(change.terminal),
+        false,
+        Some(&change.drafts),
+        Some(&change.executable),
+    )
+}
+
+fn check_target(expected: Option<&Path>, installed: Option<&Path>) -> Result<()> {
+    if expected.is_some() && expected != installed {
+        return Err("The verified client changed during reconnect.".into());
+    }
+    Ok(())
 }
 
 fn handoff(
@@ -191,6 +215,7 @@ fn handoff(
     terminal: Option<TerminalMode>,
     offline: bool,
     drafts: Option<&Drafts>,
+    expected: Option<&Path>,
 ) -> Result<()> {
     let transfer = Transfer {
         state: paths.state.clone(),
@@ -226,14 +251,16 @@ fn handoff(
     let mut waiting = false;
     loop {
         file.rewind()?;
-        if let Some(executable) = replacement(paths) {
+        let installed = replacement(paths);
+        check_target(expected, installed.as_deref())?;
+        if let Some(executable) = installed {
             let error = Command::new(executable)
                 .arg(FLAG)
                 .stdin(file.try_clone()?)
                 .exec();
             // A failed exec may already have replaced descriptor zero.
             rustix::stdio::dup2_stdin(&tty)?;
-            if drafts.is_none() {
+            if drafts.is_none() || expected.is_some() {
                 return Err(error.into());
             }
             eprintln!("Could not start the installed Quip client ({error}).");
@@ -351,6 +378,17 @@ pub(super) fn resume() -> Result<()> {
 mod tests {
     use super::*;
     use quip_types::{ClientAction, LaunchExtensions, ServerResult};
+
+    #[test]
+    fn ssh_refresh_only_executes_the_generation_that_passed_the_protocol_check() {
+        let checked = Some(Path::new("/store/checked/quip"));
+        let later = Some(Path::new("/store/later/quip"));
+        assert!(check_target(checked, checked).is_ok());
+        assert!(check_target(checked, later).is_err());
+        assert!(check_target(checked, None).is_err());
+        // Mandatory recovery negotiates again and may cross several versions.
+        assert!(check_target(None, later).is_ok());
+    }
 
     #[test]
     fn terminal_handoff_is_private_even_with_ordinary_shell_permissions() {

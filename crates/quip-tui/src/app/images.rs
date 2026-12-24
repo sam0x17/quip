@@ -1,4 +1,4 @@
-//! Tool-result images on the terminal: which images to read in full, the images that
+//! Chat images on the terminal: which images to read in full, the images that
 //! cover the rows the transcript reserved for them in fullscreen, and the images the regular
 //! layout prints.
 //!
@@ -38,13 +38,13 @@ use crate::{
         iterm2,
         kitty::{self, Crop},
     },
-    network::Action,
+    network::{Action, ImageScope},
     row_source::{ImageRow, RowSource},
     terminal::RowImage,
     terminal_caps::ImageProtocol,
     transcript::ImageDisplay,
 };
-use quip_types::{BlobRef, image::ImageDimensions};
+use quip_types::{BlobRef, BranchId, SessionId, image::ImageDimensions};
 use ratatui::{
     buffer::{Buffer, CellDiffOption},
     layout::Rect,
@@ -58,22 +58,37 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod draft;
 mod viewer;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Local,
+    Stored,
+}
+
+struct Fetching {
+    key: String,
+    origin: Origin,
+    draft: bool,
+    scope: Arc<(SessionId, BranchId)>,
+}
 
 /// The client's images and what the terminal holds of them.
 pub(super) struct Images {
     viewer: Option<viewer::Viewer>,
+    draft: Option<Box<draft::DraftFrame>>,
     /// Only the last chat frame can supply targets. A switch or a viewer
     /// frame invalidates its hits before the next redraw.
     pub(super) chat_frame: bool,
     pub(super) dismissed: bool,
     pub(super) restore_top: bool,
-    pressed: Option<(u16, u16, u32)>,
+    pressed: Option<viewer::Press>,
     cache: Cache,
     /// The image being read, by SHA-256. Images are read one at a time.
-    fetching: Option<String>,
+    fetching: Option<Box<Fetching>>,
     /// Images that cannot be drawn, which are not read again.
-    failed: HashSet<String>,
+    failed: HashMap<String, Origin>,
     /// The pixel size of a terminal cell, from the window size the terminal reports.
     pub(super) cell: CellSize,
     /// Fullscreen: the IDs of the images the terminal holds.
@@ -98,13 +113,14 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             viewer: None,
+            draft: None,
             chat_frame: false,
             dismissed: false,
             restore_top: false,
             pressed: None,
             cache: Cache::new(first_id()),
             fetching: None,
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             cell: CellSize::default(),
             uploaded: HashSet::new(),
             placed: Vec::new(),
@@ -220,14 +236,100 @@ impl App {
         shown.start.saturating_sub(margin).min(end)..end
     }
 
+    /// A missing blob or three dropped reads end attempts for this
+    /// attachment only. A fresh chat binding can have different access.
+    pub(super) fn retry_stored_images_on_attach(&mut self) {
+        self.images.failed.retain(|key, origin| {
+            if *origin == Origin::Local {
+                return true;
+            }
+            self.transcript.retry_stored_image(key);
+            false
+        });
+    }
+
+    fn image_binding(&self) -> Option<(SessionId, BranchId)> {
+        let session = self.session.as_ref()?;
+        let branch = self.branch.as_ref()?;
+        (session.id == branch.session_id && session.active_branch == branch.id)
+            .then_some((session.id, branch.id))
+    }
+
+    fn image_frame_ready(&self) -> bool {
+        self.images.chat_frame
+            && !self.switching
+            && !self.upgrade_required
+            && self.connection.is_none()
+            && self.image_binding().is_some()
+            && self.draft_frame_current()
+    }
+
+    /// The editor can change between the last paint and the worker reply.
+    pub(super) fn owns_image_read(&mut self, scope: &ImageScope) -> bool {
+        self.retire_stale_read();
+        self.images
+            .fetching
+            .as_ref()
+            .is_some_and(|read| scope.ptr_eq(&Arc::downgrade(&read.scope)))
+    }
+
+    /// A draft can disappear while the worker is away. Check it even when
+    /// the UI cannot start a new read, so reconnect cannot revive that draft.
+    pub(super) fn retire_stale_read(&mut self) {
+        let Some(read) = &self.images.fetching else {
+            return;
+        };
+        if self.switching
+            || self.upgrade_required
+            || self.image_protocol().is_none()
+            || self.image_binding() != Some(*read.scope)
+            || (read.draft
+                && (!self.draft_frame_current()
+                    || !self.images.draft.as_ref().is_some_and(|frame| {
+                        frame
+                            .pictures
+                            .iter()
+                            .any(|file| file.item.source.sha256 == read.key)
+                    })))
+        {
+            self.images.fetching = None;
+        }
+    }
+
     /// Read the next image in or near the view that the client neither holds nor knows it
     /// cannot draw, nearest the view first, when the worker's queue has room.
     pub(super) fn fetch_images(&mut self, actions: &mpsc::Sender<Action>) {
         self.follow_image_protocol();
-        let Some(protocol) = self.image_protocol() else {
+        self.retire_stale_read();
+        if self.images.fetching.is_some() || !self.image_frame_ready() {
+            return;
+        }
+        let (Some(protocol), Some(binding)) = (self.image_protocol(), self.image_binding()) else {
             return;
         };
-        if self.images.fetching.is_some() {
+        if let Some(file) = self.next_draft_image() {
+            if let Ok(permit) = actions.try_reserve() {
+                let scope = Arc::new(binding);
+                let source = &file.item.source;
+                let (origin, action) = if file.pending_bytes().is_some() {
+                    (
+                        Origin::Local,
+                        Action::PrepareDraftImage(file.clone(), protocol, Arc::downgrade(&scope)),
+                    )
+                } else {
+                    (
+                        Origin::Stored,
+                        Action::FetchImage(source.clone(), protocol, Arc::downgrade(&scope)),
+                    )
+                };
+                self.images.fetching = Some(Box::new(Fetching {
+                    key: source.sha256.clone(),
+                    origin,
+                    draft: true,
+                    scope,
+                }));
+                permit.send(action);
+            }
             return;
         }
         let shown = self.view.shown.clone();
@@ -241,19 +343,30 @@ impl App {
             }
         });
         let next = rows.into_iter().find_map(|row| {
-            let source = &self.view.sources[row].image.as_ref()?.source;
+            let image = self.view.sources[row].image.as_ref()?;
+            let source = &image.source;
             let sha256 = &source.sha256;
             // The regular layout also holds the images it printed.
             let held = self.images.cache.contains(sha256)
                 || (!self.fullscreen
                     && self.images.printed.keys().any(|(key, _)| **key == **sha256));
-            (!held && !self.images.failed.contains(sha256)).then(|| BlobRef::clone(source))
+            if image.draft || held || self.images.failed.contains_key(sha256) {
+                return None;
+            }
+            Some(BlobRef::clone(source))
         });
         if let Some(source) = next
             && let Ok(permit) = actions.try_reserve()
         {
-            self.images.fetching = Some(source.sha256.clone());
-            permit.send(Action::FetchImage(source, protocol));
+            let scope = Arc::new(binding);
+            let action = Action::FetchImage(source.clone(), protocol, Arc::downgrade(&scope));
+            self.images.fetching = Some(Box::new(Fetching {
+                key: source.sha256,
+                origin: Origin::Stored,
+                draft: false,
+                scope,
+            }));
+            permit.send(action);
         }
     }
 
@@ -271,11 +384,14 @@ impl App {
         if self.images.protocol != Some(protocol) {
             return;
         }
-        if self.images.fetching.as_deref() == Some(sha256.as_str()) {
-            self.images.fetching = None;
-        }
+        let origin = self
+            .images
+            .fetching
+            .take_if(|read| read.key == sha256)
+            .map_or(Origin::Stored, |read| read.origin);
         match outcome {
             Ok(prepared) => {
+                self.images.failed.remove(&sha256);
                 let dimensions = prepared.dimensions;
                 self.images.cache.insert(sha256.as_str().into(), prepared);
                 self.transcript
@@ -283,7 +399,7 @@ impl App {
                 self.sync_held_images();
             }
             Err(_) => {
-                self.images.failed.insert(sha256.clone());
+                self.images.failed.insert(sha256.clone(), origin);
                 self.transcript.set_images_prepared(vec![(sha256, None)]);
             }
         }
@@ -308,6 +424,7 @@ impl App {
                         source,
                         row,
                         fit: Some(fit),
+                        ..
                     }),
                 ..
             }) = self.view.sources.get(top + usize::from(y))
@@ -467,6 +584,14 @@ impl App {
         let mut wanted = wanted(&self.view.sources, window);
         // The enlarged image can stay onscreen as the transcript scrolls past it.
         wanted.extend(images.placed.iter().map(|image| &*image.key));
+        if let Some(frame) = &images.draft {
+            wanted.extend(
+                frame
+                    .pictures
+                    .iter()
+                    .map(|file| file.item.source.sha256.as_str()),
+            );
+        }
         let dropped = images.cache.trim(|key| wanted.contains(key));
         for &id in &dropped {
             if images.uploaded.remove(&id) {
@@ -544,6 +669,7 @@ impl App {
                     source,
                     row: 0,
                     fit: Some(fit),
+                    ..
                 }),
             ) = (protocol, &source.image)
             else {

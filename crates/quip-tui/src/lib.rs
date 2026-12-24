@@ -259,21 +259,37 @@ pub fn prompt_template_name(input: &str) -> Option<&str> {
     quip_runtime::turn::template_candidate(input).filter(|name| !app::completion::is_builtin(name))
 }
 
-/// Terminal launch services. The verifier only consults the local installation,
-/// even when this terminal is showing a remote session.
+/// Check a replacement from the local installation off the UI thread.
+pub type ClientVerifier = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Terminal launch services.
 #[derive(Default)]
 pub struct ClientOptions {
     pub source: Option<Arc<dyn settings::Source>>,
     pub presentation: Presentation,
     pub login: Option<SshLogin>,
+    /// Shell-quoted local SSH invocation without the original chat selector.
+    /// Display only. The active session ID is added when showing a hint.
+    pub connect_command: Option<String>,
     pub gpus: Option<Arc<settings::GpuOpen>>,
-    pub updated_client: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
+    /// Local updates and recovery after a protocol refusal on either host.
+    pub updated_client: Option<ClientVerifier>,
+    /// Optional replacement of a working SSH client. The caller must also
+    /// confirm compatibility with the daemon on this connection.
+    pub remote_refresh: Option<ClientVerifier>,
     /// Short, locally generated update notices from the SSH connection.
     /// The terminal never needs to read the remote service's files.
     pub update_status: Option<tokio::sync::watch::Receiver<Option<String>>>,
     /// This client was launched from this daemon's registered generation.
     pub registered_client: bool,
     pub drafts: Option<Drafts>,
+}
+
+fn reconnect_hint(command: Option<&str>, session: SessionId) -> String {
+    let command = command
+        .filter(|text| !text.contains(char::is_control))
+        .unwrap_or("quip connect HOST");
+    format!("{command} {session}")
 }
 
 impl ClientOptions {

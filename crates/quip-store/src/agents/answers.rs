@@ -946,6 +946,7 @@ pub(in crate::agents) fn follow_up(
                 )));
             }
             require_executor_stopped(c, id, true)?;
+            policy.require_resume_room(c, &child)?;
             child.state = AgentState::Pending;
             child.reason = None;
             child.pause_cause = None;

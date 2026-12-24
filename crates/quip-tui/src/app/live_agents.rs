@@ -238,8 +238,16 @@ impl App {
     ) {
         let width = usize::from(width);
         if let Some(label) = self.migration_label(width.saturating_sub(3)) {
+            let room = usize::from(height.saturating_sub(editor_lines)) >= dock.len() + 10;
+            let rule = || Line::styled("─".repeat(width), role("border"));
+            if room {
+                dock.push(rule());
+            }
             self.agent_panel
                 .row(dock, width, Target::MemoryMigration, label);
+            if room {
+                dock.push(rule());
+            }
         }
         if let Some(label) = self.wake_label(width.saturating_sub(3)) {
             self.agent_panel.row(dock, width, Target::WakeTimers, label);
@@ -502,6 +510,9 @@ impl App {
             Some(Target::Chat(id)) => self.open_agent_chat(id, actions),
             Some(Target::WakeTimers) => self.open_wake_picker(),
             Some(Target::MemoryMigration) => self.open_migration(),
+            // Let the viewer handle the press without shifting the dock
+            // (and the image under the pointer) before mouse release.
+            None if self.image_at(mouse.column, mouse.row).is_some() => return false,
             None => {
                 self.agent_panel.focus = None;
                 return false;
@@ -576,6 +587,7 @@ impl App {
                     .and_then(|child| Some((child.agent_id, child.assignment_event?)));
                 self.agent_panel.focus = focus;
             }
+            _ if self.keymap.matches(AppImagesView, &key) => return false,
             _ => {
                 self.agent_panel.focus = None;
                 return false;

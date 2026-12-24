@@ -58,6 +58,56 @@ fn connect_keeps_shell_metacharacters_and_chat_text_out_of_ssh_arguments() {
 }
 
 #[test]
+fn connect_reattach_command_keeps_login_options_and_discards_the_original_selection() {
+    assert_eq!(parse(&["dev"]).connect_command(), "quip connect dev");
+    let key = "keys/worker's !{a,b} $(date)";
+    let options = parse(&[
+        "--new",
+        "-p",
+        "2222",
+        "-i",
+        key,
+        "dev@[2001:db8::3]",
+        "~/old",
+        "old chat",
+    ]);
+    options.selection().unwrap();
+    let command = options.connect_command();
+    assert_eq!(
+        command,
+        r"quip connect -p 2222 -i 'keys/worker'\''s !{a,b} $(date)' 'dev@[2001:db8::3]'"
+    );
+    let current = SessionId::new().to_string();
+    let words = shell_words::split(&format!("{command} {current}")).unwrap();
+    let reopened = parse(&words[2..].iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(reopened.port, options.port);
+    assert_eq!(reopened.identity, options.identity);
+    assert_eq!(reopened.host, options.host);
+    let selection = reopened.selection().unwrap();
+    assert_eq!(selection.chat, Some(current));
+    assert!(!selection.new && selection.dir.is_none());
+}
+
+#[test]
+fn connect_reattach_command_never_prints_an_unsafe_identity_path() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut options = parse(&["dev"]);
+    for path in [
+        "key\n\u{1b}[2J".into(),
+        PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])),
+    ] {
+        options.identity = Some(path);
+        let bytes = serde_json::to_vec(&options).unwrap();
+        let restored: Options = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.identity, options.identity);
+        assert_eq!(
+            options.connect_command(),
+            "quip connect -i '<identity file>' dev"
+        );
+    }
+}
+
+#[test]
 fn connect_accepts_aliases_and_rejects_injected_options() {
     for host in ["workstation", "user@host.local", "2001:db8::3", "devbox-1"] {
         assert!(parse(&[host]).selection().is_ok());
@@ -411,9 +461,11 @@ fn upgrade_reopens_only_the_selected_id_even_after_connect_new() {
         "old-name",
     ]);
     let id = SessionId::new();
+    options.bound_socket = Some("/remote/daemon.sock".into());
     options.resume(Some(id));
     let restored: Options = serde_json::from_slice(&serde_json::to_vec(&options).unwrap()).unwrap();
     let selection = restored.selection().unwrap();
+    assert_eq!(restored.bound_socket, options.bound_socket);
     assert_eq!(selection.chat, Some(id.to_string()));
     assert!(!selection.new && selection.dir.is_none());
     assert_eq!(restored.host, "user@workstation");

@@ -741,6 +741,15 @@ fn runtime_paths(
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
+    // Only a locally verified replacement is asked this question. A
+    // predecessor sees --version first and cannot open a chat.
+    if std::env::args_os()
+        .skip(1)
+        .eq(["--version", connect_cli::PROTOCOL_FLAG])
+    {
+        println!("{}", quip_types::PROTOCOL_VERSION);
+        return Ok(());
+    }
     if std::env::args_os().skip(1).eq([reopen::FLAG]) {
         return reopen::resume();
     }

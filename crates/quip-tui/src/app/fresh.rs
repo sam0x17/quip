@@ -241,7 +241,7 @@ impl App {
     fn transfer_unsent(&mut self, from: SessionId, to: SessionId, active: Option<&str>) {
         let keep = self.unsent_files(from, active);
         self.editor.rebind_drafts(from, to);
-        self.attachments.restore(to, keep);
+        self.attachments.transfer_files(from, to, keep);
     }
 
     pub(super) fn bind_first(&mut self, id: SessionId, ephemeral: bool) -> bool {

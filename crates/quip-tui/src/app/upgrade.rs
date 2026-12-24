@@ -1,4 +1,4 @@
-//! A protocol change needs a new terminal process. Carry editor state and
+//! A client update needs a new terminal process. Carry editor state and
 //! local launch restrictions.
 //! In particular, a draft is never a launch prompt or an outstanding command.
 use super::*;
@@ -7,6 +7,8 @@ use quip_runtime::{chat_setup::PreparedSetup, prompt::Attachment};
 use serde::{Deserialize, Serialize};
 
 pub struct Reopen {
+    /// A protocol refusal requires recovery even if another update overtakes us.
+    pub required: bool,
     pub executable: PathBuf,
     pub drafts: Drafts,
     pub terminal: TerminalMode,
@@ -286,16 +288,15 @@ impl App {
     fn ready_to_refresh(&self) -> bool {
         self.can_reopen()
             && self.session.is_some()
-            // A newer local client may not speak the remote daemon's
-            // protocol. Keep the working connection until it requires
-            // an upgrade, including the timers on both sides.
-            && !self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
-            && !self.input.menu.open()
+            && !self.input.menu.active()
             && self.screen == Screen::Chat
             // A compatible daemon cannot rebind an in-memory preview.
             // Check the installed generation even while its socket is away.
             && (self.connection.is_none() || self.blank_for_update().is_some())
             && !self.pending
+            && self.prompt_in_transit.is_none()
+            && self.directory_resend.is_none()
+            && self.compaction.is_none()
             && self.migration.pending.is_none()
             && !matches!(self.restart, super::engine::Restart::Pending)
             && !self.settings_pending()
@@ -304,6 +305,7 @@ impl App {
             && self.attachments.paste.is_none()
             && !self.is_working()
             && !self.active_goal()
+            && self.started_goal.is_none()
             && self.running_shell().is_none()
             && self.extension_running.is_none()
             && !self.dialog_open()
@@ -315,8 +317,36 @@ impl App {
             && !self.chat_settings_pending()
             && !self.preference_writes.saving()
             && self.input.goal_commands.is_empty()
+            && self.input.goal_pause.is_none()
+            && self.input.interrupt_agents.is_none()
             && !self.input.closing
             && self.input.close_hint_until.is_none()
+    }
+
+    // SSH can reattach only to a saved chat. Pin both IDs across the
+    // asynchronous protocol check so a switch never inherits its result.
+    fn refresh_target(&self) -> Option<Refresh> {
+        if !self.ready_to_refresh() {
+            return None;
+        }
+        if !self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+            return Some(Refresh::Local);
+        }
+        let session = self.session.as_ref()?;
+        let branch = self.branch.as_ref()?;
+        (!self.ephemeral
+            && self.fresh.id.is_none()
+            && !session.archived
+            && session.id == branch.session_id
+            && session.active_branch == branch.id
+            && !self.upgrade_required
+            && !self.ticking()
+            && self.agent_panel.focus.is_none()
+            && !self.saved.open()
+            && !self.stream.open()
+            && !self.input.edit_external
+            && !self.input.suspend)
+            .then_some(Refresh::Remote(session.id, branch.id))
     }
 
     fn editor_selection(&self) -> (usize, usize) {
@@ -594,11 +624,18 @@ impl App {
     }
 }
 
-/// Hashing the replacement may take time. Leave typing and closing responsive,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Local,
+    Remote(SessionId, BranchId),
+}
+
+/// Verifying the replacement may take time. Leave typing and closing responsive,
 /// and copy the editor only when the new client is actually ready.
 #[derive(Default)]
 pub(super) struct Pending {
     task: Option<tokio::task::JoinHandle<Option<PathBuf>>>,
+    target: Option<Refresh>,
     checked: Option<Instant>,
     last_input: Option<Instant>,
 }
@@ -613,20 +650,22 @@ impl Pending {
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(750))
     }
 
-    /// Checking an installed generation only reads local records. A
-    /// negative result leaves the ongoing chat and its status alone.
-    pub(super) fn observe(
-        &mut self,
-        verify: Option<&Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
-        app: &App,
-    ) {
+    /// Never use local installation evidence alone to retire a working
+    /// SSH client. Legacy connections without a verifier stay attached.
+    pub(super) fn observe(&mut self, options: &crate::ClientOptions, app: &App) {
         if self.task.is_none()
             && self.checked.is_none()
             && self.quiet()
-            && app.ready_to_refresh()
-            && let Some(verify) = verify.cloned()
+            && let Some(target) = app.refresh_target()
         {
-            self.task = Some(tokio::task::spawn_blocking(move || verify()));
+            let verify = match target {
+                Refresh::Local => &options.updated_client,
+                Refresh::Remote(..) => &options.remote_refresh,
+            };
+            if let Some(verify) = verify.clone() {
+                self.target = Some(target);
+                self.task = Some(tokio::task::spawn_blocking(move || verify()));
+            }
         }
     }
 
@@ -635,14 +674,20 @@ impl Pending {
     }
 
     pub(super) fn may_reopen(&self, app: &App) -> bool {
-        self.required() || (self.quiet() && app.ready_to_refresh())
+        self.required()
+            || (self.quiet() && self.target.is_some() && self.target == app.refresh_target())
     }
 
-    pub(super) fn check(
-        &mut self,
-        verify: Option<&Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
-        app: &mut App,
-    ) {
+    pub(super) fn cancel_remote(&mut self) {
+        if matches!(self.target, Some(Refresh::Remote(..))) {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn check(&mut self, verify: Option<&crate::ClientVerifier>, app: &mut App) {
+        // A refusal needs the ordinary recovery path. The optional SSH
+        // check may still be waiting on the previous connection.
+        self.cancel_remote();
         if self.task.is_some() {
             // A protocol refusal overtakes a compatible-client check.
             // Reuse that verification and retry if it finds nothing.
@@ -674,6 +719,7 @@ impl Pending {
 
     pub(super) fn cancel(&mut self) {
         self.checked = None;
+        self.target = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -693,6 +739,26 @@ impl Pending {
 mod tests {
     use super::*;
     use crate::app::tests::{attached, key, running};
+
+    fn local_update() -> crate::ClientOptions {
+        crate::ClientOptions {
+            updated_client: Some(Arc::new(|| Some("/verified/quip".into()))),
+            ..Default::default()
+        }
+    }
+
+    fn ssh_update() -> crate::ClientOptions {
+        crate::ClientOptions {
+            remote_refresh: Some(Arc::new(|| Some("/compatible/quip".into()))),
+            ..local_update()
+        }
+    }
+
+    fn ssh_paths() -> RuntimePaths {
+        let mut paths = RuntimePaths::new("/state", "/config").unwrap();
+        paths.remote = true;
+        paths
+    }
 
     fn transfer(app: &App) -> Drafts {
         serde_json::from_slice(&serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap())
@@ -1471,11 +1537,10 @@ mod tests {
             ..Default::default()
         };
         let mut pending = Pending::default();
-        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
-            Arc::new(|| Some("/verified/quip".into()));
-        pending.observe(Some(&verify), &app);
+        let options = local_update();
+        pending.observe(&options, &app);
         assert!(pending.task.is_none());
-        pending.check(Some(&verify), &mut app);
+        pending.check(options.updated_client.as_ref(), &mut app);
         assert!(pending.task.is_some());
         app.editor.insert("🌙 draft").unwrap();
         assert!(pending.resolved().await.is_some());
@@ -1628,19 +1693,18 @@ mod tests {
     async fn a_compatible_upgrade_waits_for_an_idle_editor_before_and_after_verification() {
         let mut app = attached();
         let mut pending = Pending::default();
-        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
-            Arc::new(|| Some("/verified/quip".into()));
+        let options = local_update();
         app.run = Some(crate::app::tests::running(&app));
-        pending.observe(Some(&verify), &app);
+        pending.observe(&options, &app);
         assert!(pending.task.is_none());
         app.run = None;
-        pending.observe(Some(&verify), &app);
+        pending.observe(&options, &app);
         app.pending = true;
         assert!(pending.resolved().await.is_some());
         assert!(!pending.may_reopen(&app));
         assert!(pending.retry_at().is_none());
         app.pending = false;
-        pending.observe(Some(&verify), &app);
+        pending.observe(&options, &app);
         app.editor.insert("unsent").unwrap();
         assert!(pending.resolved().await.is_some());
         assert!(pending.may_reopen(&app));
@@ -1656,26 +1720,144 @@ mod tests {
     async fn compatible_updates_wait_for_typing_and_keep_a_working_ssh_session() {
         let mut app = attached();
         let mut pending = Pending::default();
-        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
-            Arc::new(|| Some("/verified/quip".into()));
-        pending.observe(Some(&verify), &app);
+        let options = local_update();
+        pending.observe(&options, &app);
         pending.input();
         assert!(pending.resolved().await.is_some());
         assert!(!pending.may_reopen(&app));
-        pending.observe(Some(&verify), &app);
+        pending.observe(&options, &app);
         assert!(pending.task.is_none());
         pending.last_input = Some(Instant::now() - Duration::from_secs(2));
         assert!(pending.may_reopen(&app));
 
-        let mut paths = RuntimePaths::new("/state", "/config").unwrap();
-        paths.remote = true;
-        app.paths = Some(paths);
-        pending.observe(Some(&verify), &app);
+        app.paths = Some(ssh_paths());
+        pending.observe(&options, &app);
         assert!(pending.task.is_none());
         assert!(!pending.may_reopen(&app));
         pending.input();
-        pending.check(Some(&verify), &mut app);
+        pending.check(options.updated_client.as_ref(), &mut app);
         assert!(pending.resolved().await.is_some());
+        assert!(pending.may_reopen(&app));
+    }
+
+    #[tokio::test]
+    async fn an_idle_ssh_refresh_keeps_the_saved_chat_and_draft_without_submitting() {
+        let mut app = attached();
+        let mut pending = Pending::default();
+        let options = ssh_update();
+        pending.observe(&options, &app);
+        assert_eq!(
+            pending.resolved().await.unwrap(),
+            Path::new("/verified/quip")
+        );
+
+        app.paths = Some(ssh_paths());
+        let id = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(id, vec![file.clone()]);
+        app.editor
+            .set_draft("!draft [note]", Some(QueuedText::Literal))
+            .unwrap();
+        app.editor.select(1, 6);
+        pending.observe(&options, &app);
+        assert!(pending.task.is_some());
+        assert_eq!(
+            pending.resolved().await.unwrap(),
+            Path::new("/compatible/quip")
+        );
+        assert!(pending.may_reopen(&app));
+        assert!(!pending.required());
+        let drafts = transfer(&app);
+        assert!(matches!(
+            drafts.launch(),
+            LaunchMode::Resume { session: Some(target), initial_prompt: None } if target == id
+        ));
+        app.editor = Editor::new();
+        app.attachments.forget(id);
+        app.restore_after_update(drafts);
+        assert_eq!(app.editor.text(), "!draft [note]");
+        assert_eq!(app.editor.selected_text(), Some("draft"));
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![file]);
+        assert!(!app.pending && app.prompt_in_transit.is_none());
+    }
+
+    #[tokio::test]
+    async fn ssh_refresh_rechecks_the_binding_and_activity_after_verification() {
+        let options = ssh_update();
+        let busy: &[fn(&mut App)] = &[
+            |app| app.run = Some(running(app)),
+            |app| app.switching = true,
+            |app| app.pending = true,
+            |app| app.attachments.reading = true,
+            |app| app.restoring_inputs = true,
+            |app| app.rename_dialog = Some(Editor::new()),
+            |app| app.migration.pending = Some(app.session.as_ref().unwrap().id),
+            |app| app.prompt_in_transit = Some((app.session.as_ref().unwrap().id, "unsent".into())),
+            |app| app.ephemeral = true,
+            |app| app.anonymous_opened(SessionId::new()),
+            |app| app.session.as_mut().unwrap().archived = true,
+            |app| app.screen = Screen::Picker,
+            |app| {
+                app.connection = Some(network::ConnectionView {
+                    transition: quip_runtime::daemon_state::DaemonTransition::Restarting,
+                    since_ms: 1,
+                    draining: false,
+                    verification: Default::default(),
+                });
+            },
+        ];
+        for change in busy {
+            let mut app = attached();
+            app.paths = Some(ssh_paths());
+            let mut pending = Pending::default();
+            pending.observe(&options, &app);
+            assert!(pending.task.is_some());
+            change(&mut app);
+            assert!(pending.resolved().await.is_some());
+            assert!(!pending.may_reopen(&app));
+            pending.observe(&options, &app);
+            assert!(pending.task.is_none());
+        }
+        let mut preview = fresh::tests::blank();
+        preview.paths = Some(ssh_paths());
+        assert!(preview.refresh_target().is_none());
+        let mut app = attached();
+        app.paths = Some(ssh_paths());
+        let mut pending = Pending::default();
+        pending.observe(&options, &app);
+        let other = BranchId::new();
+        app.session.as_mut().unwrap().active_branch = other;
+        app.branch.as_mut().unwrap().id = other;
+        assert!(pending.resolved().await.is_some());
+        assert!(!pending.may_reopen(&app));
+        pending.observe(&options, &app);
+        pending.input();
+        assert!(pending.resolved().await.is_some());
+        assert!(!pending.may_reopen(&app));
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_or_refusal_discards_the_previous_ssh_proof() {
+        let mut app = attached();
+        app.paths = Some(ssh_paths());
+        let options = ssh_update();
+        let mut pending = Pending::default();
+        pending.observe(&options, &app);
+        assert!(pending.task.is_some());
+        pending.cancel_remote();
+        assert!(pending.task.is_none());
+        assert!(!pending.may_reopen(&app));
+        pending.observe(&options, &app);
+        assert!(pending.task.is_some());
+        app.update(Update::Upgrade { draft: None });
+        pending.check(options.updated_client.as_ref(), &mut app);
+        pending.cancel_remote();
+        assert!(pending.required());
+        assert_eq!(
+            pending.resolved().await.unwrap(),
+            Path::new("/verified/quip")
+        );
         assert!(pending.may_reopen(&app));
     }
 
@@ -1683,11 +1865,14 @@ mod tests {
     async fn a_protocol_refusal_overtakes_an_optional_generation_check() {
         let mut app = attached();
         let mut pending = Pending::default();
-        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> = Arc::new(|| None);
-        pending.observe(Some(&verify), &app);
+        let options = crate::ClientOptions {
+            updated_client: Some(Arc::new(|| None)),
+            ..Default::default()
+        };
+        pending.observe(&options, &app);
         assert!(pending.task.is_some());
         assert!(!pending.required());
-        pending.check(Some(&verify), &mut app);
+        pending.check(options.updated_client.as_ref(), &mut app);
         assert!(pending.required());
         assert!(pending.resolved().await.is_none());
         assert!(pending.retry_at().is_some());
@@ -1699,11 +1884,10 @@ mod tests {
     async fn replacement_is_checked_once_and_uses_the_latest_keystrokes() {
         let mut app = attached();
         let mut pending = Pending::default();
-        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
-            Arc::new(|| Some("/verified/quip".into()));
-        pending.check(Some(&verify), &mut app);
+        let options = local_update();
+        pending.check(options.updated_client.as_ref(), &mut app);
         app.editor.insert("after refusal").unwrap();
-        pending.check(Some(&verify), &mut app);
+        pending.check(options.updated_client.as_ref(), &mut app);
         assert_eq!(
             pending.resolved().await.unwrap(),
             PathBuf::from("/verified/quip")
@@ -1712,7 +1896,7 @@ mod tests {
             transfer(&app).text[&app.session.as_ref().unwrap().id],
             "after refusal"
         );
-        pending.check(Some(&verify), &mut app);
+        pending.check(options.updated_client.as_ref(), &mut app);
         assert!(pending.task.is_none());
     }
 }

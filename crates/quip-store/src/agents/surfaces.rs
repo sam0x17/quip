@@ -238,9 +238,9 @@ impl Store {
                  LEFT JOIN chat_model_preferences p ON p.session_id=a.id
                  LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
                     AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
-                 WHERE a.parent_id=?1 AND a.state NOT IN ('complete','cancelled','failed')
-                    AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
-                 ORDER BY r.id IS NULL, a.id LIMIT ?2"
+                 WHERE a.parent_id=?1 AND ",
+                    active_assignment!(),
+                    " ORDER BY r.id IS NULL, a.id LIMIT ?2"
                 ),
                 params![id.to_string(), AgentSettings::MAX_FAN_OUT],
             )?,

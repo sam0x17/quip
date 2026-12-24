@@ -130,6 +130,27 @@ fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
         .collect()
 }
 
+impl App {
+    fn supply_picture(
+        &mut self,
+        key: String,
+        protocol: ImageProtocol,
+        result: Result<Arc<Prepared>, String>,
+    ) {
+        if let Some(read) = &self.images.fetching {
+            self.update(Update::ImageFetched(
+                key,
+                protocol,
+                result,
+                Arc::downgrade(&read.scope),
+            ));
+        } else {
+            // Viewer fixtures may start with an already primed cache.
+            self.image_fetched(key, protocol, result);
+        }
+    }
+}
+
 /// The fetch the app asks the worker for, if any.
 fn fetched(app: &mut App) -> Option<BlobRef> {
     fetched_for(app).map(|(source, _)| source)
@@ -140,7 +161,7 @@ fn fetched_for(app: &mut App) -> Option<(BlobRef, ImageProtocol)> {
     let (tx, mut rx) = mpsc::channel(4);
     app.fetch_images(&tx);
     match rx.try_recv() {
-        Ok(Action::FetchImage(source, protocol)) => Some((source, protocol)),
+        Ok(Action::FetchImage(source, protocol, _)) => Some((source, protocol)),
         _ => None,
     }
 }
@@ -188,11 +209,7 @@ fn ready_for(
     let mut app = chat(&[(image.clone(), SIZE)], 40);
     app.capabilities.images = Some(protocol);
     let prepared = Arc::new(prepare("image/png", &bytes, protocol).unwrap());
-    app.update(Update::ImageFetched(
-        image.sha256.clone(),
-        protocol,
-        Ok(prepared.clone()),
-    ));
+    app.supply_picture(image.sha256.clone(), protocol, Ok(prepared.clone()));
     let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
     redraw(&mut app, &mut terminal);
     // The image starts below the view.
@@ -229,11 +246,11 @@ fn a_kitty_terminal_shows_a_read_image_below_its_call() {
     assert_eq!(fetched(&mut app), Some(image.clone()));
     assert_eq!(fetched(&mut app), None);
     let prepared = Arc::new(prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap());
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(prepared.clone()),
-    ));
+    );
     assert_eq!(fetched(&mut app), None);
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal);
@@ -391,11 +408,11 @@ fn an_image_that_cannot_be_drawn_is_its_fallback_line_and_is_not_read_again() {
     assert_eq!(fetched(&mut app), Some(image.clone()));
     // Nothing else is asked for while the read is out.
     assert_eq!(fetched(&mut app), None);
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Err("the stored bytes are not image/png".into()),
-    ));
+    );
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal);
     assert!(
@@ -426,13 +443,13 @@ fn an_image_whose_size_is_unknown_is_read_then_laid_out() {
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].row, rows[0].fit), (0, None));
     assert_eq!(fetched(&mut app), Some(image.clone()));
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
         )),
-    ));
+    );
     redraw(&mut app, &mut terminal);
     let rows: Vec<_> = app
         .view
@@ -541,13 +558,13 @@ fn the_regular_layout_prints_an_image_read_while_its_line_is_on_the_screen() {
     let rows = image_rows(&app);
     assert_eq!((rows.len(), rows[0].fit), (1, None));
     assert_eq!(fetched(&mut app), Some(image.clone()));
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
         )),
-    ));
+    );
     let (plan, lines, images) = draw_regular(&mut app, &mut inline);
     assert!(matches!(plan, InlinePlan::From { .. }), "{plan:?}");
     assert_eq!(image_rows(&app).len(), 15);
@@ -633,13 +650,13 @@ fn the_regular_layout_prints_an_image_read_after_its_line_left_the_screen() {
     let (plan, _, _) = draw_regular(&mut app, &mut inline);
     assert!(matches!(plan, InlinePlan::From { .. }), "{plan:?}");
     assert!(first < app.view.shown.start);
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
         )),
-    ));
+    );
     let (plan, lines, images) = draw_regular(&mut app, &mut inline);
     assert_eq!(plan, InlinePlan::Full);
     assert_eq!(images[first].as_ref().map(|image| image.fit), Some(FIT));
@@ -667,13 +684,13 @@ fn the_regular_layout_shows_a_printed_image_again_without_reading_it() {
     let mut inline = Inline::default();
     draw_regular(&mut app, &mut inline);
     assert_eq!(fetched(&mut app), Some(image.clone()));
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
         )),
-    ));
+    );
     let (_, _, images) = draw_regular(&mut app, &mut inline);
     let first = images.iter().flatten().next().unwrap().clone();
     // The cache drops it, then a second read of the same image arrives.
@@ -813,11 +830,7 @@ fn images_read_for_the_view_are_read_once_while_it_stays() {
                 .find(|(image, _, _)| *image == source)
                 .unwrap();
             reads.push(source.sha256.clone());
-            app.update(Update::ImageFetched(
-                source.sha256,
-                ImageProtocol::Kitty,
-                Ok(prepared.clone()),
-            ));
+            app.supply_picture(source.sha256, ImageProtocol::Kitty, Ok(prepared.clone()));
             redraw(&mut app, &mut terminal);
         }
         assert_eq!(reads.len(), images.len(), "{reads:?}");
@@ -850,13 +863,13 @@ fn the_rows_left_at_exit_keep_an_image_the_client_does_not_hold_to_its_line() {
     let bytes = png(90, 45);
     let (held, unread) = (source(&bytes, 'p'), source(&bytes, 'q'));
     let mut app = chat(&[(held.clone(), SIZE), (unread.clone(), SIZE)], 0);
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         held.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
         )),
-    ));
+    );
     let mut terminal = Terminal::new(TestBackend::new(80, 60)).unwrap();
     redraw(&mut app, &mut terminal);
     assert_eq!(image_rows(&app).len(), 30);
@@ -914,11 +927,11 @@ fn the_regular_layout_prints_iterm2_images() {
         Some((image.clone(), ImageProtocol::Iterm2))
     );
     let prepared = Arc::new(prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap());
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Iterm2,
         Ok(prepared.clone()),
-    ));
+    );
     let mut output = Vec::new();
     let (_, lines, images) = draw_regular_into(&mut app, &mut inline, &mut output);
     let shown = images[first].clone().expect("the image");
@@ -973,11 +986,11 @@ fn fullscreen_draws_iterm2_images_and_the_exit_prints_them() {
         Some((image.clone(), ImageProtocol::Iterm2))
     );
     let prepared = Arc::new(prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap());
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Iterm2,
         Ok(prepared.clone()),
-    ));
+    );
     redraw(&mut app, &mut terminal);
     let command = iterm2::display(&prepared.base64, FIT);
     assert_eq!(
@@ -1068,13 +1081,13 @@ fn adjacent_iterm2_previews_draw_once_each_in_separate_rows() {
     let mut screen = Screen::new(80, 80);
     redraw(&mut app, &mut terminal);
     for (image, bytes) in [(left, wide), (right, tall)] {
-        app.update(Update::ImageFetched(
+        app.supply_picture(
             image.sha256,
             ImageProtocol::Iterm2,
             Ok(Arc::new(
                 prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap(),
             )),
-        ));
+        );
         redraw(&mut app, &mut terminal);
         let commands = app.take_image_commands();
         assert_eq!(commands.matches("]1337;").count(), 1);
@@ -1144,13 +1157,13 @@ fn fullscreen_reads_iterm2_images_near_the_view() {
     app.scroll.scroll_to(0, true);
     redraw(&mut app, &mut terminal);
     assert_eq!(fetched(&mut app), Some(near.clone()));
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         near.sha256.clone(),
         ImageProtocol::Iterm2,
         Ok(Arc::new(
             prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap(),
         )),
-    ));
+    );
     redraw(&mut app, &mut terminal);
     // The far image is not near the view.
     assert_eq!(fetched(&mut app), None);
@@ -1172,11 +1185,11 @@ fn a_new_image_protocol_reads_the_images_again_for_it() {
         Some((image.clone(), ImageProtocol::Kitty))
     );
     let kitty = Arc::new(prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap());
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Kitty,
         Ok(kitty.clone()),
-    ));
+    );
     let (_, _, images) = draw_regular(&mut app, &mut inline);
     let first = anchor(&app);
     assert_eq!(
@@ -1194,19 +1207,15 @@ fn a_new_image_protocol_reads_the_images_again_for_it() {
         Some((image.clone(), ImageProtocol::Iterm2))
     );
     // A kitty read that arrives now is dropped, and the iTerm2 read is still awaited.
-    app.update(Update::ImageFetched(
-        image.sha256.clone(),
-        ImageProtocol::Kitty,
-        Ok(kitty),
-    ));
+    app.supply_picture(image.sha256.clone(), ImageProtocol::Kitty, Ok(kitty));
     assert!(!app.images.cache.contains(&image.sha256));
     assert_eq!(fetched(&mut app), None);
     let iterm2 = Arc::new(prepare("image/png", &bytes, ImageProtocol::Iterm2).unwrap());
-    app.update(Update::ImageFetched(
+    app.supply_picture(
         image.sha256.clone(),
         ImageProtocol::Iterm2,
         Ok(iterm2.clone()),
-    ));
+    );
     let (_, _, images) = draw_regular(&mut app, &mut inline);
     let shown = images[first].as_ref().expect("the image");
     assert_eq!(shown.protocol, ImageProtocol::Iterm2);

@@ -704,22 +704,80 @@ fn spawn_room_is_read_only_and_scoped_to_the_current_tree() {
 }
 
 #[test]
-fn paused_and_blocked_children_still_count_against_spawn_room() {
+fn paused_children_release_slots_while_waiting_and_blocked_assignments_keep_them() {
     let mut f = Fixture::new();
     let root = f.root;
     f.policy.max_fan_out = NonZeroU16::new(2).unwrap();
     let paused = f.spawn(root);
     f.operation(AgentActor::User, &change(&paused, AgentState::Paused))
         .unwrap();
-    assert_eq!(f.room(root), 1);
+    assert_eq!(f.room(root), 2);
     let blocked = f.spawn(root);
     let lease = f.run_agent(&blocked);
     run_state(&mut f, lease, RunState::Blocked);
+    assert_eq!(f.room(root), 1);
+    let waiting = f.spawn(root);
+    f.operation(
+        AgentActor::Controller,
+        &change(&waiting, AgentState::Waiting),
+    )
+    .unwrap();
     assert_eq!(f.room(root), 0);
     assert!(matches!(
         f.operation(AgentActor::User, &child_request(root)),
         Err(StoreError::Busy(reason)) if reason.contains("limit 2")
     ));
+    // A blocked run can remain in the journal after its owner is paused.
+    let blocked = f.store.get_agent(blocked.id).unwrap();
+    f.operation(AgentActor::User, &change(&blocked, AgentState::Paused))
+        .unwrap();
+    assert_eq!(f.room(root), 1);
+}
+
+#[test]
+fn a_saved_paused_tree_releases_both_limits_and_resume_rechecks_them() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.root_descendants = NonZeroU16::new(4).unwrap();
+    let mut old = Vec::new();
+    for nested in [1, 1, 2, 2] {
+        let child = f.spawn(root);
+        for _ in 0..nested {
+            let descendant = f.spawn(child.id);
+            f.operation(AgentActor::User, &change(&descendant, AgentState::Paused))
+                .unwrap();
+        }
+        f.operation(AgentActor::User, &change(&child, AgentState::Paused))
+            .unwrap();
+        old.push(f.store.get_agent(child.id).unwrap());
+    }
+    f.reopen();
+    let visible = f
+        .store
+        .mailbox_summary(root, quip_store::MailView::STOPPED, 5)
+        .unwrap();
+    assert!(visible.active_agents.is_empty());
+    assert_eq!(f.room(root), 4);
+    let replacement = f.spawn(root);
+    for _ in 0..3 {
+        f.spawn(replacement.id);
+    }
+    let resume = change(&old[0], AgentState::Pending);
+    assert!(matches!(
+        f.operation(AgentActor::User, &resume),
+        Err(StoreError::Busy(reason)) if reason.contains("4 active descendants")
+    ));
+    assert_eq!(f.store.get_agent(old[0].id).unwrap(), old[0]);
+    f.operation(
+        AgentActor::User,
+        &change(&replacement, AgentState::Cancelled),
+    )
+    .unwrap();
+    f.operation(AgentActor::User, &resume).unwrap();
+    assert_eq!(f.room(root), 3);
+    for child in &old[1..] {
+        assert_eq!(&f.store.get_agent(child.id).unwrap(), child);
+    }
 }
 
 #[test]

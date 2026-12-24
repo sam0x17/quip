@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal_caps::ImageProtocol;
 use base64::Engine;
 use quip_types::{BlobRef, InputAttachment, MAX_UPLOAD_IMAGE_BYTES};
 use std::fs;
@@ -178,6 +179,144 @@ fn clipboard_respects_other_chats_and_only_reclaims_a_fully_replaced_label() {
     registry.stage(id, files, &editor).unwrap();
     assert!(registry.selected(id, "old").is_empty());
     assert_eq!(registry.selected(id, &label).len(), 1);
+}
+
+/// Draw one frame and check for an image on screen, ignoring cached uploads.
+fn draw_picture(app: &mut App) -> bool {
+    if app.fullscreen {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
+        crate::app::tests::redraw(app, &mut terminal);
+        (0..40).any(|row| app.image_at(0, row).is_some())
+    } else {
+        let (lines, _, images) = app.inline_frame(80, 40);
+        app.inline_drawn(80, lines.len().saturating_sub(39));
+        images
+            .iter()
+            .skip(app.view.shown.start)
+            .any(Option::is_some)
+    }
+}
+
+fn request_preview(app: &mut App, bytes: &[u8]) -> (Attachment, crate::network::ImageScope) {
+    use crate::app::Action;
+
+    assert!(!draw_picture(app));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    app.fetch_images(&tx);
+    let Action::PrepareDraftImage(file, target, scope) = rx.try_recv().unwrap() else {
+        panic!("expected local preparation before Enter");
+    };
+    assert_eq!(Some(target), app.capabilities.images);
+    assert_eq!(file.pending_bytes(), Some(bytes));
+    assert!(rx.try_recv().is_err());
+    (file, scope)
+}
+
+#[test]
+fn ctrl_v_previews_the_same_image_before_enter_after_send_and_on_resume() {
+    use crate::app::{
+        Action, Update,
+        tests::{attached, key},
+    };
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use quip_types::{ConversationNode, NodeId, NodePayload};
+
+    for (fullscreen, protocol) in [(false, ImageProtocol::Iterm2), (true, ImageProtocol::Kitty)] {
+        let mut app = attached();
+        app.fullscreen = fullscreen;
+        app.capabilities.images = Some(protocol);
+        let id = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        app.editor.set_text("Compare").unwrap();
+        app.event(
+            Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            &tx,
+        );
+        assert!(matches!(
+            app.attachments.paste.take(),
+            Some(Paste::Clipboard)
+        ));
+
+        // Supply the clipboard result without touching the desktop clipboard.
+        let bytes = png(48);
+        let pasted = app
+            .attachments
+            .draft(id, &app.editor)
+            .read(Clipboard::Image(bytes.clone()))
+            .unwrap();
+        assert!(app.finish_paste(id, pasted));
+        let (file, local) = request_preview(&mut app, &bytes);
+        let source = &file.item.source;
+        let image = Arc::new(crate::images::prepare(&source.media_type, &bytes, protocol).unwrap());
+        let decoded =
+            |scope| Update::ImageFetched(source.sha256.clone(), protocol, Ok(image.clone()), scope);
+        app.update(decoded(local));
+        assert!(draw_picture(&mut app));
+
+        app.event(Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)), &tx);
+        let Action::Submit {
+            session,
+            mut branch,
+            text,
+            attachments,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected one prompt");
+        };
+        assert_eq!(text, format!("Compare {}", file.item.label));
+        let (message, uploads) = UserPrompt::new(text, attachments).prepare().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(&uploads[0].reference, source);
+        app.update(Update::Accepted);
+        assert!(app.attachments.is_empty());
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: id,
+            branch_id: branch.id,
+            parent: None,
+            step_ms: None,
+            created_at: 1,
+            payload: NodePayload::Message(message),
+        };
+        branch.head = Some(node.id);
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes: vec![node.clone()],
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        assert!(draw_picture(&mut app));
+        app.fetch_images(&tx);
+        assert!(rx.try_recv().is_err());
+
+        // A new client must retrieve the saved image without a draft or a warm cache.
+        let mut resumed = App {
+            fullscreen,
+            ..App::default()
+        };
+        resumed.capabilities.images = Some(protocol);
+        resumed.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(session),
+            branch,
+            nodes: vec![node],
+            run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        assert!(!draw_picture(&mut resumed));
+        resumed.fetch_images(&tx);
+        let Ok(Action::FetchImage(saved, target, scope)) = rx.try_recv() else {
+            panic!("expected a saved image read")
+        };
+        assert_eq!(&saved, source);
+        assert_eq!(target, protocol);
+        resumed.update(decoded(scope));
+        assert!(draw_picture(&mut resumed));
+    }
 }
 
 #[test]
@@ -475,7 +614,7 @@ fn escape_keeps_edits_after_a_slow_paste_without_running_shortcuts_or_submitting
 
 #[tokio::test]
 async fn interrupted_upload_rebinds_before_retrying_the_snapshot_and_requires_fresh_enter() {
-    use crate::app::tests::attached;
+    use crate::app::{Action, Update, tests::attached};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use quip_types::{ClientRequest, ServerResponse};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -589,23 +728,44 @@ async fn interrupted_upload_rebinds_before_retrying_the_snapshot_and_requires_fr
         if wrong_chat {
             assert!(matches!(result, Err(message) if message.contains("verify the remote chat")));
             assert!(app.attachments.selected(id, &label).is_empty());
+            assert!(app.attachments.uploaded_previews.is_empty());
             continue;
         }
         assert!(app.finish_paste(id, result.unwrap()));
+        app.attachments.reading = false;
         assert_eq!(app.editor.text(), label);
-        let files = app.attachments.selected(id, &label);
-        assert_eq!(files.len(), 1);
-        assert!(
-            UserPrompt::new(label, files)
-                .prepare()
-                .unwrap()
-                .1
-                .is_empty()
-        );
+        app.capabilities.images = Some(ImageProtocol::Kitty);
+        let (preview, _) = request_preview(&mut app, &bytes);
+        assert_eq!(preview.item.source, receipt);
         assert_eq!(
             app.attachments.next_event(),
             Some(Event::Paste("later text".into()))
         );
         assert!(app.attachments.next_event().is_none());
+
+        // A new Enter sends only the stored reference, even during preview preparation.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &tx,
+        );
+        let Action::Submit {
+            text, attachments, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the uploaded attachment");
+        };
+        assert_eq!(text, label);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].item, preview.item);
+        assert!(
+            UserPrompt::new(text, attachments)
+                .prepare()
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        app.update(Update::Accepted);
+        assert!(app.attachments.uploaded_previews.is_empty());
     }
 }

@@ -351,6 +351,7 @@ pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>)
         let size = size.filter(|_| !display.held_only || rows.images.held.contains(&source.sha256));
         let Some(size) = size else {
             let image = ImageRow {
+                draft: false,
                 source,
                 row: 0,
                 fit: None,
@@ -368,6 +369,7 @@ pub(super) fn render_images(rows: &mut Rows, width: u16, result: Option<&Entry>)
         let mut line = Some(fallback);
         for row in 0..fit.rows {
             let image = ImageRow {
+                draft: false,
                 source: source.clone(),
                 row,
                 fit: Some(fit),

@@ -1,4 +1,4 @@
- Pauses Reviewer and stops its active turn
+ Pauses Reviewer once running tools finish
  Reviewer is paused
 
 

@@ -116,12 +116,23 @@ impl Store {
         id: AgentId,
         now: TimestampMs,
     ) -> Result<Option<AgentRecord>> {
+        self.resume_agent_after_environment_with_policy(id, &AgentPolicy::new(String::new()), now)
+    }
+
+    /// Retry a repaired assignment under the current child limits. A busy
+    /// result leaves the pause in place for the next environment check.
+    pub fn resume_agent_after_environment_with_policy(
+        &mut self,
+        id: AgentId,
+        policy: &AgentPolicy,
+        now: TimestampMs,
+    ) -> Result<Option<AgentRecord>> {
         sql_integer(now)?;
         let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let resumed = resume(&tx, &limits, id, now)?;
+        let resumed = resume(&tx, &limits, policy, id, now)?;
         crate::txn::commit(tx, "agent.resume_after_environment", self.path.as_deref())?;
         Ok(resumed)
     }
@@ -190,6 +201,7 @@ fn pause(
 fn resume(
     c: &Connection,
     limits: &MailLimits,
+    policy: &AgentPolicy,
     id: AgentId,
     now: TimestampMs,
 ) -> Result<Option<AgentRecord>> {
@@ -206,6 +218,7 @@ fn resume(
         put_agent(c, &mut agent, now)?;
         return Ok(Some(agent));
     }
+    policy.require_resume_room(c, &agent)?;
     agent.state = AgentState::Pending;
     agent.pause_cause = None;
     put_agent(c, &mut agent, now)?;

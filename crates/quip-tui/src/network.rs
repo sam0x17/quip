@@ -120,6 +120,10 @@ pub(crate) struct Timer {
     pub invocation: ToolInvocationId,
 }
 
+/// Only the frame requesting a stored picture holds a strong reference.
+/// Dropping that reference cancels queued reads and reconnect retries.
+pub(crate) type ImageScope = std::sync::Weak<(SessionId, BranchId)>;
+
 pub(crate) enum Action {
     PrepareFirstTurn {
         draft: SessionId,
@@ -353,10 +357,12 @@ pub(crate) enum Action {
     /// Read the dimensions of tool-result images from their stored headers.
     /// The reads run beside a pending chat command.
     ImageDimensions(Vec<BlobRef>),
-    /// Read a tool-result image in full and make it ready for a terminal that speaks the
+    /// Read a saved image in full and make it ready for a terminal that speaks the
     /// protocol. The read runs beside a pending chat command, and the image is made ready off
     /// the worker.
-    FetchImage(BlobRef, crate::terminal_caps::ImageProtocol),
+    FetchImage(BlobRef, crate::terminal_caps::ImageProtocol, ImageScope),
+    /// Prepare bytes held only in the editor. This never goes over IPC.
+    PrepareDraftImage(Attachment, crate::terminal_caps::ImageProtocol, ImageScope),
     /// Copy text the client already holds, such as a fullscreen mouse
     /// selection. It needs no daemon, so it runs beside a pending command.
     CopyText(String),
@@ -723,7 +729,10 @@ pub(crate) enum Update {
         String,
         crate::terminal_caps::ImageProtocol,
         Result<std::sync::Arc<crate::images::Prepared>, String>,
+        ImageScope,
     ),
+    /// The worker left the requested chat or branch before reading it.
+    ImageReadStopped(ImageScope),
     /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
     Copied(Result<crate::terminal::Delivery, String>),
     /// An [`Action::OpenLink`] failed, saying why.
@@ -991,13 +1000,22 @@ pub(crate) fn prepare(
     paths: RuntimePaths,
     launch: Launch,
     rebind: Option<SessionId>,
+    connect_command: Option<String>,
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) -> (Option<SessionId>, impl Future<Output = ()>) {
     let fresh = fresh::State::launch(&launch.mode, &launch.setup, paths.is_remote());
     (
         fresh.id,
-        run_worker(paths, launch, fresh, rebind, actions, updates),
+        run_worker(
+            paths,
+            launch,
+            fresh,
+            rebind,
+            connect_command,
+            actions,
+            updates,
+        ),
     )
 }
 
@@ -1008,7 +1026,7 @@ pub(crate) fn work(
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) -> impl Future<Output = ()> {
-    prepare(paths, launch, None, actions, updates).1
+    prepare(paths, launch, None, None, actions, updates).1
 }
 
 async fn run_worker(
@@ -1016,6 +1034,7 @@ async fn run_worker(
     launch: Launch,
     fresh: fresh::State,
     rebind: Option<SessionId>,
+    connect_command: Option<String>,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
@@ -1035,6 +1054,7 @@ async fn run_worker(
     };
     let mut worker = Worker {
         paths,
+        connect_command,
         chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
         ephemeral_launch: matches!(
             mode,
@@ -1187,6 +1207,7 @@ async fn run_worker(
 
 struct Worker {
     paths: RuntimePaths,
+    connect_command: Option<String>,
     /// The chat flags the client was started with, and the chat they apply
     /// to next.
     chat_flags: chat_flags::ChatFlags,
@@ -2053,6 +2074,10 @@ impl Worker {
             Action::InspectSaved { .. } | Action::InspectTurnPreview { .. } => {
                 Box::pin(self.inspect(action)).await
             }
+            Action::PrepareDraftImage(file, protocol, scope) => {
+                self.prepare_draft_image(file, protocol, scope);
+                Ok(())
+            }
             Action::DecideMemoryMigration {
                 session_id,
                 prompt,
@@ -2343,8 +2368,8 @@ impl Worker {
             self.image_dimensions(sources).await;
             return Ok(());
         }
-        if let Action::FetchImage(source, protocol) = action {
-            self.fetch_image(source, protocol).await;
+        if let Action::FetchImage(source, protocol, scope) = action {
+            self.fetch_image(source, protocol, scope).await;
             return Ok(());
         }
         if let Action::CopyText(text) = action {
@@ -2692,6 +2717,7 @@ impl Worker {
             | Action::ToolPatches { .. }
             | Action::ImageDimensions(_)
             | Action::FetchImage(..)
+            | Action::PrepareDraftImage(..)
             | Action::CopyText(_)
             | Action::OpenLink(_) => {
                 unreachable!("handled before action admission")

@@ -236,8 +236,7 @@ impl Supervisor {
                 // run while its shared workspace is busy, and mail that would
                 // start a turn there starts one; other work waits.
                 let answers_only = mail_only || self.workspace_busy(&prepared);
-                let model = self.coordination.model.clone();
-                let view = self.mail_views().view();
+                let policy = self.coordination.policy(self.coordination.settings());
                 match self
                     .journal
                     .call(move |store| {
@@ -252,10 +251,9 @@ impl Supervisor {
                                 return Ok(AgentClaim::Idle);
                             }
                         }
-                        store.try_claim_scheduled_turn(
+                        store.try_claim_scheduled_turn_with_policy(
                             id,
-                            &model,
-                            view,
+                            &policy,
                             answers_only,
                             crate::now_ms(),
                         )

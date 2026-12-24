@@ -231,7 +231,14 @@ async fn run_client(
         &launch.setup,
         options.registered_client && options.updated_client.is_some() && !paths.is_remote(),
     );
-    let (opening, work) = network::prepare(paths.clone(), launch, rebind, action_rx, updates);
+    let (opening, work) = network::prepare(
+        paths.clone(),
+        launch,
+        rebind,
+        options.connect_command.clone(),
+        action_rx,
+        updates,
+    );
     let worker = tokio::spawn(work);
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
@@ -328,9 +335,13 @@ async fn run_client(
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
     theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
-    // This only observes the local service record. The updater checks
-    // the source on its own five-minute schedule. The local generation
-    // can change even while the remote daemon stays connected.
+    // Check for an installed generation independently of source discovery.
+    // A working SSH session also needs a fresh compatibility check.
+    let observe_installed = if app.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+        options.remote_refresh.is_some()
+    } else {
+        options.updated_client.is_some()
+    };
     let mut installed = tokio::time::interval(Duration::from_secs(5));
     installed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Saved agent permissions another terminal changed reach this chat's
@@ -536,8 +547,8 @@ async fn run_client(
                     dirty = true;
                 }
             }
-            _ = installed.tick(), if options.updated_client.is_some() => {
-                upgrade.observe(options.updated_client.as_ref(), &app);
+            _ = installed.tick(), if observe_installed => {
+                upgrade.observe(options, &app);
             }
             _ = sleep_until(upgrade_at), if upgrade_at.is_some() => {
                 upgrade.check(options.updated_client.as_ref(), &mut app);
@@ -545,7 +556,7 @@ async fn run_client(
             executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() => {
                 if let Some(executable) = executable
                     && upgrade.may_reopen(&app)
-                    && (upgrade.required() || !schedule::input_ready())
+                    && (upgrade.required() || (update_rx.is_empty() && !schedule::input_ready()))
                     && let Some(drafts) = app.handoff(&mut options.drafts)
                 {
                     app.hide_terminal_notice();
@@ -553,7 +564,7 @@ async fn run_client(
                     drop(events);
                     terminal.suspend()?;
                     return Err(TuiError::Reopen(Box::new(crate::Reopen {
-                        executable, drafts, terminal: terminal_mode,
+                        required: upgrade.required(), executable, drafts, terminal: terminal_mode,
                     })));
                 }
                 if upgrade.required() {
@@ -584,6 +595,9 @@ async fn run_client(
                     }
                     let newer = matches!(update, Update::Upgrade { .. });
                     let attached = matches!(update, Update::Attached { .. } | Update::Picker(_));
+                    if matches!(update, Update::Connection(Some(_))) {
+                        upgrade.cancel_remote();
+                    }
                     if app.worker_update(update, &actions) { break; }
                     if newer {
                         upgrade.check(options.updated_client.as_ref(), &mut app);
@@ -668,6 +682,7 @@ async fn run_client(
         if let Some(paste) = app.attachments.paste.take()
             && let Some(session) = &app.session
         {
+            upgrade.cancel_remote();
             frames.receive(Cause::Paste, dirty);
             app.attachments.reading = true;
             app.status = "Reading attachment…".into();
@@ -686,6 +701,7 @@ async fn run_client(
             dirty = true;
         }
         if std::mem::take(&mut app.input.suspend) {
+            upgrade.cancel_remote();
             app.before_terminal_stop();
             drop(events);
             terminal.switch_layout(layout)?;
@@ -697,6 +713,7 @@ async fn run_client(
             frames.resumed();
         }
         if std::mem::take(&mut app.input.edit_external) {
+            upgrade.cancel_remote();
             match app.prepare_external_editor() {
                 Ok(edit) => {
                     app.before_terminal_stop();
@@ -757,6 +774,11 @@ async fn run_client(
     let images = app.inline_images(&mut lines);
     let links = app.composed_links();
     terminal.finish(size.width, size.height, lines, links, images)?;
+    // Both layouts crop document rows at the terminal width. Let the
+    // terminal wrap a long command naturally so copying it keeps the ID.
+    if let Some(command) = app.exit_connect_command(options.connect_command.as_deref()) {
+        println!("Reconnect to this chat with\n{command}");
+    }
     Ok(None)
 }
 
@@ -1581,6 +1603,16 @@ impl App {
     }
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        let result = self.handle_terminal_event(event, actions);
+        self.retire_stale_read();
+        result
+    }
+
+    fn handle_terminal_event(
+        &mut self,
+        event: Event,
+        actions: &mpsc::Sender<Action>,
+    ) -> (bool, bool) {
         if let Event::Key(key) = &event
             && self.keymap.matches(KeyAction::AppSuspend, key)
         {
@@ -1833,6 +1865,9 @@ impl App {
             self.scroll.scroll_to_end();
             return true;
         }
+        if self.fullscreen && self.draft_image_mouse(mouse) {
+            return true;
+        }
         let focused_agent = self.agent_panel.focus.is_some();
         if self.agent_click(mouse, actions) {
             return true;
@@ -2073,6 +2108,7 @@ impl App {
                 self.mailbox = None;
                 self.sync_monitor_readings();
                 self.transcript.set_agent_names(&names);
+                self.retry_stored_images_on_attach();
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
                 for error in std::mem::take(&mut self.held_errors) {
@@ -2598,10 +2634,7 @@ impl App {
                     let keep = self
                         .attachments
                         .editor_files(session.id, &self.editor, None);
-                    self.attachments.forget(session.id);
-                    if !keep.is_empty() {
-                        self.attachments.restore(session.id, keep);
-                    }
+                    self.attachments.replace(session.id, keep);
                 }
                 self.pending = false;
                 self.status.clear();
@@ -2882,8 +2915,15 @@ impl App {
                 self.ask_import_directory(recorded, fallback);
             }
             Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
-            Update::ImageFetched(sha256, protocol, outcome) => {
-                self.image_fetched(sha256, protocol, outcome)
+            Update::ImageFetched(sha256, protocol, outcome, scope) => {
+                if self.owns_image_read(&scope) {
+                    self.image_fetched(sha256, protocol, outcome);
+                }
+            }
+            Update::ImageReadStopped(scope) => {
+                if self.owns_image_read(&scope) {
+                    self.leave_image_frame();
+                }
             }
             Update::Copied(result) => self.copied(result),
             Update::LinkFailed(error) => self.link_failed(error),
@@ -3132,8 +3172,7 @@ impl App {
         self.drafts.remove(&id);
         self.saved_queue_sources.remove(&id);
         let keep = self.unsent_files(id, None);
-        self.attachments.forget(id);
-        self.attachments.restore(id, keep);
+        self.attachments.replace(id, keep);
     }
 
     fn unsent_files(
@@ -6370,6 +6409,60 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(Action::ToolPatches {tool_ids,..}) if tool_ids.is_empty())
         );
+    }
+
+    #[test]
+    fn exit_connect_command_follows_the_saved_chat_in_both_layouts() {
+        let prefix = "quip connect -p 2200 -i 'keys/some key' user@workstation";
+        for fullscreen in [false, true] {
+            let mut app = attached();
+            app.fullscreen = fullscreen;
+            app.transcript
+                .append(&message(&app, Role::User, "Saved chat"));
+            let id = app.session.as_ref().unwrap().id;
+            assert!(app.exit_connect_command(Some(prefix)).is_none());
+            assert_eq!(
+                app.exit_document(100, 32).last().unwrap().to_string(),
+                format!("quip resume {id}")
+            );
+
+            let mut paths = RuntimePaths::new("/state", "/config").unwrap();
+            paths.remote = true;
+            app.paths = Some(paths);
+            assert!(
+                app.exit_document(40, 24)
+                    .iter()
+                    .all(|row| !row.to_string().contains("quip resume"))
+            );
+            assert_eq!(
+                app.exit_connect_command(Some(prefix)),
+                Some(format!("{prefix} {id}"))
+            );
+            let next = attached();
+            let next_id = next.session.as_ref().unwrap().id;
+            app.update(Update::Attached {
+                ephemeral: false,
+                session: Box::new(next.session.unwrap()),
+                branch: next.branch.unwrap(),
+                nodes: Vec::new(),
+                run: None,
+                summaries: Vec::new(),
+                names: Default::default(),
+            });
+            assert_eq!(
+                app.exit_connect_command(Some(prefix)),
+                Some(format!("{prefix} {next_id}"))
+            );
+            assert_eq!(
+                app.exit_connect_command(None),
+                Some(format!("quip connect HOST {next_id}"))
+            );
+            app.ephemeral = true;
+            assert!(app.exit_connect_command(Some(prefix)).is_none());
+            app.ephemeral = false;
+            app.session = None;
+            assert!(app.exit_connect_command(Some(prefix)).is_none());
+        }
     }
 
     #[test]

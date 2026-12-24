@@ -232,6 +232,15 @@ macro_rules! answer_wanted {
     };
 }
 
+// The same assignments fill the terminal's activity list and consume
+// child slots. A pause request takes effect at the executor's boundary.
+macro_rules! active_assignment {
+    () => {
+        "a.state NOT IN ('complete','cancelled','failed')
+         AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))"
+    };
+}
+
 mod answers;
 mod child_model;
 pub use child_model::ChildFollowUp;
@@ -447,14 +456,15 @@ impl AgentPolicy {
         parent_depth < self.max_depth.get()
     }
 
-    /// Spawns, reopened assignments and hints share the same counts. A
-    /// journal without the agent schema has no children. Paused and blocked
-    /// children still own their places in the tree.
+    /// A parked assignment releases both slots. When resuming during a
+    /// one-turn answer, count the other assignments only: the child may
+    /// already be visible as an active agent while it answers.
     fn child_capacity(
         &self,
         agent_db: Option<&Connection>,
         parent: SessionId,
         root: SessionId,
+        resuming: Option<AgentId>,
     ) -> Result<ChildCapacity> {
         let limit = if parent == root {
             self.root_fan_out.unwrap_or(self.max_fan_out)
@@ -463,14 +473,17 @@ impl AgentPolicy {
         };
         let (siblings, descendants): (i64, i64) = match agent_db {
             Some(db) => db
-                .prepare_cached(
-                    "SELECT count(*) FILTER (WHERE parent_id = ?1), count(*)
-                   FROM agents WHERE root_id = ?2
-                    AND state NOT IN ('complete','failed','cancelled')",
-                )?
-                .query_row(params![parent.to_string(), root.to_string()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?,
+                .prepare_cached(concat!(
+                    "SELECT count(*) FILTER (WHERE a.parent_id = ?1), count(*)
+                     FROM agents a LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
+                       AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
+                     WHERE a.root_id = ?2 AND (?3 IS NULL OR a.id != ?3) AND ",
+                    active_assignment!()
+                ))?
+                .query_row(
+                    params![parent.to_string(), root.to_string(), resuming.map(|id| id.to_string())],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?,
             None => (0, 0),
         };
         let direct = i64::from(limit.get()) - siblings;
@@ -485,6 +498,15 @@ impl AgentPolicy {
         } else {
             ChildCapacity::Available(u16::try_from(direct.min(family)).expect("bounded by fan-out"))
         })
+    }
+
+    fn require_resume_room(&self, c: &Connection, child: &AgentRecord) -> Result<()> {
+        if let ChildCapacity::Full(reason) =
+            self.child_capacity(Some(c), child.parent_id, child.root_id, Some(child.id))?
+        {
+            return Err(StoreError::Busy(format!("Not resumed: {reason}.")));
+        }
+        Ok(())
     }
 }
 
@@ -518,7 +540,12 @@ impl Store {
             }
         }
         Ok(
-            match policy.child_capacity(active_schema.then_some(&tx), parent.id, parent.root_id)? {
+            match policy.child_capacity(
+                active_schema.then_some(&tx),
+                parent.id,
+                parent.root_id,
+                None,
+            )? {
                 ChildCapacity::Available(room) => room,
                 ChildCapacity::Full(_) => 0,
             },
@@ -575,7 +602,7 @@ impl Store {
             } => AgentCommandResult::Agent(Box::new(update(
                 &tx,
                 &limits,
-                policy.max_pending_mail.get(),
+                policy,
                 actor,
                 *id,
                 *expected_revision,
@@ -873,11 +900,7 @@ impl Store {
             }
             // The keyboard stop itself tells the user. Sending cancellation
             // mail or resolving a wait on this child would restart the chat.
-            tx.execute(
-                "UPDATE agent_waits SET retired=1
-                 WHERE session_id=?1 AND dependency_id=?2 AND retired=0",
-                params![session_id.to_string(), id.to_string()],
-            )?;
+            retire_child_wait(&tx, &child)?;
             child.state = AgentState::Cancelled;
             child.pause_cause = None;
             child.reason = Some("Stopped by the user".into());
@@ -1287,7 +1310,7 @@ fn check_spawn(
     let route = child_model::resolve(tx, policy, spec, registered_parent.as_ref())?;
     let active_schema = schema_available(tx)?;
     if let ChildCapacity::Full(reason) =
-        policy.child_capacity(active_schema.then_some(tx), parent.id, parent.root_id)?
+        policy.child_capacity(active_schema.then_some(tx), parent.id, parent.root_id, None)?
     {
         return Err(StoreError::Busy(format!("Not started: {reason}.")));
     }
@@ -1319,11 +1342,22 @@ struct Changes {
     result: Option<AgentResult>,
 }
 
+/// The caller already knows the outcome. Retire only a wait for this
+/// assignment or its answer, without scheduling another turn.
+fn retire_child_wait(c: &Connection, child: &AgentRecord) -> Result<()> {
+    c.execute(
+        "UPDATE agent_waits SET retired=1
+         WHERE session_id=?1 AND dependency_id=?2 AND retired=0",
+        params![child.parent_id.to_string(), child.id.to_string()],
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update(
     connection: &Connection,
     limits: &MailLimits,
-    cap: u16,
+    policy: &AgentPolicy,
     actor: AgentActor,
     id: AgentId,
     expected_revision: Revision,
@@ -1331,6 +1365,7 @@ fn update(
     blobs: &BlobStore,
     now: TimestampMs,
 ) -> Result<AgentRecord> {
+    let cap = policy.max_pending_mail.get();
     let mut child = find_agent(connection, id)?.ok_or_else(|| missing_agent(id))?;
     if child.revision != expected_revision {
         return Err(StoreError::Conflict("the agent revision changed".into()));
@@ -1392,6 +1427,7 @@ fn update(
                 lowers = true;
             } else {
                 require_agent_parent(connection, &child)?;
+                policy.require_resume_room(connection, &child)?;
             }
         }
         AgentActor::Session { .. } if state == AgentState::Paused => {
@@ -1465,7 +1501,9 @@ fn update(
         cancel_children(connection, Some(child.id), None, now)?;
         // A parent that cancelled its own child knows, and its descendants'
         // correspondents are cancelled with them.
-        if !matches!(actor, AgentActor::Session { .. }) {
+        if matches!(actor, AgentActor::Session { .. }) {
+            retire_child_wait(connection, &child)?;
+        } else {
             notices::cancelled(connection, limits, cap, &child, now)?;
         }
     } else if !(was_paused && child.state == AgentState::Paused && lowers) {

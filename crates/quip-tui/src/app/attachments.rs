@@ -30,6 +30,9 @@ use std::{
 #[derive(Default)]
 pub(super) struct Attachments {
     drafts: HashMap<SessionId, Vec<Attachment>>,
+    /// SSH turns a successful upload into a stored reference before Enter.
+    /// Keep the same local bytes only while their draft still owns them.
+    uploaded_previews: HashMap<SessionId, Vec<Attachment>>,
     pub(super) paste: Option<Paste>,
     pub(super) reading: bool,
     progress: Arc<Progress>,
@@ -152,10 +155,93 @@ impl Attachments {
                 self.drafts.remove(&id);
             }
         }
+        self.retain_previews(id);
     }
 
     pub(super) fn forget(&mut self, id: SessionId) {
         self.drafts.remove(&id);
+        self.uploaded_previews.remove(&id);
+    }
+
+    /// A receipt may belong to an earlier prompt. Keep preview bytes for
+    /// files still referenced by this draft or a displaced edit.
+    pub(super) fn replace(&mut self, id: SessionId, keep: Vec<Attachment>) {
+        self.drafts.remove(&id);
+        self.restore(id, keep);
+        self.retain_previews(id);
+    }
+
+    pub(super) fn transfer_files(
+        &mut self,
+        from: SessionId,
+        to: SessionId,
+        files: Vec<Attachment>,
+    ) {
+        let previews = self
+            .uploaded_previews
+            .get(&from)
+            .into_iter()
+            .flatten()
+            .filter(|preview| files.iter().any(|f| f.item == preview.item))
+            .cloned()
+            .collect();
+        self.restore(to, files);
+        self.remember_previews(to, previews);
+    }
+
+    fn remember_previews(&mut self, id: SessionId, previews: Vec<Attachment>) {
+        if previews.is_empty() {
+            return;
+        }
+        let cache = self.uploaded_previews.entry(id).or_default();
+        for preview in previews {
+            if !cache.iter().any(|f| f.item == preview.item) {
+                cache.push(preview);
+            }
+        }
+        self.retain_previews(id);
+    }
+
+    fn retain_previews(&mut self, id: SessionId) {
+        if let Some(previews) = self.uploaded_previews.get_mut(&id) {
+            let files = self.drafts.get(&id);
+            previews.retain(|preview| {
+                files.is_some_and(|files| files.iter().any(|f| f.item == preview.item))
+            });
+            if previews.is_empty() {
+                self.uploaded_previews.remove(&id);
+            }
+        }
+    }
+
+    /// Return the staged image for display only. Submission continues to
+    /// use the uploaded reference, without putting the bytes on the wire twice.
+    pub(super) fn pictures(
+        &self,
+        id: SessionId,
+        text: &str,
+        limit: usize,
+    ) -> (Vec<Attachment>, bool) {
+        let previews = self.uploaded_previews.get(&id);
+        let mut files: Vec<_> = self
+            .drafts
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|f| f.item.source.media_type.starts_with("image/") && f.item.selected_by(text))
+            .take(limit + 1)
+            .map(|f| {
+                previews
+                    .and_then(|p| p.iter().find(|v| v.item == f.item))
+                    .unwrap_or(f)
+                    .clone()
+            })
+            .collect();
+        let truncated = files.len() > limit;
+        files.truncate(limit);
+        files.reverse();
+        (files, truncated)
     }
 
     pub(super) fn restore(&mut self, id: SessionId, files: Vec<Attachment>) {
@@ -245,6 +331,7 @@ impl Attachments {
             draft.add(file)?;
         }
         self.drafts.insert(id, draft.files);
+        self.retain_previews(id);
         Ok(())
     }
 }
@@ -613,7 +700,22 @@ impl Read {
                     if !space.fits(label) {
                         return Err(LABEL_LIMIT.into());
                     }
+                    let pictures: Vec<_> = files
+                        .iter()
+                        .filter(|f| {
+                            f.item.source.media_type.starts_with("image/")
+                                && f.pending_bytes().is_some()
+                        })
+                        .cloned()
+                        .collect();
                     upload(&paths, target, files, &progress).await?;
+                    if !pictures.is_empty() {
+                        return Ok(Pasted::Uploaded(
+                            std::mem::take(label),
+                            std::mem::take(files),
+                            pictures,
+                        ));
+                    }
                 }
                 Ok(pasted)
             }),
@@ -623,6 +725,7 @@ impl Read {
 pub(super) enum Pasted {
     Text(String),
     Files(String, Vec<Attachment>),
+    Uploaded(String, Vec<Attachment>, Vec<Attachment>),
 }
 
 impl Paste {
@@ -709,7 +812,7 @@ impl App {
     }
 
     pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
-        let (label, files) = match pasted {
+        let (label, files, previews) = match pasted {
             Pasted::Text(text) => {
                 // The paste replaces any selection.
                 let selected = self.editor.selection().map_or(0, |range| range.len());
@@ -722,7 +825,8 @@ impl App {
                 self.insert(&text);
                 return true;
             }
-            Pasted::Files(label, files) => (label, files),
+            Pasted::Files(label, files) => (label, files, Vec::new()),
+            Pasted::Uploaded(label, files, previews) => (label, files, previews),
         };
         let space = LabelSpace::new(&self.editor);
         if !space.fits(&label) {
@@ -734,6 +838,7 @@ impl App {
             self.status = error;
             return false;
         }
+        self.attachments.remember_previews(id, previews);
         self.insert(&insert);
         if self
             .attachments

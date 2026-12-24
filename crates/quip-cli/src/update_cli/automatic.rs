@@ -11,8 +11,8 @@ use std::{process::Stdio, time::Duration};
 
 pub(crate) struct Watch(tokio::task::JoinHandle<()>);
 
-/// Read-only hints for a connecting terminal. Only `check` and its child
-/// decide whether to update, under this installation's usual policy.
+/// Read-only hints for a connecting terminal. The updater rechecks local
+/// policy before looking for new code or applying a queued update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
@@ -66,6 +66,10 @@ impl Drop for Watch {
 }
 
 impl Watch {
+    pub(crate) fn task(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+
     /// Wait from the end of an attempt. No burst of catch-up checks after
     /// system sleep, a busy filesystem or a long SSH reconnect.
     pub(crate) fn start<F, Fut>(mut delay: Duration, mut check: F) -> Self
@@ -73,12 +77,12 @@ impl Watch {
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = Duration> + Send,
     {
-        Self(tokio::spawn(async move {
+        Self::task(async move {
             loop {
                 tokio::time::sleep(delay).await;
                 delay = check().await;
             }
-        }))
+        })
     }
 }
 
@@ -99,7 +103,38 @@ pub(crate) fn watch(paths: &RuntimePaths) -> Watch {
 /// The child takes the installation's existing observer and source locks,
 /// then rechecks the timestamp and policy before contacting the source.
 pub(crate) fn check(paths: &RuntimePaths) -> Duration {
-    poll(paths, quip_runtime::now_ms(), may_follow_main, launch)
+    poll(paths, quip_runtime::now_ms(), may_follow_main, |paths| {
+        launch(paths);
+    })
+}
+
+/// An SSH update can advance the timer for this installation. Recheck
+/// local provenance first. No remote input goes to the updater.
+pub(crate) fn remote_changed(paths: &RuntimePaths) -> bool {
+    let follows_main = |paths: &RuntimePaths| {
+        super::local_launcher(paths).is_ok_and(|path| {
+            matches!(
+                crate::source_update::Installation::detect(&path, &paths.config),
+                Ok(Some(_))
+            )
+        })
+    };
+    early_check(paths, quip_runtime::now_ms(), follows_main, launch)
+}
+
+fn early_check(
+    paths: &RuntimePaths,
+    now: u64,
+    follows_main: impl FnOnce(&RuntimePaths) -> bool,
+    start: impl FnOnce(&RuntimePaths) -> bool,
+) -> bool {
+    if policy(paths, follows_main) != Status::Automatic {
+        return false;
+    }
+    let Ok(Some(queue)) = UpdateQueue::open(paths) else {
+        return false;
+    };
+    matches!(queue.request_remote_check(now), Ok(true)) && start(paths)
 }
 
 fn poll(
@@ -136,13 +171,13 @@ fn poll(
     SOURCE_CHECK_INTERVAL
 }
 
-fn launch(paths: &RuntimePaths) {
+fn launch(paths: &RuntimePaths) -> bool {
     // The original regular Cargo launcher may have been replaced already.
     let Some(executable) = crate::reopen::running(paths)
         .map(std::path::Path::to_owned)
         .or_else(|| std::env::current_exe().ok())
     else {
-        return;
+        return false;
     };
     let mut command = tokio::process::Command::new(executable);
     command
@@ -155,11 +190,13 @@ fn launch(paths: &RuntimePaths) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    if let Ok(mut child) = command.spawn() {
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    true
 }
 
 #[cfg(test)]
@@ -167,6 +204,51 @@ mod tests {
     use super::*;
     use quip_runtime::{Settings, SettingsStore};
     use std::{cell::Cell, fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn a_remote_update_requests_one_early_check_only_on_enabled_local_main() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths =
+            RuntimePaths::new(temp.path().join("state"), temp.path().join("config")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&paths.state)
+            .unwrap();
+        let settings = SettingsStore::open(&paths.config).unwrap();
+        let initial = settings.initialize(Settings::default()).unwrap();
+        let never = |_: &RuntimePaths| -> bool { panic!("unexpected check") };
+        let now = 42;
+        assert!(!early_check(&paths, now, never, never));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(paths.config.join("service"))
+            .unwrap();
+        fs::write(paths.config.join("service/owner.json"), "{}").unwrap();
+        let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+        drop(queue.begin_source_check(true, now).unwrap().unwrap());
+        paths.remote = true;
+        assert!(!early_check(&paths, now, never, never));
+        paths.remote = false;
+        assert!(!early_check(&paths, now, |_| false, never));
+        let disabled = settings
+            .set(&initial.stamp, "auto_update", Some("false"))
+            .unwrap();
+        assert!(!early_check(&paths, now, never, never));
+        assert!(!queue.source_check_due(now).unwrap());
+        settings
+            .set(&disabled.stamp, "auto_update", Some("true"))
+            .unwrap();
+        let start = |local: &RuntimePaths| {
+            assert_eq!(local.config, paths.config);
+            assert!(queue.begin_source_check(true, now).unwrap().is_some());
+            true
+        };
+        assert!(early_check(&paths, now, |_| true, start));
+        assert!(!early_check(&paths, now, |_| true, never));
+        assert!(!queue.source_check_due(now).unwrap());
+        assert!(!early_check(&paths, now + 30_000, |_| true, |_| false));
+        assert!(queue.source_check_due(now + 30_000).unwrap());
+    }
 
     #[test]
     fn open_terminals_share_a_five_minute_check_and_reread_the_setting() {
@@ -249,6 +331,12 @@ mod tests {
             .set(&disabled.stamp, "auto_update", Some("true"))
             .unwrap();
         assert_eq!(policy(&paths, |_| panic!("already queued")), Status::Queued);
+        assert!(!early_check(
+            &paths,
+            next + 2,
+            |_| panic!("already queued"),
+            |_| panic!("never use a remote notice to activate a queued update"),
+        ));
         poll(&paths, next + 2, |_| panic!("already queued"), start);
         assert_eq!(started.get(), 3);
     }

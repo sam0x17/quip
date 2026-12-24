@@ -11,6 +11,11 @@ use ratatui::{
     text::{Line, Span},
 };
 
+pub(super) struct Press {
+    at: (u16, u16, u32),
+    draft: bool,
+}
+
 pub(super) struct Viewer {
     keys: Vec<Arc<str>>,
     selected: usize,
@@ -36,7 +41,39 @@ impl App {
         if mouse.modifiers == KeyModifiers::NONE
             && let Some(at) = self.image_at(mouse.column, mouse.row)
         {
-            self.images.pressed = Some((mouse.column, mouse.row, self.images.placed[at].id));
+            self.images.pressed = Some(Press {
+                at: (mouse.column, mouse.row, self.images.placed[at].id),
+                draft: mouse.row >= self.view.area.bottom(),
+            });
+        }
+    }
+
+    /// The preview strip is outside the selectable transcript. An editor
+    /// selection survives a click here. Dragging away cancels the click.
+    pub(in crate::app) fn draft_image_mouse(&mut self, mouse: MouseEvent) -> bool {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.images.pressed = None;
+                if self.images.chat_frame
+                    && self.images.draft.is_some()
+                    && mouse.row >= self.view.area.bottom()
+                {
+                    self.press_image(mouse);
+                }
+                self.images.pressed.is_some()
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.images.pressed.as_ref().is_some_and(|p| p.draft) =>
+            {
+                self.images.pressed = None;
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left)
+                if self.images.pressed.as_ref().is_some_and(|p| p.draft) =>
+            {
+                self.click_image(mouse)
+            }
+            _ => false,
         }
     }
 
@@ -47,7 +84,8 @@ impl App {
             return false;
         };
         if let Some(at) = self.image_at(mouse.column, mouse.row)
-            && pressed == (mouse.column, mouse.row, self.images.placed[at].id)
+            && pressed.draft == (mouse.row >= self.view.area.bottom())
+            && pressed.at == (mouse.column, mouse.row, self.images.placed[at].id)
         {
             self.enlarge_image(Some(at));
         }
@@ -58,14 +96,7 @@ impl App {
     /// Keyboard access starts at the newest image on screen. The regular
     /// layout keeps printed data even after the cache has evicted a copy.
     pub(in crate::app) fn enlarge_image(&mut self, at: Option<usize>) {
-        if !self.images.chat_frame
-            || !self.can_open_delayed_dialog()
-            || self.reduction_open()
-            || self.connection.is_some()
-            || self.upgrade_required
-            || self.session.as_ref().map(|session| session.active_branch)
-                != self.branch.as_ref().map(|branch| branch.id)
-        {
+        if !self.image_frame_ready() || !self.can_open_delayed_dialog() || self.reduction_open() {
             return;
         }
         let mut keys = Vec::new();
@@ -135,6 +166,7 @@ impl App {
 
     pub(in crate::app) fn leave_image_frame(&mut self) {
         self.close_image_viewer();
+        self.images.fetching = None;
         self.images.chat_frame = false;
         self.images.restore_top = false;
     }
@@ -211,7 +243,8 @@ impl App {
     /// Decide before borrowing the alternate screen in regular mode.
     pub(in crate::app) fn image_viewer_ready(&mut self) -> bool {
         if let Some(viewer) = &self.images.viewer
-            && (self.image_protocol() != self.images.protocol
+            && (!self.draft_frame_current()
+                || self.image_protocol() != self.images.protocol
                 || self.image_protocol().is_none()
                 || !self.images.cache.contains(&viewer.keys[viewer.selected]))
         {

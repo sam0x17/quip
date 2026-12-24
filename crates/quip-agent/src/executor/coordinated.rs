@@ -5,6 +5,7 @@ use super::{
     ToolResult,
 };
 use quip_tools::native::Cancellation;
+pub use quip_types::AgentInterruptArgs;
 use quip_types::{
     AGENT_REASON_BYTES, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
     AgentWorkspaceChange, AgentWorkspaceChangeKind, COORDINATION_UPDATE,
@@ -239,16 +240,6 @@ pub struct AgentTargetArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentInterruptArgs {
-    pub agent_id: AgentId,
-    /// Why the parent pauses the child, which the child reads when it next
-    /// answers mail.
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentFollowUpArgs {
     pub agent_id: AgentId,
     #[serde(default)]
@@ -271,6 +262,17 @@ const WAIT_MARKER: &str = "agent_wait_registered";
 /// The result of a coordination call that a stopped turn never dispatched.
 /// Nothing ran, so the call is a known refusal rather than an unknown effect.
 pub const NOT_RUN: &str = "Not run: the turn was stopped before this call ran.";
+
+/// Write the default into fresh calls before journaling. Existing calls
+/// without a mode were issued under the old pause-only tool definition.
+/// Never reinterpret them during replay, including after a crash.
+pub(super) fn record_interrupt_mode(name: &str, arguments: &mut Value) {
+    if name == ModelTool::Interrupt.name()
+        && let Some(args) = arguments.as_object_mut()
+    {
+        args.entry("mode").or_insert_with(|| json!("close"));
+    }
+}
 
 /// Schemas a persistent chat's coordinated-agent tools add to every request.
 pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
@@ -452,8 +454,9 @@ impl ModelTool {
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "Pause child. Started tools finish. Paused agents can reply to mail. Resume via agent_follow_up. For a permanent stop, suggest /agents cancel NAME in the parent chat.",
-                json!({"agent_id": id(), "reason": {"type": "string", "minLength": 1,
+                "Stop a child and unfinished descendants permanently with mode=close (default). Keeps history. Use mode=pause only if asked to pause. Resume with agent_follow_up.",
+                json!({"agent_id": id(), "mode": {"enum": ["pause", "close"], "default": "close"},
+                    "reason": {"type": "string", "minLength": 1,
                     "maxLength": AGENT_REASON_BYTES}}),
                 &["agent_id"],
             ),
@@ -1035,6 +1038,50 @@ mod tests {
         let wait = ModelTool::Wait.definition().description;
         assert!(wait.contains("Omit timeout_seconds unless there is a deadline"));
         assert!(wait.contains("instead of shell sleep"));
+    }
+
+    #[test]
+    fn new_interrupts_close_by_default_and_saved_calls_keep_their_original_pause() {
+        use quip_types::AgentInterruptMode::{Close, Pause};
+        let tool = ModelTool::Interrupt;
+        let definition = tool.definition();
+        assert!(definition.description.contains("mode=close"));
+        assert_eq!(
+            definition.parameters["properties"]["mode"]["default"],
+            "close"
+        );
+        assert_eq!(definition.parameters["required"], json!(["agent_id"]));
+        assert_eq!(
+            definition.parameters["properties"]["mode"]["enum"],
+            json!(["pause", "close"])
+        );
+        let id = AgentId::new();
+        let mut legacy = json!({"agent_id":id});
+        record_interrupt_mode("agent_result", &mut legacy);
+        assert_eq!(legacy, json!({"agent_id":id}));
+        let CoordinatedCall::Interrupt(saved) = tool.parse(legacy).unwrap() else {
+            panic!("expected a saved pause");
+        };
+        assert_eq!(saved.mode, Pause);
+        for (mut args, expected) in [
+            (json!({"agent_id":id}), Close),
+            (json!({"agent_id":id, "mode":"pause"}), Pause),
+            (json!({"agent_id":id, "mode":"close"}), Close),
+        ] {
+            record_interrupt_mode(tool.name(), &mut args);
+            let CoordinatedCall::Interrupt(request) = tool.parse(args).unwrap() else {
+                panic!("expected a child interruption");
+            };
+            assert_eq!((request.agent_id, request.mode), (id, expected));
+        }
+        for mut invalid in [
+            json!({"agent_id":id, "mode":"cancel"}),
+            json!({"agent_id":id, "mode":null}),
+            json!({"agent_id":id, "close":true}),
+        ] {
+            record_interrupt_mode(tool.name(), &mut invalid);
+            assert!(tool.parse(invalid).is_err());
+        }
     }
 
     #[test]

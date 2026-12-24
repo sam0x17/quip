@@ -336,6 +336,127 @@ fn paused_root_accepts_child_mail_and_holds_it() {
 }
 
 #[test]
+fn a_pause_releases_the_slot_at_the_boundary_and_follow_up_must_reclaim_it() {
+    let mut f = Fixture::new();
+    f.policy.root_fan_out = Some(NonZeroU16::MIN);
+    let root = f.root;
+    let (child, lease, _) = running(&mut f);
+    let parent = parent(&mut f);
+    f.operation(parent, &change(&child, AgentState::Paused))
+        .unwrap();
+    assert_eq!(f.room(root), 0);
+    stop_at_boundary(&mut f, lease);
+    assert_eq!(f.room(root), 1);
+    let paused = f.store.get_agent(child.id).unwrap();
+    let next = f.spawn(root);
+    let objective = redirect(root, child.id, "Check the other fixture.");
+    let request = follow_up(child.id, Some(objective));
+    let head = f.store.session_head(child.id).unwrap();
+    assert!(matches!(
+        f.operation(parent, &request),
+        Err(StoreError::Busy(reason)) if reason.contains("limit 1")
+    ));
+    assert_eq!(f.store.session_head(child.id).unwrap(), head);
+    assert_eq!(f.store.get_agent(child.id).unwrap(), paused);
+    f.operation(AgentActor::User, &change(&next, AgentState::Cancelled))
+        .unwrap();
+    f.operation(parent, &request).unwrap();
+    assert_eq!(f.room(root), 0);
+}
+
+#[test]
+fn a_paused_agent_can_answer_at_capacity_without_resuming_its_assignment() {
+    let mut f = Fixture::new();
+    f.policy.root_fan_out = Some(NonZeroU16::MIN);
+    let root = f.root;
+    let (child, lease, _) = running(&mut f);
+    f.operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut f, lease);
+    f.store.settle_agent_turn(lease.run_id, 9).unwrap();
+    let replacement = f.spawn(root);
+    accepted(
+        f.operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Question, None, "Which file?"),
+        )
+        .unwrap(),
+    );
+    let answer = |f: &mut Fixture, at| {
+        let AgentClaim::Started(turn) = f
+            .store
+            .try_claim_scheduled_turn_with_policy(child.id, &f.policy, false, at)
+            .unwrap()
+        else {
+            panic!("expected an answer")
+        };
+        assert!(turn.answer.is_some());
+        assert_eq!(f.room(root), 0);
+        turn.run
+    };
+    let first = answer(&mut f, 10);
+    run_state(&mut f, first.lease(), RunState::Interrupted);
+    let recovered = answer(&mut f, 12);
+    assert_eq!(first.id, recovered.id);
+    let paused = f.store.get_agent(child.id).unwrap();
+    assert_eq!(paused.state, AgentState::Paused);
+    assert!(matches!(
+        f.operation(AgentActor::User, &change(&paused, AgentState::Pending)),
+        Err(StoreError::Busy(reason)) if reason.contains("limit 1")
+    ));
+    f.store
+        .execute(
+            &CommandRequest::new(Command::EndAnswerRun {
+                lease: recovered.lease(),
+            }),
+            13,
+        )
+        .unwrap();
+    f.store.settle_agent_turn(recovered.id, 14).unwrap();
+    assert_eq!(
+        f.store.get_agent(child.id).unwrap().state,
+        AgentState::Paused
+    );
+    assert_eq!(f.store.get_agent(replacement.id).unwrap(), replacement);
+    assert_eq!(f.room(root), 0);
+}
+
+#[test]
+fn resuming_an_ancestor_holds_descendants_until_the_tree_has_room() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.root_descendants = NonZeroU16::new(2).unwrap();
+    let child = f.spawn(root);
+    let grandchild = f.spawn(child.id);
+    for agent in [&child, &grandchild] {
+        f.operation(AgentActor::User, &change(agent, AgentState::Paused))
+            .unwrap();
+    }
+    let replacement = f.spawn(root);
+    for id in [grandchild.id, child.id] {
+        let paused = f.store.get_agent(id).unwrap();
+        f.operation(AgentActor::User, &change(&paused, AgentState::Pending))
+            .unwrap();
+    }
+    let paused = f.store.get_agent(grandchild.id).unwrap();
+    assert_eq!(paused.paused_by(), Some(PauseCause::Ancestor));
+    let claim = |f: &mut Fixture| {
+        f.store
+            .try_claim_scheduled_turn_with_policy(grandchild.id, &f.policy, false, 8)
+            .unwrap()
+    };
+    assert_eq!(claim(&mut f), AgentClaim::Idle);
+    assert_eq!(f.store.get_agent(grandchild.id).unwrap(), paused);
+    f.operation(
+        AgentActor::User,
+        &change(&replacement, AgentState::Cancelled),
+    )
+    .unwrap();
+    assert!(matches!(claim(&mut f), AgentClaim::Started(_)));
+    assert_eq!(f.room(root), 0);
+}
+
+#[test]
 fn parent_follow_up_resumes_a_child_it_interrupted() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
@@ -1521,6 +1642,7 @@ fn resume_notes(fixture: &Fixture, child: AgentId) -> Vec<String> {
 #[test]
 fn every_resume_tells_the_resumed_run_after_any_answer_run() {
     let mut fixture = Fixture::new();
+    fixture.policy.root_fan_out = Some(NonZeroU16::MIN);
     let root = fixture.root;
     let (child, child_lease, _) = running(&mut fixture);
     let parent = parent(&mut fixture);
@@ -1562,6 +1684,9 @@ fn every_resume_tells_the_resumed_run_after_any_answer_run() {
     );
     let answer = claim(&mut fixture, child.id, 20_000).expect("an answer run");
     assert!(answer.answer.is_some());
+    assert_eq!(fixture.room(root), 0);
+    // The executing answer already occupies the child's only slot.
+    // Its own resume can keep that slot without requiring a second one.
     let paused = fixture.store.get_agent(child.id).unwrap();
     fixture
         .operation(AgentActor::User, &change(&paused, AgentState::Pending))

@@ -175,6 +175,10 @@ impl App {
             area.height - dock_height
         };
 
+        // Keep pasted images with the editor, even while the user is
+        // reading an older part of the transcript.
+        let preview_height = self.draft_preview_height(document_height);
+        let document_height = document_height - preview_height;
         let rows = surface.document.len();
         let height = usize::from(document_height);
         let previous_top = self.scroll.top();
@@ -283,9 +287,16 @@ impl App {
                 self.keymap.display(TuiAltScreenBottom),
             );
         }
+        if preview_height > 0 {
+            self.draw_draft_images(
+                frame,
+                Rect::new(area.x, area.y + document_height, area.width, preview_height),
+            );
+        }
         if dock_height > 0 {
-            let dock_y = area.y + document_height;
-            render_rows(frame, area, document_height, surface.dock.split_off(from));
+            let offset = document_height + preview_height;
+            let dock_y = area.y + offset;
+            render_rows(frame, area, offset, surface.dock.split_off(from));
             // The cursor is a reversed cell, or an underlined one beside an editor selection,
             // which is reversed itself.
             let selecting = self
@@ -429,6 +440,9 @@ impl App {
         // the draft, menus and footer, and can change between frames.
         let available =
             usize::from(height).saturating_sub(surface.dock.len() + usize::from(!self.fullscreen));
+        self.prepare_draft_images(width, available);
+        let available =
+            available.saturating_sub(usize::from(self.draft_preview_height(available as u16)));
         if surface.document.get(0).is_some() && self.transcript.saved_height(available) {
             (surface.document, surface.prompts) = self.document_view(width);
         }
@@ -451,6 +465,10 @@ impl App {
                 *row += 1;
             }
             hit.bottom = true;
+        }
+        for (line, source) in self.inline_draft_rows(width, available) {
+            surface.document.tail.push(line);
+            self.view.sources.tail.push(source);
         }
         surface
     }
@@ -1265,6 +1283,18 @@ impl App {
         }
     }
 
+    pub(super) fn exit_connect_command(&self, command: Option<&str>) -> Option<String> {
+        if !self.paths.as_ref()?.is_remote()
+            || self.ephemeral
+            || self.anonymous.active()
+            || self.fresh.id.is_some()
+        {
+            return None;
+        }
+        let session = self.session.as_ref().filter(|session| !session.archived)?;
+        Some(crate::reconnect_hint(command, session.id))
+    }
+
     /// The document the terminal is left with on exit, with the logo on its
     /// front face. Regular mode turns it back only while its rows are on the
     /// screen: upstream does not draw on exit, and a logo row in scrollback could
@@ -1290,6 +1320,7 @@ impl App {
         }
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
+            && !self.paths.as_ref().is_some_and(|paths| paths.is_remote())
             && self.fresh.id.is_none()
             && (!self.transcript.is_empty() || self.goal.is_some())
         {

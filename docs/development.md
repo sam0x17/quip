@@ -805,10 +805,12 @@ below the root still use `max_fan_out` for their own children.
 
 The whole tree shares a second limit of 20 active descendants or twice
 the slot count, whichever is larger, up to 64. This limit still applies
-when a higher direct limit is pinned. Pausing an agent keeps its place.
-A completed or failed assignment releases its place and needs a free
-one to reopen. A lower limit applies to new assignments and leaves work
-already in progress alone. Before rolling back to a build without
+when a higher direct limit is pinned. Paused assignments release their
+places once their turns stop. Resuming a paused assignment or reopening
+a completed or failed one needs a free place. A one-turn reply to mail
+can still run at the limit so a waiting agent can get its answer. It
+doesn't resume the assignment. A lower limit applies to new assignments
+and leaves work already in progress alone. Before rolling back to a build without
 `agents.root_fan_out`, clear that field or remove the key from the file.
 
 See [Keybindings](#keybindings) to change a shortcut and check its effect.
@@ -2611,8 +2613,15 @@ local replacement receives the unopened target over the private terminal
 handoff. After attachment a replacement receives the exact chat ID and
 draft. Quip never retries a creation request after a missing reply.
 An older helper that explicitly rejects the probe can still accept an
-ordinary compatible connection. A working chat stays connected when the
-local build changes. The footer labels local and remote update activity.
+ordinary compatible connection. The footer labels local and remote update activity.
+
+An optional line before the protocol reply carries the request ID and
+the remote build's Git revision. A changed revision or newer protocol can
+trigger an early local check, including on first seeing a different build.
+Terminals share a 30-second limit for these checks. Only a verified Git
+installation following main with automatic updates enabled qualifies.
+The local updater chooses its source and revision independently.
+It keeps any pending approval.
 
 Quip builds a new revision with Cargo and the locked dependencies. It waits
 for active turns and background jobs across the daemon to finish before
@@ -2990,8 +2999,11 @@ What a terminal chat shows:
   for a verified replacement. This local check reads the installation
   record without contacting the network. If a chat starts work during
   verification, the switch waits until the chat is idle again.
-  Quip keeps a working SSH chat connected when only the local client
-  changes. A protocol refusal triggers an immediate check in either case.
+  For SSH, Quip also asks the verified replacement for its protocol and
+  checks the remote helper and daemon again over the existing connection.
+  If either check fails, the working client stays open. Quip waits for a
+  quiet editor in the same saved chat and branch before switching.
+  A protocol refusal triggers an immediate check in either case.
   It waits through activation, releases the screen and any SSH tunnel, then
   starts the installed client on the same saved chat. An unsaved local
   draft stays unsaved. The private handoff includes the cursor, attachment
@@ -3005,7 +3017,10 @@ What a terminal chat shows:
   each draft's attached files and refuses a different version of the
   same path while the earlier draft still needs it.
   Remote sessions use the same SSH destination and exact chat ID, even if
-  the first invocation asked for a new chat. SSH may require sign-in again.
+  the first invocation asked for a new chat. A probed connection also
+  checks the original remote socket on reattachment. SSH may require
+  sign-in again. The exit hint and `/ps` show a `quip connect` command
+  with the SSH destination, port and identity options and current chat ID.
   Anonymous and explicitly ephemeral sessions cannot resume after their owner
   disconnects. A terminal without a verified local replacement stays open.
   Other clients report which side needs an update.
@@ -8524,9 +8539,16 @@ A pause records its cause: the user, the parent, Quip after a tool call with
 an unknown outcome, a working directory or environment snapshot the agent's
 chat cannot use (see **Skills and captured environments**), or a paused chat
 above. The user's cause outranks the parent's, which outranks Quip's, the
-environment's and the ancestor's. A pause, including
-`agent_interrupt`, stops a child at its next boundary: its model stops, started
-tools finish, and it pauses before its next model request. `agent_interrupt`
+environment's and the ancestor's. New `agent_interrupt` calls default to
+`mode="close"`. This cancels the direct child and its unfinished descendants
+and preserves their transcripts and worktrees. Quip records the mode before
+saving a new call. Older calls saved without a mode still mean pause.
+
+For a temporary pause the parent must request `mode="pause"`. The child
+stops its model, lets started tools finish and pauses before its next model
+request. A paused agent releases its direct and family slots once its turn
+settles. A reply counts only while it runs. Resuming checks both limits again.
+`agent_interrupt`
 takes an optional `reason` of up to 4,096 bytes. It becomes the pause's reason,
 which `quip agents SESSION_ID status AGENT_ID` shows (`/agents` shows only who
 paused the child), and the child reads it when mail wakes it for one answering
@@ -9481,12 +9503,21 @@ a JPEG whose frame header lies beyond the first 64 KiB, or bytes of another
 format than the image's media type. A read that loses its connection is made
 again once the client next reaches the daemon; an image whose read loses it
 three times in a row, with no image read in between, also keeps the line
-without a size. Images in user messages keep the
-`[Image: <type>, <bytes> bytes, blob <hash>]` line.
+without a size. Images in user messages use
+`[Image: <type>, <bytes> bytes, blob <hash>]` until a preview is available.
+They keep this metadata when graphics are disabled or decoding fails.
 
 When [terminal preferences](#terminal-preferences) enable kitty or iTerm2
-graphics and `[ui.terminal] show_images` is on, tool images appear below
-the call, including folded calls. A model can use `read` on a permitted
+graphics and `[ui.terminal] show_images` is on, pictures appear above
+the editor while their attachment labels are present. The available
+space limits previews to at most four recent pictures. All selected
+attachments still go with the message. Remove a label to exclude its
+picture. Quip uses locally captured bytes for a paste preview. For
+an attachment restored from the queue, it can fetch the saved copy
+from the daemon. SSH uploads still start before Enter.
+
+After submission, Quip shows the images below your message. Tool images
+appear below the call, including folded calls. A model can use `read` on a permitted
 image path to show the file during a turn. The chat keeps the image even
 when the current model accepts only text. The preview limit is 16 MiB.
 Use a smaller copy for larger images.

@@ -916,7 +916,7 @@ impl Transcript {
         let previous = self.latest_id();
         let mut entry = preview(node);
         size_images(&mut entry, &self.image_sizes);
-        self.unread_images |= entry.images().any(|source| {
+        self.unread_images |= entry.tool_images().any(|source| {
             !self.image_sizes.contains_key(&source.sha256)
                 && !self.reading_images.contains(&source.sha256)
         });
@@ -949,7 +949,7 @@ impl Transcript {
         }
         let mut reads = Vec::new();
         let mut more = false;
-        for source in self.entries.iter().rev().flat_map(Entry::images) {
+        for source in self.entries.iter().rev().flat_map(Entry::tool_images) {
             if self.image_sizes.contains_key(&source.sha256)
                 || self.reading_images.contains(&source.sha256)
             {
@@ -997,7 +997,7 @@ impl Transcript {
         }
     }
 
-    /// Lay tool-result images out as `display` says. A change draws every row again.
+    /// Lay user and tool images out as `display` says. A change draws every row again.
     pub(crate) fn set_image_display(&mut self, display: ImageDisplay) {
         if self.images.display != display {
             self.images.display = display;
@@ -1037,6 +1037,14 @@ impl Transcript {
         }
         self.forget_entries(&changed);
         self.cached_width = None;
+    }
+
+    /// Called immediately before replacing the history on a fresh attach.
+    /// Keep known sizes so cached pictures still have their original layout.
+    pub(crate) fn retry_stored_image(&mut self, key: &str) {
+        if matches!(self.images.prepared.get(key), Some(None)) {
+            Arc::make_mut(&mut self.images.prepared).remove(key);
+        }
     }
 
     /// Forget what the client made of the images it read in full, as when it reads them again
@@ -2008,6 +2016,13 @@ impl Entry {
         }
     }
 
+    // User attachments retain the original metadata until fully decoded.
+    // Only tool images need a separate header read to build a size label.
+    fn tool_images(&self) -> impl Iterator<Item = &BlobRef> {
+        self.images()
+            .filter(|_| matches!(self.kind, EntryKind::Tool { .. }))
+    }
+
     fn images(&self) -> impl Iterator<Item = &BlobRef> {
         self.sections
             .iter()
@@ -2073,11 +2088,14 @@ impl Entry {
                 rows.blank(style);
                 rows.mark(first);
                 for section in sections {
-                    if !matches!(section.kind, Kind::Saved) {
+                    if !(matches!(section.kind, Kind::Saved)
+                        || rows.images.display.shown() && section.image.is_some())
+                    {
                         rows.markdown(&section.body, width, style, true);
                     }
                 }
                 rows.saved_button(self, first + 1, width);
+                tool::render_images(rows, width, Some(self));
                 rows.blank(style);
             }
             EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
@@ -2807,8 +2825,8 @@ struct Builder {
     reasoning_scan_remaining: usize,
     omitted: bool,
     omitted_text: bool,
-    /// Draw images as the tool-result fallback lines rather than Quip's blob marker.
-    tool_result: bool,
+    /// Only user attachments and tool results have inline image rows.
+    image_role: Option<Role>,
 }
 
 impl Builder {
@@ -2823,7 +2841,7 @@ impl Builder {
             reasoning_scan_remaining: 16 * 1024,
             omitted: false,
             omitted_text: false,
-            tool_result: false,
+            image_role: None,
         }
     }
 
@@ -2909,7 +2927,7 @@ impl Builder {
             .iter()
             .take(MAX_BLOCKS)
             .filter_map(|block| match block {
-                ContentBlock::Image { source } if self.tool_result => Some(source),
+                ContentBlock::Image { source } if self.image_role.is_some() => Some(source),
                 _ => None,
             })
             .collect();
@@ -3047,7 +3065,7 @@ impl Builder {
                         ),
                     );
                 }
-                ContentBlock::Image { .. } if self.tool_result => {}
+                ContentBlock::Image { .. } if self.image_role == Some(Role::Tool) => {}
                 ContentBlock::Image { source } => {
                     let body = format!(
                         "[Image: {}, {} bytes, blob {}]",
@@ -3055,7 +3073,14 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
+                    let index = self.sections.len();
                     self.section("", &body, kind, tone);
+                    if self.image_role == Some(Role::User)
+                        && let Some(section) = self.sections.get_mut(index)
+                    {
+                        section.image = Some(source.clone());
+                        self.bytes += source.sha256.len() + source.media_type.len();
+                    }
                 }
                 ContentBlock::Resource {
                     source,
@@ -3096,6 +3121,10 @@ impl Builder {
                 text_end = self.sections.len();
             }
         }
+        self.omitted |= blocks.len() > MAX_BLOCKS;
+        if self.image_role != Some(Role::Tool) {
+            return;
+        }
         let first_image = self.sections.len();
         for source in images {
             let sections = self.sections.len();
@@ -3112,7 +3141,6 @@ impl Builder {
         }
         let image_lines = self.sections.len() - first_image;
         self.sections[text_end..].rotate_right(image_lines);
-        self.omitted |= blocks.len() > MAX_BLOCKS;
     }
 
     fn finish(mut self, id: NodeId, kind: EntryKind) -> Entry {
@@ -3244,6 +3272,7 @@ fn entry(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
+                builder.image_role = Some(Role::User);
                 if !builder.skill_invocation(&message.content) {
                     builder.content(&message.content, true, Tone::Default, false);
                 }
@@ -3273,7 +3302,7 @@ fn entry(node: &ConversationNode) -> Entry {
                 builder.bytes += id.as_ref().map_or(0, String::len)
                     + last_line.as_ref().map_or(0, String::len)
                     + receipt.as_ref().map_or(0, agent::Receipt::bytes);
-                builder.tool_result = true;
+                builder.image_role = Some(Role::Tool);
                 kind = EntryKind::Tool {
                     id,
                     failed,
@@ -3465,6 +3494,9 @@ fn image_fallback(media_type: &str, dimensions: Option<ImageDimensions>) -> Stri
 
 /// Name the known dimensions in an entry's image lines. Returns whether a line changed.
 fn size_images(entry: &mut Entry, sizes: &HashMap<String, Option<ImageDimensions>>) -> bool {
+    if !matches!(entry.kind, EntryKind::Tool { .. }) {
+        return false;
+    }
     let mut changed = false;
     for section in &mut entry.sections {
         let Some(source) = &section.image else {

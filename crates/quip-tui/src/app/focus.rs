@@ -185,6 +185,7 @@ impl App {
             {
                 self.toggle_focus();
             }
+            _ if self.keymap.matches(AppImagesView, &key) => return false,
             _ => {
                 self.focus = None;
                 return false;

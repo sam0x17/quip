@@ -748,19 +748,9 @@ fn change_request(
 ) -> AgentRequest {
     let reason = match state {
         AgentState::Paused => Some(REQUESTED_PAUSE_REASON.into()),
-        AgentState::Cancelled => Some("requested cancellation".into()),
+        AgentState::Cancelled => Some(REQUESTED_CANCELLATION_REASON.into()),
         _ => None,
     };
-    update_request(operation, id, expected_revision, state, reason)
-}
-
-fn update_request(
-    operation: CommandId,
-    id: AgentId,
-    expected_revision: Revision,
-    state: AgentState,
-    reason: Option<String>,
-) -> AgentRequest {
     AgentRequest {
         id: operation,
         command: AgentCommand::Update {
@@ -1083,27 +1073,25 @@ impl CoordinatedTools for ModelCoordination {
                     result
                 }
                 CoordinatedCall::Interrupt(args) => {
+                    let act = match args.mode {
+                        AgentInterruptMode::Pause => Act::Pause,
+                        AgentInterruptMode::Close => Act::Close,
+                    };
                     let child = coordination
                         .journal
                         .call(move |store| direct_child(store, session, args.agent_id))
                         .await
-                        .map_err(|error| refused(Act::Pause, &error))?;
+                        .map_err(|error| refused(act, &error))?;
                     let policy = coordination.policy(coordination.settings());
-                    // The parent's reason, bounded as any agent reason is,
-                    // stays on the pause record for the child to read.
-                    let reason = args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into());
                     let outcome = coordination
                         .apply_known(
                             actor,
-                            update_request(
-                                operation,
-                                child.id,
-                                child.revision,
-                                AgentState::Paused,
-                                Some(reason),
-                            ),
+                            AgentRequest {
+                                id: operation,
+                                command: args.into_update(child.revision),
+                            },
                             policy,
-                            Act::Pause,
+                            act,
                         )
                         .await?;
                     output(&outcome)?
@@ -1263,6 +1251,7 @@ enum Act {
     Start,
     Wait,
     Pause,
+    Close,
     Read,
     Change,
 }
@@ -1274,6 +1263,7 @@ impl Act {
             Self::Start => "Not started",
             Self::Wait => "Not waiting",
             Self::Pause => "Not paused",
+            Self::Close => "Not closed",
             Self::Read => "Not read",
             Self::Change => "Not changed",
         }

@@ -334,20 +334,14 @@ fn original_command(
             })))
         }
         ("agent_interrupt", AgentCommandResult::Agent(child)) => {
-            let args: AgentInterrupt = arguments(invocation)?;
+            let args: AgentInterruptArgs = arguments(invocation)?;
             if child.id != args.agent_id
                 || child.parent_id != run.session_id
-                || child.state != AgentState::Paused
+                || child.state != args.mode.state()
             {
                 return None;
             }
-            Some(AgentCommand::Update {
-                id: child.id,
-                expected_revision: child.revision.checked_sub(1)?,
-                state: AgentState::Paused,
-                reason: Some(args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into())),
-                result: None,
-            })
+            Some(args.into_update(child.revision.checked_sub(1)?))
         }
         ("agent_send", AgentCommandResult::Mail(mail)) => {
             recover_send(run, invocation, mail, arguments(invocation)?)
@@ -402,14 +396,6 @@ fn recover_send(
 
 fn arguments<T: DeserializeOwned>(invocation: &ToolInvocation) -> Option<T> {
     serde_json::from_value(invocation.arguments.clone()).ok()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AgentInterrupt {
-    agent_id: AgentId,
-    #[serde(default)]
-    reason: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -4,6 +4,7 @@
 mod allocation;
 mod automatic;
 mod compatibility;
+mod refresh;
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+pub(super) use refresh::PROTOCOL_FLAG;
 pub(super) use remote::endpoint;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -75,7 +77,13 @@ pub(super) struct Options {
     port: Option<NonZeroU16>,
     /// Local SSH identity file.
     #[arg(short, long, value_name = "KEY")]
+    #[serde(default, with = "refresh::identity")]
     identity: Option<PathBuf>,
+    // Set only after an SSH selection. A terminal upgrade must reconnect to
+    // the same remote installation, even if the login shell changed.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,6 +108,32 @@ struct Endpoint {
 }
 
 impl Options {
+    /// Use only the validated destination and local login options. The
+    /// terminal appends the current chat ID, even after a picker switch.
+    fn connect_command(&self) -> String {
+        let mut command = String::from("quip connect");
+        if let Some(port) = self.port {
+            command.push_str(&format!(" -p {port}"));
+        }
+        if let Some(identity) = &self.identity {
+            // A path may contain shell syntax. Keep it one literal word
+            // and never print terminal controls or a lossy spelling.
+            let path = identity
+                .to_str()
+                .filter(|s| !s.contains(char::is_control))
+                .unwrap_or("<identity file>");
+            let flag = if path.starts_with('-') {
+                "--identity="
+            } else {
+                "-i "
+            };
+            command.push_str(&format!(" {flag}'{}'", path.replace('\'', r"'\''")));
+        }
+        command.push(' ');
+        command.push_str(&shell_words::quote(&self.host));
+        command
+    }
+
     pub(super) fn resume(&mut self, session: Option<SessionId>) {
         self.target.clear();
         self.dir = None;
@@ -644,98 +678,142 @@ pub(super) async fn run(
     }
     // Bind the local launcher before login or either host's checks.
     let _ = crate::reopen::running(local_paths);
-    if let Some(drafts) = &drafts {
-        options.resume(drafts.session());
-    }
-    let selection = options.selection()?;
-    // A remote upgrade can be more than one generation ahead. Keep
-    // checking locally even if the first replacement cannot attach.
     let _local_updates = crate::update_cli::automatic::watch(local_paths);
-    // Only a handoff's exact ID or picker may retry startup. An ordinary
-    // connect can create a chat even when the response was lost.
-    let mut delay = Duration::from_secs(2);
-    let Connection {
-        root,
-        paths,
-        endpoint,
-        bridge,
-        forward,
-        probed,
-    } = loop {
-        match establish(local_paths, &options, &selection, drafts.is_some()).await {
-            Ok(Attempt::Connected(connection)) => break *connection,
-            Ok(Attempt::Cancelled) => return Ok(()),
-            Ok(Attempt::Replace) => {
-                return crate::reopen::connect(local_paths, options, mode, drafts.as_ref());
+    let mut drafts = drafts;
+    let mut mode = mode;
+    let mut failed = None;
+    loop {
+        if let Some(drafts) = &drafts {
+            options.resume(drafts.session());
+        }
+        let selection = options.selection()?;
+        // Only a handoff's exact ID or picker may retry startup. An ordinary
+        // connect can create a chat even when the response was lost.
+        let mut delay = Duration::from_secs(2);
+        let connection = loop {
+            match establish(local_paths, &options, &selection, drafts.is_some()).await {
+                Ok(Attempt::Connected(connection)) => break *connection,
+                Ok(Attempt::Cancelled) => return Ok(()),
+                Ok(Attempt::Replace) => {
+                    return crate::reopen::connect(local_paths, options, mode, drafts.as_ref());
+                }
+                Err(error) => {
+                    let Some(draft) = drafts.as_ref() else {
+                        return Err(error);
+                    };
+                    eprintln!(
+                        "{}\nDraft retained. Retrying SSH in {}s. Ctrl+C to discard and close.",
+                        crate::terminal_safe(&error.to_string()),
+                        delay.as_secs()
+                    );
+                    if !crate::reopen::retry_after(delay).await? {
+                        return Ok(());
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(15));
+                    // A bound connection negotiates on its own socket before
+                    // another generation can take over.
+                    if options.bound_socket.is_none()
+                        && crate::reopen::replacement(local_paths).is_some()
+                    {
+                        return crate::reopen::replace(
+                            local_paths,
+                            Some(options),
+                            mode.unwrap_or_default(),
+                            false,
+                            draft,
+                        );
+                    }
+                }
             }
-            Err(error) => {
-                let Some(draft) = drafts.as_ref() else {
-                    return Err(error);
-                };
-                eprintln!(
-                    "{}\nDraft retained. Retrying SSH in {}s. Ctrl+C to discard and close.",
-                    crate::terminal_safe(&error.to_string()),
-                    delay.as_secs()
-                );
-                if !crate::reopen::retry_after(delay).await? {
+        };
+        let outcome = connection
+            .open(local_paths, &mut options, mode, drafts, failed.clone())
+            .await?;
+        match outcome {
+            Err(quip_tui::TuiError::Reopen(change)) if !change.required => {
+                options.resume(change.drafts.session());
+                if crate::reopen::refresh(local_paths, options.clone(), &change).is_ok() {
                     return Ok(());
                 }
-                delay = (delay * 2).min(Duration::from_secs(15));
-                // Staggered updates can leave the installed laptop build
-                // behind the remote daemon even after the first exec.
-                if crate::reopen::replacement(local_paths).is_some() {
-                    return crate::reopen::replace(
-                        local_paths,
-                        Some(options),
-                        mode.unwrap_or_default(),
-                        false,
-                        draft,
-                    );
-                }
+                eprintln!(
+                    "Could not switch clients. Reconnecting with this version and your draft…"
+                );
+                failed = Some(change.executable);
+                mode = Some(change.terminal);
+                drafts = Some(change.drafts);
             }
+            outcome => return crate::reopen::finish(local_paths, Some(options), false, outcome),
         }
-    };
-    let remote_updates = automatic::watch(&options, &bridge.control, &endpoint);
-    let (notices, status) = compatibility::watch(
-        local_paths,
-        &options,
-        &bridge.control,
-        &endpoint.socket,
-        probed,
-    );
-    let gpu_control = bridge.control.clone();
-    let (stop, stopped) = oneshot::channel();
-    let (request, requested) = mpsc::channel(1);
-    let tunnel = tokio::spawn(supervise(bridge, forward, stopped, requested));
-    let login = quip_tui::SshLogin {
-        request,
-        keybindings_dir: local_paths.config.clone(),
-    };
-    let mut client = crate::reopen::options(local_paths, drafts);
-    client.update_status = Some(status);
-    client.login = Some(login);
-    client.gpus = Some(allocation::host(
-        options.clone(),
-        gpu_control,
-        endpoint.socket,
-    ));
-    let launch = quip_tui::LaunchMode::Resume {
-        session: endpoint.session,
-        initial_prompt: None,
-    };
-    let outcome = client.open(paths, launch.into(), mode).await;
-    drop(notices);
-    drop(remote_updates);
-    let _ = stop.send(());
-    let stopped = tunnel.await;
-    let closed = root.close();
-    if matches!(&outcome, Err(quip_tui::TuiError::Reopen(_))) {
-        if stopped.is_err() || closed.is_err() {
-            eprintln!("Could not finish cleaning up the old SSH connection. Keeping the draft.");
-        }
-    } else {
-        stopped?;
-        closed?;
     }
-    crate::reopen::finish(local_paths, Some(options), false, outcome)
+}
+
+impl Connection {
+    async fn open(
+        self,
+        local_paths: &RuntimePaths,
+        options: &mut Options,
+        mode: Option<quip_tui::TerminalMode>,
+        drafts: Option<quip_tui::Drafts>,
+        failed: Option<PathBuf>,
+    ) -> Result<std::result::Result<(), quip_tui::TuiError>> {
+        let Connection {
+            root,
+            paths,
+            endpoint,
+            bridge,
+            forward,
+            probed,
+        } = self;
+        let remote_updates = automatic::watch(options, &bridge.control, &endpoint);
+        if probed {
+            options.bound_socket = Some(endpoint.socket.clone());
+        }
+        let (notices, status) = compatibility::watch(local_paths, options, &bridge.control);
+        let gpu_control = bridge.control.clone();
+        let (stop, stopped) = oneshot::channel();
+        let (request, requested) = mpsc::channel(1);
+        let tunnel = tokio::spawn(supervise(bridge, forward, stopped, requested));
+        let login = quip_tui::SshLogin {
+            request,
+            keybindings_dir: local_paths.config.clone(),
+        };
+        let mut client = crate::reopen::options(local_paths, drafts);
+        if probed && client.updated_client.is_some() {
+            client.remote_refresh = Some(compatibility::verifier(
+                local_paths,
+                options,
+                &gpu_control,
+                failed,
+            ));
+        }
+        client.update_status = Some(status);
+        client.login = Some(login);
+        client.connect_command = Some(options.connect_command());
+        client.gpus = Some(allocation::host(
+            options.clone(),
+            gpu_control,
+            endpoint.socket,
+        ));
+        let launch = quip_tui::LaunchMode::Resume {
+            session: endpoint.session,
+            initial_prompt: None,
+        };
+        let outcome = client.open(paths, launch.into(), mode).await;
+        drop(notices);
+        drop(remote_updates);
+        let _ = stop.send(());
+        let stopped = tunnel.await;
+        let closed = root.close();
+        if matches!(&outcome, Err(quip_tui::TuiError::Reopen(_))) {
+            if stopped.is_err() || closed.is_err() {
+                eprintln!(
+                    "Could not finish cleaning up the old SSH connection. Keeping the draft."
+                );
+            }
+        } else {
+            stopped?;
+            closed?;
+        }
+        Ok(outcome)
+    }
 }

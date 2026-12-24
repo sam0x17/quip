@@ -574,6 +574,9 @@ pub const AGENT_REASON_BYTES: usize = 4_096;
 /// The reason a requested pause records when its requester gave none.
 pub const REQUESTED_PAUSE_REASON: &str = "requested pause";
 
+/// The reason a cancellation records when its requester gave none.
+pub const REQUESTED_CANCELLATION_REASON: &str = "requested cancellation";
+
 /// Why an agent was paused, from the strongest to the weakest claim on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1803,6 +1806,52 @@ pub fn validate_agent_model_options(
         return Err("Give a brief reason on one line of 1–500 characters.");
     }
     Ok(())
+}
+
+/// New calls record their mode before execution. Only legacy records omit
+/// it, so the deserialization fallback must remain a resumable pause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInterruptMode {
+    #[default]
+    Pause,
+    Close,
+}
+
+impl AgentInterruptMode {
+    pub fn state(self) -> AgentState {
+        match self {
+            Self::Pause => AgentState::Paused,
+            Self::Close => AgentState::Cancelled,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInterruptArgs {
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub mode: AgentInterruptMode,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl AgentInterruptArgs {
+    /// Dispatch and restart recovery must reconstruct the same command.
+    pub fn into_update(self, expected_revision: Revision) -> AgentCommand {
+        let fallback = match self.mode {
+            AgentInterruptMode::Pause => REQUESTED_PAUSE_REASON,
+            AgentInterruptMode::Close => REQUESTED_CANCELLATION_REASON,
+        };
+        AgentCommand::Update {
+            id: self.agent_id,
+            expected_revision,
+            state: self.mode.state(),
+            reason: Some(self.reason.unwrap_or_else(|| fallback.into())),
+            result: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -461,14 +461,18 @@ impl Worker {
                     });
                 } else if local {
                     if self.private_scope.is_none() {
-                        let command = if self.paths.is_remote() {
-                            "quip connect HOST"
+                        if self.paths.is_remote() {
+                            let command =
+                                crate::reconnect_hint(self.connect_command.as_deref(), session.id);
+                            rows.push(format!(
+                                "/close leaves these jobs running. Reattach with\n{command}"
+                            ));
                         } else {
-                            "quip resume"
-                        };
-                        rows.push(format!(
-                            "/close leaves these jobs running. Reattach with {command}."
-                        ));
+                            rows.push(
+                                "/close leaves these jobs running. Reattach with quip resume."
+                                    .into(),
+                            );
+                        }
                     }
                     rows.push("/stop <job-id> stops one. /stop stops all in this chat.".into());
                 } else {

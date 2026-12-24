@@ -171,7 +171,9 @@ Attach files in print mode with `quip --print "@notes for review.md" @screenshot
 
 Quip accepts PNG, JPEG, GIF and WebP images. You can attach up to 16 files totaling 32 MiB. Quip keeps images that fit and shrinks larger pastes locally to fit both the 16 MiB per-image limit and the space left in the draft. It reserves space for documents first, then shares the rest among the new images. Resizing is limited to 40 megapixels. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
 
-Ask Quip to show a chart or an image it made. Terminals that support kitty or iTerm2 graphics can display the preview while the turn continues. Click it in fullscreen, or press Alt-I in either layout to enlarge the newest image on screen. Use the arrow keys to browse and Esc to return to your draft. The same controls work over `quip connect`.
+In terminals with kitty or iTerm2 graphics, press Ctrl-V to preview a picture above the editor. Quip shows up to four of the latest pictures, depending on space. Every attachment whose label remains in the draft goes with the message. Delete a label to leave that file out.
+
+You can also view pictures in sent messages and ask Quip to show a chart or an image it made. Click a picture in fullscreen, or press Alt-I in either layout to enlarge the newest one on screen. Use the arrow keys to browse and Esc to return to your draft. The same controls work over `quip connect`.
 
 `quip resume` shows chats from all projects immediately. Tab switches to the current folder. Inside a chat, `/resume` starts in the current folder.
 
@@ -225,7 +227,9 @@ Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `
 
 Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
-Finished agents move to **Agent history** and disappear from the working count. `quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
+Finished agents move to **Agent history** and disappear from the working count. Ask the parent to stop an agent or use `/agents kill NAME` to close its assignment and unfinished descendants. Their history stays available. For a temporary stop, ask to pause or use `/agents pause NAME`. Once stopped, paused agents count only while answering a question. Resuming work needs a free slot.
+
+`quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
 
 The activity line names up to three working agents. With four or more it shows a count. It also shows what they're doing, elapsed time, model and effort. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
 
@@ -313,7 +317,9 @@ Older chats offer a one-time review. Press **F9** or click the offer to see the 
 
 Use `quip connect workstation` to pick a remote chat. Replace `workstation` with an SSH config alias or `user@host`. Both computers need compatible Quip versions. The remote daemon must be running. SSH must allow Unix socket forwarding. Follow OpenSSH’s usual prompts for host keys, passwords, passphrases or a security key.
 
-If one machine updates first, a working chat stays connected. The footer shows which machine is building or installing an update. When a new connection needs a newer protocol, Quip checks for updates before opening the chat and shows which machine it is waiting for. Each machine follows its own update settings. Older installations that lack this check may need a manual update.
+When the remote host updates, an automatic Git installation on your computer checks for an update early. Each machine follows its own settings. The footer shows which machine is checking, building or installing. Once a compatible local update is installed, Quip reopens the same saved chat over SSH between turns. It restores your draft and attachments. You may need to sign in again.
+
+If the new client cannot confirm compatibility, the current connection stays open. A new connection checks for protocol differences before opening the chat. Older installations without this check may need a manual update. When you close a remote chat, Quip prints a `quip connect` command with your SSH options and the chat ID. Copy it to return to the same chat, even if you started with `--new` or switched chats.
 
 ```sh
 quip connect workstation --chat 'release checklist'

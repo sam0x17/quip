@@ -21,6 +21,8 @@ const MAX_RECORD_BYTES: usize = 16 * 1024;
 const SOURCE_CHECK_LOCK: &str = "source-update.lock";
 const WAIT_NOTICE: &str = "source-update-waiting.lock";
 const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
+const REMOTE_CHECK_TIME: &str = "source-update-remote-requested.json";
+const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Shared by every terminal using this installation.
 pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -209,14 +211,45 @@ impl UpdateQueue {
     /// Wait only for the unexpired part of another client's check interval.
     /// The caller must still take the lock before checking the source.
     pub fn next_source_check(&self, now: u64) -> Result<Duration> {
-        let Some(last) = self.config.read(SOURCE_CHECK_TIME, 64)? else {
+        let Some(previous) = self.last_check(SOURCE_CHECK_TIME)? else {
             return Ok(Duration::ZERO);
         };
-        let previous: u64 = serde_json::from_slice(&last)
-            .map_err(|_| UpdateQueueError::Invalid("invalid source update timestamp"))?;
         Ok(now.checked_sub(previous).map_or(Duration::ZERO, |age| {
             SOURCE_CHECK_INTERVAL.saturating_sub(Duration::from_millis(age))
         }))
+    }
+
+    fn last_check(&self, name: &str) -> Result<Option<u64>> {
+        self.config
+            .read(name, 64)?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(|_| UpdateQueueError::Invalid("invalid source update timestamp"))
+    }
+
+    /// Let one ordinary automatic check run early after a remote update.
+    /// A local check may have run just before the update, so only other
+    /// remote notices count against this limit. Keep no host or revision.
+    pub fn request_remote_check(&self, now: u64) -> Result<bool> {
+        let _source = self.try_lock(SOURCE_CHECK_LOCK)?;
+        let _queue = self.lock()?;
+        // Concurrent observers can reach this lock out of timestamp order.
+        if self.has_pending()?
+            || self.last_check(REMOTE_CHECK_TIME)?.is_some_and(|last| {
+                Duration::from_millis(now.saturating_sub(last)) < REMOTE_CHECK_INTERVAL
+            })
+        {
+            return Ok(false);
+        }
+        let due = self.source_check_due(now)?;
+        self.config
+            .write(REMOTE_CHECK_TIME, now.to_string().as_bytes(), || Ok(()))?;
+        if !due {
+            // Expire only the cooldown. Whichever updater gets the lock
+            // next records the new check before contacting the source.
+            self.config.remove(SOURCE_CHECK_TIME, || Ok(()))?;
+        }
+        Ok(true)
     }
 
     /// Manual checks bypass the five-minute interval. A clock adjustment
@@ -771,6 +804,51 @@ fn validate_digest(sha256: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn remote_notices_share_one_early_check_without_displacing_an_approval() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        for path in [&paths.state, &paths.config] {
+            DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let first = UpdateQueue::open(&paths).unwrap().unwrap();
+        let second = UpdateQueue::open(&paths).unwrap().unwrap();
+        let now = 500_000;
+        let active = first.begin_source_check(true, now).unwrap().unwrap();
+        assert!(matches!(
+            second.request_remote_check(now),
+            Err(UpdateQueueError::Busy)
+        ));
+        drop(active);
+        assert!(!first.source_check_due(now).unwrap());
+        assert!(first.request_remote_check(now).unwrap());
+        assert!(!second.request_remote_check(now).unwrap());
+        assert!(!second.request_remote_check(now - 1).unwrap());
+        assert!(second.begin_source_check(true, now).unwrap().is_some());
+        assert!(first.begin_source_check(true, now).unwrap().is_none());
+        assert!(second.begin_source_check(false, now + 1).unwrap().is_some());
+        assert!(!first.request_remote_check(now + 29_999).unwrap());
+        assert!(!first.source_check_due(now + 29_999).unwrap());
+        let next = now + 30_000;
+        assert!(second.request_remote_check(next).unwrap());
+        let mut check = first.begin_source_check(true, next).unwrap().unwrap();
+        let bin = first.config.path().join("service/bin");
+        let launcher = root.path().join("quip");
+        let staged = check
+            .stage_automatic(None, &"a".repeat(64), &launcher, |hash| {
+                Ok(bin.join(hash).join("quip"))
+            })
+            .unwrap();
+        drop(check);
+        assert!(!second.request_remote_check(next + 30_000).unwrap());
+        assert!(!first.source_check_due(next + 30_000).unwrap());
+        assert_eq!(
+            first.pending_approval().unwrap(),
+            Some((staged.id, staged.sha256))
+        );
+    }
 
     /// A process that another thread starts while an update is claimed holds
     /// a copy of the queue lock's open file description until the process

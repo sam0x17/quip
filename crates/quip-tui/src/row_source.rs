@@ -48,15 +48,16 @@ pub(crate) struct RowSource {
     /// The links on the row, by display column. Rows get them only while the terminal shows
     /// links.
     pub(crate) links: RowLinks,
-    /// The row is one of the rows a tool result's image covers, or the line that stands for an
+    /// The row is one of the rows an image covers, or the line that stands for an
     /// image whose size is not known yet.
     pub(crate) image: Option<ImageRow>,
 }
 
-/// A row of a tool result's inline image.
+/// A row of an inline image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImageRow {
-    /// The stored image.
+    /// Drafts must still be selected in the current editor before a read.
+    pub(crate) draft: bool,
     pub(crate) source: Arc<BlobRef>,
     /// Which of the image's rows this is, from 0. The first holds the image's fallback line
     /// until the terminal draws the image over it.

@@ -116,16 +116,16 @@ pub(crate) struct UpdateArgs {
     automatic: bool,
 }
 
+fn local_launcher(paths: &RuntimePaths) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or("HOME is unset")?;
+    install_entry(&default_install_entry(Path::new(&home))?, &paths.config)
+}
+
 /// Only a Cargo Git install of the official repository has a source to
 /// check, so a crates.io install never starts the periodic check. An install
 /// this cannot read is checked, as every install was before.
 fn may_follow_main(paths: &RuntimePaths) -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return true;
-    };
-    default_install_entry(&home)
-        .map_err(Into::into)
-        .and_then(|entry| install_entry(&entry, &paths.config))
+    local_launcher(paths)
         .and_then(|entry| Ok(source_update::follows_main(&entry)?))
         .unwrap_or(true)
 }

@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- An open `quip connect` chat reopens on a compatible local update
+  between turns and keeps its draft and attachments. A remote update
+  can trigger an early local check when automatic updates are enabled.
+- Asking a parent to stop a child closes the assignment and its unfinished
+  descendants by default. Ask to pause for a temporary stop. Previously
+  saved interruptions keep their original behavior.
 - Saved chats have a private `MEMORY.md` outside the repository. Agents
   edit a temporary copy with normal file tools. The daemon saves changes
   atomically. Child agents inherit a copy only on request.
@@ -29,9 +35,11 @@ journal format or the library APIs.
 - See who's working without opening the agent list. The activity line
   names one to three agents and counts larger groups. Folded results
   also show names when space allows.
-- Click a tool image in fullscreen or press Alt-I in either layout to
-  enlarge it. Browse images on screen with the arrow keys and return
-  to the chat with Esc. iTerm2 previews now work in fullscreen too.
+- Preview pasted and dropped pictures above the editor and see them again
+  in sent messages, including resumed chats. Click a picture in fullscreen
+  or press Alt-I in either layout to enlarge it. Browse images on screen
+  with the arrow keys and return to the chat with Esc. iTerm2 previews
+  now work in fullscreen too.
 - `read_history` identifies tool results with missing text or omitted
   attachments and reports the visible text length on paged results.
 - `/engine restart` lets you restart the inference engine from a local
@@ -1275,6 +1283,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Paused agents release their slots when their turns settle. Old pauses
+  no longer prevent starting a new agent or a memory review.
+- Separators distinguish the F9 offer, prompt and choices from the chat.
+- Closing a remote chat and checking its background jobs both show the
+  `quip connect` command for the current chat and SSH destination.
 - A timer can reach its reminder behind a full page of messages, even
   after a restart. Quiet copies of messages to agents no longer split a
   short watch across unnecessary replies.

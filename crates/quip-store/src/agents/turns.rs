@@ -165,23 +165,31 @@ impl Store {
         answers_only: bool,
         now: TimestampMs,
     ) -> Result<AgentClaim> {
+        let mut policy = AgentPolicy::new(model.into());
+        policy.engine_available = view.engine_available;
+        policy.provider_wakes = view.provider_wakes;
+        policy.paused_root = view.paused_root;
+        self.try_claim_scheduled_turn_with_policy(session_id, &policy, answers_only, now)
+    }
+
+    /// Check current child limits in the same transaction as the wake.
+    /// An ancestor pause can end while other assignments occupy the slots.
+    pub fn try_claim_scheduled_turn_with_policy(
+        &mut self,
+        session_id: SessionId,
+        policy: &AgentPolicy,
+        answers_only: bool,
+        now: TimestampMs,
+    ) -> Result<AgentClaim> {
         sql_integer(now)?;
         let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !view.admits(&tx, session_id)? {
+        if !policy.mail_view().admits(&tx, session_id)? {
             return Ok(AgentClaim::Idle);
         }
-        let result = claim(
-            &tx,
-            &limits,
-            view.paused_root,
-            answers_only,
-            session_id,
-            model,
-            now,
-        )?;
+        let result = claim(&tx, &limits, policy, answers_only, session_id, now)?;
         if answers_only && matches!(&result, AgentClaim::Started(claim) if claim.answer.is_none()) {
             // Dropping the transaction undoes the claim.
             return Ok(AgentClaim::Idle);
@@ -521,12 +529,13 @@ fn owes_turn(c: &Connection, id: SessionId) -> Result<bool> {
 fn claim(
     c: &Connection,
     limits: &MailLimits,
-    paused_root: PausedRootMail,
+    policy: &AgentPolicy,
     busy: bool,
     id: SessionId,
-    model: &str,
     now: TimestampMs,
 ) -> Result<AgentClaim> {
+    let model = policy.model.as_str();
+    let paused_root = policy.paused_root;
     if !schema_available(c)? {
         return Ok(AgentClaim::Idle);
     }
@@ -550,6 +559,8 @@ fn claim(
         .optional()?
         .map(|raw| parse_run_id(&raw))
         .transpose()?;
+    // A reply can unblock the very agent occupying the last slot. Starting
+    // or recovering a one-turn answer never resumes the assignment itself.
     if let Some(answering) = unsettled_answer {
         // A restart interrupted the answer run: it resumes as it began, with
         // the same record. Any other unsettled answer run waits for the
@@ -599,6 +610,15 @@ fn claim(
     if answers::answers_mail(c, id, agent.as_ref(), live.as_ref(), paused_root)? {
         answer(c, limits, &chat, agent, live, model, false, now)
     } else if !busy {
+        if let Some(child) = &agent
+            && child.paused_by() == Some(PauseCause::Ancestor)
+        {
+            match policy.require_resume_room(c, child) {
+                Ok(()) => {}
+                Err(StoreError::Busy(_)) => return Ok(AgentClaim::Idle),
+                Err(error) => return Err(error),
+            }
+        }
         work(c, limits, &chat, agent, model, now)
     } else if busy_answers(c, id, agent.as_ref(), live.as_ref())? {
         // Mail that would start a work turn starts a one-turn answer run in

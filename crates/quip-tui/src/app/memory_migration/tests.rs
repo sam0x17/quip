@@ -35,6 +35,9 @@ fn memory_migration_is_passive_and_leaving_preserves_the_draft() {
         .iter()
         .position(|s| s.contains("New Quip upgrade migration available · F9 to view"))
         .unwrap();
+    let rule = "─".repeat(96);
+    assert_eq!(screen(&terminal)[row - 1], rule);
+    assert_eq!(screen(&terminal)[row + 1], rule);
     press(&mut app, &tx, KeyCode::Char('1'));
     app.event(
         wheel(MouseEventKind::Down(MouseButton::Left), 4, row as u16),
@@ -46,6 +49,12 @@ fn memory_migration_is_passive_and_leaving_preserves_the_draft() {
     assert!(!app.dialog_open());
     press(&mut app, &tx, KeyCode::F(9));
     redraw(&mut app, &mut terminal);
+    let lines = screen(&terminal);
+    let index = |label: &str| lines.iter().position(|s| s.contains(label)).unwrap();
+    assert_eq!(lines[index("Quip upgrade") - 1], rule);
+    assert!(lines[index("Read this chat") - 1].starts_with("── Agent prompt ─"));
+    assert_eq!(lines[index("→ Later") - 1], rule);
+    assert_eq!(lines.last().unwrap(), &rule);
     let rows = screen(&terminal).join("\n");
     for text in PROMPT.lines().chain(["→ Later", "Run", "Skip"]) {
         assert!(rows.contains(text), "missing {text} in {rows}");

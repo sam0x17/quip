@@ -309,6 +309,25 @@ fn an_environment_pause_never_replaces_another_pause_or_stops_an_executing_turn(
 }
 
 #[test]
+fn environment_repair_waits_for_a_free_child_slot() {
+    let mut f = Fixture::new();
+    f.policy.root_fan_out = Some(NonZeroU16::MIN);
+    let child = f.spawn(f.root);
+    let paused = pause(&mut f, &child, &missing("/gone")).unwrap();
+    let next = f.spawn(f.root);
+    let retry = |f: &mut Fixture| {
+        f.store
+            .resume_agent_after_environment_with_policy(child.id, &f.policy, 8)
+    };
+    assert!(matches!(retry(&mut f), Err(StoreError::Busy(_))));
+    assert_eq!(f.store.get_agent(child.id).unwrap(), paused);
+    f.operation(AgentActor::User, &change(&next, AgentState::Cancelled))
+        .unwrap();
+    assert_eq!(retry(&mut f).unwrap().unwrap().state, AgentState::Pending);
+    assert_eq!(f.room(f.root), 0);
+}
+
+#[test]
 fn an_agent_paused_for_its_environment_resumes_pending_and_reads_why() {
     let mut fixture = Fixture::new();
     let root = fixture.root;

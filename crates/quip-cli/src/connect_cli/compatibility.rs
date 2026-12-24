@@ -1,7 +1,7 @@
 //! Negotiate before sending a directory, name or creation request. A
 //! protocol refusal on the read-only probe is safe to wait out. Nothing
 //! after the selection goes back through this loop.
-use super::{Options, Result, STARTUP_TIMEOUT, Selection, automatic, socket_name};
+use super::{Options, Result, STARTUP_TIMEOUT, Selection, automatic, refresh, socket_name};
 use crate::update_cli::automatic::{self as updates, Status, Watch};
 use quip_runtime::{
     Client, RuntimePaths,
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -43,10 +44,16 @@ struct Report {
     // A daemon can briefly be absent while the service installs a build.
     daemon: Option<NonZeroU32>,
     status: Status,
+    // Keep the original, strict probe record readable by older clients.
+    #[serde(skip)]
+    build: Option<String>,
 }
 
 pub(super) async fn serve(paths: &RuntimePaths, probe: Probe) -> Result<()> {
     let report = inspect(paths, probe).await?;
+    if let Some(build) = &report.build {
+        println!("{}{} {build}", refresh::BUILD, report.id);
+    }
     println!("{RECORD}{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -97,6 +104,7 @@ async fn inspect(paths: &RuntimePaths, probe: Probe) -> Result<Report> {
     };
     Ok(Report {
         id: probe.probe_connect_v1,
+        build: refresh::local_build().map(str::to_owned),
         socket,
         version: NonZeroU32::new(PROTOCOL_VERSION).expect("nonzero Quip protocol"),
         daemon,
@@ -109,16 +117,17 @@ async fn inspect(paths: &RuntimePaths, probe: Probe) -> Result<Report> {
 }
 
 fn parse(bytes: &[u8], id: CommandId) -> Result<Report> {
-    let record = std::str::from_utf8(bytes)?
-        .lines()
-        .next_back()
+    let mut lines = std::str::from_utf8(bytes)?.lines().rev();
+    let record = lines
+        .next()
         .and_then(|line| line.strip_prefix(RECORD))
         .ok_or("Missing remote Quip protocol reply.")?;
-    let report: Report = serde_json::from_str(record)?;
+    let mut report: Report = serde_json::from_str(record)?;
     if report.id != id || (report.daemon.is_none() && report.status != Status::Installing) {
         return Err("Unexpected remote Quip protocol reply.".into());
     }
     socket_name(&report.socket)?;
+    report.build = refresh::build_hint(lines.next(), id);
     Ok(report)
 }
 
@@ -183,8 +192,10 @@ pub(super) async fn negotiate(
     control: &Path,
     has_draft: bool,
 ) -> Result<Decision> {
+    let mut requested = false;
     wait(
         has_draft,
+        options.bound_socket.clone(),
         async |socket| probe(options, control, socket).await,
         async |socket| {
             let check = automatic::Packet {
@@ -195,9 +206,15 @@ pub(super) async fn negotiate(
                 .ok_or_else(|| "Remote Quip did not confirm its update check.".into())
         },
         || {
-            crate::reopen::replacement(local)
-                .is_none()
-                .then(|| updates::status(local))
+            if crate::reopen::replacement(local).is_some() {
+                return None;
+            }
+            let status = updates::status(local);
+            if !requested && status == Status::Automatic {
+                requested = true;
+                updates::remote_changed(local);
+            }
+            Some(status)
         },
     )
     .await
@@ -207,12 +224,13 @@ pub(super) async fn negotiate(
 // None only when there is an installed replacement ready to take over.
 async fn wait(
     has_draft: bool,
+    expected: Option<PathBuf>,
     mut inspect: impl AsyncFnMut(Option<PathBuf>) -> Result<Report>,
     mut check: impl AsyncFnMut(PathBuf) -> Result<Duration>,
     mut waiting_local: impl FnMut() -> Option<Status>,
 ) -> Result<Decision> {
     let started = Instant::now();
-    let mut socket = None;
+    let mut socket = expected;
     let mut next_check = started;
     let mut last = None;
     let mut reported = started;
@@ -348,39 +366,75 @@ fn notice(local: Option<Status>, remote: Option<Status>) -> Option<String> {
     }
 }
 
+/// A voluntary handoff needs fresh evidence on both ends. The terminal
+/// runs this callback off its event loop only when the editor is idle.
+/// A required protocol upgrade still uses the ordinary local verifier.
+pub(super) fn verifier(
+    local: &RuntimePaths,
+    options: &Options,
+    control: &Path,
+    failed: Option<PathBuf>,
+) -> quip_tui::ClientVerifier {
+    let local = local.clone();
+    let mut options = options.clone();
+    options.resume(None);
+    let control = control.to_owned();
+    Arc::new(move || {
+        let socket = options.bound_socket.as_ref()?;
+        let executable = crate::reopen::replacement(&local)?;
+        if failed.as_ref() == Some(&executable) {
+            return None;
+        }
+        let ready = tokio::runtime::Handle::current().block_on(async {
+            refresh::compatible(&executable).await
+                && current(&options, &control, socket)
+                    .await
+                    .is_some_and(|report| report.ready_for_refresh())
+        });
+        // The remote check can take seconds. Do not leave a working
+        // editor if the local installation has moved on in the meantime.
+        (ready && crate::reopen::replacement(&local).as_ref() == Some(&executable))
+            .then_some(executable)
+    })
+}
+
+impl Report {
+    fn ready_for_refresh(&self) -> bool {
+        self.need() == Need::Ready && self.status != Status::Installing
+    }
+}
+
+async fn current(options: &Options, control: &Path, socket: &Path) -> Option<Report> {
+    timeout(
+        Duration::from_secs(10),
+        probe(options, control, Some(socket.to_owned())),
+    )
+    .await
+    .ok()?
+    .ok()
+    .filter(|report| report.socket == socket)
+}
+
 /// A healthy chat never depends on this observer. Read-only checks use
 /// the existing master in batch mode. Drop stale notices on failure.
 pub(super) fn watch(
     local: &RuntimePaths,
     options: &Options,
     control: &Path,
-    socket: &Path,
-    probed: bool,
 ) -> (Watch, watch::Receiver<Option<String>>) {
     let local = local.clone();
     let mut options = options.clone();
     options.resume(None);
     let control = control.to_owned();
-    let socket = socket.to_owned();
     let (tx, rx) = watch::channel(None);
-    let observer = Watch::start(RETRY, move || {
-        let local = local.clone();
-        let options = options.clone();
-        let control = control.clone();
-        let socket = socket.clone();
-        let tx = tx.clone();
-        async move {
-            let report = if probed {
-                timeout(
-                    Duration::from_secs(10),
-                    probe(&options, &control, Some(socket.clone())),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .filter(|report| report.socket == socket)
-            } else {
-                None
+    let observer = Watch::task(async move {
+        let mut delay = RETRY;
+        let mut changes = refresh::Changes::default();
+        loop {
+            sleep(delay).await;
+            let report = match &options.bound_socket {
+                Some(socket) => current(&options, &control, socket).await,
+                None => None,
             };
             let remote = report.as_ref().and_then(|report| {
                 matches!(
@@ -392,18 +446,48 @@ pub(super) fn watch(
                 )
                 .then_some(report.status)
             });
-            let local = tokio::task::spawn_blocking(move || {
-                if report.is_some_and(|report| report.need() == Need::Local) {
-                    Some(updates::status(&local))
+            let needs_local = report.as_ref().is_some_and(|r| r.need() == Need::Local);
+            let changed = report.as_ref().is_some_and(|r| {
+                r.daemon == Some(r.version)
+                    && r.status != Status::Installing
+                    && changes.observe(r.build.as_deref(), needs_local, refresh::local_build())
+            });
+            let here = local.clone();
+            let Ok((phase, checked)) = tokio::task::spawn_blocking(move || {
+                let phase = if needs_local || changed {
+                    Some(updates::status(&here))
                 } else {
-                    updates::activity(&local)
-                }
+                    updates::activity(&here)
+                };
+                let checked =
+                    changed && phase == Some(Status::Automatic) && updates::remote_changed(&here);
+                (phase, checked)
             })
             .await
-            .ok()
-            .flatten();
-            let next = notice(local, remote);
-            let busy = next.is_some();
+            else {
+                break;
+            };
+            if changed
+                && !matches!(
+                    phase,
+                    Some(Status::Building | Status::Queued | Status::Installing)
+                )
+            {
+                changes.attempted(!checked && phase == Some(Status::Automatic));
+            }
+            let next = if checked {
+                Some("Remote Quip updated · checking for a local update…".into())
+            } else {
+                notice(
+                    phase.filter(|s| needs_local || *s != Status::Automatic),
+                    remote,
+                )
+            };
+            delay = if next.is_some() {
+                RETRY
+            } else {
+                Duration::from_secs(30)
+            };
             tx.send_if_modified(|previous| {
                 if *previous == next {
                     return false;
@@ -411,7 +495,6 @@ pub(super) fn watch(
                 *previous = next;
                 true
             });
-            if busy { RETRY } else { Duration::from_secs(30) }
         }
     });
     (observer, rx)
@@ -427,6 +510,7 @@ mod tests {
         let version = NonZeroU32::new(version).unwrap();
         Report {
             id: CommandId::new(),
+            build: None,
             socket: "/remote/daemon.sock".into(),
             version,
             daemon: Some(version),
@@ -571,6 +655,63 @@ mod tests {
     }
 
     #[test]
+    fn build_hints_are_optional_correlated_and_outside_the_strict_probe() {
+        let mut response = report(PROTOCOL_VERSION, Status::Automatic);
+        let id = response.id;
+        let commit = "a".repeat(40);
+        response.build = Some(commit.clone());
+        let record = format!("{RECORD}{}\n", serde_json::to_string(&response).unwrap());
+        assert_eq!(parse(record.as_bytes(), id).unwrap().build, None);
+        let with_hint = |request, value: &str| {
+            let bytes = format!("banner\n{}{request} {value}\n{record}", refresh::BUILD);
+            parse(bytes.as_bytes(), id).unwrap().build
+        };
+        assert_eq!(with_hint(id, &commit), Some(commit.clone()));
+        assert_eq!(with_hint(CommandId::new(), &commit), None);
+        assert_eq!(with_hint(id, "main"), None);
+        assert_eq!(with_hint(id, "/local/quip"), None);
+        assert_eq!(with_hint(id, &"x".repeat(40)), None);
+        assert_eq!(with_hint(id, &format!("{commit} extra")), None);
+    }
+
+    #[test]
+    fn voluntary_refresh_needs_a_compatible_daemon_and_helper() {
+        let mut observed = report(PROTOCOL_VERSION, Status::Disabled);
+        assert!(observed.ready_for_refresh());
+        observed.status = Status::Installing;
+        assert!(!observed.ready_for_refresh());
+        observed.status = Status::Automatic;
+        observed.daemon = None;
+        assert!(!observed.ready_for_refresh());
+        observed.daemon = NonZeroU32::new(PROTOCOL_VERSION + 1);
+        assert!(!observed.ready_for_refresh());
+        observed.version = observed.daemon.unwrap();
+        assert!(!observed.ready_for_refresh());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handoff_never_switches_installations_or_retries_as_a_legacy_selection() {
+        let expected = PathBuf::from("/original/daemon.sock");
+        for legacy in [true, false] {
+            let result = wait(
+                true,
+                Some(expected.clone()),
+                async |socket| {
+                    assert_eq!(socket.as_ref(),Some(&expected));
+                    if legacy {
+                        Err("SSH could not open Quip. quip: unknown field `probe_connect_v1`, expected one of `version`, `dir`, `chat`, `new` at line 1 column 19".into())
+                    } else {
+                        Ok(report(PROTOCOL_VERSION, Status::Automatic))
+                    }
+                },
+                async |_| panic!("no verified destination"),
+                || panic!("no local change"),
+            ).await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
     fn a_new_selection_is_bound_to_the_probed_socket_and_protocol() {
         let paths = RuntimePaths::new("/state", "/config").unwrap();
         let request = Open {
@@ -610,6 +751,7 @@ mod tests {
         let mut checks = 0;
         let result = wait(
             false,
+            None,
             async |socket| {
                 if responses.len() == 6 {
                     assert_eq!(socket, None);
@@ -637,6 +779,7 @@ mod tests {
         let mut statuses = [Some(Status::Building), Some(Status::Installing), None].into_iter();
         let result = wait(
             true,
+            None,
             async |_| Ok(report(PROTOCOL_VERSION + 1, Status::Pinned)),
             async |_| panic!("remote must not change"),
             || statuses.next().unwrap(),
@@ -658,6 +801,7 @@ mod tests {
             let started = Instant::now();
             let error = wait(
                 false,
+                None,
                 async |_| Ok(report(version, status)),
                 async |_| panic!("no update allowed"),
                 || Some(status),
@@ -671,6 +815,7 @@ mod tests {
         let started = Instant::now();
         let result = wait(
             false,
+            None,
             async |_| Ok(report(PROTOCOL_VERSION - 1, Status::Building)),
             async |_| panic!("already building"),
             || panic!("local client already current"),
@@ -686,6 +831,7 @@ mod tests {
             let mut attempts = 0;
             let result = wait(
                 false,
+                None,
                 async |_| {
                     attempts += 1;
                     assert_eq!(attempts, 1);

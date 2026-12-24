@@ -348,7 +348,7 @@ async fn paused_child_answers_in_one_turn_and_stays_paused() {
         &tool(
             "interrupt",
             "agent_interrupt",
-            json!({"agent_id": child.id}),
+            json!({"agent_id": child.id, "mode": "pause"}),
         ),
     )
     .await;
@@ -2239,7 +2239,7 @@ async fn parent_interrupted_child_prose(update: bool) {
     let root_run = start_turn(&mut client, &root).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
-    let interrupt = json!({"agent_id": child.id});
+    let interrupt = json!({"agent_id": child.id, "mode": "pause"});
     reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
     let (mut call, _) = request(&listener).await;
     let paused = child_at(&mut client, child.id, AgentState::Paused).await;
@@ -2263,6 +2263,61 @@ async fn parent_interrupted_child_prose(update: bool) {
     daemon.stop().await;
 }
 
+/// An explicit close stops an in-flight request. No new mail or follow-up
+/// can reactivate the assignment.
+#[tokio::test]
+async fn parent_interrupt_close_stops_active_child_and_prevents_reopening() {
+    close_active_child(true).await;
+}
+
+#[tokio::test]
+async fn parent_stop_without_a_mode_closes_the_assignment_permanently() {
+    close_active_child(false).await;
+}
+
+async fn close_active_child(explicit: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (child_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    let active = active_run(&mut client, child.id).await;
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let mut close = json!({"agent_id":child.id, "reason":"No longer needed."});
+    if explicit {
+        close["mode"] = json!("close");
+    }
+    reply(&mut call, &tool("close", "agent_interrupt", close)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let closed = child_at(&mut client, child.id, AgentState::Cancelled).await;
+    assert_eq!(closed.reason.as_deref(), Some("No longer needed."));
+    assert_eq!(closed.pause_cause, None);
+    assert!(matches!(
+        finished_run(&mut client, active.id).await.state,
+        RunState::Cancelled | RunState::Paused
+    ));
+    drop(child_call);
+    let follow = json!({"agent_id":child.id, "objective":"Try again."});
+    reply(&mut call, &tool("follow", "agent_follow_up", follow)).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(text(&body).contains("was cancelled. Use agent_spawn for new work."));
+    acknowledge(&mut client, call, &root_run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert_eq!(
+        agent(&mut client, child.id).await.state,
+        AgentState::Cancelled
+    );
+    daemon.stop().await;
+}
+
 /// The reason a parent gives agent_interrupt stays on the child's pause
 /// record, and the child reads it when it next answers mail. A reason
 /// longer than an agent reason may be is refused, and nothing is paused.
@@ -2281,7 +2336,7 @@ async fn parent_interrupt_reason_reaches_the_paused_child() {
     let root_run = start_turn(&mut client, &root).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
-    let long = json!({"agent_id": child.id, "reason": "x".repeat(AGENT_REASON_BYTES + 1)});
+    let long = json!({"agent_id": child.id, "mode": "pause", "reason": "x".repeat(AGENT_REASON_BYTES + 1)});
     reply(&mut call, &tool("long", "agent_interrupt", long)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
@@ -2296,7 +2351,7 @@ async fn parent_interrupt_reason_reaches_the_paused_child() {
         agent(&mut client, child.id).await.state,
         AgentState::Running
     );
-    let interrupt = json!({"agent_id": child.id, "reason": WHY});
+    let interrupt = json!({"agent_id": child.id, "mode": "pause", "reason": WHY});
     reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
     let (mut call, _) = request(&listener).await;
     let paused = child_at(&mut client, child.id, AgentState::Paused).await;
@@ -2447,7 +2502,7 @@ async fn paused_child_is_reminded_in_an_answer_run() {
     let root_run = start_turn(&mut client, &root).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
-    let interrupt = json!({"agent_id": child.id});
+    let interrupt = json!({"agent_id": child.id, "mode": "pause"});
     reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
     let (mut call, _) = request(&listener).await;
     child_at(&mut client, child.id, AgentState::Paused).await;
