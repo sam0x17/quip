@@ -75,26 +75,6 @@ pub fn memory_wait_label(error: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod memory_tests {
-    use super::*;
-
-    #[test]
-    fn a_memory_wait_names_the_figures_omlx_gives() {
-        assert_eq!(
-            memory_wait_label(
-                "Model 'qwen4-abliterated-instance-1' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM (macOS and other apps leave oMLX 35.72GB of the 125.44GB static cap), or use a smaller model."
-            ),
-            "Waiting for memory: the model needs 60.68GB, and 35.73GB is available"
-        );
-        assert_eq!(
-            memory_wait_label("Model 'qwen' ran out of GPU memory while loading"),
-            "Waiting for memory"
-        );
-        assert_eq!(memory_wait_label(""), "Waiting for memory");
-    }
-}
-
 /// Automatic retry state for the run's pending model request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRetry {
@@ -232,4 +212,24 @@ pub fn bound_retry_error(message: &str) -> String {
         end -= 1;
     }
     message[..end].to_owned()
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn a_memory_wait_names_the_figures_omlx_gives() {
+        assert_eq!(
+            memory_wait_label(
+                "Model 'qwen4-abliterated-instance-1' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM (macOS and other apps leave oMLX 35.72GB of the 125.44GB static cap), or use a smaller model."
+            ),
+            "Waiting for memory: the model needs 60.68GB, and 35.73GB is available"
+        );
+        assert_eq!(
+            memory_wait_label("Model 'qwen' ran out of GPU memory while loading"),
+            "Waiting for memory"
+        );
+        assert_eq!(memory_wait_label(""), "Waiting for memory");
+    }
 }

@@ -175,7 +175,7 @@ async fn idle_handoff_preserves_age_and_cancellation_without_importing_a_reserva
         newcomer.wait_status(),
         quip_types::TurnWait::Queued { ahead: 2 }
     );
-    let mut last = Box::pin(next.wait_ranked(&newcomer));
+    let mut last = std::pin::pin!(next.wait_ranked(&newcomer));
     assert!(last.as_mut().poll(&mut cx).is_pending());
     let (_, grant) = next.wait_ranked(&first).await.unwrap();
     assert_eq!(grant.order.ticket, 0);

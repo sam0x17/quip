@@ -2416,10 +2416,12 @@ impl Supervisor {
                 .call(move |store| store.chat_model_preferences(session))
                 .await
                 .map_err(store_error)?;
-            let protected = run.turn_models.as_ref().map_or_else(
-                || preferences.model.as_deref(),
-                |models| models.protected(&preferences),
-            );
+            let protected = run
+                .turn_models
+                .as_ref()
+                .map_or(preferences.model.as_deref(), |models| {
+                    models.protected(&preferences)
+                });
             if protected == Some(id) {
                 return Err(busy());
             }

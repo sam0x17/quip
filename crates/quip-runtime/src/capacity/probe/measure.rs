@@ -846,8 +846,8 @@ pub(crate) fn rate(rate: Option<f64>) -> Option<u32> {
 
 /// Prefill tokens per second of `answer`, timed to its first token.
 pub(crate) fn prefill_rate(answer: &Answer) -> Option<f64> {
-    let first = answer.first_token?.as_secs_f64();
-    (first > 0.0).then(|| answer.counted_tokens as f64 / first)
+    let first = answer.first_token.filter(|time| !time.is_zero())?;
+    Some(answer.counted_tokens as f64 / first.as_secs_f64())
 }
 
 #[cfg(test)]

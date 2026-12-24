@@ -671,7 +671,10 @@ pub fn busy_cores(before: &ProcStatCpus, after: &ProcStatCpus, scope: &CpuScope)
             (busy, total, cpus)
         }
     };
-    (total > 0 && cpus > 0).then(|| busy as f64 / total as f64 * cpus as f64)
+    if total == 0 || cpus == 0 {
+        return None;
+    }
+    Some(busy as f64 / total as f64 * cpus as f64)
 }
 
 fn read_proc_stat() -> Option<ProcStatCpus> {
@@ -940,6 +943,8 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         assert_eq!(scope, CpuScope::Cpus(vec![2, 3]));
         assert_eq!(scope.to_string(), "CPUs 2-3");
         assert_eq!(busy_cores(&before, &after, &scope), Some(0.3));
+        assert_eq!(busy_cores(&before, &before, &scope), None);
+        assert_eq!(busy_cores(&before, &after, &CpuScope::Cpus(vec![])), None);
         assert_eq!(busy_cores(&before, &after, &CpuScope::Host), Some(2.3));
 
         // Over the same 100 ticks, one second at 100 Hz, the measured

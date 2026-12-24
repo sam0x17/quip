@@ -193,7 +193,7 @@ async fn lowering_the_live_limit_to_one_still_waits_for_the_writer() {
     first.dispatched();
     first.finish(ROOT_WINDOW);
     assert_eq!(ledger.activity().storing, 1);
-    let mut next = Box::pin(ledger.acquire(request));
+    let mut next = std::pin::pin!(ledger.acquire(request));
     assert!(
         next.as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -209,7 +209,7 @@ async fn lowering_the_live_limit_to_one_still_drains_a_cancelled_request() {
     first.dispatched();
     drop(first);
     assert_eq!(ledger.activity().draining, 1);
-    let mut next = Box::pin(ledger.acquire(request));
+    let mut next = std::pin::pin!(ledger.acquire(request));
     assert!(
         next.as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -305,7 +305,7 @@ async fn an_explicit_mac_split_prices_the_requested_number_of_child_rows() {
         let root = SessionId::new();
         let mut rows = Vec::new();
         for _ in 0..count {
-            let mut next = Box::pin(ledger.acquire(Request {
+            let mut next = std::pin::pin!(ledger.acquire(Request {
                 root,
                 session: SessionId::new(),
                 copy: 0,

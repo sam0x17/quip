@@ -42,7 +42,7 @@ async fn an_unload_wakes_a_pending_poll_and_rejects_a_stale_writer_claim() {
     let mut first = ledger.acquire(request).await.unwrap();
     first.dispatched();
     let old = first.abandon();
-    let mut released = Box::pin(ledger.drain_removed(old));
+    let mut released = std::pin::pin!(ledger.drain_removed(old));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(released.as_mut().poll(&mut cx).is_pending());
     ledger.expire_orphans();

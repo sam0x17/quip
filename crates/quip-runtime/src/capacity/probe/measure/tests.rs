@@ -89,6 +89,16 @@ fn answer(prompt: u64, recalled: bool, prefill: f64, decode: f64) -> Answer {
     }
 }
 
+#[test]
+fn prefill_rate_requires_a_positive_first_token_duration() {
+    let mut sample = answer(100, true, 200.0, 20.0);
+    assert_eq!(prefill_rate(&sample), Some(200.0));
+    sample.first_token = Some(Duration::ZERO);
+    assert_eq!(prefill_rate(&sample), None);
+    sample.first_token = None;
+    assert_eq!(prefill_rate(&sample), None);
+}
+
 fn identity(pid: u32) -> ProbeEngine {
     ProbeEngine {
         pid,
