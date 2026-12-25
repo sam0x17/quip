@@ -41,6 +41,7 @@ pub enum TextDeltas {
 #[derive(Clone, Copy, Debug)]
 pub enum RowCase {
     Reply(u64, TextDeltas),
+    Guard(Option<u64>),
     WrongProcess,
     ReplacedAlias,
     ExtraAlias,

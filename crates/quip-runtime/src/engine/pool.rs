@@ -742,6 +742,7 @@ impl Ledger {
 
     /// Snapshot a fixed-row pool without scheduling work on a model
     /// refresh. The drain task advances expired rows itself.
+    #[cfg(test)]
     pub(crate) fn pool_status(&self) -> quip_types::PoolStatus {
         self.admission_status().1
     }

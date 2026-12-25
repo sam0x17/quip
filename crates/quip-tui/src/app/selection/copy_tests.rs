@@ -143,14 +143,11 @@ fn lists_keep_their_markers_and_join_their_wrapped_items() {
 }
 
 #[test]
-fn code_blocks_keep_their_indentation_without_fences() {
+fn code_blocks_keep_their_original_fences_and_indentation() {
     let source = "Run this:\n\n```rust\nfn main() {\n    let  x = 1;\n}\n```\n\nDone.";
     let drawn = Drawn::new(&[text(Role::Assistant, source)], 40);
     assert!(drawn.screen().iter().any(|row| row.contains("```rust")));
-    assert_eq!(
-        drawn.copy_all(),
-        "Run this:\n\nfn main() {\n    let  x = 1;\n}\n\nDone."
-    );
+    assert_eq!(drawn.copy_all(), source);
     // A selection inside the code copies only the code.
     let copied = drawn.copy(drawn.find("    let"), drawn.find_end("1;"));
     assert_eq!(copied, "    let  x = 1;");
@@ -304,10 +301,10 @@ fn code_lines_wider_than_their_row_copy_every_character_at_any_width() {
         for line in lines {
             let source = format!("```\n{line}\n```");
             let drawn = Drawn::new(&[text(Role::Assistant, &source)], width);
-            // A tab is drawn, and copied, as four spaces.
+            // Tab expansion is only for the display.
             assert_eq!(
                 drawn.copy_all(),
-                line.replace('\t', "    "),
+                source,
                 "{width} columns: {:#?}",
                 drawn.screen()
             );
@@ -316,14 +313,14 @@ fn code_lines_wider_than_their_row_copy_every_character_at_any_width() {
 }
 
 #[test]
-fn tables_copy_their_cells_a_tab_apart_without_borders_or_padding() {
+fn tables_copy_their_markdown_without_terminal_borders_or_padding() {
     let source = "| name | value |\n| --- | --- |\n| alpha | one two three four |\n| beta | 2 |";
     for width in [60, 24] {
         let drawn = Drawn::new(&[text(Role::Assistant, source)], width);
         assert!(drawn.screen().iter().any(|row| row.contains('│')));
         assert_eq!(
             drawn.copy_all(),
-            "name\tvalue\nalpha\tone two three four\nbeta\t2",
+            source,
             "{width} columns: {:#?}",
             drawn.screen()
         );
@@ -341,19 +338,19 @@ fn quotes_and_nested_lists_copy_as_their_source_spells_them() {
     let source = "Intro\n\n> a\n>\n> b\n>\n> > nested\n\n- top\n  - inner\n    - deepest";
     let drawn = Drawn::new(&[text(Role::Assistant, source)], 40);
     assert_eq!(drawn.copy_all(), source);
-    // Inside one quote, its own marker is left out; a single line copies its text alone.
+    // Selecting whole quoted lines retains their original markers.
     assert_eq!(
         drawn.copy(drawn.find("a"), drawn.find_end("nested")),
-        "a\n\nb\n\n> nested"
+        "> a\n>\n> b\n>\n> > nested"
     );
     assert_eq!(
         drawn.copy(drawn.find("nested"), drawn.find_end("nested")),
-        "nested"
+        "> > nested"
     );
-    // The shallowest selected item sets the indent.
+    // Selecting whole nested items retains their indentation.
     assert_eq!(
         drawn.copy(drawn.find("- inner"), drawn.find_end("deepest")),
-        "- inner\n  - deepest"
+        "  - inner\n    - deepest"
     );
 }
 
@@ -498,4 +495,172 @@ fn a_running_shell_card_copies_its_command_and_output_alone() {
         drawn.copy_all(),
         "$ make check\nfirst output\n  second output"
     );
+}
+
+#[test]
+fn raw_markdown_matches_sent_text_across_wrapping_tables_and_code() {
+    let source = "# Result\n\n\nA **bold** _word_ and [site](https://example.org).  \nNext line.\n\n| Key | Value |\n| :-- | --: |\n| a\\|b | `a+b` and **long enough to wrap** |\n\n~~~~rust\n\tfn f() {  }  \n~~~~";
+    for role in [Role::User, Role::Assistant] {
+        for width in [20, 40, 90] {
+            for links in [true, false] {
+                let drawn = Drawn::with(&[text(role, source)], width, |t| {
+                    t.set_links(links, None, None)
+                });
+                assert_eq!(
+                    drawn.copy_all(),
+                    source,
+                    "{role:?} at {width}, links={links}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_markdown_partial_selections_keep_complete_spans_and_graphemes() {
+    let source = "Before **bold** and [東京 site](https://example.org) after.";
+    let drawn = Drawn::with(&[text(Role::User, source)], 50, |t| {
+        t.set_links(true, None, None)
+    });
+    assert_eq!(
+        drawn.copy(drawn.find("bold"), drawn.find_end("site")),
+        "**bold** and [東京 site](https://example.org)"
+    );
+    assert_eq!(drawn.copy(drawn.find("old"), drawn.find_end("old")), "old");
+    let city = drawn.find("東京");
+    assert_eq!(
+        drawn.copy(DocPoint::at(city.row, city.col + 1), drawn.find("京")),
+        "東京"
+    );
+}
+
+#[test]
+fn raw_markdown_omits_hidden_comments_controls_and_unrendered_tail() {
+    let source = "First **visible**\n\n<!-- not for the clipboard -->\n\n\x1b]0;hidden\x07Last text\n\n[unused]: https://hidden.example";
+    let drawn = Drawn::new(&[text(Role::Assistant, source)], 80);
+    let copied = drawn.copy_all();
+    assert!(
+        copied.contains("First **visible**") && copied.contains("Last text"),
+        "{copied:?}"
+    );
+    assert!(
+        !copied.contains("hidden") && !copied.contains("clipboard"),
+        "{copied:?}"
+    );
+    assert!(!copied.contains('\x1b'));
+}
+
+#[test]
+fn raw_markdown_selection_is_dropped_when_the_link_destination_changes() {
+    let make = |url| {
+        Drawn::with(
+            &[text(Role::Assistant, &format!("[label]({url})"))],
+            40,
+            |t| t.set_links(true, None, None),
+        )
+    };
+    let before = make("https://one.example");
+    let after = make("https://two.example");
+    let mut selection = Selection::default();
+    let from = before.find("label");
+    let to = before.find_end("label");
+    selection.press(from, &before.rows(), Instant::now());
+    selection.drag(to, &before.rows());
+    selection.release(to, &before.rows());
+    selection.hold(&before.rows());
+    selection.follow(&after.rows());
+    assert!(selection.bounds().is_none());
+}
+
+#[test]
+fn raw_markdown_partial_cells_and_normalized_links_stay_inside_the_selection() {
+    let table = "| name | value |\n| -- | -- |\n| **alpha** | one two three four |";
+    let drawn = Drawn::new(&[text(Role::Assistant, table)], 60);
+    assert_eq!(
+        drawn.copy(drawn.find("alpha"), drawn.find_end("alpha")),
+        "**alpha**"
+    );
+    assert_eq!(
+        drawn.copy(drawn.find("lpha"), drawn.find_end("lpha")),
+        "lpha"
+    );
+    let link = "Read [docs](https://example.org) next.";
+    let drawn = Drawn::with(&[text(Role::User, link)], 50, |t| {
+        t.set_links(false, None, None)
+    });
+    assert_eq!(drawn.copy_all(), link);
+    assert_eq!(
+        drawn.copy(drawn.find("example"), drawn.find_end("next")),
+        "example.org) next"
+    );
+    assert_eq!(
+        drawn.copy(drawn.find("docs"), drawn.find_end("docs")),
+        "docs"
+    );
+    let link = "one www.example.org afterwords";
+    let drawn = Drawn::with(&[text(Role::User, link)], 25, |t| {
+        t.set_links(false, None, None)
+    });
+    assert_eq!(drawn.copy_all(), link);
+    assert_eq!(
+        drawn.copy(drawn.find("one"), drawn.find_end("example")),
+        "one www.example"
+    );
+}
+
+#[test]
+fn raw_markdown_preserves_real_fences_and_omits_unfinished_synthetic_closers() {
+    for (source, expected) in [
+        ("~~~sh\n~~~", "~~~sh\n~~~"),
+        ("```rust\n  let x = 42;", "```rust\n  let x = 42;"),
+        ("```\nhello\n``", "```\nhello"),
+        ("\n\n**title**  \n\n", "\n\n**title**  \n\n"),
+    ] {
+        let drawn = Drawn::new(&[text(Role::Assistant, source)], 64);
+        assert_eq!(drawn.copy_all(), expected);
+    }
+}
+
+#[test]
+fn markdown_preserves_image_targets_tasks_and_nested_emphasis() {
+    let source = "## **Heading**\n\n- [x] Done\n- [ ] **Read _more_**\n\n![report](charts/today.png \"Chart\")";
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, source)], 50);
+        assert_eq!(drawn.copy_all(), source);
+    }
+}
+
+#[test]
+fn raw_markdown_keeps_wrapped_fences_and_html_around_hidden_comments() {
+    for width in [10, 12, 24, 75] {
+        for role in [Role::User, Role::Assistant] {
+            let fence = "~~~~typescript\nx\n~~~~";
+            assert_eq!(Drawn::new(&[text(role, fence)], width).copy_all(), fence);
+            let html = "<div>before<!-- hidden -->after</div>\n\n**done**";
+            assert_eq!(
+                Drawn::new(&[text(role, html)], width).copy_all(),
+                "<div>beforeafter</div>\n\n**done**"
+            );
+        }
+    }
+}
+
+#[test]
+fn raw_markdown_normalized_destinations_require_a_selected_suffix() {
+    for destination in [
+        "<https://example.org>",
+        "  https://example.org  ",
+        r"https://example.org/\(test\)",
+        "https://example.org/a&amp;b",
+    ] {
+        let source = format!("Read [docs]({destination}) next.");
+        let drawn = Drawn::with(&[text(Role::User, &source)], 72, |t| {
+            t.set_links(false, None, None)
+        });
+        assert_eq!(drawn.copy_all(), source);
+        assert_eq!(
+            drawn.copy(drawn.find("docs"), drawn.find_end("docs")),
+            "docs"
+        );
+    }
 }

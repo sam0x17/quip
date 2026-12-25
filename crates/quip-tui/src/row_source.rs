@@ -10,6 +10,7 @@
 use crate::{
     images::Fit,
     links::{LinkSpan, RowLinks},
+    markdown::copy::{Document, Piece},
 };
 use quip_types::BlobRef;
 use std::sync::Arc;
@@ -45,6 +46,9 @@ pub(crate) struct RowSource {
     /// row. A copy joins a cell's rows and puts a tab between cells, without the borders and
     /// the padding.
     pub(crate) cells: Option<Arc<[TableCell]>>,
+    /// Markdown source for this message and the spans visible in this row.
+    pub(crate) markdown: Option<Arc<Document>>,
+    pub(crate) pieces: Option<Arc<[Piece]>>,
     /// The links on the row, by display column. Rows get them only while the terminal shows
     /// links.
     pub(crate) links: RowLinks,
@@ -88,6 +92,8 @@ impl RowSource {
         quote: 0,
         nest: None,
         cells: None,
+        markdown: None,
+        pieces: None,
         links: None,
         image: None,
     };
@@ -103,6 +109,8 @@ impl RowSource {
             quote: 0,
             nest: None,
             cells: None,
+            markdown: None,
+            pieces: None,
             links: None,
             image: None,
         }
@@ -122,6 +130,9 @@ impl RowSource {
                 })
                 .collect()
         });
+        let pieces = self
+            .pieces
+            .map(|parts| parts.iter().map(|part| part.shifted(by)).collect());
         let links = shifted_links(self.links.as_deref(), by);
         Self {
             start: self.start.saturating_add(by),
@@ -130,6 +141,7 @@ impl RowSource {
                 self.hole.1.saturating_add(by),
             ),
             cells,
+            pieces,
             links,
             ..self
         }

@@ -40,6 +40,7 @@ pub(crate) mod trust;
 mod window;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+pub(crate) use engine::RestartFailure;
 #[cfg(test)]
 pub(crate) use environment::compare;
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
@@ -682,7 +683,7 @@ pub(crate) enum Update {
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
     GpuWait(Option<String>),
-    EngineRestarted(Result<(), String>),
+    EngineRestarted(Result<(), RestartFailure>),
     /// A shared pool changed since the last capacity or model read.
     Pool(Option<PoolStatus>),
     /// The daemon's capacity and probe run, or why it refused the request,

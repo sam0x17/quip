@@ -207,6 +207,8 @@ The **Working** line shows elapsed time and the number of background terminals. 
 
 Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 
+Sent messages and replies render Markdown. Add a language such as `rust`, `python` or `json` after the opening code fence for syntax highlighting. Drag across a whole table or code block in fullscreen to copy the Markdown source, including the table pipes or fences. Your terminal's own selection copies what it sees on screen.
+
 Select draft text with **Shift** and **Left**, **Right**, **Home** or **End**, or drag in fullscreen. The footer shows the Cut shortcut during a drag when there’s room. Cut with **Ctrl+X** or, if your terminal forwards it, **Cmd+X**. Undo with **Ctrl+Minus** (**Alt+Z** on WSL).
 
 Quip removes the selection only after the desktop clipboard accepts it. A terminal clipboard alone (OSC 52) can’t confirm a cut. If you press **Enter** while waiting, press it again after the cut succeeds. If the text stays selected, retry the cut or move the cursor to keep the text before sending.
@@ -307,7 +309,9 @@ Run `quip status` in a terminal to watch GPU usage, chats and model downloads. S
 
 If a managed model is stuck, check `quip engine status` on the machine running the chat. Type `/engine restart` in chat to open a confirmation. **Cancel** is selected by default. **Restart engine** interrupts active and queued inference for **every chat using that engine**. With `quip connect`, this affects the remote machine.
 
-If the result is unclear, check `quip engine status` again before retrying. If Quip cannot confirm that a worker exited, check the GPU driver. Once the engine is running, use `/run-resume` in each interrupted chat. Leave saved messages in the queue to avoid sending them twice.
+If the result is unclear, check `quip engine status` again before retrying. If Quip cannot confirm that a worker exited, check the GPU driver. If the driver is stuck, save work and reboot the GPU host. On Linux, Quip tries to restore the engine once after that reboot. An explicit `quip engine stop` stays in effect.
+
+If `quip engine status` still shows the engine stopped after the driver recovers, run `quip engine start` on the host. Reopen `/context` to see any larger windows the running engine supports. Once the engine is running, use `/run-resume` in each interrupted chat. Leave saved messages in the queue to avoid sending them twice.
 
 The Q beside the editor turns while the chat or one of its agents is active. The footer shows when a managed model is loading. When the model is idle and there’s room, the footer counts down to the next unload check. A request from another chat can reset the countdown. On macOS, **Idle timeout reached** means the engine's timer has elapsed and Quip has no confirmation that the weights have left memory. Change the idle period under **Unload after idle** in `/settings`.
 

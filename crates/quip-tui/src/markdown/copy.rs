@@ -1,0 +1,398 @@
+//! Source coordinates for fullscreen Markdown selections. Offsets refer to the
+//! same bounded, terminal-safe preview the parser saw. Cached blocks hold only
+//! offsets so that a streaming append cannot retain earlier message versions.
+
+use super::*;
+use std::ops::Range;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SpanMap {
+    shown: Range<usize>,
+    source: Range<usize>,
+}
+
+/// An interval of a Markdown row, after wrapping and before decoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub(crate) columns: Range<u16>,
+    pub(crate) source: Range<usize>,
+}
+
+impl Piece {
+    pub(crate) fn shifted(&self, by: u16) -> Self {
+        Self {
+            columns: self.columns.start.saturating_add(by)..self.columns.end.saturating_add(by),
+            source: self.source.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Spelling {
+    pub(super) bytes: usize,
+    pub(super) spans: Vec<SpanMap>,
+}
+
+impl Cells {
+    /// Record the literal part of an inline token. A link's generated
+    /// parenthesized destination is separate from its visible label.
+    pub(super) fn spell(&mut self, start: usize, source: Range<usize>) {
+        self.map_part(start..self.spelling.bytes, source);
+    }
+
+    pub(super) fn map_part(&mut self, shown: Range<usize>, source: Range<usize>) {
+        if !shown.is_empty() && !source.is_empty() {
+            self.spelling.spans.push(SpanMap { shown, source });
+        }
+    }
+
+    /// The displayed three backticks can stand for a longer run of
+    /// markers. Even a wrap through the marker must retain the whole run.
+    pub(super) fn spell_fence(&mut self, source: Range<usize>) {
+        if source.len() >= 3 {
+            self.map_part(0..2, source.start..source.start + 2);
+            self.map_part(2..3, source.start + 2..source.end);
+        }
+    }
+
+    /// Map visible punctuation back to an optional escape in the source.
+    /// Do not leave a partial mapping if a different normalization occurred.
+    pub(super) fn spell_escaped(
+        &mut self,
+        start: usize,
+        shown: &str,
+        origin: usize,
+        raw: &str,
+    ) -> Option<usize> {
+        let checkpoint = self.spelling.spans.len();
+        let mut literal = 0;
+        let mut input = 0;
+        for (offset, ch) in shown.char_indices() {
+            if ch.is_ascii_punctuation()
+                && raw[input..].starts_with('\\')
+                && raw[input + 1..].starts_with(ch)
+            {
+                let run = offset - literal;
+                self.map_part(
+                    start + literal..start + offset,
+                    origin + input - run..origin + input,
+                );
+                self.map_part(
+                    start + offset..start + offset + 1,
+                    origin + input..origin + input + 2,
+                );
+                input += 2;
+                literal = offset + 1;
+            } else if raw[input..].starts_with(ch) {
+                input += ch.len_utf8();
+            } else {
+                self.spelling.spans.truncate(checkpoint);
+                return None;
+            }
+        }
+        self.map_part(
+            start + literal..start + shown.len(),
+            origin + input - (shown.len() - literal)..origin + input,
+        );
+        Some(input)
+    }
+
+    /// The wrapper splits words at graphemes and drops spaces between rows.
+    /// Convert byte ranges to terminal columns while the lines still have no
+    /// list markers, quote borders, table padding or outer message margins.
+    pub(super) fn attach(&self, rows: &mut Rows) {
+        if self.spelling.spans.is_empty() {
+            return;
+        }
+        let mut base = 0;
+        let mut breaks = self.spans.iter().flat_map(|span| {
+            let start = base;
+            base += span.content.len();
+            span.content
+                .match_indices('\n')
+                .map(move |(at, _)| start + at + 1)
+        });
+        let mut offset = 0;
+        let mut next = self.spelling.spans.as_slice();
+        for (line, row) in rows.iter_mut() {
+            if next.is_empty() {
+                break;
+            }
+            offset += usize::from(row.lead);
+            let text = line.to_string();
+            let end = offset + text.len();
+            let mut pieces = Vec::new();
+            let mut col = 0;
+            let mut previous = 0;
+            while let Some(part) = next.first().filter(|p| p.shown.start < end) {
+                let start = part.shown.start.max(offset);
+                let stop = part.shown.end.min(end);
+                if start < stop {
+                    let a = start - offset;
+                    let b = stop - offset;
+                    let (Some(left), Some(covered)) = (text.get(previous..a), text.get(a..b))
+                    else {
+                        // A grapheme wider than the available width became a
+                        // replacement character. Keep the visible fallback.
+                        return;
+                    };
+                    col += left.width();
+                    let from = col;
+                    col += covered.width();
+                    previous = b;
+                    let source = if part.source.len() == part.shown.len() {
+                        let base = part.source.start + start - part.shown.start;
+                        Some(base..base + stop - start)
+                    } else {
+                        // A rule or normalized fence has no character-by-character
+                        // mapping. Never assign its entire source to a wrapped part.
+                        (start == part.shown.start && stop == part.shown.end)
+                            .then(|| part.source.clone())
+                    };
+                    if let Some(source) = source {
+                        pieces.push(Piece {
+                            columns: from as u16..col as u16,
+                            source,
+                        });
+                    }
+                }
+                if part.shown.end > end {
+                    break;
+                }
+                next = &next[1..];
+            }
+            if !pieces.is_empty() {
+                row.pieces = Some(pieces.into());
+            }
+            offset = match row.wraps {
+                Some(spaces) => end + usize::from(spaces),
+                None => breaks.next().unwrap_or(end),
+            };
+        }
+    }
+}
+
+/// The source bytes eligible for copying. Most bytes are literal. Some
+/// belong to Markdown syntax removed during rendering. Other bytes (for
+/// example, the body of an HTML comment) must never be recovered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Byte {
+    Hidden,
+    Layout,
+    Inline,
+    Drawn,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Document {
+    text: String,
+    bytes: Vec<Byte>,
+    /// A complete inline selection includes both its delimiters. Selecting
+    /// only part of the label never adds a URL or half of a delimiter pair.
+    inline: Vec<Range<usize>>,
+    tabs: Vec<usize>,
+}
+
+// Rows share this value. Debugging a frame should neither duplicate a
+// whole message for each row nor print the hidden parts of its preview.
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Document {
+    pub(super) fn attach(text: &str, source: &str, nodes: &[Node<'_>], rows: &mut Rows) {
+        if rows.len() >= MAX_ROWS
+            || rows
+                .lines
+                .iter()
+                .any(|line| line.spans.iter().any(|span| span.content.contains('�')))
+        {
+            // A truncated preview has no reliable end boundary. The
+            // one-column wrapper may have replaced a wider grapheme.
+            return;
+        }
+        let mut doc = Self {
+            text: source.to_owned(),
+            bytes: source
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_whitespace() {
+                        Byte::Layout
+                    } else {
+                        Byte::Hidden
+                    }
+                })
+                .collect(),
+            inline: Vec::new(),
+            tabs: Vec::new(),
+        };
+        // Tabs are expanded before parsing. Only reverse that display change
+        // when the input agrees with the sanitized preview byte for byte.
+        if text.len() <= source.len() && text.contains('\t') && text.replace('\t', "    ") == source
+        {
+            doc.tabs = text
+                .match_indices('\t')
+                .enumerate()
+                .map(|(i, (at, _))| at + 3 * i)
+                .collect();
+        }
+        doc.syntax(nodes);
+        let mut found = false;
+        for row in &rows.sources {
+            for part in row.pieces.as_deref().unwrap_or_default() {
+                if source.get(part.source.clone()).is_none() {
+                    return;
+                }
+                doc.bytes[part.source.clone()].fill(Byte::Drawn);
+                found = true;
+            }
+        }
+        if found {
+            let doc = Arc::new(doc);
+            for row in &mut rows.sources {
+                row.markdown = Some(doc.clone());
+            }
+        }
+    }
+
+    fn syntax(&mut self, nodes: &[Node<'_>]) {
+        for node in nodes {
+            let range = node.range.clone();
+            let raw = &self.text[range.clone()];
+            match &node.event {
+                Event::Start(
+                    Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. },
+                ) => {
+                    if let (Some(first), Some(last)) = (node.children.first(), node.children.last())
+                    {
+                        self.inline.push(range.clone());
+                        self.bytes[range.start..first.range.start].fill(Byte::Inline);
+                        self.bytes[last.range.end..range.end].fill(Byte::Inline);
+                    }
+                }
+                Event::Code(_) => {
+                    self.inline.push(range.clone());
+                    self.bytes[range].fill(Byte::Inline);
+                }
+                Event::Start(Tag::HtmlBlock) => {
+                    for comment in comments(raw) {
+                        self.bytes[range.start + comment.start..range.start + comment.end]
+                            .fill(Byte::Hidden);
+                    }
+                }
+                Event::Start(Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::Table(_)) => {
+                    for (byte, value) in raw.bytes().zip(&mut self.bytes[range]) {
+                        if matches!(byte, b'#' | b'>' | b'=' | b'-' | b'|' | b':') {
+                            *value = Byte::Layout;
+                        }
+                    }
+                }
+                Event::Start(Tag::Item) => {
+                    if let Some(marker) = source_list_marker(
+                        raw,
+                        raw.trim_start().starts_with(|ch: char| ch.is_ascii_digit()),
+                    ) {
+                        let end = range.start + raw.len() - raw.trim_start().len() + marker.len();
+                        self.bytes[range.start..end].fill(Byte::Layout);
+                    }
+                }
+                Event::TaskListMarker(_) => self.bytes[range].fill(Byte::Layout),
+                Event::HardBreak => self.bytes[range].fill(Byte::Layout),
+                Event::Text(_)
+                    if range.start > 0 && self.text.as_bytes()[range.start - 1] == b'\\' =>
+                {
+                    self.bytes[range.start - 1] = Byte::Layout;
+                }
+                Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
+                    self.bytes[range].fill(Byte::Hidden);
+                }
+                _ => {}
+            }
+            self.syntax(&node.children);
+        }
+    }
+
+    pub(crate) fn selected(&self, ranges: Vec<Range<usize>>) -> Option<String> {
+        if ranges.is_empty() {
+            return None;
+        }
+        let mut chosen = vec![false; self.text.len()];
+        for range in ranges {
+            self.text.get(range.clone())?;
+            chosen[range].fill(true);
+        }
+        // A cell in a wrapped table can continue on the next screen row
+        // after a different cell. Work in source order and never fill in
+        // skipped portions of those cells.
+        let mut start = chosen.iter().position(|&on| on)?;
+        let mut end = chosen.iter().rposition(|&on| on)? + 1;
+        for range in &self.inline {
+            if range.start < end
+                && range.end > start
+                && chosen[range.clone()].iter().any(|&on| on)
+                && self.bytes[range.clone()]
+                    .iter()
+                    .zip(&chosen[range.clone()])
+                    .all(|(kind, on)| *kind != Byte::Drawn || *on)
+            {
+                for (kind, chosen) in self.bytes[range.clone()]
+                    .iter()
+                    .zip(&mut chosen[range.clone()])
+                {
+                    *chosen |= *kind == Byte::Inline;
+                }
+                start = start.min(range.start);
+                end = end.max(range.end);
+            }
+        }
+        let left = self.text[..start].rfind('\n').map_or(0, |at| at + 1);
+        let right = self.text[end..]
+            .find('\n')
+            .map_or(self.text.len(), |at| end + at);
+        let layout = |a, b| self.bytes[a..b].iter().all(|kind| *kind == Byte::Layout);
+        let whole = layout(left, start) && layout(end, right);
+        let several = self.text[start..end].contains('\n');
+        if (whole || several) && layout(left, start) {
+            start = left;
+            if layout(0, left) {
+                start = 0;
+            }
+        }
+        if (whole || several) && layout(end, right) {
+            end = right;
+            if layout(right, self.text.len()) {
+                end = self.text.len();
+            }
+        }
+        let mut output = String::new();
+        let mut skip = 0;
+        for (offset, ch) in self.text[start..end].char_indices() {
+            let at = start + offset;
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if self.bytes[at] == Byte::Layout || chosen[at] {
+                if ch == ' '
+                    && at + 4 <= end
+                    && self.tabs.binary_search(&at).is_ok()
+                    && (at..at + 4).all(|i| self.bytes[i] == Byte::Layout || chosen[i])
+                {
+                    output.push('\t');
+                    skip = 3;
+                } else {
+                    output.push(ch);
+                }
+            }
+        }
+        (!output.trim().is_empty()).then_some(output)
+    }
+}

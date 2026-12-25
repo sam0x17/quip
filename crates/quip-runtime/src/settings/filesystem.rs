@@ -26,7 +26,8 @@ std::thread_local! {
 /// The metadata that changes whenever a private file's bytes may have
 /// changed: an atomic replacement changes the inode, and an in-place write
 /// changes the size or a timestamp.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FileKey {
     pub(crate) dev: u64,
     pub(crate) ino: u64,

@@ -941,6 +941,39 @@ async fn interrupted_inventory_restores_all_aliases_before_a_restarted_worker_ca
         }
     }));
 
+    // The router starts, but accepting its evidence fails. The one-shot
+    // reboot exception must not enable another attempt on a daemon restart.
+    {
+        use crate::engine::controller::{INTENT_FILE, read_engine_intent, simulate_previous_boot};
+        simulate_previous_boot(&paths.state);
+        let fault = FaultPlan::new()
+            .at(
+                &format!("settings.write.before_rename/llama.cpp-{OTHER}.validations.json"),
+                Action::Error(Errno::Enospc),
+            )
+            .scoped(&dir)
+            .install();
+        for _ in 0..2 {
+            let (controller, _) = Box::pin(EngineController::initialize(
+                &paths,
+                Some(EnginePlan::Llama(plan.clone())),
+                None,
+            ))
+            .await
+            .unwrap();
+            let status = controller.monitor();
+            assert!(status.inhibited && status.process_id.is_none());
+            assert!(read_engine_intent(&paths.state).unwrap().is_inhibited());
+            assert_eq!(children.lock().unwrap().len(), 1);
+            assert!(read_applied(&paths.state).unwrap().is_none());
+        }
+        assert!(fault.hits("settings.write.before_rename") > 0);
+        drop(fault);
+        let pid = children.lock().unwrap()[0];
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        std::fs::remove_file(paths.state.join(INTENT_FILE)).unwrap();
+    }
+
     // The companion history is the last rename. A second failure while
     // restoring the primary history leaves a private, uncommitted prefix.
     for interrupt_undo in [false, true] {
@@ -995,7 +1028,7 @@ async fn interrupted_inventory_restores_all_aliases_before_a_restarted_worker_ca
     .unwrap();
     assert_eq!(fault.hits("settings.write.after_rename"), 1);
     drop(fault);
-    assert_eq!(children.lock().unwrap().len(), 3);
+    assert_eq!(children.lock().unwrap().len(), 4);
     assert!(!dir.join(".worker-restore.json").exists());
     let applied = read_applied(&paths.state).unwrap().unwrap();
     assert_eq!(applied.models.len(), 1);

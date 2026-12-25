@@ -509,6 +509,69 @@ fn a_new_transcript_a_suspend_or_a_new_width_drops_the_selection() {
 }
 
 #[test]
+fn fullscreen_redraw_drops_a_selection_when_only_the_link_destination_changes() {
+    fn show(app: &mut App, target: &str) {
+        let mut nodes = app.nodes.clone();
+        let reply = nodes.last_mut().unwrap();
+        reply.id = NodeId::new();
+        reply.payload = NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("Read [docs]({target}) here."),
+        ));
+        app.update(Update::History {
+            branch: app.branch.clone().unwrap(),
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+    }
+
+    for dragging in [false, true] {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
+        app.apply_ui(UiPreferences {
+            copy_on_select: dragging,
+            ..UiPreferences::default()
+        });
+        app.capabilities.hyperlinks = true;
+        let (tx, mut rx) = mpsc::channel(4);
+        show(&mut app, "https://one.example");
+        redraw(&mut app, &mut terminal);
+        let row = find_row(&terminal, "Read ");
+        let index = app.scroll.top() + usize::from(row);
+        let link = &app.view.sources[index].links.as_ref().unwrap()[0];
+        let (first, last) = (link.start, link.end - 1);
+        app.event(mouse(DOWN, first, row), &tx);
+        app.event(mouse(DRAG, last, row), &tx);
+        if dragging {
+            // A redraw with the same destination keeps the drag active.
+            redraw(&mut app, &mut terminal);
+        } else {
+            // The very first redraw after release will have the new destination.
+            app.event(mouse(UP, last, row), &tx);
+        }
+        assert_eq!(
+            app.selection.text(&app.selection_rows()).as_deref(),
+            Some("[docs](https://one.example)")
+        );
+
+        show(&mut app, "https://two.example");
+        assert!(app.selection.bounds().is_some());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.selection.bounds(), None);
+        if dragging {
+            app.event(mouse(UP, last, row), &tx);
+        } else {
+            app.event(
+                mouse(MouseEventKind::Down(MouseButton::Right), first, row),
+                &tx,
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn selecting_transcript_text_shows_the_release_hint_without_moving_the_document() {
     let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
     let (tx, mut rx) = mpsc::channel(4);
@@ -1037,14 +1100,16 @@ fn shift_click_extends_and_copy_keys_and_a_right_click_copy_the_selection() {
     app.event(shift(DOWN, column + 10, row), &tx);
     app.event(shift(DRAG, column + 13, row), &tx);
     app.event(shift(UP, column + 13, row), &tx);
-    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line"));
+    // Column 13 is the literal space before the next word. A Markdown
+    // selection keeps that space on both clipboard paths.
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line "));
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
     // The selection stays after copy-on-release; plain Ctrl+C copies it again, and a
     // confirmed explicit copy clears it.
     redraw(&mut app, &mut terminal);
-    assert_eq!(reversed(&terminal, row).trim_end(), "Reply 02 line");
+    assert_eq!(reversed(&terminal, row), "Reply 02 line ");
     app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
-    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line"));
+    assert_eq!(copied_text(&mut rx).as_deref(), Some("Reply 02 line "));
     assert!(app.selection.bounds().is_some());
     app.update(Update::Copied(Ok(Delivery::Clipboard)));
     assert_eq!(app.selection.bounds(), None);

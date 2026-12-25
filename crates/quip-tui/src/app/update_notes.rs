@@ -20,6 +20,11 @@ const EDITIONS: &[&[&str]] = &[
         "Drag over draft text to see the Cut shortcut when there’s room.",
         "If the clipboard refuses a cut, Quip confirms that it kept your draft.",
     ],
+    &[
+        "Fenced code in messages now uses syntax colors. Copy keeps the Markdown.",
+        "After a failed engine restart, Quip can recover on the next Linux boot.",
+        "On Mac, agent capacity reflects how many requests can run together.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -56,23 +56,38 @@ impl StoreGate {
         variable: Option<switching::VariablePlan>,
     ) -> RuntimeResult<(Arc<Residency>, Option<Arc<Self>>)> {
         let (budget, hold, pid) = match (rows, &variable) {
-            (None, None) => return Ok((switching::bind(admission, idle, None)?.0, None)),
-            (Some((rows, hold, pid)), None) => {
-                if admission.aliases().len() != 1 {
-                    return Err(engine_error("the checked Mac rows require one alias"));
+            (None, None) => {
+                // An ordinary route has no shared cache writer. Only the
+                // single-request scheduler can safely run without a ledger.
+                if admission.0.limits.scheduler != 1 {
+                    return Err(engine_error(
+                        "the Mac scheduler requires a checked row layout",
+                    ));
                 }
+                return Ok((switching::bind(admission, idle, None)?.0, None));
+            }
+            (Some((rows, hold, pid)), None) => {
                 let rows = Rows::new(rows.count, rows.window).map_err(engine_error)?;
+                if !admission.matches_rows(pid, rows) {
+                    return Err(engine_error(
+                        "the checked Mac rows do not match the running engine",
+                    ));
+                }
                 (Budget::Fixed(rows), hold, pid)
             }
             (None, Some(plan)) => {
                 if !plan
                     .copies
                     .iter()
-                    .any(|(_, copy)| copy.staged_sequences > 1)
+                    .any(|copy| copy.capacity.staged_sequences > 1)
                 {
                     return Err(engine_error("the variable Mac pool requires staged rows"));
                 }
-                let copies = plan.copies.iter().map(|(_, copy)| copy.clone()).collect();
+                let copies = plan
+                    .copies
+                    .iter()
+                    .map(|copy| copy.capacity.clone())
+                    .collect();
                 (Budget::Variable(copies), Duration::ZERO, plan.pid)
             }
             _ => return Err(engine_error("conflicting Mac row layouts")),
@@ -131,18 +146,18 @@ impl StoreGate {
         }
     }
 
-    pub(super) fn pool_status(&self) -> quip_types::PoolStatus {
-        self.ledger.pool_status()
+    pub(super) fn pool_status(&self) -> Option<quip_types::PoolStatus> {
+        let (accepting, status) = self.ledger.admission_status();
+        (accepting && self.admission.0.open.load(Ordering::Acquire)).then_some(status)
     }
 
     /// Use the checked limit even when all slots are occupied. A pressure
     /// cap bounds new work, and a lost stream suspends the extra fan-out
     /// until the engine confirms it has stopped.
     pub(super) fn agent_sequences(&self, model: &str) -> u32 {
-        let status = self.pool_status();
-        if status.waiting_for_idle {
+        let Some(status) = self.pool_status().filter(|status| !status.waiting_for_idle) else {
             return 1;
-        }
+        };
         let checked = self.index(model).map_or(1, |index| self.limit(index));
         status.max_requests.unwrap_or(checked).min(checked) as u32
     }

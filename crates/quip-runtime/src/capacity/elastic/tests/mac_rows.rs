@@ -422,3 +422,27 @@ fn a_single_mac_copy_cannot_offer_more_child_rows_than_it_stages() {
     spec.sub_agents = Some(2);
     assert!(evaluate(&spec, &memory).is_err());
 }
+
+#[test]
+fn throttling_a_mac_launch_never_increases_the_measured_window() {
+    let memory = mac_memory(8, Memory::Resident, 729_088);
+    let mut spec = plan(8, Memory::Resident);
+    let original = evaluate(&spec, &memory).unwrap();
+    let pool::Plan::Mac { bytes: budget, .. } = original.admission else {
+        unreachable!()
+    };
+    assert_eq!(original.largest_single, 702_269);
+    for limit in 1..=8 {
+        spec.copies[0].sequences = limit;
+        let limits = evaluate(&spec, &memory).unwrap();
+        assert_eq!(limits.agent_sequences, limit);
+        assert_eq!(limits.largest_single, original.largest_single);
+        assert!(limits.window_each >= original.window_each);
+        let pool::Plan::Mac { bytes, copies } = limits.admission else {
+            unreachable!()
+        };
+        assert_eq!(bytes, budget);
+        assert_eq!(copies[0].sequences, usize::from(limit));
+        assert_eq!(copies[0].staged_sequences, 8);
+    }
+}

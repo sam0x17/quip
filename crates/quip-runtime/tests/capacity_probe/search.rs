@@ -74,7 +74,15 @@ impl ProbeEngines for Engines {
     ) -> Result<StartedEngine<RecallSession<OmlxOracle>>, OracleError> {
         if let Some(rows) = start.mac_rows {
             assert_eq!(self.rows, Some((rows, start.context_tokens)));
-            self.server.with(|s| s.rows = rows);
+            self.server.with(|s| {
+                s.rows = rows;
+                // The second process can have its own dynamic guard ceiling.
+                let ceiling = match self.row_case {
+                    Some(RowCase::Guard(limit)) => limit,
+                    _ => Some(86 * GIB),
+                };
+                s.reported_ceiling = Some(serde_json::json!(ceiling));
+            });
         }
         Ok(StartedEngine {
             session: RecallSession::new(oracle(&self.server), spec(false)),
@@ -478,6 +486,14 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
     );
     let receipt = probed.receipt.unwrap();
     assert!(receipt.context_tokens > 32_768);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.steps.last().unwrap().kind, ProbeStepKind::Validate);
+    assert_eq!(
+        report.conditions.omlx_final_ceiling_bytes,
+        Some(1_000 * GIB)
+    );
     assert_eq!(receipt.profile, target().profile);
     let lookup = ReceiptLookup::Matched(receipt);
     let mut settings = Settings {
@@ -539,6 +555,15 @@ async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
     );
     assert_eq!(good.row_check.unwrap().inventory_at, [0, 5]);
     let before = saved_rows(&state);
+
+    for limit in [None, Some(0), Some(96 * GIB + 1)] {
+        let failed = probe(Some(RowCase::Guard(limit))).await;
+        assert_eq!(failed.outcome.phase, ProbePhase::Failed, "{limit:?}");
+        assert!(failed.outcome.detail.unwrap().contains("memory guard"));
+        assert!(failed.row_check.is_none());
+        assert_eq!(failed.receipt, good.receipt);
+        assert_eq!(saved_rows(&state), before);
+    }
 
     // Two rows give one half-batch request, two full-batch requests
     // and two immediate refills. Only the end checks read the alias list.

@@ -28,8 +28,8 @@ pub struct OmlxLoad {
     pub load_time: Duration,
     /// oMLX's accounting of the loaded model's memory.
     pub model_bytes: u64,
-    /// The memory guard's dynamic ceiling after the load, when oMLX reports
-    /// it. It is recorded, never used to decide.
+    /// The ordinary probe records the dynamic ceiling after load. A rows
+    /// probe also requires a positive reading within its staged budget.
     pub guard_ceiling_bytes: Option<u64>,
     pub warmup: Answer,
 }

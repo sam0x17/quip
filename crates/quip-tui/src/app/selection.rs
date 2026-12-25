@@ -10,16 +10,12 @@
 //! do, the selection finds it there; when the text is gone, or the width changed, the selection
 //! is dropped, so a later copy cannot take text nobody selected.
 //!
-//! A copy is built from logical lines, as Codex builds it: the rows of a line that soft wrap
-//! split are joined again with the spaces the wrap dropped, padding, borders, gutters and
-//! spacer rows are left out, and each line loses its trailing spaces. A copy over several lines
-//! of Markdown spells quotes as `> ` and indents list items as their source nests them, and a
-//! table row copies as its cells with a tab between them. Rows whose renderer records no
-//! [`RowSource`] are copied as they are drawn.
+//! Markdown selections use the source coordinates of the selected graphemes. Other rows
+//! rejoin soft wraps and omit decoration. Rows without provenance copy as drawn.
 
 use super::App;
 use crate::{
-    app::render::{DocumentView, truncate},
+    app::render::{DocumentView, TranscriptView, truncate},
     links,
     network::Action,
     row_source::{RowSource, TableCell},
@@ -137,6 +133,8 @@ struct Held {
     bounds: (DocPoint, DocPoint),
     width: usize,
     rows: Vec<String>,
+    /// Two links can have the same label but different source destinations.
+    markdown: Vec<String>,
 }
 
 /// Identify the selection without retaining an extra copy of the draft.
@@ -237,20 +235,17 @@ impl<T> Rendered<'_, T> {
 pub(super) struct Rows<'a> {
     lines: Rendered<'a, Line<'static>>,
     /// A row past the end has no recorded source.
-    sources: Option<Rendered<'a, RowSource>>,
+    sources: Rendered<'a, RowSource>,
     width: usize,
 }
 
 impl<'a> Rows<'a> {
-    pub fn view(
-        lines: &'a DocumentView,
-        sources: Option<&'a DocumentView<RowSource>>,
-        width: usize,
-    ) -> Self {
+    /// Keep a frame's rows and source coordinates together, including on redraw.
+    pub fn view(view: &'a TranscriptView) -> Self {
         Self {
-            lines: Rendered::View(lines),
-            sources: sources.map(Rendered::View),
-            width,
+            lines: Rendered::View(&view.document),
+            sources: Rendered::View(&view.sources),
+            width: usize::from(view.area.width),
         }
     }
 
@@ -263,17 +258,14 @@ impl<'a> Rows<'a> {
     pub fn sourced(lines: &'a [Line<'static>], sources: &'a [RowSource], width: usize) -> Self {
         Self {
             lines: Rendered::Slice(lines),
-            sources: Some(Rendered::Slice(sources)),
+            sources: Rendered::Slice(sources),
             width,
         }
     }
 
     fn source(&self, row: usize) -> &RowSource {
         static NO_SOURCE: RowSource = RowSource::from(0);
-        self.sources
-            .as_ref()
-            .and_then(|sources| sources.get(row))
-            .unwrap_or(&NO_SOURCE)
+        self.sources.get(row).unwrap_or(&NO_SOURCE)
     }
 
     /// Whether `row` continues the line of the row above it after a soft wrap.
@@ -567,12 +559,7 @@ impl Selection {
         }
     }
 
-    /// The selected text by logical lines: each row's selected source text, the rows of a
-    /// line joined with the spaces their soft wrap dropped, and lines joined with newlines
-    /// without their trailing whitespace. Rows without source text add nothing, so items are
-    /// one newline apart. Over several lines, a line selected from its start gets its quotes
-    /// as `> ` and its list nesting, both less what every selected line shares. `None` when
-    /// that is empty.
+    /// A copy joins source from adjacent messages and tool results with one newline.
     pub fn text(&self, rows: &Rows<'_>) -> Option<String> {
         Self::text_between(rows, self.bounds()?)
     }
@@ -602,6 +589,68 @@ impl Selection {
     }
 
     fn text_between(rows: &Rows<'_>, bounds: (DocPoint, DocPoint)) -> Option<String> {
+        let parts = Self::selected_parts(rows, bounds, false);
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    fn selected_parts(
+        rows: &Rows<'_>,
+        bounds: (DocPoint, DocPoint),
+        markdown_only: bool,
+    ) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut start = bounds.0.row;
+        while start <= bounds.1.row {
+            let doc = rows.source(start).markdown.as_ref();
+            let mut end = start;
+            while end < bounds.1.row
+                && match (doc, &rows.source(end + 1).markdown) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+            {
+                end += 1;
+            }
+            let range = (
+                if start == bounds.0.row {
+                    bounds.0
+                } else {
+                    DocPoint::at(start, 0)
+                },
+                if end == bounds.1.row {
+                    bounds.1
+                } else {
+                    DocPoint::at(end, rows.width)
+                },
+            );
+            if let Some(doc) = doc {
+                let mut selected = Vec::new();
+                for row in start..=end {
+                    let Some(pieces) = &rows.source(row).pieces else {
+                        continue;
+                    };
+                    let content = rows.content(row);
+                    let (from, to) = selected_columns(&content, row, range, 0, usize::MAX);
+                    for piece in pieces.iter() {
+                        if let Some(source) = piece.selection(&content, from..to) {
+                            selected.push(source);
+                        }
+                    }
+                }
+                parts.extend(
+                    doc.selected(selected)
+                        .or_else(|| Self::drawn_text(rows, range)),
+                );
+            } else if !markdown_only {
+                parts.extend(Self::drawn_text(rows, range));
+            }
+            start = end + 1;
+        }
+        parts
+    }
+
+    fn drawn_text(rows: &Rows<'_>, bounds: (DocPoint, DocPoint)) -> Option<String> {
         let mut lines: Vec<CopiedLine> = Vec::new();
         // The open table row, whose cells later rows continue.
         let mut table: Option<TableLine> = None;
@@ -722,6 +771,7 @@ impl Selection {
             bounds,
             width: rows.width,
             rows: selected_rows(rows, bounds),
+            markdown: Self::selected_parts(rows, bounds, true),
         });
     }
 
@@ -729,7 +779,8 @@ impl Selection {
     /// was, or the fewest rows away, and move the selection there. A row whose text changed
     /// in place, such as a spinner's, is tolerated while the first and last selected rows
     /// still match. A selection whose text the frame no longer shows, or shows at another
-    /// width, is dropped, while a drag in progress keeps its place.
+    /// width, is dropped. A drag in progress can keep its place only if the
+    /// selected Markdown still matches, including any hidden link destinations.
     pub fn follow(&mut self, rows: &Rows<'_>) {
         let Some(held) = self
             .held
@@ -745,7 +796,9 @@ impl Selection {
                 self.held = None;
                 self.hold(rows);
             }
-            None if self.pressed => {
+            None if self.pressed
+                && Self::selected_parts(rows, held.bounds, true) == held.markdown =>
+            {
                 self.held = None;
                 self.hold(rows);
             }
@@ -846,7 +899,10 @@ impl Held {
                 },
             );
             let same = |index: usize| selected_row(rows, first + index, moved) == self.rows[index];
-            same(0) && same(last) && (!all || (1..last).all(same))
+            same(0)
+                && same(last)
+                && (!all || (1..last).all(same))
+                && Selection::selected_parts(rows, moved, true) == self.markdown
         };
         if matches(0, true) {
             return Some((0, true));
@@ -861,6 +917,33 @@ impl Held {
                 .find(|&shift| matches(shift, all))
                 .map(|shift| (shift, all))
         })
+    }
+}
+
+impl crate::markdown::copy::Piece {
+    fn selection(
+        &self,
+        line: &str,
+        selected: std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        let first = usize::from(self.columns.start);
+        let last = usize::from(self.columns.end);
+        let from = first.max(selected.start);
+        let to = last.min(selected.end);
+        if from >= to {
+            return None;
+        }
+        if from == first && to == last {
+            return Some(self.source.clone());
+        }
+        let text = super::search::slice_columns(line, first, last - first);
+        if text.len() != self.source.len() {
+            return None;
+        }
+        let prefix = super::search::slice_columns(text, 0, from - first);
+        let piece = super::search::slice_columns(text, from - first, to - from);
+        let start = self.source.start + prefix.len();
+        Some(start..start + piece.len())
     }
 }
 
@@ -1076,11 +1159,7 @@ fn js_trim_end(text: &str) -> &str {
 impl App {
     /// The last frame's document, which selections read.
     pub(super) fn selection_rows(&self) -> Rows<'_> {
-        Rows::view(
-            &self.view.document,
-            Some(&self.view.sources),
-            usize::from(self.view.area.width),
-        )
+        Rows::view(&self.view)
     }
 
     /// The upstream `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
@@ -1193,11 +1272,7 @@ impl App {
                 }
                 self.editor.clear_selection();
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::view(
-                    &self.view.document,
-                    Some(&self.view.sources),
-                    usize::from(self.view.area.width),
-                );
+                let rows = Rows::view(&self.view);
                 self.pressed_link = None;
                 // Shift+click extends a selection from its anchor, as Codex's does.
                 if mouse.modifiers.contains(KeyModifiers::SHIFT)
@@ -1230,11 +1305,7 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let area = self.view.area;
-                let rows = Rows::view(
-                    &self.view.document,
-                    Some(&self.view.sources),
-                    usize::from(self.view.area.width),
-                );
+                let rows = Rows::view(&self.view);
                 if !self.selection.drag(point, &rows) {
                     return Some(false);
                 }
@@ -1251,11 +1322,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let point = self.document_point(mouse.column, mouse.row)?;
-                let rows = Rows::view(
-                    &self.view.document,
-                    Some(&self.view.sources),
-                    usize::from(self.view.area.width),
-                );
+                let rows = Rows::view(&self.view);
                 let released = self.selection.release(point, &rows);
                 let link = self.pressed_link.take();
                 // The upstream order for a click, a left press and release on one cell with no drag
@@ -1724,11 +1791,7 @@ impl App {
                 next.next += AUTO_SCROLL_INTERVAL;
             }
             if let Some(point) = self.document_point(auto.pointer.0, auto.pointer.1) {
-                let rows = Rows::view(
-                    &self.view.document,
-                    Some(&self.view.sources),
-                    usize::from(self.view.area.width),
-                );
+                let rows = Rows::view(&self.view);
                 self.selection.extend(point, &rows);
             }
         }

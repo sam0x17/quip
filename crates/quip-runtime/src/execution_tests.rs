@@ -130,22 +130,19 @@ async fn stopped_engine_admits_only_external_children_and_their_mail_deadline() 
     );
 }
 
-/// A measured Mac serves multiple sequences on a single instance. A
-/// pressure cap changes the limits for new children at the next decision.
-#[tokio::test]
-async fn automatic_root_limits_follow_the_live_mac_pool() {
+async fn mac_row_fixture(model: &str, rows: crate::capacity::elastic::rows_check::Rows) -> Fixture {
     use crate::{
-        capacity::{ContextCapacity, elastic::rows_check::Rows},
+        capacity::{ContextCapacity, MeasuredCapacity},
         engine::{EngineRoutes, omlx::ManagedInference},
     };
-    use quip_models::{ErrorKind, ModelError};
-
-    const MODEL: &str = "qwen4-abliterated";
-    let rows = Rows::new(16, 32_768).unwrap();
-    let fixture = Fixture::with(|_, config| {
-        config.configure_chat_models("oMLX", [MODEL]);
+    Fixture::with(|_, config| {
+        config.configure_chat_models("oMLX", [model]);
         config.policy = CompactionPolicy::for_capacity(rows.window, 4096).unwrap();
         config.capacity = ContextCapacity::configured(rows.window);
+        config.capacity.measured = Some(MeasuredCapacity {
+            tokens: rows.window,
+            at_ms: 1,
+        });
         config.managed_inference = Some(ManagedInference::checked_row_fixture(rows));
         let capacity = Arc::new(GenerationCapacity::new(config));
         config.engine_routes = Some(Arc::new(EngineRoutes::launched(
@@ -153,7 +150,62 @@ async fn automatic_root_limits_follow_the_live_mac_pool() {
             capacity,
         )));
     })
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
+    use crate::capacity::elastic::rows_check::Rows;
+
+    const MODEL: &str = "qwen4-abliterated";
+    let rows = Rows::new(4, 131_072).unwrap();
+    let fixture = mac_row_fixture(MODEL, rows).await;
+    let session = fixture.begin().await.session_id;
+    let supervisor = &fixture.supervisor;
+    let routes = supervisor.config.engine_routes.as_ref().unwrap();
+    let chat = supervisor.chat_inference_for(&fixture.journal, &supervisor.turn_settings());
+    let status = chat.child_capacity(session).await.unwrap();
+    assert_eq!(status["chats_at_once"], 4);
+    assert_eq!(status["full_windows_at_once"], 4);
+    assert!(status.get("pool_tokens").is_none());
+    assert!(status.get("fixed_row_window").is_none());
+    let children = &status["parallel_children"];
+    assert_eq!(children["parent_window_tokens"], rows.window);
+    assert_eq!(children["by_window"][0]["while_parent_waits"], 4);
+    assert_eq!(children["by_window"][0]["alongside_parent"], 3);
+    assert!(children["note"].as_str().unwrap().contains("fixed Mac row"));
+    // An explicit full-window request would leave the ordinary pool.
+    fixture
+        .journal
+        .call(move |store| {
+            store.set_chat_model_preferences(
+                session,
+                ChatModelPreferences {
+                    context_tokens: Some(quip_types::FULL_CONTEXT_TOKENS),
+                    ..Default::default()
+                },
+                crate::now_ms(),
+            )
+        })
+        .await
+        .unwrap();
+    let dedicated = chat.child_capacity(session).await.unwrap();
+    assert!(dedicated.get("parallel_children").is_none());
+    assert!(dedicated.get("full_windows_at_once").is_none());
+    routes.withdraw(MODEL);
+    assert!(chat.child_capacity(session).await.is_err());
+}
+
+/// A measured Mac serves multiple sequences on a single instance. A
+/// pressure cap changes the limits for new children at the next decision.
+#[tokio::test]
+async fn automatic_root_limits_follow_the_live_mac_pool() {
+    use crate::{capacity::elastic::rows_check::Rows, engine::omlx::ManagedInference};
+    use quip_models::{ErrorKind, ModelError};
+
+    const MODEL: &str = "qwen4-abliterated";
+    let rows = Rows::new(16, 32_768).unwrap();
+    let fixture = mac_row_fixture(MODEL, rows).await;
     let supervisor = &fixture.supervisor;
     let routes = supervisor.config.engine_routes.as_ref().unwrap();
     let policy = |settings| supervisor.coordination.policy(settings);
@@ -210,8 +262,12 @@ async fn automatic_root_limits_follow_the_live_mac_pool() {
     assert_eq!(error.kind, ErrorKind::PoolPressure);
     assert_eq!(catalog().unwrap().max_requests, Some(15));
     assert_eq!(limits(), (30, 30));
+    let load = routes.child_load(MODEL).unwrap();
+    assert_eq!(load.fixed_row_window, Some(rows.window));
+    assert_eq!(load.chats_at_once, 15);
     drop(streams);
     routes.stopped();
+    assert!(routes.child_load(MODEL).is_none());
     assert_eq!(catalog(), None);
     assert_eq!(limits(), (4, 20));
     routes.relaunch(
@@ -220,6 +276,7 @@ async fn automatic_root_limits_follow_the_live_mac_pool() {
     );
     assert_eq!(limits(), (32, 32));
     assert_eq!(catalog(), Some(PoolStatus::default()));
+    assert_eq!(routes.child_load(MODEL).unwrap().chats_at_once, 16);
     routes.withdraw(MODEL);
     assert_eq!(limits(), (4, 20));
 }

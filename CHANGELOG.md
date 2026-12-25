@@ -10,6 +10,15 @@ journal format or the library APIs.
 
 ### Added
 
+- Quip highlights fenced code in sent messages and replies. Copy a rendered
+  Markdown block to get its original Markdown, including table separators,
+  links and code fences.
+- On Linux, Quip can recover after a reboot if an engine restart left a
+  worker stuck. An explicit engine stop still persists across reboots.
+  The terminal distinguishes an unconfirmed reply from a stopped router
+  with workers that may still be running.
+- On a Mac with verified parallel capacity, agents can see how many
+  children can run alongside the parent and how many can run while it waits.
 - The draft selection hint shows Ctrl+X to cut when space allows. A failed
   cut tells you that the draft was kept.
 - Open an idle saved chat with `quip private CHAT` on its own host to

@@ -235,6 +235,10 @@ impl App {
         if !self.gent.busy() && self.draw_image_viewer(frame) {
             return;
         }
+        // Building the surface replaces the row sources. Remember the selection
+        // while its text and Markdown still belong to the previous frame.
+        self.selection
+            .hold(&super::selection::Rows::view(&self.view));
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
         self.view.editor_logo = self.view.editor_logo.filter(|&row| row >= from);
@@ -293,20 +297,10 @@ impl App {
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
-        // The selection remembers its text on the document it was made on, then finds it in
-        // the new one.
-        self.selection.hold(&super::selection::Rows::view(
-            &self.view.document,
-            None,
-            usize::from(self.view.area.width),
-        ));
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
-        self.selection.follow(&super::selection::Rows::view(
-            &self.view.document,
-            None,
-            usize::from(area.width),
-        ));
+        self.selection
+            .follow(&super::selection::Rows::view(&self.view));
         // The cells of links, as drawn before overlays draw over some of them.
         let linked = links::link_cells(
             frame.buffer_mut(),

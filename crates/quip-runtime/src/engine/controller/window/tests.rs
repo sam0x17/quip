@@ -58,6 +58,14 @@ impl Fixture {
     }
 
     async fn start_on(context_tokens: Option<u32>, dual: bool) -> Self {
+        Self::initialize(context_tokens, dual, None).await
+    }
+
+    async fn initialize(
+        context_tokens: Option<u32>,
+        dual: bool,
+        recovery_fails: Option<bool>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let state = private(root.path().join("state"));
         let config = private(root.path().join("config"));
@@ -213,6 +221,12 @@ impl Fixture {
                 })
             })
         };
+        if let Some(fails) = recovery_fails {
+            simulate_previous_boot(&state);
+            if fails {
+                fail.store(0, Ordering::SeqCst);
+            }
+        }
         let (controller, _) = EngineController::initialize(
             &paths,
             Some(EnginePlan::Llama(plan.with_launch(launch))),
@@ -221,7 +235,9 @@ impl Fixture {
         .await
         .unwrap();
         let routes = controller.routes().unwrap();
-        assert!(routes.offers_full_window(&model));
+        if recovery_fails != Some(true) {
+            assert!(routes.offers_full_window(&model));
+        }
         Self {
             _root: root,
             paths,
@@ -994,6 +1010,63 @@ async fn an_unexpected_router_exit_cannot_restore_a_window_over_a_surviving_work
 }
 
 #[tokio::test]
+async fn a_prior_boot_restart_attempt_leaves_the_daemon_available_even_if_the_router_fails() {
+    for fails in [true, false] {
+        let mut fixture = Fixture::initialize(None, false, Some(fails)).await;
+        let paths = &fixture.paths;
+        let status = fixture.controller.monitor();
+        assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(status.inhibited, fails);
+        assert_eq!(
+            read_engine_intent(&paths.state).unwrap().is_inhibited(),
+            fails
+        );
+        assert!(!paths.state.join("inference-restart-v1.json").exists());
+        assert_eq!(fixture.routes.is_available(), !fails);
+        if fails {
+            fixture.fail.store(usize::MAX, Ordering::SeqCst);
+            fixture
+                .controller
+                .command(paths, EngineCommand::Start)
+                .await
+                .unwrap();
+            assert!(fixture.routes.is_available());
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_retired_worker_is_stuck_cancels_reboot_recovery() {
+    let mut fixture = Fixture::start().await;
+    let paths = &fixture.paths;
+    let mut worker = surviving_worker(fixture.controller.monitor().process_id.unwrap());
+    let input = worker.stdin.take().unwrap();
+    let _ = bounded(
+        fixture
+            .controller
+            .command(paths, EngineCommand::Restart { force: true }),
+    )
+    .await
+    .unwrap_err();
+    let marker = paths.state.join("inference-restart-v1.json");
+    assert!(marker.exists());
+    let error = bounded(
+        fixture
+            .controller
+            .command(paths, EngineCommand::Stop { force: true }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(!marker.exists());
+    assert!(read_engine_intent(&paths.state).unwrap().is_inhibited());
+    drop(input);
+    assert!(bounded(worker.wait()).await.unwrap().success());
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn a_reaped_router_does_not_let_a_restart_bypass_its_surviving_worker() {
     let mut fixture = Fixture::start().await;
     let paths = &fixture.paths;
@@ -1008,6 +1081,8 @@ async fn a_reaped_router_does_not_let_a_restart_bypass_its_surviving_worker() {
     // and call exited(), losing the outstanding checks.
     assert!(!fixture.controller.has_process());
     assert!(fixture.controller.monitor().inhibited);
+    let recovery = paths.state.join("inference-restart-v1.json");
+    assert!(recovery.exists());
     assert!(!fixture.routes.is_available());
     for command in [EngineCommand::Start, restart] {
         let error = bounded(fixture.controller.command(paths, command))
@@ -1035,6 +1110,7 @@ async fn a_reaped_router_does_not_let_a_restart_bypass_its_surviving_worker() {
         .await
         .unwrap();
     assert!(replacement.process_id.is_some() && !replacement.inhibited);
+    assert!(!recovery.exists());
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
     fixture.stop().await;
 }

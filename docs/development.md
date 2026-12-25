@@ -2518,9 +2518,17 @@ that the worker stopped, the turn blocks with a recovery message. Check
 the GPU and try `/run-resume`. If the worker remains stuck, use
 `/engine restart` after checking for other active chats. If the router
 stops but Quip cannot confirm that all workers exited, automatic loading
-stays off. Check the NVIDIA driver and resolve any GPU fault before
-running `quip engine start` on the host. An engine restart leaves the
-GPU driver running.
+stays off during that boot. An engine restart leaves the GPU driver running.
+If the driver is stuck, save work and reboot the computer with the GPUs.
+After a failed restart on Linux, Quip can resume automatic loading when
+the boot ID changes and the original stop record still matches. An explicit
+`quip engine stop` stays in effect across reboots.
+
+Check `quip engine status` on the host. If loading is still off after
+the driver recovers, run `quip engine start` there. A stopped engine may
+show only the automatic context limit. Reopen `/context` once the engine
+starts to see the larger windows available in the shared cache. Use
+`/run-resume` to continue the blocked turn.
 
 If a load puts part of the model on the CPU, or its worker exits, Quip unloads
 it. The turn waits when the same load fit before or another compute process was
@@ -8483,6 +8491,12 @@ them. Writers in the same shared checkout run one at a time. The numbers can
 change between listing and starting an agent. External providers report
 their own windows and omit local GPU counts.
 
+On a Mac with checked fixed rows, each request uses a whole row at any
+offered window size. With four rows, up to four children can generate
+while the parent waits and three can generate alongside it. Quip adjusts
+these estimates for memory pressure. Cache writes can keep rows occupied
+after a reply ends. A separate full-context request cannot share those rows.
+
 The normal child list keeps its existing format. With `models=true`, each
 model now reports its child windows under `child_context`. A full-window
 spawn shows the size in its timeline entry when available. If Quip used
@@ -10160,24 +10174,20 @@ dropped, so a later copy cannot take text nobody selected. A drag in progress
 keeps its place.
 
 When the button comes up, Quip copies the selection with the clipboard tools
-`/copy` uses, or OSC 52 where there are none, and keeps it highlighted. The copy
-is built from logical lines, as Codex builds it: the rows a soft wrap split are
-joined again with the spaces the wrap dropped, hard line breaks stay, and each
-line loses its trailing spaces. Code blocks and tool output keep their
-indentation without the fences, also when a code line's first word did not fit
-beside its indent and the screen dropped the indent, and a diff keeps its `+`,
-`-` or space column without the line numbers. A tab is copied as the spaces
-drawn for it: four, or three in a diff, where Codex keeps the tab outside
-diffs. Padding, box and quote borders, a list item's continuation indent, code
-fences, a tool row's `⎿` elbow, spacer rows, and labels such as a collapsed
-box's `ctrl+o to expand` hint, a closed thinking block's `Thinking...`, a
-diff's ` ... ` row and a running command's spinner line are left out, so
-messages and boxes are one newline apart. List markers, and the `#` marks the
-transcript draws before a heading of level three or more, are part of their
-lines. A copy over several lines spells each Markdown quote as `> ` and indents
-a nested list item as its source nests it, both less what every selected line
-shares, so a selection inside one quote has no `>`. A table row copies as its
-cells, a tab apart, with a wrapped cell's rows joined. Rows without a recorded
+`/copy` uses, or OSC 52 where there are none, and keeps it highlighted. Quip
+renders Markdown in sent messages and replies. Add a language to a code
+fence, such as `rust` or `python`, for syntax highlighting. Unsupported
+languages and large blocks keep a plain code style.
+
+Quip copies Markdown source from the displayed preview. Select a whole
+table to keep its pipes and alignment row, or a whole code block to keep
+its fences, language and indentation. Soft wraps and terminal decorations
+stay out of the clipboard. Quip has no control over a terminal emulator's
+own screen selection.
+
+In tool output, a copy joins wrapped lines, keeps indentation and omits
+box borders, line numbers, folded text and status labels. A diff keeps
+its `+`, `-` or space column. Rows without a recorded
 source, such as the startup header, the startup listing and notices, are
 copied as drawn.
 

@@ -118,12 +118,17 @@ impl ParallelChildren {
         table: &ContextGrantTable,
         parent_window_tokens: u64,
     ) -> Option<Self> {
-        let pool = load.pool_tokens?;
+        let maximum = match (load.pool_tokens, load.fixed_row_window) {
+            (Some(pool), None) => pool,
+            (None, Some(window)) => window,
+            _ => return None,
+        };
         let slots = u64::from(load.chats_at_once);
         let ContextGrantTable::Ready {
             offered,
             minimum,
             full,
+            fallback,
             ..
         } = table
         else {
@@ -131,8 +136,9 @@ impl ParallelChildren {
         };
         // A separate full-window profile cannot share this ordinary pool.
         if slots == 0
+            || (*fallback && load.fixed_row_window.is_some())
             || *minimum == 0
-            || *full > pool
+            || *full > maximum
             || !(1..=*full).contains(&parent_window_tokens)
         {
             return None;
@@ -141,16 +147,29 @@ impl ParallelChildren {
             .iter()
             .copied()
             .filter(|tokens| (*minimum..=*full).contains(tokens))
-            .map(|tokens| ChildCount {
-                child_window_tokens: tokens,
-                while_parent_waits: slots.min(pool / tokens),
-                alongside_parent: (slots - 1).min((pool - parent_window_tokens) / tokens),
+            .map(|tokens| {
+                let (while_parent_waits, alongside_parent) = match load.pool_tokens {
+                    Some(pool) => (
+                        slots.min(pool / tokens),
+                        (slots - 1).min((pool - parent_window_tokens) / tokens),
+                    ),
+                    None => (slots, slots - 1),
+                };
+                ChildCount {
+                    child_window_tokens: tokens,
+                    while_parent_waits,
+                    alongside_parent,
+                }
             })
             .collect();
         (!by_window.is_empty()).then_some(Self {
             parent_window_tokens,
             by_window,
-            note: "Maximum simultaneous child requests at each size. A model request reserves its whole window until it finishes. Tools and waits release it. Other work, agent limits and shared writers can reduce concurrency.",
+            note: if load.fixed_row_window.is_some() {
+                "Maximum simultaneous child requests at each size. Each request occupies one fixed Mac row, even at a smaller window. Cache writes, other work and agent limits can reduce concurrency."
+            } else {
+                "Maximum simultaneous child requests at each size. A model request reserves its whole window until it finishes. Tools and waits release it. Other work, agent limits and shared writers can reduce concurrency."
+            },
         })
     }
 }
@@ -206,6 +225,9 @@ impl ChatInference {
         if let Some(why) = child_route_error(&parent, row) {
             return Err(why.into());
         }
+        // A replacement can publish between the load and the grant reads.
+        // Omit live counts if they belong to a previous generation.
+        let generation = self.managed.as_ref().map(|routes| routes.capacity());
         let (backend, load) = match (&row.external, &self.managed) {
             (Some(_), _) => ("external", None),
             (None, Some(routes)) => ("local", routes.child_load(id)),
@@ -213,17 +235,37 @@ impl ChatInference {
         };
         let grants = self.grants();
         let windows = grants.windows(row);
+        let load = load.filter(|_| {
+            self.managed
+                .as_ref()
+                .zip(generation.as_ref())
+                .is_some_and(|(routes, previous)| {
+                    std::sync::Arc::ptr_eq(previous, &routes.capacity()) && routes.is_available()
+                })
+        });
         let mut full_windows_at_once = None;
         let mut parallel_children = None;
         if let Some(load) = &load
-            && let Some(pool) = load.pool_tokens
+            && (load.pool_tokens.is_some() || load.fixed_row_window.is_some())
             && let Some(full) = windows.full_window_tokens
             && let Some(table) = grants.table(id)
         {
-            full_windows_at_once = Some((pool / full).min(u64::from(load.chats_at_once)));
             let context = self.context_of(id);
-            let parent_window = context.effective(context.target(id, &parent, observed.as_ref()));
+            let target = context.target(id, &parent, observed.as_ref());
+            // A saved larger window can require a separate generation.
+            // Don't silently size it as a participant in the fixed rows.
+            let parent_window = if load.fixed_row_window.is_some() {
+                target.unwrap_or_else(|| context.effective(None))
+            } else {
+                context.effective(target)
+            };
             parallel_children = ParallelChildren::estimate(load, table, parent_window);
+            full_windows_at_once = match load.pool_tokens {
+                Some(pool) => Some((pool / full).min(u64::from(load.chats_at_once))),
+                None => parallel_children
+                    .as_ref()
+                    .map(|_| u64::from(load.chats_at_once)),
+            };
         }
         serde_json::to_value(Capacity {
             model: id,
@@ -244,6 +286,7 @@ mod tests {
     fn worker() -> (ChildLoad, ContextGrantTable) {
         (
             ChildLoad {
+                fixed_row_window: None,
                 current_copy_window_tokens: None,
                 pool_tokens: Some(726_784),
                 chats_at_once: 5,
@@ -317,5 +360,55 @@ mod tests {
         assert!(ParallelChildren::estimate(&load, &stopped, 262_144).is_none());
         load.pool_tokens = None;
         assert!(ParallelChildren::estimate(&load, &table, 262_144).is_none());
+    }
+
+    #[test]
+    fn checked_mac_rows_charge_each_child_one_row_at_every_window() {
+        let mut load = ChildLoad {
+            fixed_row_window: Some(131_072),
+            current_copy_window_tokens: None,
+            pool_tokens: None,
+            chats_at_once: 4,
+            running: 2,
+            waiting: 1,
+        };
+        let table = ContextGrantTable::Ready {
+            fallback: false,
+            offered: vec![32_768, 65_536, 131_072],
+            minimum: 32_768,
+            default: 131_072,
+            full: 131_072,
+            model_limit: 1_048_576,
+        };
+        for slots in [4, 3, 1] {
+            load.chats_at_once = slots;
+            let estimate = ParallelChildren::estimate(&load, &table, 65_536).unwrap();
+            let counts: Vec<_> = estimate
+                .by_window
+                .iter()
+                .map(|row| {
+                    (
+                        row.child_window_tokens,
+                        row.while_parent_waits,
+                        row.alongside_parent,
+                    )
+                })
+                .collect();
+            let n = u64::from(slots);
+            assert_eq!(
+                counts,
+                [(32_768, n, n - 1), (65_536, n, n - 1), (131_072, n, n - 1)]
+            );
+        }
+        assert!(ParallelChildren::estimate(&load, &table, 1_048_576).is_none());
+        let mut fallback = table.clone();
+        if let ContextGrantTable::Ready { fallback, .. } = &mut fallback {
+            *fallback = true;
+        }
+        assert!(ParallelChildren::estimate(&load, &fallback, 65_536).is_none());
+        load.fixed_row_window = Some(65_536);
+        assert!(ParallelChildren::estimate(&load, &table, 65_536).is_none());
+        load.fixed_row_window = None;
+        assert!(ParallelChildren::estimate(&load, &table, 65_536).is_none());
     }
 }

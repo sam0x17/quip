@@ -6000,6 +6000,27 @@ async fn engine_restart_sends_one_forced_request_alongside_a_pending_receipt() {
                 Some("status read failed"),
             ),
             (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "The llama.cpp router stopped, but Quip could not confirm that all workers exited. Automatic loading is off. Check the GPU driver before running `quip engine start`.",
+                ))),
+                Some("The llama.cpp router stopped"),
+            ),
+            (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "Quip still cannot confirm that all llama.cpp workers exited. Check the GPU driver before trying again.",
+                ))),
+                Some("Quip still cannot confirm"),
+            ),
+            (
+                Some(Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "status read failed. The llama.cpp router stopped, but Quip could not confirm that all workers exited. Automatic loading is off.",
+                ))),
+                Some("status read failed"),
+            ),
+            (
                 Some(Ok(engine_status_from(EngineBackend::None, None))),
                 Some("outcome unknown"),
             ),
@@ -6035,7 +6056,16 @@ async fn engine_restart_sends_one_forced_request_alongside_a_pending_receipt() {
                 panic!("restart needs a separate receipt");
             };
             if let Some(expected) = expected {
-                let message = result.unwrap_err();
+                let failure = result.unwrap_err();
+                let message = match &failure {
+                    RestartFailure::WorkerExitUnconfirmed(diagnosis) => *diagnosis,
+                    RestartFailure::Other(message) => message.as_str(),
+                };
+                assert_eq!(
+                    matches!(failure, RestartFailure::WorkerExitUnconfirmed(_)),
+                    matches!(expected, "The llama.cpp router stopped" | "Quip still cannot confirm"),
+                    "{message}"
+                );
                 assert!(message.contains(expected), "{message}");
                 let uncertain = matches!(expected, "status read failed" | "outcome unknown");
                 assert_eq!(message.contains("outcome unknown"), uncertain, "{message}");
@@ -6081,7 +6111,7 @@ async fn engine_restart_reports_an_unavailable_daemon_and_reopens_on_version_mis
         worker.handle(Action::RestartEngine).await.unwrap();
         assert!(matches!(
             rx.recv().await,
-            Some(Update::EngineRestarted(Err(message))) if message.contains("not sent")
+            Some(Update::EngineRestarted(Err(RestartFailure::Other(message)))) if message.contains("not sent")
         ));
     })
     .await

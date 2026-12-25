@@ -271,9 +271,8 @@ impl Control {
 struct Health {
     pid: u32,
     status: String,
-    /// Read only for a capacity probe's record, and leniently: every
-    /// production start and status check reads `/health`, and a change in
-    /// this part of it must not fail them.
+    /// The rows probe requires the guard ceiling. Keep parsing lenient
+    /// so a missing or changed field leaves ordinary status checks usable.
     #[serde(default)]
     engine_pool: Option<serde_json::Value>,
 }

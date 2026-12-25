@@ -532,10 +532,21 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
     // resident. Admission charges just the aliases actually in use.
     let tokens = plan::round_down(free / slope);
     let multi = models.len() > 1 || models[0].sequences > 1;
-    let margin = if multi { 1024 + tokens.div_ceil(50) } else { 0 };
+    // Throttling admission does not reconfigure the scheduler or its
+    // cache writer. Keep the original reserve and fixed costs while
+    // pricing concurrent growth at the number of live grants.
+    let margin = if models.len() > 1 || plan.stages_rows() {
+        1024 + tokens.div_ceil(50)
+    } else {
+        0
+    };
     let usable = tokens.saturating_sub(margin).saturating_mul(slope);
     let fixed = models.iter().fold(0u64, |total, model| {
-        total.saturating_add(model.bytes_per_row.saturating_mul(model.sequences as u64))
+        total.saturating_add(
+            model
+                .bytes_per_row
+                .saturating_mul(model.staged_sequences as u64),
+        )
     });
     let mut single = 0;
     let mut agents = 0u8;

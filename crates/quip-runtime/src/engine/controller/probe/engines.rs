@@ -427,10 +427,14 @@ impl ProbeEngines for OmlxProbeEngines {
     }
 
     fn row_client(&self) -> Option<(OmlxOracle, RecallSpec)> {
-        Some((
-            OmlxOracle::new(self.engine.as_ref()?).ok()?,
-            self.spec.clone(),
-        ))
+        let EnginePlan::Omlx(plan) = &*self.plan else {
+            return None;
+        };
+        let oracle = self
+            .engine
+            .as_ref()?
+            .row_oracle(plan.probe_model(), self.rows?)?;
+        Some((oracle, self.spec.clone()))
     }
 
     async fn start(

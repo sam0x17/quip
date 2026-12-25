@@ -1,5 +1,7 @@
 mod source;
 
+pub(crate) use source::fenced_lines;
+
 use super::{
     EditDiff, Entry, Item, MAX_SCAN_BYTES, Rows, agent,
     diff::{DiffRole, DiffView},

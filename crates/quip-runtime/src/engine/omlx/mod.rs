@@ -147,6 +147,8 @@ impl OmlxStatus {
 }
 
 struct AdmissionState {
+    pid: u32,
+    limits: config::LaunchLimits,
     open: AtomicBool,
     transition: Arc<RwLock<()>>,
     address: SocketAddrV4,
@@ -171,6 +173,20 @@ pub struct OmlxLease {
 }
 
 impl OmlxAdmission {
+    /// Probe and production must agree on the process and on every
+    /// dimension of a fixed launch before using its row evidence.
+    fn matches_rows(&self, pid: u32, rows: crate::capacity::elastic::rows_check::Rows) -> bool {
+        let state = &self.0;
+        pid != 0
+            && pid == state.pid
+            && state.open.load(Ordering::Acquire)
+            && state.aliases.len() == 1
+            && state.models.len() == 1
+            && state.directories.len() == 1
+            && state.limits.scheduler == u32::from(rows.count)
+            && matches!(state.limits.windows.as_slice(), [window] if u64::from(*window) == rows.window)
+    }
+
     pub fn aliases(&self) -> &[String] {
         &self.0.aliases
     }
@@ -361,6 +377,8 @@ impl OmlxEngine {
             pid,
             control,
             admission: OmlxAdmission(Arc::new(AdmissionState {
+                pid,
+                limits: prepared.limits.clone(),
                 open: AtomicBool::new(false),
                 transition: Arc::new(RwLock::new(())),
                 address,
@@ -406,6 +424,22 @@ impl OmlxEngine {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Only a retained probe generation can supply the row client.
+    /// Several catalog entries share their first alias.
+    pub(in crate::engine) fn row_oracle(
+        &self,
+        model: &str,
+        rows: crate::capacity::elastic::rows_check::Rows,
+    ) -> Option<OmlxOracle> {
+        if self.probe.is_none()
+            || !self.admission.matches_rows(self.pid, rows)
+            || self.admission.models()[0] != model
+        {
+            return None;
+        }
+        OmlxOracle::new(self).ok()
     }
 
     pub fn admission(&self) -> OmlxAdmission {

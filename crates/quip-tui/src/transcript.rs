@@ -44,6 +44,7 @@ pub(crate) use agent::{AgentNames, names_in};
 pub(crate) use diff::{DiffView, EditFile};
 pub(crate) use group::Live;
 pub(crate) use saved::{INSPECTION_ROWS, wrap_inspection};
+pub(crate) use tool::fenced_lines;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -2208,7 +2209,7 @@ impl Entry {
                             }
                             if matches!(section.kind, Kind::Markdown) {
                                 rows.markdown_cached(
-                                    section.body.trim(),
+                                    &section.body,
                                     width,
                                     base,
                                     MarkdownOptions::default(),
@@ -2568,8 +2569,8 @@ impl Rows {
         let live = cache.is_some();
         // Tabs can expand a bounded live tail past the Markdown reader's
         // input limit. This source has already been sanitized.
-        if live && text.len() > MAX_NODE_BYTES {
-            self.padded(text, width, style, style, false);
+        if live && text.len() + 3 * text.matches('\t').count() > MAX_NODE_BYTES {
+            self.padded(&text.replace('\t', "    "), width, style, style, false);
             return;
         }
         let (lines, sources) = render_cached(text, content_width, style, options, cache);
@@ -2577,7 +2578,7 @@ impl Rows {
         // live preview, wrap the sanitized source instead so the bounded
         // row queue keeps the newest output and offers inspection.
         if live && lines.len() == crate::markdown::MAX_ROWS {
-            self.padded(text, width, style, style, false);
+            self.padded(&text.replace('\t', "    "), width, style, style, false);
             return;
         }
         for (mut line, source) in lines.into_iter().zip(sources) {
@@ -2868,9 +2869,14 @@ impl Builder {
         let mut scan = initial_scan;
         let (title, title_cut) = sanitize(title, self.remaining().min(256), &mut scan);
         self.bytes += title.len();
-        let (body, body_cut) = sanitize(body, self.remaining().min(limits.0), &mut scan);
+        let (body, body_cut) = sanitize_body(
+            body,
+            self.remaining().min(limits.0),
+            &mut scan,
+            matches!(kind, Kind::Markdown),
+        );
         self.scan_remaining -= initial_scan - scan;
-        self.bytes += body.len();
+        self.bytes += body.len() + 3 * body.matches('\t').count();
         self.omitted |= title_cut || body_cut;
         self.omitted_text |= body_cut && matches!(kind, Kind::Markdown);
         self.sections.push(Section {
@@ -3654,6 +3660,17 @@ enum Escape {
 }
 
 fn sanitize(text: &str, limit: usize, scan_remaining: &mut usize) -> (String, bool) {
+    sanitize_body(text, limit, scan_remaining, false)
+}
+
+/// Keep tabs in Markdown until its renderer expands them, so a source
+/// selection can restore them. Charge the full four display bytes either way.
+fn sanitize_body(
+    text: &str,
+    mut limit: usize,
+    scan_remaining: &mut usize,
+    markdown: bool,
+) -> (String, bool) {
     let mut output = String::new();
     let mut state = Escape::Normal;
     for character in text.chars() {
@@ -3722,7 +3739,12 @@ fn sanitize(text: &str, limit: usize, scan_remaining: &mut usize) -> (String, bo
                 if output.len().saturating_add(4) > limit {
                     return (output, true);
                 }
-                output.push_str("    ");
+                if markdown {
+                    output.push('\t');
+                    limit -= 3;
+                } else {
+                    output.push_str("    ");
+                }
             }
             '\n' | '\u{2028}' | '\u{2029}' => {
                 if output.len() == limit {
@@ -6081,6 +6103,40 @@ mod tests {
         let hidden = lines(&mut transcript, 80);
         assert!(hidden.contains("Context compacted"));
         assert!(!hidden.contains("Context compacted ("));
+    }
+
+    #[test]
+    fn sent_messages_render_markdown_and_color_fenced_code_on_their_own_background() {
+        use crate::palette::{TestPalette, role};
+        let _theme = TestPalette::Dark.install();
+        for sender in [Role::User, Role::Assistant] {
+            let mut transcript = Transcript::new();
+            let body = "**Example**\n\n~~~rust\nfn run() {\n  /* start\n     end */ let x = \"界\";\n}\n~~~";
+            let background = if sender == Role::User {
+                role("userMessageBg").bg
+            } else {
+                role("text").bg
+            };
+            transcript.append(&node(NodePayload::Message(Message::text(sender, body))));
+            let rows = transcript.rows(60);
+            let style = |token: &str| {
+                rows.iter()
+                    .flat_map(|row| &row.spans)
+                    .find(|span| span.content == token)
+                    .unwrap_or_else(|| panic!("missing {token:?} in {rows:?}"))
+                    .style
+            };
+            assert!(style("Example").add_modifier.contains(Modifier::BOLD));
+            for (token, name) in [
+                ("fn", "syntaxKeyword"),
+                ("run", "syntaxFunction"),
+                ("end", "syntaxComment"),
+                ("界", "syntaxString"),
+            ] {
+                assert_eq!(style(token).fg, role(name).fg, "{token}");
+                assert_eq!(style(token).bg, background, "{token}");
+            }
+        }
     }
 
     #[test]

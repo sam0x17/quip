@@ -1088,6 +1088,10 @@ struct Slot {
 /// session identities or count other models sharing the same engine.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ChildLoad {
+    /// On a checked Mac layout each request occupies one whole row,
+    /// even when the chat chooses a smaller window.
+    #[serde(skip)]
+    pub fixed_row_window: Option<u64>,
     /// Independent workers can serve a smaller window than the default
     /// child grant. A larger request waits for a different layout.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1171,6 +1175,11 @@ impl ManagedInference {
         rows: Option<(Rows, Duration, u32)>,
         variable: Option<switching::VariablePlan>,
     ) -> RuntimeResult<Self> {
+        if admission.aliases().first() != Some(&first.profile().model) {
+            return Err(engine_error(
+                "the provider does not serve the staged Mac alias",
+            ));
+        }
         let (residency, stores) = StoreGate::bind(&admission, idle, rows, variable)?;
         let mut slots = Vec::with_capacity(admission.aliases().len());
         for (slot, (alias, model)) in admission
@@ -1422,7 +1431,7 @@ impl ManagedInference {
         if let Some(pool) = self.fixed_pool(model) {
             return pool.status();
         }
-        Some(self.checked_pool(model)?.pool_status())
+        self.checked_pool(model)?.pool_status()
     }
 
     /// The original measurement remains the basis for the chat window
@@ -1470,10 +1479,17 @@ impl ManagedInference {
             return None;
         }
         // Request a snapshot, so observation cannot grant work or expire a row.
-        let (running, waiting) =
-            self.count_activity(false, Some(&mut Default::default()), Some(model));
+        let mut snapshot = Default::default();
+        let (running, waiting) = self.count_activity(false, Some(&mut snapshot), Some(model));
+        let fixed_row_window = self.checked_rows(model).map(|rows| rows.window);
+        // A closed ledger or a worker that exited before route revocation
+        // no longer publishes a pool. Its checked layout is historical.
+        if fixed_row_window.is_some() && snapshot.pool.is_none() {
+            return None;
+        }
         let chats_at_once = self.checked_sequences(model).unwrap_or(count as u32);
         Some(ChildLoad {
+            fixed_row_window,
             current_copy_window_tokens: None,
             pool_tokens: self.fixed_pool(model).and_then(FixedPool::shared_tokens),
             chats_at_once,
@@ -1631,7 +1647,7 @@ impl ManagedInference {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::omlx::AdmissionState;
+    use crate::engine::omlx::{AdmissionState, config::LaunchLimits};
     use std::{net::SocketAddrV4, sync::atomic::AtomicBool};
 
     #[test]
@@ -1657,6 +1673,12 @@ mod tests {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
+            pid: 1,
+            limits: LaunchLimits {
+                scheduler: 1,
+                budget: 96 << 30,
+                windows: vec![65_536; 2],
+            },
             address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8901),
             api_key: "synthetic-managed-key".into(),
             aliases: vec!["local-qwen4".into(), "local-qwen4-2".into()],
@@ -1704,8 +1726,10 @@ mod tests {
     fn five_chats_share_four_mac_instances_and_reuse_the_first_free_one() {
         let (mut admission, provider) = row_fixture();
         let state = Arc::get_mut(&mut admission.0).unwrap();
+        state.limits.scheduler = 1;
         for index in 2..=4 {
             state.aliases.push(format!("local-qwen4-{index}"));
+            state.limits.windows.push(65_536);
             state.models.push("qwen4-abliterated".to_string());
             state
                 .directories
@@ -1747,6 +1771,8 @@ mod tests {
         use quip_models::catalog::{CASCADE_ID, DEFAULT_MODEL_ID, MAC_CASCADE_PROFILE};
         let (mut admission, provider) = row_fixture();
         let state = Arc::get_mut(&mut admission.0).unwrap();
+        state.limits.scheduler = 1;
+        state.limits.windows.push(65_536);
         state.aliases.push(MAC_CASCADE_PROFILE.model_alias.into());
         state.models.push(CASCADE_ID.into());
         state.directories.push(format!("{CASCADE_ID}-instance-1"));
@@ -1774,6 +1800,12 @@ mod tests {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
+            pid: 1,
+            limits: LaunchLimits {
+                scheduler: 2,
+                budget: 96 << 30,
+                windows: vec![65_536],
+            },
             address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
             api_key: "synthetic-managed-key".into(),
             aliases: vec!["local-qwen4".into()],
@@ -1793,7 +1825,10 @@ mod tests {
 
     impl ManagedInference {
         pub(crate) fn checked_row_fixture(rows: Rows) -> Self {
-            let (admission, provider) = row_fixture();
+            let (mut admission, provider) = row_fixture();
+            let state = Arc::get_mut(&mut admission.0).unwrap();
+            state.limits.scheduler = rows.count.into();
+            state.limits.windows[0] = rows.window as u32;
             Self::new(admission, provider, None, Some((rows, Duration::ZERO, 1))).unwrap()
         }
     }
@@ -1819,19 +1854,25 @@ mod tests {
         let mut live = Default::default();
         assert_eq!(routes.snapshot(&mut live), (1, 0));
         assert_eq!(live.pool.unwrap().occupied, 1);
+        assert_eq!(routes.checked_sequences("qwen4-abliterated"), Some(2));
         admission.0.open.store(false, Ordering::Release);
         let mut stopped = Default::default();
         assert_eq!(routes.snapshot(&mut stopped), (1, 0));
         assert!(stopped.pool.is_none());
+        assert!(routes.child_load("qwen4-abliterated").is_none());
+        assert!(routes.pool_status("qwen4-abliterated").is_none());
+        assert_eq!(routes.checked_sequences("qwen4-abliterated"), Some(1));
     }
 
     #[tokio::test]
     async fn a_burst_keeps_storage_and_residency_while_single_requests_release_at_once() {
-        let (admission, provider) = row_fixture();
         for rows in [
             None,
             Some((Rows::new(4, 65_536).unwrap(), Duration::from_millis(100), 1)),
         ] {
+            let (mut admission, provider) = row_fixture();
+            Arc::get_mut(&mut admission.0).unwrap().limits.scheduler =
+                rows.map_or(1, |(rows, _, _)| rows.count.into());
             let routes =
                 ManagedInference::new(admission.clone(), provider.clone(), None, rows).unwrap();
             let route = || {
@@ -2063,6 +2104,37 @@ mod tests {
         drop((first, next, lease, other));
         assert_eq!(routes.activity(), (0, 0));
         assert!(admission.0.transition.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_mac_row_oracle_requires_the_live_claim_and_exact_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let lease = engine_lease(root.path()).unwrap();
+        let probe = ProbeGenerations::create(root.path(), lease, "row-oracle").unwrap();
+        fs::write(probe.directory().join("fixed-rows"), []).unwrap();
+        let mut engine = crate::engine::omlx::tests::start_mock(probe.directory())
+            .await
+            .unwrap();
+        let rows = Rows::new(2, 65_536).unwrap();
+        let model = "qwen4-abliterated";
+        assert!(engine.row_oracle(model, rows).is_none());
+        engine.probe = Some(probe.claim_engine().unwrap());
+        assert!(engine.row_oracle(model, rows).is_some());
+        // These models share their first alias.
+        let other = "qwen4-standard";
+        assert_eq!(
+            catalog_entry(other).unwrap().mac_profile.model_alias,
+            engine.admission().aliases()[0]
+        );
+        assert!(engine.row_oracle(other, rows).is_none());
+        for wrong in [Rows::new(4, 65_536).unwrap(), Rows::new(2, 32_768).unwrap()] {
+            assert!(engine.row_oracle(model, wrong).is_none());
+        }
+        assert!(probe.claim_engine().is_err());
+        engine.stop(false).await.unwrap();
+        assert!(engine.row_oracle(model, rows).is_none());
+        assert!(probe.claim_engine().is_ok());
+        probe.finish().unwrap();
     }
 
     #[tokio::test]

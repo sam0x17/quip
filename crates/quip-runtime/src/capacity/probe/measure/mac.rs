@@ -12,7 +12,7 @@ use crate::capacity::{
     ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome, grouped,
     plan::{
         GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context,
-        instances::plan_mac_with_reserve,
+        instances::{mac_budget_with_reserve, plan_mac_with_reserve},
     },
     probe::{
         Abort, Answer, Clock, GuardRejection, MacContract, MacSample, MacWatch, OracleError,
@@ -450,16 +450,34 @@ where
             match stepped {
                 Stepped::Done(Ok(loaded)) => {
                     let resident = watch.summary().footprint.map(|footprint| footprint.end);
-                    step.resident_bytes = resident;
-                    self.state.steps.push(step);
                     let Some(resident) = resident else {
                         return Err(End::Failed(
                             "the probe engine's memory footprint could not be read".into(),
                         ));
                     };
-                    self.state.resident_bytes = Some(resident);
-                    if let Some(ceiling) = loaded.guard_ceiling_bytes {
-                        self.state.conditions.omlx_final_ceiling_bytes = Some(ceiling);
+                    if self.state.checking.is_some() {
+                        // This is a different process. Its guard can move with
+                        // other workloads, but cannot exceed the staged ceiling.
+                        // The sampler separately enforces the probe budget.
+                        let ceiling = mac_budget_with_reserve(
+                            self.inputs.memory_bytes,
+                            self.inputs.os_reserve_percent,
+                        );
+                        if !matches!(loaded.guard_ceiling_bytes, Some(limit) if (1..=ceiling).contains(&limit))
+                        {
+                            return Err(End::Failed(
+                                "The Mac rows probe could not verify the memory guard. The previous limits stay in place.".into()
+                            ));
+                        }
+                    } else {
+                        // Keep the ordinary validation as the last step of
+                        // its report, with that engine's own load readings.
+                        step.resident_bytes = Some(resident);
+                        self.state.steps.push(step);
+                        self.state.resident_bytes = Some(resident);
+                        if let Some(ceiling) = loaded.guard_ceiling_bytes {
+                            self.state.conditions.omlx_final_ceiling_bytes = Some(ceiling);
+                        }
                     }
                     self.state.loaded = true;
                 }
@@ -474,7 +492,9 @@ where
                 Stepped::Aborted { abort, .. } => {
                     step.outcome = abort.outcome();
                     step.detail = Some(abort.to_string());
-                    self.state.steps.push(step);
+                    if self.state.checking.is_none() {
+                        self.state.steps.push(step);
+                    }
                     let kind = classify_abort(&abort, None, self.state.budget_bytes);
                     if kind == AbortKind::Foreign && !retried {
                         retried = true;

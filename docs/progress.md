@@ -4,6 +4,20 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Linux recovery tests simulate a worker outliving its router, a changed
+boot ID, an intervening stop and a failed launch on the new boot. The
+recovery attempt leaves the daemon reachable. The engine status and
+restart messages identify the host that needs attention.
+
+The terminal uses the existing source highlighter for fenced code in
+chat. Fullscreen selections track Markdown source through styled spans,
+wrapped tables and code fences. A selection becomes invalid when its
+link destination changes, even when the visible label stays the same.
+
+Mac capacity tests bind the model, worker process, context limits and
+scheduler to the staged launch. A checked row can serve one request at a
+time. The parent can release its row while it waits for children.
+
 An isolated terminal test selects part of a draft, sends Ctrl-X or a
 terminal-forwarded Cmd-X, and checks the clipboard and Undo. If the
 clipboard refuses the write, the text stays selected. A separate check

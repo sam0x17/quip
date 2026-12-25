@@ -1,5 +1,7 @@
 //! Styled, bounded Markdown previews for the interactive transcript.
 
+pub(crate) mod copy;
+
 use crate::{
     links::{self, RowLinks},
     palette::role,
@@ -64,9 +66,8 @@ pub(crate) fn render_markdown(
     render_markdown_sourced(text, width, style, options).0
 }
 
-/// [`render_markdown`] with each row's [`RowSource`]: soft wraps join, and code fences, rules
-/// and table borders hold no source text, while a code block's indent, a quote's border and a
-/// list item's continuation indent are decoration.
+/// Rendered Markdown with source coordinates for selections. Generated borders and
+/// padding have no source. Real fences, rules and table delimiters are preserved.
 #[cfg(test)]
 pub(crate) fn render_markdown_sourced(
     text: &str,
@@ -118,7 +119,11 @@ pub(crate) fn render_cached(
         },
     };
     let mut lines = match parse(&source) {
-        Some(nodes) => renderer.render_blocks(&nodes, width, style, true, cache),
+        Some(nodes) => {
+            let mut lines = renderer.render_blocks(&nodes, width, style, true, cache);
+            copy::Document::attach(text, &source, &nodes, &mut lines);
+            lines
+        }
         None => {
             if let Some(cache) = cache {
                 cache.blocks.clear();
@@ -211,6 +216,7 @@ struct Renderer<'a> {
 /// text belongs to.
 #[derive(Default)]
 struct Cells {
+    spelling: copy::Spelling,
     spans: Vec<Span<'static>>,
     links: Vec<Option<Arc<str>>>,
 }
@@ -219,6 +225,10 @@ impl Cells {
     /// One span of text outside any link.
     fn plain(span: Span<'static>) -> Self {
         Self {
+            spelling: copy::Spelling {
+                bytes: span.content.len(),
+                ..Default::default()
+            },
             spans: vec![span],
             links: vec![None],
         }
@@ -233,6 +243,7 @@ impl Cells {
         if text.is_empty() {
             return;
         }
+        self.spelling.bytes += text.len();
         if let (Some(last), Some(last_link)) = (self.spans.last_mut(), self.links.last())
             && last.style == style
             && last_link.as_ref() == link
@@ -502,26 +513,40 @@ impl Renderer<'_> {
             Event::Start(Tag::List(_)) => self.list(node, width, style, 0, 0),
             Event::Start(Tag::Table(columns)) => self.table(node, columns.len(), width, style),
             Event::Start(Tag::HtmlBlock) => {
-                let html = strip_comments(&self.source[node.range.clone()]);
-                if html.trim().is_empty() {
+                let raw = &self.source[node.range.clone()];
+                let mut cells = Cells::default();
+                let mut rest = 0;
+                for skip in comments(raw).chain(std::iter::once(raw.len()..raw.len())) {
+                    let text = &raw[rest..skip.start];
+                    let visible = if cells.spelling.bytes == 0 {
+                        text.trim_start()
+                    } else {
+                        text
+                    };
+                    let start = node.range.start + skip.start - visible.len();
+                    let visible = if skip.start == raw.len() {
+                        visible.trim_end()
+                    } else {
+                        visible
+                    };
+                    let before = cells.spelling.bytes;
+                    cells.push(visible, self.text_style(style));
+                    cells.spell(before, start..start + visible.len());
+                    rest = skip.end;
+                }
+                if cells.spelling.bytes == 0 {
                     Rows::default()
                 } else {
-                    wrap(
-                        Cells::plain(Span::styled(html.trim().to_owned(), self.text_style(style))),
-                        width,
-                    )
+                    wrap(cells, width)
                 }
             }
             Event::Rule => {
-                let mut rows = Rows::default();
-                rows.push_with(
-                    Line::styled(
-                        "─".repeat(width.min(80)),
-                        style.patch(role("mdCodeBlockBorder")),
-                    ),
-                    RowSource::SYNTHETIC,
-                );
-                rows
+                let mut rule = Cells::plain(Span::styled(
+                    "─".repeat(width.min(80)),
+                    style.patch(role("mdCodeBlockBorder")),
+                ));
+                rule.spell(0, node.range.clone());
+                wrap(rule, width)
             }
             _ => wrap(self.inline(std::slice::from_ref(node), style), width),
         }
@@ -563,12 +588,17 @@ impl Renderer<'_> {
         let mut queue: VecDeque<Cow<'_, Node<'_>>> = nodes.iter().map(Cow::Borrowed).collect();
         while let Some(node) = queue.pop_front() {
             let raw = &self.source[node.range.clone()];
+            let before = cells.spelling.bytes;
+            let mut origin = node.range.clone();
             match &node.event {
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
                     ..
-                }) => self.link(&node, *link_type, dest_url, style, cells, drop_space),
+                }) => {
+                    self.link(&node, *link_type, dest_url, style, cells, drop_space);
+                    continue;
+                }
                 Event::Start(tag) => {
                     let nested = match tag {
                         Tag::Emphasis => style.add_modifier(Modifier::ITALIC),
@@ -578,11 +608,13 @@ impl Renderer<'_> {
                         }
                         Tag::Strikethrough => {
                             cells.push_linked(raw, text_style, link);
+                            cells.spell(before, origin);
                             continue;
                         }
                         _ => style,
                     };
                     self.append_inline(&node.children, nested, cells, drop_space, within);
+                    continue;
                 }
                 Event::Text(_) => {
                     // Text that the parser split, at an escape or a delimiter that opened
@@ -598,6 +630,7 @@ impl Renderer<'_> {
                         queue.pop_front();
                         self.push_source(&mut text, &last, drop_space);
                     }
+                    origin = last.end - text.len()..last.end;
                     match within {
                         Within::Text => {
                             let url_end =
@@ -605,11 +638,20 @@ impl Renderer<'_> {
                             if let Some(covered) = url_end {
                                 skip_covered(&mut queue, covered);
                             }
+                            continue;
                         }
                         Within::Link(target) => cells.push_linked(&text, text_style, target),
                     }
                 }
-                Event::Code(text) => cells.push_linked(text, style.patch(role("mdCode")), link),
+                Event::Code(text) => {
+                    cells.push_linked(text, style.patch(role("mdCode")), link);
+                    let fence = raw.bytes().take_while(|&b| b == b'`').count();
+                    let inside = raw
+                        .get(fence..raw.len().saturating_sub(fence))
+                        .unwrap_or("");
+                    origin.start += fence + usize::from(inside.len() > text.len());
+                    origin.end = origin.start + text.len();
+                }
                 Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
                     *drop_space = cells
                         .spans
@@ -621,6 +663,7 @@ impl Renderer<'_> {
                 Event::TaskListMarker(_) => {}
                 _ => cells.push_linked(raw, text_style, link),
             }
+            cells.spell(before, origin);
         }
     }
 
@@ -680,7 +723,40 @@ impl Renderer<'_> {
                 (Some(first), Some(last)) => &self.source[first.range.start..last.range.end],
                 _ => "",
             };
+            let before = cells.spelling.bytes;
             self.link_suffix(cells, text, &target, style);
+            // On terminals without hyperlinks an inline URL occupies real
+            // cells of its own. Include only the selected portion of it.
+            if cells.spelling.bytes > before
+                && let Some(last) = node.children.last()
+                && let Some(rest) = self.source.get(last.range.end..node.range.end)
+                && let Some(url) = rest.strip_prefix("](").and_then(|s| s.strip_suffix(')'))
+            {
+                // Map the parentheses separately. Even if the parser
+                // normalized the URL, its visible suffix must be selected
+                // before a whole-link copy can add the destination.
+                let open = last.range.end + 1;
+                let close = node.range.end - 1;
+                let start = before + 2;
+                let end = start + target.len();
+                cells.map_part(start - 1..start, open..open + 1);
+                let raw = url.trim_start();
+                let raw = raw.strip_prefix('<').unwrap_or(raw);
+                let at = open + 1 + url.len() - raw.len();
+                if let Some(len) = cells.spell_escaped(start, &target, at, raw) {
+                    debug_assert!(at + len <= close);
+                } else {
+                    // An entity can stand for multiple UTF-8 bytes.
+                    // Keep it atomic when the terminal shows its expansion.
+                    let raw = raw
+                        .split_ascii_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('>');
+                    cells.map_part(start..end, at..at + raw.len());
+                }
+                cells.map_part(end..end + 1, close..close + 1);
+            }
         }
     }
 
@@ -706,10 +782,13 @@ impl Renderer<'_> {
                 .patch(role("mdLink"))
                 .add_modifier(Modifier::UNDERLINED),
         );
-        let draw = |cells: &mut Cells, shown: &str, target: &str| {
+        let base = end - text.len();
+        let draw = |cells: &mut Cells, shown: &str, target: &str, raw: Range<usize>| {
+            let before = cells.spelling.bytes;
             let linked = (self.options.hyperlinks && links::valid_target(target))
                 .then(|| Arc::<str>::from(target));
             cells.push_linked(shown, link_style, linked.as_ref());
+            cells.spell(before, raw);
             if linked.is_none() {
                 self.link_suffix(cells, shown, target, style);
             }
@@ -728,16 +807,31 @@ impl Renderer<'_> {
         }
         let mut from = 0;
         for found in found {
+            let before = cells.spelling.bytes;
             cells.push(&text[from..found.range.start], text_style);
-            draw(cells, &text[found.range.clone()], &found.target);
+            cells.spell(before, base + from..base + found.range.start);
+            draw(
+                cells,
+                &text[found.range.clone()],
+                &found.target,
+                base + found.range.start..base + found.range.end,
+            );
             from = found.range.end;
         }
+        let before = cells.spelling.bytes;
         let Some((start, url)) = beyond else {
             cells.push(&text[from..], text_style);
+            cells.spell(before, base + from..end);
             return None;
         };
         cells.push(&text[from..start], text_style);
-        draw(cells, &self.source[url.range.clone()], &url.target);
+        cells.spell(before, base + from..base + start);
+        draw(
+            cells,
+            &self.source[url.range.clone()],
+            &url.target,
+            url.range.clone(),
+        );
         Some(url.range.end)
     }
 
@@ -804,23 +898,44 @@ impl Renderer<'_> {
             CodeBlockKind::Indented => String::new(),
         };
         let border = style.patch(role("mdCodeBlockBorder"));
-        let mut lines = wrap(
-            Cells::plain(Span::styled(format!("```{language}"), border)),
-            width,
-        )
-        .synthetic();
+        let mut offset = node.range.start;
+        let mut physical = self.source[node.range.clone()]
+            .split_inclusive('\n')
+            .map(|line| {
+                let start = offset;
+                offset += line.len();
+                start..start + line.trim_end_matches('\n').len()
+            });
+        let mut opening = Cells::plain(Span::styled(format!("```{language}"), border));
+        let fenced = matches!(kind, CodeBlockKind::Fenced(_));
+        if fenced && let Some(range) = physical.next() {
+            let raw = &self.source[range.clone()];
+            let info = raw.trim_start().trim_start_matches(['~', '`']).trim_start();
+            let start = range.end - info.len();
+            opening.spell_fence(range.start..start);
+            opening.spell_escaped(3, &language, start, info);
+        }
+        let mut lines = wrap(opening, width);
+        if !fenced {
+            lines = lines.synthetic();
+        }
+        let has_body = !content.is_empty();
         let content = content.strip_suffix('\n').unwrap_or(&content);
-        for line in content.split('\n') {
+        for line in crate::transcript::fenced_lines(&language, content) {
             if lines.len() == MAX_ROWS {
                 break;
             }
-            let mut next = wrap(
-                Cells::plain(Span::styled(
-                    format!("  {line}"),
-                    style.patch(role("mdCodeBlock")),
-                )),
-                width,
-            );
+            let mut cells = Cells::plain(Span::styled("  ", style.patch(role("mdCodeBlock"))));
+            for span in line {
+                cells.push(&span.content, style.patch(span.style));
+            }
+            if has_body && let Some(range) = physical.next() {
+                let len = cells.spelling.bytes - 2;
+                if range.len() >= len {
+                    cells.spell(2, range.end - len..range.end);
+                }
+            }
+            let mut next = wrap(cells, width);
             // The first row's two-column indent is the block's, not the code's. When the
             // code's first word did not fit beside the indent, the wrap dropped the indent
             // from the screen, the code's own with it, and a copy puts the code's back.
@@ -835,7 +950,18 @@ impl Renderer<'_> {
             lines.append(&mut next);
         }
         if lines.len() < MAX_ROWS {
-            let mut closing = wrap(Cells::plain(Span::styled("```", border)), width).synthetic();
+            let mut closing = Cells::plain(Span::styled("```", border));
+            let range = physical.next().filter(|raw| {
+                let closing = self.source[raw.clone()].trim();
+                fenced && (closing.ends_with("```") || closing.ends_with("~~~"))
+            });
+            if let Some(range) = range.clone() {
+                closing.spell_fence(range);
+            }
+            let mut closing = wrap(closing, width);
+            if range.is_none() {
+                closing = closing.synthetic();
+            }
             closing.truncate(MAX_ROWS - lines.len());
             lines.append(&mut closing);
         }
@@ -1041,18 +1167,18 @@ fn unescape_punctuation(source: &str) -> String {
     text
 }
 
-fn strip_comments(text: &str) -> String {
-    let mut rest = text;
-    let mut output = String::new();
-    while let Some((before, comment)) = rest.split_once("<!--") {
-        output.push_str(before);
-        match comment.split_once("-->") {
-            Some((_, after)) => rest = after,
-            None => return output,
-        }
-    }
-    output.push_str(rest);
-    output
+/// Byte ranges suppressed by the HTML block renderer, including any
+/// whitespace in a comment and the rest of an unterminated comment.
+fn comments(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = offset + text[offset..].find("<!--")?;
+        let after = start + 4;
+        offset = text[after..]
+            .find("-->")
+            .map_or(text.len(), |at| after + at + 3);
+        Some(start..offset)
+    })
 }
 
 fn source_list_marker(raw: &str, ordered: bool) -> Option<&str> {
@@ -1149,6 +1275,7 @@ impl Renderer<'_> {
                 // Each cell's columns, which a copy takes without the borders.
                 let mut sourced = Vec::with_capacity(widths.len());
                 let mut links = Vec::new();
+                let mut pieces = Vec::new();
                 let mut column = 2;
                 for (index, &width) in widths.iter().enumerate() {
                     let mut padding = width;
@@ -1157,6 +1284,9 @@ impl Renderer<'_> {
                         padding -= line.width();
                         output.extend(line.spans);
                         wraps = source.wraps;
+                        if let Some(parts) = source.pieces {
+                            pieces.extend(parts.iter().map(|piece| piece.shifted(column as u16)));
+                        }
                         links.extend(
                             source
                                 .links
@@ -1189,6 +1319,7 @@ impl Renderer<'_> {
                         // The rows of one table row make one line of a copy.
                         wraps: (line_index + 1 < height).then_some(0),
                         cells: Some(sourced.into()),
+                        pieces: (!pieces.is_empty()).then(|| pieces.into()),
                         links: (!links.is_empty()).then(|| links.into()),
                         ..RowSource::default()
                     },
@@ -1209,10 +1340,10 @@ impl Renderer<'_> {
         let raw = self.source[node.range.clone()]
             .trim_end_matches('\n')
             .to_owned();
-        wrap(
-            Cells::plain(Span::styled(raw, self.text_style(style))),
-            width,
-        )
+        let range = node.range.start..node.range.start + raw.len();
+        let mut cells = Cells::plain(Span::styled(raw, self.text_style(style)));
+        cells.spell(0, range);
+        wrap(cells, width)
     }
 }
 
@@ -1296,6 +1427,12 @@ impl Segment {
 }
 
 fn wrap(cells: Cells, width: usize) -> Rows {
+    let mut rows = wrap_cells(&cells, width);
+    cells.attach(&mut rows);
+    rows
+}
+
+fn wrap_cells(cells: &Cells, width: usize) -> Rows {
     let mut rows = Rows::default();
     let mut tokens = Vec::new();
     let mut token = Segment::default();
@@ -1720,6 +1857,36 @@ mod tests {
             plain(partial, 40, MarkdownOptions::default()),
             ["Here", "", "```rust", "  fn main() {}", "```"]
         );
+    }
+
+    #[test]
+    fn code_colors_preserve_graphemes_wraps_and_literal_links() {
+        let body = "  let x = \"界\"\u{301}   + 42;\n\n    /* 👩‍💻\nhttps://example.org */";
+        let options = MarkdownOptions::user().hyperlinks(true);
+        for width in [1, 3, 5, 9, 16, 80] {
+            let rows = |language| {
+                let opening = format!("```{language}");
+                let text = format!("{opening}\n{body}\n```");
+                let (lines, sources) =
+                    render_markdown_sourced(&text, width, Style::default(), options);
+                lines
+                    .iter()
+                    .zip(sources)
+                    .skip(opening.len().div_ceil(usize::from(width)))
+                    .map(|(line, source)| {
+                        assert!(source.links.is_none());
+                        assert!(
+                            !line
+                                .spans
+                                .iter()
+                                .any(|span| span.content.starts_with('\u{301}'))
+                        );
+                        (line.to_string(), source.start, source.wraps, source.lead)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows("rust"), rows("text"), "width {width}");
+        }
     }
 
     #[test]

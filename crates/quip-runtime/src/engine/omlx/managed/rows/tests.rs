@@ -25,16 +25,41 @@ fn routes() -> ManagedInference {
     ManagedInference::variable_row_fixture(8901)
 }
 
+fn variable_plan(model_id: &str) -> switching::VariablePlan {
+    let entry = catalog_entry(model_id).unwrap();
+    switching::VariablePlan {
+        pid: 1,
+        bytes: 800_000,
+        copies: vec![switching::VariableCopy {
+            model_id: entry.id.into(),
+            alias: entry.mac_profile.model_alias.into(),
+            capacity: model(),
+        }],
+    }
+}
+
 impl ManagedInference {
     pub(crate) fn variable_row_fixture(port: u16) -> Self {
         let (admission, provider) = super::super::tests::row_fixture_at(port);
-        let plan = switching::VariablePlan {
-            pid: 1,
-            bytes: 800_000,
-            copies: vec![(admission.aliases()[0].clone(), model())],
-        };
+        let plan = variable_plan(MODEL);
         Self::with_layout(admission, provider, None, None, Some(plan)).unwrap()
     }
+}
+
+#[test]
+fn a_shared_default_alias_cannot_transfer_a_pool_between_qwen_models() {
+    let (admission, provider) = super::super::tests::row_fixture();
+    let plan = variable_plan("qwen4-standard");
+    assert_eq!(plan.copies[0].alias, admission.aliases()[0]);
+    assert_ne!(plan.copies[0].model_id, admission.models()[0]);
+    assert!(
+        ManagedInference::with_layout(admission.clone(), provider.clone(), None, None, Some(plan))
+            .is_err()
+    );
+    assert!(
+        ManagedInference::with_layout(admission, provider, None, None, Some(variable_plan(MODEL)))
+            .is_ok()
+    );
 }
 
 fn poll<F: Future + ?Sized>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
@@ -193,6 +218,7 @@ async fn invalid_sizes_and_generation_closure_cannot_dispatch() {
     pool.settle(31_744, 1_024).unwrap().await.unwrap();
     pool.begin(31_744, 1_024).unwrap();
     gate.ledger.close();
+    assert_eq!(routes.checked_sequences(MODEL), Some(1));
     assert!(pool.dispatched().is_err());
     drop(lease);
     assert_eq!(gate.ledger.activity(), Activity::default());
@@ -203,6 +229,7 @@ async fn a_second_alias_waits_for_residency_without_consuming_the_first_alias_po
     let (mut admission, _) = super::super::tests::row_fixture();
     let state = Arc::get_mut(&mut admission.0).unwrap();
     state.aliases.push("other".into());
+    state.limits.windows.push(32_768);
     state.models.push("second".into());
     state.directories.push("second-instance".into());
     let lease = admission.try_acquire(0).unwrap();
@@ -213,21 +240,17 @@ async fn a_second_alias_waits_for_residency_without_consuming_the_first_alias_po
     )
     .unwrap();
     drop(lease);
-    let primary = model();
-    let secondary = MacCopy {
-        sequences: 1,
-        staged_sequences: 1,
-        window: 32_768,
-        ..primary.clone()
-    };
-    let plan = switching::VariablePlan {
-        pid: 1,
-        bytes: 800_000,
-        copies: vec![
-            (admission.aliases()[0].clone(), primary),
-            (admission.aliases()[1].clone(), secondary),
-        ],
-    };
+    let mut plan = variable_plan(MODEL);
+    plan.copies.push(switching::VariableCopy {
+        model_id: "second".into(),
+        alias: "other".into(),
+        capacity: MacCopy {
+            sequences: 1,
+            staged_sequences: 1,
+            window: 32_768,
+            ..model()
+        },
+    });
     let routes =
         ManagedInference::with_layout(admission, provider, None, None, Some(plan)).unwrap();
     assert_eq!(routes.checked_sequences(MODEL), Some(2));
@@ -404,4 +427,45 @@ async fn resized_retry_restores_a_branch_summary_only_for_the_original_window() 
             assert_eq!(model.previous.len(), 1);
         }
     }
+}
+
+#[test]
+fn a_mac_pool_cannot_change_the_process_scheduler_or_context_after_staging() {
+    let (admission, provider) = super::super::tests::row_fixture();
+    let bind = |plan| {
+        ManagedInference::with_layout(admission.clone(), provider.clone(), None, None, Some(plan))
+    };
+    assert!(bind(variable_plan(MODEL)).is_ok());
+    let mut wrong = variable_plan(MODEL);
+    wrong.pid += 1;
+    assert!(bind(wrong).is_err(), "a different process");
+    let mut wrong = variable_plan(MODEL);
+    wrong.copies[0].capacity.staged_sequences += 1;
+    assert!(bind(wrong).is_err(), "a different scheduler cap");
+    let mut wrong = variable_plan(MODEL);
+    wrong.copies[0].capacity.window += 1;
+    assert!(bind(wrong).is_err(), "a larger context");
+}
+
+#[test]
+fn a_multi_request_scheduler_cannot_run_without_a_row_ledger() {
+    let (admission, provider) = super::super::tests::row_fixture();
+    assert!(ManagedInference::new(admission, provider, None, None).is_err());
+}
+
+#[test]
+fn fixed_rows_use_the_same_launch_limits_as_the_ledger() {
+    let (admission, provider) = super::super::tests::row_fixture();
+    let bind = |count, window, pid| {
+        ManagedInference::new(
+            admission.clone(),
+            provider.clone(),
+            None,
+            Some((Rows::new(count, window).unwrap(), Duration::ZERO, pid)),
+        )
+    };
+    assert!(bind(2, 65_536, 1).is_ok());
+    assert!(bind(4, 65_536, 1).is_err());
+    assert!(bind(2, 32_768, 1).is_err());
+    assert!(bind(2, 65_536, 2).is_err());
 }

@@ -111,7 +111,11 @@ async fn a_fixed_hold_cannot_prepare_after_ledger_closure() {
     let mut next = pool.settle(8_192, 4_096).unwrap();
     assert!(poll(&mut next).is_pending());
     assert!(pool.settle(8_192, 4_096).unwrap().await.is_err());
+    assert_eq!(routes.checked_sequences(MODEL), Some(2));
     gate.ledger.close();
+    assert_eq!(routes.checked_sequences(MODEL), Some(1));
+    assert!(routes.child_load(MODEL).is_none());
+    assert!(routes.pool_status(MODEL).is_none());
     drop(writer);
     assert!(next.await.is_err());
     assert!(pool.begin(8_192, 4_096).is_err());

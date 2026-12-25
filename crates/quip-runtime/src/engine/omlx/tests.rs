@@ -17,6 +17,11 @@ fn spare_port() -> NonZeroU16 {
 fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
     let mut fixture = PreparedOmlx {
         base: base.to_owned(),
+        limits: config::LaunchLimits {
+            scheduler: 1,
+            budget: 96 << 30,
+            windows: vec![65_536; 2],
+        },
         model_directory: base.join("models"),
         aliases: vec!["local-qwen4".to_owned(), "local-qwen4-2".to_owned()],
         models: vec!["qwen4-abliterated".to_owned(); 2],
@@ -28,6 +33,8 @@ fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
         api_key: FIXTURE_KEY.to_owned(),
     };
     if base.join("fixed-rows").exists() {
+        fixture.limits.scheduler = 2;
+        fixture.limits.windows.truncate(1);
         fixture.aliases.truncate(1);
         fixture.models.truncate(1);
         fixture.directories.truncate(1);

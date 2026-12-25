@@ -12,7 +12,15 @@ use crate::engine::{
 pub(super) struct VariablePlan {
     pub(super) pid: u32,
     pub(super) bytes: u64,
-    pub(super) copies: Vec<(String, MacCopy)>,
+    pub(super) copies: Vec<VariableCopy>,
+}
+
+/// Keep both identifiers from the checked layout. Different catalog
+/// models can serve the same default alias in successive generations.
+pub(super) struct VariableCopy {
+    pub(super) model_id: String,
+    pub(super) alias: String,
+    pub(super) capacity: MacCopy,
 }
 
 pub(super) fn bind(
@@ -49,18 +57,28 @@ impl Switch {
         };
         if !state.open.load(Ordering::Acquire)
             || plan.pid == 0
+            || plan.pid != state.pid
+            || plan.bytes > state.limits.budget
+            || plan.copies.len() != state.limits.windows.len()
             || invalid(&state.models)
             || invalid(&state.aliases)
             || invalid(&state.directories)
-            || plan.copies.iter().enumerate().any(|(i, (alias, copy))| {
-                alias != &state.aliases[i] || (i != 0 && copy.sequences != 1)
+            || plan.copies.iter().enumerate().any(|(i, copy)| {
+                copy.model_id != state.models[i]
+                    || copy.alias != state.aliases[i]
+                    || copy.capacity.window != u64::from(state.limits.windows[i])
+                    || copy.capacity.staged_sequences > state.limits.scheduler as usize
+                    || (i == 0 && copy.capacity.staged_sequences != state.limits.scheduler as usize)
+                    || (i != 0 && copy.capacity.sequences != 1)
             })
         {
-            return Err(engine_error("Mac pool does not match the staged aliases"));
+            return Err(engine_error(
+                "Mac pool does not match the running engine and its staged limits",
+            ));
         }
         let ledger = Ledger::new(Plan::Mac {
             bytes: plan.bytes,
-            copies: plan.copies.into_iter().map(|(_, copy)| copy).collect(),
+            copies: plan.copies.into_iter().map(|copy| copy.capacity).collect(),
         })
         .map_err(|_| engine_error("invalid Mac pool capacity"))?;
         Ok(Self {
@@ -133,14 +151,12 @@ mod tests {
     use std::task::{Context, Waker};
 
     fn plan(engine: &OmlxEngine) -> VariablePlan {
-        let copies = engine
-            .admission
-            .aliases()
-            .iter()
+        let copies = [("a", "local-qwen4"), ("b", "local-qwen4-2")]
+            .into_iter()
             .enumerate()
-            .map(|(i, alias)| {
+            .map(|(i, (model_id, alias))| {
                 let sequences = if i == 0 { 2 } else { 1 };
-                let copy = MacCopy {
+                let capacity = MacCopy {
                     weights: 700_000,
                     sequences,
                     staged_sequences: sequences,
@@ -151,7 +167,11 @@ mod tests {
                     store_fixed: Duration::from_secs(1),
                     store_per_token: Duration::from_micros(10),
                 };
-                (alias.clone(), copy)
+                VariableCopy {
+                    model_id: model_id.into(),
+                    alias: alias.into(),
+                    capacity,
+                }
             })
             .collect();
         VariablePlan {
@@ -164,7 +184,10 @@ mod tests {
     async fn fixture(root: &Path) -> OmlxEngine {
         let mut engine = start_mock(root).await.unwrap();
         // Give each of the fixture's two directories a separate catalog ID.
-        Arc::get_mut(&mut engine.admission.0).unwrap().models = vec!["a".into(), "b".into()];
+        let state = Arc::get_mut(&mut engine.admission.0).unwrap();
+        state.models = vec!["a".into(), "b".into()];
+        state.limits.scheduler = 2;
+        state.limits.budget = 1_360_000;
         engine
     }
 
@@ -349,11 +372,31 @@ mod tests {
                 .is_some()
         );
         let mut wrong = plan(&engine);
-        wrong.copies[0].1.sequences = 1;
+        wrong.bytes += 1;
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[1].capacity.window -= 1;
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[1].capacity.staged_sequences = 3;
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[1].model_id = "c".into();
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[0].model_id = "b".into();
+        wrong.copies[1].model_id = "a".into();
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[0].alias = "local-qwen4-2".into();
+        wrong.copies[1].alias = "local-qwen4".into();
+        assert!(bind(&admission, None, Some(wrong)).is_err());
+        let mut wrong = plan(&engine);
+        wrong.copies[0].capacity.sequences = 1;
         wrong.copies.reverse();
         assert!(bind(&admission, None, Some(wrong)).is_err());
         let mut wrong = plan(&engine);
-        wrong.copies[1].1 = wrong.copies[0].1.clone();
+        wrong.copies[1].capacity = wrong.copies[0].capacity.clone();
         assert!(bind(&admission, None, Some(wrong)).is_err());
         engine.stop(false).await.unwrap();
         assert!(bind(&admission, None, Some(plan(&engine))).is_err());

@@ -65,6 +65,15 @@ pub struct OmlxModel {
 /// what it always did.
 pub(crate) const OTHER_ALIAS_PREFIX: &str = "local-";
 
+/// The server has one scheduler and one memory guard. Context limits
+/// follow the alias order, including every instance of a model.
+#[derive(Clone)]
+pub(super) struct LaunchLimits {
+    pub(super) scheduler: u32,
+    pub(super) budget: u64,
+    pub(super) windows: Vec<u32>,
+}
+
 /// Private, staged configuration for one server generation.
 pub struct PreparedOmlx {
     pub(super) base: PathBuf,
@@ -75,6 +84,7 @@ pub struct PreparedOmlx {
     /// The instance directory under `models` of each alias, which oMLX
     /// names the model by in its admin routes, in the same order.
     pub(super) directories: Vec<String>,
+    pub(super) limits: LaunchLimits,
     pub(super) port: NonZeroU16,
     pub(super) api_key: String,
 }
@@ -593,6 +603,11 @@ impl OmlxConfig {
         // installer's perspective and a concurrent stage can never overwrite it.
         let staging_name = format!(".quip-omlx-{}", quip_types::CommandId::new());
         rustix::fs::mkdirat(&parent, &staging_name, PRIVATE_DIRECTORY).map_err(io::Error::from)?;
+        let mut limits = LaunchLimits {
+            scheduler: profile.inference_slots,
+            budget: mac_budget_with_reserve(host_memory_bytes, reserve),
+            windows: Vec::new(),
+        };
         type Slots = (Vec<String>, Vec<String>, Vec<String>);
         let result: Result<Slots, OmlxError> = (|| {
             let stage = File::from(
@@ -612,9 +627,8 @@ impl OmlxConfig {
             // oMLX 0.8.5 expresses its process-wide custom ceiling in GiB.
             // Keep the prefill guard and its lower Metal limit in effect.
             let mut capacity = capacity_settings(&profile);
-            let budget = mac_budget_with_reserve(host_memory_bytes, reserve);
             capacity["memory"]["memory_guard_custom_ceiling_gb"] =
-                json!(budget as f64 / GIB as f64);
+                json!(limits.budget as f64 / GIB as f64);
             let mut options = serde_json::Map::new();
             let (mut aliases, mut served, mut directories) = (Vec::new(), Vec::new(), Vec::new());
             for (staged, weights) in &models {
@@ -627,6 +641,7 @@ impl OmlxConfig {
                     rustix::fs::symlinkat(weights, &models_directory, &instance.directory)
                         .map_err(io::Error::from)?;
                     options.insert(instance.directory.clone(), instance.settings);
+                    limits.windows.push(staged.context_tokens);
                     aliases.push(instance.alias);
                     served.push(staged.entry.id.to_owned());
                     directories.push(instance.directory);
@@ -677,6 +692,7 @@ impl OmlxConfig {
         }
         let (aliases, models, directories) = result?;
         Ok(PreparedOmlx {
+            limits,
             aliases,
             models,
             directories,
@@ -1232,6 +1248,12 @@ mod tests {
                 )
                 .unwrap();
             let settings = read_json(prepared.base.join("settings.json"));
+            assert_eq!(prepared.limits.scheduler, 4);
+            assert_eq!(prepared.limits.windows, [131_072]);
+            assert_eq!(
+                prepared.limits.budget,
+                mac_budget_with_reserve(128 * GIB, DEFAULT_RESERVE)
+            );
             assert_eq!(settings["scheduler"]["max_concurrent_requests"], 4);
             assert_eq!(
                 settings["scheduler"],

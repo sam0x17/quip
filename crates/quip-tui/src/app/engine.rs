@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     keymap::Action::{AppClear, TuiSelectCancel},
-    network::Action,
+    network::{Action, RestartFailure},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use quip_runtime::RuntimePaths;
@@ -53,7 +53,7 @@ pub(super) enum Restart {
     /// Do not suggest another restart for that same attempt.
     Handled {
         lease: RunLease,
-        failed: bool,
+        advice: Option<String>,
     },
 }
 
@@ -76,11 +76,11 @@ impl Restart {
 }
 
 impl App {
-    fn driver_advice(&self) -> &'static str {
+    fn gpu_host(&self) -> &'static str {
         if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
-            "If the GPU driver stays stuck, save work and reboot the remote GPU host."
+            "the remote GPU host"
         } else {
-            "If the GPU driver stays stuck, save work and reboot this computer."
+            "this computer"
         }
     }
 
@@ -92,17 +92,15 @@ impl App {
             return None;
         }
         match self.restart {
-            Restart::Handled { lease, failed } if lease == run.lease() => {
-                return failed.then(|| {
-                    "Check `quip engine status` on the connected host before retrying.".into()
-                });
+            Restart::Handled { lease, ref advice } if lease == run.lease() => {
+                return advice.clone();
             }
             Restart::Pending => return Some(WAITING.into()),
             _ => {}
         }
         Some(format!(
-            "{diagnosis} Try /engine restart, then /run-resume.\n{}",
-            self.driver_advice()
+            "{diagnosis} If healthy, use /run-resume. If still stuck, try /engine restart.\nIf the GPU driver stays stuck, save work and reboot {}.",
+            self.gpu_host()
         ))
     }
 
@@ -206,33 +204,50 @@ impl App {
         }
     }
 
-    pub(super) fn engine_restarted(&mut self, result: Result<(), String>) {
-        self.restart = match self.run.as_ref() {
-            Some(run) if load_failure(run).is_some() => Restart::Handled {
-                lease: run.lease(),
-                failed: result.is_err(),
-            },
-            _ => Restart::Idle,
-        };
+    pub(super) fn engine_restarted(&mut self, result: Result<(), RestartFailure>) {
+        let stalled = self
+            .run
+            .as_ref()
+            .filter(|run| load_failure(run).is_some())
+            .map(Run::lease);
         if self.status == WAITING {
             self.status.clear();
         }
-        match result {
-            Ok(()) => self.notice(
-                "Quip reports the inference engine restarted. Use /run-resume in any interrupted chat to continue."
-                    .into(),
-            ),
-            Err(mut message) => {
-                if message.contains("Quip could not confirm that all workers exited.")
-                    || message
-                        .contains("Quip still cannot confirm that all llama.cpp workers exited.")
-                {
+        let advice = match result {
+            Ok(()) => {
+                self.notice(
+                    "Quip reports the inference engine restarted. Use /run-resume in any interrupted chat to continue."
+                        .into(),
+                );
+                None
+            }
+            Err(RestartFailure::WorkerExitUnconfirmed(diagnosis)) => {
+                let host = self.gpu_host();
+                let mut message = format!(
+                    "Engine restart failed. {diagnosis} Check the GPU driver. If it stays stuck, save work and reboot {host}."
+                );
+                let mut follow_up = format!(
+                    "After reboot, check `quip engine status` on {host}.\nRun `quip engine start` there only if the engine is still stopped."
+                );
+                if stalled.is_some() {
+                    follow_up.push_str(" Once running, use /run-resume.");
+                } else {
+                    // Without a blocked turn the dock has no recovery hint.
                     message.push(' ');
-                    message.push_str(self.driver_advice());
+                    message.push_str(&follow_up);
                 }
                 self.transcript.add_error(message);
+                Some(follow_up)
             }
-        }
+            Err(RestartFailure::Other(message)) => {
+                self.transcript.add_error(message);
+                Some("Check `quip engine status` on the connected host before retrying.".into())
+            }
+        };
+        self.restart = match stalled {
+            Some(lease) => Restart::Handled { lease, advice },
+            None => Restart::Idle,
+        };
     }
 }
 
@@ -283,7 +298,7 @@ mod tests {
             app.update(Update::Run(Some(run.clone())));
             let text = draw(&mut app, 24);
             assert!(
-                text.contains("Model loading stalled. Try /engine restart, then /run-resume."),
+                text.contains("Model loading stalled. If healthy, use /run-resume. If still stuck, try /engine restart."),
                 "{text}"
             );
             assert_eq!(text.matches("/engine restart").count(), 1, "{text}");
@@ -336,15 +351,19 @@ mod tests {
             text.contains("Load stalled. Worker may still be running."),
             "{text}"
         );
-        assert!(text.contains("/engine restart, then /run-resume"), "{text}");
+        assert!(
+            text.contains("If healthy, use /run-resume. If still stuck, try /engine restart."),
+            "{text}"
+        );
         assert!(
             text.contains("save work and reboot the remote GPU host"),
             "{text}"
         );
         assert!(!text.contains("reboot this computer"));
         app.update(Update::EngineRestarted(Err(
-            "Engine restart failed. Quip still cannot confirm that all llama.cpp workers exited."
-                .into(),
+            RestartFailure::WorkerExitUnconfirmed(
+                "Quip still cannot confirm that all llama.cpp workers exited.",
+            ),
         )));
         let message = notices(&mut app).join(" ");
         assert!(
@@ -352,9 +371,66 @@ mod tests {
             "{message}"
         );
         let text = draw(&mut app, 24);
-        assert!(text.contains("quip engine status"), "{text}");
+        assert!(
+            text.contains("check `quip engine status` on the remote GPU host"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Run `quip engine start` there only if the engine is still stopped."),
+            "{text}"
+        );
         assert!(!text.contains("/engine restart"));
-        assert!(!text.contains("/run-resume"));
+        assert!(text.contains("Once running, use /run-resume."), "{text}");
+        assert_eq!(text.matches("/run-resume").count(), 1, "{text}");
+        assert!(!text.contains("outcome unknown"), "{text}");
+    }
+
+    #[test]
+    fn engine_restart_reports_the_stopped_router_without_a_blocked_turn() {
+        let mut app = App::default();
+        app.update(Update::EngineRestarted(Err(RestartFailure::WorkerExitUnconfirmed(
+            "The llama.cpp router stopped, but Quip could not confirm that all workers exited. Automatic loading is off.",
+        ))));
+        let text = notices(&mut app).join(" ");
+        assert!(
+            text.contains("Engine restart failed. The llama.cpp router stopped"),
+            "{text}"
+        );
+        assert!(text.contains("Automatic loading is off."), "{text}");
+        assert!(
+            text.contains("save work and reboot this computer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("check `quip engine status` on this computer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("only if the engine is still stopped"),
+            "{text}"
+        );
+        assert!(!text.contains("outcome unknown"), "{text}");
+        assert!(!text.contains("/run-resume"), "{text}");
+        assert!(matches!(app.restart, Restart::Idle));
+    }
+
+    #[test]
+    fn engine_restart_lost_reply_never_suggests_start_or_reboot() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Blocked;
+        run.reason = Some(STALL.into());
+        app.update(Update::Run(Some(run)));
+        app.update(Update::EngineRestarted(Err(RestartFailure::Other(
+            "Engine restart outcome unknown.".into(),
+        ))));
+        let text = draw(&mut app, 24);
+        assert!(text.contains("outcome unknown"), "{text}");
+        assert!(text.contains("quip engine status"), "{text}");
+        assert!(!text.contains("quip engine start"), "{text}");
+        assert!(!text.contains("reboot"), "{text}");
+        assert!(!text.contains("/engine restart"), "{text}");
+        assert!(!text.contains("/run-resume"), "{text}");
     }
 
     #[test]
@@ -516,9 +592,9 @@ mod tests {
         assert!(draw(&mut app, 24).contains("→ Restart engine"));
         press(&mut app, KeyCode::Enter, &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::RestartEngine)));
-        app.update(Update::EngineRestarted(Err(
+        app.update(Update::EngineRestarted(Err(RestartFailure::Other(
             "Engine restart outcome unknown.".into(),
-        )));
+        ))));
         let text = notices(&mut app).join(" ");
         assert!(text.contains("outcome unknown"), "{text}");
         assert!(!text.contains("/run-resume"));
@@ -538,7 +614,9 @@ mod tests {
         draw(&mut app, 24);
         press(&mut app, KeyCode::Enter, &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::RestartEngine)));
-        app.update(Update::EngineRestarted(Err("Engine is busy.".into())));
+        app.update(Update::EngineRestarted(Err(RestartFailure::Other(
+            "Engine is busy.".into(),
+        ))));
         let text = notices(&mut app).join(" ");
         assert!(text.contains("Engine is busy."), "{text}");
         assert!(!text.contains("/run-resume"));

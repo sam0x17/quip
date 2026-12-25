@@ -13,10 +13,13 @@ const MAX_MARKS: usize = 256;
 type Mark = (Range<usize>, Style);
 
 fn marks(path: &str, text: &str) -> Option<Vec<Mark>> {
+    source_marks(Path::new(path).extension()?.to_str()?, text)
+}
+
+fn source_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
     if text.len() > MAX_BYTES {
         return None;
     }
-    let extension = Path::new(path).extension()?.to_str()?;
     let mut marks = Vec::new();
     if extension.eq_ignore_ascii_case("toml") {
         let document = toml_edit::Document::parse(text).ok()?;
@@ -175,6 +178,35 @@ fn code_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
     (!marks.is_empty()).then_some(marks)
 }
 
+// Use only the first word of the info string. Rust fences can also
+// include options after a comma, as in `rust,no_run`.
+fn fence_marks(info: &str, text: &str) -> Option<Vec<Mark>> {
+    let name = info.split_ascii_whitespace().next()?.split(',').next()?;
+    if name.len() > "typescript".len() {
+        return None;
+    }
+    let language = name.to_ascii_lowercase();
+    let extension = match language.as_str() {
+        "rust" => "rs",
+        "python" | "python3" => "py",
+        "javascript" | "node" | "nodejs" => "js",
+        "typescript" => "ts",
+        "shell" | "sh-session" => "sh",
+        other => other,
+    };
+    source_marks(extension, text)
+}
+
+/// Highlight the sanitized body in one pass so multi-line tokens keep
+/// their style. The Markdown renderer still owns wrapping and indentation.
+pub(crate) fn fenced_lines<'a>(info: &str, text: &'a str) -> impl Iterator<Item = Vec<Span<'a>>> {
+    styled_lines(
+        text,
+        fence_marks(info, text).unwrap_or_default(),
+        role("mdCodeBlock"),
+    )
+}
+
 pub(super) fn draw(
     rows: &mut Rows,
     width: u16,
@@ -184,16 +216,24 @@ pub(super) fn draw(
     path: Option<&str>,
 ) {
     let plain = rows.theme.tool_output;
-    let lines = text.split('\n').take(limit);
     let Some(marks) = path.and_then(|path| marks(path, text)) else {
-        for line in lines {
+        for line in text.split('\n').take(limit) {
             rows.padded(line, width, plain, base, true);
         }
         return;
     };
-    let mut rest = marks.as_slice();
+    for spans in styled_lines(text, marks, plain).take(limit) {
+        rows.styled(&spans, width, base, true);
+    }
+}
+
+fn styled_lines(text: &str, marks: Vec<Mark>, plain: Style) -> impl Iterator<Item = Vec<Span<'_>>> {
+    let mut rest = marks.into_iter().peekable();
     let mut offset = 0;
-    for line in lines {
+    text.split('\n').map(move |line| {
+        if rest.peek().is_none() {
+            return vec![Span::styled(line, plain)];
+        }
         // A syntax boundary can fall inside a combining sequence. Choose
         // the style of its first byte and never split a displayed grapheme.
         let mut spans = Vec::new();
@@ -201,11 +241,11 @@ pub(super) fn draw(
         let mut style = plain;
         for (index, _) in line.grapheme_indices(true) {
             let at = offset + index;
-            while rest.first().is_some_and(|(range, _)| range.end <= at) {
-                rest = &rest[1..];
+            while rest.peek().is_some_and(|(range, _)| range.end <= at) {
+                rest.next();
             }
             let next = rest
-                .first()
+                .peek()
                 .filter(|(range, _)| range.contains(&at))
                 .map_or(plain, |(_, style)| *style);
             if next != style {
@@ -217,9 +257,9 @@ pub(super) fn draw(
             }
         }
         spans.push(Span::styled(&line[start..], style));
-        rows.styled(&spans, width, base, true);
         offset += line.len() + 1;
-    }
+        spans
+    })
 }
 
 #[cfg(test)]
@@ -244,6 +284,28 @@ mod tests {
             marks("small.rs", &"let ".repeat(MAX_MARKS)).unwrap().len(),
             MAX_MARKS
         );
+    }
+
+    #[test]
+    fn fence_aliases_share_the_file_lexers_and_work_limits() {
+        for (info, extension, text) in [
+            ("Rust,no_run", "rs", "let x = 42;"),
+            ("python3 linenums", "py", "def show():"),
+            ("JavaScript", "js", "const text = 'ok';"),
+            ("typescript", "ts", "interface List {}"),
+            ("shell", "sh", "echo $value"),
+            ("JSON", "json", r#"{"ready": true}"#),
+            ("toml", "toml", "n = 17"),
+            ("markdown", "md", "# Title"),
+        ] {
+            let expected = marks(&format!("sample.{extension}"), text).unwrap();
+            assert_eq!(fence_marks(info, text), Some(expected), "{info}");
+        }
+        for info in ["", "text", "test.rs", "other rust"] {
+            assert!(fence_marks(info, "fn run() {}").is_none());
+        }
+        assert!(fence_marks("rust", &"let ".repeat(MAX_MARKS + 1)).is_none());
+        assert!(fence_marks("rust", &format!("let x = {}", "1".repeat(MAX_BYTES))).is_none());
     }
 
     #[test]

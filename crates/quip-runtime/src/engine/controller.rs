@@ -37,6 +37,8 @@ mod gpu_switch;
 #[cfg(test)]
 mod independent;
 mod probe;
+#[cfg(target_os = "linux")]
+mod reboot;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod rejoin;
 mod removal;
@@ -45,6 +47,13 @@ mod window;
 #[cfg(test)]
 pub(crate) use probe::ProbeScript;
 pub(crate) use probe::{PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop};
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn simulate_previous_boot(state: &Path) {
+    let directory = Directory::open(state).unwrap().unwrap();
+    directory.write(INTENT_FILE, INHIBITED, || Ok(())).unwrap();
+    reboot::remember_on(&directory, "6bbde578-6405-40e2-9217-b0b500aef0e3".into());
+}
 
 pub(super) const INTENT_FILE: &str = "inference-engine";
 pub(super) const INHIBITED: &[u8] = b"inhibited-v1\n";
@@ -2265,6 +2274,21 @@ impl EngineController {
             inhibited,
             relaunch_pending: None,
         };
+        #[cfg(target_os = "linux")]
+        let managed = {
+            let mut managed = managed;
+            if inhibited
+                && !draining
+                && matches!(managed.plan.as_ref(), EnginePlan::Llama(_))
+                && reboot::take(&managed.directory)
+                && let Err(error) = managed.start(paths).await
+            {
+                eprintln!(
+                    "quip: could not restore the engine after reboot: {error}. Check `quip engine status`."
+                );
+            }
+            managed
+        };
         config.engine_routes = Some(managed.routes.clone());
         Ok((
             Self {
@@ -2632,9 +2656,28 @@ impl EngineController {
                     managed.start(paths).await?;
                     Vec::new()
                 }
-                EngineCommand::Stop { force } => managed.stop(force).await?,
+                EngineCommand::Stop { force } => {
+                    // Even if the old worker is still exiting, an explicit
+                    // stop supersedes a pending restart on the next boot.
+                    #[cfg(target_os = "linux")]
+                    if managed.inhibited && managed.retired.is_some() {
+                        managed.record_intent(true)?;
+                    }
+                    managed.stop(force).await?
+                }
                 EngineCommand::Restart { force } => {
-                    let affected = managed.stop(force).await?;
+                    #[cfg(target_os = "linux")]
+                    let was_running = !managed.inhibited && managed.process.is_some();
+                    let stopped = managed.stop(force).await;
+                    #[cfg(target_os = "linux")]
+                    if stopped.is_err()
+                        && was_running
+                        && managed.inhibited
+                        && managed.retired.is_some()
+                    {
+                        reboot::remember(&managed.directory);
+                    }
+                    let affected = stopped?;
                     managed.start(paths).await?;
                     affected
                 }
@@ -2658,6 +2701,8 @@ impl Managed {
                 || Ok(()),
             )
             .map_err(state_error)?;
+        #[cfg(target_os = "linux")]
+        reboot::forget(&self.directory);
         self.inhibited = inhibited;
         if inhibited {
             // An explicit stop supersedes any deferred launch. A later
@@ -2745,16 +2790,7 @@ impl Managed {
             .launch_selected_inventory(paths, models.as_deref(), devices.as_deref())
             .await?;
         self.process = Some(process);
-        if let Err(error) = self.record_intent(false) {
-            self.process
-                .as_mut()
-                .expect("newly launched engine")
-                .force_stop()
-                .await?;
-            self.finish_retirement().await?;
-            return Err(error);
-        }
-        self.publish_generation(paths, config, models.is_some())
+        self.publish_generation(paths, config, models.is_some(), true)
             .await?;
         if models.is_some() {
             // The pending preview could have changed while shutdown was deferred.
@@ -2791,7 +2827,7 @@ impl Managed {
         self.release_retired()?;
         let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
         self.process = Some(process);
-        self.publish_generation(paths, config, only.is_some())
+        self.publish_generation(paths, config, only.is_some(), false)
             .await?;
         self.relaunch_pending = None;
         Ok(())
@@ -2803,8 +2839,9 @@ impl Managed {
         paths: &RuntimePaths,
         mut config: ExecutionConfig,
         keep_pending: bool,
+        enable: bool,
     ) -> Result<()> {
-        let result = self.commit_generation(paths, &mut config, keep_pending);
+        let result = self.commit_generation(paths, &mut config, keep_pending, enable);
         if result.is_err()
             && let Some(process) = &mut self.process
         {
@@ -2821,13 +2858,15 @@ impl Managed {
         paths: &RuntimePaths,
         config: &mut ExecutionConfig,
         keep_pending: bool,
+        enable: bool,
     ) -> Result<()> {
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         rejoin::before_publish();
         // A stop wins before any measurement or diagnostic is written.
         // A later stop applies to the newly published generation. A failed
         // attempt leaves the decision open for the one rollback.
-        let stopped = self.routes.swap_stopped.lock().expect("swap stop mutex");
+        let routes = self.routes.clone();
+        let stopped = routes.swap_stopped.lock().expect("swap stop mutex");
         if *stopped {
             return Err(state_error("the engine swap was stopped"));
         }
@@ -2837,6 +2876,16 @@ impl Managed {
         // It holds new work until a compatible worker is ready.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let _guard = accept_inventory(paths, &mut self.process)?;
+        // A failed inventory must leave a stopped engine inhibited, including
+        // after a one-shot reboot recovery. Swapping a running worker has no
+        // effect on the user's saved choice.
+        if enable && let Err(error) = self.record_intent(false) {
+            // The rename may have succeeded before a directory sync failed.
+            if self.inhibited {
+                self.record_intent(true)?;
+            }
+            return Err(error);
+        }
         let capacity = Arc::new(GenerationCapacity::with_health(
             config,
             Some(&self.routes.health),
