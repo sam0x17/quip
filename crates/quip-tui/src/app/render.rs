@@ -167,6 +167,7 @@ impl App {
         self.logo_visible
             || (self.view.editor_logo.is_some()
                 && (self.is_working()
+                    || !self.active_agents().is_empty()
                     || self.running_shell().is_some()
                     || self.compaction.is_some()
                     || self.branch_summary_working()))
@@ -1473,23 +1474,16 @@ impl App {
         }
         // Reserve room before appending the other controls. Their
         // status and any attachment transfer still take priority.
-        let notice = self.service_notice.as_ref().map(|notice| {
-            let prefix = if self.anonymous.active() {
-                "[anonymous · RAM only] "
-            } else if self.fresh.id.is_some() {
-                "[unsaved] "
-            } else {
-                ""
-            };
-            let available = width.saturating_sub(prefix.width() + 3);
-            let label = notice.label(self.background_job_count() > 0, available.saturating_sub(1));
-            cwd = truncate(
-                &safe_text(&cwd),
-                available.saturating_sub(label.width()),
-                "…",
-            );
-            label
-        });
+        let cwd_prefix = if self.anonymous.active() {
+            "[anonymous · RAM only] "
+        } else if self.fresh.id.is_some() {
+            "[unsaved] "
+        } else {
+            ""
+        };
+        // Measure what will be drawn. A tab in a project path or a
+        // blocked reason can expand into several cells.
+        cwd = safe_text(&cwd).replace('\n', " ");
         let controls = jobs && !self.dialog_open() && self.search.is_none();
         let chat = self.keymap.text(TuiInputSubmit);
         let can_chat = controls
@@ -1499,6 +1493,11 @@ impl App {
                 .as_ref()
                 .zip(self.branch.as_ref())
                 .is_some_and(|(session, branch)| self.can_chat(session, branch));
+        const RESUME: &str = " · /goal resume";
+        let mut primary = String::new();
+        let mut goal_chat = false;
+        let mut required = 0;
+        let mut action_hint = None;
         if self.live_goal().is_none()
             && let Some(run) = &self.run
             && matches!(run.state, RunState::Interrupted | RunState::Blocked)
@@ -1511,88 +1510,172 @@ impl App {
             let mut hint = state.to_owned();
             let unknown = self.visible_unknown(run.id);
             if self.ephemeral && unknown {
-                hint.push_str(" · /new");
+                primary.push_str(" · /new");
             } else if (!can_chat || !unknown) && self.engine_recovery().is_none() {
-                hint.push_str(" · /run-resume");
+                primary.push_str(" · /run-resume");
             }
-            if can_chat && !chat.is_empty() && !self.ephemeral {
-                hint.push_str(&format!(" · {chat} chat"));
-            }
-            let available = width.saturating_sub(hint.width() + 3);
-            cwd = if available >= 4 {
-                format!("{} • {hint}", truncate(&cwd, available, "…"))
-            } else {
-                hint
-            };
-        }
-        if let Some(goal) = visible_card(self.goal.as_ref()) {
-            // Some cards include a shortcut in the reason. Only advertise
-            // resume once, alongside the other available actions.
-            let resume = " · /goal resume";
-            let mut caption = format!("goal {}", card_status(goal).trim_end_matches(resume));
-            if controls {
-                match goal.status {
-                    quip_types::GoalStatusKind::Running | quip_types::GoalStatusKind::Waiting => {
-                        let key = self.keymap.text(AppClear);
-                        if !key.is_empty() {
-                            caption.push_str(&format!(" · {key} pause"));
-                        }
-                    }
-                    quip_types::GoalStatusKind::Paused | quip_types::GoalStatusKind::Blocked
-                        if !self.is_working() && self.started_goal.is_none() =>
-                    {
-                        if can_chat {
-                            if !chat.is_empty() {
-                                caption.push_str(&format!(" · {chat} chat"));
-                            }
-                            let key = self.keymap.text(AppMessageFollowUp);
-                            let queue = format!(" · {key} queue for goal");
-                            if !key.is_empty()
-                                && caption.width() + queue.width() + resume.width() <= width
-                            {
-                                caption.push_str(&queue);
-                            }
-                        }
-                        if self.engine_recovery().is_none() {
-                            caption.push_str(resume);
-                        }
-                    }
-                    _ => {}
+            hint.push_str(&primary);
+            required = cwd_prefix.width() + hint.width();
+            action_hint = Some(hint);
+        } else if let Some(goal) = self.live_goal().filter(|_| controls) {
+            if self.active_goal() {
+                let key = self.keymap.text(AppClear);
+                if !key.is_empty() {
+                    primary = format!(" · {key} pause");
+                }
+            } else if !self.is_working() && self.started_goal.is_none() {
+                goal_chat = can_chat;
+                if self.engine_recovery().is_none() {
+                    primary.push_str(RESUME);
                 }
             }
-            // Long project paths should not hide the goal controls.
-            if !goal.status.is_terminal() && controls {
-                let available = width.saturating_sub(caption.width() + 3);
-                cwd = if available >= 4 {
-                    truncate(&cwd, available, "…")
+            required = cwd_prefix.width()
+                + "goal ".width()
+                + status_label(goal.status).width()
+                + primary.width();
+        }
+        let load = if self.service_notice.is_none() && self.connection.is_none() {
+            self.models.load_label(Instant::now())
+        } else {
+            None
+        };
+        // Reserve the primary action first, then any loading or error
+        // notice. The version only uses room left after the other controls.
+        let mut right = match &load {
+            Some(super::models::LoadLabel::Status(text))
+                if text.width() + required.max(10) + 2 <= width =>
+            {
+                Line::styled(text.clone(), role("accent"))
+            }
+            _ => Line::default(),
+        };
+        let mut left_width = if right.spans.is_empty() {
+            width
+        } else {
+            width - right.width() - 2
+        };
+        // Reserve the service notice before optional hints and the path.
+        // A notice that cannot fit beside the primary action waits.
+        let notice = self.service_notice.as_ref().and_then(|notice| {
+            let room = left_width.saturating_sub(required.max(cwd_prefix.width()) + 3);
+            let label = notice.label(self.background_job_count() > 0, room);
+            (!label.is_empty() && (required == 0 || label.width() <= room)).then_some(label)
+        });
+        let service_width = notice.as_ref().map_or(0, |s| s.width() + 3);
+        let available = left_width.saturating_sub(cwd_prefix.width() + service_width);
+        if let Some(hint) = &mut action_hint
+            && can_chat
+            && !chat.is_empty()
+            && !self.ephemeral
+        {
+            let extra = format!(" · {chat} chat");
+            if hint.width() + extra.width() <= available {
+                hint.push_str(&extra);
+            }
+        }
+        let mut trailing = None;
+        if let Some(goal) = visible_card(self.goal.as_ref()) {
+            let goal_action = if goal.status.is_terminal() {
+                ""
+            } else {
+                primary.as_str()
+            };
+            let room = available.saturating_sub(goal_action.width());
+            let status = safe_text(&card_status(goal)).replace('\n', " ");
+            let mut caption = format!("goal {}", status.trim_end_matches(RESUME));
+            if caption.width() > room && !goal_action.is_empty() {
+                let label = format!("goal {}", status_label(goal.status));
+                caption = if room > label.width() + 2 {
+                    truncate(&caption, room, "…")
                 } else {
-                    String::new()
+                    label
                 };
             }
-            if !cwd.is_empty() {
-                cwd.push_str(" • ");
+            if goal_chat {
+                for (key, action) in [
+                    (chat, "chat"),
+                    (self.keymap.text(AppMessageFollowUp), "queue for goal"),
+                ] {
+                    let hint = format!(" · {key} {action}");
+                    if !key.is_empty() && caption.width() + hint.width() <= room {
+                        caption.push_str(&hint);
+                    }
+                }
             }
-            cwd.push_str(&caption);
+            caption.push_str(goal_action);
+            if !goal.status.is_terminal() && controls {
+                action_hint = Some(caption);
+            } else {
+                trailing = Some(caption);
+            }
+        }
+        // Fit whole status items before shortening the directory. Appending
+        // them after sizing the action could truncate the command itself.
+        let mut suffix = String::new();
+        let hint_width = action_hint.as_deref().map_or(0, UnicodeWidthStr::width);
+        let mut append = |label: &str| {
+            let label = safe_text(label).replace('\n', " ");
+            if action_hint.is_none() || hint_width + suffix.width() + 3 + label.width() <= available
+            {
+                suffix.push_str(" • ");
+                suffix.push_str(&label);
+            }
+        };
+        if let Some(caption) = trailing {
+            append(&caption);
         }
         if let Some(agent) = &self.agent {
-            cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
+            append(&format!("agent {}", agents::state_label(agent.state)));
         }
         if let Some(wait) = &self.gpu_wait
             && self.is_working()
         {
-            cwd.push_str(&format!(" • waiting for GPU: {wait}"));
+            append(&format!("waiting for GPU: {wait}"));
         }
         if let Some(model) = self.loading_model() {
-            cwd.push_str(&format!(" • loading {model}"));
+            append(&format!("loading {model}"));
         }
         if let Some(probe) = self.probe.footer(self.clock.since(self.started)) {
-            cwd.push_str(&format!(" • {probe}"));
+            append(&probe);
         }
         if jobs && let Some(models) = self.model_jobs_footer() {
-            cwd.push_str(&format!(" • {models}"));
+            append(&models);
         }
         if let Some(notice) = notice {
-            cwd.push_str(&format!(" • {notice}"));
+            suffix.push_str(" • ");
+            suffix.push_str(&notice);
+        }
+        // A short version without a revision may fit when a loading
+        // notice does not. Never display it in place of that notice.
+        if !right.spans.is_empty()
+            || matches!(
+                load,
+                Some(super::models::LoadLabel::Idle(_) | super::models::LoadLabel::VersionOnly)
+            )
+        {
+            let controls = cwd_prefix.width() + hint_width + suffix.width();
+            left_width = add_client_version(&mut right, left_width, controls);
+        }
+        let cells = left_width.saturating_sub(cwd_prefix.width() + suffix.width());
+        if let Some(hint) = action_hint {
+            let room = cells.saturating_sub(hint.width() + 3);
+            cwd = if hint.width() > cells
+                && let Some(shortcut) = primary.strip_prefix(" · ")
+                && shortcut.width() <= cells
+            {
+                shortcut.to_owned()
+            } else if room >= 4 && !cwd.is_empty() {
+                format!("{} • {hint}", truncate(&cwd, room, "…"))
+            } else {
+                hint
+            };
+        } else if !suffix.is_empty() {
+            cwd = truncate(&cwd, cells, "…");
+        }
+        if cwd.is_empty() {
+            cwd = suffix.trim_start_matches(" • ").to_owned();
+        } else {
+            cwd.push_str(&suffix);
         }
 
         if let Some(transfer) = self.attachments.transfer() {
@@ -1664,12 +1747,6 @@ impl App {
             format!("{:.1}%{auto}", used as f64 / context as f64 * 100.0)
         };
         let window = footer_context_window(context);
-        let load = if self.service_notice.is_none() && self.connection.is_none() {
-            self.models.load_label(Instant::now())
-        } else {
-            None
-        };
-
         let current = self.models.footer_model();
         let mut model = self
             .effective_profile()
@@ -1793,19 +1870,13 @@ impl App {
             // Reuse a footer row so the text under the pointer stays put.
             Line::styled(hint, role("accent"))
         } else {
-            let cwd = if self.anonymous.active() {
-                format!("[anonymous · RAM only] {cwd}")
-            } else if self.fresh.id.is_some() {
-                format!("[unsaved] {cwd}")
+            cwd.insert_str(0, cwd_prefix);
+            let cwd = safe_text(&cwd);
+            if !right.spans.is_empty() {
+                let left = Line::styled(truncate(&cwd, left_width, "…"), role("dim"));
+                pair(left, right, width)
             } else {
-                cwd
-            };
-            if let Some(load) = load
-                && let Some(line) = model_status_line(&cwd, load, width)
-            {
-                line
-            } else {
-                Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
+                Line::styled(truncate(&cwd, width, "..."), role("dim"))
             }
         };
         [location, stats]
@@ -2795,36 +2866,20 @@ fn client_version(build: quip_runtime::BuildIdentity) -> String {
     text
 }
 
-/// The Q signals activity. Keep the version at the right edge and
-/// prioritize loading and error notices on narrow screens.
-fn model_status_line(
-    cwd: &str,
-    load: super::models::LoadLabel,
-    width: usize,
-) -> Option<Line<'static>> {
-    use super::models::LoadLabel;
+/// The same two cells separate the version from the model notice or
+/// from the left-hand controls when there is no notice.
+fn add_client_version(right: &mut Line<'static>, left_width: usize, controls: usize) -> usize {
     static VERSION: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| client_version(quip_runtime::build_identity()));
-    const MIN_LEFT: usize = 12;
-    let mut right = match load {
-        LoadLabel::VersionOnly | LoadLabel::Idle(_) => Line::default(),
-        LoadLabel::Status(text) => Line::from(Span::styled(text, role("accent"))),
-    };
-    let gap = if right.spans.is_empty() { "" } else { "  " };
-    if right.width() + gap.len() + VERSION.len() + MIN_LEFT <= width {
-        if !gap.is_empty() {
-            right.push_span(gap);
-        }
-        right.push_span(Span::styled(VERSION.as_str(), role("dim")));
+    let reserved = VERSION.len() + 2;
+    if left_width < controls.max(10) + reserved {
+        return left_width;
     }
-    if right.spans.is_empty() || right.width() + MIN_LEFT > width {
-        return None;
+    if !right.spans.is_empty() {
+        right.push_span("  ");
     }
-    let left = truncate(&safe_text(cwd), width - right.width() - 2, "…");
-    let padding = " ".repeat(width - left.width() - right.width());
-    let mut line = Line::from(vec![Span::styled(left, role("dim")), Span::raw(padding)]);
-    line.spans.extend(right.spans);
-    Some(line)
+    right.push_span(Span::styled(VERSION.as_str(), role("dim")));
+    left_width - reserved
 }
 
 fn footer_stats(
@@ -3315,6 +3370,196 @@ mod goal_footer_tests {
             app.run.as_mut().unwrap().branch_id = quip_types::BranchId::new();
             let line = app.footer_with_jobs(80, true)[0].to_string();
             assert!(!line.contains(&chat) && !line.contains(&queue), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_long_path_leaves_the_interrupted_run_action_visible_beside_the_version() {
+        use crate::app::{models::tests::installed_state, tests::chat_model_update};
+        let mut app = attached();
+        app.session.as_mut().unwrap().cwd = "/workspace".repeat(20);
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            observed: Instant::now(),
+            load: quip_types::ModelLoad::Active,
+        });
+        let version = client_version(quip_runtime::build_identity());
+        for (status, label) in [
+            (RunState::Interrupted, "interrupted"),
+            (RunState::Blocked, "blocked"),
+        ] {
+            let mut run = running(&app);
+            run.state = status;
+            app.run = Some(run);
+            let hint = format!("{label} · /run-resume");
+            let narrow = app.footer_with_jobs(11, true)[0].to_string();
+            assert_eq!(narrow, "/run-resume");
+            for width in [hint.width(), hint.width() + version.width() + 2, 80] {
+                let [line, _] = app.footer_with_jobs(width as u16, true);
+                let text = line.to_string();
+                assert!(line.width() <= width && text.contains(&hint), "{text}");
+                if width == 80 {
+                    assert!(text.ends_with(&version), "{text}");
+                }
+                if width == hint.width() {
+                    assert!(!text.contains(&version));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn goal_resume_and_other_controls_take_priority_over_the_version() {
+        use crate::app::{models::tests::installed_state, tests::chat_model_update};
+        use quip_types::ModelLoad;
+
+        let mut app = attached();
+        app.session.as_mut().unwrap().cwd = "/作業".repeat(80);
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let version = client_version(quip_runtime::build_identity());
+        for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+            app.goal = Some(GoalCard {
+                id: Some(GoalId::new()),
+                objective: "Review".into(),
+                status,
+                blocked_on: Some("output limit · /goal resume".into()),
+            });
+            let minimal = format!("goal {} · /goal resume", status_label(status));
+            for (load, notice) in [
+                (ModelLoad::Unloaded, ""),
+                (ModelLoad::Loading, "Loading model…"),
+            ] {
+                app.update(Update::ModelLoad {
+                    session_id: state.session_id,
+                    model: state.display.model.clone(),
+                    observed: Instant::now(),
+                    load,
+                });
+                let suffix = if notice.is_empty() {
+                    version.clone()
+                } else {
+                    format!("{notice}  {version}")
+                };
+                for width in "/goal resume".width()..=140 {
+                    let [line, _] = app.footer_with_jobs(width as u16, true);
+                    assert!(line.width() <= width);
+                    let text = line.to_string();
+                    assert_eq!(text.matches("/goal resume").count(), 1, "{width}: {text}");
+                    let show_notice =
+                        !notice.is_empty() && minimal.width() + 2 + notice.width() <= width;
+                    if !notice.is_empty() {
+                        assert_eq!(text.contains(notice), show_notice, "{width}: {text}");
+                    }
+                    if text.contains(&version) {
+                        assert!(text.ends_with(&suffix), "{width}: {text}");
+                        assert_eq!(line.width(), width);
+                    }
+                    if width == 140 {
+                        assert!(
+                            text.contains("queue for goal") && text.ends_with(&suffix),
+                            "{text}"
+                        );
+                    }
+                    if notice.is_empty() {
+                        // Compare the same action line without a model badge.
+                        let saved = app.models.load.take();
+                        let without_version =
+                            app.footer_with_jobs(width as u16, true)[0].to_string();
+                        app.models.load = saved;
+                        for hint in [" chat", "queue for goal"] {
+                            assert_eq!(
+                                text.contains(hint),
+                                without_version.contains(hint),
+                                "{width}: {text}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn service_progress_and_expanded_tabs_never_clip_a_resume_command() {
+        for shortcut in ["/goal resume", "/run-resume"] {
+            let mut app = attached();
+            app.session.as_mut().unwrap().cwd = "/a\tb/作業".repeat(20);
+            if shortcut == "/goal resume" {
+                app.goal = Some(GoalCard {
+                    id: Some(GoalId::new()),
+                    objective: "Review".into(),
+                    status: GoalStatusKind::Blocked,
+                    blocked_on: Some("check\tsettings".into()),
+                });
+            } else {
+                let mut run = running(&app);
+                run.state = RunState::Interrupted;
+                app.run = Some(run);
+            }
+            for service in [None, Some(ServiceNotice::Building)] {
+                app.service_notice = service;
+                for width in shortcut.width()..=120 {
+                    let [line, _] = app.footer_with_jobs(width as u16, true);
+                    let text = line.to_string();
+                    assert!(line.width() <= width, "{width} {text}");
+                    assert_eq!(text.matches(shortcut).count(), 1, "{width} {text}");
+                    if width == shortcut.width() {
+                        assert_eq!(text, shortcut);
+                    }
+                    if width == 120 && app.service_notice.is_some() {
+                        assert!(text.ends_with("building update"), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_fit_keeps_the_whole_remote_notice_after_resume() {
+        let mut app = attached();
+        app.goal = Some(GoalCard {
+            id: Some(GoalId::new()),
+            objective: "Review".into(),
+            status: GoalStatusKind::Paused,
+            blocked_on: None,
+        });
+        app.service_notice = Some(ServiceNotice::Connection("remote update building".into()));
+        let expected = "goal paused · /goal resume • remote update building";
+        let [line, _] = app.footer_with_jobs(expected.width() as u16, true);
+        assert_eq!(line.to_string(), expected);
+    }
+
+    #[test]
+    fn a_long_path_gives_way_to_the_gpu_wait_before_the_version() {
+        use crate::app::{models::tests::installed_state, tests::chat_model_update};
+        let mut app = attached();
+        app.session.as_mut().unwrap().cwd = "/work".repeat(80);
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            observed: Instant::now(),
+            load: quip_types::ModelLoad::Active,
+        });
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GpuWait(Some("another chat".into())));
+        let wait = "waiting for GPU: another chat";
+        let version = client_version(quip_runtime::build_identity());
+        for width in wait.width()..=100 {
+            let [line, _] = app.footer_with_jobs(width as u16, true);
+            let text = line.to_string();
+            assert!(
+                line.width() <= width && text.contains(wait),
+                "{width} {text}"
+            );
+            if width == 100 {
+                assert!(text.ends_with(&version), "{text}");
+            }
         }
     }
 

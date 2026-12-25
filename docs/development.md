@@ -14885,8 +14885,9 @@ due and nothing under way, the loop sets no timer, so an idle chat draws
 nothing. A deadline that has passed is ready without the runtime's timer,
 which would add up to a millisecond to a key's frame. The logo keeps its
 cadence: a 1,750 ms hold, then a face every 75 ms, each drawn when it is due.
-The three-row Q beside the editor shares that clock during work and while
-the startup logo is visible. In an idle chat with the header off screen,
+The three-row Q beside the editor shares that clock while the chat or any
+of its child agents is active and while the startup logo is visible.
+In an idle chat with the header off screen,
 the Q rests facing forward. Its nine columns, gap and rounded violet border
 reserve 11 columns. A multiline draft wraps before the border and the Q
 stays beside its last three rows. Below 51 columns, or when the editor and footer

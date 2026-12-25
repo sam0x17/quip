@@ -433,6 +433,51 @@ fn an_agent_model_wait_is_distinct_from_its_total_time() {
 }
 
 #[test]
+fn editor_logo_turns_until_the_last_active_child_leaves() {
+    use crate::app::render::LOGO_FRAMES;
+
+    let (mut app, mut terminal) = fullscreen_chat(32, 96, 24);
+    assert!(!app.logo_visible && !app.animating_logo());
+    let mut waiting = child("Kant");
+    waiting.state = AgentState::Waiting;
+    waiting.phase = None;
+    children(&mut app, vec![child("Plato"), waiting.clone()]);
+    redraw(&mut app, &mut terminal);
+    let front = screen(&terminal);
+    assert!(!app.is_working());
+    assert!(app.advance_logos(LOGO_FRAMES / 4));
+    redraw(&mut app, &mut terminal);
+    assert_ne!(screen(&terminal), front);
+
+    children(&mut app, vec![waiting]);
+    assert!(app.advance_logos(LOGO_FRAMES / 2));
+    assert_eq!(app.editor_logo_frame, LOGO_FRAMES / 2);
+    children(&mut app, vec![]);
+    assert!(!app.animating_logo());
+    assert!(app.advance_logos(LOGO_FRAMES / 2));
+    assert_eq!(app.editor_logo_frame, 0);
+    assert!(!app.advance_logos(LOGO_FRAMES / 4));
+}
+
+#[test]
+fn regular_editor_only_animates_for_children_while_the_logo_is_visible() {
+    use crate::app::render::LOGO_FRAMES;
+
+    let mut app = attached();
+    app.fullscreen = false;
+    children(&mut app, vec![child("Kant")]);
+    app.inline_document(96, 8);
+    assert!(!app.is_working() && !app.logo_visible);
+    assert!(app.advance_logos(LOGO_FRAMES / 4));
+    app.inline_document(48, 8);
+    assert!(!app.animating_logo());
+    app.inline_document(96, 8);
+    assert!(app.animating_logo());
+    children(&mut app, vec![]);
+    assert!(!app.animating_logo());
+}
+
+#[test]
 fn active_children_update_while_the_parent_is_idle_or_working() {
     let (mut app, mut terminal) = fullscreen_chat(0, 96, 24);
     let (tx, mut rx) = mpsc::channel(8);

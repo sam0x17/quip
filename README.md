@@ -291,7 +291,7 @@ If a managed model is stuck, check `quip engine status` on the machine running t
 
 If the result is unclear, check `quip engine status` again before retrying. If Quip cannot confirm that a worker exited, check the GPU driver. Once the engine is running, use `/run-resume` in each interrupted chat. Leave saved messages in the queue to avoid sending them twice.
 
-The chat footer shows whether a managed model is loading, in use or unloaded. When it is idle, the footer counts down to the next unload check. A request from another chat can reset the countdown. On macOS, **Idle timeout reached** means the engine's timer has elapsed and Quip has no confirmation that the weights have left memory. Change the idle period under **Unload after idle** in `/settings`.
+The Q beside the editor turns while the chat or one of its agents is active. The footer shows when a managed model is loading. When the model is idle and there’s room, the footer counts down to the next unload check. A request from another chat can reset the countdown. On macOS, **Idle timeout reached** means the engine's timer has elapsed and Quip has no confirmation that the weights have left memory. Change the idle period under **Unload after idle** in `/settings`.
 
 **For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
