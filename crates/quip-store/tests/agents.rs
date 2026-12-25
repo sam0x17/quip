@@ -706,6 +706,86 @@ fn spawn_room_is_read_only_and_scoped_to_the_current_tree() {
 }
 
 #[test]
+fn spawn_room_respects_live_permissions_and_the_parents_assignment() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let mut request = child_request(root);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    spec.permissions.spawn = false;
+    let restricted = spec.id;
+    f.operation(AgentActor::User, &request).unwrap();
+    let child = f.spawn(root);
+    assert_eq!(f.room(restricted), 0);
+    let available = (f.room(root), f.room(child.id));
+    assert!(available.0 > 0 && available.1 > 0);
+
+    f.policy.root_permissions.spawn = false;
+    assert_eq!((f.room(root), f.room(child.id)), (0, 0));
+    f.policy.root_permissions.spawn = true;
+    assert_eq!((f.room(root), f.room(child.id)), available);
+    assert_eq!(f.room(restricted), 0);
+}
+
+#[test]
+fn spawn_room_checks_paused_and_terminal_assignments_up_the_tree() {
+    for (actor, state) in [
+        (AgentActor::User, AgentState::Paused),
+        (AgentActor::Controller, AgentState::Complete),
+        (AgentActor::Controller, AgentState::Failed),
+        (AgentActor::User, AgentState::Cancelled),
+    ] {
+        let mut f = Fixture::new();
+        f.policy.max_depth = NonZeroU16::new(3).unwrap();
+        let parent = f.spawn(f.root);
+        let child = f.spawn(parent.id);
+        assert!(f.room(parent.id) > 0 && f.room(child.id) > 0);
+        f.operation(actor, &change(&parent, state)).unwrap();
+        assert_eq!(f.room(parent.id), 0, "{state:?}");
+        assert_eq!(f.room(child.id), 0, "{state:?} ancestor");
+        assert!(f.room(f.root) > 0);
+    }
+}
+
+#[test]
+fn spawn_room_follows_goal_admission_for_the_whole_tree() {
+    for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+        let mut f = Fixture::new();
+        let root = f.root;
+        let child = f.spawn(root);
+        let checkpoint = GoalCheckpoint {
+            controller_revision: 1,
+            status,
+            wake_at: None,
+            attempt: None,
+            state: f
+                .blobs
+                .put(b"1".as_slice(), GOAL_STATE_MEDIA_TYPE, 1)
+                .unwrap(),
+        };
+        f.store
+            .execute_goal_operation(&f.blobs, CommandId::new(), &"create", 2, |tx| {
+                tx.create_goal(GoalId::new(), root, GoalSlot::Active, checkpoint)?;
+                Ok(())
+            })
+            .unwrap();
+        // A blocked goal can still delegate. A paused goal holds the tree.
+        for parent in [root, child.id] {
+            let AgentCommand::Spawn(spec) = child_request(parent).command else {
+                unreachable!()
+            };
+            let allowed = f
+                .store
+                .preflight_agent_spawn(AgentActor::User, &f.policy, &spec)
+                .is_ok();
+            assert_eq!(allowed, status == GoalStatusKind::Blocked);
+            assert_eq!(f.room(parent) > 0, allowed);
+        }
+    }
+}
+
+#[test]
 fn paused_children_release_slots_while_waiting_and_blocked_assignments_keep_them() {
     let mut f = Fixture::new();
     let root = f.root;
@@ -1295,6 +1375,7 @@ fn goal_attempt_pins_child_and_cancelled_history_blocks_admission() {
         panic!("expected agent receipt");
     };
     assert_eq!(child.parent_goal, Some(goal));
+    assert!(fixture.room(child.id) > 0);
 
     let revision = fixture.store.get_goal(goal).unwrap().revision;
     let cancelled_state = fixture
@@ -1325,6 +1406,8 @@ fn goal_attempt_pins_child_and_cancelled_history_blocks_admission() {
         })
         .unwrap();
     assert!(fixture.store.active_goal(root).unwrap().is_none());
+    assert_eq!(fixture.room(child.id), 0);
+    assert!(fixture.room(root) > 0);
     assert!(matches!(
         fixture.operation(AgentActor::Controller, &change(&child, AgentState::Running)),
         Err(StoreError::Conflict(_))
@@ -1805,8 +1888,12 @@ fn a_paused_ancestor_fences_a_child_and_terminal_status_wakes_a_wait_only_once()
         .store
         .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 9)
         .unwrap();
+    assert_eq!(fixture.room(root), 0);
+    assert_eq!(fixture.room(child.id), 0);
     settle_wait(&mut fixture, lease, invocation);
     fixture.reopen();
+    assert_eq!(fixture.room(root), 0);
+    assert_eq!(fixture.room(child.id), 0);
     assert!(
         fixture
             .store

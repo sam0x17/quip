@@ -303,6 +303,9 @@ impl<'a> Within<'a> {
 struct Rows {
     lines: Vec<Line<'static>>,
     sources: Vec<RowSource>,
+    /// A grapheme could not fit in a single column. Byte offsets after
+    /// its placeholder need the plain displayed-text fallback.
+    substituted: bool,
 }
 
 impl Rows {
@@ -330,6 +333,7 @@ impl Rows {
     }
 
     fn append(&mut self, other: &mut Self) {
+        self.substituted |= other.substituted;
         self.lines.append(&mut other.lines);
         self.sources.append(&mut other.sources);
     }
@@ -743,11 +747,11 @@ impl Renderer<'_> {
                 let raw = url.trim_start();
                 let raw = raw.strip_prefix('<').unwrap_or(raw);
                 let at = open + 1 + url.len() - raw.len();
-                if let Some(len) = cells.spell_escaped(start, &target, at, raw) {
+                if let Some(len) = cells.spell_escaped(start, &target, at, raw, true) {
                     debug_assert!(at + len <= close);
                 } else {
-                    // An entity can stand for multiple UTF-8 bytes.
-                    // Keep it atomic when the terminal shows its expansion.
+                    // For other normalizations require a complete selection
+                    // before restoring the original destination.
                     let raw = raw
                         .split_ascii_whitespace()
                         .next()
@@ -884,7 +888,14 @@ impl Renderer<'_> {
                 let opening = raw.trim_start();
                 let marker = opening.bytes().next().unwrap_or(b'`');
                 let marker_len = opening.bytes().take_while(|&byte| byte == marker).count();
+                // Only suppress an unfinished marker at the end of the
+                // body. Once the outer fence closes, a shorter run on the
+                // preceding line belongs to the example itself.
                 if node.range.end == self.source.len()
+                    && node
+                        .children
+                        .last()
+                        .is_some_and(|last| last.range.end == node.range.end)
                     && !self.source.ends_with('\n')
                     && let Some(tail) = content.trim_end_matches('\n').rsplit('\n').next()
                     && !tail.is_empty()
@@ -913,7 +924,7 @@ impl Renderer<'_> {
             let info = raw.trim_start().trim_start_matches(['~', '`']).trim_start();
             let start = range.end - info.len();
             opening.spell_fence(range.start..start);
-            opening.spell_escaped(3, &language, start, info);
+            opening.spell_escaped(3, &language, start, info, false);
         }
         let mut lines = wrap(opening, width);
         if !fenced {
@@ -1208,6 +1219,7 @@ impl Renderer<'_> {
         }
         let mut natural = vec![1; columns];
         let mut minimum = vec![1; columns];
+        let mut floors = vec![1; columns];
         let cells: Vec<_> = node
             .children
             .iter()
@@ -1233,15 +1245,36 @@ impl Renderer<'_> {
                             .map(UnicodeWidthStr::width)
                             .max()
                             .unwrap_or(1);
-                        natural[i] = natural[i].max(plain.width());
-                        minimum[i] = minimum[i].max(longest.min(30));
+                        // Wrapping may split a word, but each grapheme still
+                        // needs to fit intact, including in the last column.
+                        for span in &content.spans {
+                            if !span.content.is_ascii() {
+                                for glyph in span.content.graphemes(true) {
+                                    floors[i] = floors[i].max(glyph.width());
+                                }
+                            }
+                        }
+                        minimum[i] = minimum[i].max(longest.min(30)).max(floors[i]);
+                        natural[i] = natural[i].max(plain.width()).max(minimum[i]);
                         content
                     })
                     .collect::<Vec<_>>()
             })
             .collect();
-        let widths = table_widths(natural, minimum, width - (3 * columns + 1));
+        let available = width - (3 * columns + 1);
+        let Some(widths) = table_widths(natural, minimum, &floors, available) else {
+            return self.raw_table(node, width, style);
+        };
         let table_width = widths.iter().sum::<usize>() + 3 * columns + 1;
+        // Delimiters can be the only source on a row. Record their
+        // position so a selection ending here stops before the next block.
+        let layout = |start: usize, line: &str| {
+            (!line.is_empty() && line.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ')))
+                .then_some(copy::Piece {
+                    columns: 0..table_width as u16,
+                    source: start..start + line.len(),
+                })
+        };
         let mut rows = Rows::default();
         rows.push_with(
             table_border(&widths, ['┌', '┬', '┐'], style),
@@ -1257,6 +1290,7 @@ impl Renderer<'_> {
                 .zip(&widths)
                 .map(|(cell, &width)| {
                     let cell = wrap(cell, width);
+                    rows.substituted |= cell.substituted;
                     cell.lines.into_iter().zip(cell.sources)
                 })
                 .collect();
@@ -1313,6 +1347,11 @@ impl Renderer<'_> {
                     };
                     push(&mut output, separator, style);
                 }
+                if pieces.is_empty() && height == 1 {
+                    let range = node.children[row_index].range.clone();
+                    let raw = self.source[range.clone()].trim_end_matches('\n');
+                    pieces.extend(layout(range.start, raw));
+                }
                 rows.push_with(
                     Line::from(output),
                     RowSource {
@@ -1326,8 +1365,18 @@ impl Renderer<'_> {
                 );
             }
         }
-        if rows.len() == 2 {
-            rows.push_with(separator, RowSource::SYNTHETIC);
+        // A table with only a header still has a real alignment row.
+        // The usual gap between two data rows has no Markdown source.
+        if node.children.len() == 1 {
+            let mut rule = RowSource::SYNTHETIC;
+            let raw = &self.source[node.range.clone()];
+            if let Some((_, rest)) = raw.split_once('\n')
+                && let Some(line) = rest.lines().next()
+                && let Some(piece) = layout(node.range.end - rest.len(), line)
+            {
+                rule.pieces = Some(Arc::from([piece]));
+            }
+            rows.push_with(separator, rule);
         }
         rows.push_with(
             table_border(&widths, ['└', '┴', '┘'], style),
@@ -1337,34 +1386,54 @@ impl Renderer<'_> {
     }
 
     fn raw_table(&self, node: &Node<'_>, width: usize, style: Style) -> Rows {
-        let raw = self.source[node.range.clone()]
-            .trim_end_matches('\n')
-            .to_owned();
-        let range = node.range.start..node.range.start + raw.len();
-        let mut cells = Cells::plain(Span::styled(raw, self.text_style(style)));
-        cells.spell(0, range);
+        // Unboxed tables keep their source spelling. Skip only parsed
+        // comments so examples inside inline code stay visible.
+        let mut cells = Cells::default();
+        let mut start = node.range.start;
+        let end = start + self.source[node.range.clone()].trim_end_matches('\n').len();
+        let mut pending = vec![node];
+        let mut append = |range: Range<usize>| {
+            let before = cells.spelling.bytes;
+            cells.push(&self.source[range.clone()], self.text_style(style));
+            cells.spell(before, range);
+        };
+        while let Some(child) = pending.pop() {
+            if matches!(child.event, Event::InlineHtml(_) | Event::Html(_))
+                && self.source[child.range.clone()].starts_with("<!--")
+            {
+                append(start..child.range.start);
+                start = child.range.end;
+            }
+            pending.extend(child.children.iter().rev());
+        }
+        append(start..end);
         wrap(cells, width)
     }
 }
 
-fn table_widths(natural: Vec<usize>, mut minimum: Vec<usize>, available: usize) -> Vec<usize> {
-    let columns = natural.len();
+fn table_widths(
+    natural: Vec<usize>,
+    mut minimum: Vec<usize>,
+    floors: &[usize],
+    available: usize,
+) -> Option<Vec<usize>> {
     let min_total = minimum.iter().sum::<usize>();
     if min_total > available {
-        let remaining = available - columns;
-        let weight_total = min_total - columns;
-        for min in &mut minimum {
-            *min = 1 + (*min - 1) * remaining / weight_total;
+        let required = floors.iter().sum::<usize>();
+        let remaining = available.checked_sub(required)?;
+        let weight_total = min_total - required;
+        for (min, &floor) in minimum.iter_mut().zip(floors) {
+            *min = floor + (*min - floor) * remaining / weight_total;
         }
         let leftover = available - minimum.iter().sum::<usize>();
         for min in minimum.iter_mut().take(leftover) {
             *min += 1;
         }
-        return minimum;
+        return Some(minimum);
     }
     let total = natural.iter().sum::<usize>();
     if total <= available {
-        return natural;
+        return Some(natural);
     }
     let extra = available - min_total;
     for (min, natural) in minimum.iter_mut().zip(&natural) {
@@ -1380,7 +1449,7 @@ fn table_widths(natural: Vec<usize>, mut minimum: Vec<usize>, available: usize) 
             remaining -= 1;
         }
     }
-    minimum
+    Some(minimum)
 }
 
 fn table_border(widths: &[usize], edges: [char; 3], style: Style) -> Line<'static> {
@@ -1516,6 +1585,7 @@ fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
                 for (span, link) in token.cells.iter() {
                     for grapheme in span.content.graphemes(true) {
                         let symbol = if grapheme.width() > width {
+                            rows.substituted = true;
                             "�"
                         } else {
                             grapheme

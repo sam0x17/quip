@@ -243,6 +243,7 @@ async fn child_info(client: &mut Client, root: SessionId) -> AgentRecord {
             parent_id: root,
             after: None,
             limit: 2,
+            include_capacity: false,
         })
         .await
         .unwrap()

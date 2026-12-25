@@ -522,35 +522,56 @@ pub struct AgentExecution {
 }
 
 impl Store {
-    /// Remaining direct children under the tree limits at one snapshot.
-    /// This reserves no slots and does not check permissions or engine capacity.
+    /// Remaining direct children under the current admission and tree limits.
+    /// This reserves nothing. A specific child's permissions, workspace and
+    /// model still need to be checked when it starts.
     pub fn agent_spawn_room(&self, parent: SessionId, policy: &AgentPolicy) -> Result<u16> {
         let tx = self.connection.unchecked_transaction()?;
-        let parent = session(&tx, parent)?;
-        if parent.archived {
+        let chat = session(&tx, parent)?;
+        if !policy.root_permissions.spawn {
             return Ok(0);
         }
+        let root = chat.root_id;
+        let delegated = chat.parent_id.is_some();
         let active_schema = schema_available(&tx)?;
-        if parent.parent_id.is_some() {
+        // Check the entire chain before inspecting permissions. Finished
+        // assignments can have large results that this query never needs.
+        let admission = check_admission(&tx, chat, |id| {
+            if !active_schema || id == root {
+                return Ok(None);
+            }
+            let row: Option<String> = tx
+                .prepare_cached(
+                    "SELECT json_array(state, parent_id, parent_goal) FROM agents WHERE id = ?1",
+                )?
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()?;
+            row.as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(Into::into)
+        });
+        match admission {
+            Err(StoreError::Busy(_) | StoreError::Conflict(_)) => return Ok(0),
+            other => other?,
+        }
+        if delegated {
             if !active_schema {
                 return Ok(0);
             }
-            // Read only the depth, even when the parent has a large result.
             let depth: Option<u16> = tx
-                .prepare_cached("SELECT depth FROM agents WHERE id = ?1")?
-                .query_row([parent.id.to_string()], |row| row.get(0))
+                .prepare_cached(
+                    "SELECT depth FROM agents WHERE id = ?1
+                     AND json_extract(record, '$.permissions.spawn') = 1",
+                )?
+                .query_row([parent.to_string()], |row| row.get(0))
                 .optional()?;
             if depth.is_none_or(|depth| !policy.can_add_depth(depth)) {
                 return Ok(0);
             }
         }
         Ok(
-            match policy.child_capacity(
-                active_schema.then_some(&tx),
-                parent.id,
-                parent.root_id,
-                None,
-            )? {
+            match policy.child_capacity(active_schema.then_some(&tx), parent, root, None)? {
                 ChildCapacity::Available(room) => room,
                 ChildCapacity::Full(_) => 0,
             },
@@ -1744,9 +1765,18 @@ fn git_oid(value: &str) -> bool {
 }
 
 fn require_admission(c: &Connection, id: SessionId) -> Result<()> {
-    let mut cursor = Some(id);
-    while let Some(session_id) = cursor {
-        let chat = session(c, session_id)?;
+    check_admission(c, session(c, id)?, |id| {
+        Ok(find_agent(c, id)?.map(|agent| (agent.state, agent.parent_id, agent.parent_goal)))
+    })
+}
+
+fn check_admission(
+    c: &Connection,
+    mut chat: Session,
+    agent: impl Fn(SessionId) -> Result<Option<(AgentState, SessionId, Option<GoalId>)>>,
+) -> Result<()> {
+    loop {
+        let session_id = chat.id;
         let paused = commands::live_run(c, session_id)?
             .is_some_and(|run| run.pause_requested || run.state == RunState::Paused);
         if chat.archived || paused || goals::blocks_coordination(c, session_id)? {
@@ -1754,19 +1784,21 @@ fn require_admission(c: &Connection, id: SessionId) -> Result<()> {
                 "a parent chat is paused, terminal, or archived".into(),
             ));
         }
-        if let Some(agent) = find_agent(c, session_id)? {
-            if agent.state == AgentState::Paused || agent.state.is_terminal() {
+        if let Some((state, parent_id, goal)) = agent(session_id)? {
+            if state == AgentState::Paused || state.is_terminal() {
                 return Err(StoreError::Busy(
                     "a parent agent is paused or terminal".into(),
                 ));
             }
-            if let Some(goal) = agent.parent_goal {
-                require_parent_goal(c, agent.parent_id, goal)?;
+            if let Some(goal) = goal {
+                require_parent_goal(c, parent_id, goal)?;
             }
         }
-        cursor = chat.parent_id;
+        let Some(id) = chat.parent_id else {
+            return Ok(());
+        };
+        chat = session(c, id)?;
     }
-    Ok(())
 }
 
 fn require_agent_parent(c: &Connection, child: &AgentRecord) -> Result<()> {

@@ -14,6 +14,7 @@ pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<Agent
             parent_id,
             after: None,
             limit: 10,
+            include_capacity: false,
         },
     )
     .await
@@ -21,6 +22,55 @@ pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<Agent
         panic!("expected direct children");
     };
     children
+}
+
+#[tokio::test]
+async fn only_the_requested_first_agent_page_includes_capacity() {
+    let (listener, endpoint) = listener().await;
+    for execution in [true, false] {
+        let fixture = Fixture::new();
+        let (daemon, mut client) = if execution {
+            fixture.start(&endpoint).await
+        } else {
+            fixture.start_config(None).await
+        };
+        let parent = fixture.session(&mut client).await.id;
+        assert!(list(&mut client, parent).await.is_empty());
+        let page = |after| ClientAction::ListAgents {
+            parent_id: parent,
+            after,
+            limit: 9,
+            include_capacity: true,
+        };
+        let first = ask(&mut client, page(None)).await;
+        if execution {
+            let ServerResult::AgentsWithCapacity {
+                agents,
+                additional_agents,
+            } = first
+            else {
+                panic!("missing first-page capacity")
+            };
+            assert!(agents.is_empty());
+            // An unmanaged endpoint does not report running requests.
+            assert_eq!(additional_agents.parallel_now, None);
+            assert_eq!(
+                additional_agents.including_queued,
+                AgentSettings::default().root_children(1).get()
+            );
+        } else {
+            assert!(matches!(first, ServerResult::Agents(agents) if agents.is_empty()));
+        }
+        let next = ask(&mut client, page(Some(AgentId::new()))).await;
+        assert!(matches!(next, ServerResult::Agents(agents) if agents.is_empty()));
+        drop(client);
+        daemon.stop().await;
+    }
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn child_name(client: &mut Client, session_id: SessionId) -> String {

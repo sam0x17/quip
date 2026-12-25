@@ -357,6 +357,7 @@ mod tests {
 
     fn report_for(receipt: &CapacityReceipt, facts: Vec<HostFact>) -> CapacityProbeReport {
         CapacityProbeReport {
+            rows: None,
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: "01run".into(),
             probe_version: 1,

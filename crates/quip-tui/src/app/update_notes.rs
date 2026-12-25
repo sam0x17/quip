@@ -29,6 +29,11 @@ const EDITIONS: &[&[&str]] = &[
         "Queued chats can show why they’re waiting. Check quip status for the queue.",
         "Agents can check how many more can run now and the total including queued work.",
     ],
+    &[
+        "Open /agents to see how many more can run now and the total including queued work.",
+        "Copying Markdown keeps nested fences, table separators and wrapped code spacing.",
+        "Mac capacity reports can include timings for simultaneous requests.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
@@ -101,8 +106,10 @@ impl App {
         let Some(notes) = &self.update_notes else {
             return;
         };
-        // Keep space for both editor rules, both status rows and the chat.
-        let room = usize::from(height.saturating_sub(editor_lines)).saturating_sub(dock.len() + 8);
+        // Keep the latest exchange in view even after several missed updates.
+        let room = usize::from(height.saturating_sub(editor_lines))
+            .saturating_sub(dock.len() + 8)
+            .min(usize::from(height / 3));
         if room < 3 || width < 26 || !self.notes_allowed() {
             return;
         }

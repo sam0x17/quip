@@ -146,6 +146,7 @@ impl Launch {
 /// The report a probe writes beside `receipt`, which holds the host facts.
 pub(crate) fn report(receipt: &CapacityReceipt, facts: &[HostFact]) -> CapacityProbeReport {
     CapacityProbeReport {
+        rows: None,
         schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
         run_id: "01a2b3c4-d5e6-7f80-9a1b-2c3d4e5f6071".into(),
         probe_version: 1,

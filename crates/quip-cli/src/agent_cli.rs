@@ -257,6 +257,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
                     parent_id: session,
                     after,
                     limit: page.limit,
+                    include_capacity: false,
                 },
             )
             .await?

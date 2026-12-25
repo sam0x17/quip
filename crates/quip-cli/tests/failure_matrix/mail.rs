@@ -182,6 +182,7 @@ async fn exercise(crash: Crash) {
             parent_id: parent,
             after: None,
             limit: 10,
+            include_capacity: false,
         },
     )
     .await

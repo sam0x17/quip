@@ -460,6 +460,7 @@ async fn worktree_child(requested: Option<&str>) {
             parent_id: root.id,
             after: None,
             limit: 8,
+            include_capacity: false,
         },
     )
     .await

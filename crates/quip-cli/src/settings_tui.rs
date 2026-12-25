@@ -3556,6 +3556,7 @@ enabled = true
         alternatives: Vec<quip_runtime::capacity::ProbeAlternative>,
     ) -> CapacityProbeReport {
         CapacityProbeReport {
+            rows: None,
             schema_version: quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: "r1".into(),
             probe_version: 1,

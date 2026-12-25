@@ -285,6 +285,7 @@ async fn user_spawn_refusals_say_why_nothing_started() {
             parent_id: parent.id,
             after: None,
             limit: 10,
+            include_capacity: false,
         },
     )
     .await

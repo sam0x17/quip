@@ -192,6 +192,17 @@ async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
         .await
         .unwrap();
     assert_eq!(changed, capped);
+    let first = std::cell::Cell::new(true);
+    let denied = chat
+        .child_capacity(session, || {
+            let mut current = policy();
+            current.root_permissions.spawn = first.replace(false);
+            current
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied["additional_agents"]["parallel_now"], 0);
+    assert_eq!(denied["additional_agents"]["including_queued"], 0);
     assert!(
         chat.child_capacity(session, || {
             if first.replace(!first.get()) {
@@ -240,6 +251,87 @@ async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
     assert!(dedicated.get("full_windows_at_once").is_none());
     routes.withdraw(MODEL);
     assert!(chat.child_capacity(session, policy).await.is_err());
+}
+
+#[tokio::test]
+async fn an_agent_list_keeps_the_children_when_a_worker_changes_or_a_model_disappears() {
+    use crate::capacity::elastic::rows_check::Rows;
+    const MODEL: &str = "qwen4-abliterated";
+    let fixture = mac_row_fixture(MODEL, Rows::new(4, 131_072).unwrap()).await;
+    let run = fixture.begin().await;
+    let child = coordinated_child(&fixture, &run).await;
+    let supervisor = &fixture.supervisor;
+    let routes = supervisor.config.engine_routes.as_ref().unwrap();
+    let list = || supervisor.agent_estimate(run.session_id).unwrap();
+    let ordinary = list().await.unwrap();
+    assert_eq!(ordinary.parallel_now, Some(4));
+    assert_eq!(ordinary.including_queued, 7);
+    {
+        let _transition = routes.hold_transition();
+        let held = list().await.unwrap();
+        assert_eq!(held.parallel_now, None);
+        assert_eq!(held.including_queued, 7);
+    }
+    routes.withdraw(MODEL);
+    assert!(list().await.is_none());
+    let agents = fixture
+        .journal
+        .call(move |store| store.list_agents(run.session_id, None, 9))
+        .await
+        .unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, child);
+}
+
+#[tokio::test]
+async fn an_agent_estimate_does_not_refresh_an_unlisted_default() {
+    use crate::capacity::elastic::rows_check::Rows;
+    let fixture = mac_row_fixture("qwen4-abliterated", Rows::new(4, 131_072).unwrap()).await;
+    let session = fixture.begin().await.session_id;
+    let supervisor = &fixture.supervisor;
+    let routes = supervisor.config.engine_routes.as_ref().unwrap();
+    let mut turn = supervisor.turn_settings();
+    turn.default_model = Some("qwen4-standard".into());
+    let inference = supervisor.chat_inference_for(&fixture.journal, &turn);
+    assert!(!routes.take_reread());
+    let report = inference
+        .child_capacity(session, || {
+            supervisor
+                .coordination
+                .policy(supervisor.coordination.settings())
+        })
+        .await
+        .unwrap();
+    assert_eq!(report["model"], "qwen4-abliterated");
+    assert!(!routes.take_reread());
+}
+
+#[tokio::test]
+async fn the_agent_page_does_not_substitute_a_local_model_for_an_external_selection() {
+    let fixture = Fixture::new().await;
+    let session = fixture.begin().await.session_id;
+    fixture
+        .journal
+        .call(move |store| {
+            store.set_chat_model_preferences(
+                session,
+                ChatModelPreferences {
+                    model: Some("claude/fixture".into()),
+                    ..Default::default()
+                },
+                crate::now_ms(),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .supervisor
+            .agent_estimate(session)
+            .unwrap()
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -302,6 +394,7 @@ async fn child_capacity_rechecks_the_worker_after_reading_parent_context() {
             )
             .await
             .unwrap();
+        let status = serde_json::to_value(status).unwrap();
         assert!(changed, "missing parent context read for {change:?}");
         assert!(routes.is_available());
         assert!(Arc::ptr_eq(&ordinary, &routes.capacity()));

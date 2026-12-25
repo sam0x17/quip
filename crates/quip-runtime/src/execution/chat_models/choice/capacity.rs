@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{engine::omlx::ChildLoad, execution::ContextChoices};
 use quip_store::{AgentPolicy, ContextGrantTable};
+use quip_types::AdditionalAgents;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -83,8 +84,8 @@ impl Grants {
 }
 
 #[derive(Serialize)]
-struct Capacity<'a> {
-    model: &'a str,
+pub(in crate::execution) struct Capacity {
+    model: String,
     backend: &'static str,
     #[serde(flatten)]
     windows: Windows,
@@ -94,15 +95,7 @@ struct Capacity<'a> {
     full_windows_at_once: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_children: Option<ParallelChildren>,
-    additional_agents: AdditionalAgents,
-}
-
-/// A point-in-time estimate for a default spawn. A null parallel count
-/// means the available evidence cannot price a request on this worker.
-#[derive(Serialize)]
-struct AdditionalAgents {
-    parallel_now: Option<u16>,
-    including_queued: u16,
+    pub(in crate::execution) additional_agents: AdditionalAgents,
 }
 
 /// An upper bound for independent requests on one shared worker. Running
@@ -214,6 +207,15 @@ impl ChatInference {
         session: SessionId,
         policy: impl Fn() -> AgentPolicy,
     ) -> Result<Value, String> {
+        serde_json::to_value(self.child_capacity_report(session, policy).await?)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(in crate::execution) async fn child_capacity_report(
+        &self,
+        session: SessionId,
+        policy: impl Fn() -> AgentPolicy,
+    ) -> Result<Capacity, String> {
         // The journal read can span a settings change, a pressure cap or a
         // worker replacement. Retry once if the limits used to count the
         // remaining assignments no longer describe this worker.
@@ -223,6 +225,7 @@ impl ChatInference {
                 p.max_fan_out,
                 p.root_fan_out,
                 p.root_descendants,
+                p.root_permissions.spawn,
             )
         };
         let mut current = policy();
@@ -244,7 +247,7 @@ impl ChatInference {
         session: SessionId,
         policy: AgentPolicy,
         context_of: impl FnOnce(&str) -> ContextChoices,
-    ) -> Result<Value, String> {
+    ) -> Result<Capacity, String> {
         let snapshot = self
             .managed
             .as_ref()
@@ -264,10 +267,14 @@ impl ChatInference {
             return Err("This chat has no available models.".into());
         }
         // An unavailable parent cannot implicitly select a different model.
+        // Looking up a missing default through turn selection would request
+        // an inventory reload. A read-only estimate uses listed models only.
         let id = parent
             .model
             .as_deref()
-            .unwrap_or_else(|| &self.selection(&view, &parent).0.id);
+            .or_else(|| self.default_model.as_deref().filter(|id| view.is_local(id)))
+            .or_else(|| view.local.first().map(String::as_str))
+            .unwrap_or(&view.models[0].id);
         let row = view
             .models
             .iter()
@@ -318,8 +325,8 @@ impl ChatInference {
                     .map(|_| u64::from(load.chats_at_once)),
             };
         }
-        serde_json::to_value(Capacity {
-            model: id,
+        Ok(Capacity {
+            model: id.to_owned(),
             backend,
             windows,
             load,
@@ -334,7 +341,6 @@ impl ChatInference {
                 including_queued: remaining,
             },
         })
-        .map_err(|e| e.to_string())
     }
 }
 

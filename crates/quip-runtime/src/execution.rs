@@ -1559,19 +1559,20 @@ impl Supervisor {
     }
 
     fn turn_settings(&self) -> TurnSettings {
-        match &self.live_settings {
-            Some(live) => {
-                let hot = live.current();
-                TurnSettings {
-                    launch: Arc::default(),
-                    generation: hot.generation,
-                    custom_system_prompt: hot.custom_system_prompt.clone(),
-                    skill_settings: hot.skills.skill_settings(),
-                    policy: self.config.policy.with_overrides(hot.context.into()),
-                    thinking: hot.thinking.clone(),
-                    default_model: hot.default_model.clone(),
-                }
-            }
+        self.settings_from(self.live_settings.as_ref().map(|live| live.current()))
+    }
+
+    fn settings_from(&self, hot: Option<Arc<crate::settings::HotSettings>>) -> TurnSettings {
+        match hot {
+            Some(hot) => TurnSettings {
+                launch: Arc::default(),
+                generation: hot.generation,
+                custom_system_prompt: hot.custom_system_prompt.clone(),
+                skill_settings: hot.skills.skill_settings(),
+                policy: self.config.policy.with_overrides(hot.context.into()),
+                thinking: hot.thinking.clone(),
+                default_model: hot.default_model.clone(),
+            },
             None => TurnSettings {
                 launch: Arc::default(),
                 generation: 0,

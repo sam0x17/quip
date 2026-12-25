@@ -494,6 +494,41 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
         report.conditions.omlx_final_ceiling_bytes,
         Some(1_000 * GIB)
     );
+    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.decision.parallel, 1);
+    let rows = serde_json::to_value(report.rows.as_deref().unwrap()).unwrap();
+    assert_eq!(rows["kind"], "fixed");
+    assert_eq!(rows["output_tokens"], 4096);
+    assert_eq!(rows["guard_bytes"], 86 * GIB);
+    assert_eq!(rows["staged_bytes"], 96 * GIB);
+    assert_eq!(
+        rows["budget_bytes"],
+        mac_probe_budget(MEMORY, 85, UNLOADED).bytes
+    );
+    assert!(rows["budget_bytes"].as_u64().unwrap() < 96 * GIB);
+    assert_eq!(rows["resident_bytes"], 58 * GIB);
+    assert_eq!(rows["base_digest"], receipt.digest());
+    assert!(rows.get("mixed").is_none());
+    for (key, len) in [
+        ("half", 1),
+        ("full", 2),
+        ("after_burst", 1),
+        ("sequential", 1),
+    ] {
+        let requests = rows[key]["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), len);
+        for request in requests {
+            assert_eq!(request["window"], 32_768);
+            assert_eq!(request["counted"], request["confirmed"]);
+            assert!(
+                request
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|v| v.is_boolean() || v.is_u64())
+            );
+        }
+    }
     assert_eq!(receipt.profile, target().profile);
     let lookup = ReceiptLookup::Matched(receipt);
     let mut settings = Settings {
@@ -645,6 +680,56 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
     );
     let sent = check_batch(&applied.admitted);
     assert_eq!(applied.row_check.unwrap().inventory_at, [0, 9]);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let persisted = serde_json::to_value(&report).unwrap();
+    let mut mixed = persisted["rows"]["mixed"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["window"].as_u64().unwrap(),
+                r["confirmed"].as_u64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    mixed.sort_unstable();
+    assert_eq!(mixed, [(SHORT, sent[2]), (SHORT, sent[3]), (LONG, sent[4])]);
+    for (field, wrong) in [
+        ("/schema_version", serde_json::json!(1)),
+        ("/rows/output_tokens", serde_json::json!(4096)),
+        ("/rows/half/requests/0/sent_ns", serde_json::json!(u64::MAX)),
+        ("/run_id", serde_json::json!("other-run")),
+        ("/profile/weights", serde_json::json!("other@revision")),
+        ("/rows/guard_bytes", serde_json::json!(96 * GIB + 1)),
+        ("/rows/full/requests/0/recalled", serde_json::json!(false)),
+        (
+            "/rows/after_burst/requests/0/elapsed_ns",
+            serde_json::json!(0),
+        ),
+        ("/rows/mixed/requests/0/window", serde_json::json!(1)),
+        ("/rows/mixed/requests/0/confirmed", serde_json::json!(1)),
+        ("/rows/mixed/requests/0/generated", serde_json::json!(0)),
+        (
+            "/rows/mixed/requests/0/sent_ns",
+            serde_json::json!(u64::MAX),
+        ),
+        ("/rows/store_ns_per_token", serde_json::json!(0)),
+    ] {
+        let mut invalid = persisted.clone();
+        *invalid.pointer_mut(field).unwrap() = wrong;
+        let invalid = serde_json::from_value(invalid).unwrap();
+        assert!(
+            quip_runtime::capacity::write_report(&state, &invalid).is_err(),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        read_report(&state, "omlx", "qwen4-abliterated").unwrap(),
+        Some(report)
+    );
     let checked = resolve();
     assert_eq!((checked.0, checked.1.context_tokens), (3, LONG));
     let before = saved_rows(&state);

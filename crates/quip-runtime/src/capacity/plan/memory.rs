@@ -275,6 +275,7 @@ mod tests {
 
     fn report(alternatives: Vec<ProbeAlternative>) -> CapacityProbeReport {
         CapacityProbeReport {
+            rows: None,
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: "run".into(),
             probe_version: 1,

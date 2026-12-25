@@ -21,6 +21,24 @@ const LEVELS: usize = 8;
 /// The most pages of one mailbox scanned for a message ID or agent counts.
 pub(super) const MAIL_PAGES: usize = 20;
 
+struct ChildPage {
+    records: Vec<AgentRecord>,
+    more: bool,
+    capacity: Option<AdditionalAgents>,
+}
+
+fn capacity_line(capacity: AdditionalAgents) -> String {
+    let total = capacity.including_queued;
+    if total == 0 {
+        return "No room for additional agents under current limits.".into();
+    }
+    let now = capacity.parallel_now.map_or_else(
+        || "parallel capacity unknown".into(),
+        |count| format!("{count} can run now"),
+    );
+    format!("Additional agents · {now} · {total} total including queued")
+}
+
 #[derive(Default)]
 struct MailCounts {
     unread: usize,
@@ -636,22 +654,38 @@ impl Worker {
         parent: SessionId,
         mut after: Option<AgentId>,
         limit: usize,
-    ) -> Result<(Vec<AgentRecord>, bool), TuiError> {
+        include_capacity: bool,
+    ) -> Result<ChildPage, TuiError> {
         let mut records = Vec::new();
+        let mut capacity = None;
         loop {
             let count = (limit + 1 - records.len()).min(64) as u32;
-            let ServerResult::Agents(mut page) = self
+            let include_capacity = include_capacity && after.is_none();
+            let mut page = match self
                 .ask(ClientAction::ListAgents {
                     parent_id: parent,
                     after,
                     limit: count,
+                    include_capacity,
                 })
                 .await?
-            else {
-                return Err(TuiError::Message("Unexpected agent list response.".into()));
+            {
+                ServerResult::Agents(page) => page,
+                ServerResult::AgentsWithCapacity {
+                    agents,
+                    additional_agents,
+                } if include_capacity => {
+                    capacity = Some(additional_agents);
+                    agents
+                }
+                _ => return Err(TuiError::Message("Unexpected agent list response.".into())),
             };
             let Some(last) = page.last() else {
-                return Ok((records, false));
+                return Ok(ChildPage {
+                    records,
+                    more: false,
+                    capacity,
+                });
             };
             if page.len() > count as usize
                 || page.iter().any(|child| {
@@ -664,7 +698,11 @@ impl Worker {
             records.append(&mut page);
             if records.len() > limit {
                 records.truncate(limit);
-                return Ok((records, true));
+                return Ok(ChildPage {
+                    records,
+                    more: true,
+                    capacity,
+                });
             }
         }
     }
@@ -675,7 +713,8 @@ impl Worker {
         parent: SessionId,
         remaining: usize,
     ) -> Result<Vec<(AgentRecord, String)>, TuiError> {
-        let (records, more) = self.child_records(parent, None, remaining).await?;
+        let ChildPage { records, more, .. } =
+            self.child_records(parent, None, remaining, false).await?;
         if more {
             return Err(TuiError::Message(
                 "Too many assignments to match a name safely. Use the full agent ID from /agents."
@@ -1062,8 +1101,17 @@ impl Worker {
         after: Option<AgentId>,
         ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
-        let (records, more) = self
-            .child_records(session.id, after, ACTIVITY_PAGE as usize)
+        let ChildPage {
+            records,
+            more,
+            capacity,
+        } = self
+            .child_records(
+                session.id,
+                after,
+                ACTIVITY_PAGE as usize,
+                self.private_scope.is_none(),
+            )
             .await?;
         let mut rows = Vec::new();
         if let Some(agent) = &self.agent_card {
@@ -1177,6 +1225,14 @@ impl Worker {
         }
         if rows.is_empty() {
             rows.push("No agent activity on this page.".into());
+        }
+        if let Some(capacity) = capacity {
+            let line = if ceiling.is_some_and(|permissions| !permissions.spawn) {
+                "Starting agents is disabled in settings.".into()
+            } else {
+                capacity_line(capacity)
+            };
+            rows.insert(0, line);
         }
         // Later pages can contain paused children absent from the live summary.
         if more || records.iter().any(|child| !child.state.is_terminal()) {

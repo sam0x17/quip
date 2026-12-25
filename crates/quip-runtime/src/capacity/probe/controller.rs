@@ -575,7 +575,7 @@ impl<H: ProbeHost> ProbeController<H> {
         if trial {
             target.profile = target.full_context_profile();
         }
-        let decision = decide(
+        let mut decision = decide(
             &target,
             &request.host_facts,
             &result,
@@ -603,6 +603,9 @@ impl<H: ProbeHost> ProbeController<H> {
             }
             crate::capacity::records::write_full_context_report(&self.state_dir, &decision.report)
         } else {
+            if let Some(rows) = measurement.row_observations(&decision.report, &decision.receipt) {
+                decision.report.attach_rows(rows);
+            }
             outcome.proposal = decision.proposal.clone();
             write_report(&self.state_dir, &decision.report)
         };

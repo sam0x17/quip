@@ -257,6 +257,8 @@ Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `
 
 Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
+The first page of `/agents` can also show how many more agents can work in parallel and how many you can add in total. For example, **2 can run now · 7 total including queued** means five may have to wait. These estimates use the default window for new agents and refresh when you open the list.
+
 Finished agents move to **Agent history** and disappear from the working count. Ask the parent to stop an agent or use `/agents kill NAME` to close its assignment and unfinished descendants. Their history stays available. For a temporary stop, ask to pause or use `/agents pause NAME`. Once stopped, paused agents count only while answering a question. Resuming work needs a free slot.
 
 `quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.

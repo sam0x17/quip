@@ -110,3 +110,77 @@ fn read_session_nodes_and_its_page_keep_their_wire_shapes() {
     };
     assert_eq!(read, [node]);
 }
+
+#[test]
+fn agent_capacity_is_an_opt_in_on_the_existing_list_request() {
+    // A previous daemon ignores the additional field and keeps its cursor.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum PreviousAction {
+        ListAgents {
+            parent_id: SessionId,
+            after: Option<AgentId>,
+            limit: u32,
+        },
+    }
+
+    let parent = SESSION.parse::<SessionId>().unwrap();
+    let old = json!({"type":"list_agents","data":{
+        "parent_id":SESSION,"after":null,"limit":9
+    }});
+    let plain: ClientAction = serde_json::from_value(old.clone()).unwrap();
+    assert!(matches!(
+        plain,
+        ClientAction::ListAgents {
+            include_capacity: false,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(plain).unwrap(), old);
+    assert_eq!(
+        serde_json::to_value(ServerResult::Agents(vec![])).unwrap(),
+        json!({"type":"agents","data":[]})
+    );
+
+    let request = serde_json::to_value(ClientAction::ListAgents {
+        parent_id: parent,
+        after: None,
+        limit: 9,
+        include_capacity: true,
+    })
+    .unwrap();
+    assert_eq!(request["data"]["include_capacity"], true);
+    let PreviousAction::ListAgents {
+        parent_id,
+        after,
+        limit,
+    } = serde_json::from_value(request).unwrap();
+    assert_eq!((parent_id, after, limit), (parent, None, 9));
+
+    for parallel_now in [None, Some(0), Some(2)] {
+        let room = AdditionalAgents {
+            parallel_now,
+            including_queued: 7,
+        };
+        let wire = serde_json::to_value(ServerResult::AgentsWithCapacity {
+            agents: vec![],
+            additional_agents: room,
+        })
+        .unwrap();
+        assert_eq!(
+            wire,
+            json!({"type":"agents_with_capacity","data":{
+                "agents":[],"additional_agents":{"parallel_now":parallel_now,"including_queued":7}
+            }})
+        );
+        let ServerResult::AgentsWithCapacity {
+            agents,
+            additional_agents,
+        } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected an agent page")
+        };
+        assert!(agents.is_empty());
+        assert_eq!(additional_agents, room);
+    }
+}

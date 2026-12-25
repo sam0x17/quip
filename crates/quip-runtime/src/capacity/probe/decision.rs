@@ -97,6 +97,7 @@ pub fn decide(
     );
     let skipped = result.steps.len().saturating_sub(MAX_REPORT_STEPS);
     let mut report = CapacityProbeReport {
+        rows: None,
         schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
         run_id: run_id.into(),
         probe_version: PROBE_VERSION,

@@ -1133,6 +1133,7 @@ fn a_matched_or_stale_receipt_is_explained() {
 /// The report a probe writes with `receipt`, measured on `facts`.
 fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeReport {
     CapacityProbeReport {
+        rows: None,
         schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
         run_id: "01run".into(),
         probe_version: 1,

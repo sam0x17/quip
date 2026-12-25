@@ -664,3 +664,124 @@ fn raw_markdown_normalized_destinations_require_a_selected_suffix() {
         );
     }
 }
+
+#[test]
+fn raw_markdown_partial_link_targets_keep_entities_across_wraps() {
+    let source = "Read [docs](https://example.org/a&amp;b) next.";
+    for width in [20, 72] {
+        let drawn = Drawn::with(&[text(Role::User, source)], width, |t| {
+            t.set_links(false, None, None)
+        });
+        assert_eq!(drawn.copy_all(), source);
+        assert_eq!(
+            drawn.copy(drawn.find("example"), drawn.find_end("next")),
+            "example.org/a&amp;b) next"
+        );
+        assert_eq!(
+            drawn.copy(drawn.find("a&b"), drawn.find_end("a&b")),
+            "a&amp;b"
+        );
+    }
+}
+
+#[test]
+fn raw_markdown_partial_inline_code_keeps_spaces_at_a_wrap() {
+    let source = "`alpha beta  gamma delta`";
+    for role in [Role::User, Role::Assistant] {
+        let drawn = Drawn::new(&[text(role, source)], 16);
+        let start = drawn.find("beta");
+        let end = drawn.find_end("gamma");
+        assert!(start.row < end.row);
+        assert_eq!(drawn.copy(start, end), "beta  gamma");
+        assert_eq!(drawn.copy_all(), source);
+    }
+}
+
+#[test]
+fn raw_markdown_header_only_table_keeps_its_separator_before_prose() {
+    let header = "| Key | Count |";
+    let table = format!("{header}\n| :--- | ---: |");
+    let source = format!("{table}\n\nDone.");
+    for role in [Role::User, Role::Assistant] {
+        let drawn = Drawn::new(&[text(role, &source)], 48);
+        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        assert_eq!(
+            drawn.copy(drawn.find("Key"), drawn.find_end("Count")),
+            header
+        );
+        assert_eq!(drawn.copy_all(), source);
+    }
+}
+
+#[test]
+fn raw_markdown_distinguishes_literal_and_display_replacement_characters() {
+    let table = "| Name | N |\n| --- | ---: |\n| x | 2 |";
+    let source = format!("**before** �<!-- hidden -->\n\n{table}");
+    let drawn = Drawn::new(&[text(Role::User, &source)], 48);
+    assert_eq!(drawn.copy_all(), format!("**before** �\n\n{table}"));
+    assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+
+    // A wide grapheme cannot fit in one column. Keep the fallback safe.
+    let narrow = Drawn::new(&[text(Role::User, "**界**<!-- hidden -->x")], 1);
+    assert_eq!(narrow.copy_all(), "�x");
+}
+
+#[test]
+fn raw_markdown_four_backticks_keep_the_nested_closing_fence() {
+    let transcript = Transcript::new();
+    for ending in ["", "\n"] {
+        let source = format!("````markdown\n```rust\nfn main() {{}}\n```\n````{ending}");
+        for role in [Role::User, Role::Assistant] {
+            let drawn = Drawn::new(&[text(role, &source)], 64);
+            assert_eq!(drawn.copy_all(), source);
+        }
+        let (lines, sources, clipped) =
+            transcript.assistant_preview_rows(&source, "", false, None, 64);
+        assert!(!clipped);
+        let preview = Drawn {
+            lines,
+            sources,
+            width: 64,
+        };
+        assert_eq!(preview.copy_all(), source);
+    }
+}
+
+#[test]
+fn raw_markdown_keeps_empty_rows_at_the_end_of_a_table() {
+    for suffix in ["| | |", "| x | y |\n|  |    |"] {
+        let table = format!("| A | B |\n|---|---|\n{suffix}");
+        let source = format!("Before.\n\n{table}\n\nAfter.");
+        let drawn = Drawn::new(&[text(Role::Assistant, &source)], 48);
+        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        assert_eq!(drawn.copy_all(), source);
+    }
+}
+
+#[test]
+fn raw_markdown_wide_table_cells_keep_their_graphemes_and_surrounding_formatting() {
+    let source = "**Overview**\n\n| A | B | C | D |\n|---|---|---|---|\n| 123456789012345678901234567890 | abcdefghijklmnopqrstuvwxyz1234 | x | 界 |";
+    for role in [Role::User, Role::Assistant] {
+        for width in [40, 18, 19, 20, 60] {
+            let drawn = Drawn::new(&[text(role, source)], width);
+            let screen = drawn.screen().join("\n");
+            assert!(screen.contains('界'), "{screen}");
+            assert_eq!(drawn.copy_all(), source, "{screen}");
+        }
+    }
+}
+
+#[test]
+fn raw_markdown_narrow_table_omits_comments_and_keeps_code_literals() {
+    let source = "| A | B |\n|---|---|\n| *界<!--hidden-->* | `<!--literal-->` |";
+    for width in [8, 9, 10, 11, 60] {
+        let drawn = Drawn::new(&[text(Role::Assistant, source)], width);
+        let screen = drawn.screen().join("");
+        assert!(!screen.contains("hidden"), "{screen}");
+        assert_eq!(
+            drawn.copy_all(),
+            source.replace("<!--hidden-->", ""),
+            "{screen}"
+        );
+    }
+}

@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- Open `/agents` to see how many more agents could run now and how many
+  you could add in total, including queued work.
+- An explicit check of simultaneous requests on a Mac can save request
+  counts, timings and memory measurements in the capacity report.
 - Queued chats can show what they need to run. The dashboard and
   `quip status --json` report what the first queued request needs.
 - Agents can check how many more children can generate immediately and
@@ -1310,6 +1314,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Copying Markdown preserves nested code fences, empty table rows and
+  alignment markers, even when a paragraph follows. Partial selections keep
+  spaces in wrapped inline code and the original spelling of link entities.
+  A literal replacement character no longer drops formatting from the message.
 - Mac capacity estimates for an explicit child split respect the context
   and slot limits of copies that can serve child agents, even when each
   copy can handle only one request at a time.

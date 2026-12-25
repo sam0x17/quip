@@ -36,6 +36,7 @@ pub(crate) use records::write_full_context_report;
 mod stale;
 pub mod validations;
 
+pub use elastic::rows_check::MacRowObservations;
 pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };

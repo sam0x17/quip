@@ -164,7 +164,8 @@ pub struct MacMeasurement<E: ProbeEngines, S> {
 /// measurement used again keeps nothing of an earlier run.
 struct MacState<Session> {
     checking: Option<crate::capacity::elastic::rows_check::Rows>,
-    rows: Option<crate::capacity::elastic::rows_check::Check>,
+    rows: Option<crate::capacity::elastic::rows_check::MeasuredRows>,
+    row_load: Option<RowLoad>,
     session: Option<Session>,
     loaded: bool,
     instances: u32,
@@ -183,11 +184,20 @@ struct MacState<Session> {
     notice: Option<String>,
 }
 
+/// The second process can have a different footprint and live guard
+/// from the ordinary calibration, even with the same staged ceiling.
+struct RowLoad {
+    resident_bytes: u64,
+    guard_bytes: u64,
+    staged_bytes: u64,
+}
+
 impl<Session> MacState<Session> {
     fn new() -> Self {
         Self {
             checking: None,
             rows: None,
+            row_load: None,
             session: None,
             loaded: false,
             instances: 1,
@@ -463,12 +473,19 @@ where
                             self.inputs.memory_bytes,
                             self.inputs.os_reserve_percent,
                         );
-                        if !matches!(loaded.guard_ceiling_bytes, Some(limit) if (1..=ceiling).contains(&limit))
-                        {
+                        let Some(guard_bytes) = loaded
+                            .guard_ceiling_bytes
+                            .filter(|limit| (1..=ceiling).contains(limit))
+                        else {
                             return Err(End::Failed(
                                 "The Mac rows probe could not verify the memory guard. The previous limits stay in place.".into()
                             ));
-                        }
+                        };
+                        self.state.row_load = Some(RowLoad {
+                            resident_bytes: resident,
+                            guard_bytes,
+                            staged_bytes: ceiling,
+                        });
                     } else {
                         // Keep the ordinary validation as the last step of
                         // its report, with that engine's own load readings.
@@ -1353,13 +1370,28 @@ where
         self.inputs.initial_count()
     }
 
+    fn row_observations(
+        &self,
+        report: &crate::capacity::CapacityProbeReport,
+        base: &crate::capacity::CapacityReceipt,
+    ) -> Option<crate::capacity::MacRowObservations> {
+        let load = self.state.row_load.as_ref()?;
+        self.state.rows.as_ref()?.observations(
+            report,
+            base,
+            load.resident_bytes,
+            load.guard_bytes,
+            load.staged_bytes,
+        )
+    }
+
     fn save_rows(
         &self,
         state: &std::path::Path,
         receipt: &crate::capacity::CapacityReceipt,
     ) -> std::io::Result<()> {
-        if let Some(check) = &self.state.rows {
-            check.save(state, receipt)?;
+        if let Some(rows) = &self.state.rows {
+            rows.check.save(state, receipt)?;
         }
         Ok(())
     }

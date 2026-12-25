@@ -33,6 +33,26 @@ pub(super) struct Spelling {
     pub(super) spans: Vec<SpanMap>,
 }
 
+/// Link destinations can contain character references. Let the same
+/// parser decode a single reference so only its own cells are atomic.
+/// CommonMark names have at most 32 characters between & and ;.
+fn entity(raw: &str, shown: &str) -> Option<(usize, usize)> {
+    let suffix = raw.strip_prefix('&')?;
+    let length = suffix.bytes().take(33).position(|b| b == b';')?;
+    let spelling = &raw[..length + 2];
+    if !suffix[..length]
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+    {
+        return None;
+    }
+    let Event::Text(value) = Parser::new(spelling).nth(1)? else {
+        return None;
+    };
+    (value.as_ref() != spelling && shown.starts_with(value.as_ref()))
+        .then_some((spelling.len(), value.len()))
+}
+
 impl Cells {
     /// Record the literal part of an inline token. A link's generated
     /// parenthesized destination is separate from its visible label.
@@ -63,28 +83,39 @@ impl Cells {
         shown: &str,
         origin: usize,
         raw: &str,
+        decode_entities: bool,
     ) -> Option<usize> {
         let checkpoint = self.spelling.spans.len();
         let mut literal = 0;
         let mut input = 0;
-        for (offset, ch) in shown.char_indices() {
-            if ch.is_ascii_punctuation()
+        let mut offset = 0;
+        while let Some(ch) = shown[offset..].chars().next() {
+            let escape = ch.is_ascii_punctuation()
                 && raw[input..].starts_with('\\')
-                && raw[input + 1..].starts_with(ch)
-            {
+                && raw[input + 1..].starts_with(ch);
+            let replacement = if escape {
+                Some((2, 1))
+            } else if decode_entities {
+                entity(&raw[input..], &shown[offset..])
+            } else {
+                None
+            };
+            if let Some((source_len, shown_len)) = replacement {
                 let run = offset - literal;
                 self.map_part(
                     start + literal..start + offset,
                     origin + input - run..origin + input,
                 );
                 self.map_part(
-                    start + offset..start + offset + 1,
-                    origin + input..origin + input + 2,
+                    start + offset..start + offset + shown_len,
+                    origin + input..origin + input + source_len,
                 );
-                input += 2;
-                literal = offset + 1;
+                input += source_len;
+                offset += shown_len;
+                literal = offset;
             } else if raw[input..].starts_with(ch) {
                 input += ch.len_utf8();
+                offset += ch.len_utf8();
             } else {
                 self.spelling.spans.truncate(checkpoint);
                 return None;
@@ -205,12 +236,7 @@ impl std::fmt::Debug for Document {
 
 impl Document {
     pub(super) fn attach(text: &str, source: &str, nodes: &[Node<'_>], rows: &mut Rows) {
-        if rows.len() >= MAX_ROWS
-            || rows
-                .lines
-                .iter()
-                .any(|line| line.spans.iter().any(|span| span.content.contains('�')))
-        {
+        if rows.len() >= MAX_ROWS || rows.substituted {
             // A truncated preview has no reliable end boundary. The
             // one-column wrapper may have replaced a wider grapheme.
             return;
@@ -280,7 +306,13 @@ impl Document {
                 }
                 Event::Code(_) => {
                     self.inline.push(range.clone());
-                    self.bytes[range].fill(Byte::Inline);
+                    // Keep spaces dropped at a soft wrap as layout. A
+                    // partial drag across the wrap needs those spaces too.
+                    for kind in &mut self.bytes[range] {
+                        if *kind != Byte::Layout {
+                            *kind = Byte::Inline;
+                        }
+                    }
                 }
                 Event::Start(Tag::HtmlBlock) => {
                     for comment in comments(raw) {

@@ -38,7 +38,7 @@ use std::{
 };
 
 pub const CAPACITY_RECORD_SCHEMA_VERSION: u32 = 1;
-/// Version 2 adds optional per-device Linux observations to probe steps.
+/// Version 2 adds optional per-device Linux and fixed Mac row observations.
 pub const CAPACITY_REPORT_SCHEMA_VERSION: u32 = 2;
 /// Schema 2 names the GPUs, workers or additional models of a generation.
 /// Without these fields, a record keeps schema 1 for earlier readers.
@@ -69,6 +69,10 @@ const MAX_RECORD_DEPTH: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct CapacityProbeReport {
     pub schema_version: u32,
+    /// Diagnostic observations from the separate, explicitly pinned Mac
+    /// probe. Only the applied receipt and its checks can enable rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Box<super::MacRowObservations>>,
     pub run_id: String,
     /// The probe algorithm and constants version, as in the receipt method.
     pub probe_version: u32,
@@ -675,6 +679,20 @@ impl CapacityProbeReport {
             })
     }
 
+    /// Optional diagnostics may never crowd out the ordinary decision.
+    /// Test the exact writer limits and keep all batches together.
+    pub(crate) fn attach_rows(&mut self, rows: super::MacRowObservations) {
+        if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION || self.rows.is_some() {
+            return;
+        }
+        self.schema_version = CAPACITY_REPORT_SCHEMA_VERSION;
+        self.rows = Some(Box::new(rows));
+        if record_bytes(self, MAX_CAPACITY_REPORT_BYTES, Self::validate).is_err() {
+            self.rows = None;
+            self.schema_version = CAPACITY_RECORD_SCHEMA_VERSION;
+        }
+    }
+
     /// Keep the ordinary evidence within the original file budget even
     /// when a long search produced many sets of optional diagnostics.
     pub(crate) fn finish_usage(&mut self) {
@@ -718,6 +736,18 @@ impl CapacityProbeReport {
             CAPACITY_RECORD_SCHEMA_VERSION | CAPACITY_REPORT_SCHEMA_VERSION
         ) {
             return Err("unsupported capacity report schema");
+        }
+        if let Some(rows) = self.rows.as_deref() {
+            if self.schema_version != CAPACITY_REPORT_SCHEMA_VERSION
+                || self.profile.backend != "omlx"
+                || self
+                    .steps
+                    .iter()
+                    .any(|step| step.linux_usage.is_some() || step.full_context.is_some())
+            {
+                return Err("unexpected Mac row observations");
+            }
+            rows.validate(self)?;
         }
         if self.steps.iter().any(|step| step.linux_usage.is_some()) {
             self.validate_usage()?;
@@ -1816,7 +1846,7 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{super::tests::profile, *};
     use std::os::unix::fs::MetadataExt;
 
@@ -1824,7 +1854,7 @@ mod tests {
     // 2026-12-09T00:00:00Z
     const AT: TimestampMs = 1_796_774_400_000;
 
-    fn report() -> CapacityProbeReport {
+    pub(in crate::capacity) fn report() -> CapacityProbeReport {
         let facts = vec![
             HostFact::new("os", "macos"),
             HostFact::new("arch", "aarch64"),
@@ -1857,6 +1887,7 @@ mod tests {
             ..ProbeLoad::default()
         });
         CapacityProbeReport {
+            rows: None,
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: RUN.into(),
             probe_version: 1,

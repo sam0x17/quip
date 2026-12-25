@@ -3,6 +3,10 @@
 //! stale or unusable. The dedicated 1M generation uses neither rows nor
 //! their shorter window.
 
+mod observations;
+pub use observations::MacRowObservations;
+pub(crate) use observations::MeasuredRows;
+
 use super::{CapacityPlan, CopySpec, KvCache, Layout, Memory, Role};
 use crate::{
     capacity::{
@@ -506,7 +510,7 @@ impl Rows {
         budget_bytes: u64,
         previous_steps: u32,
         base_context: u64,
-    ) -> Result<Check, End> {
+    ) -> Result<MeasuredRows, End> {
         let count = self.count;
         let progress = |cx: &mut MeasureContext<'_>, step: u32, detail| {
             cx.recorder.progress(StepProgress {
@@ -576,7 +580,7 @@ impl Rows {
             2,
             format!("Checking {} simultaneous Mac requests", count / 2),
         );
-        let half = batch(
+        let (half, half_answers) = batch(
             &oracle,
             half,
             self.window,
@@ -586,7 +590,7 @@ impl Rows {
         )
         .await?;
         progress(cx, 3, format!("Checking {count} simultaneous Mac requests"));
-        let full = batch(
+        let (full, full_answers) = batch(
             &oracle,
             prompts,
             self.window,
@@ -600,7 +604,7 @@ impl Rows {
             4,
             "Checking a full request immediately after the burst".into(),
         );
-        let after_burst = batch(
+        let (after_burst, after_burst_answers) = batch(
             &oracle,
             after_burst,
             self.window,
@@ -610,7 +614,7 @@ impl Rows {
         )
         .await?;
         progress(cx, 5, "Checking consecutive full requests".into());
-        let sequential = batch(
+        let (sequential, sequential_answers) = batch(
             &oracle,
             sequential,
             self.window,
@@ -621,8 +625,8 @@ impl Rows {
         .await?;
         // Keep the original burst and sequential measurements adjacent.
         // This final batch never raises the staged cap or request count.
-        let mixed = if mixed.is_empty() {
-            None
+        let (mixed, mixed_answers) = if mixed.is_empty() {
+            (None, None)
         } else {
             progress(
                 cx,
@@ -641,14 +645,8 @@ impl Rows {
             // the measured count rather than the automatic target's count.
             let mut profile = cx.profile.clone();
             profile.instances = 1;
-            Some(Mixed::measure(
-                self,
-                budget_bytes,
-                &profile,
-                base_context,
-                &answers,
-                peak,
-            )?)
+            let batch = Mixed::measure(self, budget_bytes, &profile, base_context, &answers, peak)?;
+            (Some(batch), Some(answers))
         };
         // Keep the last inventory read outside all timed batches, under
         // the same deadline and original resource and process checks.
@@ -665,7 +663,14 @@ impl Rows {
             store_ns_per_token: 0,
         };
         check.store_ns_per_token = check.store_bound();
-        Ok(check)
+        Ok(MeasuredRows {
+            check,
+            half: half_answers,
+            full: full_answers,
+            after_burst: after_burst_answers,
+            sequential: sequential_answers,
+            mixed: mixed_answers,
+        })
     }
 }
 
@@ -676,9 +681,9 @@ async fn batch<S: ProbeSampler<Sample = MacSample> + 'static>(
     stepper: &Stepper<S>,
     watch: &mut RowWatch,
     observer: Option<PromptObserver>,
-) -> Result<Sample, End> {
+) -> Result<(Sample, Vec<Reply>), End> {
     let (answers, peak) = collect_batch(oracle, prompts, stepper, watch, observer).await?;
-    Sample::from_answers(window, &answers, peak)
+    Ok((Sample::from_answers(window, &answers, peak)?, answers))
 }
 
 async fn collect_batch<S: ProbeSampler<Sample = MacSample> + 'static>(
@@ -1070,6 +1075,166 @@ mod tests {
         };
         check.store_ns_per_token = check.store_bound();
         check
+    }
+
+    fn observed_run() -> (
+        crate::capacity::CapacityProbeReport,
+        CapacityReceipt,
+        MeasuredRows,
+    ) {
+        use crate::capacity::records::tests::report;
+        let mut report = report();
+        let mut base = base();
+        report
+            .profile
+            .backend_revision
+            .clone_from(&base.profile.backend_revision);
+        report.decision.context_tokens = base.context_tokens;
+        let step = report.steps.last_mut().unwrap();
+        step.context_tokens = Some(base.context_tokens);
+        step.prompt_tokens = Some(base.context_tokens - VALIDATION_MARGIN_TOKENS);
+        let mut failed = step.clone();
+        failed.context_tokens = Some(base.context_tokens + 4096);
+        failed.prompt_tokens = Some(base.context_tokens + 4096 - VALIDATION_MARGIN_TOKENS);
+        failed.outcome = crate::capacity::ProbeStepOutcome::DecodeSlow;
+        report.steps.push(failed);
+        base.profile = report.profile.clone();
+        base.measured_at_ms = report.measured_at_ms;
+        report.conditions.os_reserve_percent = Some(25);
+        let others = 20 << 30;
+        report.conditions.others_bytes = Some(others);
+        let budget = crate::capacity::probe::contract::budget_from_others(128 << 30, others, 25);
+        let mut check = check();
+        check.budget_bytes = budget;
+        let mut short = reply(20, 30);
+        short.window = super::super::AGENT_WINDOW;
+        short.answer.counted_tokens = short.window - VALIDATION_MARGIN_TOKENS;
+        short.answer.prompt_tokens = Some(short.answer.counted_tokens);
+        let mixed = vec![short.clone(), reply(0, 60), short.clone(), short];
+        check.mixed = Some(
+            Mixed::measure(
+                check.rows,
+                budget,
+                &base.profile,
+                base.context_tokens,
+                &mixed,
+                64000,
+            )
+            .unwrap(),
+        );
+        let run = MeasuredRows {
+            check,
+            half: vec![reply(0, 1000); 2],
+            full: vec![reply(0, 1000); 4],
+            after_burst: vec![reply(0, 6100)],
+            sequential: vec![reply(0, 1000)],
+            mixed: Some(mixed),
+        };
+        (report, base, run)
+    }
+
+    #[test]
+    fn row_observations_require_the_largest_successful_ordinary_validation() {
+        let (mut report, base, run) = observed_run();
+        let rows = run
+            .observations(&report, &base, 60000, 86 << 30, 96 << 30)
+            .unwrap();
+        assert!(rows.validate(&report).is_ok());
+        report.steps.last_mut().unwrap().outcome = crate::capacity::ProbeStepOutcome::Passed;
+        assert!(rows.validate(&report).is_err());
+    }
+
+    #[test]
+    fn consecutive_row_batches_must_fit_the_reported_probe_duration() {
+        let (mut report, base, mut run) = observed_run();
+        // One half-batch request starts 1.5 ms after the other.
+        run.half[0].sent = Duration::from_micros(1_500);
+        let peak = run.check.half.peak_bytes;
+        run.check.half = Sample::from_answers(WINDOW, &run.half, peak).unwrap();
+        let rows = run
+            .observations(&report, &base, 60000, 86 << 30, 96 << 30)
+            .unwrap();
+        report.duration_ms = 3_001 + 3_000 + 8_100 + 3_000 + 2_060;
+        assert!(rows.validate(&report).is_ok());
+        report.duration_ms -= 1;
+        assert!(rows.validate(&report).is_err());
+    }
+
+    #[test]
+    fn a_newer_report_cannot_activate_cancelled_or_rolled_back_rows() {
+        let (mut report, base, run) = observed_run();
+        let mut previous = base.clone();
+        previous.measured_at_ms -= 1;
+        let (_root, state) = crate::capacity::tests::state();
+        run.check.save(&state, &previous).unwrap();
+        write_receipt(&state, &previous).unwrap();
+        let resolve = || {
+            run.check
+                .rows
+                .resolve(&state, &read_receipt(&state, &base.profile), false)
+                .unwrap()
+                .receipt
+        };
+        let original = resolve();
+        let rows = run
+            .observations(&report, &base, 60000, 86 << 30, 96 << 30)
+            .unwrap();
+        report.attach_rows(rows);
+        assert!(report.rows.is_some());
+        crate::capacity::write_report(&state, &report).unwrap();
+        // A cancellation just after deciding leaves this diagnostic only.
+        assert_eq!(resolve(), original);
+        // A failed launch can restore the earlier slot even when the
+        // attempted receipt, row checks and observations were all saved.
+        run.check.save(&state, &base).unwrap();
+        write_receipt(&state, &base).unwrap();
+        assert_ne!(resolve(), original);
+        write_receipt(&state, &previous).unwrap();
+        assert_eq!(resolve(), original);
+        assert_eq!(
+            crate::capacity::read_report(&state, "omlx", &base.profile.model).unwrap(),
+            Some(report)
+        );
+    }
+
+    #[test]
+    fn optional_row_observations_fit_together_or_preserve_the_original_report() {
+        use crate::capacity::{MAX_CAPACITY_REPORT_BYTES, read_report, write_report};
+        let (mut report, base, run) = observed_run();
+        let rows = run
+            .observations(&report, &base, 60000, 86 << 30, 96 << 30)
+            .unwrap();
+        let mut valid = report.clone();
+        valid.attach_rows(rows.clone());
+        assert_eq!(valid.schema_version, 2);
+        assert_eq!(valid.rows.as_deref(), Some(&rows));
+        let (_root, state) = crate::capacity::tests::state();
+        write_report(&state, &valid).unwrap();
+        let mut stale = valid.clone();
+        stale.conditions.others_bytes = report.conditions.others_bytes.map(|n| n + 1);
+        assert!(write_report(&state, &stale).is_err());
+        let mut changed = valid.clone();
+        changed.measured_at_ms += 1;
+        assert!(write_report(&state, &changed).is_err());
+        assert_eq!(
+            read_report(&state, "omlx", &report.profile.model).unwrap(),
+            Some(valid)
+        );
+
+        while serde_json::to_vec_pretty(&report).unwrap().len() < MAX_CAPACITY_REPORT_BYTES - 2000 {
+            report.decision.reasons.push("x".repeat(1500));
+        }
+        let original = report.clone();
+        report.attach_rows(rows);
+        assert_eq!(report, original);
+        write_report(&state, &report).unwrap();
+        assert!(
+            !serde_json::to_value(&report)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("rows")
+        );
     }
 
     #[test]

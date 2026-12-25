@@ -309,6 +309,12 @@ impl SettingsStore {
         result
     }
 
+    /// A display can use the last published permissions and limits. Skip
+    /// the estimate while another task is reading or updating the file.
+    pub(crate) fn observed_agents(&self) -> Option<AgentSettings> {
+        Some(self.recent_state().try_lock().ok()?.in_force?.agents)
+    }
+
     /// The agent tables for offering tools and computing their revisions:
     /// what [`SettingsStore::load_agents`] reads, or while it holds, the
     /// tables last in force, so settings that cannot be read neither offer a
@@ -1175,6 +1181,27 @@ mod tests {
         );
         assert_eq!(permissions(&newer), research());
         assert!(matches!(newer, AgentsRead::Ready { newer: Some(2), .. }));
+    }
+
+    #[test]
+    fn an_agent_estimate_does_not_wait_for_or_initiate_a_settings_read() {
+        let (root, store) = store_with(RESTRICTED);
+        assert!(store.observed_agents().is_none());
+        assert_eq!(permissions(&store.load_agents()), research());
+        {
+            let _refresh = store.recent();
+            assert!(store.observed_agents().is_none());
+        }
+        edit(
+            &root,
+            "schema_version = 1\nrevision = 4\n[execution]\nmode = \"journal_only\"\n",
+        );
+        assert_eq!(store.observed_agents().unwrap().permissions, research());
+        assert_eq!(permissions(&store.load_agents()), AgentPermissions::FULL);
+        assert_eq!(
+            store.observed_agents().unwrap().permissions,
+            AgentPermissions::FULL
+        );
     }
 
     /// While the agent tables cannot be read, the tables last in force

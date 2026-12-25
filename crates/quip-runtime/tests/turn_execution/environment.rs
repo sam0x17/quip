@@ -797,6 +797,7 @@ async fn a_root_its_child_woke_while_its_directory_was_missing_runs_after_an_ove
             parent_id: root.id,
             after: None,
             limit: 10,
+            include_capacity: false,
         },
     )
     .await
@@ -900,6 +901,7 @@ async fn a_child_spawned_after_a_refresh_during_its_parents_turn_runs_with_the_n
             parent_id: parent.id,
             after: None,
             limit: 10,
+            include_capacity: false,
         },
     )
     .await

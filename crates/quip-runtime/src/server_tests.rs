@@ -65,6 +65,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: None,
+        estimates: None,
         mail_views: None,
         previews: None,
         settings_hold: None,
@@ -143,6 +144,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
         journal: JournalHandle::new(mpsc::channel(1).0),
         display_profile: None,
         control: None,
+        estimates: None,
         mail_views: None,
         previews: None,
         settings_hold: None,
@@ -178,34 +180,29 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
     assert!(started.elapsed() >= Duration::from_millis(200));
 }
 
-#[tokio::test]
-async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
-    let directory = tempfile::tempdir().unwrap();
-    let paths = RuntimePaths::new(
-        directory.path().join("state"),
-        directory.path().join("config"),
-    )
-    .unwrap();
-    let guard = StateGuard::acquire(&paths).unwrap();
-    let (sender, _jobs) = mpsc::channel::<Job>(4);
-    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
-    let (control, mut controls) = mpsc::channel(4);
-    let admission = Admission::new();
-    let services = ConnectionServices {
+async fn queued_services(
+    guard: &StateGuard,
+    sender: mpsc::Sender<Job>,
+    control: mpsc::Sender<Control>,
+    admission: Admission,
+    lifecycle: mpsc::Sender<LifecycleControl>,
+) -> ConnectionServices {
+    ConnectionServices {
         review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
-        resources: crate::resources::SessionResources::new(&paths, None),
+        resources: crate::resources::SessionResources::new(&guard.paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: Some(control),
+        estimates: None,
         mail_views: None,
         previews: None,
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
-        admission: admission.clone(),
+        admission,
         lifecycle,
         engine: mpsc::channel(1).0,
         idle_limit: None,
@@ -221,7 +218,122 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         },
         state: guard.paths.state.clone(),
         models: ModelService::start(&guard.paths, ModelEnvironment::system()).await,
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_busy_supervisor_cannot_hold_up_the_first_agent_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, mut jobs) = mpsc::channel::<Job>(1);
+    let (lifecycle, _requests) = mpsc::channel(4);
+    let (control, mut controls) = mpsc::channel(1);
+    let (estimates, mut requests) = mpsc::channel::<EstimateRequest>(1);
+    let admission = Admission::new();
+    let mut services = queued_services(
+        &guard,
+        sender.clone(),
+        control,
+        admission.clone(),
+        lifecycle,
+    )
+    .await;
+    services.estimates = Some(estimates);
+    let (client, server) = UnixStream::pair().unwrap();
+    let connection = tokio::spawn(connection(server, services));
+    let mut client = BufReader::new(client);
+    let (mut store, parent_id, _) = statistics_store();
+    // A full journal must refuse the list before asking for an estimate.
+    // Then exercise an estimate with a stalled journal, a withheld
+    // snapshot and a full snapshot queue. No page is requested twice.
+    for attempt in 0..4 {
+        let request = ClientRequest {
+            version: PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: ClientAction::ListAgents {
+                parent_id,
+                after: None,
+                limit: 8,
+                include_capacity: true,
+            },
+        };
+        if attempt == 0 {
+            sender.try_send(Box::new(|_| {})).unwrap();
+        }
+        framing::write_frame(client.get_mut(), &request)
+            .await
+            .unwrap();
+        let deadline = Duration::from_secs(5);
+        if attempt != 0 {
+            let job = tokio::time::timeout(deadline, jobs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            job(&mut store);
+        }
+        if attempt == 1 {
+            let (parent, reply) = tokio::time::timeout(deadline, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parent, parent_id);
+            let journal = JournalHandle::new(sender.clone());
+            assert!(
+                reply
+                    .send(Box::pin(async move {
+                        journal.call(|_| Ok(())).await.unwrap();
+                        None
+                    }))
+                    .is_ok()
+            );
+        }
+        let frame = tokio::time::timeout(deadline, framing::read_frame(&mut client))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: ServerResponse = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        if attempt == 0 {
+            assert!(matches!(response.result, Err(error) if error.code == ErrorCode::Busy));
+            assert!(requests.try_recv().is_err());
+        } else {
+            assert!(
+                matches!(response.result, Ok(ServerResult::Agents(records)) if records.is_empty())
+            );
+        }
+        if attempt < 2 {
+            jobs.try_recv().unwrap()(&mut store);
+        }
+        assert!(jobs.try_recv().is_err());
+        assert!(controls.try_recv().is_err());
+        assert_eq!(admission.pending(), 0);
+    }
+    let (_, queued) = requests.try_recv().unwrap();
+    assert!(queued.is_closed());
+    assert!(requests.try_recv().is_err());
+    connection.abort();
+}
+
+#[tokio::test]
+async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, _jobs) = mpsc::channel::<Job>(4);
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let (control, mut controls) = mpsc::channel(4);
+    let admission = Admission::new();
+    let services = queued_services(&guard, sender, control, admission.clone(), lifecycle).await;
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
     let request = ClientRequest {
@@ -363,6 +475,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: Some(control),
+        estimates: None,
         mail_views: None,
         previews: None,
         settings_hold: None,
@@ -472,6 +585,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
         journal: JournalHandle::new(sender),
         display_profile: None,
         control: Some(control),
+        estimates: None,
         mail_views: None,
         previews: None,
         settings_hold: None,

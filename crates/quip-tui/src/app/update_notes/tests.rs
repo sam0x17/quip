@@ -79,6 +79,25 @@ fn a_skipped_update_is_shown_after_newer_notes_unless_already_dismissed() {
 }
 
 #[test]
+fn unread_notes_leave_the_latest_reply_visible_on_a_short_terminal() {
+    let (mut app, mut term) = fullscreen_chat(1, 80, 24);
+    app.update_notes = Notes::load(Arc::new(Profile::default()));
+    redraw(&mut app, &mut term);
+    let rows = screen(&term);
+    let start = rows.iter().position(|s| s.contains("F8 dismiss")).unwrap();
+    let end = rows
+        .iter()
+        .position(|s| s.contains("More in /changelog"))
+        .unwrap();
+    assert!(
+        rows[..start]
+            .iter()
+            .any(|s| s.contains("Reply 00 line two"))
+    );
+    assert!((start + 2..start + 8).contains(&end));
+}
+
+#[test]
 fn update_notes_wait_for_room_and_do_not_take_interrupts() {
     let (mut app, mut term) = fullscreen_chat(0, 64, 24);
     let (tx, mut rx) = mpsc::channel(4);

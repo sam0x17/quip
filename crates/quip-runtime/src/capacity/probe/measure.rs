@@ -520,6 +520,16 @@ pub trait Measurement: Send {
         configured
     }
 
+    /// Diagnostics for the last explicit fixed-row check, if one ran.
+    /// A report may outlive cancellation and never grants capacity.
+    fn row_observations(
+        &self,
+        _report: &crate::capacity::CapacityProbeReport,
+        _base: &crate::capacity::CapacityReceipt,
+    ) -> Option<crate::capacity::MacRowObservations> {
+        None
+    }
+
     /// Bind an optional rows check to the exact receipt about to be applied.
     fn save_rows(
         &self,

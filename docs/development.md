@@ -1550,6 +1550,19 @@ installed model on the same server prevents activation because oMLX
 shares its scheduler across models. `quip doctor` reports the reason
 when Quip keeps the ordinary limits.
 
+A successful fixed concurrency check can add a `rows` section to the
+schema 2 capacity report. It records the second engine’s memory guard,
+budget, resident size, fixed window and output limit. Each batch records
+peak memory, token counts, recall, completion and timing. Request times
+are in nanoseconds from sending each request. The send times share one
+clock per batch. The report omits prompt and response text.
+
+Quip rechecks the observations against the selected ordinary validation
+and the receipts for both launches. If they fail validation or exceed
+the 64 KiB report limit, Quip keeps the ordinary report without them.
+A cancelled check or a failed launch can leave a newer report on disk.
+Only the applied receipt and its matching row check enable concurrency.
+
 On the Model tab of `/settings`, **Saved plan** shows the requested
 concurrency and context per request. The hardware probe row shows
 ordinary capacity. Open **Saved plan** to select **Automatic** or a
@@ -8492,6 +8505,13 @@ means up to 7 more children in total. This leaves 5 that may have to wait.
 A null parallel count means Quip cannot give a reliable estimate, for
 example during a worker switch or when earlier requests may take the space.
 The check reserves nothing. Spawn permissions and workspace rules still apply.
+
+The terminal asks for both counts on the first page of `/agents` with
+`ListAgents.include_capacity`. The daemon can return `AgentsWithCapacity`
+or the usual `Agents` page. The terminal accepts both. Later pages, name
+lookups and mailbox refreshes skip the estimate. A busy daemon can answer
+from the journal alone. Opening the list neither starts inference nor
+refreshes external model inventories.
 
 When a shared pool is loaded, the report includes its usable
 token budget and how many full windows can fit at once. A chat that uses

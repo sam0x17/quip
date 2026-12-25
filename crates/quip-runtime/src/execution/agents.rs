@@ -184,6 +184,13 @@ impl Coordination {
             .map_or(self.initial_settings, |tables| tables.agents)
     }
 
+    fn observed_settings(&self) -> Option<AgentSettings> {
+        match &self.saved_settings {
+            Some(store) => store.observed_agents(),
+            None => Some(self.initial_settings),
+        }
+    }
+
     pub(super) fn policy(&self, settings: AgentSettings) -> AgentPolicy {
         let mut policy = AgentPolicy::new(self.model.clone());
         let sequences = self
@@ -1451,6 +1458,35 @@ impl Supervisor {
         }
         cancellation.cancel();
         Ok(())
+    }
+
+    /// Snapshot the current catalog without provider discovery. The
+    /// connection polls the estimate so a stalled journal cannot hold up
+    /// the supervisor, even if a client abandons its first page.
+    pub(crate) fn agent_estimate(
+        &self,
+        parent: SessionId,
+    ) -> Option<impl Future<Output = Option<AdditionalAgents>> + Send + 'static> {
+        let hot = match &self.live_settings {
+            Some(live) => Some(live.observed()?),
+            None => None,
+        };
+        let turn = self.settings_from(hot);
+        let coordination = self.coordination.clone();
+        let settings = coordination.observed_settings()?;
+        let inference = self.chat_inference_for(&self.journal, &turn);
+        Some(async move {
+            let report = inference
+                .child_capacity_report(parent, || coordination.policy(settings))
+                .await
+                .ok()?;
+            if let Some(live) = &coordination.live_settings
+                && live.observed()?.generation != turn.generation
+            {
+                return None;
+            }
+            (coordination.observed_settings()? == settings).then_some(report.additional_agents)
+        })
     }
 
     pub(super) async fn control_agent(

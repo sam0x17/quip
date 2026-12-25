@@ -58,6 +58,17 @@ impl Measurement for DaemonMeasurement {
         }
     }
 
+    fn row_observations(
+        &self,
+        report: &crate::capacity::CapacityProbeReport,
+        base: &crate::capacity::CapacityReceipt,
+    ) -> Option<crate::capacity::MacRowObservations> {
+        match self {
+            Self::Mac(mac) => mac.row_observations(report, base),
+            _ => None,
+        }
+    }
+
     fn save_rows(
         &self,
         state: &Path,

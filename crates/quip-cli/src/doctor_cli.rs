@@ -1606,6 +1606,7 @@ mod tests {
     /// A report of `receipt`'s measurement on a host with `facts`.
     fn probe_report(receipt: &CapacityReceipt, facts: Vec<HostFact>) -> CapacityProbeReport {
         CapacityProbeReport {
+            rows: None,
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
             run_id: "r1".into(),
             probe_version: 1,

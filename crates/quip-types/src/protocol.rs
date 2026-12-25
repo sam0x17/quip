@@ -71,6 +71,18 @@ pub struct ChatActivity {
     pub run_id: Option<RunId>,
 }
 
+/// Estimated room for additional children at their default window. The
+/// count includes queued children and reserves no slots. Permission and
+/// workspace checks still apply when starting an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditionalAgents {
+    /// How many can generate immediately, if the current worker is known.
+    pub parallel_now: Option<u16>,
+    /// How many more the chat and its tree can accept, including those
+    /// counted in `parallel_now`.
+    pub including_queued: u16,
+}
+
 /// Active inference settings safe to display in terminal clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayProfile {
@@ -886,6 +898,10 @@ pub enum ClientAction {
         parent_id: SessionId,
         after: Option<AgentId>,
         limit: u32,
+        /// Accept [`ServerResult::AgentsWithCapacity`] on the first page.
+        /// A plain list remains valid, including from an older daemon.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_capacity: bool,
     },
     /// Mail after `after` and, when given, before `before`, with each
     /// item's acceptance time and state.
@@ -1280,6 +1296,11 @@ pub enum ServerResult {
     AgentWorkspace(Box<ToolOutcome>),
     Agent(Box<AgentRecord>),
     Agents(Vec<AgentRecord>),
+    /// Only for a client that requested capacity on its first list page.
+    AgentsWithCapacity {
+        agents: Vec<AgentRecord>,
+        additional_agents: AdditionalAgents,
+    },
     AgentInbox(Vec<AgentInboxItem>),
     MailboxSummary(Box<MailboxSummary>),
     GentSecretReviewed {

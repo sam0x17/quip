@@ -131,6 +131,7 @@ impl Fixture {
         let latest = capacity::write_full_context_report(
             &state,
             &CapacityProbeReport {
+                rows: None,
                 schema_version: capacity::CAPACITY_RECORD_SCHEMA_VERSION,
                 run_id: "window-fixture".into(),
                 probe_version: capacity::probe::search::PROBE_VERSION,

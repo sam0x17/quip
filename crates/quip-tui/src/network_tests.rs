@@ -7181,7 +7181,11 @@ async fn end_children(stream: &mut BufReader<tokio::net::UnixStream>) {
     let end = read_request(stream).await;
     assert!(matches!(
         end.action,
-        ClientAction::ListAgents { after: Some(_), .. }
+        ClientAction::ListAgents {
+            after: Some(_),
+            include_capacity: false,
+            ..
+        }
     ));
     reply(stream, &end, ServerResult::Agents(Vec::new())).await;
 }
@@ -7193,7 +7197,7 @@ async fn reply_children(
 ) {
     let request = read_request(stream).await;
     assert!(
-        matches!(request.action, ClientAction::ListAgents { parent_id, .. } if parent_id == parent),
+        matches!(request.action, ClientAction::ListAgents { parent_id, include_capacity: false, .. } if parent_id == parent),
         "{:?}",
         request.action
     );
@@ -7826,6 +7830,53 @@ async fn an_unverified_name_cannot_hide_an_ambiguous_agent_target() {
 }
 
 #[tokio::test]
+async fn empty_agent_pages_show_only_the_estimate_requested_for_that_page() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let parent = chat.id;
+        let cursor = AgentId::new();
+        let room = |parallel_now, including_queued| Some(AdditionalAgents { parallel_now, including_queued });
+        let cases = [
+            (None, room(None, 7), "Additional agents · parallel capacity unknown · 7 total including queued\n"),
+            (None, room(Some(0), 7), "Additional agents · 0 can run now · 7 total including queued\n"),
+            (None, room(Some(0), 0), "No room for additional agents under current limits.\n"),
+            // An older daemon ignores the flag. No retry or cached estimate.
+            (None, None, ""),
+            (Some(cursor), None, ""),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for (after, capacity, _) in cases {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::ListAgents {
+                    parent_id, after: requested, include_capacity, ..
+                } if parent_id == parent && requested == after && include_capacity == after.is_none()));
+                let result = match capacity {
+                    Some(additional_agents) => ServerResult::AgentsWithCapacity {
+                        agents: vec![], additional_agents,
+                    },
+                    None => ServerResult::Agents(vec![]),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        for (after, _, header) in cases {
+            let command = after.map_or_else(|| "list".into(), |id| format!("list {id}"));
+            agents_command(&mut worker, chat.clone(), &command).await;
+            let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
+            assert_eq!(notice, format!("{header}No agent activity on this page."));
+        }
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn old_pages_of_history_cannot_hide_a_working_agent() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -7842,8 +7893,18 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
             // The first page ends early, e.g. because of the byte budget.
             for (after, range) in [(None, 0..3), (Some(records[2].id), 3..9)] {
                 let list = read_request(&mut stream).await;
-                assert!(matches!(list.action, ClientAction::ListAgents { after: cursor, .. } if cursor == after));
-                reply(&mut stream, &list, ServerResult::Agents(records[range].to_vec())).await;
+                assert!(matches!(list.action, ClientAction::ListAgents { after: cursor, include_capacity, .. }
+                    if cursor == after && include_capacity == after.is_none()));
+                let agents = records[range].to_vec();
+                let page = if after.is_none() {
+                    ServerResult::AgentsWithCapacity {
+                        agents,
+                        additional_agents: AdditionalAgents { parallel_now: Some(2), including_queued: 7 },
+                    }
+                } else {
+                    ServerResult::Agents(agents)
+                };
+                reply(&mut stream, &list, page).await;
             }
             let summary = read_request(&mut stream).await;
             assert!(matches!(summary.action, ClientAction::GetMailboxSummary { session_id, gent_secrets: false } if session_id == root));
@@ -7871,7 +7932,10 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
         worker.attached = Some(chat.clone());
         agents_command(&mut worker, chat, "").await;
         let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
-        assert!(notice.starts_with(&format!("Turing · {active} · running · fixture · max\nAgent history\n")));
+        assert!(notice.starts_with(&format!(
+            "Additional agents · 2 can run now · 7 total including queued\nTuring · {active} · running · fixture · max\nAgent history\n"
+        )));
+        assert_eq!(notice.matches("Additional agents").count(), 1);
         assert!(notice.contains("/agents cancel NAME"));
         assert!(notice.ends_with(&format!("Next page /agents list {last}")));
         server.await.unwrap();

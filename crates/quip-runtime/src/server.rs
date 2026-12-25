@@ -42,6 +42,24 @@ mod secret_input;
 mod secret_review;
 mod uploads;
 
+type AgentEstimate = Pin<Box<dyn Future<Output = Option<AdditionalAgents>> + Send>>;
+type EstimateRequest = (SessionId, oneshot::Sender<AgentEstimate>);
+
+/// Wait only for the optional estimate. A full queue, missing model or
+/// slow lookup leaves the ordinary agent page intact.
+async fn agent_room(
+    requests: &mpsc::Sender<EstimateRequest>,
+    parent: SessionId,
+) -> Option<AdditionalAgents> {
+    let (reply, result) = oneshot::channel();
+    requests.try_send((parent, reply)).ok()?;
+    tokio::time::timeout(Duration::from_millis(100), async {
+        result.await.ok()?.await
+    })
+    .await
+    .ok()?
+}
+
 type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
 
 /// How an engine transition ended.
@@ -577,6 +595,7 @@ async fn serve_inner(
         let models = ModelService::start(&paths, model_environment).await;
         // Models installed while the engine runs join it (design section 7.3).
         let mut inventory = InventoryWatch::new(models.installs(), engine_routes.clone());
+        let (estimate_sender, mut estimates) = mpsc::channel::<EstimateRequest>(8);
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
@@ -968,6 +987,13 @@ async fn serve_inner(
                         break Err(error);
                     }
                 },
+                Some((parent, reply)) = estimates.recv(), if supervisor.is_some() => {
+                    if !reply.is_closed()
+                        && let Some(estimate) = supervisor.as_ref().and_then(|s| s.agent_estimate(parent))
+                    {
+                        let _ = reply.send(Box::pin(estimate));
+                    }
+                },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
                     let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::CancelFirstShell(_) | ClientAction::CancelScheduledRetry { .. } | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
@@ -1017,6 +1043,7 @@ async fn serve_inner(
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
                         inspector: inspector.clone(),
+                        estimates: supervisor.as_ref().map(|_| estimate_sender.clone()),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
                         settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
@@ -1113,6 +1140,7 @@ struct ConnectionServices {
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     settings_hold: Option<goals::SettingsHold>,
+    estimates: Option<mpsc::Sender<EstimateRequest>>,
     mail_views: Option<(CommandId, crate::execution::MailViews)>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
@@ -1348,6 +1376,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         previews: durable_previews,
         settings_hold,
         mail_views,
+        estimates,
         blobs: durable_blobs,
         blob_admission,
         stats_admission,
@@ -1637,6 +1666,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Some(chat.promotion.clone().read_owned().await)
         } else {
             None
+        };
+        let capacity_for = match &request.action {
+            ClientAction::ListAgents {
+                parent_id,
+                after: None,
+                include_capacity: true,
+                ..
+            } if bound.is_none() => Some(*parent_id),
+            _ => None,
         };
         let inventory_for = match &request.action {
             ClientAction::GetSessionResources { session_id }
@@ -2621,6 +2659,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             );
         }
         let mut result = result;
+        if let (Some(parent), Some(requests), Ok(ServerResult::Agents(agents))) =
+            (capacity_for, &estimates, &mut result)
+            && let Some(additional_agents) = agent_room(requests, parent).await
+        {
+            result = Ok(ServerResult::AgentsWithCapacity {
+                agents: std::mem::take(agents),
+                additional_agents,
+            });
+        }
         if let (Some(id), Some(views), Ok(response)) =
             (inventory_for, mail_views.as_ref(), &mut result)
         {
@@ -3164,6 +3211,7 @@ fn dispatch(
             parent_id,
             after,
             limit,
+            ..
         } => ServerResult::Agents(store.list_agents(parent_id, after, limit)?),
         ClientAction::ReadAgentInbox {
             session_id,
