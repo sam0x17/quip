@@ -11,12 +11,15 @@ use std::{
 };
 
 struct Baseline {
-    saved: String,
+    // Recall may have filtered a value that was unknown at the last save.
+    stored: Stamp,
+    shown: Stamp,
     settled: bool,
 }
 
 pub(crate) struct Working {
     source: Memory,
+    revocations: u64,
     id: SessionId,
     directory: Directory,
     path: PathBuf,
@@ -26,7 +29,9 @@ pub(crate) struct Working {
 
 impl Memory {
     pub(crate) fn working(&self, id: SessionId) -> Result<Working, String> {
-        let text = self.read(id)?;
+        let revocations = self.revocations()?;
+        let saved = self.load(id)?;
+        self.check_revocations(revocations)?;
         let temp = tempfile::Builder::new()
             .prefix("quip-memory-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -46,15 +51,20 @@ impl Memory {
             return Err(STORAGE.into());
         }
         directory
-            .write(NOTES, text.as_bytes(), || Ok(()))
+            .write(NOTES, saved.text.as_bytes(), || {
+                self.validate(&saved.text)
+                    .map_err(|_| SettingsError::Conflict)
+            })
             .map_err(storage_error)?;
         Ok(Working {
             source: self.clone(),
+            revocations,
             id,
             directory,
             path,
             last: Mutex::new(Baseline {
-                saved: text,
+                stored: saved.original,
+                shown: saved.visible,
                 settled: false,
             }),
             _private: temp,
@@ -69,7 +79,7 @@ impl Working {
 
     // Editors often replace the inode with a mode-0644 file. Only the
     // disposable copy may have that mode, inside its pinned 0700 directory.
-    fn sample(&self) -> Result<String, String> {
+    fn sample(&self) -> Result<Sample, String> {
         let file = File::from(
             rustix::fs::openat(
                 self.directory.descriptor(),
@@ -98,7 +108,7 @@ impl Working {
         if before.len() > MAX_BYTES as u64 {
             return Err(FULL.into());
         }
-        let mut contents = String::new();
+        let mut contents = String::with_capacity(before.len() as usize);
         file.take(MAX_BYTES as u64 + 1)
             .read_to_string(&mut contents)
             .map_err(|_| FORMAT)?;
@@ -113,30 +123,49 @@ impl Working {
         {
             return Err("MEMORY.md is changing. Try again after the edit finishes.".into());
         }
-        Ok(contents)
+        Ok(self.source.sample(contents))
+    }
+
+    fn rewrite(&self, expected: Stamp, text: &str) -> Result<(), String> {
+        self.source.validate(text)?;
+        self.directory
+            .write(NOTES, text.as_bytes(), || {
+                if !self
+                    .sample()
+                    .is_ok_and(|sample| sample.original == expected)
+                    || self.source.validate(text).is_err()
+                {
+                    return Err(SettingsError::Conflict);
+                }
+                Ok(())
+            })
+            .map_err(storage_error)
     }
 
     pub(crate) fn notes(&self) -> Result<String, String> {
         let mut last = self.last.lock().map_err(|_| STORAGE)?;
-        let saved = self.source.read(self.id)?;
-        if saved != last.saved {
+        let mut saved = self.source.load(self.id)?;
+        if saved.original != last.stored || saved.visible != last.shown {
             // A reviewer and the parent can both be active. Refresh a clean
             // copy before recall, but never discard a pending local edit or
             // advance its baseline past a conflicting save.
-            if self.sample()? != last.saved {
+            let local = self.sample()?;
+            if local.original != last.shown {
                 return Err(CONFLICT.into());
             }
-            self.directory
-                .write(NOTES, saved.as_bytes(), || {
-                    if self.sample().as_ref() != Ok(&last.saved) {
-                        return Err(SettingsError::Conflict);
-                    }
-                    Ok(())
-                })
-                .map_err(storage_error)?;
-            last.saved = saved.clone();
+            if saved.original == last.stored {
+                // A value may also expire before we can persist the scrub.
+                // Keep the filtered view and only scrub it further.
+                saved.text = local.text;
+                saved.visible = local.visible;
+            }
+            if last.shown != saved.visible {
+                self.rewrite(last.shown, &saved.text)?;
+            }
+            last.stored = saved.original;
+            last.shown = saved.visible;
         }
-        Ok(saved)
+        Ok(saved.text)
     }
 
     pub(crate) fn flush(&self) -> Result<(), String> {
@@ -149,10 +178,26 @@ impl Working {
 
     fn save_changes(&self, last: &mut Baseline) -> Result<(), String> {
         let contents = self.sample()?;
-        if last.saved != contents {
-            self.source.save(self.id, &last.saved, &contents)?;
-            last.saved = contents;
+        self.save_sample(last, contents)
+    }
+
+    fn save_sample(&self, last: &mut Baseline, contents: Sample) -> Result<(), String> {
+        // The first sample may have hidden a value that disappeared before
+        // this read. Never publish an unverified edit, even on final settle.
+        // A byte-for-byte copy of our filtered view is safe to persist.
+        if contents.original != last.shown {
+            self.source.check_revocations(self.revocations)?;
         }
+        // An editor can write its own file before the watcher runs. Replace
+        // that particular edit only, then publish the same filtered bytes.
+        if contents.visible != contents.original {
+            self.rewrite(contents.original, &contents.text)?;
+        }
+        if last.stored != contents.visible || last.shown != contents.original {
+            self.source.persist(self.id, last.stored, &contents.text)?;
+        }
+        last.stored = contents.visible;
+        last.shown = contents.visible;
         Ok(())
     }
 
@@ -177,23 +222,27 @@ impl Working {
 
     pub(super) fn observe(
         &self,
-        candidate: Option<&str>,
+        candidate: Option<Stamp>,
         allowed: impl FnOnce() -> bool,
-    ) -> Option<String> {
+    ) -> Option<Stamp> {
         let next = self.sample().ok()?;
         let mut last = self.last.lock().ok()?;
-        if last.settled || next == last.saved {
-            return None;
-        }
-        if candidate == Some(next.as_str())
-            && allowed()
-            && self.sample().ok()? == next
-            && self.source.save(self.id, &last.saved, &next).is_ok()
+        if last.settled
+            || (next.original == next.visible
+                && next.visible == last.stored
+                && next.original == last.shown)
         {
-            last.saved = next;
             return None;
         }
-        Some(next)
+        if candidate == Some(next.original)
+            && allowed()
+            && let Ok(fresh) = self.sample()
+            && fresh.original == next.original
+            && self.save_sample(&mut last, fresh).is_ok()
+        {
+            return None;
+        }
+        Some(next.original)
     }
 
     /// Tool boundaries flush synchronously. For longer commands and editor
@@ -210,10 +259,9 @@ impl Working {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let Some(copy) = weak.upgrade() else { break };
                 let permitted = allowed.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    copy.observe(candidate.as_deref(), || permitted())
-                })
-                .await;
+                let result =
+                    tokio::task::spawn_blocking(move || copy.observe(candidate, || permitted()))
+                        .await;
                 let Ok(next) = result else { break };
                 candidate = next;
             }

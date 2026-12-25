@@ -1,6 +1,8 @@
 //! Fullscreen chat layout. The transcript scrolls independently of the editor.
 
 mod document;
+#[cfg(any(test, feature = "native-secrets"))]
+mod protected_input;
 mod queued;
 mod rotating_logo;
 mod working;
@@ -53,6 +55,22 @@ struct Surface<D = DocumentView> {
     prompts: Vec<usize>,
     dock: Vec<Line<'static>>,
     cursor: Option<(u16, u16)>,
+}
+
+// A status update or a modal must not hide the key that resumes input.
+fn discard_notice(width: u16) -> Line<'static> {
+    let text = [
+        "Secret input discarded. Press Ctrl+G to continue. For private input, run quip private CHAT locally.",
+        super::public_input::DISCARDED,
+        "Discarded  Ctrl+G",
+        "Ctrl+G",
+        "^G",
+        "!",
+    ]
+    .into_iter()
+    .find(|text| text.len() <= usize::from(width))
+    .unwrap_or_default();
+    Line::styled(text, role("error"))
 }
 
 impl Surface {
@@ -190,11 +208,28 @@ impl App {
 
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.protected.reset_notice();
         self.note_size(area.width, area.height);
         self.logo_visible = false;
         self.view.editor_logo = None;
         if area.width == 0 || area.height == 0 {
             self.history_cells = Default::default();
+            return;
+        }
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.review().is_some() {
+            return self.draw_approval(frame);
+        }
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.feedback().is_some() {
+            return self.draw_protected(frame);
+        }
+        if self.public_input.blocked {
+            self.history_cells = Default::default();
+            self.composer_pointer = Default::default();
+            self.view = Default::default();
+            frame.render_widget(discard_notice(area.width), area);
             return;
         }
         if !self.gent.busy() && self.draw_image_viewer(frame) {
@@ -272,11 +307,6 @@ impl App {
             None,
             usize::from(area.width),
         ));
-        // A dialog, the picker or the focus that replaced the editor ends its selection.
-        if !self.view.editor_keys {
-            self.editor.clear_selection();
-            self.composer_pointer.release();
-        }
         // The cells of links, as drawn before overlays draw over some of them.
         let linked = links::link_cells(
             frame.buffer_mut(),
@@ -333,25 +363,13 @@ impl App {
             let offset = document_height + preview_height;
             let dock_y = area.y + offset;
             render_rows(frame, area, offset, surface.dock.split_off(from));
-            // The cursor is a reversed cell, or an underlined one beside an editor selection,
-            // which is reversed itself.
-            let selecting = self
-                .view
-                .composer
-                .as_ref()
-                .is_some_and(|composer| !composer.selected.is_empty());
-            let cursor = if selecting {
-                Modifier::UNDERLINED
-            } else {
-                Modifier::REVERSED
-            };
             if let Some((column, row)) = surface.cursor
                 && usize::from(row) >= from
             {
                 let column = area.x + column.min(area.width - 1);
                 let row = dock_y + row - from as u16;
                 if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
-                    cell.modifier.insert(cursor);
+                    cell.modifier.insert(self.cursor_modifier());
                 }
             }
             self.agent_panel.place(area.x, dock_y, from);
@@ -373,10 +391,21 @@ impl App {
         self.place_images(frame.buffer_mut(), (area.width, area.height), covered);
         self.images.chat_frame = self.screen == Screen::Chat;
         self.images.dismissed = false;
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.check_review_banner(frame.buffer_mut(), area.y + document_height);
+    }
+
+    /// Underline the moving end of a selection so it stays visible even on a reversed cell.
+    fn cursor_modifier(&self) -> Modifier {
+        if self.view.composer.is_some() && self.editor.selection().is_some() {
+            Modifier::UNDERLINED
+        } else {
+            Modifier::REVERSED
+        }
     }
 
     /// Place the editor's text on screen, now that the dock starts at screen row `dock_y` with
-    /// its row `from`, and reverse the cells of its mouse selection. Rows cut off the top of
+    /// its row `from`, and reverse the cells of its selection. Rows cut off the top of
     /// the dock take no clicks.
     fn place_composer(&mut self, buffer: &mut ratatui::buffer::Buffer, dock_y: u16, from: u16) {
         let (Some((row, rows)), Some(composer)) =
@@ -471,7 +500,21 @@ impl App {
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.stream = None;
+        if self.public_input.blocked {
+            self.view = Default::default();
+            return Surface {
+                document: DocumentView::default(),
+                prompts: Vec::new(),
+                dock: vec![discard_notice(width)],
+                cursor: None,
+            };
+        }
         let mut surface = self.layout_surface(width, height);
+        // A dialog, the picker or the focus that replaced the editor ends its selection.
+        if !self.view.editor_keys {
+            self.editor.clear_selection();
+            self.composer_pointer.release();
+        }
         // Decide after the dock is laid out. Its exact height depends on
         // the draft, menus and footer, and can change between frames.
         let available =
@@ -518,6 +561,10 @@ impl App {
         self.agent_panel.clear_hits();
         self.view.editor_keys = false;
         self.view.focus = None;
+        #[cfg(any(test, feature = "native-secrets"))]
+        if let Some(feedback) = self.protected.feedback() {
+            return self.protected_surface(width, height, feedback);
+        }
         // Gent consumes all typing during handoff and return. Give the
         // instructions for releasing input priority over delayed dialogs.
         if let Some(dock) = self.gent_transition(width) {
@@ -950,15 +997,42 @@ impl App {
                 role("warning"),
             ));
         }
+        self.push_update_notes(&mut dock, width, height, lines_count);
+        #[cfg(any(test, feature = "native-secrets"))]
+        if let Some(banner) = self.review_banner() {
+            dock.extend(crate::transcript::text_rows(
+                &banner,
+                width,
+                role("warning"),
+            ));
+        }
         let border = self.input_border(editor_width < width);
         dock.push(upper_rule.unwrap_or_else(|| rule(editor_width, border)));
         let editor_row = dock.len() as u16;
+        #[cfg(any(test, feature = "native-secrets"))]
+        let marks = self.protected.decorations(&self.editor);
+        #[cfg(any(test, feature = "native-secrets"))]
+        if !marks.is_empty() {
+            dock.extend(
+                std::mem::take(&mut view.lines)
+                    .into_iter()
+                    .zip(&view.source)
+                    .map(|(text, source)| {
+                        columns.indent(protected_input::highlight(text, source, &marks))
+                    }),
+            );
+        }
         dock.extend(
             std::mem::take(&mut view.lines)
                 .into_iter()
                 .map(|line| columns.indent(Line::raw(line))),
         );
-        dock.push(rule(editor_width, border));
+        #[cfg(any(test, feature = "native-secrets"))]
+        let lower =
+            protected_input::sealed_rule(editor_width, border, self.editor.cursor(), &marks);
+        #[cfg(not(any(test, feature = "native-secrets")))]
+        let lower = rule(editor_width, border);
+        dock.push(lower);
         if editor_width < width {
             // Anchor the Q at the bottom of a multiline draft. The rule,
             // prompt and cursor never move as its apparent width changes.
@@ -1257,6 +1331,10 @@ impl App {
     /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
     /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.review().is_some() {
+            return Vec::new();
+        }
         self.history_cells = Default::default();
         self.note_size(width, height);
         let top_on_screen = self.inline_top_on_screen();
@@ -1288,7 +1366,7 @@ impl App {
                 *line = row;
             }
         }
-        compose(self.dock_only(), surface)
+        self.compose(surface)
     }
 
     /// The regular-mode frame for a `width` x `height` terminal: [`App::inline_document`], with the
@@ -1307,8 +1385,38 @@ impl App {
     /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.review().is_some() {
+            return Vec::new();
+        }
         let surface = self.surface(width, height).owned(self.view.focus.clone());
-        compose(self.dock_only(), surface)
+        self.compose(surface)
+    }
+
+    /// The regular terminal writes styled spans directly, without the fullscreen cell buffer.
+    fn compose(&self, mut surface: Surface<Vec<Line<'static>>>) -> Vec<Line<'static>> {
+        if let (Some((top, _)), Some(composer)) = (self.view.composer_dock, &self.view.composer) {
+            let x = usize::from(composer.text_x);
+            for (row, cells) in &composer.selected {
+                let line = &mut surface.dock[usize::from(top) + usize::from(*row)];
+                paint_inline_cells(
+                    line,
+                    x + usize::from(cells.start)..x + usize::from(cells.end),
+                    Modifier::REVERSED,
+                );
+            }
+        }
+        if let Some((column, row)) = surface.cursor
+            && let Some(line) = surface.dock.get_mut(usize::from(row))
+        {
+            let column = usize::from(column);
+            paint_inline_cells(line, column..column + 1, self.cursor_modifier());
+        }
+        if self.dock_only() {
+            return surface.dock;
+        }
+        surface.document.extend(surface.dock);
+        surface.document
     }
 
     /// The links on the first rows [`App::composed_lines`] or [`App::inline_document`] returned:
@@ -2453,60 +2561,54 @@ impl App {
     }
 }
 
-/// The document, then the dock with the editor cursor drawn in, or only the dock for the
-/// standalone picker.
-fn compose(
-    standalone_picker: bool,
-    mut surface: Surface<Vec<Line<'static>>>,
-) -> Vec<Line<'static>> {
-    if let Some((column, row)) = surface.cursor
-        && let Some(line) = surface.dock.get_mut(usize::from(row))
-    {
-        paint_inline_cursor(line, usize::from(column));
-    }
-    if standalone_picker {
-        return surface.dock;
-    }
-    surface.document.extend(surface.dock);
-    surface.document
-}
-
-fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
+/// Mark whole graphemes touching these display cells, preserving the span styles.
+fn paint_inline_cells(line: &mut Line<'static>, cells: std::ops::Range<usize>, modifier: Modifier) {
     let mut cell = 0;
-    for index in 0..line.spans.len() {
+    let mut index = 0;
+    while index < line.spans.len() {
         let span = &line.spans[index];
         let next = cell + span.width();
-        if column < next {
+        if cells.start < next {
+            let mut from = 0;
+            let mut to = span.content.len();
             let mut offset = cell;
-            for (from, grapheme) in span.content.grapheme_indices(true) {
-                let end = offset + grapheme.width();
-                if column < end {
-                    let to = from + grapheme.len();
-                    let mut replacement = Vec::with_capacity(3);
-                    if from > 0 {
-                        replacement.push(Span::styled(span.content[..from].to_owned(), span.style));
-                    }
-                    replacement.push(Span::styled(
-                        grapheme.to_owned(),
-                        span.style.add_modifier(Modifier::REVERSED),
-                    ));
-                    if to < span.content.len() {
-                        replacement.push(Span::styled(span.content[to..].to_owned(), span.style));
-                    }
-                    line.spans.splice(index..=index, replacement);
-                    return;
+            for (byte, grapheme) in span.content.grapheme_indices(true) {
+                if offset >= cells.end {
+                    to = byte;
+                    break;
                 }
-                offset = end;
+                offset += grapheme.width();
+                if offset <= cells.start {
+                    from = byte + grapheme.len();
+                }
             }
+            let mut replacement = Vec::with_capacity(3);
+            if from > 0 {
+                replacement.push(Span::styled(span.content[..from].to_owned(), span.style));
+            }
+            replacement.push(Span::styled(
+                span.content[from..to].to_owned(),
+                span.style.add_modifier(modifier),
+            ));
+            if to < span.content.len() {
+                replacement.push(Span::styled(span.content[to..].to_owned(), span.style));
+            }
+            let count = replacement.len();
+            line.spans.splice(index..=index, replacement);
+            index += count;
+        } else {
+            index += 1;
         }
         cell = next;
+        if cell >= cells.end {
+            return;
+        }
     }
+    // A cursor can sit one cell beyond the text.
     line.spans
-        .push(Span::raw(" ".repeat(column.saturating_sub(cell))));
-    line.spans.push(Span::styled(
-        " ",
-        Style::new().add_modifier(Modifier::REVERSED),
-    ));
+        .push(Span::raw(" ".repeat(cells.start.saturating_sub(cell))));
+    line.spans
+        .push(Span::styled(" ", Style::new().add_modifier(modifier)));
 }
 
 /// Draw the jump button on `row` between `area` and the scrollbar column at
@@ -3922,6 +4024,51 @@ mod header_tests {
 #[cfg(test)]
 mod editor_padding_tests {
     use super::*;
+
+    #[test]
+    fn regular_selection_wraps_with_the_draft_and_underlines_its_moving_end() {
+        let mut app = crate::app::tests::attached();
+        app.fullscreen = false;
+        app.preferences.ui.editor_padding_x = 2;
+        let text = "abc界e\u{301}def";
+        app.editor.set_text(text).unwrap();
+        // Six text cells on each row. The selection starts on a wide glyph,
+        // includes a combining mark and ends in the following row.
+        let (start, end) = (3, text.len() - 2);
+        for (anchor, cursor, expected) in [(start, end, "e"), (end, start, "界")] {
+            app.editor.select(anchor, cursor);
+            let rows = app.inline_document(10, 24);
+            let first = rows
+                .iter()
+                .rposition(|line| line.to_string().contains("abc界"))
+                .unwrap();
+            let draft = &rows[first..first + 2];
+            let marked = |modifier| {
+                draft
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .filter(|span| span.style.add_modifier.contains(modifier))
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            };
+            assert_eq!(marked(Modifier::REVERSED), "界e\u{301}d");
+            assert_eq!(marked(Modifier::UNDERLINED), expected);
+        }
+    }
+
+    #[test]
+    fn replacing_the_regular_editor_ends_its_selection() {
+        let mut app = crate::app::tests::attached();
+        app.fullscreen = false;
+        app.editor.set_text("draft").unwrap();
+        app.editor.select(0, 5);
+        app.inline_document(80, 24);
+        assert_eq!(app.editor.selected_text(), Some("draft"));
+        app.rename_dialog = Some(crate::editor::Editor::new());
+        app.inline_document(80, 24);
+        assert!(app.editor.selection().is_none());
+        assert_eq!(app.editor.text(), "draft");
+    }
 
     #[test]
     fn editor_padding_indents_the_draft_its_cursor_and_the_menu() {

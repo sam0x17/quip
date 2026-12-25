@@ -2,9 +2,18 @@
 //! local launch restrictions.
 //! In particular, a draft is never a launch prompt or an outstanding command.
 use super::*;
+use crate::terminal::markers::marked;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quip_runtime::{chat_setup::PreparedSetup, prompt::Attachment};
 use serde::{Deserialize, Serialize};
+
+const BLOCKED_DRAFT: &str = "Quip cannot transfer a draft containing secret input.";
+
+pub(crate) fn blocked_attachment(item: &InputAttachment, bytes: Option<&[u8]>) -> bool {
+    marked(&item.label)
+        || (item.source.media_type == "text/plain"
+            && bytes.is_some_and(|bytes| std::str::from_utf8(bytes).ok().is_none_or(marked)))
+}
 
 pub struct Reopen {
     /// A protocol refusal requires recovery even if another update overtakes us.
@@ -61,6 +70,20 @@ struct FileDraft {
 }
 
 impl FileDraft {
+    fn blocked(&self) -> bool {
+        let bytes = if self.item.source.media_type == "text/plain"
+            && let Some(data) = &self.data
+        {
+            let Ok(decoded) = STANDARD.decode(data) else {
+                return true;
+            };
+            Some(zeroize::Zeroizing::new(decoded))
+        } else {
+            None
+        };
+        blocked_attachment(&self.item, bytes.as_ref().map(|data| data.as_slice()))
+    }
+
     fn staged(self) -> Option<Attachment> {
         let Some(data) = self.data else {
             return Some(Attachment::stored(self.item));
@@ -77,6 +100,18 @@ impl FileDraft {
 }
 
 impl Drafts {
+    // Inspect all owners and displaced entries before consuming or forwarding
+    // any part of an older handoff, including through a second replacement.
+    fn blocked(&self) -> bool {
+        self.text.values().any(|text| marked(text))
+            || self.rejected.iter().any(|(text, _)| marked(text))
+            || self.history_draft.iter().any(|(text, ..)| marked(text))
+            || self.unsent.iter().any(|(text, _)| marked(text))
+            || self.other_unsent.iter().any(|(_, text, _)| marked(text))
+            || self.opening_input.iter().any(|(text, ..)| marked(text))
+            || self.files.values().flatten().any(FileDraft::blocked)
+    }
+
     /// Reserve history space for the original edit and any refused prompt.
     /// The newest intermediate input can occupy the editor itself.
     fn bound_opening_input(&mut self, keep_latest: bool) {
@@ -121,6 +156,9 @@ impl Drafts {
     }
 
     pub(super) fn restored_setup(&self, remote: bool) -> Result<PreparedSetup, TuiError> {
+        if self.blocked() {
+            return Err(TuiError::Message(BLOCKED_DRAFT.into()));
+        }
         if remote {
             return Ok(PreparedSetup::default());
         }
@@ -366,13 +404,62 @@ impl App {
         (cursor, anchor)
     }
 
+    fn blocked_handoff(&self) -> bool {
+        // Test the selected text blobs while they are still borrowed. Neither
+        // the draft nor its pending uploads may enter the replacement file.
+        let active = self.session.as_ref().map(|s| s.id).or(self.opening_resume);
+        let file_blocked = |file: &Attachment| blocked_attachment(&file.item, file.pending_bytes());
+        let blocked = |owner: Option<SessionId>, text: &str| {
+            marked(text)
+                || owner
+                    .is_some_and(|id| self.attachments.selected(id, text).iter().any(file_blocked))
+        };
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.native || self.protected.holding() {
+            return true;
+        }
+        self.public_input.blocked
+            || blocked(active, self.editor.text())
+            || self
+                .editor
+                .history_draft()
+                .is_some_and(|(text, ..)| blocked(active, text))
+            || self
+                .editor
+                .unsent()
+                .any(|(id, text, _)| blocked(Some(id), text))
+            || self
+                .drafts
+                .iter()
+                .any(|(id, text)| blocked(Some(*id), text))
+            || self
+                .rejected_for_update
+                .iter()
+                .any(|(id, text, _)| blocked(Some(*id), text))
+            || self
+                .prompt_in_transit
+                .iter()
+                .any(|(id, text)| blocked(Some(*id), text))
+            || self
+                .attachments
+                .submitted
+                .as_ref()
+                .is_some_and(|(_, files)| files.iter().any(file_blocked))
+    }
+
     pub(super) fn handoff(&self, incoming: &mut Option<Drafts>) -> Option<Drafts> {
+        if incoming.as_ref().is_some_and(Drafts::blocked) {
+            return None;
+        }
         // Another activation can overtake a replacement between its
         // display-profile read and its first binding. The old draft is
         // still sealed until the matching chat actually opens.
         if self.session.is_none()
             && let Some(drafts) = incoming
         {
+            if self.blocked_handoff() {
+                return None;
+            }
             if !self.can_reopen()
                 || drafts.blank.is_some()
                 || drafts.session() != self.opening_resume
@@ -399,6 +486,9 @@ impl App {
 
     pub(super) fn snapshot_for_update(&self) -> Option<Drafts> {
         if !self.can_reopen() {
+            return None;
+        }
+        if self.blocked_handoff() {
             return None;
         }
         let active = self.session.as_ref().map(|s| s.id).or(self.opening_resume);
@@ -520,6 +610,10 @@ impl App {
         if !self.can_reopen() {
             return;
         }
+        if self.blocked_handoff() || drafts.blocked() {
+            self.status = BLOCKED_DRAFT.into();
+            return;
+        }
         let active = self.session.as_ref().map(|s| s.id);
         if drafts.blank.as_ref() != self.blank_for_update()
             || (drafts.blank.is_none() && drafts.active != active)
@@ -619,6 +713,9 @@ impl App {
     }
 
     pub(super) fn update_unavailable(&self) -> String {
+        if self.blocked_handoff() {
+            return BLOCKED_DRAFT.into();
+        }
         if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
             "Remote Quip updated. Waiting for a compatible local installation…".into()
         } else if !self.can_reopen() {
@@ -1553,6 +1650,142 @@ mod tests {
         app.ephemeral = false;
         app.anonymous_opened(SessionId::new());
         assert!(app.snapshot_for_update().is_none());
+    }
+
+    #[test]
+    fn client_replacement_checks_unclaimed_and_refused_edits_before_snapshotting() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let other = SessionId::new();
+        app.update(Update::Upgrade { draft: None });
+        app.editor.set_text("keep this").unwrap();
+        app.prompt_in_transit = Some((id, "/secret sample".into()));
+        assert!(app.snapshot_for_update().is_none());
+        app.prompt_in_transit = None;
+        app.rejected_for_update = Some((
+            id,
+            "before secret`example".into(),
+            Some(QueuedText::Literal),
+        ));
+        assert!(app.handoff(&mut None).is_none());
+        assert_eq!(app.update_unavailable(), BLOCKED_DRAFT);
+        app.rejected_for_update = None;
+        app.drafts.insert(other, "/secret".into());
+        assert!(app.snapshot_for_update().is_none());
+        app.drafts.clear();
+        app.editor
+            .remember_unsent(other, "secret```\nsample\n```", None);
+        // The editor now refuses the entry even before the handoff guard.
+        assert!(app.editor.unsent_for(other).next().is_none());
+        assert!(app.snapshot_for_update().is_some());
+        app.editor.forget_drafts(other);
+        assert!(app.handoff(&mut None).is_some());
+        assert_eq!(app.editor.text(), "keep this");
+    }
+
+    #[test]
+    fn an_older_handoff_must_be_safe_in_every_slot_before_forwarding_or_restoring() {
+        let fixtures: [fn(&mut Drafts); 7] = [
+            |d| {
+                d.text.insert(d.active.unwrap(), "/secret sample".into());
+            },
+            |d| {
+                d.text
+                    .insert(SessionId::new(), "before secret`example`".into());
+            },
+            |d| d.rejected = Some(("/secret".into(), Some(QueuedText::Literal))),
+            |d| d.history_draft = Some(("secret```\nsample".into(), 0, None)),
+            |d| d.unsent.push(("before /secret\tsample".into(), None)),
+            |d| {
+                d.other_unsent
+                    .push((SessionId::new(), "secret`".into(), None))
+            },
+            |d| {
+                d.opening_input
+                    .push(("sec\x1b[0mret`example`".into(), 0, 0))
+            },
+        ];
+        for inject in fixtures {
+            let mut app = attached();
+            let mut drafts = transfer(&app);
+            inject(&mut drafts);
+            for remote in [false, true] {
+                assert!(drafts.restored_setup(remote).is_err());
+            }
+            let mut opening = App {
+                opening_resume: drafts.active,
+                ..Default::default()
+            };
+            opening.editor.set_text("later").unwrap();
+            let count = drafts.opening_input.len();
+            let mut incoming = Some(drafts);
+            assert!(opening.handoff(&mut incoming).is_none());
+            let drafts = incoming.unwrap();
+            assert_eq!(drafts.opening_input.len(), count);
+
+            app.update(Update::Upgrade { draft: None });
+            app.editor.set_text("current edit").unwrap();
+            app.restore_after_update(drafts);
+            assert_eq!(app.status, BLOCKED_DRAFT);
+            assert!(app.upgrade_required);
+            assert!(app.drafts.is_empty());
+            assert!(app.editor.unsent().next().is_none());
+            let (tx, mut rx) = mpsc::channel(1);
+            assert!(!app.submit(&tx, QueuedInputKind::Steering));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.editor.text(), "current edit");
+        }
+    }
+
+    #[test]
+    fn replacement_checks_fresh_typing_and_the_edit_behind_up() {
+        let app = attached();
+        let mut incoming = Some(transfer(&app));
+        let mut opening = App {
+            opening_resume: app.session.as_ref().map(|s| s.id),
+            ..Default::default()
+        };
+        opening.editor.record_history("previous");
+        assert!(opening.editor.set_text("/secret sample").is_err());
+        opening.editor.set_text("/secret").unwrap();
+        assert!(opening.handoff(&mut incoming).is_none());
+        opening.editor.history_previous();
+        assert_eq!(opening.editor.text(), "previous");
+        assert!(opening.handoff(&mut incoming).is_none());
+        assert!(incoming.as_ref().unwrap().opening_input.is_empty());
+        let plain = "discuss /secrets and [secret 1]";
+        opening.editor.set_text(plain).unwrap();
+        let saved = opening.handoff(&mut incoming).unwrap();
+        assert_eq!(saved.opening_input[0].0, plain);
+    }
+
+    #[test]
+    fn client_replacement_checks_staged_text_before_encoding_and_on_receipt() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.editor.set_text("[note]").unwrap();
+        let mut earlier = transfer(&app);
+        let file = Attachment::text("[note]".into(), "secret`example`".into());
+        earlier.files.insert(
+            id,
+            vec![FileDraft {
+                data: file.pending_bytes().map(|bytes| STANDARD.encode(bytes)),
+                item: file.item.clone(),
+            }],
+        );
+        app.attachments.restore(id, vec![file.clone()]);
+        assert!(app.snapshot_for_update().is_none());
+        assert_eq!(app.update_unavailable(), BLOCKED_DRAFT);
+        app.attachments.forget(id);
+        app.update(Update::Upgrade { draft: None });
+        app.prompt_in_transit = Some((id, "plain".into()));
+        app.attachments.submitted = Some((id, vec![file]));
+        assert!(app.snapshot_for_update().is_none());
+        app.attachments.submitted = None;
+        app.restore_after_update(earlier);
+        assert_eq!(app.status, BLOCKED_DRAFT);
+        assert!(app.attachments.is_empty());
+        assert!(app.prompt_in_transit.is_some());
     }
 
     #[tokio::test]

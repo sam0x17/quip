@@ -76,6 +76,13 @@ struct Check {
 }
 
 impl Dialog {
+    pub(super) fn input_editor(&self) -> Option<&Editor> {
+        match &self.view {
+            View::Selector { search, .. } => Some(search),
+            View::Panel { .. } => None,
+        }
+    }
+
     fn selector(initial: &str) -> Self {
         let mut search = Box::new(Editor::new());
         let _ = search.set_text(initial);

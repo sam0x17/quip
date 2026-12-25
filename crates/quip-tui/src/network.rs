@@ -27,6 +27,10 @@ mod providers;
 pub(crate) mod reduction;
 mod remote;
 mod resources;
+#[cfg(any(test, feature = "native-secrets"))]
+mod reviewed;
+#[cfg(any(test, feature = "native-secrets"))]
+pub(crate) use reviewed::{PrimaryHold, ReviewBinding, hold_primary, verify_primary};
 mod shell;
 mod summaries;
 mod supersede;
@@ -127,6 +131,12 @@ pub(crate) struct Timer {
 pub(crate) type ImageScope = std::sync::Weak<(SessionId, BranchId)>;
 
 pub(crate) enum Action {
+    #[cfg(any(test, feature = "native-secrets"))]
+    VerifyPrimary(Box<reviewed::PrimaryCheck>),
+    // Local FIFO marker only. The worker completes its current action or
+    // poll before handling this, including any delayed mailbox read.
+    #[cfg(any(test, feature = "native-secrets"))]
+    ReviewBoundary(CommandId),
     PrepareFirstTurn {
         draft: SessionId,
         target: SessionId,
@@ -266,6 +276,8 @@ pub(crate) enum Action {
         id: CommandId,
     },
     Submit {
+        #[cfg(test)]
+        review: Option<crate::terminal::input::TurnSender>,
         session: Session,
         branch: Branch,
         text: String,
@@ -430,6 +442,8 @@ pub(crate) enum SummaryUpdate {
 }
 
 pub(crate) enum Update {
+    #[cfg(any(test, feature = "native-secrets"))]
+    ReviewBoundary(CommandId),
     GentEntry(Box<GentEntry>),
     GentFinished {
         session_id: SessionId,
@@ -1016,7 +1030,11 @@ pub(crate) fn prepare(
     connect_command: Option<String>,
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
+    #[cfg(any(test, feature = "native-secrets"))] review: Option<
+        tokio::sync::oneshot::Sender<ReviewBinding>,
+    >,
 ) -> (Option<SessionId>, impl Future<Output = ()>) {
+    let launch = launch_prompt::without_protected_input(launch);
     let fresh = fresh::State::launch(&launch.mode, &launch.setup, paths.is_remote());
     (
         fresh.id,
@@ -1026,8 +1044,9 @@ pub(crate) fn prepare(
             fresh,
             rebind,
             connect_command,
-            actions,
-            updates,
+            (actions, updates),
+            #[cfg(any(test, feature = "native-secrets"))]
+            review,
         ),
     )
 }
@@ -1039,7 +1058,17 @@ pub(crate) fn work(
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) -> impl Future<Output = ()> {
-    prepare(paths, launch, None, None, actions, updates).1
+    prepare(
+        paths,
+        launch,
+        None,
+        None,
+        actions,
+        updates,
+        #[cfg(any(test, feature = "native-secrets"))]
+        None,
+    )
+    .1
 }
 
 async fn run_worker(
@@ -1048,9 +1077,12 @@ async fn run_worker(
     fresh: fresh::State,
     rebind: Option<SessionId>,
     connect_command: Option<String>,
-    mut actions: mpsc::Receiver<Action>,
-    updates: mpsc::Sender<Update>,
+    channels: (mpsc::Receiver<Action>, mpsc::Sender<Update>),
+    #[cfg(any(test, feature = "native-secrets"))] review: Option<
+        tokio::sync::oneshot::Sender<ReviewBinding>,
+    >,
 ) {
+    let (mut actions, updates) = channels;
     let Launch {
         mode,
         setup,
@@ -1066,6 +1098,10 @@ async fn run_worker(
         ..setup
     };
     let mut worker = Worker {
+        #[cfg(any(test, feature = "native-secrets"))]
+        review,
+        #[cfg(any(test, feature = "native-secrets"))]
+        review_lifetime: None,
         paths,
         connect_command,
         chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
@@ -1220,6 +1256,10 @@ async fn run_worker(
 }
 
 struct Worker {
+    #[cfg(any(test, feature = "native-secrets"))]
+    review: Option<tokio::sync::oneshot::Sender<ReviewBinding>>,
+    #[cfg(any(test, feature = "native-secrets"))]
+    review_lifetime: Option<reviewed::Primary>,
     paths: RuntimePaths,
     connect_command: Option<String>,
     /// The chat flags the client was started with, and the chat they apply
@@ -1866,6 +1906,11 @@ impl Worker {
     ) -> Result<Option<String>, TuiError> {
         if let Some(QueuedText::Borrowed(draft)) = from_queue {
             let saved = self.read_queued_draft(session_id, branch_id, draft).await?;
+            // The daemon's copy can have changed since the editor borrowed
+            // this message. Check its frozen expansion and labels as well.
+            if !crate::app::queued_draft::public_item(&saved) {
+                return Err(TuiError::Message(launch_prompt::BLOCKED.into()));
+            }
             if saved.text.complete() == Some(prompt.text.as_str()) {
                 if prompt
                     .attachments
@@ -1927,6 +1972,16 @@ impl Worker {
                 "The active chat or branch changed before submission.".into(),
             ));
         }
+        // The first-turn confirmation can arrive outside Action::Submit.
+        let blocked = match origin {
+            PromptOrigin::Launch => launch_prompt::blocked_launch(prompt),
+            PromptOrigin::Editor { .. } => {
+                launch_prompt::blocked(&prompt.text, &prompt.attachments)
+            }
+        };
+        if blocked {
+            return Err(TuiError::Message(launch_prompt::BLOCKED.into()));
+        }
         let editor = match origin {
             PromptOrigin::Editor { literal: true } => return Ok(None),
             PromptOrigin::Editor { literal: false } => true,
@@ -1979,6 +2034,7 @@ impl Worker {
                     <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())
                     && !text.trim().is_empty() =>
             {
+                let text = launch_prompt::check_expansion(prompt, text)?;
                 Ok(Some(text))
             }
             ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
@@ -2086,10 +2142,44 @@ impl Worker {
         self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some()
     }
 
-    async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
+    async fn handle(&mut self, mut action: Action) -> Result<(), TuiError> {
+        // Check before template expansion, remote work, or an error that
+        // would return the message as a draft. Include literal queue edits.
+        let rejected = match &mut action {
+            Action::Submit {
+                text, attachments, ..
+            }
+            | Action::QueueInput {
+                text, attachments, ..
+            } => launch_prompt::blocked(text, attachments).then_some(text),
+            Action::New {
+                prompt: Some(prompt),
+                ..
+            } => launch_prompt::blocked_launch(prompt).then_some(&mut prompt.text),
+            _ => None,
+        };
+        if let Some(text) = rejected {
+            zeroize::Zeroize::zeroize(text);
+            self.emit(Update::Error {
+                message: launch_prompt::BLOCKED.into(),
+                draft: None,
+            })
+            .await;
+            return Ok(());
+        }
         // The dispatcher includes every command's state machine. Keeping
         // it out of callers also bounds stack use on the minimum compiler.
         match action {
+            #[cfg(any(test, feature = "native-secrets"))]
+            Action::ReviewBoundary(id) => {
+                self.emit(Update::ReviewBoundary(id)).await;
+                Ok(())
+            }
+            #[cfg(any(test, feature = "native-secrets"))]
+            Action::VerifyPrimary(check) => {
+                Box::pin(self.check_primary(*check)).await;
+                Ok(())
+            }
             Action::InspectSaved { .. } | Action::InspectTurnPreview { .. } => {
                 Box::pin(self.inspect(action)).await
             }
@@ -2783,6 +2873,10 @@ impl Worker {
             | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
             }
+            #[cfg(any(test, feature = "native-secrets"))]
+            Action::VerifyPrimary(_) | Action::ReviewBoundary(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::PreviewUpdate { .. } => unreachable!("handled before action admission"),
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
@@ -2887,69 +2981,7 @@ impl Worker {
             | Action::ReadTrust { .. } => {
                 unreachable!("handled before action admission")
             }
-            Action::Submit {
-                session,
-                branch,
-                text,
-                attachments,
-                from_queue,
-                supersede,
-                check_goal,
-            } => {
-                let mut prompt = self.editor_prompt(session.id, text, attachments);
-                let expanded = match self
-                    .submitted_body(session.id, branch.id, &mut prompt, from_queue)
-                    .await
-                {
-                    Ok(expanded) => expanded,
-                    Err(error) => {
-                        self.error(error, Some(prompt.text)).await;
-                        return Ok(());
-                    }
-                };
-                if let Some(kind) = check_goal {
-                    self.stage_opening_prompt(goals::OpeningPrompt {
-                        session,
-                        branch,
-                        prompt,
-                        expanded,
-                        kind,
-                    })
-                    .await;
-                    return self.finish_pending().await;
-                }
-                let assignment = if self.agent_card.is_some()
-                    && self
-                        .attached
-                        .as_ref()
-                        .is_some_and(|attached| attached.id == session.id)
-                {
-                    Ok(self.agent_card.clone())
-                } else {
-                    self.own_agent(&session).await
-                };
-                match assignment {
-                    Ok(Some(_)) => {
-                        self.attach_agent_guidance(&session, prompt, expanded)
-                            .await?
-                    }
-                    Ok(None) => match prompt_pending(
-                        session,
-                        branch,
-                        &prompt,
-                        expanded.as_deref(),
-                        supersede,
-                        from_queue.and_then(QueuedText::id),
-                    ) {
-                        Ok(pending) => {
-                            self.stage_interactive_prompt(pending).await;
-                            self.finish_pending().await?;
-                        }
-                        Err(error) => self.error(error, Some(prompt.text)).await,
-                    },
-                    Err(error) => self.error(error, Some(prompt.text)).await,
-                }
-            }
+            Action::Submit { .. } => Box::pin(self.submit_prompt(action)).await?,
             Action::QueueInput {
                 session_id,
                 branch_id,
@@ -3181,6 +3213,96 @@ impl Worker {
                 self.window.forget();
                 self.refresh().await?;
             }
+        }
+        Ok(())
+    }
+
+    // Keep prompt preparation and the optional terminal handoff out of
+    // the dispatcher frame shared with directory, chat and agent actions.
+    async fn submit_prompt(&mut self, action: Action) -> Result<(), TuiError> {
+        let Action::Submit {
+            #[cfg(test)]
+            review,
+            session,
+            branch,
+            text,
+            attachments,
+            from_queue,
+            supersede,
+            check_goal,
+        } = action
+        else {
+            unreachable!("only prompt submissions reach this handler");
+        };
+        #[cfg(test)]
+        if review.is_some()
+            && (from_queue.is_some()
+                || supersede.is_some()
+                || check_goal.is_some()
+                || !attachments.is_empty()
+                || !self.review_destination(&session, &branch))
+        {
+            self.review_refused(text).await;
+            return Ok(());
+        }
+        let mut prompt = self.editor_prompt(session.id, text, attachments);
+        let expanded = match self
+            .submitted_body(session.id, branch.id, &mut prompt, from_queue)
+            .await
+        {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                self.error(error, Some(prompt.text)).await;
+                return Ok(());
+            }
+        };
+        if let Some(kind) = check_goal {
+            self.stage_opening_prompt(goals::OpeningPrompt {
+                session,
+                branch,
+                prompt,
+                expanded,
+                kind,
+            })
+            .await;
+            return self.finish_pending().await;
+        }
+        let assignment = if self.agent_card.is_some()
+            && self
+                .attached
+                .as_ref()
+                .is_some_and(|attached| attached.id == session.id)
+        {
+            Ok(self.agent_card.clone())
+        } else {
+            self.own_agent(&session).await
+        };
+        match assignment {
+            #[cfg(test)]
+            Ok(Some(_)) if review.is_some() => self.review_refused(prompt.text).await,
+            Ok(Some(_)) => {
+                self.attach_agent_guidance(&session, prompt, expanded)
+                    .await?
+            }
+            Ok(None) => match prompt_pending(
+                session,
+                branch,
+                &prompt,
+                expanded.as_deref(),
+                supersede,
+                from_queue.and_then(QueuedText::id),
+            ) {
+                Ok(pending) => {
+                    #[cfg(test)]
+                    if let Some(sender) = review {
+                        return Box::pin(self.submit_reviewed(sender, pending)).await;
+                    }
+                    self.stage_interactive_prompt(pending).await;
+                    self.finish_pending().await?;
+                }
+                Err(error) => self.error(error, Some(prompt.text)).await,
+            },
+            Err(error) => self.error(error, Some(prompt.text)).await,
         }
         Ok(())
     }
@@ -3725,6 +3847,10 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|current| current.id == session.id)
                 {
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    {
+                        self.review_lifetime = None;
+                    }
                     self.attached = Some(session.clone());
                 }
                 self.emit(Update::Renamed(session)).await;
@@ -3759,13 +3885,7 @@ impl Worker {
                 self.refresh().await?;
             }
             (After::Submit { .. } | After::RunControl, CommandResult::Run(run)) => {
-                self.viewing_older = false;
-                self.branch = None;
-                self.run = Some(run.clone());
-                self.preview = None;
-                self.emit(Update::Run(Some(run))).await;
-                self.emit(Update::Accepted).await;
-                self.refresh().await?;
+                self.accept_run(run).await?;
             }
             (
                 After::QueueInput {
@@ -3832,6 +3952,16 @@ impl Worker {
             }
         }
         Ok(false)
+    }
+
+    async fn accept_run(&mut self, run: Run) -> Result<(), TuiError> {
+        self.viewing_older = false;
+        self.branch = None;
+        self.run = Some(run.clone());
+        self.preview = None;
+        self.emit(Update::Run(Some(run))).await;
+        self.emit(Update::Accepted).await;
+        Box::pin(self.refresh()).await
     }
 
     async fn session(&mut self, id: SessionId) -> Result<Session, TuiError> {
@@ -3910,6 +4040,13 @@ impl Worker {
         } else {
             None
         };
+        // This opt-in belongs to one attempted binding. Even a failed
+        // switch or an automatic retry invalidates it.
+        #[cfg(any(test, feature = "native-secrets"))]
+        let review = {
+            drop(self.review_lifetime.take());
+            self.review.take()
+        };
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
         let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral })
@@ -3958,6 +4095,28 @@ impl Worker {
                 return Err(error);
             }
         };
+        // Pin the socket that actually confirmed this chat, before any
+        // later lookups could silently reconnect to another process.
+        #[cfg(any(test, feature = "native-secrets"))]
+        if let Some(reply) = review
+            && !ephemeral
+            && self.private_scope.is_none()
+            && self.anonymous.is_none()
+            && let Some(client) = self.client.as_mut()
+        {
+            if let Some(binding) =
+                Box::pin(ReviewBinding::capture(client, &self.paths, &session)).await
+            {
+                self.review_lifetime = Some(reviewed::Primary::new(&binding));
+                let _ = reply.send(binding);
+            } else if client.needs_reconnect() {
+                // An interrupted capture consumed the stream. Leave pending_attach
+                // set for a fresh ordinary bind before the project trust read.
+                // The review channel is spent even when that bind succeeds.
+                self.client = None;
+                return Ok(());
+            }
+        }
         if self.paths.is_remote() && ephemeral {
             self.client = None;
             self.pending_attach = None;
@@ -4268,7 +4427,8 @@ impl Worker {
     /// returns its text to the editor returns them too.
     async fn stage_launch_prompt(&mut self, id: SessionId, prompt: &UserPrompt) {
         let prefix = prompt.input_prefix();
-        self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
+        self.launch_prefix = (!prefix.is_empty() && !crate::terminal::markers::marked(prefix))
+            .then(|| (id, prefix.to_owned()));
         if !prompt.attachments.is_empty() {
             self.emit(Update::SubmittingAttachments(
                 id,
@@ -4355,6 +4515,10 @@ impl Worker {
     /// return the chat's id. An ephemeral chat also releases its private
     /// connection scope.
     fn forget_attached(&mut self) -> Option<SessionId> {
+        #[cfg(any(test, feature = "native-secrets"))]
+        {
+            self.review_lifetime = None;
+        }
         let session = self.attached.take()?;
         self.link.lost_receipt = None;
         let id = session.id;
@@ -4427,7 +4591,22 @@ impl Worker {
         let Some(session) = &self.attached else {
             return Ok(());
         };
+        // The foreground terminal can receive a start receipt on a
+        // separate socket. Keep this fact across an attachment change.
+        #[cfg(any(test, feature = "native-secrets"))]
+        let reviewed = self.review_lifetime.is_some();
         let session = self.refresh_session(session.id).await?;
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.attached.as_ref().is_some_and(|old| {
+            old.id != session.id
+                || old.root_id != session.root_id
+                || old.parent_id != session.parent_id
+                || old.active_branch != session.active_branch
+                || old.metadata_revision != session.metadata_revision
+                || old.environment_revision() != session.environment_revision()
+        }) {
+            self.review_lifetime = None;
+        }
         if session.archived {
             // Another client deleted this chat; leave it like a local delete.
             // The client drops an open import question, so closing the
@@ -4459,6 +4638,8 @@ impl Worker {
         let mut fresh = None;
         let mut shown = None;
         let branch = self.branch(session.active_branch).await?;
+        #[cfg(any(test, feature = "native-secrets"))]
+        let mut branch = branch;
         if self
             .branch
             .as_ref()
@@ -4467,6 +4648,26 @@ impl Worker {
         {
             if !self.viewing_older {
                 let (nodes, change) = self.newest_page(branch.id).await?;
+                // ReadBranch and ReadBranchAfter use the current head. A
+                // fast answer may have committed since GetBranch. Never
+                // offer another approval against a revision older than
+                // what the user sees. Check once, then defer without
+                // advancing the page or run if the head is still moving.
+                #[cfg(any(test, feature = "native-secrets"))]
+                if reviewed {
+                    let head = nodes.last().map(|node| node.id);
+                    if head != branch.head {
+                        let latest = self.branch(branch.id).await?;
+                        if latest.head != head
+                            || latest.id != branch.id
+                            || latest.session_id != session.id
+                            || latest.context_revision <= branch.context_revision
+                        {
+                            return Ok(());
+                        }
+                        branch = latest;
+                    }
+                }
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
                 history.push(Update::History {
@@ -4482,6 +4683,18 @@ impl Worker {
             fresh = Some(branch);
         }
         let previous_run = self.refresh_run_changes().await?;
+        // Even an internally consistent page can predate the commit that
+        // ended a reviewed run. Before publishing idle, require the same
+        // branch after sampling the run. Leave the page and run pending
+        // for the next poll if they moved or the read failed.
+        #[cfg(any(test, feature = "native-secrets"))]
+        if reviewed && self.run.is_none() && (previous_run.is_some() || fresh.is_some()) {
+            let latest = self.branch(session.active_branch).await;
+            if latest.is_err() || latest.as_ref().ok() != fresh.as_ref().or(self.branch.as_ref()) {
+                self.run = previous_run;
+                return latest.map(|_| ());
+            }
+        }
         // A turn that just stopped can have paused or blocked a goal.
         // Don't keep routing Enter by a running card until the next poll.
         if self.run != previous_run
@@ -4502,12 +4715,18 @@ impl Worker {
         if let Some(change) = shown {
             self.window.keep(change);
         }
+        let publish_run = self.run != previous_run;
+        // A reviewed turn can finish between polls. The editor saw the
+        // receipt and shows it running even if both polls returned idle.
+        // Publish the authoritative idle state after the new history.
+        #[cfg(any(test, feature = "native-secrets"))]
+        let publish_run = publish_run || (reviewed && fresh.is_some() && self.run.is_none());
         if let Some(branch) = fresh {
             self.branch = Some(branch);
         }
         self.retry_idle_totals(session.id, session.active_branch)
             .await;
-        if self.run != previous_run {
+        if publish_run {
             self.emit(Update::Run(self.run.clone())).await;
         }
         if self.run.is_some()

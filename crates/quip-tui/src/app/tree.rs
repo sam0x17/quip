@@ -92,6 +92,16 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    pub(super) fn input_editor(&self) -> Option<(&Editor, &'static str)> {
+        if self.summary.is_some() {
+            return self.summary_editor().map(|editor| (editor, "summary"));
+        }
+        if let Some((_, editor)) = &self.label_edit {
+            return Some((editor, "tree-label"));
+        }
+        (self.mode == Mode::Tree).then_some((&self.query, "tree-search"))
+    }
+
     fn new(mode: Mode, id: SessionId, filter: Filter) -> Self {
         Self {
             mode,

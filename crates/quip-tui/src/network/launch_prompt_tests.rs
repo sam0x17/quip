@@ -473,6 +473,7 @@ async fn a_typed_prompt_refused_for_another_branch_does_not_retry_forever() {
         daemon.lock().unwrap().runs = vec![unfinished(id, BranchId::new(), RunState::Paused, true)];
         client
             .send(Action::Submit {
+                review: None,
                 check_goal: None,
                 from_queue: None,
                 session,
@@ -795,4 +796,123 @@ async fn a_prompt_for_a_chat_that_cannot_be_opened_returns_to_the_editor() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_original_launch_can_submit_a_file_documenting_markers() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for new in [true, false] {
+            let (directory, paths, listener) = fixture();
+            let cwd = directory.path().to_owned();
+            std::fs::write(
+                cwd.join("example.rs"),
+                "// /secret fixture\n// secret`demo`",
+            )
+            .unwrap();
+            let mut prompt = UserPrompt::with_files(&["example.rs".into()], &cwd).unwrap();
+            prompt.append_invocation("Explain this");
+            let expected = Message::text(Role::User, prompt.text.as_str());
+            assert!(!launch_prompt::blocked_launch(&prompt));
+            assert!(launch_prompt::blocked(&prompt.text, &prompt.attachments));
+            let mut copied = UserPrompt::from(prompt.text.clone());
+            copied.restore_prefix(prompt.input_prefix());
+            assert!(launch_prompt::blocked_launch(&copied));
+            let mut changed = prompt.clone();
+            changed.text = changed.text.replace("demo", "edit");
+            assert!(launch_prompt::blocked_launch(&changed));
+            let mut direct = prompt.clone();
+            direct.text.push_str(" /secret fixture");
+            assert!(launch_prompt::blocked_launch(&direct));
+            assert!(launch_prompt::check_expansion(&prompt, "secret`demo`".into()).is_err());
+
+            let daemon = SharedDaemon::default();
+            daemon.lock().unwrap().accept_turns = true;
+            let mode = if new {
+                LaunchMode::New {
+                    cwd,
+                    ephemeral: false,
+                    initial_prompt: Some(prompt),
+                }
+            } else {
+                let (chat, branch) = session();
+                let id = chat.id;
+                daemon.lock().unwrap().chats = vec![(chat, branch)];
+                LaunchMode::Resume {
+                    session: Some(id),
+                    initial_prompt: Some(prompt),
+                }
+            };
+            let _seen = serve_directory(listener, daemon.clone());
+            let mut client = launch(paths, mode, PreparedSetup::default());
+            client.until(started).await;
+            let updates = client.stop().await;
+            assert!(errors(&updates).is_empty());
+            let daemon = daemon.lock().unwrap();
+            assert_eq!(daemon.turns.len(), 1);
+            assert_eq!(daemon.turns[0].1, expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn marked_launch_input_never_reaches_expansion_uploads_or_recovery() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for initial in [
+            UserPrompt::from("/review secret`FIXTURE`"),
+            UserPrompt::from("/secret FIXTURE"),
+            UserPrompt::from("value secret```\nFIXTURE\n```"),
+            UserPrompt::new(
+                "hello".into(),
+                vec![Attachment::text("notes".into(), "/secret FIXTURE".into())],
+            ),
+            UserPrompt::new(
+                "hello".into(),
+                vec![Attachment::text("secret`FIXTURE`".into(), "notes".into())],
+            ),
+        ] {
+            let (_directory, paths, listener) = fixture();
+            let (chat, branch) = session();
+            let id = chat.id;
+            let daemon = SharedDaemon::default();
+            daemon.lock().unwrap().chats = vec![(chat, branch)];
+            let mut seen = serve_directory(listener, daemon.clone());
+            let mode = LaunchMode::Resume {
+                session: Some(id),
+                initial_prompt: Some(initial),
+            };
+            let mut client = launch(paths, mode, PreparedSetup::default());
+            client
+                .until(|u| matches!(u, Update::Warning(w) if w == launch_prompt::BLOCKED))
+                .await;
+            let updates = client.stop().await;
+            assert!(updates.iter().all(|u| !matches!(
+                u,
+                Update::SubmittingAttachments(..) | Update::Error { draft: Some(_), .. }
+            )));
+            assert!(drain_seen(&mut seen).iter().all(|a| !matches!(
+                a,
+                ClientAction::ExpandPromptTemplate { .. }
+                    | ClientAction::StoreTextBlob { .. }
+                    | ClientAction::StoreImageBlob { .. }
+                    | ClientAction::StartTurn(_)
+            )));
+            assert!(daemon.lock().unwrap().turns.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn expanded_secret_markers_are_rejected_even_across_the_input_prefix() {
+    let mut p = UserPrompt::from("/review");
+    p.prepend_stdin("prefix secr");
+    assert!(launch_prompt::check_expansion(&p, "et`FIXTURE`".into()).is_err());
+    assert!(launch_prompt::check_expansion(&p, "/secret FIXTURE".into()).is_err());
+    assert_eq!(
+        launch_prompt::check_expansion(&p, "ordinary".into()).unwrap(),
+        "ordinary"
+    );
 }

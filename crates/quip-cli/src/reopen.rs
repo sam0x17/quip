@@ -2,6 +2,7 @@
 //! No original argv (prompts, --new, approvals), daemon-supplied paths,
 //! environment payloads or named draft files cross this boundary.
 use super::{RuntimePaths, connect_cli, settings_tui};
+use quip_runtime::settings::update_notes;
 use quip_tui::{ClientOptions, Drafts, TerminalMode, TuiError};
 use quip_types::LaunchResources;
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,20 @@ pub(super) fn replacement(paths: &RuntimePaths) -> Option<PathBuf> {
         .flatten()
 }
 
+struct LocalUpdateNotes(PathBuf);
+
+impl quip_tui::UpdateNotesStore for LocalUpdateNotes {
+    fn dismissed_through(&self) -> std::result::Result<u64, String> {
+        update_notes::dismissed_through(&self.0)
+            .map_err(|_| "Could not check which update notes you dismissed.".to_owned())
+    }
+
+    fn dismiss_through(&self, edition: u64) -> std::result::Result<(), String> {
+        update_notes::dismiss_through(&self.0, edition)
+            .map_err(|_| "Could not save your dismissal of the update notes.".to_owned())
+    }
+}
+
 pub(super) fn options(paths: &RuntimePaths, drafts: Option<Drafts>) -> ClientOptions {
     let local = paths.clone();
     // Keep verification available for an older running generation, but
@@ -117,6 +132,7 @@ pub(super) fn options(paths: &RuntimePaths, drafts: Option<Drafts>) -> ClientOpt
     ClientOptions {
         drafts,
         registered_client,
+        update_notes: Some(Arc::new(LocalUpdateNotes(paths.config.clone()))),
         updated_client: running(paths).map(|_| {
             Arc::new(move || replacement(&local)) as Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>
         }),

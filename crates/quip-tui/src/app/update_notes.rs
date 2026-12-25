@@ -1,0 +1,170 @@
+//! A passive, client-local card. No turn, transcript entry or server state.
+use super::App;
+use crate::{
+    UpdateNotesStore, keymap::Action::AppDismissUpdateNotes, palette::role, transcript::text_rows,
+};
+use ratatui::text::{Line, Span};
+use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
+
+// Append one short entry per shipped batch, oldest first. Its one-based
+// position is stable across Git builds, skipped updates and rollbacks.
+const EDITIONS: &[&[&str]] = &[&[
+    "Back-to-back messages from you now have one blank line between them.",
+    "Select draft text with Shift+Left or Shift+Right. Cut with Ctrl+X or Cmd+X.",
+    "Use quip private CHAT on the local host for masked secret entry.",
+    "Use /changelog to read these notes again.",
+]];
+
+pub(super) fn changelog() -> String {
+    let mut text = String::from("What’s new in Quip");
+    for edition in EDITIONS.iter().rev() {
+        text.push('\n');
+        for change in *edition {
+            text.push_str("\n• ");
+            text.push_str(change);
+        }
+    }
+    text
+}
+
+pub(super) struct Notes {
+    store: Arc<dyn UpdateNotesStore>,
+    seen: usize,
+}
+
+impl Notes {
+    pub(super) fn load(store: Arc<dyn UpdateNotesStore>) -> Option<Self> {
+        let last = store.dismissed_through().unwrap_or_default();
+        let seen = usize::try_from(last).ok()?;
+        (seen < EDITIONS.len()).then_some(Self { store, seen })
+    }
+}
+
+impl App {
+    fn notes_allowed(&self) -> bool {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.native || self.protected.reserved() {
+            return false;
+        }
+        self.update_notes.is_some()
+            && self.can_open_delayed_dialog()
+            && self.session.as_ref().is_some_and(|s| s.parent_id.is_none())
+            && !self.pending
+            && !self.restoring_inputs
+            && !self.is_working()
+            && self.running_shell().is_none()
+            && self.compaction.is_none()
+            && self.probe.banner.is_none()
+            && self.service_notice.is_none()
+            && self.focus.is_none()
+            && self.agent_panel.focus.is_none()
+            && self.attachments.is_empty()
+    }
+
+    pub(super) fn can_dismiss_update_notes(&self) -> bool {
+        self.agent_panel.shows_update_notes() && self.notes_allowed()
+    }
+
+    pub(super) fn dismiss_update_notes(&mut self) {
+        if self.can_dismiss_update_notes()
+            && let Some(notes) = self.update_notes.take()
+            && notes.store.dismiss_through(EDITIONS.len() as u64).is_err()
+        {
+            self.status =
+                "Update notes closed for this session. Quip couldn’t save the dismissal.".into();
+        }
+    }
+
+    pub(super) fn push_update_notes(
+        &mut self,
+        dock: &mut Vec<Line<'static>>,
+        width: u16,
+        height: u16,
+        editor_lines: u16,
+    ) {
+        let Some(notes) = &self.update_notes else {
+            return;
+        };
+        // Keep space for both editor rules, both status rows and the chat.
+        let room = usize::from(height.saturating_sub(editor_lines)).saturating_sub(dock.len() + 8);
+        if room < 3 || width < 26 || !self.notes_allowed() {
+            return;
+        }
+        let key = self.keymap.display(AppDismissUpdateNotes);
+        let action = match key {
+            "" if self.fullscreen => "Dismiss".to_owned(),
+            "" => return,
+            _ => format!("{key} dismiss"),
+        };
+        let columns = usize::from(width);
+        let title = if columns >= 20 + 8 + action.width() {
+            "What’s new in Quip"
+        } else {
+            "Quip update"
+        };
+        let Some(fill) = columns.checked_sub(8 + title.width() + action.width()) else {
+            return;
+        };
+        let border = |s| Span::styled(s, role("border"));
+        let mut body = Vec::new();
+        // Show the newest batch first. Only add an older batch if it fits
+        // in full. The complete history is always available in /changelog.
+        let mut footer = "/changelog";
+        for changes in EDITIONS[notes.seen..].iter().rev() {
+            let start = body.len();
+            let mut fits = start;
+            for change in *changes {
+                let rows = text_rows(change, width - 4, role("text"));
+                for (idx, mut row) in rows.into_iter().enumerate() {
+                    let pad = columns.saturating_sub(4 + row.width());
+                    let mut line = Line::from(vec![
+                        border("│".to_owned()),
+                        Span::styled(if idx == 0 { " •" } else { "  " }, role("accent")),
+                    ]);
+                    line.spans.append(&mut row.spans);
+                    line.push_span(" ".repeat(pad));
+                    line.push_span(border("│".to_owned()));
+                    body.push(line);
+                }
+                if body.len() + 2 <= room {
+                    fits = body.len();
+                } else {
+                    break;
+                }
+            }
+            if body.len() + 2 > room {
+                if start == 0 {
+                    // Keep at least one complete item on a short terminal.
+                    if fits == 0 {
+                        return;
+                    }
+                    body.truncate(fits);
+                } else {
+                    body.truncate(start);
+                }
+                footer = "More in /changelog";
+                break;
+            }
+        }
+        let button = columns - 3 - action.width();
+        self.agent_panel
+            .update_notes_button(dock.len(), button..button + action.width());
+        dock.push(Line::from(vec![
+            border("╭─ ".to_owned()),
+            Span::styled(title, role("accent")),
+            border(format!(" {} ", "─".repeat(fill))),
+            Span::styled(action, role("accent")),
+            border(" ─╮".to_owned()),
+        ]));
+        dock.extend(body);
+        dock.push(Line::from(vec![
+            border("╰─ ".to_owned()),
+            Span::styled(footer, role("muted")),
+            border(format!(" {}╯", "─".repeat(columns - 5 - footer.width()))),
+        ]));
+    }
+}
+
+#[cfg(test)]
+mod tests;

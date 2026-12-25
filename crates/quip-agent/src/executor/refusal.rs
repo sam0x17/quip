@@ -144,6 +144,9 @@ fn refusal_text(tool: &str, excluded: &[AgentCapability], cause: &Cause) -> Stri
         AgentCapability::Shell => ("Shell commands", "are", "them"),
         AgentCapability::Browser => ("Browser tools", "are", "them"),
         AgentCapability::Spawn => ("Starting sub-agents", "is", "it"),
+        AgentCapability::FullAccess if super::secret::reserved(tool) => {
+            ("Secret requests", "are", "them")
+        }
         AgentCapability::FullAccess => ("MCP and extension tools", "are", "them"),
     };
     let capability = excluded[0];
@@ -185,7 +188,9 @@ fn refusal_text(tool: &str, excluded: &[AgentCapability], cause: &Cause) -> Stri
              user to turn sub-agents on {WHERE}."
         ),
         Cause::Settings if capability == AgentCapability::FullAccess => {
-            let family = if is_mcp_tool(tool) {
+            let family = if super::secret::reserved(tool) {
+                "Secret"
+            } else if is_mcp_tool(tool) {
                 "MCP"
             } else if is_extension_tool(tool) {
                 "Extension"
@@ -270,6 +275,7 @@ impl Executor {
             "agent_send" if arguments.is_some_and(|arguments| arguments["kind"] == "redirect") => {
                 &[Spawn]
             }
+            _ if super::secret::reserved(name) => &[FullAccess],
             _ if ModelTool::named(name).is_some() => &[],
             _ if is_browser_tool(name) => &[Browser],
             _ if is_mcp_tool(name) && self.mcp.is_some() => &[FullAccess],

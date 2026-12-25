@@ -18,6 +18,8 @@ const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SHELL_PATH_BYTES: usize = 16 * 1024;
 const MAX_ARGUMENTS: usize = 128;
 pub(super) const SHELL_GRANT: u8 = b'G';
+pub(super) const INPUT_GRANT: u8 = b'P';
+const INPUT_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +63,14 @@ pub(crate) fn encode_exec_gate(
     guarded: bool,
 ) -> Result<Vec<u8>, ToolError> {
     encode_frame(&shell_request(shell, command, guarded)?)
+}
+
+/// Only the public command goes in this frame. The approved shell
+/// inherits the unread end of the pipe after the separate grant byte.
+pub(super) fn encode_input_gate(shell: &Path, command: &str) -> Result<Vec<u8>, ToolError> {
+    let mut request = shell_request(shell, command, true)?;
+    request.version = INPUT_VERSION;
+    encode_frame(&request)
 }
 
 pub(super) fn encode_repeat_gate(
@@ -140,14 +150,17 @@ fn encode_frame(request: &impl Serialize) -> Result<Vec<u8>, ToolError> {
     Ok(frame)
 }
 
-/// Internal process entry point. Call before creating a Tokio runtime.
-///
-/// Reads one length-prefixed JSON request from stdin and requires EOF before
-/// executing. A single command replaces this process. For a recurring
-/// monitor the gate remains the watched PID, starting one shell at a time
-/// in the same process group. The caller must exit nonzero on error.
-pub fn exec_shell_gate() -> io::Result<()> {
-    let mut stdin = io::stdin().lock();
+// A buffered stdin lock may read past the grant and silently consume
+// part of the approved shell's input. Request only the exact frame bytes.
+struct Unbuffered(io::Stdin);
+
+impl Read for Unbuffered {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        rustix::io::read(&self.0, bytes).map_err(Into::into)
+    }
+}
+
+fn read_request(stdin: &mut impl Read) -> io::Result<(GateRequest, Stdio)> {
     let mut size = [0u8; 4];
     stdin.read_exact(&mut size)?;
     let length = u32::from_be_bytes(size) as usize;
@@ -159,6 +172,13 @@ pub fn exec_shell_gate() -> io::Result<()> {
     let request: GateRequest =
         serde_json::from_slice(&payload).map_err(|_| invalid("exec gate request is malformed"))?;
     let mut extra = [0u8; 1];
+    if matches!(&request, GateRequest::Shell(req) if req.version == INPUT_VERSION) {
+        stdin.read_exact(&mut extra)?;
+        if extra != [INPUT_GRANT] {
+            return Err(invalid("shell input requires an explicit input grant"));
+        }
+        return Ok((request, Stdio::inherit()));
+    }
     if matches!(&request, GateRequest::Shell(req) if req.version == 3)
         || matches!(&request, GateRequest::Argv(req) if req.version == 4)
         || matches!(&request, GateRequest::Repeat(_))
@@ -171,7 +191,18 @@ pub fn exec_shell_gate() -> io::Result<()> {
     if stdin.read(&mut extra)? != 0 {
         return Err(invalid("exec gate received trailing input"));
     }
-    drop(stdin);
+    Ok((request, Stdio::null()))
+}
+
+/// Internal process entry point. Call before creating a Tokio runtime.
+///
+/// Read one length-prefixed JSON request. Every mode requires EOF before
+/// execution except the dedicated input mode, which requires a distinct
+/// grant and leaves only the body for the command's stdin. A single command
+/// replaces this process. A recurring monitor remains the watched PID and
+/// starts one shell at a time. The caller must exit nonzero on error.
+pub fn exec_shell_gate() -> io::Result<()> {
+    let (request, stdin) = read_request(&mut Unbuffered(io::stdin()))?;
     let (program, arguments) = match request {
         GateRequest::Repeat(request) => return repeat(request),
         GateRequest::Shell(request) => shell_arguments(request)?,
@@ -194,7 +225,7 @@ pub fn exec_shell_gate() -> io::Result<()> {
     // Only the approved child sees the change. Its environment was
     // cleared and populated from the chat before starting this helper.
     ssh_agent::refresh(&mut command);
-    Err(command.args(arguments).stdin(Stdio::null()).exec())
+    Err(command.args(arguments).stdin(stdin).exec())
 }
 
 fn repeat(request: RepeatRequest) -> io::Result<()> {
@@ -251,7 +282,7 @@ fn next_tick(elapsed: Duration, seconds: u64) -> Duration {
 }
 
 fn shell_arguments(request: ExecGateRequest) -> io::Result<(PathBuf, Vec<OsString>)> {
-    if !matches!(request.version, 1 | 3)
+    if !matches!(request.version, 1 | 3 | INPUT_VERSION)
         || request.shell.is_empty()
         || request.shell.len() > MAX_SHELL_PATH_BYTES
         || request.shell.contains(&0)
@@ -273,6 +304,32 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_command_grant_is_distinct_and_leaves_the_whole_body_unread() {
+        let shell = Path::new("/bin/sh");
+        let mut frame = encode_input_gate(shell, "cat").unwrap();
+        assert!(read_request(&mut frame.as_slice()).is_err());
+        frame.push(SHELL_GRANT);
+        assert!(read_request(&mut frame.as_slice()).is_err());
+        *frame.last_mut().unwrap() = INPUT_GRANT;
+        let body = b"\0synthetic\ninput";
+        frame.extend_from_slice(body);
+        let mut unread = frame.as_slice();
+        let (GateRequest::Shell(request), _) = read_request(&mut unread).unwrap() else {
+            panic!("expected a single private command");
+        };
+        assert_eq!(request.command, "cat");
+        assert_eq!(unread, body);
+        for guarded in [false, true] {
+            let mut ordinary = encode_exec_gate(shell, "cat", guarded).unwrap();
+            if guarded {
+                ordinary.push(SHELL_GRANT);
+            }
+            ordinary.push(INPUT_GRANT);
+            assert!(read_request(&mut ordinary.as_slice()).is_err());
+        }
+    }
 
     #[test]
     fn a_half_hour_monitor_checks_once_per_minute_starting_now() {

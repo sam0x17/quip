@@ -23,6 +23,7 @@ pub(super) struct Capture {
 #[derive(Clone)]
 pub struct PreviewInspection {
     active: Weak<()>,
+    protection: Option<Weak<Protection>>,
     content: Arc<Content>,
     lease: RunLease,
     stream_id: String,
@@ -166,9 +167,14 @@ impl Capture {
         }
     }
 
-    pub(super) fn snapshot(&self, preview: &TurnPreview) -> PreviewInspection {
+    pub(super) fn snapshot(
+        &self,
+        preview: &TurnPreview,
+        protection: Option<&Arc<Protection>>,
+    ) -> PreviewInspection {
         PreviewInspection {
             active: Arc::downgrade(&self.active),
+            protection: protection.map(Arc::downgrade),
             content: self.content.clone(),
             lease: preview.lease,
             stream_id: preview.stream_id.clone(),
@@ -178,10 +184,18 @@ impl Capture {
 }
 
 impl PreviewInspection {
+    fn available(&self) -> bool {
+        self.active.strong_count() != 0
+            && self
+                .protection
+                .as_ref()
+                .is_none_or(|binding| binding.upgrade().is_some_and(|guard| !guard.private()))
+    }
+
     /// Expand only the matching tail. Joining the chunks is intentionally
     /// deferred until the reader has released the preview lock.
     pub fn expand(&self, mut preview: TurnPreview) -> Option<TurnPreview> {
-        if self.active.strong_count() == 0
+        if !self.available()
             || preview.phase != TurnPhase::Generating
             || (preview.lease, preview.revision) != (self.lease, self.revision)
             || preview.stream_id != self.stream_id
@@ -210,7 +224,7 @@ impl PreviewInspection {
             || preview.text_offset != 0
             || preview.thinking_offset != 0
             || preview.tools.iter().any(|tool| tool.arguments_offset != 0);
-        (self.active.strong_count() != 0).then_some(preview)
+        self.available().then_some(preview)
     }
 }
 

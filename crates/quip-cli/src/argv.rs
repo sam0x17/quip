@@ -114,13 +114,6 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 None => (long, false),
             };
             match find_long(scope, name) {
-                // With subcommand precedence, clap otherwise treats the
-                // value of --mode as the rpc subcommand.
-                Some(_)
-                    if name == "mode" && !attached && args.next_if(|v| v == "rpc").is_some() =>
-                {
-                    normalized.push("--mode=rpc".into());
-                }
                 Some(_) if name == LIST_MODELS && !attached => {
                     // The upstream rule: the next argument is the search unless it
                     // looks like a flag or a file attachment.
@@ -135,7 +128,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 }
                 Some(flag) if !attached => {
                     normalized.push(arg);
-                    skip_values(flag, &mut args, &mut normalized);
+                    skip_values(scope, flag, &mut args, &mut normalized);
                 }
                 _ => normalized.push(arg),
             }
@@ -149,7 +142,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             {
                 typed.push((normalized.len(), arg.clone()));
                 normalized.push(format!("--{}", flag.get_long().unwrap_or_default()).into());
-                skip_values(flag, &mut args, &mut normalized);
+                skip_values(scope, flag, &mut args, &mut normalized);
                 continue;
             }
             normalized.push(arg.clone());
@@ -161,7 +154,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
                 };
                 if takes_values(flag) {
                     if index + short.len_utf8() == text.len() {
-                        skip_values(flag, &mut args, &mut normalized);
+                        skip_values(scope, flag, &mut args, &mut normalized);
                     } else if begins_multi_character_short(short) {
                         unknown.push(normalized.len() - 1);
                     }
@@ -233,6 +226,7 @@ fn takes_values(flag: &Arg) -> bool {
 /// clap reads them: up to its maximum, stopping at an argument that looks
 /// like a flag unless the flag accepts those.
 fn skip_values(
+    scope: &Command,
     flag: &Arg,
     args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
     normalized: &mut Vec<OsString>,
@@ -240,7 +234,23 @@ fn skip_values(
     if !takes_values(flag) {
         return;
     }
-    let maximum = flag.get_num_args().map_or(1, |range| range.max_values());
+    // With subcommand precedence clap can treat a required value as
+    // a command, e.g. `--mode rpc` or `--agent-dir private`. Attach
+    // only that value, leaving optional and multi-value flags alone.
+    let range = flag.get_num_args().expect("flag takes values");
+    if range.min_values() == 1
+        && range.max_values() == 1
+        && let Some(value) = args.next_if(|next| {
+            next.to_str()
+                .is_some_and(|word| scope.find_subcommand(word).is_some())
+        })
+    {
+        let option = normalized.last_mut().expect("option already emitted");
+        option.push("=");
+        option.push(value);
+        return;
+    }
+    let maximum = range.max_values();
     let hyphens = flag.is_allow_hyphen_values_set();
     for _ in 0..maximum {
         match args
@@ -917,6 +927,20 @@ mod tests {
                 .unwrap();
             crate::Arguments::from_arg_matches(&matches).unwrap()
         };
+        for name in ["private", "status", "resume"] {
+            for flag in ["--name", "-n"] {
+                let named = parse(&[flag, name, "hello"]);
+                assert_eq!(named.chat.name.as_deref(), Some(name));
+                assert!(named.command.is_none());
+                assert_eq!(named.prompt, ["hello"]);
+            }
+        }
+        let named = parse(&["--name", "resume", "continue"]);
+        assert_eq!(named.chat.name.as_deref(), Some("resume"));
+        assert!(matches!(
+            named.command,
+            Some(crate::Action::Continue { .. })
+        ));
         let rpc = parse(&["--mode", "rpc", "-nt"]);
         assert!(matches!(rpc.mode, Some(crate::ChatMode::Rpc)));
         assert!(rpc.command.is_none() && rpc.chat.no_tools);

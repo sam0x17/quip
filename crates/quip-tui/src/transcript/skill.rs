@@ -402,6 +402,21 @@ mod tests {
     }
 
     #[test]
+    fn only_user_arguments_share_padding_with_the_following_message() {
+        let mut with_args = transcript(&[user(&format!("{BLOCK}\n\nFirst")), user("Second")]);
+        let rows = with_args.rows(60);
+        assert_eq!(text(rows)[6..], [" First", "", " Second", ""]);
+        assert_eq!(rows[7].style, crate::palette::role("text"));
+        assert_eq!(with_args.prompt_rows(), [5, 7]);
+
+        let mut bare = transcript(&[user(BLOCK), user("Second")]);
+        let rows = bare.rows(60);
+        assert_eq!(rows[3].style, theme().custom);
+        assert_eq!(text(rows)[4..], ["", "", " Second", ""]);
+        assert_eq!(bare.prompt_rows(), [5]);
+    }
+
+    #[test]
     fn an_expanded_card_shows_the_label_then_the_bold_name_and_the_content_as_markdown() {
         let mut transcript = transcript(&[user(BLOCK)]);
         transcript.set_visibility(true, true);

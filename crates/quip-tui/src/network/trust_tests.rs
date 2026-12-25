@@ -180,6 +180,48 @@ fn trust_worker(paths: RuntimePaths) -> (Worker, mpsc::Receiver<Update>) {
 }
 
 #[tokio::test]
+async fn lost_review_capture_rebinds_for_project_trust_without_reissuing_review() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (mut worker, mut rx) = trust_worker(paths);
+        let (send, binding) = oneshot::channel();
+        worker.review = Some(send);
+        let server = async {
+            let mut primary = BufReader::new(listener.accept().await.unwrap().0);
+            bind(&mut primary, &session).await;
+            let inspect = read_request(&mut primary).await;
+            assert!(matches!(
+                inspect.action,
+                ClientAction::Lifecycle(LifecycleCommand::Inspect)
+            ));
+            drop(primary);
+
+            let mut replacement = BufReader::new(listener.accept().await.unwrap().0);
+            bind(&mut replacement, &session).await;
+            let read = expect_read(&mut replacement, id).await;
+            reply(&mut replacement, &read, trust(waiting(id, "sha256:one"))).await;
+        };
+        let open = async {
+            worker.attach(id).await.unwrap();
+            assert!(binding.await.is_err());
+            assert!(worker.client.is_none() && worker.review_lifetime.is_none());
+            assert_eq!(worker.pending_attach, Some(id));
+            worker.refresh().await.unwrap();
+            assert!(worker.trust.holds_attach());
+            assert!(worker.review.is_none() && worker.review_lifetime.is_none());
+            let updates = drain(&mut rx);
+            assert_eq!(questions(&updates), [("sha256:one", None)]);
+            assert_eq!(shown(&updates), 0);
+        };
+        tokio::join!(open, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn an_attach_waits_at_the_question_and_a_choice_shows_the_chat_with_its_launch_prompt_and_tree_change()
  {
     tokio::time::timeout(Duration::from_secs(5), async {

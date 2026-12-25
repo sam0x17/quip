@@ -31,10 +31,33 @@ impl Fixture {
         name: InstallationName,
         platform: ServicePlatform,
     ) -> Self {
+        Self::with_image(running, name, platform, None).await
+    }
+
+    pub(in crate::service) async fn running_copy(exe: &Path) -> Self {
+        Self::with_image(
+            true,
+            InstallationName::Quip,
+            ServicePlatform::current(),
+            Some(exe),
+        )
+        .await
+    }
+
+    async fn with_image(
+        running: bool,
+        name: InstallationName,
+        platform: ServicePlatform,
+        image: Option<&Path>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
         let executable = home.join("executable");
-        fs::write(&executable, BEFORE).unwrap();
+        if let Some(image) = image {
+            fs::copy(image, &executable).unwrap();
+        } else {
+            fs::write(&executable, BEFORE).unwrap();
+        }
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let spec = ServiceSpec {
             platform,
@@ -242,6 +265,28 @@ impl FakeDaemon {
         ));
         assert!(!state.loaded_pause);
         state.retry_delay = true;
+    }
+}
+
+impl FakeDaemon {
+    /// A child test running from the fixture's staged executable can use
+    /// the same read-only manager views as its parent.
+    pub(in crate::service) fn reporting(layout: Layout, status: LifecycleStatus) -> Self {
+        let mut state = FakeState {
+            enabled: true,
+            loaded: Some(status.identity.executable.clone()),
+            daemon: Some(status),
+            ..FakeState::default()
+        };
+        if layout.identity.platform == ServicePlatform::Systemd {
+            state.load_unit(Some(
+                fs::read_to_string(&layout.identity.registration).unwrap(),
+            ));
+        }
+        Self {
+            layout,
+            state: Mutex::new(state),
+        }
     }
 }
 

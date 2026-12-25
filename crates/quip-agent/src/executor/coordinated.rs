@@ -159,6 +159,12 @@ pub trait CoordinatedTools: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Only an attached client with a local, authenticated review path
+    /// can provide this. Ordinary coordination never dispatches these calls.
+    fn secret_service(&self) -> Option<&dyn super::SecretService> {
+        None
+    }
+
     /// Only a daemon serving a persistent root chat can deliver future prompts.
     fn supports_wake_timers(&self) -> bool {
         false
@@ -645,7 +651,9 @@ impl Executor {
         // last server went, so a scope change below keeps the section to the
         // servers whose tools remain.
         let mut patch = off.unwrap_or_default();
-        if initialized.as_ref() != Some(&(latest, filter.clone())) {
+        if initialized.as_ref() != Some(&(latest, filter.clone()))
+            || self.secret_catalog_changed(&loaded.projection, latest, &filter)
+        {
             if let Err(error) =
                 self.skill_index_patch(&loaded.projection, &mut patch, latest, &filter)
             {
@@ -744,6 +752,19 @@ impl Executor {
         previous: Option<&Scope>,
     ) {
         let existing = &projection.system.tools;
+        let interactive = self.secret_service().is_some();
+        patch
+            .tools_added
+            .retain(|t| !super::secret::reserved(&t.name));
+        if interactive {
+            self.add_tool_changes(
+                super::secret::definitions(),
+                existing,
+                patch,
+                permissions,
+                filter,
+            );
+        }
         let relaxed = previous.is_some_and(|(_, previous)| !previous.is_unrestricted());
         let memory = self.memory_access(permissions);
         if permissions.is_some()
@@ -755,6 +776,7 @@ impl Executor {
                 .tools_added
                 .retain(|tool| self.tool_enabled(&tool.name, permissions, filter));
             let mut native = self.tools.definitions();
+            native.retain(|tool| !super::secret::reserved(&tool.name));
             if memory == Access::Migration {
                 for tool in patch.tools_added.iter_mut().chain(&mut native) {
                     super::memory::restrict_definition(tool);
@@ -780,6 +802,8 @@ impl Executor {
 
         for tool in existing {
             if (!self.tool_enabled(&tool.name, permissions, filter)
+                || tool.name == quip_types::secret_use::ASK
+                || (!interactive && super::secret::reserved(&tool.name))
                 || ModelTool::named(&tool.name).is_some_and(|tool| !tool.available(self)))
                 && !patch.tools_removed.contains(&tool.name)
             {

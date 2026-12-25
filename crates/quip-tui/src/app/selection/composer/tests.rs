@@ -112,7 +112,7 @@ fn a_draft_drag_shows_a_short_copy_hint_until_release_or_focus_loss() {
 }
 
 #[test]
-fn with_copy_on_select_off_an_editor_selection_is_copied_by_ctrl_x_and_kept() {
+fn ctrl_x_cuts_a_selected_word_when_copy_on_select_is_off() {
     let (mut app, terminal) = chat("one two/three four", 60, 0);
     app.preferences.ui.copy_on_select = false;
     let (tx, mut rx) = mpsc::channel(4);
@@ -123,21 +123,148 @@ fn with_copy_on_select_off_an_editor_selection_is_copied_by_ctrl_x_and_kept() {
     assert!(rx.try_recv().is_err());
     app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two/three"));
-    app.update(Update::Copied(Ok(Delivery::Clipboard)));
-    assert_eq!(
-        app.flashes
-            .iter()
-            .map(|flash| flash.text())
-            .collect::<Vec<_>>(),
-        ["Copied!"]
-    );
-    // The copy keeps the selection and the draft, so the next key still replaces it.
-    assert_eq!(app.editor.selected_text(), Some("two/three"));
     assert_eq!(app.editor.text(), "one two/three four");
-    // A right click still copies it.
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(app.editor.text(), "one  four");
+    assert_eq!(app.editor.cursor(), 4);
+    assert_eq!(app.editor.selection(), None);
+    assert_eq!(app.flashes.last().unwrap().text(), "Cut to clipboard");
+    app.editor.undo();
+    assert_eq!(app.editor.text(), "one two/three four");
+    // Right click still copies without removal.
+    app.editor.select(4, 13);
     let right = MouseEventKind::Down(MouseButton::Right);
     app.event(mouse(right, at.0, at.1), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two/three"));
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(app.editor.text(), "one two/three four");
+    assert_eq!(app.editor.selection(), None);
+}
+
+#[test]
+fn cut_reuses_a_pending_or_queued_mouse_release_and_undo_restores_the_selection_text() {
+    for clicks in [2, 3] {
+        let (mut app, terminal) = chat("one two three\nnext", 60, 0);
+        let (tx, mut rx) = mpsc::channel(8);
+        let at = cell(&terminal, "two");
+        for _ in 0..clicks {
+            click(&mut app, &tx, at);
+        }
+        app.key(key(KeyCode::Char('x'), KeyModifiers::SUPER), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two"));
+        assert!(rx.try_recv().is_err());
+        if clicks == 3 {
+            app.worker_update(Update::Copied(Ok(Delivery::Clipboard)), &tx);
+            assert_eq!(app.editor.text(), "one two three\nnext");
+            // The normal worker tick may also dispatch background reads.
+            let mut writes = Vec::new();
+            while let Ok(action) = rx.try_recv() {
+                if let Action::CopyText(text) = action {
+                    writes.push(text);
+                }
+            }
+            assert_eq!(writes, ["one two three\n"]);
+        }
+        app.worker_update(Update::Copied(Ok(Delivery::Clipboard)), &tx);
+        assert_eq!(
+            app.editor.text(),
+            if clicks == 3 {
+                "next"
+            } else {
+                "one  three\nnext"
+            }
+        );
+        assert!(!app.copying.in_progress());
+        app.editor.undo();
+        assert_eq!(app.editor.text(), "one two three\nnext");
+    }
+}
+
+#[test]
+fn cut_keyboard_selection_is_grapheme_safe_and_works_in_both_layouts() {
+    for fullscreen in [true, false] {
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
+            let (mut app, _) = chat("ok\n漢👩‍💻", 60, 2);
+            app.fullscreen = fullscreen;
+            let (tx, mut rx) = mpsc::channel(4);
+            for _ in 0..3 {
+                app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+            }
+            assert_eq!(app.editor.selected_text(), Some("\n漢👩‍💻"));
+            app.key(key(KeyCode::Char('x'), modifiers), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "\n漢👩‍💻"));
+            app.update(Update::Copied(Ok(Delivery::Clipboard)));
+            assert_eq!(app.editor.text(), "ok");
+            assert_eq!(app.editor.cursor(), 2);
+            app.editor.undo();
+            assert_eq!(app.editor.text(), "ok\n漢👩‍💻");
+        }
+    }
+}
+
+#[test]
+fn cut_keeps_the_selection_if_the_clipboard_cannot_confirm_delivery() {
+    for fullscreen in [true, false] {
+        let (mut app, _) = chat("draft words", 60, 0);
+        app.fullscreen = fullscreen;
+        let (tx, mut rx) = mpsc::channel(1);
+        app.editor.select(5, 0);
+        let cut = key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        for delivery in [Ok(Delivery::Terminal), Err("refused".into())] {
+            app.key(cut, &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "draft"));
+            app.update(Update::Copied(delivery));
+            assert_eq!(app.editor.text(), "draft words");
+            assert_eq!(app.editor.selected_text(), Some("draft"));
+            if !fullscreen {
+                assert!(!app.status.is_empty());
+            }
+        }
+        drop(rx);
+        app.key(cut, &tx);
+        assert!(!app.copying.in_progress());
+        assert_eq!(app.editor.selected_text(), Some("draft"));
+    }
+}
+
+#[test]
+fn cut_confirmation_does_not_delete_a_different_draft_or_a_new_selection() {
+    for change in 0..5 {
+        let (mut app, _) = chat("one two", 60, 0);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.select(0, 3);
+        app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "one"));
+        match change {
+            0 => app.editor.select(4, 7),
+            1 => app.editor.select(0, 3),
+            2 => app.session.as_mut().unwrap().id = quip_types::SessionId::new(),
+            3 => app.branch.as_mut().unwrap().id = quip_types::BranchId::new(),
+            _ => app.editor.insert("new").unwrap(),
+        }
+        let saved = (app.editor.text().to_owned(), app.editor.selection());
+        app.update(Update::Copied(Ok(Delivery::Clipboard)));
+        assert_eq!(app.editor.text(), saved.0);
+        assert_eq!(app.editor.selection(), saved.1);
+    }
+}
+
+#[test]
+fn cut_respects_unbound_ctrl_x_and_reassigned_cmd_x() {
+    use crate::keymap::{Action::*, Keymap};
+    let (mut app, _) = chat("one two", 60, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (AppMessageCopy, ""),
+        (TuiEditorCursorLineStart, "super+x"),
+    ]));
+    app.editor.select(4, 7);
+    app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.editor.selected_text(), Some("two"));
+    app.key(key(KeyCode::Char('x'), KeyModifiers::SUPER), &tx);
+    assert_eq!(app.editor.cursor(), 0);
+    assert_eq!(app.editor.text(), "one two");
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -396,4 +523,45 @@ fn an_editor_selection_draws_the_cursor_underlined_beside_it() {
     let cursor = &buffer[(beta.0 + 7, beta.1)];
     assert_eq!(cursor.symbol(), "m");
     assert!(cursor.modifier.contains(Modifier::UNDERLINED));
+}
+
+#[test]
+fn cut_cannot_edit_a_protected_field_or_copy_from_it() {
+    let (mut app, _) = chat("one two", 60, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.select(0, 3);
+    let cut = key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    app.key(cut, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "one"));
+    app.protected.feedback = Some(crate::terminal::input::Feedback::Blocked);
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(app.editor.text(), "one two");
+    app.key(cut, &tx);
+    app.key(key(KeyCode::Char('x'), KeyModifiers::SUPER), &tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn holding_ctrl_x_does_not_overwrite_the_cut_with_the_last_reply() {
+    let (mut app, _) = chat("one two", 60, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.select(0, 3);
+    let mut cut = key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    app.key(cut, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "one"));
+    // A second C0 byte can arrive on either side of the clipboard reply.
+    app.key(cut, &tx);
+    assert!(rx.try_recv().is_err());
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    assert_eq!(app.editor.text(), " two");
+    app.key(cut, &tx);
+    assert!(rx.try_recv().is_err());
+    cut.kind = crossterm::event::KeyEventKind::Repeat;
+    app.key(cut, &tx);
+    assert!(rx.try_recv().is_err());
+
+    // Moving the cursor ends the gesture. The normal copy shortcut works.
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(..))));
 }

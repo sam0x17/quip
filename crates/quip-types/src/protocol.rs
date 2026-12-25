@@ -665,6 +665,8 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    /// Non-replayable, connection-scoped local terminal review.
+    SecretReview(Box<crate::secret_use::Exchange>),
     /// Install invocation-local options before the first chat request.
     SetLaunchResources(Box<LaunchResources>),
     /// Export or import a persistent chat through private daemon staging.
@@ -1183,6 +1185,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    SecretReview(Box<crate::secret_use::Reply>),
     ChildModelDecisionRecorded,
     LaunchResourcesSet,
     PreviewUpdate,

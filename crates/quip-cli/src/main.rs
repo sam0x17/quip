@@ -41,6 +41,8 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+#[cfg(feature = "native-secrets")]
+mod private_cli;
 mod probe_cli;
 mod provider_cli;
 mod release_update;
@@ -321,6 +323,9 @@ enum Action {
     },
     /// Open a remote Quip chat over SSH, keeping this terminal and clipboard local.
     Connect(connect_cli::Options),
+    /// Review private input in an installed local chat by exact name or full ID.
+    #[cfg(feature = "native-secrets")]
+    Private { chat: String },
     /// Resolve the remote endpoint and chat before starting a local terminal client.
     #[command(name = "__connect", hide = true)]
     ConnectEndpoint,
@@ -1089,6 +1094,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Connect(options) => {
             connect_cli::run(&paths, options, arguments.tui_mode.map(Into::into), None).await?
         }
+        #[cfg(feature = "native-secrets")]
+        Action::Private { chat } => private_cli::run(paths, &chat).await?,
         Action::ConnectEndpoint => connect_cli::endpoint(&paths).await?,
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Start => daemon_cli::run(paths, DaemonAction::Start).await?,
@@ -1240,6 +1247,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     return Ok(());
                 }
+                #[cfg(feature = "native-secrets")]
+                Action::Private { .. } => unreachable!("private terminal handled above"),
                 Action::Connect(_)
                 | Action::ConnectEndpoint
                 | Action::Daemon { .. }
@@ -1396,6 +1405,15 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
             Ok(Some(ChatTarget::Resume(*session)))
         }
         Some(Action::Continue { .. }) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
+        #[cfg(feature = "native-secrets")]
+        Some(Action::Private { chat }) if chat.trim().is_empty()
+            || chat.contains(char::is_control)
+            || arguments.tui_mode == Some(TuiMode::Regular)
+            || arguments.updated_from.is_some()
+            || arguments.verbose
+            || arguments.mode.is_some() => {
+            Err("Use quip private with one saved chat name or full ID in a local fullscreen terminal.".into())
+        }
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
         Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
@@ -1508,7 +1526,7 @@ async fn run_chat(
         if prompt.text.trim().is_empty() {
             return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
         }
-        prompt.validate_limits()?;
+        prompt.validate_ordinary_input()?;
         chat_setup.initial_id = session_flags::reserve(
             &paths,
             flags.session_id.as_deref(),

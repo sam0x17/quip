@@ -26,6 +26,7 @@ enum Target {
     Chat(SessionId),
     WakeTimers,
     MemoryMigration,
+    DismissUpdateNotes,
 }
 
 struct Hit {
@@ -46,6 +47,20 @@ impl Panel {
 
     pub(super) fn clear_hits(&mut self) {
         self.hits.clear();
+    }
+
+    pub(super) fn update_notes_button(&mut self, row: usize, columns: std::ops::Range<usize>) {
+        self.hits.push(Hit {
+            row,
+            columns,
+            target: Target::DismissUpdateNotes,
+        });
+    }
+
+    pub(super) fn shows_update_notes(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| matches!(hit.target, Target::DismissUpdateNotes))
     }
 
     fn can_cancel(&self, child: &ActiveAgent) -> bool {
@@ -515,6 +530,7 @@ impl App {
             Some(Target::Chat(id)) => self.open_agent_chat(id, actions),
             Some(Target::WakeTimers) => self.open_wake_picker(),
             Some(Target::MemoryMigration) => self.open_migration(),
+            Some(Target::DismissUpdateNotes) => self.dismiss_update_notes(),
             // Let the viewer handle the press without shifting the dock
             // (and the image under the pointer) before mouse release.
             None if self.image_at(mouse.column, mouse.row).is_some() => return false,

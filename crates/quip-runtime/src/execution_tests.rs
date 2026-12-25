@@ -516,6 +516,7 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
         fixture
             .supervisor
             .handle(Control {
+                review_start: None,
                 action: ClientAction::StartTurn(Box::new(request)),
                 ephemeral: Some(chat.clone()),
                 reply,
@@ -587,6 +588,7 @@ async fn a_control_reaps_an_already_returned_actor_before_resuming() {
         fixture
             .supervisor
             .handle(Control {
+                review_start: None,
                 action: ClientAction::ResumeTurn(Box::new(request)),
                 ephemeral: None,
                 reply,
@@ -642,7 +644,7 @@ async fn a_new_run_id_waits_for_the_completed_actor_even_with_spare_slots() {
             .supervisor
             .start(
                 request.clone(),
-                TurnStart::Prompt(None),
+                TurnStart::Prompt(None, None),
                 None,
                 Default::default(),
             )
@@ -665,7 +667,12 @@ async fn a_new_run_id_waits_for_the_completed_actor_even_with_spare_slots() {
         fixture.supervisor.finished(completion).await.unwrap();
         let ServerResult::Command(receipt) = fixture
             .supervisor
-            .start(request, TurnStart::Prompt(None), None, Default::default())
+            .start(
+                request,
+                TurnStart::Prompt(None, None),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap()
         else {
@@ -1618,6 +1625,26 @@ async fn removing_the_settings_file_readies_the_work_once_the_defaults_apply() {
 
 /// A child the user spawned for `run`'s session, for coordination tests.
 pub(super) async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
+    child_with_workspace(
+        fixture,
+        run,
+        AgentPermissions {
+            files: AgentFileAccess::Read,
+            shell: false,
+            browser: false,
+            spawn: false,
+        },
+        AgentWorkspace::Research,
+    )
+    .await
+}
+
+pub(super) async fn child_with_workspace(
+    fixture: &Fixture,
+    run: &Run,
+    permissions: AgentPermissions,
+    workspace: AgentWorkspace,
+) -> AgentId {
     let parent = run.session_id;
     let blobs = fixture.supervisor.blobs.clone();
     let execution = fixture
@@ -1637,13 +1664,8 @@ pub(super) async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
                         name: "Reader".into(),
                         objective: "Read the fixture.".into(),
                         model: None,
-                        permissions: AgentPermissions {
-                            files: AgentFileAccess::Read,
-                            shell: false,
-                            browser: false,
-                            spawn: false,
-                        },
-                        workspace: AgentWorkspace::Research,
+                        permissions,
+                        workspace,
                     })),
                 },
                 quip_store::AgentActor::User,

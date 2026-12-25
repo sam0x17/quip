@@ -1,6 +1,8 @@
 //! Client-side preparation of user messages and their content-addressed uploads.
 
 mod files;
+#[doc(hidden)]
+pub mod markers;
 
 use crate::{Result, RuntimeError};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,6 +16,34 @@ pub struct UserPrompt {
     pub attachments: Vec<Attachment>,
     // Positional file contents and piped data preceding an explicit prompt.
     prefix_len: usize,
+    // Only the positional file reader can identify the embedded @file
+    // bytes. They are ordinary source data, even when a file documents
+    // private prompt syntax. Never infer this range from markup in text.
+    files: Option<Box<PositionalFiles>>,
+}
+
+// The prompt text is public and editable. Offsets alone do not prove that
+// the original, validated file headers and contents are still present.
+#[derive(Clone, PartialEq, Eq)]
+struct PositionalFiles {
+    range: std::ops::Range<usize>,
+    digest: [u8; 32],
+}
+
+impl PositionalFiles {
+    fn captured(text: &str) -> Box<Self> {
+        Box::new(Self {
+            range: 0..text.len(),
+            digest: Sha256::digest(text.as_bytes()).into(),
+        })
+    }
+
+    fn unchanged(&self, body: &str) -> bool {
+        body.get(self.range.clone()).is_some_and(|text| {
+            let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+            digest == self.digest
+        })
+    }
 }
 
 impl fmt::Debug for UserPrompt {
@@ -124,6 +154,7 @@ impl UserPrompt {
             text,
             attachments,
             prefix_len: 0,
+            files: None,
         }
     }
 
@@ -136,6 +167,10 @@ impl UserPrompt {
     pub fn prepend_stdin(&mut self, stdin: &str) {
         if !self.text.is_empty() {
             self.prefix_len += stdin.len();
+        }
+        if let Some(files) = &mut self.files {
+            files.range.start += stdin.len();
+            files.range.end += stdin.len();
         }
         self.text.insert_str(0, stdin);
     }
@@ -152,6 +187,8 @@ impl UserPrompt {
 
     /// Restore the CLI file and stdin boundary if the editor retained that prefix.
     pub fn restore_prefix(&mut self, prefix: &str) {
+        // Recovery restores a template boundary, never file provenance.
+        self.files = None;
         if self.text.starts_with(prefix) {
             self.prefix_len = prefix.len();
         }
@@ -161,6 +198,36 @@ impl UserPrompt {
         let input = self.text.get(self.prefix_len..)?.trim_start();
         (input.starts_with('/') && !Self::starts_with_attachment(input, &self.attachments))
             .then_some(input)
+    }
+
+    /// Check direct user input before invoking a template or uploading data.
+    /// Explicit @files and attachment payloads are data. Piped text is input,
+    /// including a marker spanning the join with a command-line argument.
+    pub fn validate_ordinary_input(&self) -> Result<()> {
+        self.validate_limits()?;
+        self.check_markers(&self.text)
+    }
+
+    /// Check an original launch before the terminal stages it. Ordinary
+    /// editor text and restored drafts must still be checked in full.
+    pub fn blocked_launch_input(&self) -> bool {
+        self.check_markers(&self.text).is_err()
+    }
+
+    fn check_markers(&self, body: &str) -> Result<()> {
+        let blocked = match &self.files {
+            Some(files) => {
+                !files.unchanged(body)
+                    || self.prefix_len < files.range.end
+                    || markers::marked(&body[..files.range.start])
+                    || markers::marked(&body[files.range.end..])
+            }
+            None => markers::marked(body),
+        };
+        if blocked {
+            return Err(RuntimeError::State(markers::BLOCKED.into()));
+        }
+        Ok(())
     }
 
     pub fn validate_limits(&self) -> Result<()> {
@@ -193,7 +260,11 @@ impl UserPrompt {
                 "expanded prompt and its inputs exceed 4 MiB".into(),
             ));
         }
-        Ok(format!("{prefix}{expanded}"))
+        // Check the final text so a marker assembled at the boundary with
+        // piped input is rejected before the first upload.
+        let body = format!("{prefix}{expanded}");
+        self.check_markers(&body)?;
+        Ok(body)
     }
 
     /// Freeze both forms separately so an edit recovers the invocation and
@@ -203,7 +274,12 @@ impl UserPrompt {
         kind: QueuedInputKind,
         expanded: Option<&str>,
     ) -> Result<(QueuedInput, Vec<PromptUpload>)> {
+        // A queued draft is editable. It cannot inherit authority from
+        // an earlier positional file capture.
         self.validate_limits()?;
+        if markers::marked(&self.text) || expanded.is_some_and(markers::marked) {
+            return Err(RuntimeError::State(markers::BLOCKED.into()));
+        }
         let mut uploads: Vec<_> = self
             .attachments
             .iter()
@@ -259,7 +335,7 @@ impl UserPrompt {
         &self,
         expanded: Option<&str>,
     ) -> Result<(Message, Vec<PromptUpload>)> {
-        self.validate_limits()?;
+        self.validate_ordinary_input()?;
         let body = match expanded {
             Some(expanded) => std::borrow::Cow::Owned(self.expand_body(expanded)?),
             None => std::borrow::Cow::Borrowed(self.text.as_str()),
@@ -330,6 +406,104 @@ mod tests {
         let mut wrong = uploads[0].reference.clone();
         wrong.sha256.replace_range(..2, "ZZ");
         assert!(uploads[0].check(&ServerResult::StoredBlob(wrong)).is_err());
+    }
+
+    #[test]
+    fn ordinary_prompts_refuse_markers_before_storing_or_queueing() {
+        for text in [
+            "/secret",
+            "/secret synthetic-value",
+            "note /secret\u{feff}synthetic-value",
+            "note secret`synthetic-value`",
+            "secret```first\nsecond```",
+            "secr\x1b[0met`synthetic-value`",
+        ] {
+            let prompt = UserPrompt::from(text);
+            for error in [
+                prompt.validate_ordinary_input().err(),
+                prompt.prepare().err(),
+                prompt.prepare_queued(QueuedInputKind::Steering, None).err(),
+            ] {
+                assert!(
+                    matches!(error, Some(RuntimeError::State(ref msg)) if msg == markers::BLOCKED)
+                );
+            }
+        }
+        for text in [
+            "a secret",
+            "/secrets item",
+            "/secret.txt",
+            "docs/secret/file",
+        ] {
+            assert!(UserPrompt::from(text).prepare().is_ok());
+        }
+    }
+
+    #[test]
+    fn piped_and_expanded_markers_are_checked_at_the_join() {
+        let mut prompt = UserPrompt::from("ret`demo`");
+        prompt.prepend_stdin("sec");
+        assert!(prompt.validate_ordinary_input().is_err());
+
+        let mut command = UserPrompt::from("/review");
+        command.prepend_stdin("secr");
+        assert!(command.validate_ordinary_input().is_ok());
+        assert!(command.prepare_with_text(Some("et`demo`")).is_err());
+        assert!(command.expand_body("et`demo`").is_err());
+        assert!(
+            command
+                .prepare_queued(QueuedInputKind::FollowUp, Some("secret`demo`"))
+                .is_err()
+        );
+        assert!(command.prepare_with_text(Some("et recipe")).is_ok());
+    }
+
+    #[test]
+    fn file_contents_are_data_and_never_an_escape_for_user_input() {
+        let root = tempdir().unwrap();
+        let path = PathBuf::from("source.rs");
+        fs::write(
+            root.path().join(&path),
+            "// Example: /secret fake\n// secret`demo`",
+        )
+        .unwrap();
+        let mut source = UserPrompt::with_files(&[path], root.path()).unwrap();
+        assert!(source.prepare().is_ok());
+        assert!(
+            source
+                .prepare_queued(QueuedInputKind::FollowUp, None)
+                .is_err()
+        );
+        let mut edited = source.clone();
+        edited.text = edited.text.replace("demo", "edit");
+        assert!(edited.validate_ordinary_input().is_err());
+        let mut recovered = source.clone();
+        recovered.restore_prefix(source.input_prefix());
+        assert!(recovered.validate_ordinary_input().is_err());
+        let mut explicit = source.clone();
+        explicit.append_invocation("/secret fake");
+        assert!(explicit.validate_ordinary_input().is_err());
+        let mut piped = source.clone();
+        piped.prepend_stdin("/secret fake");
+        assert!(piped.validate_ordinary_input().is_err());
+        source.append_invocation("/review");
+        source.prepend_stdin("Read the files\n");
+        assert!(source.prepare_with_text(Some("Inspect source")).is_ok());
+        assert!(source.prepare_with_text(Some("secret`demo`")).is_err());
+        assert!(
+            UserPrompt::from("<file name='sample'>secret`demo`</file>")
+                .prepare()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn positional_filenames_are_checked_before_lookup_and_diagnostics() {
+        let root = tempdir().unwrap();
+        for name in ["secret fixture", "example-secret`demo`.rs", "secret"] {
+            let error = UserPrompt::with_files(&[PathBuf::from(name)], root.path()).unwrap_err();
+            assert!(matches!(error, RuntimeError::State(ref msg) if msg == markers::BLOCKED));
+        }
     }
 
     #[test]

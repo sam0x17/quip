@@ -6,6 +6,7 @@ use std::ffi::OsString;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inspection {
     Ordinary,
+    Running,
     Recovery,
 }
 
@@ -219,6 +220,19 @@ impl ServiceManager {
         }
     }
 
+    /// A pending systemd job can leave the old process and registration
+    /// visible until the manager begins changing them.
+    pub(super) async fn inspect_running(
+        &self,
+        layout: &Layout,
+        owner: &Manifest,
+    ) -> ServiceResult<ManagerView> {
+        match self.spec.platform {
+            ServicePlatform::Systemd => self.systemd_inspection(layout, Inspection::Running).await,
+            ServicePlatform::Launchd => self.inspect_manager(layout, Some(owner)).await,
+        }
+    }
+
     pub(super) async fn check_offline_unit(
         &self,
         layout: &Layout,
@@ -287,7 +301,7 @@ impl ServiceManager {
             unit(layout).into(),
             "--no-pager".into(),
         ];
-        if inspection == Inspection::Recovery {
+        if inspection != Inspection::Ordinary {
             args.push("--all".into());
             args.push(format!("{properties},SubState,Job,Restart").into());
         } else {
@@ -649,7 +663,7 @@ fn systemd_view(
         let field = values
             .next()
             .ok_or_else(|| ServiceError::Degraded(format!("systemd omitted {name}")))?;
-        if inspection == Inspection::Recovery && values.next().is_some() {
+        if inspection != Inspection::Ordinary && values.next().is_some() {
             return Err(ServiceError::Ownership(format!("systemd repeated {name}")));
         }
         Ok(field)
@@ -673,13 +687,16 @@ fn systemd_view(
     let pid = manager_pid(value("MainPID")?, "systemd")?;
     let control_pid = manager_pid(value("ControlPID")?, "systemd")?;
     let file = value("FragmentPath")?;
-    let restart_paused = if inspection == Inspection::Recovery {
+    let restart_paused = if inspection != Inspection::Ordinary {
         // With --all, systemctl prints an empty Job= when no job is scheduled.
         // The property must still be present exactly once.
         if !value("Job")?.is_empty()
             || !matches!(
-                (active, value("SubState")?),
-                ("activating", "auto-restart") | ("inactive", "dead") | ("failed", "failed")
+                (inspection, active, value("SubState")?),
+                (Inspection::Running, "active", "running")
+                    | (Inspection::Recovery, "activating", "auto-restart")
+                    | (Inspection::Recovery, "inactive", "dead")
+                    | (Inspection::Recovery, "failed", "failed")
             )
         {
             return Err(ServiceError::ManagerTransition(
@@ -1072,6 +1089,29 @@ mod tests {
             systemd_view(&transitioning, &layout, Inspection::Ordinary),
             Err(ServiceError::ManagerTransition(_))
         ));
+    }
+
+    #[test]
+    fn running_inspection_requires_an_unambiguous_settled_service() {
+        let layout = layout(ServicePlatform::Systemd);
+        let output = format!(
+            "LoadState=loaded\nActiveState=active\nSubState=running\nJob=\nRestart=on-failure\nFragmentPath={}\nDropInPaths=\nUnitFileState=enabled\nNeedDaemonReload=no\nMainPID=123\nControlPID=0\n",
+            layout.identity.registration.display()
+        );
+        let running = systemd_view(&output, &layout, Inspection::Running).unwrap();
+        assert_eq!(running.state, ManagerState::Running);
+        assert_eq!(running.pid, Some(123));
+        assert!(systemd_view(&output, &layout, Inspection::Recovery).is_err());
+        for altered in [
+            output.replace("MainPID=123", "MainPID=123\nMainPID=234"),
+            output.replace("Job=", "Job=8"),
+            output.replace("Job=", ""),
+            output.replace("SubState=running", "SubState=exited"),
+            output.replace("Restart=on-failure", "Restart=always"),
+            output.replace("ControlPID=0", "ControlPID=34"),
+        ] {
+            assert!(systemd_view(&altered, &layout, Inspection::Running).is_err());
+        }
     }
 
     #[test]

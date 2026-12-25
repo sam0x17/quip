@@ -272,8 +272,15 @@ impl Supervisor {
                             }
                             None => None,
                         };
+                        let origin = if claim.trigger == AgentTurnTrigger::Initial
+                            && claim.agent.is_some()
+                        {
+                            RunOrigin::Assignment
+                        } else {
+                            RunOrigin::Unattended
+                        };
                         prepared.child = claim.agent;
-                        self.spawn_run(&claim.run, prepared, None, prompt, true, answer);
+                        self.spawn_run(&claim.run, prepared, None, prompt, origin, answer);
                     }
                     Ok(AgentClaim::Deferred(until)) => {
                         self.agent_wake_at =

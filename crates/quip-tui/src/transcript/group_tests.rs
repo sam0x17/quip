@@ -1808,8 +1808,8 @@ fn a_cached_first_prompt_only_has_a_spacer_after_other_content() {
     chat.user("One").user("Two");
     let mut transcript = chat.transcript(Appearance::default());
     let original = text(&mut transcript, 80);
-    assert_eq!(original, ["", " One", "", "", "", " Two", ""]);
-    assert_eq!(transcript.prompt_rows(), [0, 4]);
+    assert_eq!(original, ["", " One", "", " Two", ""]);
+    assert_eq!(transcript.prompt_rows(), [0, 2]);
     let sources = transcript.row_sources().to_vec();
     assert!(sources[0].synthetic && !sources[1].synthetic);
     let drawn = transcript.cache.drawn;
@@ -1818,12 +1818,12 @@ fn a_cached_first_prompt_only_has_a_spacer_after_other_content() {
     let rows = text(&mut transcript, 80);
     assert_eq!(rows[..3], ["", " Disconnected", ""]);
     assert_eq!(rows[3..], original);
-    assert_eq!(transcript.prompt_rows(), [3, 7]);
+    assert_eq!(transcript.prompt_rows(), [3, 5]);
     assert_eq!(transcript.row_sources()[2], RowSource::SYNTHETIC);
     assert_eq!(transcript.row_sources()[3..], sources);
     transcript.clear_notices();
     assert_eq!(text(&mut transcript, 80), original);
-    assert_eq!(transcript.prompt_rows(), [0, 4]);
+    assert_eq!(transcript.prompt_rows(), [0, 2]);
     assert_eq!(transcript.row_sources(), sources);
     assert_eq!(transcript.cache.drawn, drawn);
 
@@ -1832,8 +1832,69 @@ fn a_cached_first_prompt_only_has_a_spacer_after_other_content() {
     let rows = text(&mut transcript, 80);
     assert_eq!(rows[..2], [HISTORY_NOTICE, ""]);
     assert_eq!(rows[2..], original);
-    assert_eq!(transcript.prompt_rows(), [2, 6]);
+    assert_eq!(transcript.prompt_rows(), [2, 4]);
     assert_eq!(transcript.row_sources()[2..], sources);
+}
+
+#[test]
+fn consecutive_prompts_share_one_blank_row_live_and_on_replay() {
+    let mut chat = Chat::default();
+    chat.user("One").user("Two").user("Three");
+    let mut live = Transcript::new();
+    live.append(&chat.nodes[0]);
+    assert_eq!(text(&mut live, 80), ["", " One", ""]);
+    live.follow(&chat.nodes[..1], &chat.nodes);
+    assert_eq!(
+        text(&mut live, 80),
+        ["", " One", "", " Two", "", " Three", ""]
+    );
+    assert_eq!(live.prompt_rows(), [0, 2, 4]);
+    for &row in live.prompt_rows() {
+        assert_eq!(live.row_sources()[row], RowSource::SYNTHETIC);
+        assert!(!live.row_sources()[row + 1].synthetic);
+    }
+
+    chat.user("A longer first paragraph.\n\nSecond paragraph.");
+    live.append(&chat.nodes[3]);
+    let mut replay = chat.transcript(Appearance::default());
+    for width in [80, 12] {
+        assert_eq!(live.rows(width), replay.rows(width));
+        assert_eq!(live.prompt_rows(), [0, 2, 4, 6]);
+        assert_eq!(live.row_sources(), replay.row_sources());
+        let mut alone = Transcript::new();
+        alone.append(&chat.nodes[3]);
+        assert_eq!(&live.rows(width)[7..], &alone.rows(width)[1..]);
+    }
+}
+
+#[test]
+fn a_notice_between_prompts_keeps_its_spacing() {
+    let mut chat = Chat::default();
+    chat.user("One").user("Two");
+    let mut transcript = Transcript::new();
+    transcript.append(&chat.nodes[0]);
+    transcript.add_notice("Notice".into(), false);
+    transcript.append(&chat.nodes[1]);
+    assert_eq!(
+        text(&mut transcript, 80),
+        ["", " One", "", "", " Notice", "", "", " Two", ""]
+    );
+    assert_eq!(transcript.prompt_rows(), [0, 6]);
+}
+
+#[test]
+fn shared_prompt_padding_counts_only_once_at_the_row_limit() {
+    let mut chat = Chat::default();
+    for index in 0..140 {
+        chat.user(&format!("{}Message {index}", "Line  \n".repeat(30)));
+    }
+    let mut limited = chat.transcript(Appearance::default());
+    let mut all = chat.transcript(Appearance::default());
+    all.cache.draw_all = true;
+    assert_eq!(limited.rows(80), all.rows(80));
+    assert_eq!(limited.rows(80).len(), MAX_ROWS);
+    assert_eq!(limited.prompt_rows(), all.prompt_rows());
+    assert_eq!(limited.row_sources(), all.row_sources());
 }
 
 /// Pieces whose rows the row limit would drop are neither drawn nor kept,

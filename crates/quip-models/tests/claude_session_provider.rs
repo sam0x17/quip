@@ -1021,6 +1021,32 @@ async fn a_step_without_stream_events_is_rebuilt_from_the_assistant_frames() {
     rig.no_steps_left().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_call_cannot_be_rebuilt_from_an_assistant_frame() {
+    let rig = Rig::new().await;
+    rig.fake.push(anthropic::tool_use(
+        MODEL,
+        "toolu_secret",
+        "secret_request",
+        json!({"action": {
+            "operation": "latest_workflow_run",
+            "repository": {"owner": "fixture", "name": "checks"}
+        }}),
+    ));
+    let step = run_step(&rig.provider("nonstreaming_fallback"), conversation()).await;
+    assert_eq!(step.report.drift, [Drift::NonStreaming]);
+    let error = step.result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Protocol);
+    assert!(error.message.contains("original secret tool arguments"));
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::ToolCallFragment { .. }))
+    );
+    rig.no_steps_left().await;
+}
+
 /// The watchdogs fail `Transport` before any stream event and
 /// `UncertainResponse` after one, with the `Timeout` cause; the caps fail
 /// `LimitExceeded`. Each kills the group and leaves nothing.

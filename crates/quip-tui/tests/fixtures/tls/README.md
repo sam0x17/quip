@@ -1,0 +1,1 @@
+These are synthetic, untrusted test fixtures for an in-memory TLS server. The CA signing key was discarded. The leaf has the exact DNS name that the fixed-origin client checks. Only the positive offline test trusts this CA. The test server uses a public fixture key and never opens a listener. Keep the test roots out of the ordinary service connection.

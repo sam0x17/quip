@@ -16,6 +16,7 @@ mod model_provider;
 mod prompt_time;
 mod provider;
 mod request;
+mod secret_use;
 mod sse;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]

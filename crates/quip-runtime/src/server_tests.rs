@@ -58,6 +58,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
+        review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
         resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
@@ -135,6 +136,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
     let guard = StateGuard::acquire(&paths).unwrap();
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let services = ConnectionServices {
+        review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
         resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
@@ -190,6 +192,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let (control, mut controls) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
+        review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
         resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
@@ -353,6 +356,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
     let admission = Admission::new();
     admission.set_open(false);
     let services = ConnectionServices {
+        review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
         resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
@@ -461,6 +465,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
     let admission = Admission::new();
     admission.set_open(false);
     let services = ConnectionServices {
+        review_peer: None,
         inspector: std::sync::Arc::new(crate::prompt_inspection::Inspector::new(None, None)),
         resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),

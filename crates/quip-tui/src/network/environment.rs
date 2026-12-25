@@ -395,6 +395,10 @@ impl Worker {
             .as_ref()
             .is_some_and(|attached| attached.id == session.id)
         {
+            #[cfg(test)]
+            {
+                self.review_lifetime = None;
+            }
             self.attached = Some(session.clone());
             self.emit(Update::Session(session)).await;
         }

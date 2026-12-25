@@ -63,6 +63,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_secret/mod.rs"]
+mod secret_execution;
+
 #[path = "../../quip-models/tests/support/fake_providers.rs"]
 #[allow(dead_code)]
 mod fake_providers;
@@ -108,6 +111,8 @@ mod blob_section_execution;
 
 struct MemoryJournal {
     store: Mutex<Store>,
+    replay_next_assistant: AtomicBool,
+    replay_next_prepare: AtomicBool,
     replay_next_start: AtomicBool,
     conflict_next_compaction: AtomicBool,
     pause_before_prepare: AtomicBool,
@@ -177,8 +182,19 @@ impl Journal for MemoryJournal {
             }
         );
         let execute = move || {
-            let replay = matches!(request.command, Command::StartTool { .. })
-                && self.replay_next_start.swap(false, Ordering::SeqCst);
+            let replay = match &request.command {
+                Command::AppendNode {
+                    payload: NodePayload::Message(m),
+                    ..
+                } if m.role == Role::Assistant => {
+                    self.replay_next_assistant.swap(false, Ordering::SeqCst)
+                }
+                Command::PrepareTool { .. } => {
+                    self.replay_next_prepare.swap(false, Ordering::SeqCst)
+                }
+                Command::StartTool { .. } => self.replay_next_start.swap(false, Ordering::SeqCst),
+                _ => false,
+            };
             let mut store = self.store.lock().unwrap();
             if let Command::PrepareTool { lease, .. } = &request.command
                 && let Some(expected) = self
@@ -279,8 +295,7 @@ impl Journal for MemoryJournal {
                 cancellation.cancel();
             }
             if replay {
-                // Simulate an already committed start whose original receipt
-                // did not reach this executor. It grants no new launch authority.
+                // The original receipt did not reach this executor.
                 store.execute_with_disposition(&request, 1_000)
             } else {
                 Ok(applied)
@@ -649,6 +664,8 @@ impl Fixture {
         };
         let journal = Arc::new(MemoryJournal {
             store: Mutex::new(store),
+            replay_next_assistant: AtomicBool::new(false),
+            replay_next_prepare: AtomicBool::new(false),
             replay_next_start: AtomicBool::new(false),
             conflict_next_compaction: AtomicBool::new(false),
             pause_before_prepare: AtomicBool::new(false),

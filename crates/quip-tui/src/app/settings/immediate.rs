@@ -90,7 +90,7 @@ impl Interface {
                     .into()
             } else {
                 format!(
-                    "Automatically copy selected text in fullscreen mode; disable to copy selections with {copy}"
+                    "Automatically copy selected text in fullscreen mode. When off, copy transcript selections with {copy}"
                 )
             },
         }

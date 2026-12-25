@@ -268,6 +268,19 @@ impl Store {
         )?)
     }
 
+    /// Includes descendants and jobs awaiting recovery, without reading
+    /// commands or limiting the query to the first page of running jobs.
+    pub fn has_running_jobs_for_root(&self, root: SessionId) -> Result<bool> {
+        if !available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE root_id = ?1 AND state = 'running')",
+            [root.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Up to 256 running jobs, oldest first, in one session or across sessions.
     pub fn running_jobs(&self, session_id: Option<SessionId>) -> Result<Vec<JobRecord>> {
         running_jobs(&self.connection, session_id)

@@ -82,6 +82,8 @@ impl App {
                 && from_queue.and_then(QueuedText::id).is_none())
             .then_some(kind);
             return Ok(Action::Submit {
+                #[cfg(test)]
+                review: None,
                 check_goal,
                 session,
                 branch,
@@ -113,6 +115,8 @@ impl App {
                 // Let the daemon check the lease and close interrupted calls
                 // in the same transaction as the new message.
                 Ok(Action::Submit {
+                    #[cfg(test)]
+                    review: None,
                     session,
                     branch,
                     text,

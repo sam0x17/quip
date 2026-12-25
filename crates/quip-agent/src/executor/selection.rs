@@ -83,6 +83,7 @@ impl Executor {
             .await
             .is_ok_and(|latest| latest == *filter)
             && self.current_permissions() == Ok(permissions)
+            && !self.secret_catalog_changed(&loaded.projection, permissions, filter)
             && self
                 .switched_off_patch(&loaded.projection, permissions)
                 .is_none()

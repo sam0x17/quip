@@ -914,6 +914,7 @@ impl ClaudeSessionStream {
                     ));
                 }
                 Some("tool_use") => {
+                    crate::secret_use::require_original(&text("name"))?;
                     events.push(start(json!({"type": "tool_use", "id": text("id"),
                         "name": text("name"), "input": {}})));
                     events.push(delta(json!({"type": "input_json_delta",
@@ -957,7 +958,12 @@ impl ClaudeSessionStream {
             .tool_calls
             .iter()
             .map(|call| {
-                let input = if call.arguments.trim().is_empty() {
+                let input = if crate::secret_use::protected(&call.name) {
+                    response
+                        .tool_calls
+                        .get(call.index as usize)
+                        .map_or(Value::Null, |tool| tool.arguments.clone())
+                } else if call.arguments.trim().is_empty() {
                     json!({})
                 } else {
                     serde_json::from_str(&call.arguments).unwrap_or(Value::Null)

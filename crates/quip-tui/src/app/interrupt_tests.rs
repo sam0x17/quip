@@ -840,6 +840,103 @@ fn restored_bang_survives_idle_escape() {
 }
 
 #[test]
+fn protected_queue_filters_before_staging_and_never_promotes_the_only_safe_template() {
+    for automatic in [false, true] {
+        let mut app = attached();
+        let session = app.session.as_ref().unwrap().id;
+        let branch_id = app.branch.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        let keep = Attachment::text("[note]".into(), "public".into()).item;
+        let skip = Attachment::text("[other]".into(), "private".into()).item;
+        let mut rejected = queued(QueuedInputKind::Steering, "/secret fixture [other]");
+        rejected.attachments.push(skip);
+        let mut accepted = queued(QueuedInputKind::FollowUp, "/review [note]");
+        accepted.expanded = Some("review body".into());
+        accepted.attachments.push(keep.clone());
+        let later = NodeId::new();
+        let previews = [rejected.id, accepted.id, later]
+            .into_iter()
+            .map(|id| QueuedInputPreview {
+                id: Some(id),
+                goal_id: None,
+                kind: QueuedInputKind::FollowUp,
+                preview: String::new(),
+            })
+            .collect();
+        app.input_queue = Some((branch_id, previews));
+        app.pending = true;
+        app.restoring_inputs = true;
+        let items = vec![rejected, accepted];
+        if automatic {
+            restored(&mut app, items, &tx);
+        } else {
+            app.update(Update::RestoredInputs(items));
+        }
+        assert!(!app.pending && !app.restoring_inputs);
+        let left = &app.input_queue.as_ref().unwrap().1;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, Some(later));
+        assert_eq!(app.editor.text(), "/review [note]");
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(session, "[note] [other]") == [Attachment::stored(keep)]);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.protected.reserved() && rx.try_recv().is_err());
+        app.key(key(KeyCode::Char('g'), KeyModifiers::CONTROL), &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. })
+                if text == "/review [note]"
+        ));
+    }
+}
+
+#[test]
+fn protected_queue_rejects_marked_expansion_or_label_without_disturbing_history() {
+    let mut app = attached();
+    app.editor.record_history("old");
+    app.editor
+        .set_draft("unfinished", Some(QueuedText::Literal))
+        .unwrap();
+    app.editor.history_previous();
+    let mut expansion = queued(QueuedInputKind::FollowUp, "/review");
+    expansion.expanded = Some("before /secret fixture".into());
+    let mut label = queued(QueuedInputKind::Steering, "body");
+    label
+        .attachments
+        .push(Attachment::text("/secret fixture".into(), "body".into()).item);
+    app.update(Update::RestoredInputs(vec![expansion, label]));
+    assert!(app.attachments.is_empty());
+    assert!(app.protected.reserved());
+    assert!(!app.status.contains("history"));
+    assert_eq!(app.editor.text(), "old");
+    app.editor.history_next();
+    assert_eq!(app.editor.text(), "unfinished");
+    assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+    app.editor.history_previous();
+    app.editor.history_previous();
+    assert_eq!(app.editor.text(), "old");
+}
+
+#[test]
+fn protected_queue_preserves_safe_order_and_hidden_unsent_edits() {
+    let mut app = attached();
+    app.editor.record_history("old");
+    app.editor.set_text("unsent").unwrap();
+    app.editor.history_previous();
+    app.update(Update::RestoredInputs(vec![
+        queued(QueuedInputKind::Steering, "/quit"),
+        queued(QueuedInputKind::Steering, "/secret"),
+        queued(QueuedInputKind::FollowUp, "later"),
+    ]));
+    assert_eq!(app.editor.text(), "/quit\n\nlater\n\nunsent");
+    assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+    assert!(app.protected.reserved());
+    app.editor.history_previous();
+    assert_eq!(app.editor.text(), "old");
+}
+
+#[test]
 fn search_then_completion_take_escape_before_immediate_steering() {
     let (mut app, _, _) = streaming();
     app.fullscreen = true;

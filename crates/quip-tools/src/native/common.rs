@@ -1,4 +1,4 @@
-use super::{ArtifactSink, Cancellation, ToolContext, ToolLimits};
+use super::{ArtifactSink, Cancellation, CaptureEdges, ToolContext, ToolLimits};
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ContentBlock, ToolDisplay};
 use serde_json::Value;
@@ -125,7 +125,7 @@ pub(crate) struct OutputCapture {
 impl OutputCapture {
     pub(crate) fn new(context: &ToolContext, mode: DisplayMode) -> Result<Self, ToolError> {
         Ok(Self {
-            raw: if context.artifacts.is_ephemeral() {
+            raw: if context.artifacts.keep_capture_in_memory() {
                 CaptureBuffer::Memory(Cursor::new(Vec::new()))
             } else {
                 CaptureBuffer::File(BufWriter::new(tempfile::tempfile()?))
@@ -240,12 +240,16 @@ impl OutputCapture {
 
     /// Store every captured byte as one artifact.
     pub(crate) fn store_all(&mut self) -> Result<BlobRef, ToolError> {
+        self.store_capture(CaptureEdges {
+            cut_end: self.limited,
+            ..CaptureEdges::default()
+        })
+    }
+
+    fn store_capture(&mut self, edges: CaptureEdges) -> Result<BlobRef, ToolError> {
         let reader = self.raw.reader()?;
-        self.artifacts.store(
-            "application/octet-stream",
-            reader,
-            self.limits.max_artifact_bytes,
-        )
+        self.artifacts
+            .store_capture(reader, self.limits.max_artifact_bytes, edges)
     }
 
     pub(crate) fn finish(
@@ -327,7 +331,8 @@ impl OutputCapture {
             || self.limited;
         let mut storage_failed = false;
         let full_output = if truncated || invalid_utf8 {
-            match self.store_all() {
+            let edges = CaptureEdges::captured(&structured_content, self.limited);
+            match self.store_capture(edges) {
                 Ok(reference) => Some(reference),
                 Err(_) if retain_on_failure => {
                     storage_failed = true;

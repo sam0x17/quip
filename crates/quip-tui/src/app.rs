@@ -29,6 +29,7 @@ mod golden;
 mod images;
 mod input;
 mod interrupt;
+mod keyboard;
 #[cfg(test)]
 mod links_tests;
 pub(crate) mod listing;
@@ -42,7 +43,15 @@ mod permissions;
 mod picker;
 mod preferences;
 mod probe;
-mod queued_draft;
+#[cfg(any(test, feature = "native-secrets"))]
+mod protected;
+#[cfg(test)]
+pub(crate) use protected::{ConsentSurface, fixture_entry};
+#[path = "app/protected/destination.rs"]
+mod destination;
+#[path = "app/protected/public.rs"]
+mod public_input;
+pub(crate) mod queued_draft;
 pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
@@ -64,9 +73,9 @@ mod totals;
 mod transfer;
 mod tree;
 mod trust;
+mod update_notes;
 pub(crate) mod upgrade;
 
-use crate::terminal::events::Events;
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES, QueuedText},
@@ -137,6 +146,9 @@ pub(crate) async fn run(
             launch,
             requested_mode,
             &mut options,
+            keyboard::Mode::Standard,
+            #[cfg(any(test, feature = "native-secrets"))]
+            None,
         ))
         .await;
         if let Err(TuiError::Reopen(change)) = &mut outcome {
@@ -181,12 +193,149 @@ pub(crate) async fn startup_profile(
     }
 }
 
+/// Open a saved local root chat with the exclusive foreground reader.
+/// The installed daemon must verify the client on both connections. A
+/// fresh F10 after the verified offer enables review, then each turn
+/// requires its own confirmation on the same terminal.
+#[cfg(feature = "native-secrets")]
+pub async fn run_native_secrets(
+    paths: RuntimePaths,
+    root: SessionId,
+    branch: BranchId,
+    mut options: crate::ClientOptions,
+) -> Result<(), TuiError> {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || paths.is_remote()
+        || *paths.launch != LaunchResources::default()
+        || root.0.is_nil()
+        || branch.0.is_nil()
+        || !options.registered_client
+        || options.source.is_none()
+        || options.drafts.is_some()
+        || options.login.is_some()
+        || options.connect_command.is_some()
+        || options.gpus.is_some()
+        || options.remote_refresh.is_some()
+        || options.update_status.is_some()
+        || [
+            quip_runtime::TOOL_PROCESS_VARIABLE,
+            "SSH_CLIENT",
+            "SSH_CONNECTION",
+            "SSH_TTY",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return Err(TuiError::Message(
+            "Secret review requires an installed local client and a saved root chat.".into(),
+        ));
+    }
+    crate::terminal::foreground::require_local_display().await?;
+    // Never reopen this reader via an update or carry a draft across it.
+    options.updated_client = None;
+    let launch = LaunchMode::Resume {
+        session: Some(root),
+        initial_prompt: None,
+    };
+    let next = Box::pin(run_client(
+        paths,
+        launch.into(),
+        Some(TerminalMode::Fullscreen),
+        &mut options,
+        keyboard::Mode::Protected,
+        Some(protected::LaunchReview {
+            root,
+            branch,
+            target: protected::Endpoint::Commands,
+        }),
+    ))
+    .await?;
+    if next.is_some() {
+        return Err(TuiError::Message(
+            "Secret review ended after the chat changed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn run_protected(paths: RuntimePaths, root: SessionId) -> Result<(), TuiError> {
+    run_fixture(paths, root, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_review(
+    paths: RuntimePaths,
+    root: SessionId,
+    branch: BranchId,
+    stream: tokio::io::DuplexStream,
+) -> Result<(), TuiError> {
+    run_fixture(
+        paths,
+        root,
+        Some(protected::LaunchReview {
+            root,
+            branch,
+            target: protected::Endpoint::Workflow(stream),
+        }),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_native(
+    paths: RuntimePaths,
+    root: SessionId,
+    branch: BranchId,
+) -> Result<(), TuiError> {
+    run_fixture(
+        paths,
+        root,
+        Some(protected::LaunchReview {
+            root,
+            branch,
+            target: protected::Endpoint::Commands,
+        }),
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn run_fixture(
+    paths: RuntimePaths,
+    root: SessionId,
+    review: Option<protected::LaunchReview>,
+) -> Result<(), TuiError> {
+    let launch = LaunchMode::Resume {
+        session: Some(root),
+        initial_prompt: None,
+    };
+    let result = Box::pin(run_client(
+        paths,
+        launch.into(),
+        Some(TerminalMode::Fullscreen),
+        &mut crate::ClientOptions::default(),
+        if review.is_some() {
+            keyboard::Mode::Protected
+        } else {
+            keyboard::Mode::CaptureFixture
+        },
+        review,
+    ))
+    .await?;
+    assert!(result.is_none());
+    Ok(())
+}
+
 async fn run_client(
     paths: RuntimePaths,
     launch: Launch,
     requested_mode: Option<TerminalMode>,
     options: &mut crate::ClientOptions,
+    keyboard: keyboard::Mode,
+    #[cfg(any(test, feature = "native-secrets"))] review: Option<protected::LaunchReview>,
 ) -> Result<Option<LaunchMode>, TuiError> {
+    use keyboard::Incoming;
     let settings_source = options.source.clone();
     let presentation = options.presentation.clone();
     let login = options.login.as_ref();
@@ -215,6 +364,10 @@ async fn run_client(
     // Read the settings before the terminal changes: `[ui].tui_mode` picks
     // the layout when the command line names none.
     let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
+    let update_notes = options
+        .update_notes
+        .clone()
+        .and_then(update_notes::Notes::load);
     let mut terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
     let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
@@ -232,6 +385,13 @@ async fn run_client(
         &launch.setup,
         options.registered_client && options.updated_client.is_some() && !paths.is_remote(),
     );
+    #[cfg(any(test, feature = "native-secrets"))]
+    let (pin, binding) = if review.is_some() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        (Some(send), Some(receive))
+    } else {
+        (None, None)
+    };
     let (opening, work) = network::prepare(
         paths.clone(),
         launch,
@@ -239,6 +399,8 @@ async fn run_client(
         options.connect_command.clone(),
         action_rx,
         updates,
+        #[cfg(any(test, feature = "native-secrets"))]
+        pin,
     );
     let worker = tokio::spawn(work);
     struct Worker(tokio::task::JoinHandle<()>);
@@ -252,6 +414,7 @@ async fn run_client(
     let mut app = App {
         ephemeral,
         opening_resume,
+        update_notes,
         service_notice: update_status.as_mut().and_then(|rx| {
             rx.borrow_and_update()
                 .clone()
@@ -324,14 +487,29 @@ async fn run_client(
     // `App::capabilities` asks it when they are first needed.
     app.detect_terminal(terminal_caps::Detector::current());
     app.measure_cells();
-    // Set up the reader before issuing any query. During an update the
-    // terminal is unchanged, so reuse its reports across process replacement.
-    let mut events = Events::new()?;
-    // The decoder initializes lazily. A poll leaves queued input intact.
-    crate::terminal::events::input_ready()?;
+    // Initialize the ordinary decoder before probing. The private
+    // reader owns stdin exclusively and never uses the standard decoder.
+    let mut events = keyboard.open(&mut app)?;
     let remote = app.paths.as_ref().is_some_and(RuntimePaths::is_remote);
-    let (mut probe, mut query_on_attach) = app.start_palette(options.drafts.as_ref(), remote);
+    let (mut probe, mut query_on_attach) = if events.standard() {
+        crate::terminal::events::input_ready()?;
+        app.start_palette(options.drafts.as_ref(), remote)
+    } else {
+        (Probe::restored(), false)
+    };
     app.apply_theme();
+    #[cfg(any(test, feature = "native-secrets"))]
+    if let (keyboard::Events::Protected(source, _), Some(start)) = (&mut events, review) {
+        match &start.target {
+            protected::Endpoint::Commands => app.protected.start_native(),
+            #[cfg(test)]
+            protected::Endpoint::Workflow(_) => {}
+        }
+        source.launch(start);
+        source.expect_binding(binding.expect("the review was requested"));
+    }
+    #[cfg(any(test, feature = "native-secrets"))]
+    let mut held_update = None;
     let mut schedule = schedule::Schedule::default();
     let mut title_at = None;
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
@@ -361,27 +539,29 @@ async fn run_client(
     'ui: loop {
         let previous_hover = app.hover_cell;
         let mut painted = false;
-        if let Some(check) = app.gent_check() {
-            let mut target = Box::pin(crate::terminal::gent::target()).await.ok();
-            if matches!(check, gent::Check::Open(_)) {
-                // Refuse before claiming Open if focus, attachment or
-                // queued input could have changed during the check.
-                drop(events);
-                if target.is_none()
-                    || paste_read.is_some()
-                    || upgrade.required()
-                    || probe.needs_tick()
-                    || !crate::terminal::gent::reader_idle()
-                    || !update_rx.is_empty()
-                {
-                    target = None;
+        if events.standard() {
+            if let Some(check) = app.gent_check() {
+                let mut target = Box::pin(crate::terminal::gent::target()).await.ok();
+                if matches!(check, gent::Check::Open(_)) {
+                    // Refuse before claiming Open if focus, attachment or
+                    // queued input could have changed during the check.
+                    drop(events);
+                    if target.is_none()
+                        || paste_read.is_some()
+                        || upgrade.required()
+                        || probe.needs_tick()
+                        || !crate::terminal::gent::reader_idle()
+                        || !update_rx.is_empty()
+                    {
+                        target = None;
+                    }
+                    events = keyboard.open(&mut app)?;
                 }
-                events = Events::new()?;
+                app.gent_checked(check, target, &actions);
+                dirty = true;
             }
-            app.gent_checked(check, target, &actions);
-            dirty = true;
+            preview_update.sync(&app, &actions);
         }
-        preview_update.sync(&app, &actions);
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.advance_logos(frame) {
             frames.receive(Cause::Logo, dirty);
@@ -394,12 +574,7 @@ async fn run_client(
         let upgrade_at = upgrade.retry_at();
         let gent_at = app.gent.deadline();
         let palette_ready = probe.can_handoff();
-        let tick_at = schedule.deadline(
-            dirty,
-            app.ticking() || !palette_ready,
-            Instant::now(),
-            || !app.gent.reader_paused() && schedule::input_ready(),
-        );
+        let tick_at = events.deadline(&mut app, &mut schedule, &mut dirty, palette_ready)?;
         tokio::select! {
             _ = sleep_until(title_at), if title_at.is_some() => {
                 let (title, next) = app.title_frame();
@@ -412,6 +587,12 @@ async fn run_client(
                 dirty |= app.poll_pointer(Instant::now());
             }
             _ = interrupts.recv() => {
+                #[cfg(any(test, feature = "native-secrets"))]
+                if let keyboard::Events::Protected(source, _) = &mut events
+                    && source.interrupt(&mut app)? {
+                    dirty = true;
+                    continue;
+                }
                 if !app.gent.intercept_signal() && app.interrupt_signal(&actions) {
                     break;
                 }
@@ -518,6 +699,14 @@ async fn run_client(
             }
             _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
                 frames.receive(Cause::Settings, dirty);
+                #[cfg(any(test, feature = "native-secrets"))]
+                if let keyboard::Events::Protected(source, _) = &mut events
+                    && source.commands_enabled() && app.has_running_secret_tool()
+                {
+                    // A child's call may be absent from the parent's history.
+                    // Keep the existing one-second check behind the same boundary.
+                    dirty |= source.schedule_review(&mut app, &actions, true);
+                }
                 dirty |= app.watch_permissions();
                 // Count down on the existing idle tick. A stale sample can
                 // also change its label once without an incoming message.
@@ -529,7 +718,7 @@ async fn run_client(
                 let idle = if app.gent.needs_probe() {
                     drop(events);
                     let clean = crate::terminal::gent::reader_idle();
-                    events = Events::new()?;
+                    events = keyboard.open(&mut app)?;
                     clean
                 } else {
                     // Leave arriving bytes in the kernel during detach or
@@ -544,8 +733,44 @@ async fn run_client(
             }
             // F10 and the final Esc both leave the reader idle for a
             // synchronous check. No asynchronous read may race either one.
-            event = events.next(), if !app.gent.reader_paused() => match event {
-                Some(Ok(Event::Key(key))) if !app.gent.busy() && login.is_some() && app.connection.is_some()
+            event = events.next(), if !app.gent.reader_paused() => match event? {
+                #[cfg(any(test, feature = "native-secrets"))]
+                Some(Incoming::Review(change)) => {
+                    if let keyboard::Events::Protected(source, resize) = &mut events {
+                        let watch = protected::Watch {
+                            interrupts: &mut interrupts, suspends: &mut suspends, resize,
+                            updates: &mut update_rx, held: &mut held_update,
+                            settings: &mut settings_watch,
+                        };
+                        Box::pin(source.transition(*change,&mut app,&mut terminal,watch)).await;
+                        dirty = true;
+                    }
+                }
+                #[cfg(any(test, feature = "native-secrets"))]
+                Some(Incoming::Readable) => {
+                    upgrade.input();
+                    let (exit, changed) = events.dispatch(&mut app, &actions, &mut schedule).await?;
+                    dirty |= changed;
+                    if exit { break; }
+                    if let keyboard::Events::Protected(source, resize) = &mut events
+                        && source.command_requested()
+                    {
+                        let watch = protected::Watch {
+                            interrupts: &mut interrupts, suspends: &mut suspends, resize,
+                            updates: &mut update_rx, held: &mut held_update,
+                            settings: &mut settings_watch,
+                        };
+                        Box::pin(source.confirm_command(&mut app, &mut terminal, &actions, watch)).await;
+                        dirty = true;
+                    }
+                }
+                #[cfg(any(test, feature = "native-secrets"))]
+                Some(Incoming::Event(Event::Resize(0, 0))) if !events.standard() => {
+                    if let keyboard::Events::Protected(source, _) = &mut events {
+                        dirty |= source.interrupt(&mut app)?;
+                    }
+                }
+                Some(Incoming::Event(Event::Key(key))) if !app.gent.busy() && login.is_some() && app.connection.is_some()
                     && app.keymap.first_match(&[KeyAction::AppSuspend, KeyAction::AppSshLogin], &key) == Some(KeyAction::AppSshLogin)
                     && key.kind == KeyEventKind::Press => {
                     app.before_terminal_stop();
@@ -566,14 +791,14 @@ async fn run_client(
                         }
                     }
                     terminal = TerminalGuard::enter(layout)?;
-                    events = Events::new()?;
+                    events = keyboard.open(&mut app)?;
                     frames.resumed();
                     dirty = true;
                 }
-                Some(Ok(event)) => {
+                Some(Incoming::Event(event)) => {
                     let mut exit = false;
                     probe.filter(event, |event| {
-                    preview_update.delivered(&event, &app, &actions, &mut upgrade);
+                        preview_update.delivered(&event, &app, &actions, &mut upgrade);
                         frames.receive(Cause::of(&event), dirty);
                         schedule.receive(&event);
                         let (quit, redraw) = app.event(event, &actions);
@@ -587,7 +812,6 @@ async fn run_client(
                     terminal.set_title(title)?;
                     title_at = next;
                 }
-                Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
             changed = async { update_status.as_mut().expect("an SSH update channel").changed().await }, if update_status.is_some() => {
@@ -613,7 +837,7 @@ async fn run_client(
                 if let Some(executable) = executable
                     && upgrade.may_reopen(&app)
                     && (upgrade.required() || update_rx.is_empty())
-                    && !schedule::input_ready()
+                    && events.can_reopen(&mut app)?
                     && let Some(drafts) = app.handoff(&mut options.drafts)
                 {
                     app.hide_terminal_notice();
@@ -629,12 +853,22 @@ async fn run_client(
                     dirty = true;
                 }
             }
-            update = update_rx.recv() => match update {
+            update = async {
+                #[cfg(any(test, feature = "native-secrets"))]
+                if let Some(update) = held_update.take() { return update; }
+                update_rx.recv().await
+            } => match update {
+                #[cfg(any(test, feature = "native-secrets"))]
+                Some(Update::ReviewBoundary(id)) => {
+                    if let keyboard::Events::Protected(source, _) = &mut events {
+                        dirty |= source.review_boundary(id);
+                    }
+                }
                 Some(Update::GentEntry(mut entry)) => {
                     // Relinquish the only event reader before the verified
                     // helper takes the foreground terminal. Keep the editor,
                     // draft and original layout in this process.
-                    if paste_read.is_none() && !upgrade.required() && app.gent_can_launch(&entry) {
+                    if events.standard() && paste_read.is_none() && !upgrade.required() && app.gent_can_launch(&entry) {
                         drop(events);
                         if crate::terminal::gent::reader_idle() && update_rx.is_empty() && app.gent_can_launch(&entry)
                             && let Some(target) = app.gent.take_target(entry.review.id) {
@@ -647,9 +881,9 @@ async fn run_client(
                             app.gent.handed_off(spawned);
                             frames.resumed();
                         }
-                        events = Events::new()?;
+                        events = keyboard.open(&mut app)?;
                     }
-                    app.gent.require_resume();
+                    if events.standard() { app.gent.require_resume(); }
                     let _ = entry.finished.send(());
                     dirty = true;
                 }
@@ -662,6 +896,11 @@ async fn run_client(
                     }
                 }
                 Some(update) => {
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    let tool_changed = matches!(update,
+                        Update::History { .. } | Update::ToolSummaries(_) |
+                        Update::MailboxSummary { .. } | Update::Run(_)
+                    );
                     frames.receive(Cause::Update, dirty);
                     // The alternate screen keeps private rows out of normal
                     // terminal scrollback, even in a regular-mode launch.
@@ -679,6 +918,10 @@ async fn run_client(
                         upgrade.cancel_remote();
                     }
                     if app.worker_update(update, &actions) { break; }
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    if let keyboard::Events::Protected(source, _) = &mut events {
+                        source.schedule_review(&mut app, &actions, tool_changed);
+                    }
                     if newer {
                         upgrade.check(options.updated_client.as_ref(), &mut app);
                     } else if attached {
@@ -692,10 +935,18 @@ async fn run_client(
                     }
                     dirty = true;
                 },
-                None => return Err(TuiError::Message("terminal client worker stopped".into())),
+                None => {
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    events.finish(&mut app, &mut terminal).await?;
+                    return Err(TuiError::Message("terminal client worker stopped".into()));
+                }
             },
             _ = schedule::until(tick_at), if tick_at.is_some() => {
                 schedule.ticked(Instant::now());
+                #[cfg(any(test, feature = "native-secrets"))]
+                if let keyboard::Events::Protected(source, _) = &mut events {
+                    dirty |= source.prepare(&mut app)?;
+                }
                 let mut exit = false;
                 probe.tick(|event| {
                     preview_update.delivered(&event, &app, &actions, &mut upgrade);
@@ -710,6 +961,8 @@ async fn run_client(
                 let (title, next) = app.title_frame();
                 terminal.set_title(title)?;
                 title_at = next;
+                #[cfg(any(test, feature = "native-secrets"))]
+                let mut displayed = None;
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     painted = true;
                     schedule.drew(Instant::now());
@@ -717,6 +970,14 @@ async fn run_client(
                     // the chat layout or rewriting the terminal's scrollback.
                     let display = if app.image_viewer_ready() { TerminalMode::Fullscreen } else { layout };
                     terminal.switch_layout(display)?;
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    if let keyboard::Events::Protected(source, _) = &mut events {
+                        displayed = source.size()?;
+                        if displayed.is_none() {
+                            source.interrupt(app)?;
+                            return Ok(());
+                        }
+                    }
                     if display == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         frames.draw_inline(app, size, dirty, |lines, links, images| {
@@ -734,6 +995,27 @@ async fn run_client(
                     }
                 })?;
                 dirty = app.search.as_mut().is_some_and(search::Search::take_pending);
+                #[cfg(any(test, feature = "native-secrets"))]
+                if let (keyboard::Events::Protected(source, resize), Some(size)) = (&mut events, displayed) {
+                    if source.size()? == Some(size) {
+                        dirty |= source.displayed(&mut app, size.0, size.1)?;
+                        // A drained queue alone can be a gap between two reads.
+                        if source.review_due() && !dirty {
+                            if held_update.is_some() || !update_rx.is_empty() {
+                                dirty = true;
+                            } else {
+                                let watch = protected::Watch {
+                                    interrupts: &mut interrupts, suspends: &mut suspends, resize,
+                                    updates: &mut update_rx, held: &mut held_update,
+                                    settings: &mut settings_watch,
+                                };
+                                dirty |= Box::pin(source.review_ask(&mut app, &mut terminal, &actions, watch)).await;
+                            }
+                        }
+                    } else {
+                        dirty = true;
+                    }
+                }
             },
         }
         if app.anonymous.next.is_some() || app.anonymous.lost {
@@ -741,13 +1023,37 @@ async fn run_client(
         }
         dirty |= app.sync_theme_preview();
         // `/reload` asks the terminal for its colors again, keeping those it reported before.
-        if std::mem::take(&mut app.query_colors) {
+        if std::mem::take(&mut app.query_colors) && events.standard() {
             probe.requery(app.theme.reports().clone());
         }
-        if app.directory_step(&actions, &mut terminal, layout)? {
-            break;
+        match app.directory_step(&actions, &mut terminal, layout) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => {
+                #[cfg(any(test, feature = "native-secrets"))]
+                events.finish(&mut app, &mut terminal).await?;
+                return Err(error);
+            }
         }
-        if !app.attachments.reading {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if let keyboard::Events::Protected(source, _) = &mut events {
+            if app.attachments.paste.take().is_some() || app.attachments.reading {
+                paste_read = None;
+                app.attachments.cancel();
+                app.status = "Use a terminal paste while protected input is active.".into();
+                dirty = true;
+            }
+            if app.input.edit_external {
+                app.input.edit_external = false;
+                app.status = "The external editor is unavailable during protected input.".into();
+                dirty = true;
+            }
+            if app.input.suspend && source.interrupt(&mut app)? {
+                app.input.suspend = false;
+                dirty = true;
+            }
+        }
+        if !app.attachments.reading && events.standard() {
             paste_read = None;
             while app.attachments.paste.is_none()
                 && !app.input.edit_external
@@ -792,7 +1098,7 @@ async fn run_client(
             terminal.suspend()?;
             crate::terminal::stop_job().await?;
             terminal = TerminalGuard::enter(layout)?;
-            events = Events::new()?;
+            events = keyboard.open(&mut app)?;
             dirty = true;
             frames.resumed();
         }
@@ -815,7 +1121,7 @@ async fn run_client(
                     )
                     .await;
                     terminal = TerminalGuard::enter(layout)?;
-                    events = Events::new()?;
+                    events = keyboard.open(&mut app)?;
                     app.finish_external_edit(result);
                 }
                 Err(error) => app.notice(error),
@@ -835,6 +1141,12 @@ async fn run_client(
             terminal.set_pointer(app.hand_pointer())?;
         }
     }
+    // Retire values at once. Keep the raw reader through shutdown work
+    // and check for late bytes immediately before restoring the terminal.
+    #[cfg(any(test, feature = "native-secrets"))]
+    if let keyboard::Events::Protected(source, _) = &mut events {
+        source.withdraw(&mut app)?;
+    }
     // The worker checks this before a first submission can commit. Closing
     // the editor must take effect before preference writes finish.
     if app.fresh.has_first_turn() {
@@ -852,6 +1164,8 @@ async fn run_client(
     }
     let size = terminal.terminal.size()?;
     if app.anonymous.active() || app.anonymous.lost {
+        #[cfg(any(test, feature = "native-secrets"))]
+        events.finish(&mut app, &mut terminal).await?;
         terminal.finish(size.width, size.height, Vec::new(), Vec::new(), Vec::new())?;
         if app.anonymous.lost {
             eprintln!("Quip lost the anonymous connection. The private chat was discarded.");
@@ -862,6 +1176,8 @@ async fn run_client(
     let mut lines = app.exit_document(size.width, size.height);
     let images = app.inline_images(&mut lines);
     let links = app.composed_links();
+    #[cfg(any(test, feature = "native-secrets"))]
+    events.finish(&mut app, &mut terminal).await?;
     terminal.finish(size.width, size.height, lines, links, images)?;
     // Both layouts crop document rows at the terminal width. Let the
     // terminal wrap a long command naturally so copying it keeps the ID.
@@ -950,6 +1266,9 @@ impl PickerSort {
 }
 
 struct App {
+    #[cfg(any(test, feature = "native-secrets"))]
+    protected: protected::Composer,
+    public_input: public_input::Guard,
     attachments: attachments::Attachments,
     ephemeral: bool,
     anonymous: anonymous::State,
@@ -1079,6 +1398,7 @@ struct App {
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     migration: memory_migration::Migration,
+    update_notes: Option<update_notes::Notes>,
     /// This chat's extension commands, without names reserved by built-ins.
     extension_commands: Vec<ExtensionCommandInfo>,
     /// Sanitized extension diagnostics, shown under `[Extension issues]`.
@@ -1197,6 +1517,9 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "native-secrets"))]
+            protected: Default::default(),
+            public_input: Default::default(),
             attachments: Default::default(),
             ephemeral: false,
             anonymous: anonymous::State::default(),
@@ -1290,6 +1613,7 @@ impl Default for App {
             profile: None,
             resources: ResourceInventory::default(),
             migration: Default::default(),
+            update_notes: None,
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
             client_resources: listing::ClientResources::default(),
@@ -1646,6 +1970,13 @@ impl App {
     }
 
     fn prepare_external_editor(&mut self) -> Result<external_editor::Edit, String> {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reader || self.protected.holding() {
+            return Err("The external editor is unavailable during protected input.".into());
+        }
+        if self.public_input.blocked {
+            return Err(public_input::DISCARDED.into());
+        }
         if let Some(edit) = self.take_prompt_edit() {
             return Ok(edit);
         }
@@ -1664,6 +1995,9 @@ impl App {
             .as_ref()
             .and_then(tree::Picker::summary_editor)
             .unwrap_or(&self.editor);
+        if crate::terminal::markers::marked(editor.text()) {
+            return Err("Cannot open secret input in the external editor.".into());
+        }
         external_editor::Edit::prepare(editor.text(), "prompt.md", command.as_deref(), "nano")
             .map_err(|error| format!("External editor failed: {error}"))
     }
@@ -1685,6 +2019,15 @@ impl App {
     }
 
     fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
+        if let Ok(text) = &result
+            && self.reject_public_draft(text)
+        {
+            self.discard_prompt_edit();
+            if let Ok(mut text) = result {
+                zeroize::Zeroize::zeroize(&mut text);
+            }
+            return;
+        }
         if self.edits_prompt() {
             return self.finish_prompt_edit(result);
         }
@@ -1731,6 +2074,12 @@ impl App {
         event: Event,
         actions: &mpsc::Sender<Action>,
     ) -> (bool, bool) {
+        if self.public_event(&event) {
+            if let Event::Paste(mut text) = event {
+                zeroize::Zeroize::zeroize(&mut text);
+            }
+            return (false, true);
+        }
         if self.gent_input(&event, actions) {
             return (false, true);
         }
@@ -1771,7 +2120,7 @@ impl App {
         }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let quit = self.key(key, actions);
+                let quit = self.dispatch_key(key, actions);
                 // Such as the read when /model opens.
                 self.send_probe_requests(actions);
                 (quit, true)
@@ -2088,6 +2437,20 @@ impl App {
     }
 
     fn update(&mut self, update: Update) {
+        let update = match update {
+            Update::Error { mut message, draft } if crate::terminal::markers::marked(&message) => {
+                zeroize::Zeroize::zeroize(&mut message);
+                Update::Error {
+                    message: "Error detail hidden because it contains secret input.".into(),
+                    draft,
+                }
+            }
+            Update::Status(mut status) if crate::terminal::markers::marked(&status) => {
+                zeroize::Zeroize::zeroize(&mut status);
+                Update::Status("Status hidden because it contains secret input.".into())
+            }
+            update => update,
+        };
         if matches!(
             update,
             Update::Attached { .. } | Update::Picker(_) | Update::AnonymousOpened(_)
@@ -2630,6 +2993,8 @@ impl App {
                     self.resources = inventory;
                 }
             }
+            #[cfg(any(test, feature = "native-secrets"))]
+            Update::ReviewBoundary(_) => {}
             // Only the event loop can hand off the real terminal. Dropping
             // an unhandled entry returns it to the worker for reconciliation.
             Update::GentEntry(_) => {}
@@ -2793,6 +3158,7 @@ impl App {
                 self.status.clear();
             }
             Update::InputQueue { branch_id, items } => {
+                let items = queued_draft::masked_previews(items);
                 // A changed queue must never turn an existing draft into a new send.
                 // Keep its ID until the draft is explicitly cleared or accepted.
                 if self.branch.as_ref().is_some_and(|b| b.id == branch_id)
@@ -2812,6 +3178,9 @@ impl App {
                 self.offer_queued_draft(session_id, branch_id, draft, *input);
             }
             Update::RestoredInputs(items) => {
+                if self.restore_filtered_queue(&items, None) {
+                    return;
+                }
                 if let Some(session) = &self.session {
                     self.attachments.restore(
                         session.id,
@@ -2962,6 +3331,16 @@ impl App {
                 self.close_image_viewer();
                 self.restart = Default::default();
                 self.upgrade_required = true;
+                if draft
+                    .as_deref()
+                    .is_some_and(crate::terminal::markers::marked)
+                {
+                    self.update(Update::Error {
+                        message: String::new(),
+                        draft,
+                    });
+                    return;
+                }
                 // A background refresh can lose the connection after Enter
                 // but before the worker reads the queued prompt. Preserve
                 // its receipt state until the worker replies or we reopen.
@@ -2992,6 +3371,17 @@ impl App {
                 self.prompt_in_transit = None;
                 self.directory_resend = None;
                 let draft = self.reject_first().or(draft);
+                let (message, draft) = if draft
+                    .as_deref()
+                    .is_some_and(crate::terminal::markers::marked)
+                {
+                    self.submitted_queue_source = None;
+                    self.attachments.submitted = None;
+                    self.discard_public_input();
+                    (self.status.clone(), None)
+                } else {
+                    (message, draft)
+                };
                 self.compaction = None;
                 self.delete_dialog = None;
                 self.restart.cancel();
@@ -3349,6 +3739,10 @@ impl App {
         }
         if let Some(session) = &self.session {
             let (text, source) = self.editor.unfinished_draft();
+            if crate::terminal::markers::marked(text) {
+                self.discard_public_input();
+                return false;
+            }
             if text.is_empty() {
                 self.clear_cached_draft(session.id);
                 return true;
@@ -3376,6 +3770,13 @@ impl App {
     }
 
     fn insert(&mut self, text: &str) {
+        if self.reject_public_insert(text) {
+            return;
+        }
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected_insert(text) {
+            return;
+        }
         if self.switching {
             self.status = "Opening chat; input was not inserted.".into();
             return;
@@ -3492,6 +3893,22 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
+        if self.public_input.blocked || crate::terminal::markers::marked(self.editor.text()) {
+            self.discard_public_input();
+            return false;
+        }
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.native {
+            // A failed connection or another submit binding must never
+            // forward a protected draft to the ordinary worker.
+            self.status = "Use the secret review prompt to start a turn.".into();
+            return false;
+        }
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reserved() {
+            self.status = "Review or remove the secret before sending.".into();
+            return false;
+        }
         // Alt+Enter during a turn or compaction is the upstream `handleFollowUp`, which passes the text
         // on as a follow-up message, so neither `/debug` nor `!` runs there.
         let follow_up = kind == QueuedInputKind::FollowUp
@@ -3505,6 +3922,10 @@ impl App {
             .as_ref()
             .map(|session| self.attachments.selected(session.id, &text))
             .unwrap_or_default();
+        if attachments::blocked_files("", &files) {
+            self.discard_public_input();
+            return false;
+        }
         // A queued message or attachment label can look like a command.
         // Remember that it was literal even after the file leaves the draft.
         let queued = self.editor.queued.or_else(|| {
@@ -3618,6 +4039,31 @@ impl App {
                 return false;
             }
         };
+        #[cfg(test)]
+        let action = if self.has_review_start() {
+            let mut action = action;
+            let start = self.take_review_start();
+            if let Action::Submit {
+                review,
+                from_queue: None,
+                supersede: None,
+                check_goal: None,
+                attachments,
+                ..
+            } = &mut action
+                && attachments.is_empty()
+                && let Some(sender) = start
+            {
+                *review = Some(sender);
+                action
+            } else {
+                self.status =
+                    "Secret review needs a fresh text prompt. Your draft is preserved.".into();
+                return false;
+            }
+        } else {
+            action
+        };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
             self.submitted_queue_source = queued;
@@ -3693,6 +4139,9 @@ impl App {
     }
 
     fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
+        if self.reject_public_draft(text) {
+            return false;
+        }
         // Record the submitted line before a handler opens a dialog, queues
         // work, or returns early. Keyboard shortcuts bypass this path.
         self.editor.record_command(text);

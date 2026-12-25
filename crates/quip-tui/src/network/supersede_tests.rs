@@ -54,7 +54,8 @@ async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_
         worker.branch = Some(branch.clone());
         worker
             .handle(Action::Submit {
-                check_goal: None,
+                review: None,
+check_goal: None,
                 from_queue: None,
                 session,
                 branch,
@@ -127,6 +128,7 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
         worker.branch = Some(branch.clone());
         worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 from_queue: None,
                 session,
@@ -186,6 +188,7 @@ async fn enter_before_the_first_goal_card_resolves_the_target_before_sending() {
         let branch_id = branch.id;
         client
             .handle(Action::Submit {
+                review: None,
                 check_goal: Some(kind),
                 session: chat,
                 branch,
@@ -237,6 +240,7 @@ async fn enter_before_the_first_goal_card_retries_a_drop_and_keeps_the_draft_on_
     client.branch = Some(branch.clone());
     client
         .handle(Action::Submit {
+            review: None,
             check_goal: Some(QueuedInputKind::FollowUp),
             session: chat,
             branch,
@@ -294,6 +298,7 @@ async fn a_goal_ownership_conflict_keeps_the_daemons_goal_advice() {
     worker.branch = Some(branch.clone());
     worker
         .handle(Action::Submit {
+            review: None,
             check_goal: None,
             from_queue: None,
             session,
@@ -467,6 +472,7 @@ async fn queued_draft_reuses_frozen_body_and_blobs_and_retries_the_exact_turn() 
         worker.launch_prefix = Some((session_id, prefix.into()));
         worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: chat,
                 branch,
@@ -535,6 +541,7 @@ async fn queued_draft_that_disappeared_or_changed_never_starts_a_turn() {
     ] {
         worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: chat.clone(),
                 branch: branch.clone(),

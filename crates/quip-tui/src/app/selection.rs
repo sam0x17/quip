@@ -139,12 +139,22 @@ struct Held {
     rows: Vec<String>,
 }
 
+/// Identify the selection without retaining an extra copy of the draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DraftSelection {
+    session: Option<quip_types::SessionId>,
+    branch: Option<quip_types::BranchId>,
+    epoch: u64,
+}
+
 /// Where an explicit copy came from: the selection a confirmed copy clears,
 /// or a command, such as `/model`'s copy, which clears nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CopySource {
     Transcript,
     Composer,
+    Release(DraftSelection),
+    Cut(DraftSelection),
     Command,
     /// Ctrl+X's copy of a selection, which clears nothing and confirms with the upstream
     /// [`COPIED`], as the key's copy of the last assistant message does.
@@ -155,17 +165,20 @@ pub(super) enum CopySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCopy {
     chars: usize,
-    /// An explicit copy clears its selection once the clipboard confirms it.
-    clears: Option<CopySource>,
+    /// Which selection, if any, the clipboard confirmation belongs to.
+    source: Option<CopySource>,
 }
 
 /// The state of selection copies, as Codex reports them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Copying {
     pending: Option<PendingCopy>,
+    /// Some terminals encode a held Ctrl+X as a stream of ordinary presses.
+    /// Don't let the same gesture copy the last reply over the cut text.
+    last_cut: Option<Instant>,
     /// The latest selection released while a copy ran, which the worker copies next. A newer
     /// one replaces it, so the clipboard ends with the last selection.
-    next: Option<String>,
+    next: Option<(String, Option<CopySource>)>,
     /// Why the last copy failed, which `/debug` records.
     pub(super) last_error: Option<String>,
 }
@@ -1320,7 +1333,11 @@ impl App {
             }
             .to_owned()
         } else {
-            let key = self.keymap.display(crate::keymap::Action::AppMessageCopy);
+            let key = self.keymap.display(if self.composer_pointer.pressed {
+                crate::keymap::Action::TuiInputCopy
+            } else {
+                crate::keymap::Action::AppMessageCopy
+            });
             if key.is_empty() || !self.view.editor_keys || self.search.is_some() {
                 return None;
             }
@@ -1351,35 +1368,62 @@ impl App {
         });
     }
 
-    /// Ask the worker to copy a selection's `text`. `explicit` names the selection a copy key
-    /// or a right click copied, which a confirmed copy clears. One copy runs at a time, as in
-    /// Codex. A selection released while one runs is copied after it, the latest replacing
-    /// any other waiting, so a triple click's line follows its word; an explicit copy then
-    /// only says a copy is running. Returns whether the copy was asked for.
+    fn draft_selection(&self) -> Option<DraftSelection> {
+        Some(DraftSelection {
+            session: self.session.as_ref().map(|s| s.id),
+            branch: self.branch.as_ref().map(|b| b.id),
+            epoch: self.editor.selection_epoch()?,
+        })
+    }
+
+    fn clipboard_feedback(&mut self, text: &str, lasts: Duration) {
+        self.screen_flash(text, lasts);
+        if !self.fullscreen {
+            self.status = text.to_owned();
+        }
+    }
+
+    /// One clipboard write runs at a time. A newer release or cut replaces
+    /// any waiting one so a triple click's line follows its word. A cut can
+    /// also reuse the matching mouse release. Return whether it was accepted.
     pub(super) fn copy_text(
         &mut self,
         text: String,
-        explicit: Option<CopySource>,
+        source: Option<CopySource>,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        if self.copying.pending.is_some() {
-            if explicit.is_none() {
-                self.copying.next = Some(text);
+        if let Some(pending) = self.copying.pending.as_mut() {
+            if let Some(CopySource::Cut(target)) = source {
+                // Mouse release may have started exactly this copy.
+                // Upgrade it in place, including a queued triple click.
+                let latest = self
+                    .copying
+                    .next
+                    .as_mut()
+                    .map_or(&mut pending.source, |(_, waiting)| waiting);
+                if matches!(*latest, Some(CopySource::Release(t) | CopySource::Cut(t)) if t == target)
+                {
+                    *latest = source;
+                    return true;
+                }
+            }
+            if matches!(
+                source,
+                None | Some(CopySource::Release(_) | CopySource::Cut(_))
+            ) {
+                self.copying.next = Some((text, source));
                 return true;
             }
-            self.screen_flash("Copy already in progress", FLASH_DURATION);
+            self.clipboard_feedback("Copy already in progress", FLASH_DURATION);
             return false;
         }
         let chars = text.chars().count();
         if actions.try_send(Action::CopyText(text)).is_err() {
             self.copying.last_error = Some("the worker's queue is full".into());
-            self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+            self.clipboard_feedback(COPY_FAILED, ERROR_FLASH_DURATION);
             return false;
         }
-        self.copying.pending = Some(PendingCopy {
-            chars,
-            clears: explicit,
-        });
+        self.copying.pending = Some(PendingCopy { chars, source });
         true
     }
 
@@ -1396,34 +1440,56 @@ impl App {
             }
             return;
         }
-        let source = pending.as_ref().and_then(|pending| pending.clears);
+        let source = pending.as_ref().and_then(|pending| pending.source);
         match result {
             Ok(_) if source == Some(CopySource::MessageKey) => {
-                self.screen_flash(COPIED, FLASH_DURATION);
+                self.clipboard_feedback(COPIED, FLASH_DURATION);
             }
             Ok(Delivery::Clipboard) => {
+                if let Some(CopySource::Cut(target)) = source
+                    && self.draft_selection() == Some(target)
+                    && self.draft_can_cut()
+                {
+                    self.editor.delete();
+                    if self.editor.selection().is_none() {
+                        self.refresh_completion();
+                        self.copying.last_cut = Some(Instant::now());
+                        self.clipboard_feedback("Cut to clipboard", FLASH_DURATION);
+                        return;
+                    }
+                }
                 let chars = pending.as_ref().map(|pending| pending.chars);
                 let text = match chars {
                     Some(1) => "Copied 1 char".to_owned(),
                     Some(chars) => format!("Copied {chars} chars"),
                     None => "Copied".to_owned(),
                 };
-                self.screen_flash(&text, FLASH_DURATION);
+                self.clipboard_feedback(&text, FLASH_DURATION);
                 match source {
                     Some(CopySource::Transcript) => self.selection.clear(),
                     Some(CopySource::Composer) => self.editor.clear_selection(),
-                    Some(CopySource::Command | CopySource::MessageKey) | None => {}
+                    Some(
+                        CopySource::Command
+                        | CopySource::MessageKey
+                        | CopySource::Release(_)
+                        | CopySource::Cut(_),
+                    )
+                    | None => {}
                 }
             }
             Ok(Delivery::Terminal) => {
-                self.screen_flash(
-                    "Copy sent to terminal · paste to verify",
+                self.clipboard_feedback(
+                    if matches!(source, Some(CopySource::Cut(_))) {
+                        "Copy sent to terminal · draft kept, paste to verify"
+                    } else {
+                        "Copy sent to terminal · paste to verify"
+                    },
                     ERROR_FLASH_DURATION,
                 );
             }
             Err(error) => {
                 self.copying.last_error = Some(error);
-                self.screen_flash(COPY_FAILED, ERROR_FLASH_DURATION);
+                self.clipboard_feedback(COPY_FAILED, ERROR_FLASH_DURATION);
             }
         }
     }
@@ -1452,13 +1518,29 @@ impl App {
     /// Send the selection copy that waited for the last one, once that one is reported.
     pub(super) fn send_next_copy(&mut self, actions: &mpsc::Sender<Action>) {
         if self.copying.pending.is_none()
-            && let Some(text) = self.copying.next.take()
+            && let Some((text, source)) = self.copying.next.take()
         {
-            self.copy_text(text, None, actions);
+            self.copy_text(text, source, actions);
         }
     }
 
-    /// The keys a visible mouse selection takes before the editor's: Cmd+C, Ctrl+Shift+C,
+    fn draft_can_cut(&self) -> bool {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reserved() {
+            return false;
+        }
+        !self.public_input.blocked
+            && self.view.editor_keys
+            && self.screen == super::Screen::Chat
+            && self.search.is_none()
+            && !self.dialog_open()
+            && !self.switching
+            && !self.restoring_inputs
+            && self.focus.is_none()
+            && self.agent_panel.focus.is_none()
+    }
+
+    /// The keys a visible selection takes before the editor's: Cmd+C, Ctrl+Shift+C,
     /// Ctrl+Insert, and plain Ctrl+C copy it, and Esc drops it. Only while the editor is on
     /// screen taking keys: a dialog, the picker, search or Alt+O's focus keeps its own keys,
     /// and a transcript selection must show on screen too. Returns whether the key was taken.
@@ -1468,7 +1550,7 @@ impl App {
         actions: &mpsc::Sender<Action>,
     ) -> bool {
         use crossterm::event::{KeyCode, KeyModifiers};
-        if !self.fullscreen || !self.view.editor_keys || self.search.is_some() {
+        if !self.view.editor_keys || self.search.is_some() {
             return false;
         }
         let cancel = !self.menu_shown()
@@ -1476,13 +1558,46 @@ impl App {
                 .keymap
                 .matches(crate::keymap::Action::AppInterrupt, &key);
         // Cancel a drag before release can enqueue a copy.
-        let transcript = self.has_visible_transcript_selection()
-            || (cancel && self.selection.pressed && self.selection.bounds().is_some());
+        let transcript = self.fullscreen
+            && (self.has_visible_transcript_selection()
+                || (cancel && self.selection.pressed && self.selection.bounds().is_some()));
         let composer = self.editor.selection().is_some();
+        let last_cut = self.copying.last_cut.take();
         if !transcript && !composer {
+            if key.code == KeyCode::Char('x')
+                && key.modifiers == KeyModifiers::CONTROL
+                && last_cut.is_some_and(|last| last.elapsed() < FLASH_DURATION)
+                && self.keymap.first_match(crate::keymap::order::CHAT, &key)
+                    == Some(crate::keymap::Action::AppMessageCopy)
+            {
+                self.copying.last_cut = Some(Instant::now());
+                return true;
+            }
             return false;
         }
         let modifiers = key.modifiers;
+        // Respect a reassigned Ctrl+X and any configured Cmd+X.
+        if !transcript
+            && key.code == KeyCode::Char('x')
+            && ((modifiers == KeyModifiers::CONTROL
+                && self.keymap.first_match(crate::keymap::order::CHAT, &key)
+                    == Some(crate::keymap::Action::AppMessageCopy))
+                || (modifiers == KeyModifiers::SUPER
+                    && self
+                        .keymap
+                        .first_match(crate::keymap::Action::ALL, &key)
+                        .is_none()))
+            && let Some(target) = self.draft_selection()
+        {
+            if key.kind == crossterm::event::KeyEventKind::Press
+                && self.draft_can_cut()
+                && let Some(text) = self.editor.selected_text().map(str::to_owned)
+            {
+                self.composer_pointer.release();
+                self.copy_text(text, Some(CopySource::Cut(target)), actions);
+            }
+            return true;
+        }
         let plain = |expected: KeyModifiers| modifiers == expected;
         let copy = match key.code {
             KeyCode::Char('c') => {

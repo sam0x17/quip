@@ -248,7 +248,14 @@ impl Supervisor {
                         .map_err(runtime_error)?,
                     None => None,
                 };
-                self.spawn_run(&run, prepared, Some(turn), wake, false, None);
+                self.spawn_run(
+                    &run,
+                    prepared,
+                    Some(turn),
+                    wake,
+                    super::RunOrigin::Goal,
+                    None,
+                );
             }
             Ok(None) => {}
             Err(

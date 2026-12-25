@@ -1326,6 +1326,42 @@ pub struct PreparedCheckpoint {
 }
 
 impl PreparedCheckpoint {
+    /// Run at publication as well as in the summarizer. Standing rules,
+    /// recent tool notes and original user turns bypass generated text.
+    pub fn scrub_active(&mut self, secrets: &crate::redact::SecretRedactor) {
+        if !secrets.has_active() {
+            return;
+        }
+        for text in [
+            &mut self.summary,
+            &mut self.controller_notes,
+            &mut self.pending_replies,
+        ]
+        .into_iter()
+        .chain(&mut self.user_turns)
+        {
+            secrets.scrub_active(text);
+        }
+        if let Some(tools) = &mut self.recent_tools {
+            secrets.scrub_active(&mut tools.text);
+            tools.calls.retain(|call| {
+                !secrets.matches_active(&call.call_id) && !secrets.matches_active(&call.name)
+            });
+        }
+        let system = &mut self.system_checkpoint;
+        if let Some(text) = &mut system.text {
+            secrets.scrub_active(text);
+        }
+        for (_, value) in &mut system.sections {
+            if let Some(quip_types::SectionText::Inline(text)) = value {
+                secrets.scrub_active(text);
+            }
+        }
+        system
+            .tools_added
+            .retain_mut(|tool| crate::bridge::active::definition(secrets, tool));
+    }
+
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
@@ -3314,3 +3350,47 @@ impl<'a> Iterator for Fragments<'a> {
 
 #[cfg(test)]
 mod review_tests;
+
+#[cfg(test)]
+#[test]
+fn secret_checkpoint_scrubs_auxiliary_notes_and_user_turns() {
+    use quip_types::{CommandId, secret_use::Reference};
+    let vault = crate::secrets::active::Vault::default();
+    vault
+        .insert_bytes(
+            Reference::new(CommandId::new(), std::num::NonZeroU64::MIN),
+            b"fixture-key",
+        )
+        .unwrap();
+    let secrets = crate::redact::SecretRedactor::default().with_active(vault.filter());
+    let mut value = PreparedCheckpoint {
+        source_revision: 1,
+        first_kept: None,
+        summary: "fixture-key".into(),
+        controller_notes: "keep fixture-key".into(),
+        pending_replies: "fixture-key".into(),
+        user_turns: vec!["one".into(), "two fixture-key".into()],
+        recent_tools: Some(quip_types::CheckpointTools {
+            calls: Vec::new(),
+            text: "fixture-key".into(),
+        }),
+        evidence_tokens: 0,
+        tool_note_tokens: 0,
+        excerpted_mail: None,
+        system_checkpoint: SystemPatch {
+            text: Some("fixture-key".into()),
+            ..Default::default()
+        },
+        estimated_tokens_before: TokenEstimate::new(100),
+        summarized_bytes: 10,
+        chunks: 1,
+        requests: 1,
+    };
+    value.scrub_active(&secrets);
+    assert_eq!(value.user_turns, ["one", "two <redacted>"]);
+    assert!(
+        !serde_json::to_string(&value.into_payload())
+            .unwrap()
+            .contains("fixture-key")
+    );
+}

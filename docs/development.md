@@ -21,6 +21,13 @@ deploy the batch together and verify the affected workflows. Monitor the
 automatic checks on `main`. Document the reason for any separate rollout,
 such as an urgent fix or a change that needs its own rollback.
 
+For each batch, append a short list of visible changes to `EDITIONS` in
+`crates/quip-tui/src/app/update_notes.rs` and update `CHANGELOG.md`.
+Keep earlier entries in order. The client remembers the last dismissed
+edition in the local profile, including for remote chats. Press F8 or click
+the dismiss button in fullscreen to close the box. Use `/changelog` to read
+it again. Display and dismissal never start a turn.
+
 ## Toolchains and checks
 
 Use the latest stable Rust for development. The minimum
@@ -9502,6 +9509,60 @@ calls as it refuses every tool but reading and mail; external mail therefore
 never starts one, and the reply to mail read in one is asked for at the
 chat's next full turn, with the chat's own tools (see above).
 
+### Private input for local commands
+
+Use the installed Quip client and daemon on Linux or macOS. The standard
+CLI build includes the `native-secrets` feature. Check `quip daemon status`
+and use the active installed executable. Ordinary chat, SSH, `quip connect`,
+redirected input and unattended runs cannot open this private field.
+In an ordinary chat, Quip discards input with a private entry marker.
+Press **Ctrl+G** to resume typing. Gent Secrets separately delivers a file
+that an application reads by path.
+
+1. Run `quip private "My project"` with the exact name or full ID of one
+   saved, unarchived top-level chat. It must be idle with full permissions,
+   no active goal and an empty queue. Use a local fullscreen terminal with
+   focus reporting and enhanced keyboard support (CSI-u). Refocus if asked.
+2. Wait for **F10 enable secret review**, then press **F10**. Wait until
+   the banner shows the shortcut to review command access. If needed, free
+   **F10** in keybindings and bind `tui.input.submit` to **Enter**.
+3. Type `/secret` and press **Enter**. Wait for the masked **Secret** field,
+   then type or paste one line. Press **Enter** to seal it. The editor
+   replaces the value with a public label like `{{SECRET_ID=...}}`.
+   Add plain text explaining which application should read it on standard
+   input. Leave attachments out. Keep private values out of ordinary text
+   and command arguments.
+4. Press the displayed submit key to review the turn. Check the chat,
+   branch and IDs. Press **a** to allow or **Esc** to cancel. Wait for each
+   screen before pressing a key. Pasted text cannot approve a request.
+
+For inline entry, type `` secret`sample` `` using one backtick on each side
+of the value. For multiple lines, use three backticks on each side instead.
+Line breaks inside the delimiters count. Check for the mask before typing
+the value. Quip holds up to 16 nonempty UTF-8 values of at most 16 KiB each.
+Unsubmitted values expire after two minutes. If Quip discards an entry,
+wait for the prompt and press **Ctrl+G** to continue.
+
+**Approval covers the whole turn.** Commands can use retained values and
+create new ones. The model and chat history receive public labels. Copying
+a label grants no access. `secret_capture` can collect a generator's standard
+output without another prompt. It removes one final LF or CRLF.
+`secret_run` substitutes labels only in standard
+input and withholds command output. A program can still save or send the
+value. Quip's output filters can miss changed or encoded text.
+
+If the model calls `secret_ask`, press **e** to open the masked field,
+enter one value, press **Enter**, then **a** to allow or **d** to decline.
+An active parent and direct child can exchange a label using `secret_wait`.
+Each command borrowing a value needs separate approval. Press **e** to
+review the direction, chats, command and input template, then **a** to
+allow it once or **d** to decline.
+
+Later turns on this connection need fresh approval. Ask the agent to use
+`secret_clear` to forget one ID. Press **F7** in the editor or disconnect
+to forget all values. Reopen with `quip private` to reconnect. If the
+outcome is uncertain, check what the application did before trying again.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,
@@ -9695,7 +9756,8 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
-| Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead and stays selected; ` Copying… ` shows while that copy runs, and then ` Copied! ` as well, also after an OSC 52 copy |
+| Shift-Left / Shift-Right / Shift-Home / Shift-End | Select draft text by character or to the start or end of the line. Shift-Left still opens queued messages when available. |
+| Ctrl-X / Cmd-X | Cut selected draft text. The terminal must forward Cmd-X to Quip. With no draft selection, Ctrl-X copies the last assistant reply or, with automatic copying off, the selected transcript text. |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Shift-Left | Choose a queued message to edit when the editor is empty |
@@ -10132,7 +10194,7 @@ key then says ` Copy already in progress `. The top right of the screen shows
 ` Copying… ` while a copy runs, then ` Copied N chars ` for a second, ` Copy
 sent to terminal · paste to verify ` after an OSC 52 copy, or ` Copy failed ·
 try again ` for five seconds, whose error `/debug` records. Ctrl-X's copy of a
-selection, with `[ui] copy_on_select = false`, says ` Copied! ` instead of the
+transcript selection, with `[ui] copy_on_select = false`, says ` Copied! ` instead of the
 count or the OSC 52 note, as its copy of the last assistant reply does. A
 plain click, a press below the transcript, switching chats or branches, and
 suspending the client clear the selection. Fullscreen also asks the terminal to report focus
@@ -10159,6 +10221,13 @@ drops it. A dialog or the picker that takes the editor's place drops it too. A
 press in the editor clears the transcript's selection, and a press in the
 transcript clears the editor's. Shift+click in the editor does nothing, as in
 Codex.
+
+To cut, select draft text with Shift and Left, Right, Home or End, or drag
+over the text in fullscreen. Press Ctrl-X or Cmd-X. Quip removes the text
+only after the desktop clipboard accepts it. Undo restores it. If a copy
+fails, only OSC 52 is available, or the selection changes before confirmation,
+Quip leaves the draft as it is. If the terminal intercepts Cmd-X, use Ctrl-X
+or configure it to send Ctrl-X (hex `0x18`).
 
 Regular mode leaves the mouse to the terminal, whose own selection works as
 usual but copies wrapped rows as separate lines, as Codex's inline mode does.
@@ -11320,7 +11389,7 @@ the problem once a chat opens. A reload keeps the values in use.
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 | `skill_commands` | `true` (default), `false` | Whether the slash menu lists each skill as `skill:name`. Off, a typed `/skill:name` still sends the skill |
-| `copy_on_select` | `true` (default), `false` | Whether releasing a fullscreen mouse selection, in the transcript or the editor, copies it. Off, the selection stays without a copy, and Ctrl-X copies it instead of the last assistant reply |
+| `copy_on_select` | `true` (default), `false` | Whether releasing a fullscreen mouse selection, in the transcript or the editor, copies it. When off, Ctrl-X copies a transcript selection. Ctrl-X always cuts selected draft text with the default bindings |
 
 **Skill commands** and **Fullscreen copy on select** change the menu and
 selection behavior in this terminal at once. **Steering mode** and

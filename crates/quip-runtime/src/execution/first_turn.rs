@@ -344,7 +344,14 @@ impl Supervisor {
                             "First prompt did not return a run.".into(),
                         ));
                     };
-                    self.spawn_run(run, prepared, None, None, false, None);
+                    self.spawn_run(
+                        run,
+                        prepared,
+                        None,
+                        None,
+                        super::RunOrigin::Interactive(None),
+                        None,
+                    );
                     self.notify_agent_scheduler();
                 }
                 ServerResult::UserShell(Some(record)) => {

@@ -168,6 +168,11 @@ impl Modal {
     /// Opens the draft's prompt in `editor`, or shows it read-only without
     /// one. Says whether the terminal should hand over to the editor.
     fn open_long_prompt(&mut self, editor: Option<String>) -> bool {
+        // This path prepares its own file before App takes the edit.
+        if crate::terminal::markers::marked(&self.draft.system_prompt) {
+            self.error = Some("Cannot open secret input in the external editor.".into());
+            return false;
+        }
         let Some(command) = editor else {
             let view = View::new(&self.draft.system_prompt);
             self.show(Mode::Prompt(Box::new(view)));
@@ -322,6 +327,13 @@ impl crate::app::App {
     /// editor `external_editor` in settings, `VISUAL` or `EDITOR` names,
     /// or the read-only view without one.
     pub(in crate::app) fn edit_long_prompt(&mut self) {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reader {
+            if let Some(modal) = &mut self.settings {
+                modal.open_long_prompt(None);
+            }
+            return;
+        }
         let saved = match (&self.paths, &self.settings_source) {
             (Some(paths), Some(source)) => source.external_editor(paths),
             _ => Ok(None),
@@ -356,6 +368,15 @@ impl crate::app::App {
         self.settings
             .as_ref()
             .is_some_and(|modal| matches!(modal.external, External::Running))
+    }
+
+    pub(in crate::app) fn discard_prompt_edit(&mut self) {
+        if let Some(modal) = &mut self.settings
+            && matches!(modal.external, External::Running)
+        {
+            modal.external = External::Idle;
+            modal.error = Some("Secret input discarded.".into());
+        }
     }
 
     /// The external editor's result for the custom prompt.
@@ -425,6 +446,29 @@ mod tests {
             configured_editor(Some("hx".into()), environment(&[("VISUAL", "code -w")])).as_deref(),
             Some("hx")
         );
+    }
+
+    #[test]
+    fn long_prompts_reject_markers_before_file_creation_and_on_return() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.system_prompt = "x".repeat(INLINE_PROMPT_BYTES);
+        modal.draft.system_prompt.push_str(" secret`FIXTURE`");
+        assert!(!modal.open_long_prompt(Some("an-editor".into())));
+        assert!(matches!(modal.external, External::Idle));
+        assert!(!modal.error.as_deref().unwrap().contains("FIXTURE"));
+        modal.draft.system_prompt = "unchanged".into();
+        modal.external = External::Running;
+        let mut app = App {
+            settings: Some(modal),
+            ..App::default()
+        };
+        app.finish_external_edit(Ok("/secret FIXTURE".into()));
+        assert!(!app.edits_prompt());
+        assert_eq!(
+            app.settings.as_ref().unwrap().draft.system_prompt,
+            "unchanged"
+        );
+        assert!(app.public_input.blocked);
     }
 
     /// Up to 64 KiB, Enter edits the prompt inline. Past that, Enter asks

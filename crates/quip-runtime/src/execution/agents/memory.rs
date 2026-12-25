@@ -416,6 +416,7 @@ mod tests {
                 .supervisor
                 .chat_inference_for(&fixture.journal, &prepared.turn),
             false,
+            None,
         );
         tools
             .start_memory(claim.run.lease(), Some(&child), prepared.secrets.clone())
@@ -428,9 +429,14 @@ mod tests {
         // ordinary assignment would stall instead of failing preparation.
         child.objective = task(parent.branch_id);
         prepared.child = Some(child);
-        fixture
-            .supervisor
-            .spawn_run(&claim.run, prepared, None, None, true, None);
+        fixture.supervisor.spawn_run(
+            &claim.run,
+            prepared,
+            None,
+            None,
+            crate::execution::RunOrigin::Assignment,
+            None,
+        );
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             fixture.supervisor.next_completion(),

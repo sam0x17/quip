@@ -38,6 +38,8 @@ use tokio::{
 };
 
 mod handoff;
+mod secret_input;
+mod secret_review;
 mod uploads;
 
 type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
@@ -236,6 +238,9 @@ impl Drop for SocketFile {
 /// Configuration captured before the daemon opens admission.
 #[derive(Default)]
 pub struct ServeOptions {
+    /// Isolated test peer and public frame checks.
+    #[cfg(test)]
+    pub(crate) review_peer: Option<Arc<secret_review::Audit>>,
     /// The foreground daemon's helper implements `__shell-guard` as
     /// well as `__exec-gate`, including for model commands.
     pub guard_model_shells: bool,
@@ -446,6 +451,7 @@ async fn serve_inner(
         executable: std::fs::canonicalize(std::env::current_exe()?)?,
         service_id: options.service_id.take(),
     };
+    let daemon = identity.instance_id;
     let mut lifecycle = Lifecycle::new(identity);
     let live_settings = options
         .settings
@@ -575,6 +581,11 @@ async fn serve_inner(
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
+        // Only an installed daemon with an executor needs process witnesses.
+        // Both socket roles must point at this daemon's single pairing table.
+        #[cfg(all(feature = "native-secrets", not(test)))]
+        let review_pairs = (service_id.is_some() && supervisor.is_some() && !paths.is_remote())
+            .then(|| Arc::new(secret_review::installed::Pairings::default()));
         // Stale project trust grants go before the socket accepts anyone, so
         // the serve loop starts as soon as it does.
         let resources = crate::resources::SessionResources::new(&paths, turns);
@@ -997,6 +1008,10 @@ async fn serve_inner(
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
+                        #[cfg(test)]
+                        review_peer: options.review_peer.clone(),
+                        #[cfg(all(feature = "native-secrets", not(test)))]
+                        review_pairs: review_pairs.clone(),
                         resources: resources.clone(),
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
@@ -1005,7 +1020,7 @@ async fn serve_inner(
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
                         settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
-                        mail_views: supervisor.as_ref().map(Supervisor::mail_views),
+                        mail_views: supervisor.as_ref().map(|s| (daemon, s.mail_views())),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
                         stats_admission: stats_admission.clone(),
@@ -1086,6 +1101,10 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    #[cfg(test)]
+    review_peer: Option<Arc<secret_review::Audit>>,
+    #[cfg(all(feature = "native-secrets", not(test)))]
+    review_pairs: Option<Arc<secret_review::installed::Pairings>>,
     inspector: Arc<crate::prompt_inspection::Inspector>,
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
@@ -1094,7 +1113,7 @@ struct ConnectionServices {
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     settings_hold: Option<goals::SettingsHold>,
-    mail_views: Option<crate::execution::MailViews>,
+    mail_views: Option<(CommandId, crate::execution::MailViews)>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
     stats_admission: Arc<tokio::sync::Semaphore>,
@@ -1316,6 +1335,10 @@ async fn engine_request(
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
+        #[cfg(test)]
+            review_peer: audit,
+        #[cfg(all(feature = "native-secrets", not(test)))]
+        review_pairs,
         inspector,
         mut resources,
         ephemeral_chats,
@@ -1336,6 +1359,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         state,
         models,
     } = services;
+    let (daemon, mail_views) = mail_views.unzip();
     let peer = stream.peer_cred()?;
     let pid = peer.pid();
     let tool_connection = quip_tools::is_tool_process(pid);
@@ -1348,6 +1372,33 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         .and_then(|views| views.gent_reviews())
         .map(|(reviews, settings)| reviews.connection(&durable, settings));
     let mut binding = Binding::default();
+    // Owned by this socket only. Dropping the future on disconnect or
+    // shutdown also drops its reviews, including during an exchange.
+    #[cfg(all(feature = "native-secrets", not(test)))]
+    let review_pid = pid.filter(|_| review_pairs.is_some());
+    #[cfg(any(test, not(feature = "native-secrets")))]
+    let review_pid = pid;
+    let review_peer = secret_review::Peer::capture(
+        &stream,
+        review_pid,
+        tool_connection,
+        #[cfg(test)]
+        audit.as_ref().map(|a| a.pid()),
+    );
+    #[cfg(any(test, feature = "native-secrets"))]
+    let mut evidence = secret_review::installed::Check::new(
+        &review_peer,
+        &admission,
+        &lifecycle,
+        resources.paths(),
+        daemon,
+        #[cfg(test)]
+        audit.as_deref(),
+        #[cfg(not(test))]
+        review_pairs.as_deref(),
+    );
+    let mut secrets = crate::execution::SecretConnection::default();
+    let mut review_root: Option<secret_review::Root> = None;
     let mut anonymous_count = AnonymousCount::default();
     // Persistent binds share a journal, so remember the exact session too.
     let mut inspection_session = None;
@@ -1365,19 +1416,31 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else {
             idle
         };
+        let staged = secrets.staged_deadline();
+        let idle = staged.map_or(idle, |end| {
+            idle.min(end.saturating_duration_since(Instant::now()))
+        });
         let frame = tokio::time::timeout(idle, anonymous_count.read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(audit) = &audit {
+            audit.incoming(&frame);
+        }
         let mut traced = crate::perf_trace::daemon::Request::begin(&frame);
-        let request: ClientRequest = match serde_json::from_slice(&frame) {
+        let mut request: ClientRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
                 if let Some(gent) = &gent {
                     gent.disconnect();
                 }
+                #[cfg(any(test, feature = "native-secrets"))]
+                evidence.reset();
+                secrets.reset();
+                review_root = None;
                 let Some(response) = undecodable(&frame, &error) else {
                     return Err(error.into());
                 };
@@ -1408,6 +1471,70 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         // Session references always name persistent chats. Looking one up
         // must not change which chat subsequent requests use.
         let bound = binding.current();
+        // The primary socket checks daemon identity after a durable
+        // bind. Only a read-only Inspect uses the lifecycle version here.
+        let inspect = request.version == LIFECYCLE_PROTOCOL_VERSION
+            && matches!(
+                &request.action,
+                ClientAction::Lifecycle(LifecycleCommand::Inspect)
+            );
+        let reviewing = matches!(&request.action, ClientAction::SecretReview(_));
+        #[cfg(any(test, feature = "native-secrets"))]
+        let dedicated = evidence.dedicated();
+        // Keep process inspection off ordinary unregistered traffic.
+        #[cfg(any(test, feature = "native-secrets"))]
+        let check_peer = reviewing || evidence.bound();
+        #[cfg(not(any(test, feature = "native-secrets")))]
+        let check_peer = false;
+        let detaching = secret_review::ENABLED
+            && matches!(&request.action, ClientAction::SecretReview(action)
+            if matches!(action.as_ref(), secret_use::Exchange::Detach { .. }));
+        if (request.version != PROTOCOL_VERSION && !inspect)
+            || secret_review::rebinds(&request.action)
+            || bound.is_some()
+            || (check_peer
+                && review_root.is_some()
+                && review_peer.current(stream.get_ref()).is_none())
+        {
+            #[cfg(any(test, feature = "native-secrets"))]
+            evidence.reset();
+            secrets.reset();
+            review_root = None;
+        }
+        // Spend a one-turn opt-in before admission. Even a refused start
+        // cannot transfer it to a later turn on the same connection.
+        // A stage must be followed immediately by its explicit submission.
+        // A spent, lost or changed correlation never becomes a plain start.
+        let review_start = if staged.is_some() {
+            let Some(start) = secrets.native_start(daemon, review_root, &mut request.action) else {
+                return Ok(());
+            };
+            Some(start)
+        } else {
+            // Only the test fixture can promote a plain StartTurn.
+            #[cfg(test)]
+            let start = (!inspect)
+                .then(|| secrets.take_start(daemon, review_root, &request.action))
+                .flatten();
+            #[cfg(not(test))]
+            let start = None;
+            start
+        };
+        let starting_review = review_start.is_some();
+        // Never reinterpret a lost or spent opt-in as a plain submission.
+        #[cfg(any(test, feature = "native-secrets"))]
+        if dedicated && !reviewing && !starting_review {
+            // Only the test sharing fixture looks up assignments here.
+            let assignment = cfg!(test)
+                && request.version == PROTOCOL_VERSION
+                && matches!(
+                    &request.action,
+                    ClientAction::GetAgent { .. } | ClientAction::GetActiveRun { .. }
+                );
+            if !(inspect || assignment) || evidence.attached(stream.get_ref()).is_none() {
+                return Ok(());
+            }
+        }
         let journal = match request.action {
             ClientAction::ResolveSession { .. } => &durable,
             _ => bound.as_ref().map_or(&durable, |chat| &chat.journal),
@@ -1536,6 +1663,34 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::Conflict,
                 "This draft has already been saved.",
             ))
+        } else if let ClientAction::SecretReview(exchange) = request.action {
+            // This exchange has no journal action or replay receipt. In
+            // particular a retry on a fresh socket cannot inherit ownership.
+            if secret_review::ENABLED
+                && let (Some(root), Some(daemon), Some(views)) = (review_root, daemon, &mail_views)
+                && bound.is_none()
+                && inspection_session == Some(root.session)
+                && root.accepts(&exchange)
+                && let Ok(_permit) = admission.enter()
+            {
+                #[cfg(any(test, feature = "native-secrets"))]
+                if !secret_review::installed::allowed(
+                    stream.get_ref(),
+                    evidence.prepare(stream.get_ref(), &exchange),
+                )
+                .await
+                {
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    () = hung_up(&mut stream) => return Ok(()),
+                    reply = secrets.exchange(views, daemon, root, *exchange) => reply.map(|reply| ServerResult::SecretReview(Box::new(reply)))
+                        .ok_or_else(secret_review::denied),
+                }
+            } else {
+                Err(secret_review::denied())
+            }
         } else if (matches!(&request.action, ClientAction::AgentCommand(command)
                 if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
             || matches!(
@@ -1740,6 +1895,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 )),
                 Ok(session) => {
                     let ephemeral = chat.is_some();
+                    if !ephemeral
+                        && session.id == session_id
+                        && let Some(peer) = review_peer.current(stream.get_ref())
+                        && let Some(root) = secret_review::Root::new(&session)
+                    {
+                        secrets.set_peer(peer.clone());
+                        review_root = Some(root);
+                    }
                     inspection_session = Some(session_id);
                     anonymous_count = AnonymousCount::default();
                     binding.bind(chat);
@@ -1799,6 +1962,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if bound.is_none()
+            && let Some(views) = &mail_views
+            && let Err(error) = secret_input::scrub(views, &mut request.action).await
+        {
+            Err(error)
         } else if let Err(error) =
             environment::check_command(journal, &state, &request.action).await
         {
@@ -2092,6 +2260,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::BlobProgress { received })
                 }
                 Ok(complete) => {
+                    let text_filter = if !image
+                        && bound.is_none()
+                        && let Some(views) = &mail_views
+                    {
+                        views.input_filter(inspection_session).await
+                    } else {
+                        Ok(Default::default())
+                    };
                     let encoded = match &request.action {
                         ClientAction::StoreImageBlob { base64 }
                         | ClientAction::StoreTextBlob { base64 } => Some(base64.clone()),
@@ -2129,18 +2305,19 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                                 },
                             ));
                         }
-                        let media_type = if image {
-                            image_media_type(&bytes).ok_or_else(|| {
+                        let (bytes, media_type) = if image {
+                            let media_type = image_media_type(&bytes).ok_or_else(|| {
                                 protocol(
                                     ErrorCode::InvalidRequest,
                                     "expected a PNG, JPEG, GIF or WebP image",
                                 )
-                            })?
-                        } else {
-                            std::str::from_utf8(&bytes).map_err(|_| {
-                                protocol(ErrorCode::InvalidRequest, "text upload must be UTF-8")
                             })?;
-                            "text/plain"
+                            (bytes, media_type)
+                        } else {
+                            (
+                                secret_input::checked_text(&text_filter?, bytes)?,
+                                "text/plain",
+                            )
                         };
                         let reference = blobs
                             .put(bytes.as_slice(), media_type, limit as u64)
@@ -2285,7 +2462,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     };
                     let gent_submission = match (&gent, &request.action) {
                         (Some(gent), ClientAction::StartTurn(command))
-                            if bound.is_none()
+                            if !starting_review
+                                && bound.is_none()
                                 && !tool_connection
                                 && !quip_tools::is_tool_process(pid) =>
                         {
@@ -2293,8 +2471,19 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         }
                         _ => None,
                     };
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    if starting_review
+                        && !secret_review::installed::allowed(
+                            stream.get_ref(),
+                            evidence.transfer(stream.get_ref()),
+                        )
+                        .await
+                    {
+                        return Ok(());
+                    }
                     match control.try_send(Control {
                         gent_submission,
+                        review_start,
                         action: request.action,
                         first,
                         mcp_review,
@@ -2304,7 +2493,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         _activity: activity.as_mut().expect("admitted control").take(),
                         caller: crate::perf_trace::daemon::Caller::current(),
                     }) {
-                        Ok(()) if cancel_on_hangup => tokio::select! {
+                        Ok(()) if cancel_on_hangup || starting_review => tokio::select! {
                             response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,
                             () = hung_up(&mut stream) => return Ok(()),
                         },
@@ -2504,6 +2693,43 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
             (result, _) => result,
         };
+        #[cfg(any(test, feature = "native-secrets"))]
+        {
+            if inspect && evidence.bound() && !evidence.accepts_status(stream.get_ref(), &result) {
+                return Ok(());
+            }
+            if let Ok(ServerResult::SecretReview(reply)) = &result
+                && !secret_review::installed::allowed(
+                    stream.get_ref(),
+                    evidence.reply(stream.get_ref(), reply),
+                )
+                .await
+            {
+                return Ok(());
+            }
+            if starting_review
+                && !secret_review::installed::allowed(
+                    stream.get_ref(),
+                    evidence.confirm(stream.get_ref()),
+                )
+                .await
+            {
+                return Ok(());
+            }
+        }
+        // A rejected protected start consumes the entire staging area.
+        // Do not leave a private value behind for a later request.
+        if detaching || ((starting_review || reviewing) && result.is_err()) {
+            #[cfg(any(test, feature = "native-secrets"))]
+            evidence.reset();
+            secrets.reset();
+            review_root = None;
+        }
+        if matches!(&result, Ok(ServerResult::SecretReview(_)))
+            && (!admission.is_open() || review_peer.current(stream.get_ref()).is_none())
+        {
+            return Ok(());
+        }
         let response = ServerResponse {
             version: if request.version == LIFECYCLE_PROTOCOL_VERSION {
                 LIFECYCLE_PROTOCOL_VERSION
@@ -2517,6 +2743,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             traced.handled();
         }
         let encoded = framing::encode_frame(&response)?;
+        #[cfg(test)]
+        if let Some(audit) = &audit {
+            audit.outgoing(&encoded);
+        }
         if let Some(traced) = traced.take() {
             traced.finish(encoded.len().saturating_sub(1));
         }
@@ -2526,6 +2756,46 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         )
         .await
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
+        if let Ok(ServerResult::SecretReview(reply)) = &response.result
+            && matches!(
+                reply.as_ref(),
+                secret_use::Reply::Receive { .. } | secret_use::Reply::ReceiveAnswer { .. }
+            )
+        {
+            // Never resume JSON decoding after an incomplete exchange.
+            if review_peer.current(stream.get_ref()).is_none()
+                || !stream.buffer().is_empty()
+                || !secret_review::receive(
+                    &secrets,
+                    stream.get_mut(),
+                    &review_peer,
+                    &admission,
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    &evidence,
+                    reply,
+                )
+                .await
+            {
+                return Ok(());
+            }
+        }
+        if let Ok(ServerResult::SecretReview(reply)) = &response.result
+            && let secret_use::Reply::ReceiveNative { batch } = reply.as_ref()
+            && (review_peer.current(stream.get_ref()).is_none()
+                || !stream.buffer().is_empty()
+                || !secret_review::receive_batch(
+                    &secrets,
+                    stream.get_mut(),
+                    &review_peer,
+                    &admission,
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    &evidence,
+                    batch,
+                )
+                .await)
+        {
+            return Ok(());
+        }
         if let Some(written) = written {
             let _ = written.send(());
         }
@@ -2568,6 +2838,8 @@ fn undecodable(frame: &[u8], error: &serde_json::Error) -> Option<ServerResponse
     let envelope: Envelope = serde_json::from_slice(frame).ok()?;
     let result = if envelope.version != PROTOCOL_VERSION {
         version_mismatch(envelope.version)
+    } else if secret_review::malformed(frame) {
+        secret_review::denied()
     } else {
         let detail: String = error.to_string().escape_debug().take(256).collect();
         protocol(
@@ -2788,7 +3060,8 @@ fn dispatch(
         ClientAction::SessionEnvironment(command) => {
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
-        ClientAction::OpenEphemeral { .. }
+        ClientAction::SecretReview(_)
+        | ClientAction::OpenEphemeral { .. }
         | ClientAction::OpenAnonymous { .. }
         | ClientAction::BindSession { .. }
         | ClientAction::BindEphemeral { .. }

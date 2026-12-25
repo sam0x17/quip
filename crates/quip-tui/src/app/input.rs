@@ -78,7 +78,12 @@ impl App {
         self.input.menu.render(width, accent, muted)
     }
 
+    #[cfg(test)]
     pub(super) fn key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
+        !self.public_event(&crossterm::event::Event::Key(key)) && self.dispatch_key(key, actions)
+    }
+
+    pub(super) fn dispatch_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
         if key.kind == KeyEventKind::Release
             || key
                 .modifiers
@@ -89,7 +94,8 @@ impl App {
         // A held Escape should dismiss only the foreground menu. A
         // remapped interrupt can also be a repeatable menu navigation key.
         if key.kind == KeyEventKind::Repeat
-            && (self.keymap.matches(AppImagesView, &key)
+            && ((key.code == KeyCode::Char('x') && self.keymap.matches(AppMessageCopy, &key))
+                || self.keymap.matches(AppImagesView, &key)
                 || (key.code == KeyCode::Esc
                     && (self.keymap.matches(AppInterrupt, &key)
                         || self.keymap.matches(TuiSelectCancel, &key))))
@@ -353,6 +359,7 @@ impl App {
                             && matches!(action, TuiInputSubmit | TuiEditorDeleteCharBackward))
                 }
                 AppAgentsFocus => self.can_focus_agents(),
+                AppDismissUpdateNotes => self.can_dismiss_update_notes(),
                 AppMemoryMigration => self.migration_available() && self.can_open_delayed_dialog(),
                 AppEditQueued => !menu_active && self.editable_queue().is_some(),
                 TuiSelectCancel => menu_active,
@@ -362,7 +369,28 @@ impl App {
                     _ => true,
                 },
             });
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected_key(key, matched) {
+            return false;
+        }
         let Some(action) = matched else {
+            // Explicit bindings, including Shift+Left for a queued
+            // message, take priority over extending a draft selection.
+            if key.modifiers == KeyModifiers::SHIFT && !self.switching && !self.restoring_inputs {
+                let movement: Option<fn(&mut Editor)> = match key.code {
+                    KeyCode::Left => Some(Editor::left),
+                    KeyCode::Right => Some(Editor::right),
+                    KeyCode::Home => Some(Editor::home),
+                    KeyCode::End => Some(Editor::end),
+                    _ => None,
+                };
+                if let Some(movement) = movement {
+                    self.selection.clear();
+                    self.input.menu.close();
+                    self.editor.extend_selection(movement);
+                    return false;
+                }
+            }
             if let Some(ch) = printable(key) {
                 if let Err(error) = self.editor.type_character(ch) {
                     self.status = error.to_string();
@@ -458,6 +486,12 @@ impl App {
             }
             AppAgentsFocus => self.toggle_agents(),
             AppImagesView => self.enlarge_image(None),
+            AppDismissUpdateNotes => {
+                if key.kind == KeyEventKind::Press {
+                    self.dismiss_update_notes();
+                }
+                return false;
+            }
             AppMemoryMigration => {
                 if key.kind == KeyEventKind::Press {
                     self.open_migration();
@@ -748,6 +782,10 @@ impl App {
     pub(super) fn complete_selection(&mut self) -> bool {
         match self.input.menu.apply(&mut self.editor) {
             Ok(submit) => submit,
+            Err(EditError::Protected) => {
+                self.discard_public_input();
+                false
+            }
             Err(error) => {
                 self.status = error.to_string();
                 false
@@ -758,14 +796,14 @@ impl App {
 
 /// Crossterm decodes a legacy ESC CR as Alt+Enter. Let a named binding
 /// (usually follow-up) take it first. A literal line feed can also reach the editor.
-fn raw_newline(key: KeyEvent) -> bool {
+pub(super) fn raw_newline(key: KeyEvent) -> bool {
     matches!(
         (key.code, key.modifiers),
         (KeyCode::Char('\n'), KeyModifiers::NONE) | (KeyCode::Enter, KeyModifiers::ALT)
     )
 }
 
-fn printable(key: KeyEvent) -> Option<char> {
+pub(super) fn printable(key: KeyEvent) -> Option<char> {
     if let KeyCode::Char(ch) = key.code
         && !ch.is_control()
         && (key.modifiers - KeyModifiers::SHIFT).is_empty()

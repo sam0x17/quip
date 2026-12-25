@@ -20,7 +20,7 @@ pub use files::{real_path, write_target};
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
-pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob};
+pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob, private_command};
 pub use shell_guard::run_shell_guard;
 pub use spool::{JOB_SPOOL_COMMAND, Spool, SpooledOutput, run_job_spool};
 pub use tool_process::{is_tool_process, track_tool_job};
@@ -40,11 +40,55 @@ use std::{
 };
 pub use tokio_util::sync::CancellationToken as Cancellation;
 
+/// Edges that may split a value in a captured stream or its inline preview.
+#[derive(Clone, Copy, Default)]
+pub struct CaptureEdges {
+    pub cut_start: bool,
+    pub cut_end: bool,
+}
+
+impl CaptureEdges {
+    // A range can omit either edge even if the entire range fits in the
+    // attachment. A stopped shell can drain its pipes after a partial write.
+    fn captured(details: &Value, limited: bool) -> Self {
+        Self {
+            cut_start: details["byte_offset"].as_u64().is_some_and(|n| n > 0)
+                || details["offset"].as_u64().is_some_and(|n| n > 1),
+            cut_end: limited
+                || details["has_more"] == true
+                || details["output_complete"] == false
+                || details["timed_out"] == true
+                || details["setup_timed_out"] == true
+                || details["cancelled"] == true
+                || details["background_interrupted"] == true,
+        }
+    }
+
+    /// Only shells keep a tail. Other native captures keep the head.
+    pub fn preview(details: &Value) -> Self {
+        let mut edges = Self::captured(details, details["output_limit"] == true);
+        if details["display_truncated"] == true {
+            if details["exit_code"].is_number() {
+                edges.cut_start = true;
+            } else {
+                edges.cut_end = true;
+            }
+        }
+        edges
+    }
+}
+
 /// Storage is supplied by the runtime; native tools never own a session journal.
 pub trait ArtifactSink: Send + Sync {
     /// Raw tool output must stay in memory through capture and publication.
     fn is_ephemeral(&self) -> bool {
         false
+    }
+
+    /// Choose raw staging before the command starts. A persistent sink
+    /// can still require in-memory staging when its policy may change.
+    fn keep_capture_in_memory(&self) -> bool {
+        self.is_ephemeral()
     }
 
     fn store(
@@ -53,6 +97,17 @@ pub trait ArtifactSink: Send + Sync {
         reader: &mut dyn Read,
         max_bytes: u64,
     ) -> Result<BlobRef, ToolError>;
+
+    /// Store the captured bytes, independently of any shorter preview.
+    /// A filtering sink needs to distinguish a cut edge from confirmed EOF.
+    fn store_capture(
+        &self,
+        reader: &mut dyn Read,
+        max_bytes: u64,
+        _edges: CaptureEdges,
+    ) -> Result<BlobRef, ToolError> {
+        self.store("application/octet-stream", reader, max_bytes)
+    }
 
     /// Verify the reference's length/digest before returning its bytes.
     fn open(&self, reference: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError>;
@@ -64,6 +119,14 @@ pub type ObserverFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ToolError>>
 /// The caller must durably record StartTool before invoking NativeTools::execute.
 pub trait ProcessObserver: Send + Sync {
     fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_>;
+
+    /// Recheck authorization after writing a private command's public frame,
+    /// immediately before each attempt to send its grant byte. A blocked
+    /// pipe can require another check of the same already reserved grant.
+    /// Ordinary commands never call this hook.
+    fn before_private_grant(&self) -> ObserverFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// A live display can observe captured stdout and stderr before the final result.
     fn output(&self, _bytes: &[u8]) {}

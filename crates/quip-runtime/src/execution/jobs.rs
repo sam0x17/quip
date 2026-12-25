@@ -152,15 +152,20 @@ impl JobMonitor {
         run: &Run,
         secrets: Arc<SecretRedactor>,
         place: JobPlace,
-    ) -> Arc<dyn JobHost> {
-        Arc::new(RunJobs {
+    ) -> Option<Arc<dyn JobHost>> {
+        // Keep foreground capture for the entire binding, including the
+        // period before the first value arrives and after a clear.
+        if secrets.has_active_binding() {
+            return None;
+        }
+        Some(Arc::new(RunJobs {
             monitor: self.clone(),
             session: run.session_id,
             branch: run.branch_id,
             run: run.id,
             secrets,
             place,
-        })
+        }))
     }
 
     /// A detached job can outlive its turn. Keep inspections nonblocking
@@ -379,7 +384,13 @@ impl JobMonitor {
         secrets: Arc<SecretRedactor>,
         mut job: BackgroundJob,
     ) -> std::result::Result<String, BackgroundJob> {
-        if self.stopping.load(Ordering::SeqCst) {
+        // A detached job can hand raw output to a persistent spooler
+        // before the tail and result filters run. This reader keeps a
+        // new attachment out until the journal owns the running job.
+        if self.stopping.load(Ordering::SeqCst)
+            || secrets.has_active_binding()
+            || secrets.has_active()
+        {
             return Err(job);
         }
         let id = JobId::new();

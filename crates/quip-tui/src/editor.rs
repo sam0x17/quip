@@ -22,10 +22,14 @@ const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditError {
     TooLong,
+    Protected,
 }
 
 impl fmt::Display for EditError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::Protected {
+            return formatter.write_str("Secret input discarded.");
+        }
         formatter.write_str("input exceeds the 4 MiB editor limit")
     }
 }
@@ -69,8 +73,47 @@ struct HistoryEntry {
     unclaimed: bool,
 }
 
+fn fresh_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).expect("editor identity exhausted");
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(current) => id = current,
+        }
+    }
+}
+
+// A clone can retain public text, history and the revision, but must
+// never inherit authority over the original editor's secret bindings.
+#[cfg(any(test, feature = "native-secrets"))]
+#[derive(Debug)]
+struct Instance(u64);
+
+#[cfg(any(test, feature = "native-secrets"))]
+impl Default for Instance {
+    fn default() -> Self {
+        Self(fresh_id())
+    }
+}
+
+#[cfg(any(test, feature = "native-secrets"))]
+impl Clone for Instance {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Editor {
+    #[cfg(any(test, feature = "native-secrets"))]
+    instance: Instance,
+    /// Distinguish a new public edit even when it replaces a label with
+    /// identical text. Undo and recalled text cannot restore authority.
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub(crate) revision: u64,
     text: String,
     cursor: usize,
     preferred_column: Option<usize>,
@@ -86,6 +129,9 @@ pub(crate) struct Editor {
     edits: EditHistory,
     /// The other end of a mouse selection, whose moving end is the cursor.
     anchor: Option<usize>,
+    // A delayed clipboard reply must never cut a newer selection, even
+    // if it happens to cover the same bytes.
+    selection_epoch: u64,
     /// The first byte of the view's top row, which a mouse gesture fixed so the text under the
     /// pointer stays put. The view keeps it while the cursor stays in the window.
     pin: Cell<Option<usize>>,
@@ -124,6 +170,9 @@ struct EditHistory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EditorView {
     pub lines: Vec<String>,
+    /// Source grapheme byte and the corresponding rendered byte span.
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub source: Vec<Vec<(usize, Range<usize>)>>,
     /// Zero-based display coordinates within `lines`, in terminal cells.
     pub cursor: (u16, u16),
     /// The cells of a mouse selection, as a row of `lines` and a range of its columns.
@@ -140,6 +189,16 @@ pub(crate) struct Hit {
 }
 
 impl Editor {
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub(crate) fn identity(&self) -> u64 {
+        self.instance.0
+    }
+
+    #[cfg(any(test, feature = "native-secrets"))]
+    fn revised(&mut self) {
+        self.revision = fresh_id();
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -170,6 +229,17 @@ impl Editor {
         (!range.is_empty()).then_some(range)
     }
 
+    pub fn selection_epoch(&self) -> Option<u64> {
+        self.selection().map(|_| self.selection_epoch)
+    }
+
+    /// Extend from the original anchor even when crossing it.
+    pub fn extend_selection(&mut self, movement: fn(&mut Self)) {
+        let anchor = self.anchor.unwrap_or(self.cursor);
+        movement(self);
+        self.select(anchor, self.cursor);
+    }
+
     /// The selected text, if any.
     pub fn selected_text(&self) -> Option<&str> {
         self.selection().map(|range| &self.text[range])
@@ -178,6 +248,7 @@ impl Editor {
     /// Select from `anchor` to `cursor`, which is where the cursor goes. Both are held to
     /// grapheme boundaries.
     pub fn select(&mut self, anchor: usize, cursor: usize) {
+        self.selection_epoch = fresh_id();
         self.cursor = next_boundary(&self.text, cursor.min(self.text.len()));
         self.anchor = Some(next_boundary(&self.text, anchor.min(self.text.len())));
         self.preferred_column = None;
@@ -186,6 +257,21 @@ impl Editor {
 
     pub fn clear_selection(&mut self) {
         self.anchor = None;
+    }
+
+    fn check_edit(&self, range: Range<usize>, text: &str) -> Result<(), EditError> {
+        if crate::terminal::markers::marked_edit(
+            &self.text[..range.start],
+            text,
+            &self.text[range.end..],
+        ) {
+            return Err(EditError::Protected);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_insertion(&self, text: &str) -> Result<(), EditError> {
+        self.check_edit(self.selection().unwrap_or(self.cursor..self.cursor), text)
     }
 
     /// The range a typed or pasted text replaces: the selection, or the cursor.
@@ -202,6 +288,9 @@ impl Editor {
             self.anchor = None;
             return false;
         };
+        if self.check_edit(range.clone(), "").is_err() {
+            return true;
+        }
         self.anchor = None;
         // The selection is a kill of its own, not more of the last one.
         self.edits.last = LastEdit::Other;
@@ -215,6 +304,9 @@ impl Editor {
             self.anchor = None;
             return false;
         };
+        if self.check_edit(range.clone(), "").is_err() {
+            return true;
+        }
         self.anchor = None;
         self.replace(range.start, range.end, "", false);
         self.edits.last = LastEdit::Other;
@@ -225,6 +317,7 @@ impl Editor {
     /// is replaced.
     pub fn insert(&mut self, text: &str) -> Result<(), EditError> {
         let removed = self.selection().map_or(0, |range| range.len());
+        self.check_insertion(text)?;
         let normalized = normalize(text, MAX_INPUT_BYTES - (self.text.len() - removed))?;
         if normalized.is_empty() {
             return Ok(());
@@ -238,10 +331,9 @@ impl Editor {
     pub fn type_character(&mut self, ch: char) -> Result<(), EditError> {
         let mut encoded = [0; 4];
         let removed = self.selection().map_or(0, |range| range.len());
-        let normalized = normalize(
-            ch.encode_utf8(&mut encoded),
-            MAX_INPUT_BYTES - (self.text.len() - removed),
-        )?;
+        let character = ch.encode_utf8(&mut encoded);
+        self.check_insertion(character)?;
+        let normalized = normalize(character, MAX_INPUT_BYTES - (self.text.len() - removed))?;
         if normalized.is_empty() {
             return Ok(());
         }
@@ -262,7 +354,6 @@ impl Editor {
         consume_quote: bool,
         inside_quote: bool,
     ) -> Result<(), EditError> {
-        self.anchor = None;
         if start > self.cursor || !self.text.is_char_boundary(start) {
             return Ok(());
         }
@@ -271,9 +362,11 @@ impl Editor {
             end += 1;
         }
         let free = MAX_INPUT_BYTES - (self.text.len() - (end - start));
+        self.check_edit(start..end, value)?;
         let normalized = normalize(value, free)?;
+        self.anchor = None;
         self.replace(start, end, &normalized, false);
-        if inside_quote {
+        if inside_quote && !normalized.is_empty() {
             self.cursor = next_boundary(&self.text, start + normalized.len() - 1);
         }
         self.edits.last = LastEdit::Other;
@@ -292,6 +385,8 @@ impl Editor {
         let normalized = normalize(text, MAX_INPUT_BYTES)?;
         self.anchor = None;
         self.pin.set(None);
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.revised();
         self.layout.get_mut().clear();
         self.leave_history();
         self.reset_undo();
@@ -305,6 +400,8 @@ impl Editor {
     pub fn take(&mut self) -> String {
         self.anchor = None;
         self.pin.set(None);
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.revised();
         self.layout.get_mut().clear();
         self.leave_history();
         self.reset_undo();
@@ -468,6 +565,7 @@ impl Editor {
         if self.text.len() - removed + entry.text.len() > MAX_INPUT_BYTES {
             return Err(EditError::TooLong);
         }
+        self.check_insertion(&entry.text)?;
         let HistoryEntry { text, queued, .. } = entry.clone();
         let target = self.target();
         let start = target.start;
@@ -492,6 +590,7 @@ impl Editor {
         if self.text.len() - (end - start) + next.text.len() > MAX_INPUT_BYTES {
             return Err(EditError::TooLong);
         }
+        self.check_edit(start..end, &next.text)?;
         let HistoryEntry { text, queued, .. } = next.clone();
         self.edits.kills.rotate_right(1);
         self.replace(start, end, &text, false);
@@ -525,6 +624,24 @@ impl Editor {
         if start == end {
             return;
         }
+        {
+            if self.check_edit(start..end, "").is_err() {
+                return;
+            }
+            if self.edits.last == LastEdit::Kill
+                && let Some(previous) = self.edits.kills.back()
+            {
+                let killed = &self.text[start..end];
+                let (left, right) = if prepend {
+                    (killed, previous.text.as_str())
+                } else {
+                    (previous.text.as_str(), killed)
+                };
+                if crate::terminal::markers::marked_edit(left, "", right) {
+                    return;
+                }
+            }
+        }
         let killed = self.text[start..end].to_owned();
         self.edits.kill_bytes += killed.len();
         if self.edits.last == LastEdit::Kill
@@ -553,6 +670,10 @@ impl Editor {
     }
 
     fn replace(&mut self, start: usize, end: usize, value: &str, coalesce: bool) {
+        // Forward and backward deletion can also form a marker.
+        if value.is_empty() && self.check_edit(start..end, value).is_err() {
+            return;
+        }
         self.leave_history();
         // An edit above the window's top row moves the text under it.
         if self.pin.get().is_some_and(|pin| start < pin) {
@@ -868,6 +989,9 @@ impl Editor {
         owner: Option<SessionId>,
         unclaimed: bool,
     ) {
+        if crate::terminal::markers::marked(&text) {
+            return;
+        }
         // A command and a literal message may have the same spelling. Keep
         // both so recalling one never gives it the other's dispatch rules.
         let same = |entry: &HistoryEntry| {
@@ -928,6 +1052,8 @@ impl Editor {
         self.history[index].unclaimed = false;
         self.text.clone_from(&self.history[index].text);
         self.queued = self.history[index].queued;
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.revised();
         self.layout.get_mut().clear();
         self.pin.set(None);
         self.cursor = 0;
@@ -963,6 +1089,8 @@ impl Editor {
     fn show_later_entry(&mut self, index: usize) {
         self.anchor = None;
         self.reset_undo();
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.revised();
         self.layout.get_mut().clear();
         self.pin.set(None);
         if index < self.history.len() {
@@ -1004,6 +1132,8 @@ impl Editor {
         if width == 0 || height == 0 {
             return EditorView {
                 lines: Vec::new(),
+                #[cfg(any(test, feature = "native-secrets"))]
+                source: Vec::new(),
                 cursor: (0, 0),
                 selected: Vec::new(),
             };
@@ -1019,6 +1149,8 @@ impl Editor {
         let checkpoint = cache.points.partition_point(|point| point.row < start);
         let mut position = cache.points[checkpoint.saturating_sub(1)];
         let mut lines = Vec::<String>::new();
+        #[cfg(any(test, feature = "native-secrets"))]
+        let mut source = Vec::new();
         let mut columns = Vec::<u16>::new();
         let mut selected = Vec::<(u16, Range<u16>)>::new();
         while position.byte < self.text.len() {
@@ -1028,13 +1160,22 @@ impl Editor {
             let chosen = selection
                 .as_ref()
                 .is_some_and(|range| range.contains(&position.byte));
+            #[cfg(any(test, feature = "native-secrets"))]
+            let byte = position.byte;
             let grapheme = cache.grapheme(&self.text, position.byte);
             position.advance(grapheme, width, |row, fragment| {
                 if (start..stop).contains(&row) {
                     let index = row - start;
                     while lines.len() <= index {
                         lines.push(String::new());
+                        #[cfg(any(test, feature = "native-secrets"))]
+                        source.push(Vec::new());
                         columns.push(0);
+                    }
+                    #[cfg(any(test, feature = "native-secrets"))]
+                    {
+                        let from = lines[index].len();
+                        source[index].push((byte, from..from + fragment.len()));
                     }
                     lines[index].push_str(fragment);
                     let from = columns[index];
@@ -1054,9 +1195,13 @@ impl Editor {
         let rows = position.place(&self.text, width, cursor_column).0 + 1;
         while lines.len() < (rows.saturating_sub(start)).min(height) {
             lines.push(String::new());
+            #[cfg(any(test, feature = "native-secrets"))]
+            source.push(Vec::new());
         }
         EditorView {
             lines,
+            #[cfg(any(test, feature = "native-secrets"))]
+            source,
             cursor: (cursor.1 as u16, (cursor.0 - start) as u16),
             selected,
         }
@@ -1224,6 +1369,7 @@ impl Editor {
         *self.layout.get_mut() = cache;
         self.pin.set(Some(pin.min(byte)));
         self.cursor = byte;
+        self.selection_epoch = fresh_id();
         self.anchor = anchor;
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
@@ -1236,6 +1382,8 @@ impl Editor {
     }
 
     fn invalidate_edit(&mut self, offset: usize) {
+        #[cfg(any(test, feature = "native-secrets"))]
+        self.revised();
         let mut cursor = GraphemeCursor::new(offset, self.text.len(), true);
         let affected = if cursor
             .is_boundary(&self.text, 0)
@@ -1554,86 +1702,20 @@ impl LayoutCache {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Escape {
-    None,
-    Start,
-    Csi,
-    String,
-    StringTerminator,
-}
-
 pub(crate) fn normalize(input: &str, limit: usize) -> Result<String, EditError> {
     // Bound work even for an enormous paste made entirely of discarded controls.
     if input.len() > MAX_INPUT_BYTES * 4 {
         return Err(EditError::TooLong);
     }
+    if crate::terminal::markers::marked_edit("", input, "") {
+        return Err(EditError::Protected);
+    }
     let mut output = String::with_capacity(input.len().min(limit));
-    let mut escape = Escape::None;
-    let mut previous_cr = false;
-    for character in input.chars() {
-        match escape {
-            Escape::Start => {
-                escape = match character {
-                    '[' => Escape::Csi,
-                    ']' | 'P' | 'X' | '^' | '_' => Escape::String,
-                    _ => Escape::None,
-                };
-                continue;
-            }
-            Escape::Csi => {
-                if ('@'..='~').contains(&character) {
-                    escape = Escape::None;
-                }
-                continue;
-            }
-            Escape::String => {
-                escape = match character {
-                    '\u{7}' | '\u{9c}' => Escape::None,
-                    '\u{1b}' => Escape::StringTerminator,
-                    _ => Escape::String,
-                };
-                continue;
-            }
-            Escape::StringTerminator => {
-                escape = if character == '\\' {
-                    Escape::None
-                } else {
-                    Escape::String
-                };
-                continue;
-            }
-            Escape::None => {}
+    for character in quip_runtime::prompt::markers::normalized_characters(input) {
+        if output.len() + character.len_utf8() > limit {
+            return Err(EditError::TooLong);
         }
-        match character {
-            '\u{1b}' => {
-                escape = Escape::Start;
-                continue;
-            }
-            '\u{9b}' => {
-                escape = Escape::Csi;
-                continue;
-            }
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                escape = Escape::String;
-                continue;
-            }
-            _ => {}
-        }
-        let normalized = match character {
-            '\r' => Some('\n'),
-            '\n' if previous_cr => None,
-            '\n' | '\t' => Some(character),
-            _ if character.is_control() => None,
-            _ => Some(character),
-        };
-        previous_cr = character == '\r';
-        if let Some(character) = normalized {
-            if output.len() + character.len_utf8() > limit {
-                return Err(EditError::TooLong);
-            }
-            output.push(character);
-        }
+        output.push(character);
     }
     Ok(output)
 }
@@ -2352,5 +2434,85 @@ mod tests {
         assert_eq!(editor.selection(), None);
         editor.undo();
         assert_eq!(editor.text(), "alpha  gamma");
+    }
+}
+
+#[cfg(test)]
+mod protected_input {
+    use super::*;
+
+    #[test]
+    fn public_prefills_and_history_do_not_retain_reserved_fields() {
+        let mut editor = Editor::new();
+        editor.record_history("previous");
+        editor.set_text("draft").unwrap();
+        editor.select(1, 4);
+        let owner = SessionId::new();
+        for text in [
+            "secret`fixture`",
+            "/secret fixture",
+            "s\x1b[0mecret```fixture",
+            "before /secret\tfixture",
+        ] {
+            assert_eq!(editor.insert(text), Err(EditError::Protected));
+            assert_eq!(
+                editor.complete(1, text, false, false),
+                Err(EditError::Protected)
+            );
+            assert_eq!(editor.set_text(text), Err(EditError::Protected));
+            assert_eq!(
+                editor.set_draft(text, Some(QueuedText::Literal)),
+                Err(EditError::Protected)
+            );
+            editor.record_history(text);
+            editor.record_recovered(text, None);
+            editor.record_command(text);
+            editor.remember_unsent(owner, text, None);
+            assert_eq!(editor.selection(), Some(1..4));
+            assert_eq!(editor.text(), "draft");
+            assert_eq!(editor.history.len(), 1);
+            assert_eq!(editor.history_bytes, "previous".len());
+            assert_eq!(editor.edits.undo_bytes, 0);
+            assert!(editor.edits.undo.is_empty());
+            assert!(editor.unsent().next().is_none());
+            assert!(!format!("{editor:?}").contains("fixture"));
+        }
+        editor.record_history("/secret");
+        editor.history_previous();
+        assert_eq!(editor.text(), "previous");
+        editor.history_next();
+        assert_eq!(editor.text(), "draft");
+    }
+
+    #[test]
+    fn replacement_checks_both_edges_before_mutating_selection_undo_or_kill_ring() {
+        let mut e = Editor::new();
+        e.set_text("secXet`tail").unwrap();
+        e.select(3, 4);
+        assert_eq!(e.type_character('r'), Err(EditError::Protected));
+        assert_eq!(e.insert("r\x1b[0m"), Err(EditError::Protected));
+        assert_eq!(e.complete(3, "r", false, false), Err(EditError::Protected));
+        assert_eq!(e.selection(), Some(3..4));
+        e.set_text("secXret`tail").unwrap();
+        e.select(3, 4);
+        e.kill_word_left();
+        e.backspace();
+        assert_eq!(e.selection(), Some(3..4));
+        assert!(e.edits.kills.is_empty());
+        assert_eq!(e.edits.kill_bytes, 0);
+        e.clear_selection();
+        e.backspace();
+        e.left();
+        e.delete();
+        assert_eq!(e.text(), "secXret`tail");
+        assert!(e.edits.undo.is_empty());
+        e.set_text("r").unwrap();
+        e.kill_to_start();
+        e.set_text("secXet`tail").unwrap();
+        e.select(3, 4);
+        assert_eq!(e.yank(), Err(EditError::Protected));
+        assert_eq!(e.edits.kill_bytes, 1);
+        assert_eq!(e.text(), "secXet`tail");
+        assert_eq!(e.selection(), Some(3..4));
     }
 }

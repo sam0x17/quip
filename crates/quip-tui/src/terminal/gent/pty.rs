@@ -327,6 +327,7 @@ test "${{10}} ${{11}}" = "--expect-node {}"
     let mut events = Events::new().unwrap();
     eprintln!("<arm-reader>");
     assert!(matches!(events.next().await,Some(Ok(Event::Key(k))) if k.code == KeyCode::F(10)));
+    eprintln!("<got-f10>");
     let mut winsize = termios::tcgetwinsize(&input).unwrap();
     winsize.ws_col = 95;
     tcsetwinsize(&input, winsize).unwrap();
@@ -334,6 +335,7 @@ test "${{10}} ${{11}}" = "--expect-node {}"
         events.next().await,
         Some(Ok(Event::Resize(95, 40)))
     ));
+    eprintln!("<got-resize>");
     // The network response may win select with an outstanding read.
     // Cancelling this future must leave no task touching the keyboard.
     assert!(

@@ -1,3 +1,6 @@
+mod private;
+pub use private::private_command;
+
 use super::shell_guard::ShellGuard;
 use super::tool_process::{MARKER, ToolGroup};
 use super::{
@@ -469,6 +472,155 @@ pub(super) enum GateSource<'a> {
     Git,
 }
 
+fn gate_directory(context: &ToolContext) -> Result<PathBuf, ToolError> {
+    validate_environment(context).map_err(preflight_error)?;
+    let cwd = std::fs::canonicalize(&context.cwd)
+        .map_err(ToolError::from)
+        .map_err(preflight_error)?;
+    if !context.exec_helper.is_absolute() || !context.exec_helper.is_file() {
+        return Err(refusal(
+            "execution helper must be an existing absolute executable path".into(),
+        ));
+    }
+    Ok(cwd)
+}
+
+enum ErrorPipe {
+    Separate,
+    Merged,
+    Discard,
+}
+
+fn spawn_gate(
+    context: &ToolContext,
+    cwd: PathBuf,
+    guard: Option<ShellGuard>,
+    model_tool: bool,
+    errors: ErrorPipe,
+) -> Result<(OwnedProcess, ChildStdout, Option<ChildStderr>), ToolError> {
+    let group = guard
+        .as_ref()
+        .map_or(0, |guard| guard.group.as_raw_nonzero().get());
+    // The pipes are made while no process starts, so no other start of this
+    // crate inherits them, and the command starts while no pipe is made, so
+    // it inherits no other call's; it would keep that call's output open.
+    let ((gate_reader, gate), (stdout, stdout_writer), stderr) =
+        super::spawning::exclusive(|| -> io::Result<_> {
+            // A call that may detach writes stdout and stderr to one pipe,
+            // which a spooler can take over whole.
+            let stderr = match errors {
+                ErrorPipe::Separate => Some(io::pipe()?),
+                ErrorPipe::Merged | ErrorPipe::Discard => None,
+            };
+            Ok((io::pipe()?, io::pipe()?, stderr))
+        })
+        .map_err(startup_io)?;
+    let (stderr, stderr_writer) = match stderr {
+        Some((reader, writer)) => (Some(reader), Stdio::from(writer)),
+        None if matches!(errors, ErrorPipe::Discard) => (None, Stdio::null()),
+        None => (
+            None,
+            Stdio::from(stdout_writer.try_clone().map_err(startup_io)?),
+        ),
+    };
+    // The command takes the only ends it writes to: those the parent held
+    // close with the `Command`, or the pipes would never end.
+    let (child, tool_group) = super::spawning::shared(|| {
+        let mut command = Command::new(&context.exec_helper);
+        command
+            .arg("__exec-gate")
+            .env_clear()
+            .envs(context.environment.iter().map(|(key, value)| (key, value)))
+            .env("PWD", &cwd)
+            .current_dir(cwd)
+            .stdin(Stdio::from(gate_reader))
+            .stdout(Stdio::from(stdout_writer))
+            .stderr(stderr_writer)
+            .process_group(group);
+        if model_tool {
+            command.env(MARKER, "1");
+        }
+        command.spawn().map(|child| {
+            // A guarded command joins the placeholder's group. That
+            // leader, not the shell, reserves its group number.
+            let group = if group == 0 { child.id() } else { group as u32 };
+            (child, model_tool.then(|| ToolGroup::register(group)))
+        })
+    })
+    .map_err(startup_io)?;
+    // Install ownership before converting stdio to async handles: registration
+    // can fail after spawn, and std::process::Child does not kill on drop.
+    let mut process = OwnedProcess::new(child).map_err(startup_io)?;
+    process.guard = guard;
+    process._tool_group = tool_group;
+    process.gate = Some(
+        ChildStdin::from_std(std::process::ChildStdin::from(OwnedFd::from(gate)))
+            .map_err(|_| refusal("could not register execution gate stdin".into()))?,
+    );
+    let stdout = ChildStdout::from_std(std::process::ChildStdout::from(OwnedFd::from(stdout)))
+        .map_err(|_| refusal("could not register shell stdout".into()))?;
+    let stderr = stderr
+        .map(|reader| ChildStderr::from_std(std::process::ChildStderr::from(OwnedFd::from(reader))))
+        .transpose()
+        .map_err(|_| refusal("could not register shell stderr".into()))?;
+
+    Ok((process, stdout, stderr))
+}
+
+/// No command can run while the observer is binding its identity.
+/// Keep the grant separate from this public frame in every guarded mode.
+async fn send_gate_frame(
+    process: &mut OwnedProcess,
+    gate_payload: &[u8],
+    observer: &dyn ProcessObserver,
+    cancellation: &Cancellation,
+    deadline: Instant,
+) -> (Option<ProcessIdentity>, Stop, bool) {
+    let mut recorded = None;
+    let mut stop = match process_identity(process.pid, process.group()) {
+        Ok(identity) => {
+            recorded = Some(identity.clone());
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Stop::Cancelled,
+                _ = sleep_until(deadline) => Stop::TimedOut,
+                result = observer.spawned(identity) => {
+                    if result.is_ok() { Stop::Finished } else { Stop::BindFailed }
+                }
+            }
+        }
+        Err(_) => Stop::BindFailed,
+    };
+    let bind_failed_before_frame = stop == Stop::BindFailed;
+    if stop == Stop::Finished {
+        // The observer may itself cancel the token and still return Ok in the
+        // same poll. Do not release a command after that cancellation.
+        if cancellation.is_cancelled() {
+            stop = Stop::Cancelled;
+        } else if Instant::now() >= deadline {
+            stop = Stop::TimedOut;
+        }
+    }
+    if stop == Stop::Finished {
+        stop = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Stop::Cancelled,
+            _ = sleep_until(deadline) => Stop::TimedOut,
+            write = process.gate.as_mut().expect("gate is owned until release").write_all(gate_payload) => {
+                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
+            }
+        };
+    }
+    if stop == Stop::Finished {
+        if cancellation.is_cancelled() {
+            stop = Stop::Cancelled;
+        } else if Instant::now() >= deadline {
+            stop = Stop::TimedOut;
+        }
+    }
+    (recorded, stop, bind_failed_before_frame)
+}
+
 /// Only model shell commands can detach into a background job.
 pub(super) async fn execute_gated(
     gate_payload: Vec<u8>,
@@ -513,15 +665,7 @@ pub(super) async fn execute_gated(
     let deadline = started
         .checked_add(setup_limit)
         .ok_or_else(|| refusal("execution setup timeout is too large".into()))?;
-    validate_environment(context).map_err(preflight_error)?;
-    let cwd = std::fs::canonicalize(&context.cwd)
-        .map_err(ToolError::from)
-        .map_err(preflight_error)?;
-    if !context.exec_helper.is_absolute() || !context.exec_helper.is_file() {
-        return Err(refusal(
-            "execution helper must be an existing absolute executable path".into(),
-        ));
-    }
+    let cwd = gate_directory(context)?;
     let capture = OutputCapture::new(context, DisplayMode::Tail).map_err(preflight_error)?;
     let guard = if guarded {
         Some(
@@ -532,114 +676,25 @@ pub(super) async fn execute_gated(
     } else {
         None
     };
-    let group = guard
-        .as_ref()
-        .map_or(0, |guard| guard.group.as_raw_nonzero().get());
     let host = detachable.and(context.jobs.clone());
-    // The pipes are made while no process starts, so no other start of this
-    // crate inherits them, and the command starts while no pipe is made, so
-    // it inherits no other call's; it would keep that call's output open.
-    let ((gate_reader, gate), (stdout, stdout_writer), stderr) =
-        super::spawning::exclusive(|| -> io::Result<_> {
-            // A call that may detach writes stdout and stderr to one pipe,
-            // which a spooler can take over whole.
-            let stderr = match host {
-                Some(_) => None,
-                None => Some(io::pipe()?),
-            };
-            Ok((io::pipe()?, io::pipe()?, stderr))
-        })
-        .map_err(startup_io)?;
-    let (stderr, stderr_writer) = match stderr {
-        Some((reader, writer)) => (Some(reader), writer),
-        None => (None, stdout_writer.try_clone().map_err(startup_io)?),
+    let errors = if host.is_some() {
+        ErrorPipe::Merged
+    } else {
+        ErrorPipe::Separate
     };
-    // The command takes the only ends it writes to: those the parent held
-    // close with the `Command`, or the pipes would never end.
-    let (child, tool_group) = super::spawning::shared(|| {
-        let mut command = Command::new(&context.exec_helper);
-        command
-            .arg("__exec-gate")
-            .env_clear()
-            .envs(context.environment.iter().map(|(key, value)| (key, value)))
-            .env("PWD", &cwd)
-            .current_dir(cwd)
-            .stdin(Stdio::from(gate_reader))
-            .stdout(Stdio::from(stdout_writer))
-            .stderr(Stdio::from(stderr_writer))
-            .process_group(group);
-        if model_tool {
-            command.env(MARKER, "1");
-        }
-        command.spawn().map(|child| {
-            // A guarded command joins the placeholder's group. That
-            // leader, not the shell, reserves its group number.
-            let group = if group == 0 { child.id() } else { group as u32 };
-            (child, model_tool.then(|| ToolGroup::register(group)))
-        })
-    })
-    .map_err(startup_io)?;
-    // Install ownership before converting stdio to async handles: registration
-    // can fail after spawn, and std::process::Child does not kill on drop.
-    let mut process = OwnedProcess::new(child).map_err(startup_io)?;
-    process.guard = guard;
-    process._tool_group = tool_group;
-    process.gate = Some(
-        ChildStdin::from_std(std::process::ChildStdin::from(OwnedFd::from(gate)))
-            .map_err(|_| refusal("could not register execution gate stdin".into()))?,
-    );
-    let stdout = ChildStdout::from_std(std::process::ChildStdout::from(OwnedFd::from(stdout)))
-        .map_err(|_| refusal("could not register shell stdout".into()))?;
-    let stderr = stderr
-        .map(|reader| ChildStderr::from_std(std::process::ChildStderr::from(OwnedFd::from(reader))))
-        .transpose()
-        .map_err(|_| refusal("could not register shell stderr".into()))?;
-
-    let mut recorded = None;
-    let mut stop = match process_identity(process.pid, process.group()) {
-        Ok(identity) => {
-            recorded = Some(identity.clone());
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Stop::Cancelled,
-                _ = sleep_until(deadline) => Stop::TimedOut,
-                result = context.process_observer.spawned(identity) => {
-                    if result.is_ok() { Stop::Finished } else { Stop::BindFailed }
-                }
-            }
-        }
-        Err(_) => Stop::BindFailed,
-    };
+    let (mut process, stdout, stderr) = spawn_gate(context, cwd, guard, model_tool, errors)?;
+    let (recorded, mut stop, failed_before_frame) = send_gate_frame(
+        &mut process,
+        &gate_payload,
+        &*context.process_observer,
+        &cancellation,
+        deadline,
+    )
+    .await;
     // Later writes to the gate can also report BindFailed. Only here,
     // before sending any part of a model command, do we know the helper
     // never received it. User shells and Git have their own recovery.
-    let bind_failed_before_frame = detachable.is_some() && stop == Stop::BindFailed;
-    if stop == Stop::Finished {
-        // The observer may itself cancel the token and still return Ok in the
-        // same poll. Do not release a command after that cancellation.
-        if cancellation.is_cancelled() {
-            stop = Stop::Cancelled;
-        } else if Instant::now() >= deadline {
-            stop = Stop::TimedOut;
-        }
-    }
-    if stop == Stop::Finished {
-        stop = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Stop::Cancelled,
-            _ = sleep_until(deadline) => Stop::TimedOut,
-            write = process.gate.as_mut().expect("gate is owned until release").write_all(&gate_payload) => {
-                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
-            }
-        };
-    }
-    if stop == Stop::Finished {
-        if cancellation.is_cancelled() {
-            stop = Stop::Cancelled;
-        } else if Instant::now() >= deadline {
-            stop = Stop::TimedOut;
-        }
-    }
+    let bind_failed_before_frame = detachable.is_some() && failed_before_frame;
     let mut running = Running {
         process,
         stdout,

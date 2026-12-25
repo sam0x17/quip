@@ -24,7 +24,9 @@ pub(super) struct BranchSummaries {
     pub(super) tasks: JoinSet<SummaryResult>,
 }
 
-pub(super) type SummaryResult = std::result::Result<PreparedSummary, ProtocolError>;
+// Keep the same reader across retries and through the journal commit.
+pub(super) type SummaryResult =
+    std::result::Result<(PreparedSummary, Arc<quip_agent::redact::SecretRedactor>), ProtocolError>;
 pub(crate) type SummaryCompletion = std::result::Result<(Id, SummaryResult), JoinError>;
 
 pub(crate) enum PreparedSummary {
@@ -204,7 +206,7 @@ impl Supervisor {
         } else {
             match summary {
                 Err(error) => active.request.terminal(SummaryState::Failed(error.message)),
-                Ok(summary) => {
+                Ok((summary, reader)) => {
                     let request = active.request.clone();
                     let journal = active
                         .ephemeral
@@ -212,7 +214,10 @@ impl Supervisor {
                         .map_or(&self.journal, |chat| &chat.journal);
                     let step_ms = active.started.elapsed().as_millis() as u64;
                     match journal
-                        .call(move |store| request.commit(store, summary, step_ms))
+                        .call(move |store| {
+                            let _reader = reader;
+                            request.commit(store, summary, step_ms)
+                        })
                         .await
                     {
                         Ok(status) => status,
@@ -379,6 +384,14 @@ impl Supervisor {
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             let root = journal.call(move |store| store.get_session(session).map(|session| session.root_id))
                 .await.map_err(store_error)?;
+            let redactor = observation.as_ref().map_or_else(
+                quip_agent::redact::SecretRedactor::default,
+                |chat| {
+                    let (_, environment) = chat.environment.checkpoint_environment();
+                    chat_models::secret_redactor(environment, Some(chat))
+                },
+            );
+            let secrets = coordination.reader_secrets(root, redactor)?;
             let mut priority = None;
             let mut turn = None;
             let mut pool_retries = 0;
@@ -410,7 +423,7 @@ impl Supervisor {
                     result = load_source(&journal, &candidate, &options, policy) => result?,
                 };
                 if let SummarySource::Unchanged(result) = source {
-                    return Ok(result);
+                    return Ok((result, secrets));
                 }
                 // The previous ticket owns a position in the same queue. A
                 // new request behind it would wait for itself indefinitely.
@@ -506,7 +519,8 @@ impl Supervisor {
                 let summarization_cancel = compaction::Cancellation::default();
                 let cancelled = || token.is_cancelled() || revoked.is_cancelled();
                 let mut summarizer =
-                    LiveSummarizer::new(&provider, pool, security.as_ref(), &cancelled);
+                    LiveSummarizer::new(&provider, pool, security.as_ref(), &cancelled)
+                        .with_secrets(Some(&secrets));
                 let estimator = estimator
                     .as_deref()
                     .unwrap_or(LocalEstimator::for_policy(policy));
@@ -514,6 +528,7 @@ impl Supervisor {
                     journal: &journal,
                     coordination: &coordination,
                     external: observation.as_ref(),
+                    secrets: &secrets,
                     maximum,
                     larger_policies: routed.then_some(larger_policies.as_slice()),
                     block_images,
@@ -550,6 +565,9 @@ impl Supervisor {
                 if revoked.is_cancelled() {
                     return Err(engine_disabled());
                 }
+                // The final observation and controller notes are outside
+                // the provider stream's own revocation checks.
+                verify_summary_filter(&summarizer)?;
                 if summarizer.marking_changed() {
                     // The transcript and prompt must agree on marking. Drop
                     // the lease and prepare both anew without using a retry.
@@ -577,7 +595,9 @@ impl Supervisor {
                     pool_retries += 1;
                     continue;
                 }
-                return result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
+                return result
+                    .map(|summary| (summary, secrets.clone()))
+                    .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
         }));
         if let Some(chat) = &ephemeral {
@@ -645,6 +665,18 @@ fn manual_pool_retry_respects_lower_limits_and_provider_backoff() {
 
 fn engine_disabled() -> ProtocolError {
     protocol(ErrorCode::Busy, ENGINE_DISABLED_RUN_REASON)
+}
+
+fn verify_summary_filter(
+    summarizer: &LiveSummarizer<'_>,
+) -> std::result::Result<(), ProtocolError> {
+    if summarizer.lost_filter() {
+        return Err(protocol(
+            ErrorCode::Conflict,
+            "Private entry ended during compaction. Quip withheld the summary.",
+        ));
+    }
+    Ok(())
 }
 
 fn summary_cancelled() -> ProtocolError {
@@ -730,6 +762,7 @@ struct CompactionCosts<'a> {
     journal: &'a JournalHandle,
     coordination: &'a agents::Coordination,
     external: Option<&'a chat_models::ExternalChat>,
+    secrets: &'a quip_agent::redact::SecretRedactor,
     /// The daemon's policy, which a chat's lowered ceiling must leave room
     /// for the system prompt and tool schemas below.
     maximum: CompactionPolicy,
@@ -771,6 +804,9 @@ async fn summarize_source(
             {
                 summary.push_str("\n\nEarlier entries from the abandoned branch fell outside the summary window.");
             }
+            if let Some(summary) = &mut result {
+                charges.secrets.scrub_active(summary);
+            }
             Ok(PreparedSummary::Branch(result))
         }
         SummarySource::Compaction(mut loaded, notes) => {
@@ -798,13 +834,17 @@ async fn summarize_source(
             costs.reserve_request_clock();
             // As a turn does before it compacts, the system prompt and tools
             // are counted first where the backend counts tokens.
-            measure_system_costs_with_pool(
-                &mut costs,
-                &loaded.projection.system,
-                charges.count,
-                charges.pool,
-            )
-            .await?;
+            // While values are live, keep the conservative local estimate.
+            // A separate count request would send unfiltered history.
+            if !charges.secrets.has_active() {
+                measure_system_costs_with_pool(
+                    &mut costs,
+                    &loaded.projection.system,
+                    charges.count,
+                    charges.pool,
+                )
+                .await?;
+            }
             // The shortfall compares the system prompt, tool schemas and
             // notes; images belong to messages that compaction frees. As
             // for a turn, a route with its own policy is checked with its
@@ -846,7 +886,6 @@ async fn summarize_source(
             if cancellation.is_cancelled() {
                 return Err(compaction::CompactionError::Cancelled);
             }
-            let secrets;
             let access = if let Some(chat) = charges.external
                 && allow_observation(
                     charges.journal,
@@ -856,17 +895,17 @@ async fn summarize_source(
                 .await
             {
                 let (cwd, environment) = chat.environment.checkpoint_environment();
-                secrets = chat_models::secret_redactor(environment, Some(chat));
                 Some(compaction::Observation {
                     journal: charges.journal,
                     cwd,
                     environment,
-                    secrets: &secrets,
+                    secrets: charges.secrets,
                 })
             } else {
                 None
             };
             checkpoint.observe(maximum, &loaded, access).await;
+            checkpoint.scrub_active(charges.secrets);
             Ok(PreparedSummary::Compaction(Some(Box::new(
                 checkpoint.into_payload(),
             ))))

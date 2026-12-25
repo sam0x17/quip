@@ -1437,6 +1437,192 @@ impl quip_tools::JobHost for TestJobs {
     }
 }
 
+#[tokio::test]
+async fn private_command_round_trips_only_through_the_guarded_pipes() {
+    // Cross the ordinary inline limit and offer immediate detachment.
+    // Neither the capture nor its consumer should use those output paths.
+    let (mut fixture, sink) = failing_storage();
+    let preview = Arc::new(Printed::default());
+    fixture.context.process_observer = preview.clone();
+    let jobs = TestJobs::new(Duration::ZERO, false);
+    fixture.context.jobs = Some(jobs.clone());
+
+    let mut captured = [0; 259];
+    let n = quip_tools::private_command(
+        r"if read -r line; then exit 1; fi; printf ignored >&2; printf '%0256d\r\n' 0",
+        &fixture.context,
+        Cancellation::new(),
+        None,
+        &mut captured,
+    )
+    .await
+    .unwrap();
+    assert_eq!(n, 258);
+    assert_eq!(&captured[..256], &[b'0'; 256]);
+    assert_eq!(&captured[256..n], b"\r\n");
+
+    // The gate must leave all stdin bytes after the grant for the child.
+    let mut output = [0; 259];
+    let used = quip_tools::private_command(
+        "printf ignored >&2; exec /bin/cat",
+        &fixture.context,
+        Cancellation::new(),
+        Some(&captured[..n]),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&output[..used], &captured[..n]);
+    assert!(preview.0.lock().unwrap().is_empty());
+    assert!(!sink.attempted.load(Ordering::SeqCst));
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 0);
+    assert!(fs::read_dir(fixture.root.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn private_command_refuses_both_grants_if_the_observer_fails() {
+    for input in [None, Some(b"fixture input".as_slice())] {
+        let fixture = Fixture::new();
+        fixture.observer.fail.store(true, Ordering::SeqCst);
+        let mut output = [1; 32];
+        let error = quip_tools::private_command(
+            "printf forbidden > forbidden",
+            &fixture.context,
+            Cancellation::new(),
+            input,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ToolError::Refused(_)));
+        assert_eq!(output, [0; 32]);
+        let processes = fixture.observer.processes.lock().unwrap();
+        assert_eq!(processes.len(), 1);
+        assert_reaped(processes[0].pid);
+        assert!(!fixture.root.path().join("forbidden").exists());
+    }
+}
+
+struct GrantCheck {
+    bound: Arc<common::RecordingObserver>,
+    entered: tokio::sync::Notify,
+    disconnected: Cancellation,
+}
+
+impl ProcessObserver for GrantCheck {
+    fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_> {
+        self.bound.spawned(process)
+    }
+
+    fn before_private_grant(&self) -> ObserverFuture<'_> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.disconnected.cancelled().await;
+            Err(ToolError::Uncertain("observer-marker".into()))
+        })
+    }
+
+    fn output(&self, _: &[u8]) {
+        panic!("a private command must not publish a preview")
+    }
+}
+
+#[tokio::test]
+async fn private_command_stops_on_disconnect_or_cancellation_after_binding() {
+    for input in [None, Some(b"input-marker".as_slice())] {
+        for cancel in [false, true] {
+            let (mut fixture, sink) = failing_storage();
+            let check = Arc::new(GrantCheck {
+                bound: fixture.observer.clone(),
+                entered: Default::default(),
+                disconnected: Cancellation::new(),
+            });
+            fixture.context.process_observer = check.clone();
+            let stop = Cancellation::new();
+            let mut output = [1; 64];
+            let error = tokio::time::timeout(Duration::from_secs(10), async {
+                let run = quip_tools::private_command(
+                    "printf started > forbidden; printf output-marker; exec /bin/cat",
+                    &fixture.context,
+                    stop.clone(),
+                    input,
+                    &mut output,
+                );
+                tokio::pin!(run);
+                tokio::select! {
+                    () = check.entered.notified() => {}
+                    _ = &mut run => panic!("the private command skipped the final check"),
+                }
+                assert_eq!(check.bound.processes.lock().unwrap().len(), 1);
+                if cancel {
+                    stop.cancel();
+                } else {
+                    check.disconnected.cancel();
+                }
+                run.await.unwrap_err()
+            })
+            .await
+            .unwrap();
+            if cancel {
+                assert!(matches!(error, ToolError::Cancelled));
+            } else {
+                assert!(matches!(error, ToolError::Refused(_)));
+            }
+            assert!(!format!("{error:?}").contains("marker"));
+            assert_eq!(output, [0; 64]);
+            assert!(!sink.attempted.load(Ordering::SeqCst));
+            assert_reaped(check.bound.processes.lock().unwrap()[0].pid);
+            assert!(!fixture.context.cwd.join("forbidden").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_command_check_does_not_run_for_an_ordinary_guarded_shell() {
+    let mut fixture = Fixture::new();
+    fixture.tools = NativeTools::new().with_shell_guard();
+    let check = Arc::new(GrantCheck {
+        bound: fixture.observer.clone(),
+        entered: Default::default(),
+        disconnected: Cancellation::new(),
+    });
+    check.disconnected.cancel();
+    fixture.context.process_observer = check.clone();
+    let result = fixture
+        .call("bash", json!({"command":"true"}))
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+    assert_eq!(check.bound.processes.lock().unwrap().len(), 1);
+    tokio::select! {
+        biased;
+        () = check.entered.notified() => panic!("ordinary shell asked for a private grant"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn private_command_withholds_both_streams_after_a_failed_exit() {
+    let (mut fixture, sink) = failing_storage();
+    let preview = Arc::new(Printed::default());
+    fixture.context.process_observer = preview.clone();
+    let mut output = [1; 512];
+    let error = quip_tools::private_command(
+        "printf diagnostic-marker >&2; /bin/cat; exit 7",
+        &fixture.context,
+        Cancellation::new(),
+        Some(&b"input-marker".repeat(32)),
+        &mut output,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Uncertain(_)));
+    assert!(!format!("{error:?}").contains("marker"));
+    assert_eq!(output, [0; 512]);
+    assert!(preview.0.lock().unwrap().is_empty());
+    assert!(!sink.attempted.load(Ordering::SeqCst));
+}
+
 /// A spooled job's output goes to a file through a spooler. A job watched
 /// to its end reports its exit code and the end of all it wrote, standard
 /// error included; a released one keeps writing with no owner.

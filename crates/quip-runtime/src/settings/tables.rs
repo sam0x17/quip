@@ -295,7 +295,18 @@ impl SettingsStore {
         let mut recent = self.recent();
         let read = self.read_settings(&mut recent);
         let absence = self.absence(&read);
-        recent.agents(read, Instant::now(), absence)
+        let result = recent.agents(read, Instant::now(), absence);
+        if !matches!(
+            result,
+            AgentsRead::Ready {
+                newer: None,
+                unread: None,
+                ..
+            }
+        ) {
+            self.invalidate_reviews();
+        }
+        result
     }
 
     /// The agent tables for offering tools and computing their revisions:
@@ -407,6 +418,9 @@ impl SettingsStore {
         let read = self.read_settings_unless(|key| {
             last.is_some_and(|(read_at, at)| read_at == *key && !racy(key, at))
         });
+        if !matches!(read, Ok(Some(_))) {
+            self.invalidate_reviews();
+        }
         recent.read_at = None;
         match read? {
             None => Ok(None),

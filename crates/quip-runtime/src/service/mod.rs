@@ -10,6 +10,7 @@ mod linger;
 mod manager;
 mod ownership;
 mod registration;
+mod review;
 mod runner;
 mod setup;
 #[cfg(test)]
@@ -20,6 +21,15 @@ pub use chat_import::{ChatImportFailure, ChatImportReceipt, ChatImportReport};
 pub use cutover::MigrationRollbackReport;
 pub use lifecycle::{LifecycleControl, LifecycleFuture};
 pub use linger::{ENABLE_LINGER_COMMAND, Linger, SHOW_LINGER_COMMAND, linger};
+pub use review::InstalledDaemon;
+#[cfg(any(test, feature = "native-secrets"))]
+pub use review::client::InstalledClient;
+#[cfg(all(
+    test,
+    feature = "review-fixtures",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) use review::client::tests::installed::mounted;
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
 };

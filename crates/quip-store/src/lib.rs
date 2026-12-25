@@ -39,6 +39,7 @@ mod txn;
 mod user_shell;
 
 pub use agents::delivery::MailLimits;
+pub use agents::secret_use::{SecretFacts, SecretInvocation, SecretParticipant, SecretScope};
 pub use agents::turns::{AgentClaim, AgentSetupFailure, AgentTurnClaim};
 pub use agents::{
     AgentActor, AgentExecution, AgentListEntry, AgentPolicy, BindingProblem, ChildFollowUp,

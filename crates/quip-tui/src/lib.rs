@@ -33,6 +33,8 @@ mod transcript;
 pub mod update_prompt;
 
 pub use agent_lines::resume_badges;
+#[cfg(feature = "native-secrets")]
+pub use app::run_native_secrets;
 pub use app::upgrade::{Drafts, Reopen};
 pub use probe_eta::{PROBE_QUIET_SECONDS, probe_eta_text};
 pub use theme::setting::parse_use_theme;
@@ -262,9 +264,17 @@ pub fn prompt_template_name(input: &str) -> Option<&str> {
 /// Check a replacement from the local installation off the UI thread.
 pub type ClientVerifier = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// The launching client's local profile owns dismissals, including over SSH.
+/// Editions advance independently of the package version on source installs.
+pub trait UpdateNotesStore: Send + Sync {
+    fn dismissed_through(&self) -> Result<u64, String>;
+    fn dismiss_through(&self, edition: u64) -> Result<(), String>;
+}
+
 /// Terminal launch services.
 #[derive(Default)]
 pub struct ClientOptions {
+    pub update_notes: Option<Arc<dyn UpdateNotesStore>>,
     pub source: Option<Arc<dyn settings::Source>>,
     pub presentation: Presentation,
     pub login: Option<SshLogin>,

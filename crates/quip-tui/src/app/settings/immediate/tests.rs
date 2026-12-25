@@ -451,7 +451,7 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
     change(&mut app, Setting::CopyOnSelect, &actions);
     assert_eq!(
         modal(&app).preference_note().unwrap(),
-        "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+Y"
+        "Automatically copy selected text in fullscreen mode. When off, copy transcript selections with Ctrl+Y"
     );
     assert!(!app.preferences.ui.copy_on_select);
     assert!(modal(&app).original == modal(&app).draft);

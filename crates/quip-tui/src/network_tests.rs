@@ -41,6 +41,8 @@ fn session() -> (Session, Branch) {
 fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
+        review: None,
+        review_lifetime: None,
         paths,
         connect_command: None,
         chat_flags: Default::default(),
@@ -674,7 +676,8 @@ async fn incorrect_private_upload_receipt_restores_the_typed_template_without_st
         worker.attached = Some(session.clone());
         worker.private_scope = Some(session.id);
         worker.handle(Action::Submit {
-            check_goal: None,
+            review: None,
+check_goal: None,
             session, branch, text: original.into(), attachments: vec![image],
             supersede: None,
             from_queue: None,
@@ -776,7 +779,8 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
             objective: "review".into(), state: AgentState::Running, model: "fixture".into(), updated_at: 1,
         });
         worker.handle(Action::Submit {
-            check_goal: None,
+            review: None,
+check_goal: None,
             session: child, branch, text: format!("{prefix}{draft}"), attachments: vec![image],
             supersede: None,
             from_queue: None,
@@ -2258,7 +2262,8 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             assert!(worker.editor_prompt(session, draft, Vec::new()).template_input().is_none());
         }
         worker.handle(Action::Submit {
-            check_goal: None,
+            review: None,
+check_goal: None,
             session: worker.attached.clone().unwrap(),
             branch: worker.branch.clone().unwrap(),
             text: corrected.clone(),
@@ -2513,6 +2518,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
         worker.attached = Some(session.clone());
         worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session,
                 branch,
@@ -5571,6 +5577,7 @@ async fn expand_twice_then_send(
 
 fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
     move |session, branch| Action::Submit {
+        review: None,
         check_goal: None,
         session,
         branch,
@@ -7289,6 +7296,7 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
         });
         worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: child,
                 branch,
@@ -10249,6 +10257,9 @@ mod chat_flags_tests;
 #[path = "network/launch_prompt_tests.rs"]
 mod launch_prompt_tests;
 
+#[path = "network/reviewed_tests.rs"]
+mod reviewed_tests;
+
 #[path = "network/supersede_tests.rs"]
 mod supersede_tests;
 
@@ -11762,6 +11773,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
             .push_back(cwd_refusal(&moved));
         case.worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: shown_chat.clone(),
                 branch: branch.clone(),
@@ -11854,6 +11866,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
             ));
         case.worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: shown_chat.clone(),
                 branch: branch.clone(),
@@ -11876,6 +11889,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
             .push_back(cwd_refusal(&shown_chat));
         case.worker
             .handle(Action::Submit {
+                review: None,
                 check_goal: None,
                 session: shown_chat.clone(),
                 branch: branch.clone(),
@@ -12102,7 +12116,8 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
         case.daemon.lock().unwrap().refusals.push_back(refusal());
         case.worker
             .handle(Action::Submit {
-                check_goal: None,
+                review: None,
+check_goal: None,
                 session: shown_chat.clone(),
                 branch: branch.clone(),
                 text: "draft text".into(),
@@ -12927,6 +12942,7 @@ async fn reads_during_an_update_name_the_update_instead_of_the_connection_error(
             Action::CapacityCheck,
             Action::Capacity(CapacityCommand::Status),
             Action::Submit {
+                review: None,
                 check_goal: None,
                 session,
                 branch,
@@ -13053,6 +13069,7 @@ async fn restored_literals_skip_template_and_skill_lookup_on_send_and_requeue() 
         for text in ["/skill:fixture go", "/review file"] {
             let (sent, _) = expand_twice_then_send(
                 |session, branch| Action::Submit {
+                    review: None,
                     check_goal: None,
                     session,
                     branch,

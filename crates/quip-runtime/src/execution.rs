@@ -13,6 +13,8 @@ mod mcp_controls;
 pub(crate) mod reload;
 mod supersede;
 mod user_shell;
+use agents::secrets::ReviewStart;
+pub(crate) use agents::secrets::{ReviewRoot, SecretConnection};
 pub(crate) use agents::{MailViews, child_instruction, deliver_external_without_engine};
 pub(crate) use branch_summary::SummaryHistory;
 pub(crate) use chat_models::{
@@ -366,12 +368,13 @@ impl ExecutionConfig {
 }
 
 enum TurnStart {
-    Prompt(Option<CommandId>),
+    Prompt(Option<CommandId>, Option<Box<ReviewStart>>),
     Held(GoalTarget),
     Resume,
 }
 
 pub(crate) struct Control {
+    pub review_start: Option<Box<ReviewStart>>,
     pub action: ClientAction,
     pub launch: Arc<LaunchResources>,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
@@ -411,6 +414,13 @@ struct ActiveRun {
     goal: Option<GoalId>,
     /// For a goal attempt, the settings ceiling its checks last read.
     last_ceiling: Option<Arc<goals::LastCeiling>>,
+}
+
+enum RunOrigin {
+    Interactive(Option<Box<ReviewStart>>),
+    Goal,
+    Assignment,
+    Unattended,
 }
 
 struct PreparedExecution {
@@ -1111,7 +1121,7 @@ impl Supervisor {
             ClientAction::StartTurn(request) => {
                 self.start(
                     *request,
-                    TurnStart::Prompt(control.gent_submission),
+                    TurnStart::Prompt(control.gent_submission, control.review_start),
                     control.ephemeral,
                     control.launch,
                 )
@@ -1281,20 +1291,27 @@ impl Supervisor {
         ephemeral: Option<Arc<EphemeralChat>>,
         launch: Arc<LaunchResources>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
-        let gent_submission = match start {
-            TurnStart::Prompt(ticket) if ephemeral.is_none() => ticket,
-            _ => None,
-        };
         let command_id = request.id;
-        let held = match (start, &request.command) {
-            (TurnStart::Prompt(_), Command::BeginTurn { .. })
-            | (TurnStart::Resume, Command::ResumeRun { .. }) => None,
+        let (held, gent_submission, review) = match (start, &request.command) {
+            (TurnStart::Prompt(ticket, review), Command::BeginTurn { .. }) => {
+                if review
+                    .as_ref()
+                    .is_some_and(|start| ticket.is_some() || !start.accepts(&request))
+                {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "Secret review start changed.",
+                    ));
+                }
+                (None, ticket.filter(|_| ephemeral.is_none()), review)
+            }
+            (TurnStart::Resume, Command::ResumeRun { .. }) => (None, None, None),
             (
                 TurnStart::Held(target),
                 Command::BeginTurn {
                     from_queue: None, ..
                 },
-            ) => Some(target),
+            ) => (Some(target), None, None),
             _ => {
                 return Err(protocol(
                     ErrorCode::InvalidRequest,
@@ -1311,6 +1328,9 @@ impl Supervisor {
             .await
             .map_err(store_error)?
         {
+            if review.is_some() {
+                return Err(ReviewStart::replayed());
+            }
             return Ok(ServerResult::Command(Box::new(outcome)));
         }
         if let Command::BeginTurn { id, .. } = request.command
@@ -1385,6 +1405,15 @@ impl Supervisor {
                 if previous_owner && store.active_run(session_id)?.is_none() {
                     return Err(quip_store::StoreError::Busy(EXECUTOR_FINISHING.into()));
                 }
+                // Recheck before committing. An older message may be
+                // waiting for delivery since the last terminal refresh.
+                if let Some(start) = &review
+                    && (private || !start.ready(store))
+                {
+                    return Err(quip_store::StoreError::Conflict(
+                        "The chat changed before secret review. Check the chat and send your message again.".into()
+                    ));
+                }
                 // The ephemeral journal cannot settle a call on behalf of
                 // its separate durable effect log. Check the old run in the
                 // same journal job that would accept the replacement.
@@ -1432,10 +1461,19 @@ impl Supervisor {
                         ));
                     }
                 }
-                match held {
+                let result = match held {
                     Some(target) => store.start_held_turn(&request, crate::now_ms(), target),
                     None => store.execute_with_disposition(&request, crate::now_ms()),
+                }?;
+                let mut review = review;
+                if result.disposition == CommandDisposition::Applied
+                    && let Some(start) = &mut review
+                    && let CommandResult::Run(run) = &result.outcome.result
+                    && let Err(error) = start.activate(store, run, std::time::Instant::now)
+                {
+                    return Ok(Err(error));
                 }
+                Ok(Ok((result, review)))
             })
             .await
             .map_err(|error| match error {
@@ -1456,7 +1494,7 @@ impl Supervisor {
             error.message.push('\n');
             error.message.push_str(&note);
         }
-        let execution = execution?;
+        let (execution, review) = execution??;
         if execution.disposition == CommandDisposition::Applied {
             let CommandResult::Run(run) = &execution.outcome.result else {
                 return Err(protocol(
@@ -1469,7 +1507,16 @@ impl Supervisor {
                     .gent_reviews
                     .applied(ticket, command_id, run);
             }
-            self.spawn_run(run, prepared, None, None, false, None);
+            self.spawn_run(
+                run,
+                prepared,
+                None,
+                None,
+                RunOrigin::Interactive(review),
+                None,
+            );
+        } else if review.is_some() {
+            return Err(ReviewStart::replayed());
         }
         // A resumed root may let agents paused only by its pause resume.
         self.notify_agent_scheduler();
@@ -1677,17 +1724,17 @@ impl Supervisor {
             environment,
             settings: self.providers_source(),
         });
-        let secrets = Arc::new(chat_models::secret_redactor(
-            &environment,
-            external.as_ref(),
-        ));
+        let secrets = self.coordination.reader_secrets(
+            session.root_id,
+            chat_models::secret_redactor(&environment, external.as_ref()),
+        )?;
         let mut tool_context = ToolContext {
             cwd,
             shell,
             exec_helper: self.config.exec_helper.clone(),
             environment,
             limits: ToolLimits::default(),
-            artifacts: Arc::new(StoredArtifacts(blobs)),
+            artifacts: StoredArtifacts(blobs).for_chat(Some(&secrets)),
             process_observer: Arc::new(UnboundProcess),
             jobs: None,
         };
@@ -1717,7 +1764,7 @@ impl Supervisor {
         prepared: PreparedExecution,
         goal: Option<goals::GoalTurn>,
         wake_prompt: Option<String>,
-        coordinated_turn: bool,
+        origin: RunOrigin,
         answer: Option<AnswerMode>,
     ) {
         let PreparedExecution {
@@ -1746,14 +1793,14 @@ impl Supervisor {
         // A long `bash` call of a persistent chat's work turn may detach into
         // a background job. An answer run's single turn does not run one.
         if ephemeral.is_none() && answer.is_none() {
-            tool_context.jobs = Some(self.jobs.host(
+            tool_context.jobs = self.jobs.host(
                 run,
                 secrets.clone(),
                 jobs::JobPlace {
                     directory: directory.clone(),
                     shared_writer,
                 },
-            ));
+            );
         }
         let goal_id = goal.as_ref().map(|turn| turn.id);
         let retry_output = goal.as_ref().is_some_and(|turn| turn.retry_output);
@@ -1835,6 +1882,36 @@ impl Supervisor {
         let mut inference = self
             .chat_inference_for(journal, &turn)
             .with_external(external);
+        let cancellation = EphemeralChat::cancellation(ephemeral.as_ref());
+        let token = cancellation.clone();
+        let generation_stop = cancellation.child_token();
+        let stop = generation_stop.clone();
+        // The executor task, rather than any clone of its tools, owns the
+        // registration. Closing that task invalidates pending reviews.
+        let coordinated_turn = matches!(origin, RunOrigin::Assignment | RunOrigin::Unattended);
+        let registration = if ephemeral.is_none()
+            && !answering
+            && goal_id.is_none()
+            && prompt.is_none()
+            && permissions == AgentPermissions::FULL
+            && !research_workspace
+        {
+            match origin {
+                RunOrigin::Interactive(Some(start)) if root_session && child.is_none() => Some(
+                    self.coordination
+                        .register_work(run, None, Some(*start), &generation_stop),
+                ),
+                RunOrigin::Assignment if child.is_some() => Some(self.coordination.register_work(
+                    run,
+                    child.as_ref(),
+                    None,
+                    &generation_stop,
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // Agent selection must see the same providers and settings as /model.
         let coordinated = ephemeral.is_none().then(|| {
             self.agent_tools_for(
@@ -1842,6 +1919,7 @@ impl Supervisor {
                 &tool_context,
                 inference.clone(),
                 root_session && !answering && goal_id.is_none(),
+                registration.as_ref(),
             )
         });
         let turn_models = inference.bind_turn_models();
@@ -1908,10 +1986,6 @@ impl Supervisor {
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
         let preparation_admission = self.preparation_admission.clone();
-        let cancellation = EphemeralChat::cancellation(ephemeral.as_ref());
-        let token = cancellation.clone();
-        let generation_stop = cancellation.child_token();
-        let stop = generation_stop.clone();
         let stop_after_tool = goal_id.map(|_| Cancellation::new());
         let boundary = stop_after_tool.clone();
         let steering = if answering {
@@ -1921,6 +1995,7 @@ impl Supervisor {
         };
         let task = self.tasks.spawn(async move {
             let mut watch = None;
+            let _registration = registration;
             let result = async {
                 if let Some(mut tools) = coordinated {
                     if !answering && permissions.files != AgentFileAccess::None {

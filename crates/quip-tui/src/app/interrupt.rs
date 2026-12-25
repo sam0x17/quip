@@ -361,6 +361,59 @@ impl App {
         }
     }
 
+    /// The daemon has already taken the entire requested set. Preserve
+    /// ordinary siblings, but do not give a surviving template permission
+    /// to expand merely because it became the only remaining message.
+    pub(super) fn restore_filtered_queue(
+        &mut self,
+        items: &[QueuedInput],
+        paused: Option<BranchId>,
+    ) -> bool {
+        let safe: Vec<_> = items
+            .iter()
+            .filter(|item| super::queued_draft::public_item(item))
+            .collect();
+        if safe.len() == items.len() {
+            return false;
+        }
+        self.pending = false;
+        self.restoring_inputs = false;
+        // Account for every consumed ID, including discarded entries.
+        // Only a complete take after a pause settles unidentified previews.
+        if let Some((branch, previews)) = &mut self.input_queue
+            && paused.is_none_or(|id| id == *branch)
+        {
+            previews.retain(|preview| match preview.id {
+                Some(id) => !items.iter().any(|item| item.id == id),
+                None => paused.is_none(),
+            });
+        }
+        if !safe.is_empty() {
+            if let Some(session) = &self.session {
+                self.attachments.restore(
+                    session.id,
+                    safe.iter()
+                        .flat_map(|item| item.attachments.iter().cloned())
+                        .map(Attachment::stored)
+                        .collect(),
+                );
+            }
+            let ordinary: Vec<_> = safe
+                .into_iter()
+                .map(|item| QueuedInput {
+                    id: item.id,
+                    kind: item.kind,
+                    text: item.text.clone(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                })
+                .collect();
+            self.restore_queue_text(&ordinary, paused.is_some());
+        }
+        self.discard_public_input();
+        true
+    }
+
     /// An explicit take keeps whitespace in the draft. After a pause a
     /// whitespace-only draft gives way to the queue, as in the size check.
     pub(super) fn restore_queue_text(&mut self, items: &[QueuedInput], after_pause: bool) {
@@ -405,6 +458,9 @@ impl App {
     /// Puts the queue taken after a pause in the editor, above the draft.
     /// An empty queue leaves the editor and the status alone.
     pub(super) fn restore_after_pause(&mut self, branch: BranchId, items: Vec<QueuedInput>) {
+        if self.restore_filtered_queue(&items, Some(branch)) {
+            return;
+        }
         if let Some(session) = &self.session {
             self.attachments.restore(
                 session.id,

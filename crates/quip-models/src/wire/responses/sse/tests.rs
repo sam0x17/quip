@@ -63,6 +63,35 @@ fn call_item(call_id: &str, name: &str, arguments: &str) -> Value {
            "arguments": arguments})
 }
 
+#[test]
+fn secret_arguments_must_agree_across_stream_and_final_items() {
+    let raw = crate::secret_use::EXAMPLE;
+    let duplicate = raw.replace(r#""owner":"#, r#""owner":"other","owner":"#);
+    let item = |args: &str| call_item("call_a", "secret_request", args);
+    for changed in [
+        done(0, item(raw)),
+        json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":raw}),
+        done(0, call_item("call_a", "read", &duplicate)),
+        done(0, call_item("call_b", "secret_request", &duplicate)),
+    ] {
+        let mut stream = mapper();
+        feed(
+            &mut stream,
+            &[added(0, item("")), arguments_delta(0, &duplicate)],
+        );
+        assert!(stream.partial().tool_calls[0].arguments.is_empty());
+        assert_eq!(
+            stream.on_event(&changed).unwrap_err(),
+            crate::secret_use::invalid()
+        );
+    }
+    for input in [raw, duplicate.as_str()] {
+        let mut stream = mapper();
+        feed(&mut stream, &[done(0, item(input)), completed()]);
+        assert_eq!(stream.finish().is_ok(), input == raw);
+    }
+}
+
 /// EP §5.3.2's synthetic stream, event by event.
 #[test]
 fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {

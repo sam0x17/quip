@@ -267,7 +267,7 @@ async fn an_update_leaves_a_saved_chat_alone_and_restricts_the_next_blank_chat()
         };
         let (actions, receiver) = mpsc::channel(8);
         let (updates, mut rx) = mpsc::channel(256);
-        let (_, work) = prepare(paths, launch, Some(id), None, receiver, updates);
+        let (_, work) = prepare(paths, launch, Some(id), None, receiver, updates, None);
         let client = tokio::spawn(work);
         let next = async |rx: &mut mpsc::Receiver<Update>| loop {
             if let Update::Attached { session, .. } = rx.recv().await.unwrap() {

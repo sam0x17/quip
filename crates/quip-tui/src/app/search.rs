@@ -84,6 +84,10 @@ impl Default for Search {
 }
 
 impl Search {
+    pub(super) fn input_editor(&self) -> &Editor {
+        &self.input
+    }
+
     pub(super) fn new(keymap: &Keymap) -> Self {
         let mut search = Self {
             input: Editor::new(),

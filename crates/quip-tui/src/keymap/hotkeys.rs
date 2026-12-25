@@ -122,6 +122,20 @@ impl Keymap {
         let mut out =
             self.shortcut_tables("Clear draft or pause goal. Press twice to pause and exit.");
         out.push_str("\n| `/close` | Exit and leave saved work running |");
+        out.push_str("\n| `Shift+Left/Right` / `Shift+Home/End` | Select draft text |");
+        if self
+            .keys(AppMessageCopy)
+            .iter()
+            .any(|k| k.raw() == "ctrl+x")
+        {
+            out.push_str("\n| `Ctrl+X` | Cut selected draft text |");
+        }
+        if !Action::ALL
+            .iter()
+            .any(|&a| self.keys(a).iter().any(|k| k.raw() == "super+x"))
+        {
+            out.push_str("\n| `Cmd+X` | Cut selected draft text when the terminal forwards it |");
+        }
         write!(
             out,
             "\n| {} | Show earlier output or collapse a long streaming reply |",
@@ -141,6 +155,7 @@ impl Keymap {
         for action in [
             AppAgentsFocus,
             AppImagesView,
+            AppDismissUpdateNotes,
             AppMemoryMigration,
             AppEditQueued,
             AppSessionNew,
@@ -235,6 +250,24 @@ mod tests {
             .join("\n");
         assert!(text.contains("as Ctrl+| does"), "{text}");
         assert!(text.contains("Alt+`/Space show more"), "{text}");
+    }
+
+    #[test]
+    fn update_notes_shortcut_follows_the_binding() {
+        let defaults = Keymap::defaults(Platform::default());
+        assert!(
+            defaults
+                .hotkeys(false)
+                .contains("`F8` | Dismiss update notes")
+        );
+        let rebound = Keymap::test_bindings(&[(AppDismissUpdateNotes, "f3")]);
+        assert!(
+            rebound
+                .hotkeys(true)
+                .contains("`F3` | Dismiss update notes")
+        );
+        let unbound = Keymap::test_bindings(&[(AppDismissUpdateNotes, "")]);
+        assert!(!unbound.hotkeys(true).contains("Dismiss update notes"));
     }
 
     #[test]

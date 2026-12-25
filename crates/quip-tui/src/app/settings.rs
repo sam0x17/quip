@@ -425,6 +425,25 @@ impl Field {
 }
 
 impl Modal {
+    pub(super) fn input_editor(&self) -> Option<(&Editor, &'static str)> {
+        let Mode::Edit(edit) = &self.mode else {
+            return None;
+        };
+        let kind = match edit.field {
+            Field::Prompt => "settings-prompt",
+            Field::Directories => "settings-directories",
+            Field::ModelAlias => "settings-alias",
+            Field::IdleTimeout => "settings-timeout",
+            Field::OsReserve => "settings-reserve",
+            Field::AgentLimit(agents::Limit::Root) => "settings-root",
+            Field::AgentLimit(agents::Limit::FanOut) => "settings-fanout",
+            Field::AgentLimit(agents::Limit::Depth) => "settings-depth",
+            Field::Budget(budget) => budget.title(),
+            Field::Reasoning(limit) => limit.title(),
+        };
+        Some((&edit.editor, kind))
+    }
+
     pub(super) fn open(
         source: &dyn Source,
         paths: &RuntimePaths,

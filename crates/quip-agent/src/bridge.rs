@@ -3,6 +3,8 @@
 //! No model call or tool dispatch occurs here. Projection issues are execution
 //! blockers; a caller must resolve them before constructing a provider request.
 
+pub(crate) mod active;
+
 use crate::{
     compaction::{SummaryFailure, SummaryFinish, SummaryProvider, SummaryRequest, SummaryResponse},
     context::NativeProjection,
@@ -770,6 +772,25 @@ pub fn neutralize_request(request: &mut CompletionRequest, tokens: &[&str]) {
 pub(crate) const EMPTY_ANSWER: BridgeError =
     BridgeError::Invalid("provider returned no answer or tool calls");
 
+// Compare the concatenated parts without allocating duplicate copies.
+fn parts_agree(response: &AssistantResponse) -> bool {
+    let calls = response.parts.iter().filter_map(|part| match part {
+        AssistantPart::ToolCall { call, .. } => Some(call),
+        _ => None,
+    });
+    let text = response.parts.iter().filter_map(|part| match part {
+        AssistantPart::Text { text, .. } => Some(text.bytes()),
+        _ => None,
+    });
+    let thinking = response.parts.iter().filter_map(|part| match part {
+        AssistantPart::Thinking { text, .. } => Some(text.bytes()),
+        _ => None,
+    });
+    calls.eq(response.tool_calls.iter())
+        && text.flatten().eq(response.text.bytes())
+        && thinking.flatten().eq(response.thinking.bytes())
+}
+
 /// Only complete provider output can become an executable assistant message.
 /// A response with parts keeps their order and seals; its tool calls, its
 /// text and its thinking must agree with the response's fields, which decide
@@ -806,31 +827,7 @@ pub fn assistant_message(
         );
         parts
     } else {
-        let calls = response.parts.iter().filter_map(|part| match part {
-            AssistantPart::ToolCall { call, .. } => Some(call),
-            _ => None,
-        });
-        let text = response
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                AssistantPart::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        // Sealed or not, thinking streams into one field, as text does.
-        let thinking = response
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                AssistantPart::Thinking { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        if !calls.eq(response.tool_calls.iter())
-            || text != response.text
-            || thinking != response.thinking
-        {
+        if !parts_agree(&response) {
             return Err(BridgeError::Invalid(
                 "provider response parts disagree with its output",
             ));
@@ -954,7 +951,7 @@ impl SummaryProvider for ProviderSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(self, request, &mut None, None, || true).await
+        summarize(self, request, &mut None, None, None, || true).await
     }
 }
 
@@ -967,6 +964,9 @@ pub struct LiveSummarizer<'a> {
     cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     changed: bool,
     wait: Option<SummaryWait<'a>>,
+    secrets: Option<&'a crate::redact::SecretRedactor>,
+    // Retain only the revision between chunks, including during retries.
+    revision: Option<crate::redact::ActiveRevision>,
     /// An in-turn transient failure backs off rather than blocking the turn.
     pub(crate) transient: Option<ModelError>,
 }
@@ -990,8 +990,24 @@ impl<'a> LiveSummarizer<'a> {
             cancelled,
             changed: false,
             wait: None,
+            secrets: None,
+            revision: crate::redact::ActiveRevision::read(None),
             transient: None,
         }
+    }
+
+    /// Apply the owning chat's active filter to all chunks and provider failures.
+    pub fn with_secrets(mut self, secrets: Option<&'a crate::redact::SecretRedactor>) -> Self {
+        self.secrets = secrets;
+        self.revision = crate::redact::ActiveRevision::read(secrets);
+        self
+    }
+
+    /// Check again after collecting auxiliary notes and before publication.
+    #[doc(hidden)]
+    pub fn lost_filter(&self) -> bool {
+        self.revision
+            .is_none_or(|revision| revision.lost(self.secrets))
     }
 
     pub(crate) fn with_wait(mut self, wait: SummaryWait<'a>) -> Self {
@@ -1027,15 +1043,22 @@ impl SummaryProvider for LiveSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
+        if self.lost_filter() {
+            self.transient = None;
+            return Err(SummaryFailure::Cancelled);
+        }
         let mut failed = None;
+        let revision = self.revision;
+        let secrets = self.secrets;
         let result = summarize(
             &self.source,
             request,
             &mut failed,
             self.wait.as_mut(),
+            self.secrets,
             || {
                 self.changed = (self.security)().marks() != self.source.marks;
-                !self.changed && !(self.cancelled)()
+                !self.changed && !(self.cancelled)() && revision.is_some_and(|r| !r.lost(secrets))
             },
         )
         .await;
@@ -1052,6 +1075,7 @@ async fn summarize(
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
     progress: Option<&mut SummaryWait<'_>>,
+    secrets: Option<&crate::redact::SecretRedactor>,
     mut current: impl FnMut() -> bool + Send,
 ) -> Result<SummaryResponse, SummaryFailure> {
     let provider = source.provider;
@@ -1064,13 +1088,22 @@ async fn summarize(
     let max_output_tokens = u32::try_from(request.max_output_tokens).map_err(|_| {
         SummaryFailure::InvalidRequest("summary output exceeds provider range".into())
     })?;
+    let privacy = || crate::redact::ActiveRevision::read(secrets);
+    let prepared = privacy().ok_or(SummaryFailure::Cancelled)?;
+    let lost = || prepared.lost(secrets);
+    // The compactor may split a long tool body between two requests.
+    // Apply cut-edge protection before adding the transcript heading.
+    let segment = if let Some(secrets) = secrets.filter(|_| prepared.entries != 0) {
+        let mut segment = request.transcript_segment.to_owned();
+        secrets.scrub_active_excerpt(&mut segment, true, true);
+        std::borrow::Cow::Owned(segment)
+    } else {
+        std::borrow::Cow::Borrowed(request.transcript_segment)
+    };
     let mut messages = vec![
         RequestMessage::system(request.system_prompt),
         RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
-        RequestMessage::user(format!(
-            "Transcript segment:\n{}",
-            request.transcript_segment
-        )),
+        RequestMessage::user(format!("Transcript segment:\n{segment}")),
     ];
     if let Some(focus) = request.focus {
         messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
@@ -1089,7 +1122,13 @@ async fn summarize(
     if let Some(tokens) = source.control_tokens {
         neutralize_request(&mut request, tokens);
     }
-    let mut classify = |error: ModelError| {
+    let mut classify = |mut error: ModelError| {
+        if let Some(secrets) = secrets {
+            active::error(secrets, &mut error);
+        }
+        if lost() {
+            return SummaryFailure::Cancelled;
+        }
         *failed = Some(error.clone());
         if pool.is_some()
             && matches!(
@@ -1120,11 +1159,20 @@ async fn summarize(
     }
     // Counting, a prior chunk and a pending cache write can all span an
     // edit. This check also covers providers without a reservation.
-    if !current() {
+    if !current() || privacy() != Some(prepared) {
         return Err(SummaryFailure::Cancelled);
     }
     if let Some(pool) = pool {
-        pool.begin(prompt, output).map_err(summary_failure)?;
+        pool.begin(prompt, output).map_err(|mut error| {
+            if let Some(secrets) = secrets {
+                active::error(secrets, &mut error);
+            }
+            if lost() {
+                SummaryFailure::Cancelled
+            } else {
+                summary_failure(error)
+            }
+        })?;
     }
     // Only a prepared request can end a stream. A refusal while
     // adjusting the reservation shares the same retry budget above.
@@ -1136,16 +1184,40 @@ async fn summarize(
     };
     // A summary's events reach no one, so it leaves the provider's own
     // notices for the next turn step.
+    if let Some(secrets) = secrets {
+        active::request(secrets, &mut request)
+            .map_err(|reason| SummaryFailure::InvalidRequest(reason.into()))?;
+    }
+    if privacy() != Some(prepared) {
+        return Err(SummaryFailure::Cancelled);
+    }
     let provider = provider.without_notices();
-    let mut stream = match &provider {
+    let stream = match &provider {
         ModelProvider::OpenAiChat(local) => {
-            local.stream_with_slot_check(request, None, current).await
+            local
+                .stream_with_slot_check(request, None, || current() && privacy() == Some(prepared))
+                .await
         }
         _ => provider.stream(request).await,
+    };
+    // No live preview observes summary streams. Track the filter here
+    // instead, including completion and error after the last delta.
+    let withheld = || {
+        ModelError::new(
+            ErrorKind::Cancelled,
+            "Private entry ended during compaction. Quip withheld the summary.",
+        )
+    };
+    if lost() {
+        return Err(fail(withheld()));
     }
-    .map_err(&mut fail)?;
+    let mut stream = stream.map_err(&mut fail)?;
     loop {
-        match stream.next_event().await {
+        let event = stream.next_event().await;
+        if lost() {
+            return Err(fail(withheld()));
+        }
+        match event {
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(error) => {
@@ -1178,7 +1250,14 @@ async fn summarize(
             "summary attempted a tool call".into(),
         ));
     }
-    Ok(SummaryResponse::text(response.text))
+    let mut text = response.text;
+    if let Some(secrets) = secrets {
+        secrets.scrub_active(&mut text);
+    }
+    if lost() {
+        return Err(SummaryFailure::Cancelled);
+    }
+    Ok(SummaryResponse::text(text))
 }
 
 fn summary_failure(error: ModelError) -> SummaryFailure {

@@ -2894,3 +2894,100 @@ async fn check_slot_policy(change: PolicyChange) {
     assert_eq!(gate.preparations.load(Ordering::SeqCst), 2);
     assert_eq!(gate.active.load(Ordering::SeqCst), 0);
 }
+
+#[derive(Clone, Copy)]
+enum Registration {
+    Add,
+    Replace,
+    Detach,
+}
+
+#[tokio::test]
+async fn secret_slot_rechecks_every_registration_before_sending() {
+    use quip_agent::{redact::SecretRedactor, secrets::active::Vault};
+    use quip_types::secret_use::Reference;
+    use std::num::NonZeroU64;
+
+    for change in [
+        Registration::Add,
+        Registration::Replace,
+        Registration::Detach,
+    ] {
+        let additions = matches!(change, Registration::Add);
+        let replies = if additions {
+            vec![answer("Received.")]
+        } else {
+            vec![]
+        };
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let vault = Vault::default();
+        let first = Reference::new(CommandId::new(), NonZeroU64::MIN);
+        vault.insert_bytes(first.clone(), b"first-fixture").unwrap();
+        fixture.executor.secrets = Some(Arc::new(
+            SecretRedactor::default().with_active(vault.filter()),
+        ));
+        let owner = Arc::new(Mutex::new(Some(vault)));
+        let gate = Arc::new(InferenceProbe {
+            retire_on_prepare: Some(usize::MAX),
+            ..InferenceProbe::default()
+        });
+        fixture.executor.inference_gate = Some(gate.clone());
+        let output = fixture.executor.policy.output_tokens as u32;
+        fixture.executor.provider = OpenAiProvider::new(
+            server.endpoint.clone(),
+            ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .with_prompt_progress()
+        .with_llama_slot_dispatch({
+            let gate = gate.clone();
+            move || {
+                let owner = owner.clone();
+                let first = first.clone();
+                let attempt = gate.preparations.load(Ordering::SeqCst);
+                Ok(quip_models::LlamaSlot::new(1, output, move || {
+                    assert!(additions && attempt == 2, "stale prompt marked sent");
+                    Ok(())
+                })
+                .with_worker_check(async move {
+                    if attempt == 1 {
+                        let mut current = owner.lock().unwrap();
+                        if matches!(change, Registration::Detach) {
+                            drop(current.take());
+                        } else {
+                            let vault = current.as_ref().unwrap();
+                            let key = if additions {
+                                Reference::new(CommandId::new(), NonZeroU64::MIN)
+                            } else {
+                                assert!(vault.clear(&first));
+                                first
+                            };
+                            vault.insert_bytes(key, b"Write a file").unwrap();
+                        }
+                    }
+                    Ok(())
+                })
+                .on_refusal(|| panic!("a registration change is not a worker refusal")))
+            }
+        })
+        .into();
+        let outcome = run(&fixture, Cancellation::new()).await;
+        assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+        let requests = server.finish().await;
+        if additions {
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(gate.preparations.load(Ordering::SeqCst), 2);
+            assert_eq!(requests.len(), 1);
+            let messages = requests[0]["messages"].to_string();
+            assert!(messages.contains("<redacted>, read it, and report."));
+            assert!(!messages.contains("Write a file"));
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Blocked { reason }
+                if reason.contains("Private entry ended before dispatch")));
+            assert_eq!(gate.preparations.load(Ordering::SeqCst), 1);
+            assert!(requests.is_empty());
+        }
+    }
+}

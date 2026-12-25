@@ -125,6 +125,52 @@ async fn both_spellings_bind_before_reading_commands_and_keep_stdout_for_records
 }
 
 #[tokio::test]
+async fn print_and_rpc_discard_private_markers_before_the_provider() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let server = FakeServer::start(json!({})).await;
+    server.push(reply());
+    let _daemon = daemon_at(root, &format!("{}/v1/chat/completions", server.origin())).await;
+    let blocked = quip_runtime::prompt::markers::BLOCKED;
+
+    for (args, input) in [
+        (vec!["-p", "/secret synthetic-value"], ""),
+        (vec!["--json", "/review secret`synthetic-value`"], ""),
+        (vec![], "secret```synthetic-value\n```"),
+        (vec!["-p", "ret`synthetic-value`"], "sec"),
+    ] {
+        let output = invoke(root, &args, input.as_bytes()).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(blocked));
+        assert!(!stderr.contains("synthetic-value"));
+    }
+
+    for command in ["prompt", "steer", "follow_up"] {
+        let row = json!({
+            "type": command,
+            "id": "marked",
+            "message": "/review secret`synthetic-value`"
+        });
+        let output = invoke(root, &["rpc"], format!("{row}\n").as_bytes()).await;
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-value"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("synthetic-value"));
+        let records = lines(&output);
+        let refusal = records.iter().find(|row| row["id"] == "marked").unwrap();
+        assert_eq!(refusal["code"], "invalid_request");
+        assert_eq!(refusal["error"], blocked);
+    }
+    assert!(server.requests().is_empty());
+
+    // A file describing private syntax is still readable as ordinary data.
+    std::fs::write(root.join("example.rs"), "// secret`demo`").unwrap();
+    let output = invoke(root, &["-p", "@example.rs", "Explain this"], b"").await;
+    assert!(output.status.success());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn bad_arguments_and_startup_failures_emit_no_protocol_bytes() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     for (args, code, expected) in [

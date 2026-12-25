@@ -496,6 +496,20 @@ impl App {
         true
     }
 
+    // The read requested on active → idle can finish while the next
+    // approval is open. Only a complete repeat of the already processed
+    // view has no effect in trust_view. In particular a digest match alone
+    // says nothing about a new permission or a pending warning.
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub(super) fn unchanged_run_trust(&self, update: &Update) -> bool {
+        matches!(update, Update::Trust { view, read: Read::RunEnded }
+            if self.trust.dialog.is_none()
+                && self.session.as_ref().is_some_and(|s| !s.archived && s.id == view.session_id)
+                && crate::network::trust::checked_for_send(view)
+                && self.trust.warned.as_ref() == Some(&view.manifest_digest)
+                && self.trust.view.as_ref() == Some(view.as_ref()))
+    }
+
     /// The worker's project trust updates.
     pub(super) fn trust_update(&mut self, update: Update) {
         match update {

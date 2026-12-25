@@ -177,12 +177,15 @@ pub async fn measure_system_costs_with_pool(
     count: SystemCount<'_>,
     pool: Option<&dyn PoolAdmission>,
 ) -> Result<(), compaction::CompactionError> {
+    // A manual summary has no turn or terminal review. Its saved catalog
+    // can still contain definitions offered during an earlier turn.
+    let selected = secret::RequestSystem::new(system, None);
     // A prompt whose blob sections cannot be read is not counted; the
     // caller reads them first and reports that.
     let Ok(prompt) = FixedPrompt::new(
         count.provider,
         count.model,
-        system,
+        selected.get(system),
         count.options,
         count.blobs,
     ) else {
@@ -226,6 +229,13 @@ impl Executor {
         pool: Option<&dyn PoolAdmission>,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> FixedCount {
+        // A registration can change what this chat is allowed to send.
+        // Neither count nor cache that variant under the public system key.
+        if crate::redact::ActiveRevision::read(self.secrets.as_deref())
+            .is_none_or(|revision| revision.entries != 0)
+        {
+            return FixedCount::Unavailable;
+        }
         if let Some(tokens) = prompt.cached(&self.system_tokens) {
             return FixedCount::Counted(tokens);
         }

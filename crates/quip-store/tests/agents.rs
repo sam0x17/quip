@@ -27,6 +27,8 @@ mod goal_clear;
 mod jobs;
 #[path = "agents/obligations.rs"]
 mod obligations;
+#[path = "agents/secret_use.rs"]
+mod secret_use;
 #[path = "agents/setup.rs"]
 mod setup;
 #[path = "agents/surfaces.rs"]

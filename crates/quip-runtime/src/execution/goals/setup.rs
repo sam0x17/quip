@@ -223,9 +223,14 @@ impl Supervisor {
             .call(move |store| report.claim(store, &blobs, &parent, view))
             .await
         {
-            Ok(Some((run, turn, _))) => {
-                self.spawn_run(&run, prepared, Some(turn), None, false, None)
-            }
+            Ok(Some((run, turn, _))) => self.spawn_run(
+                &run,
+                prepared,
+                Some(turn),
+                None,
+                crate::execution::RunOrigin::Goal,
+                None,
+            ),
             Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
             Err(error) => return Err(runtime_error(error)),
         }

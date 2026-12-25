@@ -1952,6 +1952,15 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
 const ONE_MILLION: u64 = 1_000_000;
 
 impl Modal {
+    pub(super) fn input_editor(&self) -> (&Editor, &'static str) {
+        let kind = match self.mode {
+            Mode::Panel(_) => "model-search",
+            Mode::Thinking => "thinking-search",
+            Mode::Scope { .. } => "scope-search",
+        };
+        (&self.search, kind)
+    }
+
     fn scope_draft(&self) -> Option<&[String]> {
         match &self.mode {
             Mode::Scope { enabled } => Some(enabled),

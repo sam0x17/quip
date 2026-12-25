@@ -10,6 +10,16 @@ journal format or the library APIs.
 
 ### Added
 
+- Open an idle saved chat with `quip private CHAT` on its own host to
+  enter secrets in a masked field and authorize commands to use them on
+  standard input. See [private input](docs/development.md#private-input-for-local-commands)
+  for permissions, retention and limits.
+- Cut selected draft text with Ctrl+X or Cmd+X when the terminal forwards
+  it. Use Shift with Left, Right, Home or End to select text.
+- A dismissible update box shows what changed. Press F8 to close it or
+  run `/changelog` to read earlier notes.
+- Consecutive messages from you now share one blank line.
+
 - An open `quip connect` chat reopens on a compatible local update
   between turns and keeps its draft and attachments. A remote update
   can trigger an early local check when automatic updates are enabled.

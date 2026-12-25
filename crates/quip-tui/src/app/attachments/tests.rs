@@ -769,3 +769,24 @@ async fn interrupted_upload_rebinds_before_retrying_the_snapshot_and_requires_fr
         assert!(app.attachments.uploaded_previews.is_empty());
     }
 }
+
+#[test]
+fn protected_clipboard_blocks_marked_text_and_paths_before_capture() {
+    let registry = Attachments::default();
+    let editor = Editor::new();
+    let id = SessionId::new();
+    for input in [
+        Clipboard::Text("before secret`fixture`".into()),
+        Clipboard::Files(vec!["/missing/secret fixture".into()]),
+    ] {
+        assert!(matches!(
+            registry.draft(id, &editor).read(input),
+            Ok(Pasted::Blocked)
+        ));
+    }
+    let file = Attachment::text("note".into(), "secret```fixture```".into());
+    let mut app = crate::app::tests::attached();
+    assert!(!app.finish_paste(id, Pasted::Files("note".into(), vec![file])));
+    assert!(app.attachments.is_empty());
+    assert!(app.editor.is_empty());
+}

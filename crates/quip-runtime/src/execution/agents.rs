@@ -5,6 +5,7 @@ mod external;
 mod memory;
 use crate::chat_memory::{Memory, Working};
 mod schedule;
+pub(super) mod secrets;
 pub(super) mod workspace;
 
 pub(crate) use external::deliver_without_engine as deliver_external_without_engine;
@@ -59,6 +60,7 @@ pub(super) struct Coordination {
     signal: Arc<Notify>,
     approvals: approval::Pending,
     pub(super) gent_reviews: crate::mcp::Reviews,
+    reviews: secrets::Registry,
     spawn_lock: Mutex<()>,
     engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
 }
@@ -94,6 +96,7 @@ impl Coordination {
             signal: Arc::new(Notify::new()),
             approvals: approval::Pending::default(),
             gent_reviews: crate::mcp::Reviews::default(),
+            reviews: secrets::Registry::default(),
             spawn_lock: Mutex::new(()),
             engine_routes: config.engine_routes.clone(),
         }
@@ -226,10 +229,22 @@ impl Coordination {
         policy: AgentPolicy,
     ) -> quip_store::Result<AgentOutcome> {
         let blobs = self.blobs.clone();
+        let spawner = match &request.command {
+            AgentCommand::Spawn(_) => self.secret_spawner(actor),
+            _ => None,
+        };
         let result = self
             .journal
             .call(move |store| {
-                store.execute_agent(&request, actor, &policy, &blobs, crate::now_ms())
+                let result =
+                    store.execute_agent(&request, actor, &policy, &blobs, crate::now_ms())?;
+                if result.disposition == CommandDisposition::Applied
+                    && let Some(spawner) = spawner
+                    && let AgentCommandResult::Agent(child) = &result.outcome.result
+                {
+                    spawner.record(child);
+                }
+                Ok(result)
             })
             .await?;
         self.signal();
@@ -343,10 +358,12 @@ impl Coordination {
         // The parent's stored cap, which is full access under a root chat.
         // The settings stay out of the child's record: they apply to every
         // agent live, so a later widening reaches the child too.
-        let cap = self
+        let parent_record = self
             .registered(parent)
             .await
-            .map_err(|error| refused(Act::Start, &error))?
+            .map_err(|error| refused(Act::Start, &error))?;
+        let cap = parent_record
+            .as_ref()
             .map_or(AgentPermissions::FULL, |record| record.permissions);
         let workspace_choice = args.workspace.unwrap_or_else(|| {
             // A research agent may delegate but cannot create a Git
@@ -494,7 +511,13 @@ impl Coordination {
                 )
                 .into());
             }
-            let memory = self.memory.clone();
+            let root = parent_record
+                .as_ref()
+                .map_or(parent, |record| record.root_id);
+            let scrubber = self
+                .reader_secrets(root, quip_agent::redact::SecretRedactor::default())
+                .map_err(|error| ToolError::Refused(error.message))?;
+            let memory = self.memory.clone().with_secrets(scrubber);
             tokio::task::spawn_blocking(move || memory.prepare_snapshot(parent, id))
                 .await
                 .map_err(|_| ToolError::Refused("Could not prepare chat memory.".into()))?
@@ -788,6 +811,7 @@ pub(super) struct ModelCoordination {
     review_checkpoint: bool,
     review_index: Option<Arc<quip_agent::executor::ReviewIndex>>,
     pub(super) writable: bool,
+    secret_work: Option<secrets::Service>,
     wake_timers: bool,
     inference: chat_models::ChatInference,
     coordination: Arc<Coordination>,
@@ -858,6 +882,11 @@ impl CoordinatedTools for ModelCoordination {
             }
             Some(notes)
         })
+    }
+
+    fn secret_service(&self) -> Option<&dyn quip_agent::executor::SecretService> {
+        let service = self.secret_work.as_ref()?;
+        service.available().then_some(service)
     }
 
     fn supports_wake_timers(&self) -> bool {
@@ -1350,6 +1379,7 @@ impl Supervisor {
             context,
             self.chat_inference_for(&self.journal, &self.turn_settings()),
             false,
+            None,
         ))
     }
 
@@ -1359,6 +1389,7 @@ impl Supervisor {
         context: &ToolContext,
         inference: chat_models::ChatInference,
         wake_timers: bool,
+        registration: Option<&secrets::Registration>,
     ) -> ModelCoordination {
         ModelCoordination {
             working: None,
@@ -1366,6 +1397,7 @@ impl Supervisor {
             review_checkpoint: false,
             review_index: None,
             writable: false,
+            secret_work: registration.map(secrets::Registration::service),
             wake_timers,
             inference,
             coordination: self.coordination.clone(),

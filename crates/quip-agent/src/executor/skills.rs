@@ -172,7 +172,7 @@ impl Executor {
         names: BTreeSet<String>,
         cancellation: &Cancellation,
     ) -> Result<Option<BTreeMap<String, ContentBlock>>, ExecutorError> {
-        let artifacts = StoredArtifacts(self.blobs.clone());
+        let artifacts = StoredArtifacts(self.blobs.clone()).for_chat(self.secrets.as_ref());
         let journal_lifetime = self.journal.clone();
         let worker_cancellation = cancellation.child_token();
         let guard = RefreshDropGuard(worker_cancellation.clone());
@@ -192,7 +192,7 @@ impl Executor {
                     serde_json::json!({"name":name}),
                     Invocation::Model,
                     &[],
-                    &artifacts,
+                    &*artifacts,
                     &worker_cancellation,
                 );
                 let replacement = match result {

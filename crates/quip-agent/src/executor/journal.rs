@@ -111,23 +111,36 @@ impl Executor {
             crate::context::store_large_sections(patch, &self.blobs)?;
         }
         let execution = self
-            .command_timed(
-                Command::AppendNode {
-                    session_id: branch.session_id,
-                    branch_id: branch.id,
-                    expected_revision: branch.context_revision,
-                    id,
-                    payload,
-                    lease: Some(lease),
-                    consume_mail,
-                },
-                step_ms,
-            )
+            .append_receipt(lease, branch, id, payload, consume_mail, step_ms)
             .await?;
         match execution.outcome.result {
             CommandResult::Node { branch, .. } => Ok(branch),
             _ => Err(ExecutorError::Invariant("append returned no branch".into())),
         }
+    }
+
+    pub(super) async fn append_receipt(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        id: NodeId,
+        payload: NodePayload,
+        consume_mail: Option<MailConsumption>,
+        step_ms: Option<u64>,
+    ) -> Result<CommandExecution, ExecutorError> {
+        self.command_timed(
+            Command::AppendNode {
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id,
+                payload,
+                lease: Some(lease),
+                consume_mail,
+            },
+            step_ms,
+        )
+        .await
     }
     pub(super) async fn transition(
         &self,
@@ -155,7 +168,10 @@ impl Executor {
         lease: RunLease,
         reason: impl Into<String>,
     ) -> Result<TurnOutcome, ExecutorError> {
-        let reason = reason.into();
+        let mut reason = reason.into();
+        if let Some(secrets) = self.secrets.as_deref() {
+            secrets.scrub_active(&mut reason);
+        }
         self.transition(lease, RunState::Blocked, Some(reason.clone()))
             .await?;
         Ok(TurnOutcome::Blocked { reason })
@@ -165,7 +181,10 @@ impl Executor {
         lease: RunLease,
         reason: impl Into<String>,
     ) -> Result<TurnOutcome, ExecutorError> {
-        let reason = reason.into();
+        let mut reason = reason.into();
+        if let Some(secrets) = self.secrets.as_deref() {
+            secrets.scrub_active(&mut reason);
+        }
         self.transition(lease, RunState::Paused, Some(reason.clone()))
             .await?;
         Ok(TurnOutcome::Paused { reason })

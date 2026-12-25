@@ -9,6 +9,7 @@ mod mcp;
 mod providers;
 mod store;
 mod tables;
+pub mod update_notes;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};

@@ -65,7 +65,11 @@ impl SettingsStore {
             }
             Err(error) => return Err(unreadable(&error)),
         };
-        let read = match parsed_tools(&mut recent, contents) {
+        let parsed = parsed_tools(&mut recent, contents);
+        if !matches!(parsed, Parse::Table { whole: true, .. }) {
+            self.invalidate_reviews();
+        }
+        let read = match parsed {
             Parse::Table { tools, whole: true } => {
                 recent.tools_whole = Some(tools.clone());
                 Ok(tools)

@@ -33,6 +33,8 @@
 //! caller can read a value back from. [`is_credential_header`] decides which
 //! custom header values count as credentials.
 
+pub mod active;
+
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 use std::{borrow::Cow, fmt, sync::OnceLock};

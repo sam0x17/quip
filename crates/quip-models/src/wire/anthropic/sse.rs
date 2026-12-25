@@ -125,6 +125,7 @@ pub struct EventMapper {
     blocks: BTreeMap<u64, Block>,
     open: Option<u64>,
     partial: PartialResponse,
+    withheld: crate::secret_use::Withheld,
     stop: Option<StopReason>,
     started: bool,
     complete: bool,
@@ -147,6 +148,7 @@ impl EventMapper {
             blocks: BTreeMap::new(),
             open: None,
             partial: PartialResponse::default(),
+            withheld: Default::default(),
             stop: None,
             started: false,
             complete: false,
@@ -336,6 +338,14 @@ impl EventMapper {
                 }
                 let id = text("id").to_owned();
                 let name = text("name").to_owned();
+                // A streamed tool starts with an empty input placeholder.
+                // Only the subsequent raw deltas can supply its arguments.
+                if crate::secret_use::protected(&name)
+                    && let Some(input) = block.get("input")
+                    && !input.as_object().is_some_and(Map::is_empty)
+                {
+                    return Err(crate::secret_use::invalid());
+                }
                 self.partial.tool_calls.push(PartialToolCall {
                     index: call as u32,
                     id: id.clone(),
@@ -392,23 +402,25 @@ impl EventMapper {
             }
             ("input_json_delta", Block::ToolUse { call }) => {
                 let call = *call;
-                let fragment = field("partial_json");
-                let arguments = &mut self.partial.tool_calls[call].arguments;
-                if arguments.len() + fragment.len() > self.limits.tool_argument_bytes {
-                    Err(ModelError::new(
-                        ErrorKind::LimitExceeded,
-                        "tool call arguments exceeded their size limit",
-                    ))
-                } else {
-                    arguments.push_str(fragment);
-                    events.push(ModelEvent::ToolCallFragment {
-                        index: call as u32,
-                        id: None,
-                        name: None,
-                        arguments: fragment.to_owned(),
-                    });
-                    Ok(())
+                let partial = &mut self.partial.tool_calls[call];
+                if crate::secret_use::protected(&partial.name)
+                    && !delta.get("partial_json").is_some_and(Value::is_string)
+                {
+                    return Err(crate::secret_use::invalid());
                 }
+                let arguments = self.withheld.append(
+                    partial,
+                    field("partial_json"),
+                    self.limits.tool_argument_bytes,
+                    false,
+                )?;
+                events.push(ModelEvent::ToolCallFragment {
+                    index: call as u32,
+                    id: None,
+                    name: None,
+                    arguments,
+                });
+                Ok(())
             }
             ("text_delta" | "thinking_delta" | "signature_delta" | "input_json_delta", _) => {
                 Err(protocol("a content block delta doesn't match its block"))
@@ -622,12 +634,7 @@ impl EventMapper {
             if !ids.insert(call.id.as_str()) {
                 return Err(protocol("tool call ids are duplicated"));
             }
-            let arguments: Value = if call.arguments.trim().is_empty() {
-                Value::Object(Map::new())
-            } else {
-                serde_json::from_str(&call.arguments)
-                    .map_err(|_| protocol("tool call arguments are not valid JSON"))?
-            };
+            let arguments = self.withheld.parse(call, true)?;
             if !arguments.is_object() {
                 return Err(protocol("tool call arguments must be a JSON object"));
             }

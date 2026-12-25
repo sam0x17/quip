@@ -15,6 +15,25 @@ async fn prompt_advance(
     std::future::pending().await
 }
 
+impl Generation {
+    pub(super) fn scrub(&mut self, secrets: &crate::redact::SecretRedactor) {
+        match self {
+            Self::Interrupted { error, partial } => {
+                bridge::active::partial(secrets, partial);
+                bridge::active::error(secrets, error);
+            }
+            Self::Complete(response) => {
+                if let Err(message) = bridge::active::response(secrets, response) {
+                    *self = Self::Interrupted {
+                        partial: PartialResponse::default(),
+                        error: ModelError::new(ErrorKind::Refused, message),
+                    };
+                }
+            }
+        }
+    }
+}
+
 impl Executor {
     /// Keep polling the same generation if a stale request arrives or a
     /// competing editor took the input. Only a successful journal append
@@ -246,8 +265,9 @@ impl Executor {
         // This guard runs before each chunk. A resize never interrupts a
         // summary already streaming, even if the new window is smaller.
         let cancelled = || cancellation.is_cancelled() || stop.is_cancelled() || resized();
-        let mut summarizer =
-            LiveSummarizer::new(provider, pool, &security, &cancelled).with_wait(wait);
+        let mut summarizer = LiveSummarizer::new(provider, pool, &security, &cancelled)
+            .with_secrets(self.secrets.as_deref())
+            .with_wait(wait);
         let maximum = plan.maximum_summary_tokens;
         let plan = plan
             .with_blob_store(&self.blobs)
@@ -329,6 +349,14 @@ impl Executor {
         }
         if revoked.is_some_and(Cancellation::is_cancelled) {
             return Err(ExecutorError::EngineDisabled);
+        }
+        if let Some(secrets) = self.secrets.as_deref() {
+            prepared.scrub_active(secrets);
+        }
+        if summarizer.lost_filter() {
+            return Err(ExecutorError::Invariant(
+                "Private entry ended during compaction. Quip withheld the summary.".into(),
+            ));
         }
         self.append_timed(
             lease,

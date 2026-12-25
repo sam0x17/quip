@@ -1,4 +1,5 @@
 use super::*;
+use crate::bridge::active::Protection;
 use quip_models::{BlockKind, ModelEvent};
 use std::{
     io::Write,
@@ -65,6 +66,7 @@ impl ThinkingTime {
 
 pub(super) struct Progress {
     thinking: ThinkingTime,
+    protection: Option<Arc<Protection>>,
     state: Option<Live>,
 }
 
@@ -80,10 +82,32 @@ struct Live {
     unread: Option<String>,
 }
 
+impl Live {
+    // An observer can already hold an expansion handle. Dropping capture
+    // invalidates it. The next publication also replaces any queued tail.
+    fn hide_output(&mut self) -> bool {
+        let preview = &mut self.preview;
+        let dirty = self.capture.take().is_some()
+            || !preview.text.is_empty()
+            || !preview.thinking.is_empty()
+            || !preview.tools.is_empty()
+            || !preview.notices.is_empty();
+        preview.text.clear();
+        preview.thinking.clear();
+        preview.tools.clear();
+        preview.notices.clear();
+        preview.text_offset = 0;
+        preview.thinking_offset = 0;
+        preview.truncated = false;
+        dirty
+    }
+}
+
 impl Progress {
     pub(super) fn new(lease: RunLease, observer: Option<Arc<dyn TurnObserver>>) -> Self {
         Self {
             thinking: ThinkingTime::default(),
+            protection: None,
             state: observer.map(|observer| Live {
                 observer,
                 preview: TurnPreview {
@@ -116,6 +140,22 @@ impl Progress {
         }
     }
 
+    pub(super) fn with_secrets(
+        mut self,
+        secrets: Option<&Arc<crate::redact::SecretRedactor>>,
+    ) -> Self {
+        self.protection = secrets.map(Protection::new);
+        self
+    }
+
+    fn private(&self) -> bool {
+        self.protection.as_ref().is_some_and(|p| p.private())
+    }
+
+    pub(super) fn lost_filter(&self) -> bool {
+        self.protection.as_ref().is_some_and(|p| p.lost())
+    }
+
     pub(super) fn enable_steering(&mut self) {
         if let Some(state) = &mut self.state {
             state.preview.steerable = true;
@@ -141,6 +181,7 @@ impl Progress {
     /// The next publish carries the cleared stream.
     pub(super) fn clear_stream(&mut self) {
         self.thinking = ThinkingTime::default();
+        self.protection = self.protection.as_ref().map(|p| p.restart());
         let Some(state) = &mut self.state else {
             return;
         };
@@ -291,11 +332,27 @@ impl Progress {
             .map(|duration| duration.as_millis() as u64)
     }
 
+    // Text, thinking, notices and JSON can arrive split at any byte. Never
+    // feed a protected stream into either preview or its inspection cache.
+    // Timing and token usage remain live. The complete response is filtered
+    // as a unit before it enters the journal.
     pub(super) fn event(&mut self, event: &ModelEvent) {
         self.thinking.observe(event);
+        let private = self.private();
         let Some(state) = &mut self.state else {
             return;
         };
+        if private {
+            let dirty = state.hide_output();
+            if let ModelEvent::Usage(usage) = event {
+                state.preview.usage = usage.clone();
+                self.publish(dirty);
+            } else if state.preview.prefill.take().is_some() || dirty {
+                state.prompt_timer = Default::default();
+                self.publish(dirty);
+            }
+            return;
+        }
         let preview = &mut state.preview;
         if preview.phase == TurnPhase::Generating {
             state.capture.get_or_insert_default().record(event);
@@ -375,6 +432,10 @@ impl Progress {
     }
 
     pub(super) fn tool(&mut self, id: &str, name: &str, arguments: &serde_json::Value) {
+        if self.private() {
+            self.phase(TurnPhase::ExecutingTool);
+            return;
+        }
         let Some(state) = &mut self.state else {
             return;
         };
@@ -446,9 +507,13 @@ impl Progress {
     }
 
     fn publish(&mut self, force: bool) {
+        // A delayed flush or a phase change can be the first event after
+        // entry. Check here too, including publications with no new text.
+        let private = self.private();
         let Some(state) = &mut self.state else {
             return;
         };
+        let force = (private && state.hide_output()) || force;
         state.preview.revision = state.preview.revision.saturating_add(1);
         state.dirty = true;
         let now = Instant::now();
@@ -466,9 +531,10 @@ impl Progress {
             if state.preview.truncated
                 && let Some(capture) = &state.capture
             {
-                state
-                    .observer
-                    .observe_truncated(&state.preview, capture.snapshot(&state.preview));
+                state.observer.observe_truncated(
+                    &state.preview,
+                    capture.snapshot(&state.preview, self.protection.as_ref()),
+                );
             } else {
                 state.observer.observe(&state.preview);
             }
@@ -613,6 +679,95 @@ mod tests {
         for limit in 1..16 {
             tail_of(&pieces.repeat(5), limit);
         }
+    }
+
+    #[test]
+    fn secret_late_registration_discards_queued_tails_before_a_timer_flush() {
+        let vault = crate::secrets::active::Vault::default();
+        let secrets =
+            Arc::new(crate::redact::SecretRedactor::default().with_active(vault.filter()));
+        let snapshots = Arc::new(Snapshots::default());
+        let mut progress = Progress::new(
+            RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            Some(snapshots.clone()),
+        )
+        .with_secrets(Some(&secrets));
+        progress.generation("local");
+        progress.event(&ModelEvent::Text("fixture-key".into()));
+        assert!(progress.state.as_ref().unwrap().capture.is_some());
+        vault
+            .insert_bytes(
+                secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN),
+                b"fixture-key",
+            )
+            .unwrap();
+        progress.flush();
+        assert!(snapshots.last().text.is_empty());
+        assert!(progress.state.as_ref().unwrap().capture.is_none());
+        progress.tool("call", "read", &serde_json::json!({"path":"fixture-key"}));
+        assert!(snapshots.last().tools.is_empty());
+        drop(vault);
+        progress.flush();
+        assert!(progress.lost_filter());
+    }
+
+    #[test]
+    fn secret_stream_keeps_usage_without_raw_tails_or_expandable_fragments() {
+        let snapshots = Arc::new(Snapshots::default());
+        let mut progress = Progress::new(
+            RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            Some(snapshots.clone()),
+        );
+        let vault = crate::secrets::active::Vault::default();
+        let secrets =
+            Arc::new(crate::redact::SecretRedactor::default().with_active(vault.filter()));
+        progress = progress.with_secrets(Some(&secrets));
+        let reference = secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+        vault
+            .insert_bytes(reference.clone(), b"fixture-key")
+            .unwrap();
+        progress.generation("local");
+        for event in [
+            ModelEvent::Thinking("fixture-".into()),
+            ModelEvent::Thinking("key".into()),
+            ModelEvent::Text("fixture-".into()),
+            ModelEvent::Text("key".into()),
+            ModelEvent::ToolCallFragment {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "fixture-key".into(),
+            },
+            ModelEvent::Notice("fixture-key".into()),
+        ] {
+            progress.event(&event);
+            assert!(progress.state.as_ref().unwrap().capture.is_none());
+        }
+        progress.event(&ModelEvent::Usage(TokenUsage {
+            output: 12,
+            ..Default::default()
+        }));
+        progress.flush();
+        let private = snapshots.last();
+        assert!(private.text.is_empty() && private.thinking.is_empty());
+        assert!(private.tools.is_empty() && private.notices.is_empty());
+        assert_eq!(private.usage.output, 12);
+        assert!(progress.thinking_ms().is_some());
+        assert!(vault.clear(&reference));
+        progress.event(&ModelEvent::Text("fixture-key".into()));
+        progress.flush();
+        assert!(snapshots.last().text.is_empty());
+        assert!(progress.lost_filter());
+        progress.generation("local");
+        progress.event(&ModelEvent::Text("ordinary".into()));
+        progress.flush();
+        assert_eq!(snapshots.last().text, "ordinary");
     }
 
     #[test]

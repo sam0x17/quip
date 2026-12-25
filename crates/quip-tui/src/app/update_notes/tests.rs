@@ -1,0 +1,117 @@
+use super::*;
+use crate::app::{
+    Update,
+    tests::{fullscreen_chat, key, redraw, running, screen, wheel},
+};
+use crate::keymap::Keymap;
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct Profile(AtomicU64);
+impl UpdateNotesStore for Profile {
+    fn dismissed_through(&self) -> Result<u64, String> {
+        Ok(self.0.load(Ordering::Relaxed))
+    }
+    fn dismiss_through(&self, edition: u64) -> Result<(), String> {
+        self.0.fetch_max(edition, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn update_notes_are_passive_until_dismissed_and_never_touch_the_draft() {
+    let profile = Arc::new(Profile::default());
+    let (mut app, mut term) = fullscreen_chat(1, 96, 24);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.update_notes = Notes::load(profile.clone());
+    app.editor.set_text("work in progress").unwrap();
+    redraw(&mut app, &mut term);
+    let shown = screen(&term).join("\n");
+    assert!(
+        shown.contains("What’s new in Quip") && shown.contains("F8 dismiss"),
+        "{shown}"
+    );
+    assert!(shown.contains(EDITIONS.last().unwrap()[0]));
+    assert_eq!(profile.dismissed_through(), Ok(0));
+    assert!(Notes::load(profile.clone()).is_some());
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    redraw(&mut app, &mut term);
+    assert!(!screen(&term).join("\n").contains("F8 dismiss"));
+    assert!(Notes::load(profile.clone()).is_none());
+    assert_eq!(app.editor.text(), "work in progress");
+    assert!(rx.try_recv().is_err());
+    assert!(changelog().contains(EDITIONS.last().unwrap()[0]));
+    profile
+        .0
+        .store(EDITIONS.len() as u64 - 1, Ordering::Relaxed);
+    assert!(Notes::load(profile.clone()).is_some());
+    profile.0.store(u64::MAX, Ordering::Relaxed);
+    assert!(Notes::load(profile).is_none());
+}
+
+#[test]
+fn update_notes_wait_for_room_and_do_not_take_interrupts() {
+    let (mut app, mut term) = fullscreen_chat(0, 64, 24);
+    let (tx, mut rx) = mpsc::channel(4);
+    let profile = Arc::new(Profile::default());
+    app.update_notes = Notes::load(profile.clone());
+    app.update(Update::Run(Some(running(&app))));
+    redraw(&mut app, &mut term);
+    assert!(!app.can_dismiss_update_notes());
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    assert_eq!(profile.dismissed_through(), Ok(0));
+    assert!(rx.try_recv().is_err());
+    let (mut small, mut term) = fullscreen_chat(1, 32, 8);
+    small.update_notes = Notes::load(profile);
+    redraw(&mut small, &mut term);
+    assert!(!small.can_dismiss_update_notes());
+    assert!(!screen(&term).join("\n").contains("dismiss"));
+}
+
+#[test]
+fn update_notes_click_target_tracks_the_visible_button_beside_the_migration() {
+    let (mut app, mut term) = fullscreen_chat(0, 78, 24);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.update_notes = Notes::load(Arc::new(Profile::default()));
+    app.resources.memory_migration = Some("Review this chat".into());
+    app.set_keymap(Keymap::test_bindings(&[(AppDismissUpdateNotes, "f4")]));
+    redraw(&mut app, &mut term);
+    let rows = screen(&term);
+    let row = rows.iter().position(|s| s.contains("F4 dismiss")).unwrap();
+    let col = rows[row].split_once("F4 dismiss").unwrap().0.width();
+    assert!(rows.iter().any(|s| s.contains("F9 to view")));
+    assert!(app.agent_hit_at(col as u16, row as u16));
+    assert!(!app.agent_hit_at(5, row as u16));
+    app.event(
+        wheel(
+            MouseEventKind::Down(MouseButton::Left),
+            col as u16,
+            row as u16,
+        ),
+        &tx,
+    );
+    redraw(&mut app, &mut term);
+    assert!(app.update_notes.is_none() && app.migration_available());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn update_notes_in_regular_mode_wrap_inside_both_borders() {
+    let (mut app, _) = fullscreen_chat(1, 39, 26);
+    app.fullscreen = false;
+    app.update_notes = Notes::load(Arc::new(Profile::default()));
+    let rows = app.composed_lines(39, 26);
+    let start = rows
+        .iter()
+        .position(|l| l.to_string().contains("F8 dismiss"))
+        .unwrap();
+    for line in &rows[start..] {
+        assert_eq!(line.width(), 39, "{line:?}");
+        if line.to_string().ends_with('╯') {
+            return;
+        }
+    }
+    panic!("missing lower border");
+}

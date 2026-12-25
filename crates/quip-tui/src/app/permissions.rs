@@ -117,6 +117,10 @@ enum Effect {
 }
 
 impl Selector {
+    pub(super) fn input_editor(&self) -> &Editor {
+        &self.search
+    }
+
     fn new(saved: Option<AgentPermissions>) -> Self {
         let mut selector = Self {
             search: Editor::new(),

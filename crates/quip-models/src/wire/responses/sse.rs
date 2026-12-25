@@ -15,7 +15,7 @@
 //! | `response.reasoning_summary_text.delta` | `Thinking`; a new `summary_index` adds `"\n\n"` first |
 //! | `response.reasoning_text.delta` | `Thinking` (raw reasoning from some compatible servers) |
 //! | `response.function_call_arguments.delta` | `ToolCallFragment` with the partial JSON |
-//! | `response.output_item.done` | a reasoning item's `Seal`; a message's or reasoning's text when none streamed; a call's final arguments, which win |
+//! | `response.output_item.done` | a reasoning item's `Seal`; a message's or reasoning's text when none streamed; final arguments win except for secret tools, which require agreement |
 //! | `response.completed` | `Usage`, `Finish(ToolCalls)` after any call, else `Finish(Stop)` |
 //! | `response.incomplete` | `Usage`, `Finish(Length)`, `Finish(ContentFilter)` or `Finish(Other)` |
 //! | `response.failed`, `error` | an error (EP §9.1) |
@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, HashSet};
 pub const SUMMARY_SEPARATOR: &str = "\n\n";
 
 /// Events Quip reads nothing from, which are not counted as unknown.
-const IGNORED_EVENTS: [&str; 12] = [
+const IGNORED_EVENTS: [&str; 11] = [
     "response.in_progress",
     "response.queued",
     "response.content_part.added",
@@ -61,7 +61,6 @@ const IGNORED_EVENTS: [&str; 12] = [
     "response.reasoning_summary_part.done",
     "response.reasoning_summary_text.done",
     "response.reasoning_text.done",
-    "response.function_call_arguments.done",
 ];
 
 /// How the response ended.
@@ -141,6 +140,7 @@ pub struct EventMapper {
     limits: StreamLimits,
     items: BTreeMap<u64, Item>,
     partial: PartialResponse,
+    withheld: crate::secret_use::Withheld,
     end: Option<EndReason>,
     unknown_events: usize,
     retained: usize,
@@ -160,6 +160,7 @@ impl EventMapper {
             limits,
             items: BTreeMap::new(),
             partial: PartialResponse::default(),
+            withheld: Default::default(),
             end: None,
             unknown_events: 0,
             retained: 0,
@@ -274,7 +275,31 @@ impl EventMapper {
                     ));
                 };
                 let call = *call;
+                if crate::secret_use::protected(&self.partial.tool_calls[call].name)
+                    && !event.get("delta").is_some_and(Value::is_string)
+                {
+                    return Err(crate::secret_use::invalid());
+                }
                 self.append_arguments(call, field(event, "delta"), &mut events)?;
+            }
+            "response.function_call_arguments.done" => {
+                if let Some(Item::Call { call, .. }) = event
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| self.items.get(&index))
+                    && crate::secret_use::protected(&self.partial.tool_calls[*call].name)
+                {
+                    // This event normally supplies no executable input.
+                    // Only cross-check it against an existing stream.
+                    if self
+                        .withheld
+                        .raw(&self.partial.tool_calls[*call])
+                        .is_empty()
+                    {
+                        return Err(crate::secret_use::invalid());
+                    }
+                    self.check_final(*call, event)?;
+                }
             }
             "response.completed" | "response.incomplete" => self.end(kind, event, &mut events),
             "response.failed" => {
@@ -322,6 +347,11 @@ impl EventMapper {
             }
             "function_call" => {
                 let call = self.call(index, item, events)?;
+                if crate::secret_use::protected(&self.partial.tool_calls[call].name)
+                    && item.get("arguments").is_some_and(|v| !v.is_string())
+                {
+                    return Err(crate::secret_use::invalid());
+                }
                 let arguments = text(item, "arguments");
                 self.append_arguments(call, arguments, events)
             }
@@ -412,11 +442,23 @@ impl EventMapper {
                 };
                 self.read_tag(index, item);
                 let partial = &mut self.partial.tool_calls[call];
+                if partial.name.is_empty() {
+                    if crate::secret_use::protected(text(item, "name")) {
+                        // Earlier deltas arrived without a tool identity.
+                        return Err(crate::secret_use::invalid());
+                    }
+                    text(item, "name").clone_into(&mut partial.name);
+                    // Resolve any arguments that arrived before the name.
+                    self.withheld
+                        .append(partial, "", self.limits.tool_argument_bytes, false)?;
+                }
                 if partial.id.is_empty() {
                     text(item, "call_id").clone_into(&mut partial.id);
                 }
-                if partial.name.is_empty() {
-                    text(item, "name").clone_into(&mut partial.name);
+                if crate::secret_use::protected(&partial.name)
+                    || crate::secret_use::protected(text(item, "name"))
+                {
+                    return self.check_final(call, item);
                 }
                 // The final arguments are authoritative.
                 if let Some(arguments) = item.get("arguments").and_then(Value::as_str)
@@ -431,6 +473,34 @@ impl EventMapper {
             }
             other => self.other_item(other),
         }
+    }
+
+    /// A second copy cannot replace a protected call's streamed identity
+    /// or arguments, including malformed JSON that a final copy corrected.
+    fn check_final(&mut self, call: usize, item: &Map<String, Value>) -> Result<()> {
+        let partial = &mut self.partial.tool_calls[call];
+        if item
+            .get("name")
+            .is_some_and(|v| v.as_str() != Some(partial.name.as_str()))
+            || item
+                .get("call_id")
+                .is_some_and(|v| v.as_str() != Some(partial.id.as_str()))
+        {
+            return Err(crate::secret_use::invalid());
+        }
+        let raw = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(crate::secret_use::invalid)?;
+        let prior = self.withheld.raw(partial);
+        if prior.is_empty() {
+            self.withheld
+                .append(partial, raw, self.limits.tool_argument_bytes, false)?;
+        } else if raw != prior {
+            return Err(crate::secret_use::invalid());
+        }
+        Ok(())
     }
 
     /// An item of another type: a tool call Quip never declared fails the
@@ -598,16 +668,17 @@ impl EventMapper {
         if fragment.is_empty() {
             return Ok(());
         }
-        let arguments = &mut self.partial.tool_calls[call].arguments;
-        if arguments.len() + fragment.len() > self.limits.tool_argument_bytes {
-            return Err(argument_limit());
-        }
-        arguments.push_str(fragment);
+        let arguments = self.withheld.append(
+            &mut self.partial.tool_calls[call],
+            fragment,
+            self.limits.tool_argument_bytes,
+            false,
+        )?;
         events.push(ModelEvent::ToolCallFragment {
             index: call as u32,
             id: None,
             name: None,
-            arguments: fragment.to_owned(),
+            arguments,
         });
         Ok(())
     }
@@ -718,12 +789,7 @@ impl EventMapper {
             if !ids.insert(call.id.as_str()) {
                 return Err(protocol("tool call ids are duplicated"));
             }
-            let arguments: Value = if call.arguments.trim().is_empty() {
-                Value::Object(Map::new())
-            } else {
-                serde_json::from_str(&call.arguments)
-                    .map_err(|_| protocol("tool call arguments are not valid JSON"))?
-            };
+            let arguments = self.withheld.parse(call, true)?;
             if !arguments.is_object() {
                 return Err(protocol("tool call arguments must be a JSON object"));
             }

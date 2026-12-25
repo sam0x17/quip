@@ -79,6 +79,25 @@ impl Schedule {
         }
     }
 
+    /// A ready read can leave just part of a character or paste, with no
+    /// event to wake the loop. Arm a timer at the original hold limit.
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub(super) fn input_deadline(
+        &mut self,
+        dirty: bool,
+        ticking: bool,
+        now: Instant,
+        ready: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<Option<Instant>> {
+        let mut input = Ok(false);
+        let deadline = self.deadline(dirty, ticking, now, || {
+            input = ready();
+            matches!(input, Ok(true))
+        });
+        input?;
+        Ok(deadline.or_else(|| self.held.map(|start| start + THROTTLE)))
+    }
+
     /// When the loop's next tick is due, as of `now`: `dirty` when a frame
     /// is due, `ticking` while work is under way or something is polled.
     /// `None` when neither holds. A deadline that has passed is due at
@@ -409,5 +428,58 @@ mod tests {
         assert_eq!(until(None).now_or_never(), None);
         // A deadline ahead is reached.
         until(Some(Instant::now() + ms(5))).await;
+    }
+
+    #[test]
+    fn partial_input_cannot_extend_a_held_frame_or_tick() {
+        let now = Instant::now();
+        for (dirty, ticking) in [(true, false), (false, true)] {
+            let mut schedule = Schedule::default();
+            let limit = now + THROTTLE;
+            for at in [now, now + ms(1), limit - ms(1)] {
+                assert_eq!(
+                    schedule
+                        .input_deadline(dirty, ticking, at, || Ok(true))
+                        .unwrap(),
+                    Some(limit)
+                );
+            }
+            let due = schedule
+                .input_deadline(dirty, ticking, limit, || panic!("hold exhausted"))
+                .unwrap();
+            assert!(due.is_some_and(|deadline| deadline <= limit));
+            schedule.ticked(limit);
+            assert_eq!(
+                schedule
+                    .input_deadline(false, false, limit, || panic!("idle"))
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn input_deadline_polls_only_when_due_and_propagates_reader_failure() {
+        let now = Instant::now();
+        let mut schedule = drawn_at(now);
+        assert_eq!(
+            schedule
+                .input_deadline(true, false, now, || panic!("future frame"))
+                .unwrap(),
+            Some(now + THROTTLE)
+        );
+        schedule.receive(&key());
+        let error = schedule
+            .input_deadline(true, false, now, || {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            schedule
+                .input_deadline(true, false, now, || Ok(false))
+                .unwrap(),
+            Some(now)
+        );
     }
 }

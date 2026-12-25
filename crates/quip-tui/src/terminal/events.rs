@@ -42,6 +42,10 @@ pub(crate) fn input_ready() -> io::Result<bool> {
 
 impl Events {
     pub(crate) fn new() -> io::Result<Self> {
+        // Register the decoder's SIGWINCH pipe before the Tokio wake.
+        // Otherwise a thread can wake, find the pipe empty and park until
+        // another key press. A zero-time poll keeps any queued keys intact.
+        input_ready()?;
         Ok(Self {
             ready: readiness().ok(),
             resized: signal(SignalKind::window_change())?,

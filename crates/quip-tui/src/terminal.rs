@@ -29,7 +29,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) mod events;
+pub(crate) mod foreground;
 pub(crate) mod gent;
+// All clients reject secret markers on ordinary input paths.
+#[path = "terminal/input/edit/public.rs"]
+pub(crate) mod markers;
+// Only an explicit protected launch owns the private input reader.
+#[cfg(any(test, feature = "native-secrets"))]
+pub(crate) mod input;
 #[cfg(test)]
 pub(crate) mod model;
 mod pointer;

@@ -46,6 +46,7 @@ pub(crate) const CHAT: &[Action] = &[
     AppItemsInspect,
     AppImagesView,
     AppMemoryMigration,
+    AppDismissUpdateNotes,
     AppAgentsFocus,
     // The upstream TUI editor, with the completion menu's keys first.
     TuiInputCopy,

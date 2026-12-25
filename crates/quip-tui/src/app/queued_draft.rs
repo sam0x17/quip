@@ -7,6 +7,28 @@ use dialog::{ListKey, SelectItem, SelectList};
 pub(super) const STALE: &str =
     "The queue or goal changed. Clear this draft to write a new message.";
 
+pub(crate) fn public_item(item: &QueuedInput) -> bool {
+    use crate::terminal::markers::marked;
+    item.text.complete().is_some_and(|text| !marked(text))
+        && item
+            .expanded
+            .as_ref()
+            .is_none_or(|body| body.complete().is_some_and(|text| !marked(text)))
+        && item.attachments.iter().all(|file| !marked(&file.label))
+}
+
+pub(super) fn masked_previews(mut items: Vec<QueuedInputPreview>) -> Vec<QueuedInputPreview> {
+    // Keep the count and IDs. Hiding an entry would change which message
+    // the blocked goal appears to own and could turn a list into a single item.
+    for item in &mut items {
+        if crate::terminal::markers::marked(&item.preview) {
+            zeroize::Zeroize::zeroize(&mut item.preview);
+            item.preview.push_str("[Secret input hidden]");
+        }
+    }
+    items
+}
+
 /// Keep the displayed order fixed while the executor or another terminal
 /// can consume any of these messages.
 pub(super) struct QueuePicker {
@@ -138,6 +160,13 @@ impl App {
     pub(super) fn restore_chat_draft(&mut self, session: SessionId) {
         let text = self.drafts.remove(&session).unwrap_or_default();
         let queued = self.saved_queue_sources.remove(&session);
+        if crate::terminal::markers::marked(&text) {
+            // Rejection cannot leave the previous chat's draft or the
+            // picker's search query in the newly attached chat.
+            self.editor.take();
+            self.discard_public_input();
+            return;
+        }
         let _ = self.editor.set_draft(&text, queued);
     }
 
@@ -181,10 +210,17 @@ impl App {
                 .is_none_or(|s| s.id != session_id || s.parent_id.is_some())
             || self.branch.as_ref().is_none_or(|b| b.id != branch_id)
             || !self.can_send_draft(branch_id, draft)
-            || self
-                .editor
-                .set_draft(text, Some(QueuedText::Borrowed(draft)))
-                .is_err()
+        {
+            return;
+        }
+        if !public_item(&input) {
+            self.status = "Secret input remains in the queue. No draft was opened.".into();
+            return;
+        }
+        if self
+            .editor
+            .set_draft(text, Some(QueuedText::Borrowed(draft)))
+            .is_err()
         {
             return;
         }
@@ -349,6 +385,67 @@ mod tests {
         app.update(offer(restored, "expansion".into()));
         assert_eq!(app.editing_queued(), Some(draft));
         assert_eq!(app.editor.text(), text);
+    }
+
+    #[test]
+    fn protected_queue_preview_keeps_ids_and_cannot_grant_a_borrow() {
+        let (mut app, draft) = offered("ordinary");
+        app.editor.clear();
+        let session_id = app.session.as_ref().unwrap().id;
+        let branch_id = app.branch.as_ref().unwrap().id;
+        let preview = QueuedInputPreview {
+            id: Some(draft.input_id),
+            goal_id: None,
+            kind: QueuedInputKind::Steering,
+            preview: "before /secret fixture".into(),
+        };
+        let second = QueuedInputPreview {
+            id: Some(NodeId::new()),
+            preview: "ordinary".into(),
+            ..preview.clone()
+        };
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![preview.clone(), second.clone()],
+        });
+        let displayed = &app.input_queue.as_ref().unwrap().1;
+        assert_eq!(displayed.len(), 2);
+        assert_eq!(displayed[0].id, Some(draft.input_id));
+        assert!(!displayed[0].preview.contains("fixture"));
+        assert_eq!(displayed[1], second);
+        assert!(!app.can_send_draft(branch_id, draft));
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![preview],
+        });
+        let mut item = QueuedInput {
+            id: draft.input_id,
+            kind: QueuedInputKind::Steering,
+            text: "/review".into(),
+            expanded: Some("/secret fixture".into()),
+            attachments: vec![Attachment::text("[note]".into(), "public".into()).item],
+        };
+        for _ in 0..2 {
+            app.offer_queued_draft(session_id, branch_id, draft, item.clone());
+            assert!(app.editor.is_empty() && app.editing_queued().is_none());
+            assert!(app.attachments.is_empty());
+            assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 1);
+            assert!(!app.status.contains("fixture"));
+            item.expanded = None;
+            item.text = "/secret".into();
+        }
+    }
+
+    #[test]
+    fn protected_queue_invalid_cached_draft_does_not_expose_another_chats_editor() {
+        let (mut app, _) = offered("previous");
+        let id = SessionId::new();
+        app.drafts.insert(id, "/secret fixture".into());
+        app.restore_chat_draft(id);
+        assert!(app.editor.is_empty());
+        assert!(app.editing_queued().is_none());
+        assert!(app.protected.reserved());
+        assert!(!app.drafts.contains_key(&id));
     }
 
     #[test]

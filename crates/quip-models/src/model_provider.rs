@@ -64,6 +64,20 @@ impl From<ClaudeSessionProvider> for ModelProvider {
 }
 
 impl ModelProvider {
+    /// Whether every transport this request can take supplies original
+    /// argument JSON. Re-encoding an already parsed object loses duplicate
+    /// fields. A pipe can lose raw events during thread startup and a CLI
+    /// session can switch to whole assistant frames during generation.
+    pub fn preserves_tool_argument_json(&self) -> bool {
+        match self {
+            Self::OpenAiChat(_) | Self::Responses(_) => true,
+            // A refused gateway request can be forwarded to a CLI session
+            // without returning to the executor for a new tool selection.
+            Self::Anthropic(provider) => !provider.has_fallback(),
+            Self::CodexPipe(_) | Self::ClaudeSession(_) => false,
+        }
+    }
+
     /// The model id messages from this provider carry: the wire id for a
     /// local backend, and the route's internal id, such as
     /// `claude/claude-opus-5-5`, for a hosted model when it has one.
@@ -334,6 +348,7 @@ mod tests {
     #[test]
     fn chat_completions_keep_their_profile_and_reserve() {
         let qwen = provider(ProviderProfile::qwen_omlx("local-qwen4"));
+        assert!(qwen.preserves_tool_argument_json());
         assert_eq!(qwen.model(), "local-qwen4");
         assert_eq!(qwen.image_tokens(), ImageTokenProfile::Qwen4Omlx);
         assert!(!qwen.supports_token_counting());
@@ -346,5 +361,49 @@ mod tests {
         let private = generic.without_cache_store();
         assert_eq!(private.model(), "generic");
         assert!(format!("{private:?}").contains("OpenAiProvider"));
+    }
+
+    #[test]
+    fn cli_transports_cannot_promise_original_arguments_before_a_step() {
+        use crate::{
+            external::http::EndpointKey,
+            wire::{
+                anthropic::model::ModelTraits,
+                claude_session::{ClaudeSessionHost, ClaudeSessionSettings},
+                codex_pipe::{CodexPipe, CodexPipeSettings, PureCatalog},
+            },
+        };
+        use quip_external_config::claude::models::{ModelSource, ResolvedClaudeModel};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let catalog = PureCatalog::build(br#"{"models":[{"slug":"m"}]}"#, &["m"])
+            .unwrap()
+            .write(&path.join("catalog"))
+            .unwrap();
+        let pipe = CodexPipe::new(path.join("home"), path.join("state"), "0.1.0-test");
+        let codex =
+            CodexPipeProvider::new(Arc::new(pipe), CodexPipeSettings::new("m", "gw", catalog));
+        let (host, _) =
+            ClaudeSessionHost::open_with_scratch(path.join("session"), path.join("scratch"))
+                .unwrap();
+        let model = ResolvedClaudeModel {
+            id: "claude-opus-5-5".into(),
+            alias_of: None,
+            one_m: false,
+            source: ModelSource::Requested,
+        };
+        let settings = ClaudeSessionSettings::new(
+            model.id.clone(),
+            ModelTraits::from_table(&model),
+            path.join("unused-cli"),
+            EndpointKey::claude_session(&path.join("config"), "isolated", None),
+            Arc::default(),
+        );
+        let claude = ClaudeSessionProvider::new(host, settings);
+        for route in [ModelProvider::from(codex), ModelProvider::from(claude)] {
+            assert!(!route.preserves_tool_argument_json());
+        }
     }
 }

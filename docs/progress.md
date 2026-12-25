@@ -4,6 +4,19 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+An isolated terminal test selects part of a draft, sends Ctrl-X or a
+terminal-forwarded Cmd-X, and checks the clipboard and Undo. If the
+clipboard refuses the write, the text stays selected. A separate check
+covers an older selection receiving a late clipboard confirmation.
+A local profile records dismissal of the update box without starting a
+turn. Consecutive user messages share a single blank line.
+
+In an isolated local installation, a simulated model can ask for private
+input, use a label for command input, capture a generated value and clear
+it. Tests check for accidental disclosure in the provider request, terminal
+and saved chat. An approved program can still save or transmit the value.
+See [private input](development.md#private-input-for-local-commands).
+
 A simulated provider receives a monitor's final summary instruction in
 one request with two messages sent to a child and 70 quiet readings.
 The journal retains all 73 entries. Store tests cover a claimed reminder

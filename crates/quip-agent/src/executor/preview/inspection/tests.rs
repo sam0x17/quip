@@ -151,3 +151,25 @@ fn oversized_inspection_retains_valid_suffixes_with_offsets_and_fits_the_frame()
     };
     assert!(serde_json::to_vec(&response).unwrap().len() < MAX_FRAME_BYTES - 1024 * 1024);
 }
+
+#[test]
+fn secret_registration_invalidates_a_previous_inspection_before_another_delta() {
+    let vault = crate::secrets::active::Vault::default();
+    let redactor = Arc::new(crate::redact::SecretRedactor::default().with_active(vault.filter()));
+    let reader = Arc::new(Reader::default());
+    let mut progress = reader.start().with_secrets(Some(&redactor));
+    progress.event(&ModelEvent::Text("x".repeat(PREVIEW_TEXT_BYTES + 1)));
+    progress.flush();
+    let (tail, snapshot) = reader.snapshot();
+    assert!(snapshot.expand(tail.clone()).is_some());
+    let key = secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+    vault.insert_bytes(key.clone(), b"x").unwrap();
+    assert!(snapshot.expand(tail.clone()).is_none());
+    assert!(vault.clear(&key));
+    assert!(snapshot.expand(tail).is_none());
+    progress.flush();
+    assert!(progress.lost_filter());
+    let live = progress.state.as_ref().unwrap();
+    assert!(live.preview.text.is_empty());
+    assert!(live.capture.is_none());
+}

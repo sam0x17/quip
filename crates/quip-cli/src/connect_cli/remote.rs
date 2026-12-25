@@ -142,7 +142,7 @@ pub(super) async fn resolve(
     }
 }
 
-async fn find(client: &mut Client, name: &str, cwd: Option<&Path>) -> Result<SessionId> {
+pub(crate) async fn find(client: &mut Client, name: &str, cwd: Option<&Path>) -> Result<SessionId> {
     if let Ok(session_id) = name.parse::<SessionId>() {
         let ServerResult::Session(session) = client
             .request(ClientAction::GetSession { session_id })

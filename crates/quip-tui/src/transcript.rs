@@ -2080,11 +2080,8 @@ impl Entry {
                     }
                     rows.blank(base);
                     sections = rest;
-                } else {
-                    // The first prompt needs only its own padding. A notice
-                    // or older history can appear above this cached piece.
-                    rows.prompt_spacer = true;
                 }
+                rows.ends_with_user = true;
                 let style = rows.theme.user;
                 let first = rows.pushed;
                 rows.blank(style);
@@ -2408,8 +2405,8 @@ struct Rows {
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
     marks: Vec<usize>,
-    /// Separate this prompt from any preceding transcript rows at assembly.
-    prompt_spacer: bool,
+    /// Ends with a padded user message, possibly after a skill card.
+    ends_with_user: bool,
     /// Items by pushed-row positions.
     regions: Vec<Region>,
     /// Keep the replacement region if the preview fits after a resize.

@@ -109,3 +109,49 @@ impl Worker {
         self.error(error, Some(prompt.text)).await;
     }
 }
+
+pub(super) use quip_runtime::prompt::markers::BLOCKED;
+
+pub(super) fn blocked(text: &str, files: &[quip_runtime::prompt::Attachment]) -> bool {
+    crate::terminal::markers::marked(text) || blocked_files(files)
+}
+
+// A CLI launch can carry files captured by UserPrompt::with_files. Only
+// the original prompt can prove their contents, never a matching draft.
+pub(super) fn blocked_launch(prompt: &UserPrompt) -> bool {
+    prompt.blocked_launch_input() || blocked_files(&prompt.attachments)
+}
+
+fn blocked_files(files: &[quip_runtime::prompt::Attachment]) -> bool {
+    files
+        .iter()
+        .any(|file| crate::app::upgrade::blocked_attachment(&file.item, file.pending_bytes()))
+}
+
+/// Reject the entire prompt before reserving a new chat, staging uploads or
+/// retaining a draft. Never interpret a command-line argument as a secret.
+pub(super) fn without_protected_input(mut launch: crate::Launch) -> crate::Launch {
+    use crate::LaunchMode;
+    use zeroize::Zeroize;
+    let prompt = match &mut launch.mode {
+        LaunchMode::New { initial_prompt, .. }
+        | LaunchMode::Resume { initial_prompt, .. }
+        | LaunchMode::Continue { initial_prompt, .. } => initial_prompt,
+    };
+    if let Some(mut rejected) = prompt.take_if(|p| blocked_launch(p)) {
+        rejected.text.zeroize();
+        launch.warnings.push(BLOCKED.into());
+    }
+    launch
+}
+
+/// A template can form a marker with the last few characters of stdin.
+pub(super) fn check_expansion(prompt: &UserPrompt, mut text: String) -> Result<String, TuiError> {
+    use crate::terminal::markers::{marked, marked_edit};
+    use zeroize::Zeroize;
+    if marked(&text) || marked_edit(prompt.input_prefix(), &text, "") {
+        text.zeroize();
+        return Err(TuiError::Message(BLOCKED.into()));
+    }
+    Ok(text)
+}

@@ -51,7 +51,7 @@ use super::{
     jobs::{self, ATTEMPTS, FIRST_RETRY, LAST_RETRY, Resend, SAME_ID_PASSES, Unanswered},
 };
 use crate::{
-    prompt::{Attachment, PromptUpload, UserPrompt},
+    prompt::{Attachment, PromptUpload, UserPrompt, markers},
     rpc::{
         Shared,
         events::RunSeen,
@@ -360,6 +360,16 @@ impl From<RpcError> for Attempt {
     }
 }
 
+// Extensions see the original message before image decoding, template
+// expansion and turn selection. Validate before dispatching to them too.
+fn ordinary_message(command: &str, record: Value) -> Result<Message, RpcError> {
+    let message: Message = fields(command, record)?;
+    if markers::marked(&message.message) {
+        return Err(RpcError::invalid_request(markers::BLOCKED));
+    }
+    Ok(message)
+}
+
 /// `prompt`: runs the extension command the message names, or starts a
 /// turn, or queues the message for the working one.
 pub(super) async fn prompt(
@@ -368,7 +378,7 @@ pub(super) async fn prompt(
     slot: &mut Slot,
     record: Value,
 ) -> Result<Answer, RpcError> {
-    let message: Message = fields("prompt", record)?;
+    let message = ordinary_message("prompt", record)?;
     if let Some(answer) = extensions::prompt(shared, ticket, slot, &message.message).await? {
         return Ok(answer);
     }
@@ -383,7 +393,7 @@ pub(super) async fn queue(
     command: &str,
     record: Value,
 ) -> Result<Answer, RpcError> {
-    let message: Message = fields(command, record)?;
+    let message = ordinary_message(command, record)?;
     extensions::refuse_queued(shared, &message.message).await?;
     let kind = match command {
         "steer" => QueuedInputKind::Steering,

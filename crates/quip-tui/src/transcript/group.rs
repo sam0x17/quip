@@ -338,18 +338,25 @@ impl CallView<'_> {
 pub(super) struct Rendered {
     rows: Vec<Line<'static>>,
     sources: Vec<crate::row_source::RowSource>,
-    prompt_spacer: bool,
+    ends_with_user: bool,
     marks: Vec<usize>,
     regions: Vec<Region>,
     /// Rows were dropped from its front to keep it within `MAX_ROWS`.
     omitted: bool,
 }
 
+impl Rendered {
+    fn starts_with_user(&self) -> bool {
+        // A skill card can precede the prompt. A clipped prompt loses its mark.
+        self.ends_with_user && self.marks.first() == Some(&0)
+    }
+}
+
 impl Rows {
     fn into_rendered(self) -> Rendered {
         let dropped = self.pushed - self.rows.len();
         Rendered {
-            prompt_spacer: self.prompt_spacer,
+            ends_with_user: self.ends_with_user,
             marks: self
                 .marks
                 .iter()
@@ -372,12 +379,20 @@ impl Rows {
     }
 
     /// Append an item drawn on its own.
-    fn extend_rendered(&mut self, rendered: &Rendered) {
-        if self.pushed > 0 && rendered.prompt_spacer {
-            self.blank(crate::palette::role("text"));
+    fn extend_rendered(&mut self, rendered: &Rendered, follows_prompt: bool) {
+        // Adjacent prompts share one neutral row. Keep it as the next prompt's
+        // mark, and never skip a body row if its top padding was clipped.
+        let mut skip = 0;
+        if self.pushed > 0 && rendered.starts_with_user() {
+            if follows_prompt && let Some(padding) = self.rows.back_mut() {
+                padding.style = crate::palette::role("text");
+                skip = 1;
+            } else {
+                self.blank(crate::palette::role("text"));
+            }
         }
-        let base = self.pushed;
-        for (row, source) in rendered.rows.iter().zip(&rendered.sources) {
+        let base = self.pushed - skip;
+        for (row, source) in rendered.rows.iter().zip(&rendered.sources).skip(skip) {
             self.push_with(row.clone(), source.clone());
         }
         self.omitted |= rendered.omitted;
@@ -1150,15 +1165,25 @@ impl Transcript {
                     }
                 },
             };
-            count += rendered.rows.len();
+            // Count only guaranteed rows. A prompt may share its top padding
+            // with a piece we haven't reached yet.
+            count += rendered
+                .rows
+                .len()
+                .saturating_sub(usize::from(rendered.starts_with_user()));
             shown.push((piece, rendered));
         }
         let mut kept = HashMap::with_capacity(shown.len());
+        let mut follows_prompt = false;
         for (piece, rendered) in shown.into_iter().rev() {
             if matches!(piece, Piece::Live { .. }) {
                 rows.live = Some(rows.pushed);
+                follows_prompt = false;
             }
-            rows.extend_rendered(&rendered);
+            rows.extend_rendered(&rendered, follows_prompt);
+            if !rendered.rows.is_empty() {
+                follows_prompt = rendered.ends_with_user;
+            }
             if let Some(key) = piece.key() {
                 kept.insert(key, (piece.clone(), rendered));
             }

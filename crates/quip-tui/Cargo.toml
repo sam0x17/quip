@@ -22,6 +22,7 @@ quip-runtime = { workspace = true, features = ["client"] }
 tokio = { workspace = true, features = ["process", "fs"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 serde.workspace = true
+zeroize.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
@@ -48,10 +49,18 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
 image = { version = "=0.25.10", default-features = false, features = ["tiff"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+httparse = "1.10.1"
+rustix = { workspace = true, features = ["fs", "pty", "stdio"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+
 [features]
+# The installed CLI can verify its local service. Standalone client builds
+# and ordinary TUI tests retain the client-only dependency.
+review-installed = ["quip-runtime/server"]
+native-secrets = ["review-installed", "quip-runtime/native-secrets"]
 # The hidden `bench` module: a headless client over ratatui's test backend
 # that the performance harness drives. It adds no dependency.
 bench = []
-
-[dev-dependencies]
-rustix = { workspace = true, features = ["pty"] }

@@ -12,6 +12,24 @@ use tokio::{
     time::timeout,
 };
 
+#[tokio::test]
+async fn manual_summary_rejects_lost_protection_after_provider_work() {
+    let f = Fixture::new().await;
+    let provider = quip_models::ModelProvider::OpenAiChat(f.supervisor.config.provider.clone());
+    let vault = quip_secrets::active::Vault::default();
+    let key = quip_types::secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+    let secrets = quip_agent::redact::SecretRedactor::default().with_active(vault.filter());
+    let summarizer = LiveSummarizer::new(&provider, None, &SecurityPreferences::default, &|| false)
+        .with_secrets(Some(&secrets));
+    vault.insert_bytes(key.clone(), b"fixture").unwrap();
+    assert!(verify_summary_filter(&summarizer).is_ok());
+    assert!(vault.clear(&key));
+    assert_eq!(
+        verify_summary_filter(&summarizer).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+}
+
 const MODEL: &str = "qwen4-abliterated";
 const CHAT: &str = "/v1/chat/completions";
 

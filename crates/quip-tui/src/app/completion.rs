@@ -128,6 +128,9 @@ pub(super) const EXTENSION_BUILTINS: &[(&str, &str)] = &[(
 )];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
+    if name == "secret" {
+        return true;
+    }
     COMMANDS
         .iter()
         .chain(EXTENSION_BUILTINS)

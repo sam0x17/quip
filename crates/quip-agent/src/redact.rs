@@ -1,7 +1,10 @@
 //! Credential removal from tool and `!` command output (EP §10.3).
 
-use crate::secrets::{Credentials, KnownSecrets};
-use quip_types::{ContentBlock, ToolOutcome};
+use crate::secrets::{Credentials, KnownSecrets, active::Filter};
+use quip_tools::CaptureEdges;
+use quip_types::{
+    ContentBlock, ItemTag, ReasoningSeal, TextBlobKind, ToolOutcome, secret_use::Reference,
+};
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -25,11 +28,39 @@ pub type CredentialSource = Arc<dyn Fn() -> Option<Arc<Credentials>> + Send + Sy
 ///
 /// Built per run. With a [`CredentialSource`], values the configuration
 /// gains during the run are added before the next redaction; values it
-/// drops stay, so a run never redacts less than it did.
+/// drops stay. A terminal's explicitly supplied values use a separate,
+/// revocable filter. Clearing one must never leave it in that cache.
 #[derive(Default)]
 pub struct SecretRedactor {
     known: Mutex<Known>,
     source: Option<CredentialSource>,
+    active: Filter<Reference>,
+}
+
+/// A prepared prompt must be checked against exactly the set used to
+/// scrub it. Once sent, additions can still protect the reply, but any
+/// removal invalidates the stream. Always use the same redactor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveRevision {
+    pub revocations: u64,
+    pub entries: usize,
+}
+
+impl ActiveRevision {
+    pub fn read(secrets: Option<&SecretRedactor>) -> Option<Self> {
+        let (revocations, entries) = match secrets {
+            Some(s) => s.active.revision()?,
+            None => (0, 0),
+        };
+        Some(Self {
+            revocations,
+            entries,
+        })
+    }
+
+    pub fn lost(self, secrets: Option<&SecretRedactor>) -> bool {
+        Self::read(secrets).is_none_or(|now| now.revocations != self.revocations)
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +94,7 @@ impl SecretRedactor {
                 seen: None,
             }),
             source: None,
+            active: Filter::default(),
         }
     }
 
@@ -70,6 +102,74 @@ impl SecretRedactor {
     pub fn with_source(mut self, source: CredentialSource) -> Self {
         self.source = Some(source);
         self
+    }
+
+    /// Share the live filter without granting access to the values.
+    pub fn with_active(mut self, filter: Filter<Reference>) -> Self {
+        self.active = filter;
+        self
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    /// An empty binding can receive values during a running operation.
+    /// Use this stable property when choosing a capture backend.
+    #[doc(hidden)]
+    pub fn has_active_binding(&self) -> bool {
+        self.active.is_bound()
+    }
+
+    /// The revocation counter and current activity for this binding.
+    /// A missing binding after attachment makes pending edits unverifiable.
+    #[doc(hidden)]
+    pub fn active_protection(&self) -> Option<(u64, bool)> {
+        self.active.protection()
+    }
+
+    /// Wipe an owned string on replacement. The chat memory path handles
+    /// provider credentials separately and needs only the live values.
+    pub fn scrub_active(&self, text: &mut String) -> bool {
+        self.active.scrub(text)
+    }
+
+    pub(crate) fn scrub_active_excerpt(&self, text: &mut String, start: bool, end: bool) -> bool {
+        self.active.scrub_excerpt(text, start, end)
+    }
+
+    pub(crate) fn scrub_active_json(&self, value: &mut Value) {
+        self.json_with(&KnownSecrets::default(), value);
+    }
+
+    // A schema cannot carry a null limit in place of a number. Omit
+    // such a definition from this projection instead.
+    pub(crate) fn private_number(&self, value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|v| self.private_number(v)),
+            Value::Object(items) => items.values().any(|v| self.private_number(v)),
+            Value::Number(number) => self.active.matches_scalar(number),
+            _ => false,
+        }
+    }
+
+    // A filtered executable call cannot be substituted for the one the
+    // model produced. Detect a changed key or value before dispatch.
+    pub(crate) fn matches_active(&self, text: &str) -> bool {
+        matches!(self.active.redact(text), Cow::Owned(_))
+    }
+
+    /// Test an opaque value without changing any key or argument.
+    pub fn matches_active_json(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => self.matches_active(text),
+            Value::Array(items) => items.iter().any(|v| self.matches_active_json(v)),
+            Value::Object(items) => items
+                .iter()
+                .any(|(key, value)| self.matches_active(key) || self.matches_active_json(value)),
+            Value::Number(number) => self.matches_active(&number.to_string()),
+            _ => false,
+        }
     }
 
     /// The values to match now, with the source's newest ones added.
@@ -96,12 +196,12 @@ impl SecretRedactor {
     }
 
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.current().redact_values(text)
+        self.filtered(&self.current(), text, false, false, false)
     }
 
     /// Filter a line that will be delivered separately from its neighbors.
     pub fn redact_line<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.current().redact_line(text)
+        self.filtered(&self.current(), text, true, true, true)
     }
 
     /// A job's output can start in the middle of a credential or end
@@ -112,25 +212,98 @@ impl SecretRedactor {
         cut_start: bool,
         cut_end: bool,
     ) -> Cow<'a, str> {
-        self.current().redact_excerpt(text, cut_start, cut_end)
+        self.filtered(&self.current(), text, cut_start, cut_end, false)
+    }
+
+    fn filtered<'a>(
+        &self,
+        known: &KnownSecrets,
+        text: &'a str,
+        start: bool,
+        end: bool,
+        line: bool,
+    ) -> Cow<'a, str> {
+        let active = if start || end {
+            self.active.redact_excerpt(text, start, end)
+        } else {
+            self.active.redact(text)
+        };
+        if known.is_empty() {
+            return active;
+        }
+        let provider_first = if line {
+            known.redact_line(text)
+        } else {
+            known.redact_excerpt(text, start, end)
+        };
+        if active == text {
+            return provider_first;
+        }
+        // Matching just the result of one filter can expose the tail of a
+        // longer match in the other. Withhold ambiguous overlaps entirely.
+        if provider_first == text {
+            return active;
+        }
+        let mut both = provider_first.into_owned();
+        self.scrub_input(&mut both, start, end);
+        let active_first = if line {
+            known.redact_line(&active)
+        } else {
+            known.redact_excerpt(&active, start, end)
+        };
+        if active_first == both {
+            Cow::Owned(both)
+        } else {
+            Cow::Borrowed("<redacted>")
+        }
+    }
+
+    fn scrub_input(&self, text: &mut String, start: bool, end: bool) {
+        if start || end {
+            self.active.scrub_excerpt(text, start, end);
+        } else {
+            self.scrub_active(text);
+        }
+    }
+
+    fn replace(&self, known: &KnownSecrets, text: &mut String, start: bool, end: bool) -> bool {
+        if known.is_empty() {
+            return self.active.scrub_excerpt(text, start, end);
+        }
+        let filtered = self.filtered(known, text, start, end, false);
+        if filtered != text.as_str() {
+            let replacement = filtered.into_owned();
+            self.scrub_input(text, start, end);
+            *text = replacement;
+            return true;
+        }
+        false
     }
 
     /// Redacts text in place.
     pub fn redact_string(&self, text: &mut String) {
-        replace(&self.current(), text);
+        self.replace(&self.current(), text, false, false);
     }
 
     /// Redacts every text block and inline text blob.
     pub fn redact_content(&self, content: &mut [ContentBlock]) {
-        content_with(&self.current(), content);
+        self.content_with(&self.current(), content, (false, false));
     }
 
-    /// Redacts every string in a JSON value.
+    /// Filter incoming message text. A changed preview cannot vouch for the
+    /// unchanged body behind its blob. The caller must refuse that write.
+    #[must_use]
+    pub fn redact_incoming_content(&self, content: &mut [ContentBlock]) -> bool {
+        self.content_with(&self.current(), content, (false, false))
+    }
+
+    /// Redacts strings and matching numeric values in a JSON payload.
     pub fn redact_json(&self, value: &mut Value) {
-        json_with(&self.current(), value);
+        self.json_with(&self.current(), value);
     }
 
-    /// Check complete values against a single snapshot. A storage warning
+    /// Check complete values against the provider snapshot and the active
+    /// filter, including bodies outside the inline preview. A storage warning
     /// can change the cut flags *after* filtering, so interpreting them a
     /// second time could reject an ordinary word at the end of a receipt.
     pub(crate) fn can_republish(
@@ -140,17 +313,17 @@ impl SecretRedactor {
         max_text_bytes: usize,
     ) -> Result<bool, crate::bridge::BridgeError> {
         let known = self.current();
-        if known.is_empty() {
+        if known.is_empty() && !self.has_active() {
             return Ok(true);
         }
         let mut checked = outcome.clone();
-        content_with(&known, &mut checked.content);
-        json_with(&known, &mut checked.structured_content);
+        self.content_with(&known, &mut checked.content, (false, false));
+        self.json_with(&known, &mut checked.structured_content);
         if &checked != outcome {
             return Ok(false);
         }
         crate::bridge::check_stored_tool_text(outcome, blobs, max_text_bytes, |body| {
-            known.redact_values(body) == body
+            self.filtered(&known, body, false, false, false) == body
         })
     }
 
@@ -161,63 +334,217 @@ impl SecretRedactor {
 
     pub(crate) fn redact_tool(&self, content: &mut [ContentBlock], details: &mut Value) {
         let known = self.current();
-        // A foreground shell can keep only its tail, including when the
-        // attachment store failed. Filter fragments at the preview edges
-        // before the bounded result enters the journal or the next turn.
-        let rest = match content {
-            [ContentBlock::Text { text, .. }, rest @ ..]
-                if details["exit_code"].is_number() && details["captured_bytes"].is_number() =>
-            {
-                let cut_start = details["display_truncated"] == true;
-                let cut_end = details["output_complete"] == false
-                    || details["timed_out"] == true
-                    || details["setup_timed_out"] == true
-                    || details["cancelled"] == true
-                    || details["background_interrupted"] == true;
-                let filtered = known.redact_excerpt(text, cut_start, cut_end);
-                if filtered.as_ref() != text.as_str() {
-                    *text = filtered.into_owned();
-                }
-                rest
-            }
-            blocks => blocks,
+        // First block only. Notes appended to the preview are complete.
+        // Keep the existing provider-only behavior for non-shell tools.
+        let edges = if matches!(content.first(), Some(ContentBlock::Text { .. }))
+            && details["captured_bytes"].is_number()
+            && (details["exit_code"].is_number() || self.has_active())
+        {
+            CaptureEdges::preview(details)
+        } else {
+            CaptureEdges::default()
         };
-        content_with(&known, rest);
-        json_with(&known, details);
+        self.content_with(&known, content, (edges.cut_start, edges.cut_end));
+        self.json_with(&known, details);
     }
-}
 
-fn replace(known: &KnownSecrets, text: &mut String) {
-    if let Cow::Owned(redacted) = known.redact_values(text) {
-        *text = redacted;
+    // Adjacent blocks can be rendered as a single string. Look for a match
+    // that individual checks miss without moving text between blocks or
+    // moving reasoning outside its seal. Keep separate, complete matches
+    // from causing unnecessary redaction at unrelated edges.
+    fn spans_boundary(&self, group: &[ContentBlock]) -> bool {
+        if group.len() < 2 {
+            return false;
+        }
+        let parts = group
+            .iter()
+            .filter_map(|block| visible(block).map(|(_, text)| text));
+        let mut joined = String::with_capacity(parts.clone().map(str::len).sum());
+        for text in parts.clone() {
+            joined.push_str(text);
+        }
+        if !self.scrub_active(&mut joined) {
+            return false;
+        }
+        let mut rest = joined.as_str();
+        for text in parts {
+            let single = self.active.redact(text);
+            let Some(after) = rest.strip_prefix(single.as_ref()) else {
+                return true;
+            };
+            rest = after;
+        }
+        !rest.is_empty()
     }
-}
 
-fn content_with(known: &KnownSecrets, content: &mut [ContentBlock]) {
-    if known.is_empty() {
-        return;
+    fn content_with(
+        &self,
+        known: &KnownSecrets,
+        content: &mut [ContentBlock],
+        first_cut: (bool, bool),
+    ) -> bool {
+        let active = self.has_active();
+        if known.is_empty() && !active {
+            return true;
+        }
+        let mut linked_text_intact = true;
+        let mut first = true;
+        for group in content.chunk_by_mut(|a, b| active && same_kind(a, b)) {
+            let split = self.spans_boundary(group);
+            let count = group.len();
+            for (index, block) in group.iter_mut().enumerate() {
+                let start = (first && first_cut.0) || (split && index > 0);
+                let end = (first && first_cut.1) || (split && index + 1 < count);
+                first = false;
+                match block {
+                    ContentBlock::Text { text, item } => {
+                        self.scrub_item(item);
+                        if self.replace(known, text, start, end) && active {
+                            *item = None;
+                        }
+                    }
+                    ContentBlock::Thinking { text, seal } => {
+                        self.scrub_seal(seal);
+                        if self.replace(known, text, start, end)
+                            && active
+                            && let Some(seal) = seal
+                        {
+                            **seal = ReasoningSeal::unreadable();
+                        }
+                    }
+                    ContentBlock::TextBlob {
+                        preview,
+                        item,
+                        seal,
+                        ..
+                    } => {
+                        self.scrub_item(item);
+                        self.scrub_seal(seal);
+                        if self.replace(known, preview, start, end) && active {
+                            linked_text_intact = false;
+                            *item = None;
+                            if let Some(seal) = seal {
+                                **seal = ReasoningSeal::unreadable();
+                            }
+                        }
+                    }
+                    ContentBlock::Resource { description, .. } => {
+                        self.scrub_active(description);
+                    }
+                    ContentBlock::Skill {
+                        name, source_path, ..
+                    } => {
+                        self.scrub_active(name);
+                        self.scrub_active(source_path);
+                    }
+                    ContentBlock::ToolCall {
+                        arguments, item, ..
+                    } if self.has_active() => {
+                        self.json_with(known, arguments);
+                        self.scrub_item(item);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        linked_text_intact
     }
-    for block in content {
-        match block {
-            ContentBlock::Text { text, .. } => replace(known, text),
-            ContentBlock::Thinking { text, .. } => replace(known, text),
-            ContentBlock::TextBlob { preview, .. } => replace(known, preview),
+
+    // A provider can replay its original wire item instead of the visible
+    // text. Discard a tainted tag and keep unreadable reasoning sealed.
+    pub(crate) fn scrub_item(&self, item: &mut Option<Box<ItemTag>>) {
+        let Some(tag) = item else { return };
+        let mut changed = false;
+        for text in tag.id.iter_mut().chain(&mut tag.phase) {
+            changed |= self.scrub_active(text);
+        }
+        if let Some(replay) = &mut tag.replay {
+            for text in [&mut replay.model, &mut replay.endpoint, &mut replay.raw] {
+                changed |= self.scrub_active(text);
+            }
+        }
+        // Escapes can hide values in an otherwise unchanged wire replay.
+        if self.has_active() {
+            tag.replay = None;
+            changed |= tag.id.is_none() && tag.phase.is_none();
+        }
+        if changed {
+            *item = None;
+        }
+    }
+
+    pub(crate) fn scrub_seal(&self, seal: &mut Option<Box<ReasoningSeal>>) {
+        let Some(seal) = seal else { return };
+        let mut changed = false;
+        for text in [&mut seal.model, &mut seal.endpoint, &mut seal.payload]
+            .into_iter()
+            .chain(&mut seal.item_id)
+            .chain(&mut seal.summary)
+        {
+            changed |= self.scrub_active(text);
+        }
+        if changed {
+            **seal = ReasoningSeal::unreadable();
+        }
+    }
+
+    fn json_with(&self, known: &KnownSecrets, value: &mut Value) {
+        if known.is_empty() && !self.has_active() {
+            return;
+        }
+        match value {
+            Value::String(text) => {
+                self.replace(known, text, false, false);
+            }
+            Value::Number(number) if self.active.matches_scalar(number) => *value = Value::Null,
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| self.json_with(known, item)),
+            Value::Object(fields) => {
+                fields
+                    .values_mut()
+                    .for_each(|item| self.json_with(known, item));
+                if self.has_active() {
+                    // Reserve every unchanged key before naming collisions.
+                    // A rewritten key cannot overwrite existing metadata.
+                    let mut changed = Vec::new();
+                    for (mut key, value) in std::mem::take(fields) {
+                        if self.scrub_active(&mut key) {
+                            changed.push((key, value));
+                        } else {
+                            fields.insert(key, value);
+                        }
+                    }
+                    let mut next = 0;
+                    for (mut key, value) in changed {
+                        while fields.contains_key(&key) {
+                            next += 1;
+                            key = format!("<redacted>#{next}");
+                        }
+                        fields.insert(key, value);
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
-fn json_with(known: &KnownSecrets, value: &mut Value) {
-    if known.is_empty() {
-        return;
-    }
-    match value {
-        Value::String(text) => replace(known, text),
-        Value::Array(items) => items.iter_mut().for_each(|item| json_with(known, item)),
-        Value::Object(fields) => fields.values_mut().for_each(|item| json_with(known, item)),
-        _ => {}
+fn same_kind(a: &ContentBlock, b: &ContentBlock) -> bool {
+    matches!((visible(a), visible(b)), (Some((left, _)), Some((right, _))) if left == right)
+}
+
+fn visible(block: &ContentBlock) -> Option<(TextBlobKind, &str)> {
+    match block {
+        ContentBlock::Text { text, .. } => Some((TextBlobKind::Text, text)),
+        ContentBlock::Thinking { text, .. } => Some((TextBlobKind::Thinking, text)),
+        ContentBlock::TextBlob { kind, preview, .. } => Some((*kind, preview)),
+        _ => None,
     }
 }
+
+#[cfg(test)]
+mod active_tests;
 
 #[cfg(test)]
 mod tests {

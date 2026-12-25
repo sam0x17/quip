@@ -508,6 +508,13 @@ mod tests {
     #[test]
     fn a_user_key_that_loses_a_press_names_the_winner() {
         assert_eq!(
+            conflicts(&keymap(Platform::default(), &[(TuiEditorUndo, &["f8"])])),
+            [
+                "f8: tui.editor.undo and app.update.dismiss both apply in the chat editor; \
+                 app.update.dismiss runs first"
+            ]
+        );
+        assert_eq!(
             conflicts(&keymap(
                 Platform::default(),
                 &[(AppSessionNew, &["ctrl+l"])]

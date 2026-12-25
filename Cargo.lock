@@ -3344,6 +3344,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "futures-util",
+ "httparse",
  "ignore",
  "image",
  "nix",
@@ -3355,6 +3356,7 @@ dependencies = [
  "ratatui",
  "regex",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "shell-words",
@@ -3362,10 +3364,12 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml_edit",
  "unicode-segmentation",
  "unicode-width",
+ "zeroize",
 ]
 
 [[package]]

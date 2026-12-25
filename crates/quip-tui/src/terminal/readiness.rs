@@ -1,6 +1,9 @@
 //! Notify the terminal owner without reading ahead. Only readiness and
 //! rearm signals cross the worker boundary, never key or paste data.
 
+#[cfg(any(test, feature = "native-secrets"))]
+pub(super) mod reader;
+
 use nix::{
     errno::Errno,
     sys::select::{FD_SETSIZE, FdSet, select},

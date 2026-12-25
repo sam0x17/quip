@@ -524,7 +524,7 @@ pub async fn prepare_turn(
     template: fn(&str) -> Option<&str>,
     report: impl FnOnce(&str),
 ) -> Result<CommandRequest> {
-    prompt.validate_limits()?;
+    prompt.validate_ordinary_input()?;
     let ServerResult::Branch(branch) = request(
         client,
         ClientAction::GetBranch {

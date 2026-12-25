@@ -78,6 +78,11 @@ bench = ["server"]
 # other crates' tests. Only quip-cli's dev-dependency enables it; no release
 # build has it.
 test-fixtures = ["server"]
+# The mounted service journey needs the server's isolated test fixtures.
+review-fixtures = ["client"]
+# The client carries the local transport. Only a verified installation
+# running a native-secrets server accepts private input.
+native-secrets = ["server"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", optional = true }
@@ -91,6 +96,10 @@ nix = { version = "0.30.1", default-features = false, features = ["time"] }
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 # Watch both calibration workers through process descriptors.
 rustix = { workspace = true, features = ["event"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# The isolated installed-client review drives a controlling terminal.
+rustix = { workspace = true, features = ["pty", "termios"] }
 
 [dev-dependencies]
 # The shared MCP fakes, for tests the package leaves out.

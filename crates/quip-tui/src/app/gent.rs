@@ -290,6 +290,10 @@ impl App {
     }
 
     fn local_gent(&self) -> bool {
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reader || self.protected.reserved() {
+            return false;
+        }
         self.paths.as_ref().is_some_and(|paths| !paths.is_remote())
             && !self.terminal_unfocused
             && self.editor.queued.is_none()

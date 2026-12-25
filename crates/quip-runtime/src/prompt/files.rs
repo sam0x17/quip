@@ -1,7 +1,7 @@
 //! Read positional @files before opening a chat. The bytes belong to the
 //! submitting client, whose cwd and filesystem can differ from the daemon's.
 
-use super::{Attachment, UserPrompt};
+use super::{Attachment, PositionalFiles, UserPrompt, markers};
 use crate::{Result, RuntimeError};
 use quip_types::{
     MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, MAX_STORED_TEXT_BYTES, MAX_UPLOAD_IMAGE_BYTES,
@@ -33,6 +33,19 @@ impl UserPrompt {
             } else {
                 cwd.join(path)
             };
+            // Reject a marked label before a filesystem error can quote
+            // it. Only an actual file body is exempt from prompt syntax.
+            let name = path
+                .to_str()
+                .ok_or_else(|| RuntimeError::State("attachment paths must be UTF-8".into()))?;
+            if name.chars().any(char::is_control) {
+                return Err(RuntimeError::State(
+                    "attachment paths must not contain control characters".into(),
+                ));
+            }
+            if markers::marked(name) {
+                return Err(RuntimeError::State(markers::BLOCKED.into()));
+            }
             let metadata = std::fs::metadata(&path)
                 .map_err(|error| RuntimeError::State(format!("{}: {error}", path.display())))?;
             if !metadata.is_file() {
@@ -66,14 +79,6 @@ impl UserPrompt {
                     "attachment exceeds 16 MiB: {}",
                     path.display()
                 )));
-            }
-            let name = path
-                .to_str()
-                .ok_or_else(|| RuntimeError::State("attachment paths must be UTF-8".into()))?;
-            if name.chars().any(char::is_control) {
-                return Err(RuntimeError::State(
-                    "attachment paths must not contain control characters".into(),
-                ));
             }
             let escaped = name
                 .replace('&', "&amp;")
@@ -115,6 +120,9 @@ impl UserPrompt {
             prompt.text.push_str("</file>\n");
         }
         prompt.prefix_len = prompt.text.len();
+        if !prompt.text.is_empty() {
+            prompt.files = Some(PositionalFiles::captured(&prompt.text));
+        }
         Ok(prompt)
     }
 }

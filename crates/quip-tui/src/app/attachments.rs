@@ -676,8 +676,18 @@ impl Read {
         editor: &Editor,
         attachments: &mut Attachments,
     ) -> Self {
+        if let Paste::Drop { text, .. } = &paste
+            && editor.check_insertion(text).is_err()
+        {
+            return Self {
+                target,
+                dropped_text: None,
+                future: Box::pin(async { Ok(Pasted::Blocked) }),
+            };
+        }
         let draft = attachments.draft(target, editor);
         let space = LabelSpace::new(editor);
+        let boundary = crate::terminal::markers::Boundary::at(editor);
         let progress = Arc::new(Progress {
             target: Some(target),
             ..Progress::default()
@@ -700,6 +710,11 @@ impl Read {
             dropped_text,
             future: Box::pin(async move {
                 let mut pasted = paste.read(draft).await?;
+                if let Pasted::Files(label, _) = &pasted
+                    && boundary.rejects(&format!("{}{label}{}", space.leading, space.trailing))
+                {
+                    return Ok(Pasted::Blocked);
+                }
                 if let (Some(paths), Pasted::Files(label, files)) = (remote, &mut pasted) {
                     if !space.fits(label) {
                         return Err(LABEL_LIMIT.into());
@@ -727,6 +742,7 @@ impl Read {
     }
 }
 pub(super) enum Pasted {
+    Blocked,
     Text(String),
     Files(String, Vec<Attachment>),
     Uploaded(String, Vec<Attachment>, Vec<Attachment>),
@@ -747,6 +763,13 @@ impl Paste {
 impl Draft {
     fn read(self, input: Clipboard) -> Result<Pasted, String> {
         let (label, files) = match input {
+            Clipboard::Files(ref paths)
+                if paths
+                    .iter()
+                    .any(|path| path.to_str().is_some_and(crate::terminal::markers::marked)) =>
+            {
+                return Ok(Pasted::Blocked);
+            }
             Clipboard::Files(paths) => capture(paths, self)?,
             Clipboard::Image(bytes) => {
                 if self.files.len() >= MAX_PROMPT_IMAGES || self.remaining == 0 {
@@ -757,10 +780,24 @@ impl Draft {
                 let image = Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;
                 (label, vec![image])
             }
+            Clipboard::Text(mut text) if crate::terminal::markers::marked(&text) => {
+                zeroize::Zeroize::zeroize(&mut text);
+                return Ok(Pasted::Blocked);
+            }
             Clipboard::Text(text) => return Ok(Pasted::Text(text)),
         };
+        if blocked_files(&label, &files) {
+            return Ok(Pasted::Blocked);
+        }
         Ok(Pasted::Files(label, files))
     }
+}
+
+pub(super) fn blocked_files(label: &str, files: &[Attachment]) -> bool {
+    crate::terminal::markers::marked(label)
+        || files
+            .iter()
+            .any(|file| super::upgrade::blocked_attachment(&file.item, file.pending_bytes()))
 }
 
 impl App {
@@ -778,6 +815,9 @@ impl App {
         {
             self.attachments.discard_submits(&self.keymap);
             while let Some(event) = self.attachments.next_event() {
+                if self.public_event(&event) {
+                    break;
+                }
                 match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         input::dialog_key(&mut self.editor, key, &self.keymap, false);
@@ -793,6 +833,9 @@ impl App {
     /// A failed drop can complete a partially erased label on either
     /// side of the cursor. Check the actual edit only on the error path.
     pub(super) fn restore_drop_text(&mut self, id: SessionId, text: &str) {
+        if self.reject_public_insert(text) {
+            return;
+        }
         if self.editor.selection().is_some() {
             return;
         }
@@ -817,6 +860,14 @@ impl App {
 
     pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
         let (label, files, previews) = match pasted {
+            Pasted::Blocked => {
+                self.discard_public_input();
+                return false;
+            }
+            Pasted::Text(mut text) if self.reject_clipboard_text(&text) => {
+                zeroize::Zeroize::zeroize(&mut text);
+                return false;
+            }
             Pasted::Text(text) => {
                 // The paste replaces any selection.
                 let selected = self.editor.selection().map_or(0, |range| range.len());
@@ -838,6 +889,10 @@ impl App {
             return false;
         }
         let insert = format!("{}{label}{}", space.leading, space.trailing);
+        if blocked_files(&label, &files) || self.editor.check_insertion(&insert).is_err() {
+            self.discard_public_input();
+            return false;
+        }
         if let Err(error) = self.attachments.stage(id, files, &self.editor) {
             self.status = error;
             return false;

@@ -204,7 +204,7 @@ fn updated_client_for(spec: &ServiceSpec) -> ServiceResult<Option<PathBuf>> {
     }
 }
 
-fn settled_owner(layout: &Layout) -> ServiceResult<Option<Manifest>> {
+pub(super) fn settled_owner(layout: &Layout) -> ServiceResult<Option<Manifest>> {
     ownership::owned_directory(&layout.directory, true)?;
     let Some(owner) = ownership::read(layout)? else {
         return Ok(None);
@@ -224,7 +224,7 @@ fn settled_owner(layout: &Layout) -> ServiceResult<Option<Manifest>> {
     Ok(Some(owner))
 }
 
-fn staged_digest<'a>(layout: &Layout, path: &'a Path) -> Option<&'a str> {
+pub(super) fn staged_digest<'a>(layout: &Layout, path: &'a Path) -> Option<&'a str> {
     generation_digest(path).filter(|digest| layout.generation_executable(digest) == path)
 }
 

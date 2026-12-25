@@ -10,6 +10,7 @@ use quip_secrets::KnownSecrets;
 mod working;
 use quip_types::{BranchId, NodeId, SessionId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -27,6 +28,7 @@ const MAX_DECISION: usize = 1024;
 const FORMAT: &str = "Use UTF-8 Markdown without control characters in MEMORY.md.";
 const FULL: &str = "MEMORY.md exceeds 1 MiB. The saved copy is unchanged. Shorten the temporary file and try again.";
 const CONFLICT: &str = "Another writer changed chat memory. Your unsaved edits remain only in this turn's temporary file. Review them now and reconcile with the saved notes in a new turn.";
+const PRIVATE_CHANGED: &str = "Private access changed before Quip could check these notes. The saved memory is unchanged. Retry the edit in a new turn.";
 const STORAGE: &str = "Cannot access private chat memory. Check the Quip state directory, file ownership, permissions and sizes.";
 
 #[derive(Clone)]
@@ -35,23 +37,36 @@ pub(crate) struct Memory {
     secrets: Option<Arc<SecretRedactor>>,
 }
 
+// Compare an edit by its original bytes, even when two edits would
+// produce the same public text. Never retain a raw sample between polls.
+type Stamp = [u8; 32];
+
+fn stamp(text: &str) -> Stamp {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+struct Sample {
+    original: Stamp,
+    visible: Stamp,
+    text: String,
+}
+
 /// Pin the empty destination while Git prepares the workspace. No parent
 /// text is published if checkout creation fails.
 pub(crate) struct Snapshot {
+    source: Memory,
+    revocations: u64,
     dir: Directory,
     _lock: Lock,
     text: String,
 }
 
 impl Snapshot {
-    pub(crate) fn publish(self) -> Result<(), String> {
-        replace(
-            &self.dir,
-            NOTES,
-            MAX_BYTES,
-            None,
-            Some(self.text.as_bytes()),
-        )
+    pub(crate) fn publish(mut self) -> Result<(), String> {
+        // The parent may have registered another value during checkout.
+        self.source.scrub(&mut self.text);
+        self.source.check_revocations(self.revocations)?;
+        self.source.write_notes(&self.dir, None, &self.text)
     }
 }
 
@@ -111,17 +126,61 @@ impl Memory {
         Ok((dir, lock))
     }
 
-    pub(crate) fn read(&self, id: SessionId) -> Result<String, String> {
+    // A live filter can learn additional values during a turn, but cannot
+    // recognize a value after it has been wiped. Keep only its generation.
+    fn revocations(&self) -> Result<u64, String> {
+        match &self.secrets {
+            None => Ok(0),
+            Some(secrets) => secrets
+                .active_protection()
+                .map(|(n, _)| n)
+                .ok_or_else(|| PRIVATE_CHANGED.to_owned()),
+        }
+    }
+
+    fn check_revocations(&self, expected: u64) -> Result<(), String> {
+        if self.revocations()? == expected {
+            Ok(())
+        } else {
+            Err(PRIVATE_CHANGED.to_owned())
+        }
+    }
+
+    fn scrub(&self, text: &mut String) -> bool {
+        self.secrets.as_ref().is_some_and(|s| s.scrub_active(text))
+    }
+
+    fn sample(&self, mut text: String) -> Sample {
+        let original = stamp(&text);
+        let visible = if self.scrub(&mut text) {
+            stamp(&text)
+        } else {
+            original
+        };
+        Sample {
+            original,
+            visible,
+            text,
+        }
+    }
+
+    // A read grant can filter the view but cannot rewrite the saved file.
+    // The next permitted flush can persist it using the original stamp.
+    fn load(&self, id: SessionId) -> Result<Sample, String> {
         let Some(dir) = self.directory(id, false)? else {
-            return Ok(String::new());
+            return Ok(self.sample(String::new()));
         };
         let bytes = dir
             .read(NOTES, MAX_BYTES)
             .map_err(storage_error)?
             .unwrap_or_default();
-        let text = String::from_utf8(bytes).map_err(|_| FORMAT)?;
-        self.validate(&text)?;
-        Ok(text)
+        let sample = self.sample(String::from_utf8(bytes).map_err(|_| FORMAT)?);
+        self.validate(&sample.text)?;
+        Ok(sample)
+    }
+
+    pub(crate) fn read(&self, id: SessionId) -> Result<String, String> {
+        Ok(self.load(id)?.text)
     }
 
     pub(crate) fn with_secrets(mut self, secrets: Arc<SecretRedactor>) -> Self {
@@ -152,22 +211,48 @@ impl Memory {
         Ok(())
     }
 
-    fn save(&self, id: SessionId, previous: &str, text: &str) -> Result<(), String> {
+    fn stored_stamp(&self, dir: &Directory) -> SettingsResult<Option<Stamp>> {
+        let Some(bytes) = dir.read(NOTES, MAX_BYTES)? else {
+            return Ok(None);
+        };
+        let mut current = String::from_utf8(bytes).map_err(|_| SettingsError::Conflict)?;
+        let original = stamp(&current);
+        self.scrub(&mut current);
+        Ok(Some(original))
+    }
+
+    // Both paths hold the destination lock. A snapshot requires an absent
+    // file. Ordinary edits may also confirm an ambiguous prior rename.
+    fn write_notes(
+        &self,
+        dir: &Directory,
+        expected: Option<Stamp>,
+        text: &str,
+    ) -> Result<(), String> {
         self.validate(text)?;
-        let (dir, _lock) = self.locked(id)?;
-        let current = dir.read(NOTES, MAX_BYTES).map_err(storage_error)?;
-        if current.as_deref().unwrap_or_default() != previous.as_bytes()
-            && current.as_deref() != Some(text.as_bytes())
-        {
+        let current = self.stored_stamp(dir).map_err(storage_error)?;
+        if let Some(previous) = expected {
+            if current == Some(stamp(text)) {
+                return Ok(());
+            }
+            if current.unwrap_or_else(|| stamp("")) != previous {
+                return Err(CONFLICT.into());
+            }
+        } else if current.is_some() {
             return Err(CONFLICT.into());
         }
-        replace(
-            &dir,
-            NOTES,
-            MAX_BYTES,
-            current.as_deref(),
-            Some(text.as_bytes()),
-        )
+        dir.write(NOTES, text.as_bytes(), || {
+            if self.stored_stamp(dir)? != current || self.validate(text).is_err() {
+                return Err(SettingsError::Conflict);
+            }
+            Ok(())
+        })
+        .map_err(storage_error)
+    }
+
+    fn persist(&self, id: SessionId, previous: Stamp, text: &str) -> Result<(), String> {
+        let (dir, _lock) = self.locked(id)?;
+        self.write_notes(&dir, Some(previous), text)
     }
 
     /// One explicitly requested copy. Later writes on either side are
@@ -177,6 +262,7 @@ impl Memory {
         from: SessionId,
         to: SessionId,
     ) -> Result<Option<Snapshot>, String> {
+        let revocations = self.revocations()?;
         let text = self.read(from)?;
         if text.is_empty() {
             return Ok(None);
@@ -185,7 +271,13 @@ impl Memory {
         match dir.read(NOTES, MAX_BYTES).map_err(storage_error)? {
             Some(existing) if existing == text.as_bytes() => Ok(None),
             Some(_) => Err("Child memory already exists. No notes were copied.".into()),
-            None => Ok(Some(Snapshot { dir, _lock, text })),
+            None => Ok(Some(Snapshot {
+                source: self.clone(),
+                revocations,
+                dir,
+                _lock,
+                text,
+            })),
         }
     }
 

@@ -47,6 +47,52 @@ struct ShellObserver {
     scope: UserShellScope,
     id: CommandId,
     preview: Mutex<OutputTail>,
+    secrets: Arc<quip_agent::redact::SecretRedactor>,
+    revocations: Option<u64>,
+}
+
+impl ShellObserver {
+    // The tail is sent to clients as deltas. A value can span two reads
+    // and removing bytes would invalidate their offsets. Wait for the
+    // filtered completion while a value is active or protection was lost.
+    fn can_preview(&self) -> bool {
+        self.revocations
+            .is_some_and(|epoch| self.secrets.active_protection() == Some((epoch, false)))
+    }
+
+    fn snapshot(&self) -> (String, u64, u64) {
+        let preview = self.preview.lock().expect("shell output preview");
+        if !self.can_preview() {
+            return Default::default();
+        }
+        let (output, offset) = preview.snapshot();
+        (output, offset, preview.raw_end())
+    }
+
+    fn finish(
+        &self,
+        result: std::result::Result<quip_tools::ToolResult, ToolError>,
+    ) -> ShellOutcome {
+        let outcome = ShellOutcome::from_native(result, &self.secrets);
+        if self
+            .secrets
+            .active_protection()
+            .is_some_and(|(epoch, _)| Some(epoch) == self.revocations)
+        {
+            return outcome;
+        }
+        // Preserve the effect classification. An expired filter cannot
+        // prove the preview, a failure message or an artifact safe.
+        const WITHHELD: &str = "Private entry ended during this command. Quip withheld its output.";
+        let failed = matches!(outcome.status, UserShellStatus::Failed(_));
+        let mut safe = ShellOutcome::empty(outcome.status, outcome.uncertain);
+        if failed {
+            safe.status = UserShellStatus::Failed(WITHHELD.into());
+        } else {
+            safe.output = WITHHELD.into();
+        }
+        safe
+    }
 }
 
 impl ProcessObserver for ShellObserver {
@@ -61,6 +107,9 @@ impl ProcessObserver for ShellObserver {
     }
 
     fn output(&self, bytes: &[u8]) {
+        if !self.can_preview() {
+            return;
+        }
         self.preview
             .lock()
             .expect("shell output preview")
@@ -70,8 +119,7 @@ impl ProcessObserver for ShellObserver {
 
 impl ActiveShell {
     fn snapshot(&self) -> UserShellRecord {
-        let preview = self.observer.preview.lock().expect("shell output preview");
-        let (output, output_offset) = preview.snapshot();
+        let (output, output_offset, raw_end) = self.observer.snapshot();
         UserShellRecord {
             request: self.request.clone(),
             status: UserShellStatus::Running,
@@ -80,7 +128,7 @@ impl ActiveShell {
             artifact: None,
             output_offset,
             printed_bytes: None,
-            output_raw_end: Some(preview.raw_end()),
+            output_raw_end: Some(raw_end),
         }
     }
 }
@@ -107,32 +155,18 @@ impl ShellOutcome {
         }
     }
 
-    /// Without the chat's credential values (EP §10.3). The printed output
-    /// and the notes after it are redacted apart, so `printed_bytes` still
-    /// ends the printed part.
-    fn redacted(mut self, secrets: &quip_agent::redact::SecretRedactor) -> Self {
-        let printed = usize::try_from(self.printed_bytes)
-            .ok()
-            .filter(|&printed| self.output.is_char_boundary(printed))
-            .unwrap_or(self.output.len());
-        let mut notes = self.output.split_off(printed);
-        secrets.redact_string(&mut self.output);
-        self.printed_bytes = self.output.len() as u64;
-        secrets.redact_string(&mut notes);
-        self.output.push_str(&notes);
-        if let UserShellStatus::Failed(message) = &mut self.status {
-            secrets.redact_string(message);
-        }
-        self
-    }
-
-    fn from_native(result: std::result::Result<quip_tools::ToolResult, ToolError>) -> Self {
+    fn from_native(
+        result: std::result::Result<quip_tools::ToolResult, ToolError>,
+        secrets: &quip_agent::redact::SecretRedactor,
+    ) -> Self {
         let result = match result {
             Ok(result) => result,
             Err(ToolError::Cancelled) => return Self::empty(UserShellStatus::Cancelled, false),
             Err(error) => {
                 let uncertain = matches!(error, ToolError::Uncertain(_));
-                return Self::empty(UserShellStatus::Failed(error.to_string()), uncertain);
+                let mut message = error.to_string();
+                secrets.redact_string(&mut message);
+                return Self::empty(UserShellStatus::Failed(message), uncertain);
             }
         };
         let metadata = &result.structured_content;
@@ -144,7 +178,9 @@ impl ShellOutcome {
         {
             // A verified timeout or output-limit stop is known but not a
             // normal exit, whatever the stopped shell's status was.
-            UserShellStatus::Failed("Shell execution did not finish normally.".into())
+            let mut message = String::from("Shell execution did not finish normally.");
+            secrets.redact_string(&mut message);
+            UserShellStatus::Failed(message)
         } else if let Some(exit_code) = metadata["exit_code"]
             .as_i64()
             .and_then(|code| i32::try_from(code).ok())
@@ -153,9 +189,17 @@ impl ShellOutcome {
         } else {
             UserShellStatus::Interrupted
         };
-        // The captured output comes first, then a block for each note
-        // about how the command ended.
-        let texts = result
+        let truncated = flag("display_truncated");
+        // Apply the same cut-edge checks as model shells while the capture
+        // flags and the printed block are still separate from Quip's notes.
+        // Determine status first because redaction can change numeric fields.
+        let mut outcome = ToolOutcome {
+            content: result.content,
+            is_error: result.is_error,
+            structured_content: result.structured_content,
+        };
+        secrets.redact_outcome(&mut outcome);
+        let texts = outcome
             .content
             .into_iter()
             .filter_map(|block| match block {
@@ -168,7 +212,7 @@ impl ShellOutcome {
             status,
             output: texts.join("\n"),
             printed_bytes,
-            truncated: flag("display_truncated"),
+            truncated,
             artifact: result.full_output,
             uncertain,
         }
@@ -334,6 +378,8 @@ impl Supervisor {
             scope,
             id,
             preview: Default::default(),
+            revocations: secrets.active_protection().map(|(epoch, _)| epoch),
+            secrets,
         });
         context.process_observer = observer.clone();
         let directory = context.cwd.clone();
@@ -341,13 +387,14 @@ impl Supervisor {
         let worker_cancel = cancel.clone();
         let command = request.command.clone();
         let tools = self.tools.clone();
+        let recording = observer.clone();
         let task = self
             .user_shells
             .tasks
             .spawn(async move {
                 // The record is journaled and can reach the model's context.
-                ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
-                    .redacted(&secrets)
+                let result = tools.user_shell(command, &context, worker_cancel).await;
+                recording.finish(result)
             })
             .id();
         if let Some(chat) = &ephemeral {
@@ -448,12 +495,94 @@ mod tests {
             full_output: None,
             structured_content: serde_json::json!({"cancelled": true}),
         };
-        let outcome = ShellOutcome::from_native(Ok(result));
+        let outcome = ShellOutcome::from_native(Ok(result), &Default::default());
         assert_eq!(outcome.status, UserShellStatus::Cancelled);
         assert_eq!(outcome.output, "café\n\nCommand cancelled.");
         assert_eq!(outcome.printed_bytes, 6);
-        let failed = ShellOutcome::from_native(Err(ToolError::Cancelled));
+        let failed = ShellOutcome::from_native(Err(ToolError::Cancelled), &Default::default());
         assert_eq!((failed.output.as_str(), failed.printed_bytes), ("", 0));
+    }
+
+    #[tokio::test]
+    async fn shell_snapshots_and_late_results_follow_the_original_filter() {
+        let f = crate::execution::tests::Fixture::new().await;
+        let vault = quip_secrets::active::Vault::default();
+        let key =
+            quip_types::secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+        let secrets =
+            Arc::new(quip_agent::redact::SecretRedactor::default().with_active(vault.filter()));
+        let observer = ShellObserver {
+            journal: f.journal.clone(),
+            scope: UserShellScope {
+                session_id: SessionId::new(),
+                branch_id: BranchId::new(),
+            },
+            id: CommandId::new(),
+            preview: Default::default(),
+            revocations: secrets.active_protection().map(|(epoch, _)| epoch),
+            secrets,
+        };
+        observer.output(b"plain");
+        assert_eq!(observer.snapshot().0, "plain");
+        vault.insert_bytes(key.clone(), b"fixture-key").unwrap();
+        observer.output(b"fixture-");
+        observer.output(b"key");
+        assert!(observer.snapshot().0.is_empty());
+        let completion = || {
+            let mut result = quip_tools::ToolResult::text("plain fixture-key");
+            result.structured_content = serde_json::json!({"exit_code": 0});
+            Ok(result)
+        };
+        assert_eq!(observer.finish(completion()).output, "plain <redacted>");
+        assert!(vault.clear(&key));
+        observer.output(b"fixture-key");
+        assert!(observer.snapshot().0.is_empty());
+        let safe = observer.finish(completion());
+        assert_eq!(safe.status, UserShellStatus::Completed { exit_code: 0 });
+        assert_eq!(safe.printed_bytes, 0);
+        assert!(!safe.output.contains("fixture-key"));
+        let failed = observer.finish(Err(ToolError::Uncertain("fixture-key".into())));
+        assert!(failed.uncertain);
+        assert!(
+            matches!(failed.status, UserShellStatus::Failed(reason) if !reason.contains("fixture-key"))
+        );
+    }
+
+    #[test]
+    fn user_shell_filters_cut_values_before_counting_printed_bytes() {
+        let vault = quip_secrets::active::Vault::default();
+        let key =
+            quip_types::secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+        vault.insert_bytes(key, b"fixture-middle-key").unwrap();
+        let secrets = quip_agent::redact::SecretRedactor::default().with_active(vault.filter());
+        for (text, truncated, complete, cancelled, expected) in [
+            ("key café", true, true, false, "<redacted> café"),
+            ("café fixture", false, true, true, "café <redacted>"),
+            ("middle", true, false, false, "<redacted>"),
+            ("key café fixture", false, true, false, "key café fixture"),
+        ] {
+            let mut result = quip_tools::ToolResult::text(text);
+            result
+                .content
+                .push(ContentBlock::text("Near fixture-middle-key"));
+            result.structured_content = serde_json::json!({
+                "exit_code": 0,
+                "captured_bytes": 256,
+                "display_truncated": truncated,
+                "output_complete": complete,
+                "cancelled": cancelled,
+            });
+            let outcome = ShellOutcome::from_native(Ok(result), &secrets);
+            assert_eq!(outcome.output, format!("{expected}\nNear <redacted>"));
+            assert_eq!(outcome.printed_bytes, expected.len() as u64);
+            assert_eq!(outcome.truncated, truncated);
+            let status = if cancelled {
+                UserShellStatus::Cancelled
+            } else {
+                UserShellStatus::Completed { exit_code: 0 }
+            };
+            assert_eq!(outcome.status, status);
+        }
     }
 
     #[test]
@@ -476,7 +605,7 @@ mod tests {
             full_output: None,
             structured_content: serde_json::json!({"exit_code": 0}),
         };
-        let outcome = ShellOutcome::from_native(Ok(result)).redacted(&secrets);
+        let outcome = ShellOutcome::from_native(Ok(result), &secrets);
         assert_eq!(
             outcome.output,
             "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"<redacted:ANTHROPIC_AUTH_TOKEN>\"}}\n\
@@ -495,17 +624,19 @@ mod tests {
             full_output: None,
             structured_content: serde_json::json!({"cancelled": true}),
         };
-        let outcome = ShellOutcome::from_native(Ok(cancelled)).redacted(&secrets);
+        let outcome = ShellOutcome::from_native(Ok(cancelled), &secrets);
         let printed = "token <redacted:QUIP_TEST_SECRET_TOKEN>\n";
         assert_eq!(
             outcome.output,
             format!("{printed}\nCommand cancelled near <redacted:QUIP_TEST_SECRET_TOKEN>.")
         );
         assert_eq!(outcome.printed_bytes, printed.len() as u64);
-        let failed = ShellOutcome::from_native(Err(ToolError::Refused(
-            "cannot open quip-sentinel-settings-token-0002".into(),
-        )))
-        .redacted(&secrets);
+        let failed = ShellOutcome::from_native(
+            Err(ToolError::Refused(
+                "cannot open quip-sentinel-settings-token-0002".into(),
+            )),
+            &secrets,
+        );
         assert_eq!(
             failed.status,
             UserShellStatus::Failed("cannot open <redacted:ANTHROPIC_AUTH_TOKEN>".into())

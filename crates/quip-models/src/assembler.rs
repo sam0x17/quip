@@ -11,6 +11,7 @@ const MAX_TOOL_METADATA_BYTES: usize = 256;
 pub(crate) struct Assembler {
     limits: StreamLimits,
     partial: PartialResponse,
+    withheld: crate::secret_use::Withheld,
     /// Keep missing reports distinct from a measured zero for cold probes.
     pub(crate) peak_cache_read: Option<u64>,
     retained_bytes: usize,
@@ -22,6 +23,7 @@ impl Assembler {
         Self {
             limits,
             partial: PartialResponse::default(),
+            withheld: Default::default(),
             peak_cache_read: None,
             retained_bytes: 0,
             failure: None,
@@ -204,18 +206,22 @@ impl Assembler {
                 )?;
             }
         }
-        append_bounded(
-            &mut call.arguments,
-            arguments,
-            self.limits.tool_argument_bytes,
-            &mut self.retained_bytes,
-            self.limits.aggregate_bytes,
-        )?;
+        let retained = self
+            .retained_bytes
+            .checked_add(arguments.len())
+            .ok_or_else(limit)?;
+        if retained > self.limits.aggregate_bytes {
+            return Err(limit());
+        }
+        let visible =
+            self.withheld
+                .append(call, arguments, self.limits.tool_argument_bytes, true)?;
+        self.retained_bytes = retained;
         events.push(ModelEvent::ToolCallFragment {
             index,
             id: id.map(str::to_owned),
             name: name.map(str::to_owned),
-            arguments: arguments.to_owned(),
+            arguments: visible,
         });
         Ok(())
     }
@@ -298,8 +304,7 @@ impl Assembler {
             if !ids.insert(call.id.as_str()) {
                 return Err(protocol("completed tool-call IDs are duplicated"));
             }
-            let arguments: Value = serde_json::from_str(&call.arguments)
-                .map_err(|_| protocol("completed tool arguments are not valid JSON"))?;
+            let arguments = self.withheld.parse(call, false)?;
             if !arguments.is_object() {
                 return Err(protocol("completed tool arguments must be a JSON object"));
             }
@@ -401,6 +406,73 @@ mod tests {
     fn call(index: u32, id: &str, name: &str, arguments: &str) -> Value {
         json!({"index": index, "id": id, "type": "function",
             "function": {"name": name, "arguments": arguments}})
+    }
+
+    #[test]
+    fn secret_arguments_stay_out_of_partial_output_even_before_the_full_name() {
+        use crate::secret_use::{EXAMPLE, WAIT_EXAMPLE};
+        let duplicate = EXAMPLE.replace(r#""owner":"#, r#""owner":"discarded","owner":"#);
+        let repeated_stage =
+            WAIT_EXAMPLE.replace(r#""stage":"#, r#""\u0073tage":"selection","stage":"#);
+        let malformed = WAIT_EXAMPLE.replace("offer", "synthetic");
+        for (prefix, suffix, input, valid) in [
+            ("secret_", "request", duplicate.as_str(), false),
+            ("secret_", "request", EXAMPLE, true),
+            ("secret_wa", "it", repeated_stage.as_str(), false),
+            ("secret_wa", "it", malformed.as_str(), false),
+            ("secret_wa", "it", WAIT_EXAMPLE, true),
+        ] {
+            let mut stream = Assembler::new(StreamLimits::default());
+            for (name, fragment) in [
+                ("", &input[..12]),
+                (prefix, &input[12..70]),
+                (suffix, &input[70..]),
+            ] {
+                let events = stream
+                    .push(delta(json!({"tool_calls":[call(0, "", name, fragment)]})))
+                    .unwrap();
+                assert!(
+                    matches!(&events[0], ModelEvent::ToolCallFragment { arguments, .. } if arguments.is_empty())
+                );
+                assert!(stream.partial().tool_calls[0].arguments.is_empty());
+            }
+            stream
+                .push(delta(json!({"tool_calls":[call(0, "id", "", "")]})))
+                .unwrap();
+            stream.push(finish("tool_calls")).unwrap();
+            if valid {
+                assert_eq!(
+                    stream.finish().unwrap().tool_calls[0].arguments,
+                    serde_json::from_str::<Value>(input).unwrap()
+                );
+            } else {
+                assert_eq!(stream.finish().unwrap_err(), crate::secret_use::invalid());
+            }
+            assert!(stream.partial().tool_calls[0].arguments.is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_tools_keep_their_arguments_after_a_shared_prefix() {
+        let mut stream = Assembler::new(StreamLimits::default());
+        stream
+            .push(delta(
+                json!({"tool_calls":[call(0, "id", "se", "{\"x\":0,")]}),
+            ))
+            .unwrap();
+        let events = stream
+            .push(delta(
+                json!({"tool_calls":[call(0, "", "arch", "\"x\":1}")]}),
+            ))
+            .unwrap();
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCallFragment { arguments, .. } if arguments == r#"{"x":0,"x":1}"#)
+        );
+        stream.push(finish("tool_calls")).unwrap();
+        assert_eq!(
+            stream.finish().unwrap().tool_calls[0].arguments,
+            json!({"x":1})
+        );
     }
 
     #[test]

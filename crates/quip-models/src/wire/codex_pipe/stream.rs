@@ -356,7 +356,10 @@ impl Adapter {
     /// On the degrade path, the call an `item/tool/call` request carries,
     /// as the raw `function_call` item Codex doesn't send, after the items
     /// the deltas started, which ended before it.
-    pub(crate) fn handle_call(&mut self, call: &HandleCall) -> Vec<Value> {
+    pub(crate) fn handle_call(&mut self, call: &HandleCall) -> Result<Vec<Value>> {
+        if call.namespace.as_deref() == Some(NAMESPACE) {
+            crate::secret_use::require_original(&decode_name(&call.tool))?;
+        }
         let mut item = json!({"type": "function_call", "call_id": call.call_id,
                               "name": call.tool, "arguments": call.arguments.to_string()});
         if let Some(namespace) = &call.namespace {
@@ -364,7 +367,7 @@ impl Adapter {
         }
         let mut events = self.close_open();
         events.extend(self.raw_item(&item));
-        events
+        Ok(events)
     }
 
     pub(crate) fn completed(usage: Option<&TokenUsage>) -> Value {
@@ -960,7 +963,11 @@ impl CodexPipeStream {
             return;
         }
         if self.degraded && matches!(self.state, State::Streaming) {
-            for event in self.adapter.handle_call(&call) {
+            let events = match self.adapter.handle_call(&call) {
+                Ok(events) => events,
+                Err(error) => return self.fail(error),
+            };
+            for event in events {
                 if let Err(error) = self.map(&event) {
                     self.fail(error);
                     return;
@@ -1424,6 +1431,25 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn secret_arguments_cannot_be_reconstructed_from_a_degraded_handle() {
+        let mut adapter = adapter(&["secret_request"]);
+        let call = HandleCall {
+            request_id: RequestId::Integer(0),
+            turn_id: TurnId::new("turn-1"),
+            call_id: "call_1".into(),
+            namespace: Some(NAMESPACE.into()),
+            tool: "secret_request".into(),
+            arguments: serde_json::from_str(crate::secret_use::EXAMPLE).unwrap(),
+        };
+        assert_eq!(
+            adapter.handle_call(&call).unwrap_err().kind,
+            ErrorKind::Protocol
+        );
+        assert!(adapter.calls.is_empty());
+        assert!(adapter.outputs.is_empty());
+    }
+
     /// Without raw events, the deltas and the `item/tool/call` requests
     /// build the response: the reasoning, without a seal, isn't replayed,
     /// the message closes before the call that follows it, and the outputs
@@ -1436,14 +1462,18 @@ mod tests {
         events.extend(adapter.summary_delta("rs_1", " it up.", 0));
         events.extend(adapter.agent_delta("msg_1", "Let me"));
         events.extend(adapter.agent_delta("msg_1", " check."));
-        events.extend(adapter.handle_call(&HandleCall {
-            request_id: RequestId::Integer(0),
-            turn_id: TurnId::new("turn-1"),
-            call_id: "call_1".into(),
-            namespace: Some(NAMESPACE.into()),
-            tool: "read".into(),
-            arguments: json!({"n": 1}),
-        }));
+        events.extend(
+            adapter
+                .handle_call(&HandleCall {
+                    request_id: RequestId::Integer(0),
+                    turn_id: TurnId::new("turn-1"),
+                    call_id: "call_1".into(),
+                    namespace: Some(NAMESPACE.into()),
+                    tool: "read".into(),
+                    arguments: json!({"n": 1}),
+                })
+                .unwrap(),
+        );
         events.extend(adapter.close_open());
         events.push(Adapter::completed(Some(&TokenUsage {
             input_tokens: 10,

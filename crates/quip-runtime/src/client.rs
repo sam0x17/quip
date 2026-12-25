@@ -1,16 +1,23 @@
 use crate::{Result, RuntimeError, RuntimePaths, framing};
 use quip_types::*;
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::Path};
 use tokio::{io::BufReader, net::UnixStream};
+
+mod ask;
 
 pub struct Client {
     stream: Option<BufReader<UnixStream>>,
-    /// The daemon socket, which connection errors name.
-    socket: PathBuf,
     paths: RuntimePaths,
+    /// Clearing a tool's environment marker cannot upgrade an open connection.
+    tool_process: bool,
+    review: Option<Box<Review>>,
+}
+
+#[derive(Default)]
+struct Review {
+    guard: Option<Box<dyn Send + Sync>>,
+    /// Only public metadata from the exact acknowledgment on this stream.
+    staged_native: Option<(u32, Box<secret_use::NativeBatch>)>,
 }
 
 impl Client {
@@ -30,8 +37,9 @@ impl Client {
         }
         let mut client = Self {
             stream: Some(BufReader::new(stream)),
-            socket,
             paths: paths.clone(),
+            tool_process: std::env::var_os(TOOL_PROCESS_VARIABLE).is_some(),
+            review: None,
         };
         if *paths.launch != LaunchResources::default() {
             let action = ClientAction::SetLaunchResources(Box::new((*paths.launch).clone()));
@@ -46,6 +54,246 @@ impl Client {
             }
         }
         Ok(client)
+    }
+
+    /// Direct local peer only. Values in a lifecycle reply cannot
+    /// substitute for credentials supplied by the kernel.
+    #[doc(hidden)]
+    pub fn local_review_peer(&self) -> Option<u32> {
+        if self.is_remote()
+            || self.tool_process
+            || std::env::var_os(TOOL_PROCESS_VARIABLE).is_some()
+        {
+            return None;
+        }
+        let peer = self.stream.as_ref()?.get_ref().peer_cred().ok()?;
+        let pid = u32::try_from(peer.pid()?).ok()?;
+        (pid > 0 && peer.uid() == rustix::process::geteuid().as_raw()).then_some(pid)
+    }
+
+    /// Keep the private body out of all ordinary frames, traces and
+    /// diagnostics. On any interrupted transfer the socket is unusable.
+    #[doc(hidden)]
+    pub async fn protect_review_value<F: Future<Output = bool> + Send>(
+        &mut self,
+        attachment: CommandId,
+        reference: &secret_use::Reference,
+        value: &[u8],
+        mut permit: impl FnMut() -> F,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let closed = || RuntimeError::State("Secret protection unavailable.".to_owned());
+        let peer = self.local_review_peer().ok_or_else(closed)?;
+        if !(1..=quip_secrets::active::MAX_BYTES).contains(&value.len())
+            || std::str::from_utf8(value).is_err()
+        {
+            return Err(closed());
+        }
+        let length = value.len() as u32;
+        let request = secret_use::Exchange::Protect {
+            attachment,
+            reference: reference.clone(),
+            length,
+        };
+        let reply = self
+            .request(ClientAction::SecretReview(Box::new(request)))
+            .await?;
+        let mut socket = self.take_native_transport();
+        if socket.local_review_peer() != Some(peer)
+            || !socket
+                .stream
+                .as_ref()
+                .ok_or_else(closed)?
+                .buffer()
+                .is_empty()
+            || !matches!(reply, ServerResult::SecretReview(actual) if *actual == (secret_use::Reply::Receive { attachment, reference: reference.clone(), length }))
+        {
+            return Err(closed());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if !permit().await || socket.local_review_peer() != Some(peer) {
+                return Err(closed());
+            }
+            let stream = socket.stream.as_mut().ok_or_else(closed)?;
+            stream
+                .get_mut()
+                .write_all(value)
+                .await
+                .map_err(|_| closed())?;
+            match stream.get_mut().read_u8().await {
+                Ok(1) => Ok(()),
+                _ => Err(closed()),
+            }
+        })
+        .await
+        .map_err(|_| closed())??;
+        if socket.local_review_peer() != Some(peer) {
+            return Err(closed());
+        }
+        *self = socket;
+        Ok(())
+    }
+
+    // Move the stream and binding together before the first await. A dropped
+    // future, timeout or bad acknowledgment must leave no socket to reuse.
+    fn take_native_transport(&mut self) -> Self {
+        Self {
+            stream: self.stream.take(),
+            paths: self.paths.clone(),
+            tool_process: self.tool_process,
+            review: self.review.take(),
+        }
+    }
+
+    /// Stage only on the dedicated, verified terminal connection. No body
+    /// may enter the framed transport or be retried on a replacement stream.
+    #[doc(hidden)]
+    pub async fn stage_native<F: Future<Output = bool> + Send>(
+        &mut self,
+        batch: &secret_use::NativeBatch,
+        values: &[&[u8]],
+        mut permit: impl FnMut() -> F,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let closed = || RuntimeError::State("Private entry unavailable.".into());
+        let mut socket = self.take_native_transport();
+        let peer = socket.local_review_peer().ok_or_else(closed)?;
+        if socket
+            .review
+            .as_ref()
+            .is_some_and(|r| r.staged_native.is_some())
+            || !batch.valid()
+            || values.len() != batch.entries.len()
+            || values.iter().zip(&batch.entries).any(|(value, entry)| {
+                value.len() != entry.length as usize
+                    || value.len() > quip_secrets::active::MAX_BYTES
+                    || value.contains(&0)
+                    || std::str::from_utf8(value).is_err()
+            })
+        {
+            return Err(closed());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let stage = secret_use::Exchange::StageNative {
+                batch: Box::new(batch.clone()),
+            };
+            let ServerResult::SecretReview(reply) = socket
+                .request(ClientAction::SecretReview(Box::new(stage)))
+                .await
+                .map_err(|_| closed())?
+            else {
+                return Err(closed());
+            };
+            let secret_use::Reply::ReceiveNative { batch: echoed } = *reply else {
+                return Err(closed());
+            };
+            if echoed.as_ref() != batch || socket.local_review_peer() != Some(peer) {
+                return Err(closed());
+            }
+            let stream = socket.stream.as_mut().ok_or_else(closed)?;
+            // With zero bodies the ack may already follow the frame in
+            // the same read. Otherwise any read-ahead is premature.
+            if !values.is_empty() && !stream.buffer().is_empty() {
+                return Err(closed());
+            }
+            for &value in values {
+                // The receive reply and a prior write can both suspend.
+                // Require a new decision before sending each private body.
+                if !permit().await || socket.local_review_peer() != Some(peer) {
+                    return Err(closed());
+                }
+                socket
+                    .stream
+                    .as_mut()
+                    .ok_or_else(closed)?
+                    .get_mut()
+                    .write_all(value)
+                    .await
+                    .map_err(|_| closed())?;
+            }
+            let stream = socket.stream.as_mut().ok_or_else(closed)?;
+            if stream.read_u8().await.ok() != Some(1)
+                || !stream.buffer().is_empty()
+                || socket.local_review_peer() != Some(peer)
+            {
+                return Err(closed());
+            }
+            socket.review.get_or_insert_default().staged_native = Some((peer, echoed));
+            Ok(())
+        })
+        .await
+        .map_err(|_| closed())??;
+        *self = socket;
+        Ok(())
+    }
+
+    /// Consume the stage once. A lost start receipt cannot establish
+    /// that the daemon rejected the turn, so never retry the submission.
+    #[doc(hidden)]
+    pub async fn submit_native(
+        &mut self,
+        batch: &secret_use::NativeBatch,
+        text: String,
+    ) -> Result<ServerResult> {
+        let closed = || RuntimeError::State("Private turn unavailable.".into());
+        let uncertain = || {
+            RuntimeError::State(
+                "The private turn may have started. Check the chat before resubmitting.".into(),
+            )
+        };
+        let mut socket = self.take_native_transport();
+        let (peer, staged) = socket
+            .review
+            .as_mut()
+            .and_then(|r| r.staged_native.take())
+            .ok_or_else(closed)?;
+        if staged.as_ref() != batch || socket.local_review_peer() != Some(peer) {
+            return Err(closed());
+        }
+        // Validate the exact public projection, then move only its text
+        // into the non-recursive exchange.
+        let Command::BeginTurn { mut message, .. } =
+            batch.request(text).ok_or_else(closed)?.command
+        else {
+            return Err(closed());
+        };
+        let Some(ContentBlock::Text { text, .. }) = message.content.pop() else {
+            return Err(closed());
+        };
+        let submit = secret_use::Exchange::SubmitNative {
+            attachment: batch.attachment,
+            batch: batch.batch,
+            text,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            socket.request(ClientAction::SecretReview(Box::new(submit))),
+        )
+        .await
+        .map_err(|_| uncertain())?;
+        let receipt = match result {
+            Ok(ServerResult::Command(receipt)) => receipt,
+            Err(error @ RuntimeError::Remote(_)) => return Err(error),
+            _ => return Err(uncertain()),
+        };
+        if socket.local_review_peer() != Some(peer)
+            || receipt.command_id != batch.command
+            || !matches!(&receipt.result, CommandResult::Run(run)
+                if run.id == batch.run && run.session_id == batch.root && run.branch_id == batch.branch
+                    && run.epoch == 1 && run.state == RunState::Running && !run.pause_requested)
+        {
+            return Err(uncertain());
+        }
+        *self = socket;
+        Ok(ServerResult::Command(receipt))
+    }
+
+    /// Keep the terminal's cancellation guard on this exact stream
+    /// until the connection is lost, rebound, or retired. The client
+    /// library does not need a dependency on the terminal's token type.
+    #[doc(hidden)]
+    pub fn hold_review_binding(&mut self, guard: impl Send + Sync + 'static) {
+        self.review.get_or_insert_default().guard = Some(Box::new(guard));
     }
 
     /// True when a cancelled or failed exchange already closed this stream.
@@ -360,6 +608,16 @@ impl Client {
         request: ClientRequest,
         trace: Option<&crate::perf_trace::Trace>,
     ) -> Result<ServerResponse> {
+        // All exchanges, including the traced path, pass here before
+        // taking the socket or encoding a frame. Only a local terminal
+        // may submit review metadata. The daemon checks its peer too.
+        if matches!(request.action, ClientAction::SecretReview(_))
+            && (self.is_remote()
+                || self.tool_process
+                || std::env::var_os(TOOL_PROCESS_VARIABLE).is_some())
+        {
+            return Ok(review_denied(&request));
+        }
         // Taking ownership makes cancellation close the stream. A partial reply
         // must never be interpreted as the next request's response.
         let mut stream = self.stream.take().ok_or_else(|| {
@@ -367,6 +625,24 @@ impl Client {
                 "connection was interrupted; reconnect and retry the same command ID".into(),
             )
         })?;
+        // A lost or cancelled request drops the binding with the socket.
+        // Rebinding invalidates it before dispatch, even on a refusal.
+        let guard = self.review.take().filter(|_| {
+            !matches!(
+                &request.action,
+                ClientAction::BindSession { .. }
+                    | ClientAction::BindEphemeral { .. }
+                    | ClientAction::OpenAnonymous { .. }
+                    | ClientAction::OpenEphemeral { .. }
+            ) && !matches!(
+                &request.action,
+                ClientAction::Execute(command)
+                    if matches!(command.command,
+                        Command::SelectBranch { .. }
+                        | Command::NavigateTree { .. }
+                        | Command::ArchiveSession { .. })
+            )
+        });
         let encoded = framing::encode_frame(&request)?;
         let started = trace.map(|_| (crate::perf_trace::now_us(), std::time::Instant::now()));
         framing::write_encoded(stream.get_mut(), &encoded)
@@ -383,7 +659,7 @@ impl Client {
                     io::ErrorKind::UnexpectedEof,
                     format!(
                         "the Quip daemon at {} closed the connection without a reply; if Quip was updated, run `quip restart` so the daemon matches this client",
-                        self.socket.display()
+                        self.paths.socket().display()
                     ),
                 )
             })?;
@@ -403,6 +679,7 @@ impl Client {
             ));
         }
         self.stream = Some(stream);
+        self.review = guard;
         Ok(response)
     }
 
@@ -414,7 +691,7 @@ impl Client {
                 error.kind(),
                 format!(
                     "lost the connection to the Quip daemon at {}: {error}",
-                    self.socket.display()
+                    self.paths.socket().display()
                 ),
             )),
             error => error,
@@ -458,8 +735,45 @@ pub const TOOL_PROCESS_VARIABLE: &str = "QUIP_TOOL_PROCESS";
 pub const TOOL_PROCESS_TRUST_REFUSAL: &str =
     "project trust is the user's decision; run quip trust from your own terminal";
 
+const REVIEW_UNAVAILABLE: &str = "Secret review unavailable.";
+
+fn review_denied(request: &ClientRequest) -> ServerResponse {
+    ServerResponse {
+        version: request.version,
+        request_id: request.request_id,
+        result: Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            REVIEW_UNAVAILABLE,
+        )),
+    }
+}
+
+fn proxy_request(frame: &[u8]) -> Result<ClientRequest> {
+    serde_json::from_slice(frame).map_err(|error| {
+        // Serde diagnostics can quote unexpected fields and variant names.
+        // Check only the envelope when a review fails to decode.
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            action: Action,
+        }
+        #[derive(serde::Deserialize)]
+        struct Action {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        if serde_json::from_slice::<Envelope>(frame)
+            .is_ok_and(|envelope| envelope.action.kind == "secret_review")
+        {
+            RuntimeError::State(REVIEW_UNAVAILABLE.into())
+        } else {
+            RuntimeError::Json(error)
+        }
+    })
+}
+
 /// Proxies bounded newline-framed requests without mixing diagnostics into
-/// stdout. In a process a chat's tool started, a request that saves a
+/// stdout. A proxy cannot act as the reviewing terminal, even over a local
+/// socket. In a process a chat's tool started, a request that saves a
 /// project trust decision is refused here and never reaches the daemon.
 pub async fn proxy_ipc(
     client: &mut Client,
@@ -477,9 +791,10 @@ async fn proxy_frames(
     tool_process: bool,
 ) -> Result<()> {
     while let Some(frame) = framing::read_frame(reader).await? {
-        let request: ClientRequest = serde_json::from_slice(&frame)?;
-        let response = if tool_process && matches!(request.action, ClientAction::SetProjectTrust(_))
-        {
+        let request = proxy_request(&frame)?;
+        let response = if matches!(request.action, ClientAction::SecretReview(_)) {
+            review_denied(&request)
+        } else if tool_process && matches!(request.action, ClientAction::SetProjectTrust(_)) {
             ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
@@ -542,10 +857,94 @@ pub fn refused_as_older(error: &ProtocolError) -> bool {
     error.code == ErrorCode::VersionMismatch && error.message.ends_with(NEWER_DAEMON_HINT)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod native_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::UnixListener;
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+    fn review_request() -> ClientRequest {
+        ClientRequest {
+            version: PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: ClientAction::SecretReview(Box::new(secret_use::Exchange::Claim {
+                attachment: CommandId::new(),
+                snapshot: CommandId::new(),
+                correlation: CommandId::new(),
+            })),
+        }
+    }
+
+    fn assert_review_denied(request: &ClientRequest, response: ServerResponse) {
+        assert_eq!(response.version, request.version);
+        assert_eq!(response.request_id, request.request_id);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.message, "Secret review unavailable.");
+        assert!(!refused_unread(&error));
+    }
+
+    #[test]
+    fn malformed_secret_review_proxy_input_does_not_echo_unknown_values() {
+        let mut input = serde_json::to_value(review_request()).unwrap();
+        input["action"]["data"]["kind"] = "synthetic-unrecognized".into();
+        let bytes = serde_json::to_vec(&input).unwrap();
+        assert_eq!(
+            proxy_request(&bytes).unwrap_err().to_string(),
+            "Secret review unavailable."
+        );
+        assert!(matches!(proxy_request(b"{}"), Err(RuntimeError::Json(_))));
+    }
+
+    #[tokio::test]
+    async fn secret_review_never_writes_to_a_remote_tool_or_proxied_socket() {
+        for (remote, tool_process) in [(true, false), (false, true), (false, false)] {
+            let paths = RuntimePaths {
+                state: "/synthetic/state".into(),
+                config: "/synthetic/config".into(),
+                remote,
+                launch: Default::default(),
+            };
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            // An accidental send will see EOF instead of hanging on a reply.
+            peer.shutdown().await.unwrap();
+            let mut client = Client {
+                stream: Some(BufReader::new(stream)),
+                paths,
+                tool_process,
+                review: None,
+            };
+            let request = review_request();
+            if remote || tool_process {
+                assert_eq!(client.local_review_peer(), None);
+                let response = client.exchange(request.clone()).await.unwrap();
+                assert_review_denied(&request, response);
+                let response = client.exchange_traced(request.clone(), None).await.unwrap();
+                assert_review_denied(&request, response);
+            }
+            let input = framing::encode_frame(&request).unwrap();
+            let mut output = Vec::new();
+            proxy_frames(
+                &mut client,
+                &mut input.as_slice(),
+                &mut output,
+                tool_process,
+            )
+            .await
+            .unwrap();
+            assert_review_denied(&request, serde_json::from_slice(&output).unwrap());
+            assert!(!client.needs_reconnect());
+            drop(client);
+            assert!(
+                framing::read_frame(&mut BufReader::new(peer))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_launch_requires_a_matching_acknowledgment_before_the_first_chat_request() {

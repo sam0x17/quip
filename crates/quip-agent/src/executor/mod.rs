@@ -17,6 +17,7 @@ mod preview;
 mod quip_paths;
 mod refusal;
 mod retry;
+mod secret;
 mod selection;
 mod skills;
 mod tools;
@@ -50,6 +51,7 @@ pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
 pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
+pub use secret::{FreshCall, SecretGeneration, SecretResult, SecretService, SecretSnapshot};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
 pub(crate) use waits::SummaryWait;
@@ -810,7 +812,8 @@ impl Executor {
         cancellation: Cancellation,
         options: RunOptions<'_>,
     ) -> Result<TurnOutcome, ExecutorError> {
-        let mut progress = Progress::new(lease, self.observer.clone());
+        let mut progress =
+            Progress::new(lease, self.observer.clone()).with_secrets(self.secrets.as_ref());
         let execution = || async {
             match self
                 .execute_inner(lease, cancellation, options, &mut progress)
@@ -933,6 +936,12 @@ impl Executor {
         let mut priority = None;
         let mut route_turn: Option<RouteTurn> = None;
         let mut context_changes = options.context_changes;
+        // Volatile evidence belongs to this execution, never the projection.
+        let mut fresh = None;
+        // A retry before dispatch can rebuild with additional redactions.
+        // Never rebuild that same input after losing one of its values.
+        let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
+        let mut preparing_epoch = None;
         'request: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -1023,6 +1032,7 @@ impl Executor {
                 || redirected
                 || initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
                 || initialized_security != Some(security)
+                || self.secret_catalog_changed(&loaded.projection, permissions, &filter)
             {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
@@ -1131,6 +1141,7 @@ impl Executor {
                             (call_id.clone(), name, arguments),
                             prior_tools.pending.get(&call_id),
                             review,
+                            fresh.take(),
                             (cancellation.clone(), &stop),
                             answer_tools,
                             neutralised,
@@ -1248,6 +1259,18 @@ impl Executor {
                     .as_ref()
                     .is_some_and(|changes| changes.has_changed().unwrap_or(false))
             };
+            let Some(prepared_privacy) = privacy()
+                .filter(|now| preparing_epoch.is_none_or(|epoch| epoch == now.revocations))
+            else {
+                return self
+                    .block(
+                        lease,
+                        "Private entry ended before dispatch. Quip withheld the request. Resume to prepare a new request.",
+                    )
+                    .await;
+            };
+            preparing_epoch = Some(prepared_privacy.revocations);
+            let privacy_changed = || privacy() != Some(prepared_privacy);
             progress.phase(TurnPhase::WaitingForModel);
             let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
@@ -1281,7 +1304,15 @@ impl Executor {
             };
             drop(priority.take());
             if let Some(route) = &route {
-                progress.notices(route.notices.iter().map(String::as_str));
+                if let Some(secrets) = self.secrets.as_deref().filter(|f| f.has_active()) {
+                    let mut notices = route.notices.clone();
+                    for notice in &mut notices {
+                        secrets.scrub_active(notice);
+                    }
+                    progress.notices(notices.iter().map(String::as_str));
+                } else {
+                    progress.notices(route.notices.iter().map(String::as_str));
+                }
             }
             let provider = route
                 .as_ref()
@@ -1504,10 +1535,13 @@ impl Executor {
             // If the optional note would crowd out the request, retry
             // preparation once with just the clock, before sending any bytes.
             let mut omit_hint = false;
+            let mut review = None;
+            let mut allow_review =
+                answer.is_none() && !goal_attempt && provider.preserves_tool_argument_json();
             let attempt = loop {
                 // A summary already in flight can finish and commit. Route
                 // the next request again before using its resulting context.
-                if resized() {
+                if resized() || privacy_changed() {
                     continue 'request;
                 }
                 if revoked.is_some_and(Cancellation::is_cancelled) {
@@ -1587,24 +1621,42 @@ impl Executor {
                 // request are computed from the context.
                 self.tell(lease, loaded, &mut notice, prepared_permissions)
                     .await?;
+                // This route and turn must qualify even for a tokenizer.
+                // Discard this probe and take fresh evidence for generation.
+                let offered = if allow_review {
+                    self.secret_generation(
+                        lease,
+                        &loaded.branch,
+                        &loaded.projection.system.tools,
+                        Some((prepared_permissions, &prepared_filter)),
+                    )
+                    .await
+                    .map(|probe| probe.offered)
+                } else {
+                    None
+                };
+                let mut selected =
+                    secret::RequestSystem::new(&loaded.projection.system, offered.as_ref());
                 // The request and its costs read the setting once per pass.
                 let block_images = self.images_blocked();
                 // Keep images in chat history for the client, including new tool
                 // previews requested by a text-only model.
                 let text_only = block_images
                     || matches!(provider, ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
-                let mut costs = perf::time(perf::Kind::ContextCosts, || {
-                    if text_only {
-                        blocked_image_costs(&loaded.projection, estimator)
-                    } else {
-                        context_costs(
-                            &loaded.projection,
-                            &self.blobs,
-                            provider.image_tokens(),
-                            estimator,
-                            &mut image_sizes,
-                        )
-                    }
+                let mut costs = selected.read(&mut loaded.projection, |projection| {
+                    perf::time(perf::Kind::ContextCosts, || {
+                        if text_only {
+                            blocked_image_costs(projection, estimator)
+                        } else {
+                            context_costs(
+                                projection,
+                                &self.blobs,
+                                provider.image_tokens(),
+                                estimator,
+                                &mut image_sizes,
+                            )
+                        }
+                    })
                 });
                 let mut options = self.request_options.clone();
                 options.block_images = text_only;
@@ -1641,7 +1693,7 @@ impl Executor {
                 let fixed = match FixedPrompt::new(
                     provider,
                     model,
-                    &loaded.projection.system,
+                    selected.get(&loaded.projection.system),
                     &options,
                     &self.blobs,
                 ) {
@@ -1694,7 +1746,7 @@ impl Executor {
                         }
                     }
                 }
-                if resized() {
+                if resized() || privacy_changed() {
                     continue 'request;
                 }
                 policy = policy.with_fixed_costs(costs.fixed);
@@ -1704,7 +1756,7 @@ impl Executor {
                     drop(permit);
                     let reason = self.fixed_shortfall_reason(
                         reason,
-                        &loaded.projection.system,
+                        selected.get(&loaded.projection.system),
                         costs.fixed,
                         // A route with its own policy serves a model other
                         // than the executor's, which `[execution]` does not
@@ -1829,14 +1881,16 @@ impl Executor {
                 );
                 let mut stamp = crate::clock::request_time();
                 stamp.push_str(&hint);
-                let request = match bridge::prepare_turn_request(
-                    &loaded.projection,
-                    0,
-                    &self.blobs,
-                    &options,
-                    continuation,
-                    Some(&stamp),
-                ) {
+                let mut request = match selected.read(&mut loaded.projection, |projection| {
+                    bridge::prepare_turn_request(
+                        projection,
+                        0,
+                        &self.blobs,
+                        &options,
+                        continuation,
+                        Some(&stamp),
+                    )
+                }) {
                     Ok(request) => request,
                     Err(bridge::BridgeError::Limit(_)) if !hint.is_empty() => {
                         omit_hint = true;
@@ -1911,7 +1965,31 @@ impl Executor {
                         return self.block(lease, error.to_string()).await;
                     }
                 };
-                let estimate = estimator.request_tokens(&loaded.projection, &costs);
+                if let Some(secrets) = self.secrets.as_deref()
+                    && let Err(reason) = bridge::active::request(secrets, &mut request)
+                {
+                    drop(permit);
+                    return self.block(lease, reason).await;
+                }
+                // Counting or compaction may have outlasted the attachment.
+                // On loss rebuild once with the smaller catalog, including
+                // its prompt, fixed costs, cache key and usage anchor.
+                let proposal = if let Some(offered) = offered {
+                    let Some(current) = self
+                        .secret_generation(lease, &loaded.branch, &request.tools, None)
+                        .await
+                        .filter(|current| current.offered == offered)
+                    else {
+                        allow_review = false;
+                        continue;
+                    };
+                    Some(current)
+                } else {
+                    None
+                };
+                let estimate = selected.read(&mut loaded.projection, |projection| {
+                    estimator.request_tokens(projection, &costs)
+                });
                 let fallback = estimate
                     .tokens
                     .saturating_add(continuation.map_or(0, |note| {
@@ -1928,6 +2006,11 @@ impl Executor {
                     && provider.counts_unanchored();
                 if provider.supports_token_counting() || on_demand {
                     progress.phase(TurnPhase::CountingTokens);
+                    // A count sends the prompt too. Recheck after the last
+                    // synchronous observer, even on a route without a slot.
+                    if privacy_changed() {
+                        continue 'request;
+                    }
                     if let Some(pool) = pool {
                         pool.begin_count();
                     }
@@ -1937,13 +2020,16 @@ impl Executor {
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                         count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
+                    if let (Some(secrets), Err(error)) = (self.secrets.as_deref(), &mut count) {
+                        bridge::active::error(secrets, error);
+                    }
                     if let Some(pool) = pool {
                         pool.end_count(count.as_mut().err());
                         if let Err(error) = &mut count {
                             mark_pool_retry(error);
                         }
                     }
-                    if resized() {
+                    if resized() || privacy_changed() {
                         continue 'request;
                     }
                     if count.is_err()
@@ -2088,6 +2174,9 @@ impl Executor {
                         }
                     }
                 }
+                if privacy_changed() {
+                    continue 'request;
+                }
                 // A Responses chat also compacts at its item trigger, well
                 // below the API's item cap (EP §7.4), summarizing all but
                 // the newest message or tool group, as for any other bound
@@ -2183,10 +2272,9 @@ impl Executor {
                 }
                 // The journal lookup can span a window or marking change.
                 // Unbound providers have no later worker check.
-                if resized() || self.current_security() != security {
+                if resized() || self.current_security() != security || privacy_changed() {
                     continue 'request;
                 }
-                let mut request = request;
                 request.max_output_tokens = provider
                     .request_output_tokens(policy.output_tokens, input_tokens)
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
@@ -2227,6 +2315,9 @@ impl Executor {
                                 continue 'request;
                             }
                             mark_pool_retry(&mut error);
+                            if let Some(secrets) = self.secrets.as_deref() {
+                                bridge::active::error(secrets, &mut error);
+                            }
                             break Attempt::Generated(Generation::Interrupted {
                                 partial: PartialResponse::default(),
                                 error,
@@ -2247,6 +2338,7 @@ impl Executor {
                             // in needs_refresh.
                             || resized()
                             || self.current_security() != security
+                            || privacy_changed()
                         {
                             continue 'request;
                         }
@@ -2268,6 +2360,17 @@ impl Executor {
                     Some(tokens) => quip_models::control_tokens::neutralize(text, tokens),
                     None => Cow::Borrowed(text),
                 });
+                let mut skills = skills;
+                if prepared_privacy.entries != 0
+                    && let (Some(secrets), Some(text)) = (self.secrets.as_deref(), &mut skills)
+                {
+                    secrets.scrub_active(text.to_mut());
+                }
+                // All providers, including ones without a worker slot, must
+                // still have the exact set used for the counted projection.
+                if privacy_changed() {
+                    continue 'request;
+                }
                 self.journal.observe_prompt(
                     &loaded.branch,
                     route
@@ -2280,6 +2383,11 @@ impl Executor {
                     revoked,
                 );
                 progress.generation(provider.model());
+                if privacy_changed() {
+                    progress.end_generation();
+                    progress.clear_stream();
+                    continue 'request;
+                }
                 let stream = progress.stream_id();
                 // Keep the provider's stream future out of the enclosing
                 // request state machine. It can be large on debug builds.
@@ -2294,7 +2402,8 @@ impl Executor {
                         || self.current_security() != security
                         || self.external_revisions() != external_seen
                         || reasoning.is_some_and(|limits| limits != self.current_reasoning())
-                        || stop.is_cancelled();
+                        || stop.is_cancelled()
+                        || privacy_changed();
                     !stale
                 };
                 let generated =
@@ -2316,6 +2425,9 @@ impl Executor {
                         continue 'request;
                     }
                 }
+                // A protected tool can intentionally clear or capture a
+                // value before the next, independently prepared prompt.
+                preparing_epoch = None;
                 notice.sent();
                 requests = requests.saturating_add(1);
                 boundary_policy = Some(policy);
@@ -2339,6 +2451,20 @@ impl Executor {
                             pool.end(None);
                         }
                         Generation::Interrupted { error, .. } => pool_refusal(pool, error),
+                    }
+                }
+                if let Some(secrets) = self.secrets.as_deref() {
+                    generation.scrub(secrets);
+                    if progress.lost_filter() || prepared_privacy.lost(Some(secrets)) {
+                        // The result is already consumed. Never reissue a
+                        // provider request or save a partial from that stream.
+                        generation = Generation::Interrupted {
+                            partial: PartialResponse::default(),
+                            error: ModelError::new(
+                                ErrorKind::Refused,
+                                "Private entry ended during generation. Quip withheld the response.",
+                            ),
+                        };
                     }
                 }
                 // A near-limit request used the exact count to spend the
@@ -2434,6 +2560,7 @@ impl Executor {
                         }
                     }
                 }
+                review = proposal;
                 break Attempt::Generated(generation);
             };
             // A settings hold can release and replace the row. Retry from
@@ -2526,13 +2653,15 @@ impl Executor {
                         .await?;
                         return self.block(lease, error.to_string()).await;
                     }
-                    self.append_timed(
-                        lease,
-                        &loaded.branch,
-                        NodePayload::Message(message),
-                        progress.thinking_ms(),
-                    )
-                    .await?;
+                    fresh = self
+                        .append_assistant(
+                            lease,
+                            &loaded.branch,
+                            message,
+                            progress.thinking_ms(),
+                            review,
+                        )
+                        .await?;
                     if retry.live {
                         self.command(Command::RecordModelRetry {
                             lease,

@@ -918,16 +918,16 @@ async fn a_refused_gateway_request_runs_the_session_step_with_the_chats_tools() 
         ("untooled_shape", conversation(), None),
         ("text", tooled, Some(vec!["read".to_owned()])),
     ] {
-        let direct = ModelProvider::from(
-            AnthropicProvider::new(
-                gateway_endpoint(&gateway.base_url()),
-                AnthropicSettings::new(MODEL, traits(MODEL)),
-            )
-            .unwrap()
-            .with_fallback(Arc::new(ToSession(ModelProvider::from(
-                rig.provider(scenario),
-            )))),
-        );
+        let api = AnthropicProvider::new(
+            gateway_endpoint(&gateway.base_url()),
+            AnthropicSettings::new(MODEL, traits(MODEL)),
+        )
+        .unwrap();
+        assert!(ModelProvider::from(api.clone()).preserves_tool_argument_json());
+        let direct = ModelProvider::from(api.with_fallback(Arc::new(ToSession(
+            ModelProvider::from(rig.provider(scenario)),
+        ))));
+        assert!(!direct.preserves_tool_argument_json());
         // A body that names Claude Code is a refusal at once.
         gateway.push(anthropic::error(
             503,

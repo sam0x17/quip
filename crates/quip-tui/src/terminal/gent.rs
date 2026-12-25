@@ -3,13 +3,11 @@
 //! reader suspension and redraw. Always reconcile delivery through MCP.
 #[cfg(test)]
 mod pty;
-mod tmux;
+use super::foreground;
+pub(crate) use super::foreground::Target;
 
 use quip_types::{GentSecretLaunch, SessionId};
-use rustix::{
-    process::getpgrp,
-    termios::{self, LocalModes, OptionalActions, Termios},
-};
+use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 use std::{
     io,
     os::fd::AsFd,
@@ -22,54 +20,23 @@ fn unavailable() -> io::Error {
 }
 
 fn owned_terminal(input: &impl AsFd, output: &impl AsFd, error: &impl AsFd) -> io::Result<String> {
-    let name = termios::ttyname(input, Vec::new())?;
+    let name = foreground::display(input, output)?;
     let size = termios::tcgetwinsize(input)?;
-    if termios::tcgetpgrp(input)? != getpgrp()
-        || termios::ttyname(output, Vec::new())? != name
-        || termios::ttyname(error, Vec::new())? != name
+    if termios::ttyname(error, Vec::new())?.as_bytes() != name.as_bytes()
         || size.ws_col < 72
         || size.ws_row < 15
     {
         return Err(unavailable());
     }
-    name.into_string().map_err(|_| unavailable())
+    Ok(name)
 }
 
 fn terminal() -> io::Result<String> {
     owned_terminal(&io::stdin(), &io::stdout(), &io::stderr())
 }
 
-/// A tty alone outlives a tmux client. Bind the offer to both before
-/// drawing its shortcut, then compare again on confirmation and spawn.
-#[derive(PartialEq, Eq)]
-pub(crate) struct Target {
-    tty: String,
-    client: Option<tmux::Attachment>,
-}
-
-impl Target {
-    /// The tmux probe checks a single focused client and its foreground
-    /// pane. Plain ttys need an independent focus event from the TUI.
-    pub(crate) fn focused_client(&self) -> bool {
-        self.client.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fixture(tty: &str) -> Self {
-        Self {
-            tty: tty.into(),
-            client: None,
-        }
-    }
-}
-
 pub(crate) async fn target() -> io::Result<Target> {
-    let tty = terminal()?;
-    let client = tmux::attachment(&tty).await?;
-    if tty != terminal()? {
-        return Err(unavailable());
-    }
-    Ok(Target { tty, client })
+    foreground::probe(terminal).await
 }
 
 // A late report can remain in Crossterm after a timeout. Move the
@@ -249,7 +216,7 @@ pub(crate) async fn enter(
         &target.tty,
         target.client.as_ref(),
         spawned,
-        tmux::attachment,
+        foreground::attachment,
     )
     .await
 }

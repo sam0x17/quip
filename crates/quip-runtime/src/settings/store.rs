@@ -10,7 +10,10 @@ use quip_types::DaemonIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -45,6 +48,7 @@ struct StoreInner {
     requested: PathBuf,
     directory: Mutex<Option<Arc<Directory>>>,
     cache: Mutex<SnapshotCache>,
+    review_epoch: AtomicU64,
 }
 
 /// Git's "racy" rule: bytes read within this long of their modification time
@@ -122,13 +126,25 @@ impl SettingsStore {
                 requested,
                 directory: Mutex::new(directory),
                 cache: Mutex::default(),
+                review_epoch: AtomicU64::new(0),
             }),
         })
     }
 
     pub fn load(&self) -> SettingsResult<SettingsSnapshot> {
-        let directory = self.directory(false)?;
-        snapshot(&directory)
+        self.directory(false)
+            .and_then(|directory| snapshot(&directory))
+            .inspect_err(|_| self.invalidate_reviews())
+    }
+
+    /// A reader that observed a failure must invalidate pending decisions
+    /// even if the same file is readable again at the next check.
+    pub(super) fn invalidate_reviews(&self) {
+        self.inner.review_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn review_epoch(&self) -> u64 {
+        self.inner.review_epoch.load(Ordering::Acquire)
     }
 
     /// `load` for readers that run on every use. While the file's device,
@@ -138,6 +154,15 @@ impl SettingsStore {
     /// earlier is read and hashed again, and a changed one is parsed again,
     /// up to `MAX_SETTINGS_BYTES`. It fails the same way `load` does.
     pub fn load_cached(&self) -> SettingsResult<Arc<SettingsSnapshot>> {
+        self.load_with_key().map(|(_, snapshot)| snapshot)
+    }
+
+    pub(crate) fn load_with_key(&self) -> SettingsResult<(FileKey, Arc<SettingsSnapshot>)> {
+        self.cached_snapshot()
+            .inspect_err(|_| self.invalidate_reviews())
+    }
+
+    fn cached_snapshot(&self) -> SettingsResult<(FileKey, Arc<SettingsSnapshot>)> {
         let directory = self.directory(false)?;
         let mut cache = self
             .inner
@@ -150,8 +175,13 @@ impl SettingsStore {
         });
         let result = match read {
             Ok(None) => Err(SettingsError::Missing),
-            Ok(Some((key, None))) => cache.reusable(&key).ok_or(SettingsError::Conflict),
-            Ok(Some((key, Some(bytes)))) => cache.fill(directory.path(), key, bytes, verified_at),
+            Ok(Some((key, None))) => cache
+                .reusable(&key)
+                .map(|snapshot| (key, snapshot))
+                .ok_or(SettingsError::Conflict),
+            Ok(Some((key, Some(bytes)))) => cache
+                .fill(directory.path(), key, bytes, verified_at)
+                .map(|snapshot| (key, snapshot)),
             Err(error) => Err(error),
         };
         if result.is_err() {
@@ -165,13 +195,18 @@ impl SettingsStore {
     /// be opened. It costs the directory checks, one `openat` and `fstat`,
     /// and reads nothing.
     pub(crate) fn file_key(&self) -> Option<FileKey> {
-        self.directory(false)
+        let key = self
+            .directory(false)
             .and_then(|directory| {
                 directory.read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, |_| true)
             })
             .ok()
             .flatten()
-            .map(|(key, _)| key)
+            .map(|(key, _)| key);
+        if key.is_none() {
+            self.invalidate_reviews();
+        }
+        key
     }
 
     /// Explicit initialization never replaces an existing settings file.

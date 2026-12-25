@@ -28,9 +28,19 @@ const CLIENTS: &str = concat!(
 // Keep the entire validated row. A replacement client on the same tty
 // or a move to a new session or window must invalidate the handoff.
 #[derive(PartialEq, Eq)]
-pub(super) struct Attachment {
+pub(in crate::terminal) struct Attachment {
     socket: (u64, u64),
     client: String,
+}
+
+#[cfg(test)]
+impl Attachment {
+    pub(super) fn fixture(client: u64) -> Self {
+        Self {
+            socket: (1, 2),
+            client: client.to_string(),
+        }
+    }
 }
 
 fn foreground_client(flags: &str) -> bool {
@@ -96,7 +106,7 @@ fn visible_client<'a>(rows: &'a str, server: &str, pane: &str, tty: &str) -> io:
     matched.ok_or_else(unavailable)
 }
 
-pub(super) async fn attachment(tty: &str) -> io::Result<Option<Attachment>> {
+pub(in crate::terminal) async fn attachment(tty: &str) -> io::Result<Option<Attachment>> {
     if env::var_os("STY").is_some() {
         return Err(unavailable());
     }

@@ -159,7 +159,11 @@ impl App {
                 if self.preferences.ui.copy_on_select
                     && let Some(text) = self.editor.selected_text().map(str::to_owned)
                 {
-                    self.copy_text(text, None, actions);
+                    self.copy_text(
+                        text,
+                        self.draft_selection().map(CopySource::Release),
+                        actions,
+                    );
                 }
                 Some(true)
             }

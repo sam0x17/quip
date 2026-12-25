@@ -30,6 +30,8 @@ use tokio::{
 
 pub(super) use refresh::PROTOCOL_FLAG;
 pub(super) use remote::endpoint;
+#[cfg(feature = "native-secrets")]
+pub(super) use remote::find as find_saved;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RECORD: &str = "QUIP_CONNECT_1 ";

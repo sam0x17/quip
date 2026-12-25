@@ -90,6 +90,7 @@ async fn restart(
 ) -> Result<std::result::Result<McpReload, ProtocolError>> {
     let (reply, response) = oneshot::channel();
     let sent = control.try_send(Control {
+        review_start: None,
         action: ClientAction::ReloadSessionResources { session_id },
         launch: Arc::default(),
         reply,

@@ -21,6 +21,7 @@ pub mod models;
 mod preferences;
 mod protocol;
 mod retry;
+pub mod secret_use;
 mod tool_display;
 mod tool_selection;
 mod tool_target;

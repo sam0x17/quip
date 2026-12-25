@@ -1,7 +1,34 @@
 use super::*;
-use quip_types::fault::{Action, Errno, FaultPlan};
+use quip_secrets::active::Vault;
+use quip_types::{
+    CommandId,
+    fault::{Action, Errno, FaultPlan},
+    secret_use::Reference,
+};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::time::Duration;
+
+impl Memory {
+    fn save(&self, id: SessionId, previous: &str, text: &str) -> Result<(), String> {
+        self.persist(id, stamp(previous), &self.sample(text.to_owned()).text)
+    }
+}
+
+fn active_fixture(memory: Memory) -> (Memory, Vault<Reference>) {
+    let vault = Vault::default();
+    let secrets = SecretRedactor::default().with_active(vault.filter());
+    (memory.with_secrets(Arc::new(secrets)), vault)
+}
+
+fn mark(vault: &Vault<Reference>, text: &str) -> Reference {
+    let reference = Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+    assert!(
+        vault
+            .insert_bytes(reference.clone(), text.as_bytes())
+            .is_ok()
+    );
+    reference
+}
 
 fn fixture() -> (tempfile::TempDir, Memory, SessionId, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
@@ -141,7 +168,7 @@ fn settling_memory_saves_the_last_edit_and_excludes_late_writes() {
     let pending = String::from("too late");
     fs::write(copy.path(), &pending).unwrap();
     // Even a worker with a matching first sample cannot publish it now.
-    assert!(copy.observe(Some(&pending), || true).is_none());
+    assert!(copy.observe(Some(stamp(&pending)), || true).is_none());
     assert!(copy.flush().is_err());
     copy.settle(|| true);
     assert_eq!(memory.read(id).unwrap(), "first");
@@ -296,4 +323,163 @@ fn migration_decisions_survive_restart_and_reject_stale_changes() {
             .is_err()
     );
     assert_eq!(fs::read_to_string(file).unwrap(), "malformed");
+}
+
+#[test]
+fn active_values_are_filtered_in_the_working_copy_and_on_disk() {
+    let (_temp, memory, id, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    let copy = memory.working(id).unwrap();
+    let reference = mark(&vault, "/fixture-a");
+    mark(&vault, "a\nfixture-b");
+    mark(&vault, "★");
+    let text = format!(
+        "Keep {} here.\n/fixture-a\nfixture-b ★\n",
+        reference.label()
+    );
+    fs::write(copy.path(), &text).unwrap();
+    copy.flush().unwrap();
+    let saved = fs::read_to_string(path.join(NOTES)).unwrap();
+    assert!(saved.starts_with(&format!("Keep {} here.", reference.label())));
+    for part in ["/fixture", "fixture-b", "★"] {
+        assert!(!saved.contains(part));
+    }
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), saved);
+    assert_eq!(copy.notes().unwrap(), saved);
+    assert_eq!(fs::metadata(copy.path()).unwrap().mode() & 0o777, 0o600);
+    fs::write(copy.path(), "password=unknown-fixture ★").unwrap();
+    assert!(copy.flush().is_err());
+    assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), saved);
+}
+
+#[test]
+fn reopened_secret_filtered_notes_stay_identical_even_after_clear() {
+    let (_temp, memory, id, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    let reference = mark(&vault, "fixture\nphrase");
+    let public = format!("Keep {} here.", reference.label());
+    {
+        let copy = memory.working(id).unwrap();
+        fs::write(copy.path(), format!("{public}\nfixture\nphrase\n")).unwrap();
+        copy.flush().unwrap();
+    }
+    let saved = fs::read_to_string(path.join(NOTES)).unwrap();
+    assert!(saved.starts_with(&public) && !saved.contains("fixture") && !saved.contains("phrase"));
+    for clear in [false, true] {
+        if clear {
+            assert!(vault.clear(&reference));
+        }
+        let next = memory.working(id).unwrap();
+        assert_eq!(fs::read_to_string(next.path()).unwrap(), saved);
+        for _ in 0..2 {
+            next.flush().unwrap();
+            assert_eq!(next.notes().unwrap(), saved);
+            assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), saved);
+        }
+    }
+}
+
+#[test]
+fn watcher_compares_raw_edits_and_rechecks_during_publication() {
+    let (_temp, memory, id, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    let copy = memory.working(id).unwrap();
+    fs::write(copy.path(), "Keep /demo").unwrap();
+    let first = copy.observe(None, || true).unwrap();
+    mark(&vault, "/demo");
+    assert!(copy.observe(Some(first), || false).is_some());
+    assert!(!path.join(NOTES).exists());
+    let second = copy.observe(Some(first), || {
+        fs::write(copy.path(), "New /demo").unwrap();
+        true
+    });
+    assert!(second.is_some());
+    assert!(!path.join(NOTES).exists());
+    let third = copy.observe(second, || true).unwrap();
+    assert!(!path.join(NOTES).exists());
+    assert!(copy.observe(Some(third), || true).is_none());
+    let saved = fs::read_to_string(path.join(NOTES)).unwrap();
+    assert!(saved.starts_with("New "));
+    assert!(!saved.contains("/demo"));
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), saved);
+}
+
+#[test]
+fn unverified_edits_stay_out_of_saved_memory_after_clear_or_disconnect() {
+    for disconnect in [false, true] {
+        let (_temp, memory, id, path) = fixture();
+        let (memory, vault) = active_fixture(memory);
+        memory.save(id, "", "Keep").unwrap();
+        let copy = memory.working(id).unwrap();
+        // A command captured the value after this turn opened its editor.
+        let key = mark(&vault, "/fixture-value");
+        fs::write(copy.path(), "Keep /fixture-value").unwrap();
+        let pending = copy.observe(None, || true).unwrap();
+        if disconnect {
+            drop(vault);
+        } else {
+            assert!(vault.clear(&key));
+            mark(&vault, "/replacement");
+        }
+        assert!(copy.observe(Some(pending), || true).is_some());
+        assert_eq!(copy.flush().unwrap_err(), PRIVATE_CHANGED);
+        copy.settle(|| true);
+        assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), "Keep");
+    }
+}
+
+#[test]
+fn delayed_inheritance_cannot_publish_after_registration_and_clear() {
+    let (_temp, memory, parent, _) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    memory.save(parent, "", "Keep /fixture-value").unwrap();
+    let child = SessionId::new();
+    let snapshot = memory.prepare_snapshot(parent, child).unwrap().unwrap();
+    let key = mark(&vault, "/fixture-value");
+    assert!(vault.clear(&key));
+    assert_eq!(snapshot.publish().unwrap_err(), PRIVATE_CHANGED);
+    assert!(memory.read(child).unwrap().is_empty());
+}
+
+#[test]
+fn recall_and_snapshot_scrub_values_registered_after_the_first_read() {
+    let (_temp, memory, parent, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    let child = SessionId::new();
+    let initial = "Keep this\n/remove-this";
+    memory.save(parent, "", initial).unwrap();
+    let copy = memory.working(parent).unwrap();
+    let snapshot = memory.prepare_snapshot(parent, child).unwrap().unwrap();
+    let key = mark(&vault, "/remove-this");
+    snapshot.publish().unwrap();
+    let visible = copy.notes().unwrap();
+    assert!(visible.starts_with("Keep this"));
+    assert!(!visible.contains("/remove-this"));
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), visible);
+    // A read or permission denial must never authorize changing the parent.
+    copy.settle(|| false);
+    assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), initial);
+    copy.resume();
+    assert!(vault.clear(&key));
+    assert_eq!(copy.notes().unwrap(), visible);
+    copy.flush().unwrap();
+    assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), visible);
+    assert_eq!(memory.read(child).unwrap(), visible);
+}
+
+#[test]
+fn late_filtering_preserves_a_conflicting_edit_and_another_writers_save() {
+    let (_temp, memory, id, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    memory.save(id, "", "Original /cut").unwrap();
+    let copy = memory.working(id).unwrap();
+    mark(&vault, "/cut");
+    fs::write(copy.path(), "Local /cut").unwrap();
+    memory.save(id, "Original /cut", "Newer").unwrap();
+    assert_eq!(copy.flush().unwrap_err(), CONFLICT);
+    assert_eq!(copy.notes().unwrap_err(), CONFLICT);
+    let local = fs::read_to_string(copy.path()).unwrap();
+    assert!(local.starts_with("Local "));
+    assert!(!local.contains("/cut"));
+    assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), "Newer");
 }

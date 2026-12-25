@@ -44,6 +44,50 @@ fn delay_seconds(arguments: &serde_json::Value) -> Option<u32> {
     .then_some(seconds)
 }
 
+struct ToolStep<'a> {
+    elapsed_ms: u64,
+    protection: Option<&'a bridge::active::Protection>,
+}
+
+const HIDDEN: &str = "Private entry ended during this tool call. Its output was withheld.";
+
+fn withheld(is_error: bool) -> ToolResult {
+    let mut safe = ToolResult::text(HIDDEN);
+    safe.is_error = is_error;
+    safe.structured_content = serde_json::json!({"private_output_withheld": true});
+    safe
+}
+
+// A pause check can await the journal. The filter may also change during
+// redaction itself. Only publish the filtered result if the operation still
+// has the same revocation counter after the last byte has been checked.
+fn filtered(
+    secrets: Option<&crate::redact::SecretRedactor>,
+    protection: Option<&bridge::active::Protection>,
+    content: &mut [ContentBlock],
+    details: &mut serde_json::Value,
+) -> bool {
+    if let Some(secrets) = secrets {
+        secrets.redact_tool(content, details);
+    }
+    !protection.is_some_and(|p| p.lost())
+}
+
+// Do not send a revoked operation's bytes to the journal. Keep the
+// effect classification, especially when a retry might duplicate work.
+fn withhold_result(result: Result<ToolResult, ToolError>) -> Result<ToolResult, ToolError> {
+    match result {
+        Ok(result) if result.structured_content["outcome_unknown"] == true => {
+            Err(ToolError::Uncertain(HIDDEN.into()))
+        }
+        Ok(result) => Ok(withheld(result.is_error)),
+        Err(ToolError::Refused(_)) => Err(ToolError::Refused(HIDDEN.into())),
+        Err(ToolError::Uncertain(_)) => Err(ToolError::Uncertain(HIDDEN.into())),
+        Err(ToolError::Cancelled) => Err(ToolError::Cancelled),
+        Err(_) => Err(ToolError::Artifact(HIDDEN.into())),
+    }
+}
+
 impl Executor {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_tool(
@@ -53,28 +97,49 @@ impl Executor {
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
         review: history::review::Progress,
+        mut fresh: Option<Box<super::secret::Pending>>,
         (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
         neutralised: Option<&'static [&'static str]>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
+        // A recovered call may predate private entry. Never rewrite an
+        // executable action, and do not copy it into another receipt.
+        if let Some(secrets) = self.secrets.as_deref().filter(|s| s.has_active())
+            && (secrets.matches_active(&call_id)
+                || secrets.matches_active(&name)
+                || secrets.matches_active_json(&arguments))
+        {
+            return self
+                .block(
+                    lease,
+                    "Quip withheld a tool call containing a private value.",
+                )
+                .await
+                .map(Some);
+        }
         let mut dispatch_span = perf::span(perf::Kind::ToolDispatch);
         let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
             Vec::new()
         };
+        let protected = super::secret::reserved(&name);
         let tool = match existing {
-            Some(tool) => tool.clone(),
+            Some(tool) => {
+                fresh = None;
+                tool.clone()
+            }
             None => {
+                let id = ToolInvocationId::new();
                 let Some(execution) = self
                     .dispatch_command(
                         lease,
                         Command::PrepareTool {
                             lease,
-                            id: ToolInvocationId::new(),
-                            call_id,
+                            id,
+                            call_id: call_id.clone(),
                             name: name.clone(),
                             arguments: arguments.clone(),
                             effect: tool_effect(&name),
@@ -87,7 +152,15 @@ impl Executor {
                     }));
                 };
                 match execution.outcome.result {
-                    CommandResult::Tool(tool) => tool,
+                    CommandResult::Tool(tool) => {
+                        if execution.disposition != CommandDisposition::Applied
+                            || tool.id != id
+                            || tool.call_id != call_id
+                        {
+                            fresh = None;
+                        }
+                        tool
+                    }
                     _ => {
                         return Err(ExecutorError::Invariant(
                             "PrepareTool returned no invocation".into(),
@@ -150,6 +223,20 @@ impl Executor {
             && !answer_permits(tools, &name, &arguments)
         {
             let refused = answer_run_refusal(answer_refusal(tools));
+            self.settle(lease, branch, &tool, bridge::tool_outcome(refused), None)
+                .await?;
+            return Ok(None);
+        }
+        if protected
+            && (self.secret_service().is_none()
+                || !fresh
+                    .as_ref()
+                    .is_some_and(|proof| proof.matches(lease, branch, &tool)))
+        {
+            let refused = super::refusal::not_started(
+                "This operation needs a fresh, individual request and an attached local terminal. Do not retry automatically.".into(),
+                serde_json::Value::Null,
+            );
             self.settle(lease, branch, &tool, bridge::tool_outcome(refused), None)
                 .await?;
             return Ok(None);
@@ -218,6 +305,15 @@ impl Executor {
                 }
             }
         };
+        if protected && self.secret_service().is_none() {
+            let refused = super::refusal::not_started(
+                "Secret review is no longer available.".into(),
+                serde_json::Value::Null,
+            );
+            self.settle(lease, branch, &tool, bridge::tool_outcome(refused), None)
+                .await?;
+            return Ok(None);
+        }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -235,6 +331,19 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        if protected
+            && !matches!(&started.outcome.result, CommandResult::Tool(current)
+            if current.id == tool.id && current.state == ToolState::Started &&
+                fresh.as_ref().is_some_and(|proof| proof.matches(lease, branch, current)))
+        {
+            return self
+                .block(
+                    lease,
+                    "Secret request start did not match the reviewed call",
+                )
+                .await
+                .map(Some);
+        }
         quip_types::fault_point!("tool.dispatch.after_start");
         dispatch_span.finish();
         progress.tool(&tool.call_id, &name, &arguments);
@@ -244,11 +353,15 @@ impl Executor {
         // keeps a zero-width space it really holds. The journal keeps the
         // arguments as generated.
         let mut arguments = arguments;
-        if let Some(tokens) = neutralised {
+        if !protected && let Some(tokens) = neutralised {
             quip_models::control_tokens::restore_json(&mut arguments, tokens);
         }
         let mut context = self.tool_context.clone();
-        context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
+        let protection = self.secrets.as_ref().map(bridge::active::Protection::new);
+        context.artifacts = StoredArtifacts(self.blobs.clone()).for_operation(protection.clone());
+        if protection.as_ref().is_some_and(|p| p.private()) {
+            context.jobs = None;
+        }
         context.process_observer = Arc::new(JournalObserver {
             journal: self.journal.clone(),
             lease,
@@ -285,10 +398,27 @@ impl Executor {
                     }
                 };
                 let started = std::time::Instant::now();
-                let result = if let Some(refused) = refused {
+                // Tool preparation, queueing a blocking worker, and
+                // restoring control tokens can all invalidate the initial check.
+                let private = protection.as_ref().is_some_and(|p| p.private());
+                if private {
+                    context.jobs = None;
+                }
+                let privacy_denied = private && (protection.as_ref().is_some_and(|p| p.lost())
+                    || owner.secrets.as_deref().is_some_and(|s| {
+                        s.matches_active(&name) || s.matches_active_json(&arguments)
+                    }));
+                let result = if privacy_denied {
+                    Err(ToolError::Refused("Private entry changed before dispatch. No tool ran.".into()))
+                } else if let Some(refused) = refused {
                     Ok(refused)
                 } else if name == super::memory::FINISH_REVIEW {
                     owner.finish_review(review, &worker_cancellation)
+                } else if protected {
+                    match fresh {
+                        Some(proof) => proof.execute(&owner, &tool, context, worker_cancellation).await,
+                        None => Err(ToolError::Refused("No active secret request.".into())),
+                    }
                 } else if name == "read_history" && (owner.coordinated.is_some() || owner.private) {
                     super::history::read(&owner, &worker_branch, arguments, review, &worker_cancellation)
                         .await
@@ -330,6 +460,14 @@ impl Executor {
                         .await;
                     owner.sync_after_native_tool(&name, edits_notes, result)
                 };
+                // Protected operations deliberately change the filter and
+                // return only fixed status or a public reference.
+                let protection = if protected { None } else { protection.as_deref() };
+                let result = if protection.is_some_and(|p| p.lost()) {
+                    withhold_result(result)
+                } else {
+                    result
+                };
                 execute_span.end(result.is_ok());
                 let settle_span = perf::span(perf::Kind::ToolSettle);
                 let outcome = owner
@@ -338,7 +476,7 @@ impl Executor {
                         &mut worker_branch,
                         tool,
                         result,
-                        started.elapsed().as_millis() as u64,
+                        ToolStep { elapsed_ms: started.elapsed().as_millis() as u64, protection },
                         run_cancellation.is_cancelled(),
                     )
                     .await;
@@ -373,16 +511,16 @@ impl Executor {
         }
     }
 
-    pub(super) async fn finish_tool(
+    async fn finish_tool(
         &self,
         lease: RunLease,
         branch: &mut Branch,
         tool: ToolInvocation,
-        result: Result<ToolResult, ToolError>,
-        step_ms: u64,
+        mut result: Result<ToolResult, ToolError>,
+        step: ToolStep<'_>,
         run_cancelled: bool,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
-        let mut result = result;
+        let protection = step.protection;
         // An explicit pause with a verified group stop is a completed,
         // unsuccessful call. Losing an executor or its transport never
         // authorizes this transition, even if its cleanup code ran.
@@ -413,10 +551,15 @@ impl Executor {
                     "coordination tool {} reported an unknown outcome",
                     tool.name
                 );
-                self.persist_uncertain(lease, branch, &tool, &result)
+                self.persist_uncertain(lease, branch, &tool, &result, protection)
                     .await?;
                 return self
-                    .uncertain(lease, tool.id, "tool reported an uncertain external effect")
+                    .uncertain(
+                        lease,
+                        tool.id,
+                        "tool reported an uncertain external effect",
+                        protection,
+                    )
                     .await
                     .map(Some);
             }
@@ -435,7 +578,7 @@ impl Executor {
                     || tool.effect != EffectKind::ReadOnly =>
             {
                 return self
-                    .uncertain(lease, tool.id, error.to_string())
+                    .uncertain(lease, tool.id, error.to_string(), protection)
                     .await
                     .map(Some);
             }
@@ -445,21 +588,26 @@ impl Executor {
                 structured_content: serde_json::Value::Null,
             },
         };
-        self.settle(lease, branch, &tool, outcome, Some(step_ms))
+        self.settle(lease, branch, &tool, outcome, Some(step))
             .await?;
         Ok(None)
     }
 
-    pub(super) async fn settle(
+    async fn settle(
         &self,
         lease: RunLease,
         branch: &mut Branch,
         tool: &ToolInvocation,
         mut outcome: ToolOutcome,
-        step_ms: Option<u64>,
+        step: Option<ToolStep<'_>>,
     ) -> Result<(), ExecutorError> {
-        if let Some(secrets) = &self.secrets {
-            secrets.redact_outcome(&mut outcome);
+        if !filtered(
+            self.secrets.as_deref(),
+            step.as_ref().and_then(|step| step.protection),
+            &mut outcome.content,
+            &mut outcome.structured_content,
+        ) {
+            outcome = bridge::tool_outcome(withheld(outcome.is_error));
         }
         let id = tool.id;
         if tool.name == "bash"
@@ -479,7 +627,7 @@ impl Executor {
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
             outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
-        self.append_outcome(lease, branch, id, outcome, step_ms)
+        self.append_outcome(lease, branch, id, outcome, step.map(|s| s.elapsed_ms))
             .await
     }
 
@@ -531,10 +679,17 @@ impl Executor {
         branch: &mut Branch,
         tool: &ToolInvocation,
         result: &ToolResult,
+        protection: Option<&bridge::active::Protection>,
     ) -> Result<(), ExecutorError> {
         let mut result = result.clone();
-        if let Some(secrets) = &self.secrets {
-            secrets.redact_tool(&mut result.content, &mut result.structured_content);
+        if !filtered(
+            self.secrets.as_deref(),
+            protection,
+            &mut result.content,
+            &mut result.structured_content,
+        ) {
+            // The caller will still record the uncertain effect.
+            return Ok(());
         }
         let bytes = serde_json::to_vec(&result)
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
@@ -559,8 +714,15 @@ impl Executor {
         lease: RunLease,
         id: ToolInvocationId,
         reason: impl Into<String>,
+        protection: Option<&bridge::active::Protection>,
     ) -> Result<TurnOutcome, ExecutorError> {
-        let reason = reason.into();
+        let mut reason = reason.into();
+        if let Some(secrets) = self.secrets.as_deref() {
+            secrets.scrub_active(&mut reason);
+        }
+        if protection.is_some_and(|p| p.lost()) {
+            reason = HIDDEN.into();
+        }
         // This runs on the tool's blocking worker. Do not queue another
         // blocking job behind workers waiting to finish their own tools.
         if let Some(tools) = &self.coordinated {
@@ -821,6 +983,7 @@ fn answer_refusal(tools: AnswerTools) -> String {
 /// executor does not know are `Unknown`.
 pub fn tool_effect(name: &str) -> EffectKind {
     match name {
+        _ if super::secret::reserved(name) => EffectKind::Mutating,
         "read"
         | "grep"
         | "find"
@@ -843,6 +1006,55 @@ pub fn tool_effect(name: &str) -> EffectKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn secret_cleared_during_filtering_prevents_publication() {
+        use crate::{redact::SecretRedactor, secrets::active::Vault};
+        let vault = Arc::new(Vault::default());
+        let key =
+            quip_types::secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+        vault.insert_bytes(key.clone(), b"fixture-key").unwrap();
+        let filter = vault.filter();
+        let secrets = Arc::new(SecretRedactor::default().with_active(filter).with_source(
+            Arc::new(move || {
+                vault.clear(&key);
+                None
+            }),
+        ));
+        let protection = bridge::active::Protection::new(&secrets);
+        let mut result = ToolResult::text("fixture-key");
+        result.structured_content = json!({"detail":"fixture-key"});
+        assert!(!protection.lost());
+        assert!(!filtered(
+            Some(&secrets),
+            Some(&protection),
+            &mut result.content,
+            &mut result.structured_content
+        ));
+        assert!(protection.lost());
+    }
+
+    #[test]
+    fn secret_lost_during_execution_withholds_output_without_replaying_work() {
+        let mut result = ToolResult::text("fixture-key");
+        result.structured_content = json!({"private": "fixture-key"});
+        let safe = withhold_result(Ok(result.clone())).unwrap();
+        assert!(!safe.is_error);
+        assert!(
+            !serde_json::to_string(&safe)
+                .unwrap()
+                .contains("fixture-key")
+        );
+        result.structured_content["outcome_unknown"] = true.into();
+        assert!(matches!(
+            withhold_result(Ok(result)),
+            Err(ToolError::Uncertain(_))
+        ));
+        assert!(
+            matches!(withhold_result(Err(ToolError::Refused("fixture-key".into()))),
+            Err(ToolError::Refused(message)) if !message.contains("fixture-key"))
+        );
+    }
 
     #[test]
     fn only_standalone_shell_delays_that_fit_the_wait_timer_are_redirected() {

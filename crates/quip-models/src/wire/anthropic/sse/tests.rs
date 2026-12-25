@@ -43,6 +43,48 @@ fn feed(mapper: &mut EventMapper, events: &[Value]) -> Vec<ModelEvent> {
         .collect()
 }
 
+#[test]
+fn secret_arguments_require_original_unique_input_across_deltas() {
+    let raw = crate::secret_use::EXAMPLE.replace(r#""owner":"#, r#""owner":"other","owner":"#);
+    let tool = |input: Value| {
+        block_start(
+            0,
+            json!({
+                "type":"tool_use", "id":"toolu_1", "name":"secret_request", "input":input
+            }),
+        )
+    };
+    let mut missing = mapper();
+    missing.on_event(&start("fixture")).unwrap();
+    assert!(missing.on_event(&tool(json!({"unexpected":true}))).is_err());
+    for input in [raw.as_str(), crate::secret_use::EXAMPLE] {
+        let mut stream = mapper();
+        let events = feed(
+            &mut stream,
+            &[
+                start("fixture"),
+                tool(json!({})),
+                delta(
+                    0,
+                    json!({"type":"input_json_delta","partial_json": &input[..72]}),
+                ),
+                delta(
+                    0,
+                    json!({"type":"input_json_delta","partial_json": &input[72..]}),
+                ),
+                stop(0),
+                finish("tool_use", 5),
+                json!({"type":"message_stop"}),
+            ],
+        );
+        assert!(!events.iter().any(
+            |e| matches!(e, ModelEvent::ToolCallFragment { arguments, .. } if !arguments.is_empty())
+        ));
+        assert!(stream.partial().tool_calls[0].arguments.is_empty());
+        assert_eq!(stream.finish().is_ok(), input != raw);
+    }
+}
+
 /// EP §5.2.5's synthetic stream, event by event.
 #[test]
 fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {

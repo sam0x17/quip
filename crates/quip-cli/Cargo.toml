@@ -45,6 +45,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["native-secrets"]
+native-secrets = ["quip-runtime/native-secrets", "quip-tui/native-secrets"]
+
 [dependencies]
 quip-types.workspace = true
 quip-external-session.workspace = true
