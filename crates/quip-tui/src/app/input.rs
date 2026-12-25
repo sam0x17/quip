@@ -404,6 +404,13 @@ impl App {
             }
             return false;
         };
+        // Completing a menu item can change the selection before submit.
+        if menu_open
+            && matches!(action, TuiSelectConfirm | AppMessageFollowUp)
+            && self.cut_blocks_submit()
+        {
+            return false;
+        }
         match action {
             _ if self.viewport_action(action) => return false,
             AppClipboardPasteImage => {

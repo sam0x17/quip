@@ -3893,6 +3893,9 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
+        if self.cut_blocks_submit() {
+            return false;
+        }
         if self.public_input.blocked || crate::terminal::markers::marked(self.editor.text()) {
             self.discard_public_input();
             return false;

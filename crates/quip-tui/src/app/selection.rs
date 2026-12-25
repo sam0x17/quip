@@ -176,6 +176,9 @@ pub(super) struct Copying {
     /// Some terminals encode a held Ctrl+X as a stream of ordinary presses.
     /// Don't let the same gesture copy the last reply over the cut text.
     last_cut: Option<Instant>,
+    /// A clipboard refusal leaves this selection intact. Do not submit
+    /// the bytes the user tried to remove while it is still selected.
+    cut_intent: Option<DraftSelection>,
     /// The latest selection released while a copy ran, which the worker copies next. A newer
     /// one replaces it, so the clipboard ends with the last selection.
     next: Option<(String, Option<CopySource>)>,
@@ -1524,6 +1527,36 @@ impl App {
         }
     }
 
+    pub(super) fn cut_blocks_submit(&mut self) -> bool {
+        let Some(target) = self.copying.cut_intent else {
+            return false;
+        };
+        // Attaching a new chat can assign IDs without changing the
+        // selection. Only deletion requires the full chat identity.
+        if self.editor.selection_epoch() != Some(target.epoch) {
+            self.copying.cut_intent = None;
+            return false;
+        }
+        let cut = Some(CopySource::Cut(target));
+        let pending = self
+            .copying
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.source == cut)
+            || self
+                .copying
+                .next
+                .as_ref()
+                .is_some_and(|(_, source)| *source == cut);
+        let message = if pending {
+            "Cut in progress · submit again when it finishes"
+        } else {
+            "Text still selected · retry Cut or move the cursor to keep it"
+        };
+        self.clipboard_feedback(message, FLASH_DURATION);
+        true
+    }
+
     fn draft_can_cut(&self) -> bool {
         #[cfg(any(test, feature = "native-secrets"))]
         if self.protected.reserved() {
@@ -1594,6 +1627,7 @@ impl App {
                 && let Some(text) = self.editor.selected_text().map(str::to_owned)
             {
                 self.composer_pointer.release();
+                self.copying.cut_intent = Some(target);
                 self.copy_text(text, Some(CopySource::Cut(target)), actions);
             }
             return true;

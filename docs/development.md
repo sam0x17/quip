@@ -10226,7 +10226,10 @@ To cut, select draft text with Shift and Left, Right, Home or End, or drag
 over the text in fullscreen. Press Ctrl-X or Cmd-X. Quip removes the text
 only after the desktop clipboard accepts it. Undo restores it. If a copy
 fails, only OSC 52 is available, or the selection changes before confirmation,
-Quip leaves the draft as it is. If the terminal intercepts Cmd-X, use Ctrl-X
+Quip leaves the draft as it is. If you submit while Cut is pending,
+Quip asks you to submit again when it finishes. If Cut fails, retry
+it or move the cursor to keep the selected text before sending.
+If the terminal intercepts Cmd-X, use Ctrl-X
 or configure it to send Ctrl-X (hex `0x18`).
 
 Regular mode leaves the mouse to the terminal, whose own selection works as

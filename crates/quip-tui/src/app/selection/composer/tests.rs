@@ -154,6 +154,9 @@ fn cut_reuses_a_pending_or_queued_mouse_release_and_undo_restores_the_selection_
         assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "two"));
         assert!(rx.try_recv().is_err());
         if clicks == 3 {
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.editor.selected_text(), Some("one two three\n"));
             app.worker_update(Update::Copied(Ok(Delivery::Clipboard)), &tx);
             assert_eq!(app.editor.text(), "one two three\nnext");
             // The normal worker tick may also dispatch background reads.
@@ -220,6 +223,9 @@ fn cut_keeps_the_selection_if_the_clipboard_cannot_confirm_delivery() {
                 assert!(!app.status.is_empty());
             }
         }
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.selected_text(), Some("draft"));
         drop(rx);
         app.key(cut, &tx);
         assert!(!app.copying.in_progress());
@@ -564,4 +570,85 @@ fn holding_ctrl_x_does_not_overwrite_the_cut_with_the_last_reply() {
     app.key(key(KeyCode::Right, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::CopyLastAssistant(..))));
+}
+
+#[test]
+fn cut_blocks_an_early_submit_including_queued_input_and_shell_commands() {
+    use super::super::super::tests::running;
+    for (prefix, submit, busy) in [
+        ("keep", KeyModifiers::NONE, false),
+        ("!echo", KeyModifiers::NONE, false),
+        ("steer", KeyModifiers::NONE, true),
+        ("follow", KeyModifiers::ALT, true),
+    ] {
+        let draft = format!("{prefix} discard");
+        let (mut app, _) = chat(&draft, 80, 0);
+        if busy {
+            app.run = Some(running(&app));
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.select(prefix.len(), draft.len());
+        app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == " discard"));
+        let enter = key(KeyCode::Enter, submit);
+        app.key(enter, &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.text(), draft);
+        assert_eq!(app.editor.selected_text(), Some(" discard"));
+        app.update(Update::Copied(Ok(Delivery::Clipboard)));
+        assert_eq!(app.editor.text(), prefix);
+        assert!(rx.try_recv().is_err());
+        if !prefix.starts_with('!') {
+            app.key(enter, &tx);
+            match rx.try_recv().unwrap() {
+                Action::Submit { text, .. } if !busy => assert_eq!(text, prefix),
+                Action::QueueInput { text, .. } if busy => assert_eq!(text, prefix),
+                _ => panic!("expected only the remaining draft"),
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_refusal_requires_a_selection_change_before_submitting_the_original_text() {
+    let (mut app, _) = chat("keep draft", 80, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.select(0, 4);
+    app.key(key(KeyCode::Char('x'), KeyModifiers::SUPER), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "keep"));
+    app.update(Update::Copied(Ok(Delivery::Terminal)));
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    app.key(enter, &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &tx);
+    app.key(enter, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Submit {text, ..}) if text == "keep draft"));
+}
+
+#[test]
+fn cut_during_first_attach_cannot_submit_or_delete_the_original_selection() {
+    let (mut app, _) = chat("keep draft", 80, 0);
+    let session = app.session.take().unwrap();
+    let branch = app.branch.take().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.select(5, 10);
+    app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "draft"));
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch,
+        nodes: Vec::new(),
+        run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    app.key(enter, &tx);
+    assert!(rx.try_recv().is_err());
+    app.update(Update::Copied(Ok(Delivery::Clipboard)));
+    app.key(enter, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.selected_text(), Some("draft"));
+    assert_eq!(app.editor.text(), "keep draft");
 }
