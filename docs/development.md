@@ -10223,7 +10223,8 @@ transcript clears the editor's. Shift+click in the editor does nothing, as in
 Codex.
 
 To cut, select draft text with Shift and Left, Right, Home or End, or drag
-over the text in fullscreen. Press Ctrl-X or Cmd-X. Quip removes the text
+over the text in fullscreen. With the default bindings, a wide enough
+footer also shows Ctrl-X during a draft drag. Press Ctrl-X or Cmd-X. Quip removes the text
 only after the desktop clipboard accepts it. Undo restores it. If a copy
 fails, only OSC 52 is available, or the selection changes before confirmation,
 Quip leaves the draft as it is. If you submit while Cut is pending,

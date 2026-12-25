@@ -11,7 +11,7 @@ use std::{
 // The installed terminal checks its exact input and display handles and
 // each interactive confirmation. Independently require the operating system
 // to put this process in its controlling terminal's foreground group.
-#[cfg(all(target_os = "linux", not(test)))]
+#[cfg(target_os = "linux")]
 fn foreground(pid: u32) -> Option<()> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     linux_foreground(&stat).then_some(())
@@ -37,7 +37,7 @@ fn linux_foreground(stat: &[u8]) -> bool {
     group.is_some_and(|g| g > 0) && tty.is_some_and(|t| t != 0) && group == foreground
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 fn foreground(pid: u32) -> Option<()> {
     let raw = i32::try_from(pid).ok()?;
     let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(raw, 0).ok()?;
@@ -49,7 +49,7 @@ fn foreground(pid: u32) -> Option<()> {
         .then_some(())
 }
 
-#[cfg(not(any(test, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn foreground(_: u32) -> Option<()> {
     None
 }
@@ -217,6 +217,12 @@ impl<'a> Check<'a> {
         let peer = self.peer.current(socket)?;
         #[cfg(not(test))]
         foreground(peer.pid)?;
+        // The installed fixture supplies a service manager and real
+        // controlling terminals. Other fixtures use process-only peers.
+        #[cfg(test)]
+        if self.manager.is_some() {
+            foreground(peer.pid)?;
+        }
         Some(peer)
     }
 

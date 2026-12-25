@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- The draft selection hint shows Ctrl+X to cut when space allows. A failed
+  cut tells you that the draft was kept.
 - Open an idle saved chat with `quip private CHAT` on its own host to
   enter secrets in a masked field and authorize commands to use them on
   standard input. See [private input](docs/development.md#private-input-for-local-commands)
@@ -1293,6 +1295,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Mac capacity estimates for an explicit child split respect the context
+  and slot limits of copies that can serve child agents, even when each
+  copy can handle only one request at a time.
 - Paused agents release their slots when their turns settle. Old pauses
   no longer prevent starting a new agent or a memory review.
 - Separators distinguish the F9 offer, prompt and choices from the chat.

@@ -123,17 +123,12 @@ impl Keymap {
             self.shortcut_tables("Clear draft or pause goal. Press twice to pause and exit.");
         out.push_str("\n| `/close` | Exit and leave saved work running |");
         out.push_str("\n| `Shift+Left/Right` / `Shift+Home/End` | Select draft text |");
-        if self
-            .keys(AppMessageCopy)
-            .iter()
-            .any(|k| k.raw() == "ctrl+x")
-        {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let cut = |modifiers| self.cuts_draft(&KeyEvent::new(KeyCode::Char('x'), modifiers));
+        if cut(KeyModifiers::CONTROL) {
             out.push_str("\n| `Ctrl+X` | Cut selected draft text |");
         }
-        if !Action::ALL
-            .iter()
-            .any(|&a| self.keys(a).iter().any(|k| k.raw() == "super+x"))
-        {
+        if cut(KeyModifiers::SUPER) {
             out.push_str("\n| `Cmd+X` | Cut selected draft text when the terminal forwards it |");
         }
         write!(

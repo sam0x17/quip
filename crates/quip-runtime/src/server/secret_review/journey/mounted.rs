@@ -45,7 +45,7 @@ async fn client() {
         LifecycleStatus,
         SessionId,
         BranchId,
-        RunId,
+        Option<RunId>,
         Option<(CommandId, CommandId)>,
     ) = serde_json::from_str(&line).unwrap();
     assert_eq!(status.identity.executable, std::env::current_exe().unwrap());
@@ -184,52 +184,60 @@ async fn daemon() {
         matches!(observer.request(ClientAction::Execute(Box::new(CommandRequest::new(create)))).await.unwrap(),
         ServerResult::Command(receipt) if matches!(receipt.result,CommandResult::Session(_)))
     );
+    enum Visit {
+        Initial,
+        LoseForeground,
+        Replacement,
+    }
     let mut previous = None;
     let mut terminal = Some(peer);
-    for replacement in [false, true] {
+    for visit in [Visit::Initial, Visit::LoseForeground, Visit::Replacement] {
         let mut peer = terminal.take().unwrap_or_else(|| launch_terminal(&home));
         let pid = peer.id().unwrap();
-        let stale = if replacement {
+        let stale = if matches!(visit, Visit::Initial) {
+            None
+        } else {
             assert_ne!(pid, audit.pid.swap(pid, Ordering::AcqRel));
+            // Both new foreground clients must reject the first pair.
             Some((
                 *audit.registration.get().unwrap(),
                 *audit.attachment.get().unwrap(),
             ))
-        } else {
-            None
         };
-        let run = RunId::new();
+        let run = (!matches!(visit, Visit::LoseForeground)).then(RunId::new);
         let mut pipe = peer.stdin.take().unwrap();
         let mut line = serde_json::to_vec(&(&status, root, branch, run, stale)).unwrap();
         line.push(b'\n');
         pipe.write_all(&line).await.unwrap();
-        previous = Some(
-            Box::pin(family::installed_run(
-                &listener,
-                &mut observer,
-                root,
-                run,
-                previous,
-            ))
-            .await,
-        );
-        assert!(
-            matches!(observer.request(ClientAction::GetRun { run_id:run }).await.unwrap(),
-        ServerResult::Run(done) if done.state==RunState::Completed)
-        );
-        assert!(observer.unknown_tools(root).await.unwrap().is_empty());
-        if replacement {
-            pipe.write_all(b".").await.unwrap();
-        } else {
-            // Simulate terminal loss without a client cleanup request. The
-            // daemon, home, saved chat and service generation all survive.
-            peer.start_kill().unwrap();
+        if let Some(run) = run {
+            previous = Some(
+                Box::pin(family::installed_run(
+                    &listener,
+                    &mut observer,
+                    root,
+                    run,
+                    previous,
+                ))
+                .await,
+            );
+            assert!(matches!(
+                observer.request(ClientAction::GetRun { run_id: run }).await.unwrap(),
+                ServerResult::Run(done) if done.state == RunState::Completed
+            ));
+            assert!(observer.unknown_tools(root).await.unwrap().is_empty());
+            if matches!(visit, Visit::Replacement) {
+                pipe.write_all(b".").await.unwrap();
+            } else {
+                // Simulate terminal loss without a client cleanup request. The
+                // daemon, home, saved chat and service generation all survive.
+                peer.start_kill().unwrap();
+            }
         }
         drop(pipe);
         let output = peer.wait_with_output().await.unwrap();
         public_only(&output.stdout);
         public_only(&output.stderr);
-        if !replacement {
+        if matches!(visit, Visit::Initial) {
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(output.status.signal(), Some(9));
             journal(&paths);
@@ -243,6 +251,15 @@ async fn daemon() {
                     .split(|&c| c == b'\n')
                     .any(|line| line == passed.as_bytes())
         );
+        if matches!(visit, Visit::LoseForeground) {
+            assert!(matches!(
+                observer
+                    .request(ClientAction::GetActiveRun { session_id: root })
+                    .await
+                    .unwrap(),
+                ServerResult::ActiveRun(None)
+            ));
+        }
     }
     assert!(audit.responses.load(Ordering::Relaxed) > 0);
     journal(&paths);

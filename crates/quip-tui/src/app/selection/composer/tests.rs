@@ -112,6 +112,48 @@ fn a_draft_drag_shows_a_short_copy_hint_until_release_or_focus_loss() {
 }
 
 #[test]
+fn cut_hint_on_draft_drags_respects_bindings_and_available_space() {
+    use crate::keymap::{Action::*, Keymap};
+    use unicode_width::UnicodeWidthStr;
+    for automatic in [true, false] {
+        let (mut app, mut terminal) = chat("alpha beta gamma", 80, 0);
+        app.preferences.ui.copy_on_select = automatic;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (col, row) = cell(&terminal, "beta");
+        app.event(mouse(DOWN, col, row), &tx);
+        app.event(mouse(DRAG, col + 4, row), &tx);
+        redraw(&mut app, &mut terminal);
+        let copy = if automatic {
+            "Release to copy to clipboard"
+        } else {
+            "Ctrl+C to copy selection"
+        };
+        let both = format!("{copy} · Ctrl+X to cut");
+        assert_eq!(screen(&terminal)[18].trim_end(), both);
+        assert_eq!(
+            app.selection_hint(both.width()).as_deref(),
+            Some(both.as_str())
+        );
+        assert_eq!(app.selection_hint(both.width() - 1).as_deref(), Some(copy));
+        assert_eq!(cell(&terminal, "beta"), (col, row));
+        for binding in [(AppMessageCopy, ""), (AppToolsExpand, "ctrl+x")] {
+            app.set_keymap(Keymap::test_bindings(&[binding]));
+            assert_eq!(app.selection_hint(80).as_deref(), Some(copy));
+            assert!(!app.keymap.hotkeys(true).contains("`Ctrl+X` | Cut"));
+        }
+        if !automatic {
+            app.set_keymap(Keymap::test_bindings(&[(TuiInputCopy, "ctrl+x")]));
+            assert_eq!(app.selection_hint(80).as_deref(), Some("Ctrl+X to cut"));
+            app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "beta"));
+            app.update(Update::Copied(Ok(Delivery::Clipboard)));
+            assert_eq!(app.editor.text(), "alpha  gamma");
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn ctrl_x_cuts_a_selected_word_when_copy_on_select_is_off() {
     let (mut app, terminal) = chat("one two/three four", 60, 0);
     app.preferences.ui.copy_on_select = false;
@@ -223,6 +265,10 @@ fn cut_keeps_the_selection_if_the_clipboard_cannot_confirm_delivery() {
                 assert!(!app.status.is_empty());
             }
         }
+        assert_eq!(
+            app.flashes.last().unwrap().text(),
+            "Cut failed · draft kept"
+        );
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(rx.try_recv().is_err());
         assert_eq!(app.editor.selected_text(), Some("draft"));
@@ -230,6 +276,13 @@ fn cut_keeps_the_selection_if_the_clipboard_cannot_confirm_delivery() {
         app.key(cut, &tx);
         assert!(!app.copying.in_progress());
         assert_eq!(app.editor.selected_text(), Some("draft"));
+        assert_eq!(
+            app.flashes.last().unwrap().text(),
+            "Cut failed · draft kept"
+        );
+        if !fullscreen {
+            assert_eq!(app.status, "Cut failed · draft kept");
+        }
     }
 }
 

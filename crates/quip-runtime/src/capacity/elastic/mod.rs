@@ -570,11 +570,9 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
     };
     let each = plan::largest_context(FULL_CONTEXT_TOKENS, fits).unwrap_or(0);
     let child = match plan.sub_agents {
-        Some(count) if plan.stages_rows() => {
-            mac_child_window(plan, &models, usable, usize::from(count))?
-        }
-        _ if each == 0 => 0,
-        _ => 1u64 << each.ilog2(),
+        Some(count) => mac_child_window(plan, &models, usable, usize::from(count))?,
+        None if each == 0 => 0,
+        None => 1u64 << each.ilog2(),
     };
     Ok(Evaluation {
         pool_tokens: tokens,
@@ -618,9 +616,10 @@ pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation
             result.window_each
         ));
     }
-    // Variable Mac rows are priced in bytes, before the ledger is built.
+    // Mac splits already price eligible agent slots, including copies
+    // with just one slot. A main-only copy cannot set the child window.
     if let Some(divisor) = plan.sub_agents
-        && !(matches!(memory, MemoryBudget::Mac(_)) && plan.stages_rows())
+        && !matches!(memory, MemoryBudget::Mac(_))
     {
         let requested =
             (result.largest_single / u64::from(divisor) / 1024 * 1024).max(MINIMUM_CONTEXT);

@@ -386,3 +386,39 @@ fn a_split_prices_the_most_expensive_agent_rows_in_either_alias_order() {
         mac.copies.reverse();
     }
 }
+
+#[test]
+fn single_row_mac_copies_use_the_child_role_in_either_order() {
+    let mut spec = plan(1, Memory::Resident);
+    spec.copies.push(spec.copies[0].clone());
+    let MemoryBudget::Mac(mut memory) = mac_memory(1, Memory::Resident, 729_088) else {
+        unreachable!()
+    };
+    memory.budget += memory.copies[0].1.weights;
+    memory.copies.push(memory.copies[0].clone());
+    let memory = MemoryBudget::Mac(memory);
+
+    for (main, agents) in [(0, 1), (1, 0)] {
+        spec.copies[main].role = Role::Main;
+        spec.copies[agents].role = Role::Agents;
+        for (parent, child) in [(ROOT_WINDOW, AGENT_WINDOW), (AGENT_WINDOW, ROOT_WINDOW)] {
+            spec.copies[main].pool_tokens = Some(parent);
+            spec.copies[agents].pool_tokens = Some(child);
+            spec.sub_agents = Some(1);
+            let limits = evaluate(&spec, &memory).unwrap();
+            assert_eq!(limits.largest_single, parent);
+            assert_eq!(limits.child_window, child);
+            assert_eq!(limits.agent_sequences, 1);
+            spec.sub_agents = Some(2);
+            assert!(evaluate(&spec, &memory).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_single_mac_copy_cannot_offer_more_child_rows_than_it_stages() {
+    let mut spec = plan(1, Memory::Resident);
+    let memory = mac_memory(1, Memory::Resident, 729_088);
+    spec.sub_agents = Some(2);
+    assert!(evaluate(&spec, &memory).is_err());
+}

@@ -52,6 +52,33 @@ fn update_notes_are_passive_until_dismissed_and_never_touch_the_draft() {
 }
 
 #[test]
+fn a_skipped_update_is_shown_after_newer_notes_unless_already_dismissed() {
+    let last = EDITIONS.len() - 1;
+    let latest = EDITIONS[last][0];
+    let older = EDITIONS[last - 1][0];
+    let (tx, mut rx) = mpsc::channel(4);
+    for seen in [last - 1, last] {
+        let profile = Arc::new(Profile(AtomicU64::new(seen as u64)));
+        let (mut app, mut term) = fullscreen_chat(1, 120, 40);
+        app.update_notes = Notes::load(profile.clone());
+        redraw(&mut app, &mut term);
+        let shown = screen(&term).join("\n");
+        let first = shown.find(latest).unwrap();
+        if seen < last {
+            assert!(first < shown.find(older).unwrap());
+        } else {
+            assert!(!shown.contains(older));
+        }
+        app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+        assert_eq!(profile.dismissed_through(), Ok(EDITIONS.len() as u64));
+        assert!(Notes::load(profile).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+    let all = changelog();
+    assert!(all.find(latest).unwrap() < all.find(older).unwrap());
+}
+
+#[test]
 fn update_notes_wait_for_room_and_do_not_take_interrupts() {
     let (mut app, mut term) = fullscreen_chat(0, 64, 24);
     let (tx, mut rx) = mpsc::channel(4);

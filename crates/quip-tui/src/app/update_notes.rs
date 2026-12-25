@@ -9,12 +9,18 @@ use unicode_width::UnicodeWidthStr;
 
 // Append one short entry per shipped batch, oldest first. Its one-based
 // position is stable across Git builds, skipped updates and rollbacks.
-const EDITIONS: &[&[&str]] = &[&[
-    "Back-to-back messages from you now have one blank line between them.",
-    "Select draft text with Shift+Left or Shift+Right. Cut with Ctrl+X or Cmd+X.",
-    "Use quip private CHAT on the local host for masked secret entry.",
-    "Use /changelog to read these notes again.",
-]];
+const EDITIONS: &[&[&str]] = &[
+    &[
+        "Back-to-back messages from you now have one blank line between them.",
+        "Select draft text with Shift+Left or Shift+Right. Cut with Ctrl+X or Cmd+X.",
+        "Use quip private CHAT on the local host for masked secret entry.",
+        "Use /changelog to read these notes again.",
+    ],
+    &[
+        "Drag over draft text to see the Cut shortcut when there’s room.",
+        "If the clipboard refuses a cut, Quip confirms that it kept your draft.",
+    ],
+];
 
 pub(super) fn changelog() -> String {
     let mut text = String::from("What’s new in Quip");

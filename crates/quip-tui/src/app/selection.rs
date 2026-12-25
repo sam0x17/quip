@@ -1346,6 +1346,25 @@ impl App {
             }
             format!("{key} to copy selection")
         };
+        // Use the same order as selection_key if the user's Copy
+        // binding conflicts with the contextual Cut shortcut.
+        if self.composer_pointer.pressed && self.draft_can_cut() {
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            if self.keymap.cuts_draft(&key) {
+                const CUT: &str = "Ctrl+X to cut";
+                if !self.preferences.ui.copy_on_select
+                    && self
+                        .keymap
+                        .matches(crate::keymap::Action::TuiInputCopy, &key)
+                {
+                    return Some(truncate(CUT, width, "…"));
+                }
+                if hint.width() + " · ".width() + CUT.width() <= width {
+                    return Some(format!("{hint} · {CUT}"));
+                }
+            }
+        }
         Some(truncate(&hint, width, "…"))
     }
 
@@ -1386,6 +1405,16 @@ impl App {
         }
     }
 
+    fn clipboard_failure(&mut self, source: Option<CopySource>, error: String) {
+        self.copying.last_error = Some(error);
+        let message = if matches!(source, Some(CopySource::Cut(_))) {
+            "Cut failed · draft kept"
+        } else {
+            COPY_FAILED
+        };
+        self.clipboard_feedback(message, ERROR_FLASH_DURATION);
+    }
+
     /// One clipboard write runs at a time. A newer release or cut replaces
     /// any waiting one so a triple click's line follows its word. A cut can
     /// also reuse the matching mouse release. Return whether it was accepted.
@@ -1422,8 +1451,7 @@ impl App {
         }
         let chars = text.chars().count();
         if actions.try_send(Action::CopyText(text)).is_err() {
-            self.copying.last_error = Some("the worker's queue is full".into());
-            self.clipboard_feedback(COPY_FAILED, ERROR_FLASH_DURATION);
+            self.clipboard_failure(source, "the worker's queue is full".into());
             return false;
         }
         self.copying.pending = Some(PendingCopy { chars, source });
@@ -1490,10 +1518,7 @@ impl App {
                     ERROR_FLASH_DURATION,
                 );
             }
-            Err(error) => {
-                self.copying.last_error = Some(error);
-                self.clipboard_feedback(COPY_FAILED, ERROR_FLASH_DURATION);
-            }
+            Err(error) => self.clipboard_failure(source, error),
         }
     }
 
@@ -1611,15 +1636,7 @@ impl App {
         let modifiers = key.modifiers;
         // Respect a reassigned Ctrl+X and any configured Cmd+X.
         if !transcript
-            && key.code == KeyCode::Char('x')
-            && ((modifiers == KeyModifiers::CONTROL
-                && self.keymap.first_match(crate::keymap::order::CHAT, &key)
-                    == Some(crate::keymap::Action::AppMessageCopy))
-                || (modifiers == KeyModifiers::SUPER
-                    && self
-                        .keymap
-                        .first_match(crate::keymap::Action::ALL, &key)
-                        .is_none()))
+            && self.keymap.cuts_draft(&key)
             && let Some(target) = self.draft_selection()
         {
             if key.kind == crossterm::event::KeyEventKind::Press

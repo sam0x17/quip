@@ -10,9 +10,9 @@ use quip_types::{
 use rustix::{
     fs::{Mode, OFlags, open},
     io::{FdFlags, fcntl_setfd, write},
-    process::{getpgrp, getpid, setsid},
+    process::{Pid, getpgrp, getpid, setsid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-    termios::{LocalModes, OptionalActions, tcgetattr, tcgetpgrp, tcsetattr},
+    termios::{LocalModes, OptionalActions, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp},
 };
 use std::{
     fs::File,
@@ -20,6 +20,7 @@ use std::{
     mem::ManuallyDrop,
     num::NonZeroU64,
     os::fd::{AsFd, OwnedFd},
+    process::Stdio,
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, net::unix::pipe::Receiver, time::timeout};
@@ -132,11 +133,43 @@ async fn exchange(client: &mut Client, request: Exchange) -> Reply {
     *reply
 }
 
+// A second job takes the terminal without closing it or changing the
+// reviewed client's PID, executable, sockets or process group.
+async fn lose_foreground(tty: &File, primary: &mut Client, private: &mut Client) {
+    assert!(foreground(tty));
+    let mut job = tokio::process::Command::new("/bin/cat")
+        .env_clear()
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = Pid::from_raw(job.id().unwrap().try_into().unwrap()).unwrap();
+    assert_ne!(group, getpgrp());
+    tcsetpgrp(tty, group).unwrap();
+    assert_eq!(tcgetpgrp(tty), Ok(group));
+    // Repeat the successful inspection on each bound socket. The daemon
+    // must close both even though this scripted client still sends frames.
+    for client in [private, primary] {
+        let refused = client
+            .request(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+            .await;
+        assert!(matches!(refused, Err(crate::RuntimeError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(client.local_review_peer().is_none());
+    }
+    assert_eq!(tcgetpgrp(tty), Ok(group));
+    drop(job.stdin.take());
+    assert!(job.wait().await.unwrap().success());
+}
+
 pub(super) async fn exercise(
     status: LifecycleStatus,
     root: SessionId,
     branch: BranchId,
-    run: RunId,
+    run: Option<RunId>,
     stale: Option<(CommandId, CommandId)>,
 ) {
     let mut done =
@@ -212,6 +245,10 @@ pub(super) async fn exercise(
         assert_ne!(old_registration, registration);
         assert_ne!(old_attachment, attachment);
     }
+    let Some(run) = run else {
+        lose_foreground(&tty, &mut primary, &mut private).await;
+        return;
+    };
     let value = type_value(&master, &mut tty, stale.is_some());
     let reference = Reference::new(CommandId::new(), NonZeroU64::MIN);
     let prefix = "Check this value ";

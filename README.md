@@ -113,6 +113,8 @@ On x86_64 Linux or an Apple Silicon Mac, the daemon can use an existing Qwen-com
 
 ### Updates
 
+After an update, look for **What’s new in Quip** in an idle chat. Press **F8** to dismiss the box or click **Dismiss** in fullscreen. Quip remembers your choice in the local profile, even over `quip connect`. Use `/changelog` to read the notes again.
+
 A crates.io install checks for new releases when you open a terminal chat, in the background and at most once a day. It requests `https://index.crates.io/qu/ip/quip-cli` and sends only `User-Agent: quip/<version>` and the cache tag crates.io returned last time. When a newer release exists, the next chat asks whether to update now, ask again next time, or skip that version. **Update now** runs `cargo install --locked quip-cli@<version>`, restarts the daemon once no turn is active, and opens the chat on the new version. Turn the check off with **Automatic Quip updates** in `/settings` or `QUIP_NO_UPDATE_CHECK=1`; it is also off when `CI` is set. [Update check design](https://github.com/sam0x17/quip/blob/main/docs/update-check.md)
 
 ### Follow main
@@ -165,7 +167,7 @@ While you drag to select text in fullscreen, the footer tells you when releasing
 
 A plain `quip` launch starts with a blank draft. Quip saves the chat when you send a message, start a goal or take an action that needs a saved chat, such as naming it. Terminals attached to the same saved chat share its timeline. Your unsent draft stays in your terminal.
 
-Use `/anon` to keep a conversation in memory. In an existing conversation you can start empty or copy the current context. The original stays saved. An empty chat goes straight into anonymous mode. Closing or disconnecting discards the private conversation. Changes to files and other tool effects persist. External tools and model providers may retain data.
+Use `/anon` to keep a conversation in memory. In an existing conversation you can start empty or copy the current context. The original stays saved. An empty chat goes straight into anonymous mode. Closing or disconnecting discards the anonymous conversation. Changes to files and other tool effects persist. External tools and model providers may retain data.
 
 Attach files in print mode with `quip --print "@notes for review.md" @screenshot.png "Compare these"`. In the terminal, drop files into the editor or press Ctrl-V to paste. Quip captures the contents when you paste, including when you queue the message for later. In a remote chat, transfer starts before you press Enter.
 
@@ -205,7 +207,23 @@ The **Working** line shows elapsed time and the number of background terminals. 
 
 Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 
-Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. To pause the work and close, press Ctrl-C twice within half a second.
+Select draft text with **Shift** and **Left**, **Right**, **Home** or **End**, or drag in fullscreen. The footer shows the Cut shortcut during a drag when there’s room. Cut with **Ctrl+X** or, if your terminal forwards it, **Cmd+X**. Undo with **Ctrl+Minus** (**Alt+Z** on WSL).
+
+Quip removes the selection only after the desktop clipboard accepts it. A terminal clipboard alone (OSC 52) can’t confirm a cut. If you press **Enter** while waiting, press it again after the cut succeeds. If the text stays selected, retry the cut or move the cursor to keep the text before sending.
+
+With nothing selected, **Ctrl+X** or `/copy` copies the last assistant reply. With automatic copying off, **Ctrl+X** also copies a transcript selection. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. To pause the work and close, press Ctrl-C twice within half a second.
+
+### Give a local command a secret
+
+Run `quip private CHAT` with the exact name or full ID of a saved top-level chat, for example `quip private "My project"`. The chat must be idle with full permissions, an empty queue and no active goal. Use the installed Quip client and daemon on the same machine, in a local fullscreen terminal with focus reporting and enhanced keyboard support (CSI-u). Private entry is unavailable over SSH or `quip connect`.
+
+1. Wait for **F10 enable secret review**, press **F10** and wait for the review shortcut to appear.
+2. Type `/secret` and press **Enter**. Wait for the red, masked **Secret** field before typing or pasting a single line. Press **Enter** to put a label like `{{SECRET_ID=...}}` in the draft.
+3. Explain which program should read the value on standard input. Press **Enter** to review the chat and labels, then **a** to approve the whole turn or **Esc** to cancel.
+
+You can also enter a value inline as `` secret`sample` ``. Use three backticks on each side for multiple lines. Line breaks inside them count. Always check for the mask before typing a value. Keep secrets out of ordinary chat text and command arguments.
+
+The chat stays saved. The model and history receive labels. Quip holds the values in memory for this connection, and each later turn needs fresh approval. **An approved program can save or send a value.** Unsubmitted values expire after two minutes. Press **F7** in the editor or disconnect to forget all values. See [private input](https://github.com/sam0x17/quip/blob/main/docs/development.md#private-input-for-local-commands) for limits, generated secrets and sharing with a child agent.
 
 ### Give a chat a key through Gent
 
@@ -317,7 +335,7 @@ In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system pro
 
 Ask Quip to remember a project decision, why it was made, or where to verify it. For example, “Remember which service handles historical reads and when to use the local node.” Ask it to correct or forget a note when circumstances change.
 
-Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon's state directory. Branches in a chat share the notes. A new chat in the same directory starts independently. A parent can give a child a one-time copy with `inherit_memory: true` on `agent_spawn` or `--inherit-memory` on the CLI. Later edits stay separate. Private chats have no saved memory.
+Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon's state directory. Branches in a chat share the notes. A new chat in the same directory starts independently. A parent can give a child a one-time copy with `inherit_memory: true` on `agent_spawn` or `--inherit-memory` on the CLI. Later edits stay separate. Anonymous chats (`/anon`) have no saved memory.
 
 Each chat can save up to 1 MiB of UTF-8 Markdown. When permissions and context space allow, Quip supplies the model with the temporary path and up to the first 4 KiB of notes. Keep a short index and the most useful facts at the top. The agent can search and edit the rest on demand with ordinary file tools. An oversized edit leaves the last saved copy intact. Shorten the temporary file during the same turn to save the change.
 

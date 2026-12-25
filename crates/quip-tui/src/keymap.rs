@@ -125,6 +125,16 @@ impl Keymap {
         self.first_enabled(order, event, |_| true)
     }
 
+    /// Keep the contextual Cut shortcut, the drag hint and /hotkeys in sync.
+    pub(crate) fn cuts_draft(&self, key: &KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        key.code == KeyCode::Char('x')
+            && ((key.modifiers == KeyModifiers::CONTROL
+                && self.first_match(order::CHAT, key) == Some(Action::AppMessageCopy))
+                || (key.modifiers == KeyModifiers::SUPER
+                    && self.first_match(Action::ALL, key).is_none()))
+    }
+
     /// A key can fall through an inactive action, e.g. exit with a nonempty draft.
     pub(crate) fn first_enabled(
         &self,
