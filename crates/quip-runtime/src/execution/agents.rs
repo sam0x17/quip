@@ -948,6 +948,13 @@ impl CoordinatedTools for ModelCoordination {
             }
             let child_window = managed_model
                 .filter(|_| remaining > 0)
+                .filter(|_| {
+                    !self
+                        .coordination
+                        .engine_routes
+                        .as_ref()
+                        .is_some_and(|routes| routes.child_dispatch_held())
+                })
                 .and_then(|id| self.inference.default_child_window(id));
             Some(AgentRoom {
                 remaining,
@@ -1060,7 +1067,7 @@ impl CoordinatedTools for ModelCoordination {
                     }
                     let capacity = self
                         .inference
-                        .child_capacity(session)
+                        .child_capacity(session, || coordination.policy(coordination.settings()))
                         .await
                         .map_err(ToolError::Refused)?;
                     output(&serde_json::json!({ "capacity": capacity }))?

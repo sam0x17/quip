@@ -37,8 +37,9 @@ impl State {
         Some(match self {
             Self::Daemon(transition) => format!("quip: {}…", transition.label()),
             Self::Reconnected => "quip: Reconnected to the daemon.".into(),
-            Self::Wait(TurnWait::Queued { ahead: 0 }) => "quip: Queued…".into(),
-            Self::Wait(TurnWait::Queued { ahead }) => format!("quip: Queued ({ahead} ahead)…"),
+            Self::Wait(TurnWait::Queued { ahead, waiting_for }) => {
+                format!("quip: {}…", queue_wait_label(*ahead, *waiting_for))
+            }
             Self::Wait(TurnWait::Engine) => "quip: Waiting for the engine…".into(),
             Self::Wait(TurnWait::Model) => "quip: Loading the model…".into(),
             Self::Wait(TurnWait::CodexCalibration) => "quip: Checking Codex compatibility…".into(),
@@ -210,13 +211,37 @@ mod tests {
             "daemon_reconnected"
         );
         assert_eq!(
-            State::Wait(TurnWait::Queued { ahead: 2 }).line().unwrap(),
+            State::Wait(TurnWait::queued(2)).line().unwrap(),
             "quip: Queued (2 ahead)…"
         );
         assert_eq!(
-            State::Wait(TurnWait::Queued { ahead: 0 }).line().unwrap(),
+            State::Wait(TurnWait::queued(0)).line().unwrap(),
             "quip: Queued…"
         );
+        for (ahead, reason, line) in [
+            (
+                2,
+                PoolWait::SharedContext,
+                "quip: Queued (2 ahead) · waiting for shared context…",
+            ),
+            (
+                0,
+                PoolWait::BatchMemory,
+                "quip: Queued · waiting for enough memory to run together…",
+            ),
+            (
+                1,
+                PoolWait::Unknown,
+                "quip: Queued (1 ahead) · waiting for pool capacity…",
+            ),
+        ] {
+            let state = State::Wait(TurnWait::Queued {
+                ahead,
+                waiting_for: Some(reason),
+            });
+            assert_eq!(state.line().unwrap(), line);
+            assert_eq!(state.record(), None);
+        }
         assert_eq!(
             State::Wait(TurnWait::Model).line().unwrap(),
             "quip: Loading the model…"

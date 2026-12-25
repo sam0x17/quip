@@ -1,4 +1,4 @@
-use crate::{RunLease, TokenUsage};
+use crate::{PoolWait, RunLease, TokenUsage};
 use serde::{Deserialize, Serialize};
 
 /// Ephemeral progress only. Durable run state and journal history are authoritative.
@@ -80,10 +80,14 @@ pub enum TurnWait {
     /// The managed engine is starting, restarting or measuring, and the
     /// request waits for it to take requests again.
     Engine,
-    /// Every inference slot is in use. `ahead` counts the requests that
-    /// started waiting for a slot earlier and still wait; the request runs
-    /// when a slot frees after them.
-    Queued { ahead: u32 },
+    /// `ahead` counts requests still waiting with an earlier queue rank.
+    /// A pool may admit a later request first when only that one fits.
+    Queued {
+        ahead: u32,
+        /// A constraint on this request, when the pool can identify one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting_for: Option<PoolWait>,
+    },
     /// The engine loads the model, or waits for the GPU memory a load
     /// needs, before the request is sent. `EngineStatus::gpu_wait` says
     /// which while it waits for the GPU.
@@ -94,6 +98,28 @@ pub enum TurnWait {
     /// A wait from a newer daemon. Never written.
     #[serde(other, skip_serializing)]
     Unknown,
+}
+
+impl TurnWait {
+    /// Queue position when the route has no pool constraint to report.
+    pub const fn queued(ahead: u32) -> Self {
+        Self::Queued {
+            ahead,
+            waiting_for: None,
+        }
+    }
+}
+
+/// The attached turn's queue position and any known reason for waiting.
+pub fn queue_wait_label(ahead: u32, waiting_for: Option<PoolWait>) -> String {
+    let position = match ahead {
+        0 => "Queued".to_owned(),
+        _ => format!("Queued ({ahead} ahead)"),
+    };
+    match waiting_for {
+        Some(reason) => format!("{position} · waiting for {}", reason.description()),
+        None => position,
+    }
 }
 
 /// How long a turn waits before its preview names the wait: shorter waits

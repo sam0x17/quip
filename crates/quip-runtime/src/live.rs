@@ -394,7 +394,7 @@ mod tests {
         let observer = previews.begin(lease);
         let queued = |revision, ahead| TurnPreview {
             phase: TurnPhase::WaitingForModel,
-            wait: Some(TurnWait::Queued { ahead }),
+            wait: Some(TurnWait::queued(ahead)),
             ..preview(lease, revision)
         };
         let phase = || previews.agent_phase(lease.run_id);
@@ -435,7 +435,7 @@ mod tests {
         let observer = previews.begin_with(lease, Some(receipt));
         observer.observe(&TurnPreview {
             phase: TurnPhase::WaitingForModel,
-            wait: Some(TurnWait::Queued { ahead: 1 }),
+            wait: Some(TurnWait::queued(1)),
             notices: vec!["private notice".into()],
             ..preview(lease, 1)
         });

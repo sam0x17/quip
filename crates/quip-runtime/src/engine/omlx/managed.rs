@@ -1470,6 +1470,16 @@ impl ManagedInference {
     }
 
     pub(crate) fn child_load(&self, model: &str) -> Option<ChildLoad> {
+        Some(self.child_load_priced(model, None)?.0)
+    }
+
+    pub(in crate::engine) fn child_load_priced(
+        &self,
+        model: &str,
+        child: Option<(SessionId, u64)>,
+    ) -> Option<(ChildLoad, Option<u16>)> {
+        use crate::engine::pool::{Request, SlotSnapshot};
+
         let count = self
             .slots
             .iter()
@@ -1478,24 +1488,68 @@ impl ManagedInference {
         if count == 0 {
             return None;
         }
-        // Request a snapshot, so observation cannot grant work or expire a row.
-        let mut snapshot = Default::default();
-        let (running, waiting) = self.count_activity(false, Some(&mut snapshot), Some(model));
         let fixed_row_window = self.checked_rows(model).map(|rows| rows.window);
+        // Checked fixed layouts have one copy. A smaller Mac grant still
+        // occupies the full row. A query never enters the scheduling queue.
+        let mut snapshot = SlotSnapshot {
+            child: child.and_then(|(session, tokens)| {
+                let tokens = match fixed_row_window {
+                    Some(window) if tokens <= window => window,
+                    Some(_) => return None,
+                    None => tokens,
+                };
+                Some(Request {
+                    root: session,
+                    session,
+                    tokens,
+                    copy: 0,
+                    exclusive: false,
+                })
+            }),
+            ..Default::default()
+        };
+        let (running, waiting) = self.count_activity(false, Some(&mut snapshot), Some(model));
         // A closed ledger or a worker that exited before route revocation
         // no longer publishes a pool. Its checked layout is historical.
         if fixed_row_window.is_some() && snapshot.pool.is_none() {
             return None;
         }
-        let chats_at_once = self.checked_sequences(model).unwrap_or(count as u32);
-        Some(ChildLoad {
-            fixed_row_window,
-            current_copy_window_tokens: None,
-            pool_tokens: self.fixed_pool(model).and_then(FixedPool::shared_tokens),
-            chats_at_once,
-            running,
-            waiting,
-        })
+        // Charge, pressure limit and shared budget must refer to the
+        // same binding, even if the router unloads between observations.
+        let chats_at_once = match snapshot.pool {
+            Some(_) if fixed_row_window.is_some() && snapshot.orphaned => 1,
+            Some(pool) => pool.limit as u32,
+            None if self.fixed_pool(model).is_some() => 1,
+            None => self.checked_sequences(model).unwrap_or(count as u32),
+        };
+        let parallel = if child.is_none()
+            || waiting > 0
+            || self
+                .slots
+                .iter()
+                .any(|slot| slot.model_id != model && slot.assigned.load(Ordering::Acquire) != 0)
+        {
+            None
+        } else if snapshot.pool.is_some() {
+            snapshot.parallel_now.map(|n| n.min(chats_at_once as u16))
+        } else if self.fixed_pool(model).is_none() && self.checked_pool(model).is_none() {
+            // Independent workers have one permit each. A missing ledger
+            // on a pooled route never becomes an independent free slot.
+            u16::try_from(u64::from(chats_at_once).saturating_sub(running)).ok()
+        } else {
+            None
+        };
+        Some((
+            ChildLoad {
+                fixed_row_window,
+                current_copy_window_tokens: None,
+                pool_tokens: snapshot.pool.and_then(|pool| pool.shared_tokens),
+                chats_at_once,
+                running,
+                waiting,
+            },
+            parallel,
+        ))
     }
 
     pub(in crate::engine) fn snapshot(

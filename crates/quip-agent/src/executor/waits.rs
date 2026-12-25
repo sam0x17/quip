@@ -94,7 +94,7 @@ impl<'a> SummaryWait<'a> {
                 Err(ModelError::new(ErrorKind::Cancelled, "summary cancelled before dispatch")),
             _ = super::wait_for_resize(self.context_changes) =>
                 Err(ModelError::new(ErrorKind::Cancelled, "context changed before summary dispatch")),
-            result = observe(self.progress, TurnWait::Queued { ahead: 0 }, wait, true) => result,
+            result = observe(self.progress, TurnWait::queued(0), wait, true) => result,
         }
     }
 }
@@ -203,7 +203,7 @@ pub(super) async fn queued<'a>(
                 return permit;
             }
             () = tokio::time::sleep_until(recount) => {
-                progress.wait(Some(TurnWait::Queued { ahead: ticket.ahead() }));
+                progress.wait(Some(TurnWait::queued(ticket.ahead())));
                 shown = true;
                 recount = Instant::now() + QUEUE_RECOUNT;
             }
@@ -388,23 +388,16 @@ mod tests {
             drop(queued(&mut second, &behind).await.unwrap());
         });
         tokio::time::sleep(GRACE * 2).await;
-        assert_eq!(first_waits.seen(), [Some(TurnWait::Queued { ahead: 0 })]);
-        assert_eq!(second_waits.seen(), [Some(TurnWait::Queued { ahead: 1 })]);
+        assert_eq!(first_waits.seen(), [Some(TurnWait::queued(0))]);
+        assert_eq!(second_waits.seen(), [Some(TurnWait::queued(1))]);
 
         drop(running);
         first_turn.await.unwrap();
         second_turn.await.unwrap();
-        assert_eq!(
-            first_waits.seen(),
-            [Some(TurnWait::Queued { ahead: 0 }), None]
-        );
+        assert_eq!(first_waits.seen(), [Some(TurnWait::queued(0)), None]);
         assert_eq!(
             second_waits.seen(),
-            [
-                Some(TurnWait::Queued { ahead: 1 }),
-                Some(TurnWait::Queued { ahead: 0 }),
-                None
-            ]
+            [Some(TurnWait::queued(1)), Some(TurnWait::queued(0)), None]
         );
         assert!(
             waiting()
@@ -425,16 +418,13 @@ mod tests {
             drop(queued(&mut turn, &behind).await.unwrap());
         });
         tokio::time::sleep(GRACE * 2).await;
-        assert_eq!(waits.seen(), [Some(TurnWait::Queued { ahead: 1 })]);
+        assert_eq!(waits.seen(), [Some(TurnWait::queued(1))]);
         // The summary got its slot or stopped waiting.
         drop(summary);
         tokio::time::sleep(QUEUE_RECOUNT * 2).await;
         assert_eq!(
             waits.seen(),
-            [
-                Some(TurnWait::Queued { ahead: 1 }),
-                Some(TurnWait::Queued { ahead: 0 })
-            ]
+            [Some(TurnWait::queued(1)), Some(TurnWait::queued(0))]
         );
         drop(running);
         queued_turn.await.unwrap();

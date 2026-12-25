@@ -77,6 +77,7 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
             limit: 3,
             occupied: 3,
             queued: 2,
+            waiting_for: Some(quip_types::PoolWait::AdmissionLimit),
             storing: 0,
             draining: 1,
             shared_tokens: Some(524_288),
@@ -89,6 +90,18 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
     assert_eq!(value["gpu_wait"], json!(message));
     assert_eq!(value["pool"]["reserved_tokens"], json!(393_216));
     assert_eq!(value["pool"]["draining"], json!(1));
+    assert_eq!(value["pool"]["waiting_for"], "admission_limit");
+    let mut pool = value["pool"].clone();
+    pool["waiting_for"] = json!("future_reason");
+    let read = |v| serde_json::from_value::<quip_types::EnginePool>(v).unwrap();
+    assert_eq!(
+        read(pool.clone()).waiting_for,
+        Some(quip_types::PoolWait::Unknown)
+    );
+    pool.as_object_mut().unwrap().remove("waiting_for");
+    let older = read(pool.clone());
+    assert_eq!(older.waiting_for, None);
+    assert_eq!(serde_json::to_value(older).unwrap(), pool);
     assert_eq!(
         serde_json::from_value::<EngineStatus>(value).unwrap(),
         waiting

@@ -207,6 +207,10 @@ pub struct EnginePool {
     pub occupied: usize,
     /// Requests waiting inside this pool, excluding other engine queues.
     pub queued: usize,
+    /// One constraint on the first request by queue rank. Other requests
+    /// may have different constraints or be eligible for backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<PoolWait>,
     pub storing: usize,
     pub draining: usize,
     /// Usable context after the safety margin on a shared cache.
@@ -215,6 +219,34 @@ pub struct EnginePool {
     /// Reserved context windows in that cache, independent of prompt length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_tokens: Option<u64>,
+}
+
+/// What a request in a checked pool needs before it can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolWait {
+    ExclusiveAccess,
+    ExclusiveRequest,
+    AdmissionLimit,
+    FreeSlot,
+    SharedContext,
+    BatchMemory,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PoolWait {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ExclusiveAccess => "exclusive access",
+            Self::ExclusiveRequest => "an exclusive request to finish",
+            Self::AdmissionLimit => "room under the reduced limit",
+            Self::FreeSlot => "a free slot",
+            Self::SharedContext => "shared context",
+            Self::BatchMemory => "enough memory to run together",
+            Self::Unknown => "pool capacity",
+        }
+    }
 }
 
 /// Per-device limits, independent of current usage or free memory.

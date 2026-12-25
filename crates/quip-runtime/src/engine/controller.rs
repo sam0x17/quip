@@ -1,6 +1,6 @@
 use super::{
     ManagedEngine, ManagedLlamaPlan,
-    omlx::{ManagedInference, ManagedOmlxPlan, ManagedRoute},
+    omlx::{ChildLoad, ManagedInference, ManagedOmlxPlan, ManagedRoute},
     residency::SWITCH_MAX_WAIT,
     state_error,
 };
@@ -796,6 +796,44 @@ struct RequestSnapshot {
     pool: Option<EnginePool>,
 }
 
+/// The ordinary catalog can outlive its worker across a probe, a dedicated
+/// window or a relaunch. Pin the identity, never the worker or its leases.
+pub(crate) struct ChildLoadSnapshot<'a> {
+    routes: &'a EngineRoutes,
+    activity: Arc<GenerationActivity>,
+}
+
+impl ChildLoadSnapshot<'_> {
+    /// Read load only after the caller has resolved the model and grants.
+    pub(crate) fn current(
+        self,
+        model: &str,
+        child: Option<(SessionId, u64)>,
+    ) -> Option<(ChildLoad, Option<u16>)> {
+        let active = self.routes.current.lock().expect("engine routes mutex");
+        let current = active.as_ref()?;
+        if self.routes.child_dispatch_held()
+            || !Arc::ptr_eq(&self.activity, &current.activity)
+            || current.profile == Profile::Draining
+            || current.activity.retiring.is_cancelled()
+            || current.activity.revoked.is_cancelled()
+            || self.routes.removals.withdrawn(model)
+        {
+            return None;
+        }
+        let limit = current.capacity.of(model).0.limit;
+        let child = child.filter(|&(_, tokens)| (1..=limit).contains(&tokens));
+        let (mut load, room) = current.inference.child_load_priced(model, child)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if current.profile == Profile::Copies {
+            load.current_copy_window_tokens = Some(limit);
+        }
+        load.waiting += self.routes.removals.waiting(model);
+        let parallel = room.filter(|_| load.waiting == 0);
+        Some((load, parallel))
+    }
+}
+
 impl EngineRoutes {
     fn new(
         backend: EngineBackend,
@@ -838,6 +876,15 @@ impl EngineRoutes {
     /// and summaries until it ends.
     pub(crate) fn dispatch_closed(&self) -> bool {
         self.dispatch.closed.load(Ordering::Acquire)
+    }
+
+    /// A probe or swap may hold new requests while the old worker is
+    /// still published. Never wait on that transition for an estimate.
+    pub(crate) fn child_dispatch_held(&self) -> bool {
+        self.dispatch_closed()
+            || self.dispatch.probing.load(Ordering::Acquire)
+            || self.swapping.load(Ordering::Acquire)
+            || self.transition.try_lock().is_err()
     }
 
     /// Why a new turn or summary is refused while a capacity probe holds
@@ -1458,19 +1505,15 @@ impl EngineRoutes {
 
     /// Read only the published ordinary generation, including while
     /// inventory changes are pending. A stopped engine has no live limit.
-    pub(crate) fn child_load(&self, model: &str) -> Option<super::omlx::ChildLoad> {
+    pub(crate) fn child_load_snapshot(&self) -> Option<ChildLoadSnapshot<'_>> {
         let active = self.current.lock().expect("engine routes mutex");
         let current = active
             .as_ref()
             .filter(|current| current.profile != Profile::Draining)?;
-        let mut load = current.inference.child_load(model)?;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if current.profile == Profile::Copies {
-            load.current_copy_window_tokens = Some(current.capacity.capacity.limit);
-        }
-        // Requests blocked by a pending GPU/profile change have no slot yet.
-        load.waiting += self.removals.waiting(model);
-        Some(load)
+        Some(ChildLoadSnapshot {
+            routes: self,
+            activity: current.activity.clone(),
+        })
     }
 
     /// Only for routes with one permit per worker. Pooled routes instead
@@ -1478,7 +1521,8 @@ impl EngineRoutes {
     pub(crate) fn independent_child_room(&self, model: &str, tokens: u64) -> Option<(u16, u16)> {
         let active = self.current.try_lock().ok()?;
         let current = active.as_ref()?;
-        if current.profile == Profile::Draining
+        if self.child_dispatch_held()
+            || current.profile == Profile::Draining
             || current.activity.retiring.is_cancelled()
             || current.activity.revoked.is_cancelled()
             || !(1..=current.capacity.capacity.limit).contains(&tokens)
@@ -1731,7 +1775,7 @@ impl EngineRoutes {
                 // generations, in which case promptly resume solo work.
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if self.solo_boundary().is_some_and(|at| Instant::now() >= at) {
-                    name_route_wait(TurnWait::Queued { ahead: 0 });
+                    name_route_wait(TurnWait::queued(0));
                     drop(transition);
                     self.wanted.notify_one();
                     tokio::select! {
@@ -1788,7 +1832,7 @@ impl EngineRoutes {
                     // Keep the FIFO ticket, but let a model switch or
                     // shutdown proceed while all copies are busy.
                     drop(transition);
-                    name_route_wait(TurnWait::Queued { ahead: 0 });
+                    name_route_wait(TurnWait::queued(0));
                     tokio::select! {
                         () = queued.revoked.cancelled() => return None.into(),
                         result = generations.changed() => if result.is_err() { return None.into() },
@@ -1801,7 +1845,7 @@ impl EngineRoutes {
                 }
                 // The original profile is restored before any other
                 // request receives a route. Keep FIFO order across reload.
-                name_route_wait(TurnWait::Queued { ahead: 0 });
+                name_route_wait(TurnWait::queued(0));
                 drop(transition);
                 self.wanted.notify_one();
                 if generations.changed().await.is_err() {
@@ -3066,6 +3110,38 @@ impl EngineRoutes {
     /// Withdraw the published generation, as `quip engine stop` does.
     pub(crate) fn stopped(&self) {
         self.revoke();
+    }
+
+    pub(crate) fn child_load(&self, model: &str) -> Option<ChildLoad> {
+        Some(self.child_load_snapshot()?.current(model, None)?.0)
+    }
+
+    /// Dedicated windows take the ordinary route without revoking its activity.
+    pub(crate) fn withdraw_for_window(&self) {
+        self.windows.switching.store(true, Ordering::Release);
+        self.current.lock().expect("engine routes mutex").take();
+    }
+
+    pub(crate) fn hold_for_probe(&self, request_boundary: bool) {
+        if request_boundary {
+            self.set_probing(true);
+        } else {
+            self.close_dispatch();
+        }
+    }
+
+    pub(crate) fn hold_transition(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.transition.try_lock().unwrap()
+    }
+
+    pub(crate) fn withdraw_for_probe(&self) {
+        self.set_probing(true);
+        self.revoke();
+    }
+
+    pub(crate) fn drain_worker(&self) {
+        let mut active = self.current.lock().expect("engine routes mutex");
+        active.as_mut().unwrap().profile = Profile::Draining;
     }
 }
 

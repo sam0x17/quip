@@ -128,6 +128,10 @@ pub(in crate::engine) struct SlotOwner {
 pub(in crate::engine) struct SlotSnapshot {
     pub owners: Vec<SlotOwner>,
     pub pool: Option<quip_types::EnginePool>,
+    /// Only an explicit agent capacity query asks for a price.
+    pub child: Option<Request>,
+    pub parallel_now: Option<u16>,
+    pub orphaned: bool,
 }
 
 impl Activity {
@@ -388,6 +392,8 @@ impl State {
         }
     }
 
+    /// A split cache stores the same tokens on each participating GPU.
+    /// Only the smallest usable budget counts, and fixed slots cannot pool it.
     fn shared_tokens(&self) -> Option<u64> {
         match &self.plan {
             Plan::Llama {
@@ -487,6 +493,24 @@ impl State {
         }
     }
 
+    /// Price equal requests without reserving anything. A release, if
+    /// supplied, is the caller's own active ticket on the same copy.
+    fn child_room(&self, child: Request, release: Option<u64>) -> Option<u16> {
+        self.validate(child).ok()?;
+        let occupied = self
+            .rows
+            .values()
+            .filter(|row| row.order.request.copy == child.copy)
+            .count();
+        let slots = self.copies[child.copy].slots.len() - occupied + usize::from(release.is_some());
+        Some(
+            (1..=slots)
+                .rev()
+                .find(|&n| self.fits_batch(child, n, release))
+                .unwrap_or_default() as u16,
+        )
+    }
+
     fn slot(&self, request: Request) -> Option<usize> {
         let slots = &self.copies[request.copy].slots;
         slots
@@ -573,6 +597,45 @@ impl State {
             for row in self.rows.values_mut() {
                 row.after_pressure = false;
             }
+        }
+    }
+
+    /// Describe the first ranked waiter, without advancing the queue or
+    /// assuming that fairness and backfill will grant it next.
+    fn waiting_for(&self) -> Option<quip_types::PoolWait> {
+        let request = self
+            .waiting
+            .values()
+            .map(|wait| wait.order)
+            .min_by_key(|order| (order.rank, order.ticket))?
+            .request;
+        self.blocker(request)
+    }
+
+    fn blocker(&self, request: Request) -> Option<quip_types::PoolWait> {
+        use quip_types::PoolWait;
+        if request.exclusive && !self.rows.is_empty() {
+            return Some(PoolWait::ExclusiveAccess);
+        }
+        if self.rows.values().any(|row| row.order.request.exclusive) {
+            return Some(PoolWait::ExclusiveRequest);
+        }
+        if self.row_cap.is_some_and(|cap| self.rows.len() >= cap) {
+            return Some(PoolWait::AdmissionLimit);
+        }
+        if self.slot(request).is_none() {
+            return Some(PoolWait::FreeSlot);
+        }
+        if self.fits(request) {
+            return None;
+        }
+        match self.plan {
+            Plan::Llama {
+                layout: Layout::Unified { .. },
+                ..
+            } => Some(PoolWait::SharedContext),
+            Plan::Mac { .. } => Some(PoolWait::BatchMemory),
+            Plan::Llama { .. } => None,
         }
     }
 
@@ -761,12 +824,6 @@ impl Ledger {
         (state.accepting, status)
     }
 
-    /// A split cache stores the same tokens on each participating GPU.
-    /// Only the smallest usable budget counts, and fixed slots cannot pool it.
-    pub(in crate::engine) fn shared_tokens(&self) -> Option<u64> {
-        self.lock().shared_tokens()
-    }
-
     pub fn activity(&self) -> Activity {
         let mut state = self.lock();
         state.expire(Instant::now());
@@ -778,6 +835,13 @@ impl Ledger {
     pub(in crate::engine) fn snapshot(&self, snapshot: &mut SlotSnapshot) -> Activity {
         let state = self.lock();
         let activity = Self::summarize(&state, Some(&mut snapshot.owners), None);
+        // A queued caller may have priority over new children. Do not
+        // predict backfill or count slots on an independently routed group.
+        snapshot.orphaned = activity.orphaned != 0;
+        snapshot.parallel_now = snapshot
+            .child
+            .filter(|_| state.group.is_none() && state.waiting.is_empty() && activity.orphaned == 0)
+            .and_then(|child| state.child_room(child, None));
         // An oMLX worker switches aliases. Show the active alias's cap,
         // or its largest checked allocation before the first reservation.
         let slots = if matches!(state.plan, Plan::Mac { .. }) {
@@ -798,6 +862,7 @@ impl Ledger {
             limit: state.row_cap.unwrap_or(slots).min(slots),
             occupied: state.rows.len(),
             queued: activity.queued,
+            waiting_for: state.waiting_for(),
             storing: activity.storing,
             draining: activity.draining + activity.orphaned,
             shared_tokens,
@@ -1018,7 +1083,7 @@ impl Ledger {
     pub(crate) async fn acquire_reporting(
         &self,
         request: Request,
-        report: Option<&(dyn Fn(u32) + Sync)>,
+        report: Option<&(dyn Fn(u32, Option<quip_types::PoolWait>) + Sync)>,
     ) -> Result<Reservation, Refusal> {
         self.acquire_at(request, None, report).await
     }
@@ -1027,7 +1092,7 @@ impl Ledger {
         &self,
         request: Request,
         previous: Option<Position>,
-        report: Option<&(dyn Fn(u32) + Sync)>,
+        report: Option<&(dyn Fn(u32, Option<quip_types::PoolWait>) + Sync)>,
     ) -> Result<Reservation, Refusal> {
         let (order, receive, summary) = {
             let mut state = self.lock();
@@ -1072,13 +1137,13 @@ impl Ledger {
         &self,
         order: Order,
         mut receive: oneshot::Receiver<Result<usize, Refusal>>,
-        report: Option<&(dyn Fn(u32) + Sync)>,
+        report: Option<&(dyn Fn(u32, Option<quip_types::PoolWait>) + Sync)>,
     ) -> Result<usize, Refusal> {
         let Some(report) = report else {
             return receive.await.map_err(|_| Refusal::Draining)?;
         };
         loop {
-            let (ahead, orphaned) = {
+            let (ahead, orphaned, reason) = {
                 let state = self.lock();
                 (
                     state
@@ -1093,6 +1158,10 @@ impl Ledger {
                             .rows
                             .values()
                             .all(|row| matches!(row.phase, Phase::Orphaned)),
+                    state
+                        .waiting
+                        .get(&order.ticket)
+                        .and_then(|wait| state.blocker(wait.order.request)),
                 )
             };
             tokio::select! {
@@ -1100,7 +1169,7 @@ impl Ledger {
                 result = &mut receive => return result.map_err(|_| Refusal::Draining)?,
                 _ = std::future::ready(()), if orphaned => return Err(Refusal::Draining),
                 _ = async {
-                    report(u32::try_from(ahead).unwrap_or(u32::MAX));
+                    report(u32::try_from(ahead).unwrap_or(u32::MAX), reason);
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 } => {}
             }
@@ -1156,21 +1225,10 @@ impl Reservation {
             exclusive: false,
             ..held.order.request
         };
-        state.validate(child).ok()?;
-        let occupied = state
-            .rows
-            .values()
-            .filter(|row| row.order.request.copy == child.copy)
-            .count();
-        let free = state.copies[child.copy].slots.len() - occupied;
-        let room = |release: Option<u64>| {
-            let slots = free + usize::from(release.is_some());
-            (1..=slots)
-                .rev()
-                .find(|&n| state.fits_batch(child, n, release))
-                .unwrap_or_default() as u16
-        };
-        Some((room(None), room(Some(self.order.ticket))))
+        Some((
+            state.child_room(child, None)?,
+            state.child_room(child, Some(self.order.ticket))?,
+        ))
     }
 
     fn original_request(&self) -> Request {
@@ -1259,7 +1317,7 @@ impl Reservation {
     pub(crate) async fn settle_reporting(
         mut self,
         tokens: u64,
-        report: Option<&(dyn Fn(u32) + Sync)>,
+        report: Option<&(dyn Fn(u32, Option<quip_types::PoolWait>) + Sync)>,
     ) -> Result<Self, Refusal> {
         let ticket = self.order.ticket;
         let receive = {

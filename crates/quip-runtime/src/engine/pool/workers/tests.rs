@@ -112,9 +112,9 @@ async fn restored_queue_counts_only_earlier_waiters_and_recounts_after_cancellat
     let retry = workers.rank(request(), ROOT_WINDOW).unwrap();
     retry.park();
     let newer = workers.rank(request(), ROOT_WINDOW).unwrap();
-    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 1 });
+    assert_eq!(newer.wait_status(), TurnWait::queued(1));
     let retry = retry.requeue().unwrap();
-    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 2 });
+    assert_eq!(newer.wait_status(), TurnWait::queued(2));
 
     let (reports, mut next) = tokio::sync::mpsc::unbounded_channel();
     let mut wait = Box::pin(workers.wait(&retry.0, || {
@@ -122,13 +122,13 @@ async fn restored_queue_counts_only_earlier_waiters_and_recounts_after_cancellat
     }));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(wait.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(next.try_recv().unwrap(), TurnWait::Queued { ahead: 1 });
+    assert_eq!(next.try_recv().unwrap(), TurnWait::queued(1));
     drop(older);
     assert!(wait.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(next.try_recv().unwrap(), TurnWait::Queued { ahead: 0 });
+    assert_eq!(next.try_recv().unwrap(), TurnWait::queued(0));
     drop(held);
     let grant = wait.await.unwrap();
-    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 0 });
+    assert_eq!(newer.wait_status(), TurnWait::queued(0));
     assert!(next.try_recv().is_err());
     drop((grant, newer));
     assert_eq!(workers.queued(), 0);
@@ -171,10 +171,7 @@ async fn idle_handoff_preserves_age_and_cancellation_without_importing_a_reserva
     next.adopt(handoff).unwrap();
     assert_eq!(next.queued(), 2);
     let newcomer = next.rank(req, ROOT_WINDOW).unwrap();
-    assert_eq!(
-        newcomer.wait_status(),
-        quip_types::TurnWait::Queued { ahead: 2 }
-    );
+    assert_eq!(newcomer.wait_status(), quip_types::TurnWait::queued(2));
     let mut last = std::pin::pin!(next.wait_ranked(&newcomer));
     assert!(last.as_mut().poll(&mut cx).is_pending());
     let (_, grant) = next.wait_ranked(&first).await.unwrap();

@@ -305,7 +305,7 @@ On managed llama.cpp, the **loop guard** also asks Qwen to finish thinking when 
 
 Automatic sizing follows the ordinary limit for the model, backend and host. Hardware probing is optional. Setup and updates skip it by default. You can measure a larger window with `quip probe` or `/probe`. `quip doctor` explains the limit and `quip status` shows it with any running probe.
 
-Run `quip status` in a terminal to watch GPU usage, chats and model downloads. Scroll down for paused installs and the commands to resume them. Press **q** to close the dashboard. Use `quip status --json` for one snapshot.
+Run `quip status` in a terminal to watch GPU usage, chats and model downloads. When requests queue, the dashboard shows what the first one needs. A chat can wait for shared context even when a slot is free. The chat shows its own reason when available. Scroll down for paused installs and the commands to resume them. Press **q** to close the dashboard. Use `quip status --json` for one snapshot.
 
 If a managed model is stuck, check `quip engine status` on the machine running the chat. Type `/engine restart` in chat to open a confirmation. **Cancel** is selected by default. **Restart engine** interrupts active and queued inference for **every chat using that engine**. With `quip connect`, this affects the remote machine.
 

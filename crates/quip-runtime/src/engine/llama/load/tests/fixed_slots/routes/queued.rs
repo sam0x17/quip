@@ -704,6 +704,15 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
             held.push((chat, lease));
         }
         assert_eq!(worker.ledger().activity().in_flight, batch.len());
+        let room = || {
+            routes
+                .child_load_snapshot()
+                .unwrap()
+                .current(MODEL, Some((SessionId::new(), u64::from(SMALL))))
+                .unwrap()
+                .1
+        };
+        assert_eq!(room(), Some(0));
         let surplus = window(SMALL).await;
         for cancel in [true, false] {
             let mut next = Box::pin(admit(&surplus));
@@ -714,6 +723,7 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
             let load = routes.child_load(MODEL).unwrap();
             assert_eq!(load.running, batch.len() as u64);
             assert_eq!(load.waiting, 1);
+            assert_eq!(room(), None);
             assert_eq!(load.chats_at_once, 4);
             assert_eq!(load.pool_tokens, Some(u64::from(TOTAL) - layout.margin()));
             assert!(routes.child_load("other").is_none());

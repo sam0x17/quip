@@ -449,15 +449,6 @@ impl FixedPool {
         self.0.loader.shared_window()
     }
 
-    pub(in crate::engine) fn shared_tokens(&self) -> Option<u64> {
-        let current = self.0.slots.current();
-        if self.0.slots.closed.load(Ordering::Acquire) || !self.0.accepting.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        current.as_ref()?.ledger.shared_tokens()
-    }
-
     pub(in crate::engine) fn sequences(&self) -> u32 {
         self.limits().0
     }
@@ -500,7 +491,9 @@ impl FixedSlots {
         if request.tokens > self.binding.identity.window {
             return Err(LlamaError::Invalid("request exceeds the chat window"));
         }
-        let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
+        let report = |ahead, waiting_for: Option<quip_types::PoolWait>| {
+            name_route_wait(TurnWait::Queued { ahead, waiting_for })
+        };
         let grant = self
             .binding
             .ledger

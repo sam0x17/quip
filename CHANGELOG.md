@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- Queued chats can show what they need to run. The dashboard and
+  `quip status --json` report what the first queued request needs.
+- Agents can check how many more children can generate immediately and
+  how many can start including queued work. Quip drops stale estimates
+  when a worker changes.
+
 - Quip highlights fenced code in sent messages and replies. Copy a rendered
   Markdown block to get its original Markdown, including table separators,
   links and code fences.

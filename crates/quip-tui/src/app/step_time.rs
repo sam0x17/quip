@@ -548,7 +548,7 @@ mod tests {
         preview.phase = TurnPhase::WaitingForModel;
         app.update(Update::Preview(preview.clone()));
         preview.revision += 1;
-        preview.wait = Some(quip_types::TurnWait::Queued { ahead: 2 });
+        preview.wait = Some(quip_types::TurnWait::queued(2));
         app.update(Update::Preview(preview.clone()));
         at(&mut app, 80);
         preview.revision += 1;

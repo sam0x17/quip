@@ -7,6 +7,11 @@ use quip_agent::{
 };
 use quip_models::{ErrorKind, ModelError};
 
+const POOL_WAIT: TurnWait = TurnWait::Queued {
+    ahead: 2,
+    waiting_for: Some(PoolWait::BatchMemory),
+};
+
 enum Step {
     Admit,
     Pressure,
@@ -48,7 +53,7 @@ impl Script {
             }
             Step::Wait => {
                 let _guard = DropFlag(&self.dropped);
-                name_route_wait(TurnWait::Queued { ahead: 2 });
+                name_route_wait(POOL_WAIT);
                 std::future::pending().await
             }
         }
@@ -251,7 +256,7 @@ async fn boundary_pause_cancels_a_queued_reply_or_summary() {
                 observer.changed.notified().await;
                 if observer.previews.lock().unwrap().iter().any(|item| {
                     item.snapshot.phase == TurnPhase::WaitingForModel
-                        && item.snapshot.wait == Some(TurnWait::Queued { ahead: 2 })
+                        && item.snapshot.wait == Some(POOL_WAIT)
                 }) {
                     stop.cancel();
                     break;

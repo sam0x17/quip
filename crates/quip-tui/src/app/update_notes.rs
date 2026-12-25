@@ -25,6 +25,10 @@ const EDITIONS: &[&[&str]] = &[
         "After a failed engine restart, Quip can recover on the next Linux boot.",
         "On Mac, agent capacity reflects how many requests can run together.",
     ],
+    &[
+        "Queued chats can show why they’re waiting. Check quip status for the queue.",
+        "Agents can check how many more can run now and the total including queued work.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

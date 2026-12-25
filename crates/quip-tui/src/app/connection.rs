@@ -6,11 +6,11 @@
 use super::App;
 use crate::network::ConnectionView;
 use quip_runtime::daemon_state::{DaemonTransition, elapsed_label};
-use quip_types::{RunLease, TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
+use quip_types::{RunLease, TURN_WAIT_GRACE_MS, TurnPreview, TurnWait, queue_wait_label};
 use std::{mem::Discriminant, time::Duration};
 
 /// When the attached run's current wait was first seen, by its kind, so a
-/// queue position that changes keeps its elapsed time.
+/// changing queue position or pool constraint keeps its elapsed time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WaitSeen(Option<(Discriminant<TurnWait>, u64)>);
 
@@ -120,7 +120,10 @@ impl App {
     /// The progress row for what the attached run waits for before its
     /// model request, if the daemon names a wait this build knows.
     pub(super) fn wait_progress(&self, width: u16) -> Option<String> {
+        use unicode_width::UnicodeWidthStr;
         let preview = self.preview.as_ref()?;
+        // Leave three columns for the spinner and its surrounding spaces.
+        let fits = |line: &str| line.width() + 3 <= usize::from(width);
         if preview.phase == quip_types::TurnPhase::Generating
             && let Some(input) = preview.prefill
             && input.total > 0
@@ -144,14 +147,11 @@ impl App {
             } else {
                 String::new()
             };
-            use unicode_width::UnicodeWidthStr;
             let done = grouped(input.processed);
             let total = grouped(input.total);
             let full = progress(&format!(
                 "Reading prompt {percent}%{timing} · {done} / {total} tokens"
             ));
-            // Leave three columns for the spinner and its surrounding spaces.
-            let fits = |line: &str| line.width() + 3 <= usize::from(width);
             if fits(&full) {
                 return Some(full);
             }
@@ -162,20 +162,28 @@ impl App {
             return Some(progress(&format!("Prompt {percent}%{timing}")));
         }
         let wait = preview.wait?;
+        let elapsed = self
+            .wait_seen
+            .0
+            .map_or_else(|| "0s".to_owned(), |(_, since)| self.since(since));
+        let progress = |label: &str| self.turn_label(&format!("{label}…"), Some(&elapsed), width);
         let label = match wait {
-            TurnWait::Queued { ahead: 0 } => "Queued".to_owned(),
-            TurnWait::Queued { ahead } => format!("Queued ({ahead} ahead)"),
+            TurnWait::Queued { ahead, waiting_for } => {
+                if waiting_for.is_some() {
+                    let detail = progress(&queue_wait_label(ahead, waiting_for));
+                    if fits(&detail) {
+                        return Some(detail);
+                    }
+                }
+                queue_wait_label(ahead, None)
+            }
             TurnWait::Engine => "Waiting for the engine".into(),
             TurnWait::Model if self.gpu_wait.is_some() => "Waiting for the GPU".into(),
             TurnWait::Model => "Loading the model".into(),
             TurnWait::CodexCalibration => "Checking Codex compatibility".into(),
             TurnWait::Unknown => return None,
         };
-        let elapsed = self
-            .wait_seen
-            .0
-            .map_or_else(|| "0s".to_owned(), |(_, since)| self.since(since));
-        Some(self.turn_label(&format!("{label}…"), Some(&elapsed), width))
+        Some(progress(&label))
     }
 }
 
@@ -585,9 +593,51 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_turn_keeps_its_position_and_time_as_pool_constraints_change() {
+        let mut app = running_app();
+        let queued = |app: &App, waiting_for| {
+            preview_with(
+                app,
+                Some(TurnWait::Queued {
+                    ahead: 2,
+                    waiting_for,
+                }),
+            )
+        };
+        app.update(Update::Preview(queued(&app, Some(PoolWait::SharedContext))));
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("Queued (2 ahead) · waiting for shared context… (0s"),
+            "{dock}"
+        );
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: NOW + 5_000,
+        };
+        app.update(Update::Preview(queued(
+            &app,
+            Some(PoolWait::AdmissionLimit),
+        )));
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("Queued (2 ahead) · waiting for room under the reduced limit… (5s"),
+            "{dock}"
+        );
+        assert!(!dock.contains("shared context"));
+        assert_eq!(app.wait_progress(40).unwrap(), "Queued (2 ahead)… (5s)");
+        app.update(Update::Preview(queued(&app, None)));
+        assert_eq!(
+            app.wait_progress(60).unwrap(),
+            "Queued (2 ahead)… (5s • esc to interrupt)"
+        );
+        app.update(Update::Preview(preview_with(&app, None)));
+        assert_eq!(app.wait_progress(100), None);
+    }
+
+    #[test]
     fn a_turn_names_what_it_waits_for_and_since_when() {
         let mut app = running_app();
-        let preview = preview_with(&app, Some(TurnWait::Queued { ahead: 2 }));
+        let preview = preview_with(&app, Some(TurnWait::queued(2)));
         app.update(Update::Preview(preview));
         assert_eq!(
             app.wait_progress(100).unwrap(),
@@ -604,7 +654,7 @@ mod tests {
         };
         app.update(Update::Preview(preview_with(
             &app,
-            Some(TurnWait::Queued { ahead: 0 }),
+            Some(TurnWait::queued(0)),
         )));
         assert_eq!(
             app.wait_progress(100).unwrap(),

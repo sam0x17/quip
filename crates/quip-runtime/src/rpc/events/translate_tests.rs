@@ -762,21 +762,26 @@ fn a_waiting_turn_writes_each_change_of_its_wait_and_the_end_of_it() {
         ..text("s1", "", 0)
     };
     let run_id = chat.run.id;
-    let queued = chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })));
+    let queued = chat.preview(waiting(Some(TurnWait::queued(2))));
     assert_eq!(
         queued,
         [json!({"type": "run_wait", "runId": run_id, "wait": {"kind": "queued", "ahead": 2}})]
     );
-    // The same wait again writes nothing; a wait a newer daemon names is
-    // no wait here.
-    assert!(
-        chat.preview(waiting(Some(TurnWait::Queued { ahead: 2 })))
-            .is_empty()
-    );
+    // A change in the constraint alone is visible, once.
+    let constrained = TurnWait::Queued {
+        ahead: 2,
+        waiting_for: Some(quip_types::PoolWait::FreeSlot),
+    };
     assert_eq!(
-        chat.preview(waiting(Some(TurnWait::Queued { ahead: 1 })))[0]["wait"]["ahead"],
-        1
+        chat.preview(waiting(Some(constrained)))[0]["wait"],
+        json!({"kind": "queued", "ahead": 2, "waiting_for": "free_slot"})
     );
+    assert!(chat.preview(waiting(Some(constrained))).is_empty());
+    assert_eq!(
+        chat.preview(waiting(Some(TurnWait::queued(1))))[0]["wait"],
+        json!({"kind": "queued", "ahead": 1})
+    );
+    // A wait a newer daemon names is no wait here.
     assert_eq!(
         chat.preview(waiting(Some(TurnWait::Unknown))),
         [json!({"type": "run_wait", "runId": run_id, "wait": null})]

@@ -567,10 +567,22 @@ fn events() -> Vec<(RpcEvent, String)> {
         (
             RpcEvent::RunWait {
                 run_id: id(RUN),
-                wait: Some(TurnWait::Queued { ahead: 2 }),
+                wait: Some(TurnWait::queued(2)),
             },
             format!(
                 r#"{{"type":"run_wait","runId":"{RUN}","wait":{{"kind":"queued","ahead":2}}}}"#
+            ),
+        ),
+        (
+            RpcEvent::RunWait {
+                run_id: id(RUN),
+                wait: Some(TurnWait::Queued {
+                    ahead: 0,
+                    waiting_for: Some(PoolWait::SharedContext),
+                }),
+            },
+            format!(
+                r#"{{"type":"run_wait","runId":"{RUN}","wait":{{"kind":"queued","ahead":0,"waiting_for":"shared_context"}}}}"#
             ),
         ),
         (
@@ -636,6 +648,21 @@ fn quip_events_have_snake_case_types_and_camel_case_fields() {
         assert_golden(&event, &golden);
         assert_ignores_unknown_fields(&event);
     }
+}
+
+#[test]
+fn a_new_pool_constraint_keeps_the_queue_position() {
+    let wait: TurnWait = serde_json::from_value(
+        json!({"kind": "queued", "ahead": 3, "waiting_for": "future_reason"}),
+    )
+    .unwrap();
+    assert_eq!(
+        wait,
+        TurnWait::Queued {
+            ahead: 3,
+            waiting_for: Some(PoolWait::Unknown)
+        }
+    );
 }
 
 #[test]

@@ -264,7 +264,7 @@ mod tests {
         fs::remove_file(mode).unwrap();
         let other = gate.admit_window("b", b.session, false).await.unwrap();
         assert_eq!(ledger.activity(), Activity::default());
-        let slot = ledger.acquire_reporting(b, Some(&|_| {})).await.unwrap();
+        let slot = ledger.acquire_reporting(b, Some(&|_, _| {})).await.unwrap();
         load(&mut engine, 1).await;
         drop((slot, other));
 

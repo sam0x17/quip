@@ -446,7 +446,7 @@ impl ModelTool {
                 &["objective"],
             ),
             Self::List => schema(
-                "Direct children on demand. Page via after. Use agent_wait kind=child, never poll. models=true lists IDs, efforts and windows. capacity=true alone gives windows, load and parallel_children. Never search private settings.",
+                "Direct children on demand. Page via after. Use agent_wait kind=child, never poll. models=true lists IDs, efforts and windows. capacity=true alone estimates additional agents now and including queued work, plus window limits. Never search private settings.",
                 json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
                 &[],
             ),

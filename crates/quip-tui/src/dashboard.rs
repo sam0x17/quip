@@ -140,6 +140,9 @@ fn pool_lines(pool: &EnginePool, width: usize) -> Vec<Line<'static>> {
     }
     if pool.queued > 0 {
         field(format!("slot queue {}", pool.queued).yellow());
+        if let Some(wait) = pool.waiting_for {
+            field(format!("first waits for {}", wait.description()).yellow());
+        }
     }
     if let (Some(reserved), Some(shared)) = (pool.reserved_tokens, pool.shared_tokens) {
         field(format!("{reserved}/{shared} tokens reserved").cyan());
@@ -1009,6 +1012,7 @@ mod tests {
             draining: 1,
             storing: 0,
             queued: 1,
+            waiting_for: None,
             reserved_tokens: Some(393_216),
             shared_tokens: Some(523_776),
         }));
@@ -1043,6 +1047,7 @@ mod tests {
             draining: 0,
             storing: 0,
             queued: 1,
+            waiting_for: None,
             reserved_tokens: Some(2 * 262_144 + 131_072),
             shared_tokens: Some(657_152),
         };
@@ -1057,6 +1062,22 @@ mod tests {
         assert_eq!(summary(&pool, detail.len()), detail);
         assert_eq!(summary(&pool, detail.len() - 1), base);
 
+        pool.waiting_for = Some(quip_types::PoolWait::SharedContext);
+        for width in [24, 41, 80, 160] {
+            let lines = pool_lines(&pool, width);
+            assert!(lines.iter().all(|line| line.width() <= width));
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("first waits for shared context"), "{text}");
+        }
+        pool.queued = 0;
+        assert!(!summary(&pool, 80).contains("first waits for"));
+        pool.queued = 1;
+        pool.waiting_for = None;
         pool.reserved_tokens = pool.shared_tokens;
         assert!(summary(&pool, 80).ends_with("  0 unreserved"));
         pool.reserved_tokens = Some(657_153);
@@ -1074,6 +1095,7 @@ mod tests {
             draining: 1,
             storing: 1,
             queued: 0,
+            waiting_for: None,
             reserved_tokens: None,
             shared_tokens: None,
         };

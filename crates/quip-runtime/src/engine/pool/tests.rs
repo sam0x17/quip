@@ -179,7 +179,7 @@ async fn resize_reports_the_original_position_and_cancels_an_unpolled_grant() {
     let mut later = Box::pin(ledger.acquire(request(100)));
     assert!(poll(&mut later).is_pending());
     let ahead = AtomicU32::new(u32::MAX);
-    let report = |n| ahead.store(n, Ordering::Relaxed);
+    let report = |n, _| ahead.store(n, Ordering::Relaxed);
     let mut larger = Box::pin(row.settle_reporting(90, Some(&report)));
     assert!(poll(&mut larger).is_pending());
     assert_eq!(ahead.load(Ordering::Relaxed), 1);
@@ -222,7 +222,7 @@ async fn resize_behind_an_orphan_returns_control_for_an_engine_switch() {
     active.dispatched();
     let drain = active.abandon();
     ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
-    let mut larger = Box::pin(row.settle_reporting(65_536, Some(&|_| {})));
+    let mut larger = Box::pin(row.settle_reporting(65_536, Some(&|_, _| {})));
     assert!(matches!(
         poll(&mut larger),
         Poll::Ready(Err(Refusal::Draining))
@@ -558,7 +558,7 @@ async fn confirmed_unload_allows_a_residency_switch_after_a_cancelled_stream() {
     };
     let switch = || async {
         let lease = gate.admit_window("second", b.session, false).await?;
-        let slot = ledger.acquire_reporting(b, Some(&|_| {})).await.unwrap();
+        let slot = ledger.acquire_reporting(b, Some(&|_, _| {})).await.unwrap();
         Ok::<_, String>((lease, slot))
     };
     let mut waiting = Box::pin(switch());
@@ -1066,7 +1066,7 @@ async fn reported_positions_exclude_live_rows_and_earlier_cancelled_work() {
     let mut waiting = Box::pin(ledger.acquire(request(100)));
     assert!(poll(&mut waiting).is_pending());
     let position = AtomicU32::new(99);
-    let report = |ahead| position.store(ahead, Ordering::Relaxed);
+    let report = |ahead, _| position.store(ahead, Ordering::Relaxed);
     let mut next = Box::pin(ledger.acquire_reporting(request(100), Some(&report)));
     assert!(poll(&mut next).is_pending());
     assert_eq!(position.load(Ordering::Relaxed), 1);
@@ -1571,6 +1571,10 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
             (pool.slots, pool.occupied, pool.queued, pool.storing),
             (2, 1, 1, 1)
         );
+        assert_eq!(
+            pool.waiting_for,
+            Some(quip_types::PoolWait::ExclusiveAccess)
+        );
         assert_eq!((pool.shared_tokens, pool.reserved_tokens), (None, None));
     }
     assert_eq!(ledger.activity().in_flight, 1);
@@ -1762,4 +1766,109 @@ async fn checked_streams_allow_a_busy_shared_pool_to_recover() {
     ledger.checked_slots(now, known);
     assert_eq!(ledger.pool_status().max_requests, Some(3));
     active.stream_ended(None);
+}
+
+#[tokio::test]
+async fn queue_reports_the_first_constraint_without_predicting_backfill() {
+    use quip_types::PoolWait;
+    let reason = |ledger: &Ledger| {
+        let mut slots = SlotSnapshot::default();
+        ledger.snapshot(&mut slots);
+        slots.pool.unwrap().waiting_for
+    };
+    let shared = llama(3, 100);
+    let a = shared.acquire(request(80)).await.unwrap();
+    let mut large = Box::pin(shared.acquire(request(60)));
+    assert!(poll(&mut large).is_pending());
+    // The later ticket sees its own wait, even though the first ranked
+    // request is waiting for a different reason.
+    let observation = std::sync::Mutex::new(None);
+    let report = |ahead, why| *observation.lock().unwrap() = Some((ahead, why));
+    let mut exclusive = Box::pin(shared.acquire_reporting(
+        Request {
+            exclusive: true,
+            ..request(20)
+        },
+        Some(&report),
+    ));
+    assert!(poll(&mut exclusive).is_pending());
+    assert_eq!(
+        *observation.lock().unwrap(),
+        Some((1, Some(PoolWait::ExclusiveAccess)))
+    );
+    for _ in 0..2 {
+        assert_eq!(reason(&shared), Some(PoolWait::SharedContext));
+    }
+    drop(large);
+    assert_eq!(reason(&shared), Some(PoolWait::ExclusiveAccess));
+    drop(a);
+    let solo = granted(&mut exclusive);
+    let mut small = Box::pin(shared.acquire(request(1)));
+    assert!(poll(&mut small).is_pending());
+    assert_eq!(reason(&shared), Some(PoolWait::ExclusiveRequest));
+    drop(solo);
+    drop(granted(&mut small));
+    assert_eq!(reason(&shared), None);
+
+    let single = llama(1, 100);
+    let _one = single.acquire(request(1)).await.unwrap();
+    let mut blocked = Box::pin(single.acquire(request(1)));
+    assert!(poll(&mut blocked).is_pending());
+    assert_eq!(reason(&single), Some(PoolWait::FreeSlot));
+
+    let padded = Ledger::new(Plan::Mac {
+        bytes: 800_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let _short = padded.acquire(request(8_192)).await.unwrap();
+    let mut long = Box::pin(padded.acquire(request(65_536)));
+    assert!(poll(&mut long).is_pending());
+    assert_eq!(reason(&padded), Some(PoolWait::BatchMemory));
+}
+
+#[tokio::test]
+async fn snapshot_prices_default_children_against_the_live_pool_without_reserving_slots() {
+    let ledger = llama(5, 726_784);
+    let price = |tokens| {
+        let mut rows = SlotSnapshot {
+            child: Some(request(tokens)),
+            ..Default::default()
+        };
+        ledger.snapshot(&mut rows);
+        rows.parallel_now
+    };
+    assert_eq!(price(262_144), Some(2));
+    assert_eq!(price(726_785), None);
+    assert_eq!(ledger.activity(), Activity::default());
+    let first = ledger.acquire(request(262_144)).await.unwrap();
+    assert_eq!(price(262_144), Some(1));
+    let mut second = ledger.acquire(request(262_144)).await.unwrap();
+    assert_eq!(price(262_144), Some(0));
+    assert_eq!(price(131_072), Some(1));
+    second.dispatched();
+    let drain = second.abandon();
+    assert_eq!(price(262_144), Some(0));
+    let mut waiting = Box::pin(ledger.acquire(request(262_144)));
+    assert!(poll(&mut waiting).is_pending());
+    assert_eq!(price(131_072), None);
+    assert!(poll(&mut waiting).is_pending());
+    drop(waiting);
+    ledger.confirm_idle(drain);
+    assert_eq!(price(262_144), Some(1));
+    ledger.lock().row_cap = Some(1);
+    let mut blocked = Box::pin(ledger.acquire(request(1)));
+    assert!(poll(&mut blocked).is_pending());
+    let mut rows = SlotSnapshot::default();
+    ledger.snapshot(&mut rows);
+    assert_eq!(
+        rows.pool.unwrap().waiting_for,
+        Some(quip_types::PoolWait::AdmissionLimit)
+    );
+    drop(blocked);
+    assert_eq!(price(1), Some(0));
+    drop(first);
+    assert_eq!(price(1), Some(1));
+    ledger.close();
+    assert_eq!(price(1), None);
 }

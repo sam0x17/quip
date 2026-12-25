@@ -230,7 +230,9 @@ impl StoreGate {
             tokens: window,
             exclusive: alone,
         };
-        let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
+        let report = |ahead, waiting_for: Option<quip_types::PoolWait>| {
+            name_route_wait(TurnWait::Queued { ahead, waiting_for })
+        };
         let reservation = self
             .ledger
             .acquire_at(request, position, Some(&report))
@@ -427,7 +429,9 @@ impl ResidencyGate {
         }
         // No stream or pending store remains. The reservation itself
         // cleans up its queue ticket on cancellation, including after grant.
-        let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
+        let report = |ahead, waiting_for: Option<quip_types::PoolWait>| {
+            name_route_wait(TurnWait::Queued { ahead, waiting_for })
+        };
         row.reservation = row
             .reservation
             .settle_reporting(tokens, Some(&report))

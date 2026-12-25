@@ -4380,7 +4380,10 @@ mod tests {
             let mut chat = inference(vec![]);
             chat.managed = Some(routes.clone());
             chat.journal = journal;
-            let status = chat.child_capacity(session).await.unwrap();
+            let status = chat
+                .child_capacity(session, || quip_store::AgentPolicy::new("test".into()))
+                .await
+                .unwrap();
             assert_eq!(status["model"], "qwen4-abliterated");
             assert_eq!(
                 chat.default_child_window("qwen4-abliterated"),
@@ -4396,14 +4399,20 @@ mod tests {
             assert!(status["note"].as_str().unwrap().contains("quip probe"));
             routes.stopped();
             assert_eq!(chat.default_child_window("qwen4-abliterated"), None);
-            let stopped = chat.child_capacity(session).await.unwrap();
+            let stopped = chat
+                .child_capacity(session, || quip_store::AgentPolicy::new("test".into()))
+                .await
+                .unwrap();
             assert!(stopped["full_window_tokens"].is_null());
             assert!(stopped.get("running").is_none());
             assert!(stopped["note"].as_str().unwrap().contains("stopped"));
             assert!(!routes.is_available());
             let (replacement, capacity) = generation(Some(524_288));
             routes.relaunch(replacement, capacity);
-            let measured = chat.child_capacity(session).await.unwrap();
+            let measured = chat
+                .child_capacity(session, || quip_store::AgentPolicy::new("test".into()))
+                .await
+                .unwrap();
             assert_eq!(measured["full_window_tokens"], 524_288);
             assert!(measured.get("fallback").is_none());
         }

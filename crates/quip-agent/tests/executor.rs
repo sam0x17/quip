@@ -4767,7 +4767,7 @@ async fn a_turn_waiting_for_a_slot_says_it_is_queued_until_the_slot_frees() {
     let queued = |observer: &RecordingTurnObserver| {
         observer.previews.lock().unwrap().iter().any(|item| {
             item.snapshot.phase == TurnPhase::WaitingForModel
-                && item.snapshot.wait == Some(TurnWait::Queued { ahead: 0 })
+                && item.snapshot.wait == Some(TurnWait::queued(0))
         })
     };
     let free_the_slot = async {

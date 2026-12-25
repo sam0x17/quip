@@ -164,7 +164,52 @@ async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
     let supervisor = &fixture.supervisor;
     let routes = supervisor.config.engine_routes.as_ref().unwrap();
     let chat = supervisor.chat_inference_for(&fixture.journal, &supervisor.turn_settings());
-    let status = chat.child_capacity(session).await.unwrap();
+    let policy = || {
+        supervisor
+            .coordination
+            .policy(supervisor.coordination.settings())
+    };
+    let status = chat.child_capacity(session, policy).await.unwrap();
+    assert_eq!(status["additional_agents"]["parallel_now"], 4);
+    assert_eq!(status["additional_agents"]["including_queued"], 8);
+    let mut limited = policy();
+    limited.root_fan_out = std::num::NonZeroU16::new(1);
+    let capped = chat
+        .child_capacity(session, || limited.clone())
+        .await
+        .unwrap();
+    assert_eq!(capped["additional_agents"]["including_queued"], 1);
+    assert_eq!(capped["additional_agents"]["parallel_now"], 1);
+    let first = std::cell::Cell::new(true);
+    let changed = chat
+        .child_capacity(session, || {
+            if first.replace(false) {
+                policy()
+            } else {
+                limited.clone()
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, capped);
+    assert!(
+        chat.child_capacity(session, || {
+            if first.replace(!first.get()) {
+                policy()
+            } else {
+                limited.clone()
+            }
+        })
+        .await
+        .is_err()
+    );
+    {
+        let _transition = routes.hold_transition();
+        let held = chat.child_capacity(session, policy).await.unwrap();
+        assert!(held["additional_agents"]["parallel_now"].is_null());
+        assert_eq!(held["additional_agents"]["including_queued"], 8);
+    }
+    assert_eq!(chat.child_capacity(session, policy).await.unwrap(), status);
     assert_eq!(status["chats_at_once"], 4);
     assert_eq!(status["full_windows_at_once"], 4);
     assert!(status.get("pool_tokens").is_none());
@@ -189,11 +234,90 @@ async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
         })
         .await
         .unwrap();
-    let dedicated = chat.child_capacity(session).await.unwrap();
+    let dedicated = chat.child_capacity(session, policy).await.unwrap();
+    assert!(dedicated["additional_agents"]["parallel_now"].is_null());
     assert!(dedicated.get("parallel_children").is_none());
     assert!(dedicated.get("full_windows_at_once").is_none());
     routes.withdraw(MODEL);
-    assert!(chat.child_capacity(session).await.is_err());
+    assert!(chat.child_capacity(session, policy).await.is_err());
+}
+
+#[tokio::test]
+async fn child_capacity_rechecks_the_worker_after_reading_parent_context() {
+    use crate::{capacity::elastic::rows_check::Rows, engine::omlx::ManagedInference};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        DedicatedWindow,
+        TurnBoundary,
+        RequestBoundary,
+        Probe,
+        Draining,
+        Relaunch,
+        ModelRemoval,
+    }
+    const MODEL: &str = "qwen4-abliterated";
+    let rows = Rows::new(4, 131_072).unwrap();
+    for change in [
+        Change::DedicatedWindow,
+        Change::TurnBoundary,
+        Change::RequestBoundary,
+        Change::Probe,
+        Change::Draining,
+        Change::Relaunch,
+        Change::ModelRemoval,
+    ] {
+        let fixture = mac_row_fixture(MODEL, rows).await;
+        let session = fixture.begin().await.session_id;
+        let supervisor = &fixture.supervisor;
+        let routes = supervisor.config.engine_routes.as_ref().unwrap();
+        let chat = supervisor.chat_inference_for(&fixture.journal, &supervisor.turn_settings());
+        let ordinary = routes.capacity();
+        let mut changed = false;
+        let status = chat
+            .child_capacity_with_context(
+                session,
+                supervisor
+                    .coordination
+                    .policy(supervisor.coordination.settings()),
+                |id| {
+                    let context = routes.choices_of(id);
+                    // Change the worker at the last engine read. All of these
+                    // preserve the ordinary catalog and apparent availability.
+                    match change {
+                        Change::DedicatedWindow => routes.withdraw_for_window(),
+                        Change::TurnBoundary => routes.hold_for_probe(false),
+                        Change::RequestBoundary => routes.hold_for_probe(true),
+                        Change::Probe => routes.withdraw_for_probe(),
+                        Change::Draining => routes.drain_worker(),
+                        Change::Relaunch => routes.relaunch(
+                            ManagedInference::checked_row_fixture(rows),
+                            ordinary.clone(),
+                        ),
+                        Change::ModelRemoval => routes.withdraw(MODEL),
+                    }
+                    changed = true;
+                    context
+                },
+            )
+            .await
+            .unwrap();
+        assert!(changed, "missing parent context read for {change:?}");
+        assert!(routes.is_available());
+        assert!(Arc::ptr_eq(&ordinary, &routes.capacity()));
+        assert_eq!(status["full_window_tokens"], rows.window);
+        assert_eq!(status["default_window_tokens"], rows.window);
+        assert!(status["additional_agents"]["parallel_now"].is_null());
+        for field in [
+            "chats_at_once",
+            "running",
+            "waiting",
+            "full_windows_at_once",
+            "parallel_children",
+        ] {
+            assert!(status.get(field).is_none(), "{change:?} kept {field}");
+        }
+    }
 }
 
 /// A measured Mac serves multiple sequences on a single instance. A
@@ -254,6 +378,12 @@ async fn automatic_root_limits_follow_the_live_mac_pool() {
         streams.push((route, lease));
     }
     assert_eq!(limits(), (32, 32), "occupied rows still count");
+    let session = fixture.begin().await.session_id;
+    let chat = supervisor.chat_inference_for(&fixture.journal, &supervisor.turn_settings());
+    let check = || chat.child_capacity(session, || policy(AgentSettings::default()));
+    let before = check().await.unwrap();
+    assert_eq!(before["additional_agents"]["parallel_now"], 14);
+    assert_eq!(before["additional_agents"]["including_queued"], 32);
     let mut error = ModelError::new(ErrorKind::MemoryAdmission, "out of memory");
     for (index, (route, _)) in streams.iter().enumerate() {
         let pool = route.gate.as_ref().unwrap().pool().unwrap();
@@ -262,6 +392,9 @@ async fn automatic_root_limits_follow_the_live_mac_pool() {
     assert_eq!(error.kind, ErrorKind::PoolPressure);
     assert_eq!(catalog().unwrap().max_requests, Some(15));
     assert_eq!(limits(), (30, 30));
+    let after = check().await.unwrap();
+    assert_eq!(after["additional_agents"]["parallel_now"], 13);
+    assert_eq!(after["additional_agents"]["including_queued"], 30);
     let load = routes.child_load(MODEL).unwrap();
     assert_eq!(load.fixed_row_window, Some(rows.window));
     assert_eq!(load.chats_at_once, 15);

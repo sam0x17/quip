@@ -631,7 +631,10 @@ mod tests {
             .unwrap();
         assert_eq!(fable["child_context"]["default_window_tokens"], 400_000);
         assert_eq!(fable["child_context"]["full_window_tokens"], 1_000_000);
-        let status = chat.child_capacity(session).await.unwrap();
+        let status = chat
+            .child_capacity(session, || quip_store::AgentPolicy::new("test".into()))
+            .await
+            .unwrap();
         assert_eq!(status["model"], "qwen");
         assert_eq!(status["backend"], "endpoint");
         assert!(status.get("chats_at_once").is_none());
@@ -644,7 +647,17 @@ mod tests {
             .call(move |store| store.set_chat_model_preferences(session, prefs, 1))
             .await
             .unwrap();
-        let external = chat.child_capacity(session).await.unwrap();
+        let external = chat
+            .child_capacity(session, || quip_store::AgentPolicy::new("test".into()))
+            .await
+            .unwrap();
+        assert!(external["additional_agents"]["parallel_now"].is_null());
+        assert!(
+            external["additional_agents"]["including_queued"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert_eq!(external["backend"], "external");
         assert_eq!(external["model"], id);
         assert_eq!(external["default_window_tokens"], 400_000);

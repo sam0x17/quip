@@ -2307,7 +2307,7 @@ impl Executor {
                                 continue 'request;
                             }
                             _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
-                            result = waits::named(progress, TurnWait::Queued { ahead: 0 }, wait) => result,
+                            result = waits::named(progress, TurnWait::queued(0), wait) => result,
                         };
                         if let Err(mut error) = settled {
                             if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {

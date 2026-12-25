@@ -278,7 +278,7 @@ impl Residency {
             notified.as_mut().enable();
             let step = self.step(id);
             name_route_wait(match &step {
-                Step::Queued(ahead) => TurnWait::Queued { ahead: *ahead },
+                Step::Queued(ahead) => TurnWait::queued(*ahead),
                 _ => TurnWait::Model,
             });
             match step {

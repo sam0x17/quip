@@ -3,8 +3,8 @@
 use super::{
     ChatInference, ChatModel, ContextRequest, SessionId, child_route_error, external_context,
 };
-use crate::engine::omlx::ChildLoad;
-use quip_store::ContextGrantTable;
+use crate::{engine::omlx::ChildLoad, execution::ContextChoices};
+use quip_store::{AgentPolicy, ContextGrantTable};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -94,6 +94,15 @@ struct Capacity<'a> {
     full_windows_at_once: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_children: Option<ParallelChildren>,
+    additional_agents: AdditionalAgents,
+}
+
+/// A point-in-time estimate for a default spawn. A null parallel count
+/// means the available evidence cannot price a request on this worker.
+#[derive(Serialize)]
+struct AdditionalAgents {
+    parallel_now: Option<u16>,
+    including_queued: u16,
 }
 
 /// An upper bound for independent requests on one shared worker. Running
@@ -203,9 +212,51 @@ impl ChatInference {
     pub(in crate::execution) async fn child_capacity(
         &self,
         session: SessionId,
+        policy: impl Fn() -> AgentPolicy,
     ) -> Result<Value, String> {
-        let (parent, observed) = self
-            .preferences_with_window(session)
+        // The journal read can span a settings change, a pressure cap or a
+        // worker replacement. Retry once if the limits used to count the
+        // remaining assignments no longer describe this worker.
+        let limits = |p: &AgentPolicy| {
+            (
+                p.max_depth,
+                p.max_fan_out,
+                p.root_fan_out,
+                p.root_descendants,
+            )
+        };
+        let mut current = policy();
+        for _ in 0..2 {
+            let before = limits(&current);
+            let capacity = self
+                .child_capacity_with_context(session, current, |id| self.context_of(id))
+                .await?;
+            current = policy();
+            if before == limits(&current) {
+                return Ok(capacity);
+            }
+        }
+        Err("Agent limits are changing. Check capacity again when they settle.".into())
+    }
+
+    pub(in crate::execution) async fn child_capacity_with_context(
+        &self,
+        session: SessionId,
+        policy: AgentPolicy,
+        context_of: impl FnOnce(&str) -> ContextChoices,
+    ) -> Result<Value, String> {
+        let snapshot = self
+            .managed
+            .as_ref()
+            .and_then(|routes| routes.child_load_snapshot());
+        let ((parent, observed), remaining) = self
+            .journal
+            .call(move |store| {
+                Ok((
+                    store.chat_model_preferences_with_window(session)?,
+                    store.agent_spawn_room(session, &policy)?,
+                ))
+            })
             .await
             .map_err(|e| e.to_string())?;
         let view = self.view();
@@ -225,32 +276,29 @@ impl ChatInference {
         if let Some(why) = child_route_error(&parent, row) {
             return Err(why.into());
         }
-        // A replacement can publish between the load and the grant reads.
-        // Omit live counts if they belong to a previous generation.
-        let generation = self.managed.as_ref().map(|routes| routes.capacity());
-        let (backend, load) = match (&row.external, &self.managed) {
+        let (backend, snapshot) = match (&row.external, &self.managed) {
             (Some(_), _) => ("external", None),
-            (None, Some(routes)) => ("local", routes.child_load(id)),
+            (None, Some(_)) => ("local", snapshot),
             (None, None) => ("endpoint", None),
         };
         let grants = self.grants();
         let windows = grants.windows(row);
-        let load = load.filter(|_| {
-            self.managed
-                .as_ref()
-                .zip(generation.as_ref())
-                .is_some_and(|(routes, previous)| {
-                    std::sync::Arc::ptr_eq(previous, &routes.capacity()) && routes.is_available()
-                })
-        });
+        let context = snapshot.as_ref().map(|_| context_of(id));
+        // Check publication after the last engine read. The ordinary child
+        // windows remain useful even if their worker has since gone away.
+        let child = windows
+            .default_window_tokens
+            .map(|tokens| (session, tokens));
+        let (load, mut parallel) = snapshot
+            .and_then(|snapshot| snapshot.current(id, child))
+            .map_or((None, None), |(load, room)| (Some(load), room));
         let mut full_windows_at_once = None;
         let mut parallel_children = None;
-        if let Some(load) = &load
+        if let (Some(load), Some(context)) = (&load, context)
             && (load.pool_tokens.is_some() || load.fixed_row_window.is_some())
             && let Some(full) = windows.full_window_tokens
             && let Some(table) = grants.table(id)
         {
-            let context = self.context_of(id);
             let target = context.target(id, &parent, observed.as_ref());
             // A saved larger window can require a separate generation.
             // Don't silently size it as a participant in the fixed rows.
@@ -260,6 +308,9 @@ impl ChatInference {
                 context.effective(target)
             };
             parallel_children = ParallelChildren::estimate(load, table, parent_window);
+            if parallel_children.is_none() {
+                parallel = None;
+            }
             full_windows_at_once = match load.pool_tokens {
                 Some(pool) => Some((pool / full).min(u64::from(load.chats_at_once))),
                 None => parallel_children
@@ -274,6 +325,14 @@ impl ChatInference {
             load,
             full_windows_at_once,
             parallel_children,
+            additional_agents: AdditionalAgents {
+                parallel_now: if remaining == 0 {
+                    Some(0)
+                } else {
+                    parallel.map(|n| n.min(remaining))
+                },
+                including_queued: remaining,
+            },
         })
         .map_err(|e| e.to_string())
     }

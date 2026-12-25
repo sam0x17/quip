@@ -175,6 +175,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             limit: 5,
             occupied: 2,
             queued: 1,
+            waiting_for: Some(quip_types::PoolWait::SharedContext),
             storing: 0,
             draining: 1,
             shared_tokens: Some(655_360),
@@ -275,6 +276,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             assert_eq!(pool["reserved_tokens"], 524_288);
             assert_eq!(pool["occupied"], 2);
             assert_eq!(pool["queued"], 1);
+            assert_eq!(pool["waiting_for"], "shared_context");
             let cap = &printed["data"]["gpu_budgets"][0];
             assert_eq!(cap["percent"], 75);
             assert_eq!(cap["budget_mib"], 18432);

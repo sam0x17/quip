@@ -109,9 +109,7 @@ impl Rank {
     fn wait_status(&self) -> quip_types::TurnWait {
         let waiters = self.0.orders();
         let ahead = waiters.waiting.range(..self.0.order.ticket).count();
-        quip_types::TurnWait::Queued {
-            ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
-        }
+        quip_types::TurnWait::queued(u32::try_from(ahead).unwrap_or(u32::MAX))
     }
 
     pub(in crate::engine) fn park(&self) {

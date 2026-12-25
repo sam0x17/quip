@@ -2599,8 +2599,11 @@ footprint when available.
 When a worker shares capacity, **Slots** shows occupied slots and the total.
 A slot stays occupied during a cache write or while cancellation finishes.
 A lower **limit** means memory pressure has reduced new admissions. The
-**slot queue** counts requests waiting for reservations. Other chats can
-still be waiting for a model or GPU. For a shared context cache, the token
+**slot queue** counts requests waiting for reservations. The dashboard
+shows what the first request by queue rank needs. A smaller request may
+run sooner if it fits. Each attached chat shows its own wait reason when
+available. Other chats can still be waiting for a model or GPU.
+For a shared context cache, the token
 counts show reserved windows and the usable budget across all cards. The
 same reservation counts once even when two cards share the work.
 
@@ -2608,7 +2611,10 @@ Use `quip status --json` or redirect output for one snapshot. The JSON
 reports the daemon and its durable event cursor, with the engine's `gpu_wait`
 while a turn waits for the GPU. The terminal chat shows that reason in
 its footer. Status reports capacity in `data.capacity` and live slot counts in
-`data.pool` when the worker reports them. Look for
+`data.pool` when the worker reports them. The optional
+`data.pool.waiting_for` field describes the first ranked request. For
+example, `shared_context` means the request needs more unreserved tokens
+even though a slot is free. Look for
 `data.models` for unfinished [model installs](#model-install-jobs),
 resumable failures and downloads that require a terminal.
 
@@ -8476,7 +8482,18 @@ Before spawning a child, the parent can call `agent_list` with
 `capacity=true` alone. The response describes default and full child
 windows on the parent's model. A stopped engine defers sizing until the
 first request. A managed engine reports running and waiting requests for
-that model. When a shared pool is loaded, the report includes its usable
+that model.
+
+Under `additional_agents`, `including_queued` gives the number of additional
+children the chat and its tree can accept under current agent limits.
+`parallel_now` estimates how many of those children can generate immediately
+at the default child window. For example, 2 parallel and 7 including queued
+means up to 7 more children in total. This leaves 5 that may have to wait.
+A null parallel count means Quip cannot give a reliable estimate, for
+example during a worker switch or when earlier requests may take the space.
+The check reserves nothing. Spawn permissions and workspace rules still apply.
+
+When a shared pool is loaded, the report includes its usable
 token budget and how many full windows can fit at once. A chat that uses
 a smaller window can leave room for another request. On a shared worker,
 `parallel_children` reports the parent's effective window and the number of

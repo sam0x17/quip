@@ -1010,7 +1010,7 @@ mod tests {
                     "Queued (2 ahead)… (0s • esc to interrupt, ctrl+d to close without stopping)",
                     TurnPreview {
                         text: String::new(),
-                        wait: Some(quip_types::TurnWait::Queued { ahead: 2 }),
+                        wait: Some(quip_types::TurnWait::queued(2)),
                         ..partial
                     },
                 ),

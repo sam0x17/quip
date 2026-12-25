@@ -144,9 +144,7 @@ impl Windows {
         let acquire = self.order.clone().acquire_owned();
         tokio::pin!(acquire);
         loop {
-            name_route_wait(TurnWait::Queued {
-                ahead: place.ahead(),
-            });
+            name_route_wait(TurnWait::queued(place.ahead()));
             tokio::select! {
                 biased;
                 turn = &mut acquire => return (turn.expect("window queue stays open"), place),
