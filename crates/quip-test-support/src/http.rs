@@ -1259,7 +1259,7 @@ pub fn check_request_clock(body: &mut Value) {
         let stamp = if let Some((stamp, notes)) = stamp.split_once("\nQuip chat memory file: ") {
             let (path, description) = notes.split_once('\n').unwrap();
             assert!(path.starts_with('/') && path.ends_with("/MEMORY.md"));
-            assert!(description.starts_with("[Quip] Use only this turn's path."));
+            assert!(description.starts_with("[Quip] Use this path for this chat."));
             stamp
         } else {
             stamp

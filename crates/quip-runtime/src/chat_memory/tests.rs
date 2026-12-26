@@ -483,3 +483,105 @@ fn late_filtering_preserves_a_conflicting_edit_and_another_writers_save() {
     assert!(!local.contains("/cut"));
     assert_eq!(fs::read_to_string(path.join(NOTES)).unwrap(), "Newer");
 }
+
+#[test]
+fn session_path_survives_a_turn_but_old_writers_and_grants_do_not() {
+    use std::io::Write;
+
+    let (_temp, memory, id, _) = fixture();
+    let first = memory.session_working(id).unwrap();
+    let path = first.path().to_owned();
+    fs::write(&path, "saved").unwrap();
+    let mut stale = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let backup = path.with_extension("md.bak");
+    fs::write(&backup, "old note").unwrap();
+    first.settle(|| true);
+    first.park();
+    assert!(!backup.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+
+    fs::write(&path, "late edit").unwrap();
+    let reviewer = memory.working(id).unwrap();
+    assert_ne!(reviewer.path(), path);
+    fs::write(reviewer.path(), "reviewed").unwrap();
+    reviewer.settle(|| true);
+
+    let second = memory.session_working(id).unwrap();
+    assert_eq!(second.path(), path);
+    stale.write_all(b"old descriptor").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "reviewed");
+    first.resume();
+    fs::write(&path, "second").unwrap();
+    assert!(first.flush().is_err());
+    assert!(first.notes().is_err());
+    assert_eq!(memory.read(id).unwrap(), "reviewed");
+    second.settle(|| true);
+    second.park();
+    memory.forget_working_files(&[id]);
+    assert!(!path.parent().unwrap().exists());
+    assert_eq!(memory.read(id).unwrap(), "second");
+}
+
+#[test]
+fn session_path_never_reuses_or_removes_a_replaced_directory() {
+    let (_temp, memory, id, _) = fixture();
+    let first = memory.session_working(id).unwrap();
+    fs::write(first.path(), "saved").unwrap();
+    first.settle(|| true);
+    first.park();
+    let dir = first.path().parent().unwrap();
+    let moved = tempfile::tempdir_in(dir.parent().unwrap()).unwrap();
+    fs::rename(dir, moved.path().join("retired")).unwrap();
+    fs::create_dir(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(first.path(), "other").unwrap();
+
+    let second = memory.session_working(id).unwrap();
+    assert_ne!(second.path(), first.path());
+    assert_eq!(fs::read_to_string(second.path()).unwrap(), "saved");
+    assert_eq!(fs::read_to_string(first.path()).unwrap(), "other");
+    fs::remove_file(first.path()).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn session_path_discards_rejected_edits_and_renews_secret_filtering() {
+    let (_temp, memory, id, _) = fixture();
+    let first = memory.session_working(id).unwrap();
+    fs::write(first.path(), "first /later").unwrap();
+    first.settle(|| true);
+    first.park();
+
+    let (filtered, vault) = active_fixture(memory.clone());
+    mark(&vault, "/later");
+    let next = filtered.session_working(id).unwrap();
+    assert_eq!(next.path(), first.path());
+    assert!(!fs::read_to_string(next.path()).unwrap().contains("/later"));
+    fs::write(next.path(), "disallowed").unwrap();
+    next.settle(|| false);
+    next.park();
+    assert!(!next.path().exists());
+    assert_eq!(memory.read(id).unwrap(), "first /later");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_idle_memory_watch_never_opens_the_file_to_poll_it() {
+    use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+    use std::mem::MaybeUninit;
+    let (_temp, memory, id, _) = fixture();
+    let copy = Arc::new(memory.session_working(id).unwrap());
+    let watch = copy.watch(|| true);
+    let events = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&events, copy.path(), WatchFlags::OPEN).unwrap();
+    // More than two periods of the former 400 ms poll.
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    let mut buffer = [MaybeUninit::uninit(); 512];
+    let mut reader = Reader::new(&events, &mut buffer);
+    assert!(matches!(reader.next(), Err(rustix::io::Errno::AGAIN)));
+    drop(copy);
+    tokio::time::timeout(Duration::from_secs(3), watch)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -345,7 +345,9 @@ Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon'
 
 Each chat can save up to 1 MiB of UTF-8 Markdown. When permissions and context space allow, Quip supplies the model with the temporary path and up to the first 4 KiB of notes. Keep a short index and the most useful facts at the top. The agent can search and edit the rest on demand with ordinary file tools. An oversized edit leaves the last saved copy intact. Shorten the temporary file during the same turn to save the change.
 
-The daemon watches the working copy during the turn and saves validated changes atomically outside the checkout. If another writer changed the saved copy, Quip refuses to overwrite it. Keep secrets out of memory. As with other tool use, explicit reads and edits can remain in saved history even after a note is removed.
+A saved chat keeps the same private working path across turns while the daemon is running. Quip refreshes it from the saved notes at the start of each turn. A restart, a missing directory or a rejected edit can give the chat a new path. Use the path Quip supplies in the current context. A path change alone does not mean the notes were lost.
+
+During a turn the daemon listens for filesystem notifications on Linux and macOS, including when an editor replaces the file. It validates changes and saves them atomically outside the checkout. It also checks at tool completion and turn end, even if a watch is unavailable. Edits made to the working copy while the chat is idle are discarded on the next turn. If another writer changed the saved copy, Quip refuses to overwrite it. Keep secrets out of memory. As with other tool use, explicit reads and edits can remain in saved history even after a note is removed.
 
 Older chats offer an optional memory review. Press **F9** or click the offer to see the exact assignment. **Later** dismisses the preview. **Skip** declines the migration for this chat. Opening the chat starts no review.
 

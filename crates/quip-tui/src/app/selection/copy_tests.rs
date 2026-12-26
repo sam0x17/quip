@@ -828,6 +828,25 @@ fn raw_markdown_preserves_complete_blocks_before_the_row_limit() {
 }
 
 #[test]
+fn raw_markdown_selection_stops_before_clipped_quote_punctuation() {
+    // The rules and their spacing fill the remaining rows. The last
+    // quote is entirely off screen. Both contain only layout bytes.
+    let source = format!(
+        "{}\n**Start**\n\n{}\n> :---:",
+        "earlier\n".repeat(20),
+        "> ---\n".repeat(2200)
+    );
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, &source)], 42);
+        assert!(!drawn.screen().iter().any(|row| row.contains(":---:")));
+        let copied = drawn.copy(drawn.find("Start"), drawn.find_end("Start"));
+        assert_eq!(copied.len(), "**Start**".len());
+        assert_eq!(copied, "**Start**");
+        assert!(!drawn.copy_all().contains(":---:"));
+    }
+}
+
+#[test]
 fn raw_markdown_one_substitution_preserves_independent_blocks() {
     let source = "**X**\n\n| A | B |\n|---|---|\n| x | 界 |\n\n*Y*";
     for role in [Role::Assistant, Role::User] {

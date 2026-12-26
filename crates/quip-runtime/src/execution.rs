@@ -1260,6 +1260,8 @@ impl Supervisor {
         // Deleted chats keep no estimate, seal or cached provider state.
         self.external.forget(&family);
         if ephemeral.is_none() {
+            let memory = self.coordination.memory.clone();
+            let _ = tokio::task::spawn_blocking(move || memory.forget_working_files(&family)).await;
             // The deleted chats' background jobs stop with them.
             self.jobs
                 .kill_orphans()
@@ -1996,6 +1998,7 @@ impl Supervisor {
         };
         let task = self.tasks.spawn(async move {
             let mut watch = None;
+            let mut session_file = None;
             let _registration = registration;
             let result = async {
                 if let Some(mut tools) = coordinated {
@@ -2003,6 +2006,7 @@ impl Supervisor {
                         tools.writable = permissions.files == AgentFileAccess::ReadWrite;
                         tools.start_memory(lease, child.as_ref(), secrets).await?;
                         watch = tools.watch_memory();
+                        session_file = tools.session_file();
                     }
                     executor.coordinated = Some(Arc::new(tools));
                 }
@@ -2115,7 +2119,13 @@ impl Supervisor {
                     executor.settle_memory().await;
                 }
                 if let Some(tools) = executor.coordinated.take() {
-                    tokio::task::spawn_blocking(move || drop(tools));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(file) = session_file {
+                            file.park();
+                        }
+                        drop(tools);
+                    })
+                    .await;
                 }
             }
             (lease, result)

@@ -43,7 +43,7 @@ impl MailViews {
 }
 
 pub(super) struct Coordination {
-    memory: Memory,
+    pub(super) memory: Memory,
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,

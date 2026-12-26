@@ -1,8 +1,9 @@
-//! The stable file lives in the daemon's state directory. The only path
-//! given to the model is a private, disposable copy for one execution.
+//! Reuse a saved chat's private working path across turns. The authoritative
+//! notes, permission checks and secret filtering are fresh on every checkout.
 use super::*;
 use rustix::fs::{Mode, OFlags};
 use std::{
+    collections::HashMap,
     fs::File,
     io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -10,7 +11,57 @@ use std::{
     time::Duration,
 };
 
+// Keep only the directory between runs. No open descriptor, permission
+// grant, secret filter, save baseline or watcher survives with it.
+pub(super) type Idle = Mutex<HashMap<SessionId, Folder>>;
+
+pub(super) struct Folder {
+    temp: tempfile::TempDir,
+    dev: u64,
+    ino: u64,
+}
+
+impl Folder {
+    fn create() -> Result<(Self, Directory), String> {
+        let temp = tempfile::Builder::new()
+            .prefix("quip-memory-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|_| STORAGE)?;
+        let directory = Directory::open(temp.path())
+            .map_err(storage_error)?
+            .ok_or(STORAGE)?;
+        let meta = directory.descriptor().metadata().map_err(|_| STORAGE)?;
+        Ok((
+            Self {
+                temp,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+            directory,
+        ))
+    }
+
+    fn reopen(self) -> Option<(Self, Directory)> {
+        let directory = Directory::open(self.temp.path()).ok()??;
+        let meta = directory.descriptor().metadata().ok()?;
+        (meta.dev() == self.dev && meta.ino() == self.ino).then_some((self, directory))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // Never let TempDir recursively clean an unrelated replacement.
+        if !fs::symlink_metadata(self.temp.path())
+            .is_ok_and(|meta| meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino)
+        {
+            self.temp.disable_cleanup(true);
+        }
+    }
+}
+
 struct Baseline {
+    folder: Option<Folder>,
     // Recall may have filtered a value that was unknown at the last save.
     stored: Stamp,
     shown: Stamp,
@@ -24,22 +75,37 @@ pub(crate) struct Working {
     directory: Directory,
     path: PathBuf,
     last: Mutex<Baseline>,
-    _private: tempfile::TempDir,
+    closed: tokio::sync::watch::Sender<()>,
 }
 
 impl Memory {
+    pub(crate) fn forget_working_files(&self, family: &[SessionId]) {
+        if let Ok(mut idle) = self.idle.lock() {
+            let removed: Vec<_> = family.iter().filter_map(|id| idle.remove(id)).collect();
+            drop(idle);
+            drop(removed);
+        }
+    }
+
+    // A reviewer writes the parent's notes under an independent grant.
+    // It must never borrow or return the parent's ordinary directory.
     pub(crate) fn working(&self, id: SessionId) -> Result<Working, String> {
+        self.prepare(id, None)
+    }
+
+    pub(crate) fn session_working(&self, id: SessionId) -> Result<Working, String> {
+        let folder = self.idle.lock().map_err(|_| STORAGE)?.remove(&id);
+        self.prepare(id, folder)
+    }
+
+    fn prepare(&self, id: SessionId, folder: Option<Folder>) -> Result<Working, String> {
         let revocations = self.revocations()?;
         let saved = self.load(id)?;
         self.check_revocations(revocations)?;
-        let temp = tempfile::Builder::new()
-            .prefix("quip-memory-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(|_| STORAGE)?;
-        let directory = Directory::open(temp.path())
-            .map_err(storage_error)?
-            .ok_or(STORAGE)?;
+        let (folder, directory) = match folder.and_then(Folder::reopen) {
+            Some(pair) => pair,
+            None => Folder::create()?,
+        };
         for component in directory.path().ancestors() {
             outside_repository(component)?;
         }
@@ -50,6 +116,8 @@ impl Memory {
         {
             return Err(STORAGE.into());
         }
+        // Replace even an unchanged file. Edits made while idle and handles
+        // still open in a previous command must not carry into this run.
         directory
             .write(NOTES, saved.text.as_bytes(), || {
                 self.validate(&saved.text)
@@ -63,11 +131,12 @@ impl Memory {
             directory,
             path,
             last: Mutex::new(Baseline {
+                folder: Some(folder),
                 stored: saved.original,
                 shown: saved.visible,
                 settled: false,
             }),
-            _private: temp,
+            closed: tokio::sync::watch::channel(()).0,
         })
     }
 }
@@ -144,6 +213,9 @@ impl Working {
 
     pub(crate) fn notes(&self) -> Result<String, String> {
         let mut last = self.last.lock().map_err(|_| STORAGE)?;
+        if last.folder.is_none() {
+            return Err(STORAGE.into());
+        }
         let mut saved = self.source.load(self.id)?;
         if saved.original != last.stored || saved.visible != last.shown {
             // A reviewer and the parent can both be active. Refresh a clean
@@ -215,8 +287,54 @@ impl Working {
     }
 
     pub(crate) fn resume(&self) {
-        if let Ok(mut last) = self.last.lock() {
+        if let Ok(mut last) = self.last.lock()
+            && last.folder.is_some()
+        {
             last.settled = false;
+        }
+    }
+
+    // Called once, after the executor has finished (including any queued
+    // input). Fence late workers before passing the path to the next run.
+    pub(crate) fn park(&self) {
+        let Ok(mut last) = self.last.lock() else {
+            return;
+        };
+        let Some(folder) = last.folder.take() else {
+            return;
+        };
+        if !last.settled
+            || !self
+                .sample()
+                .is_ok_and(|s| s.original == last.shown && s.visible == s.original)
+        {
+            last.settled = true;
+            return;
+        }
+        drop(last);
+        // Editors can leave backup copies of previous notes. Only retain
+        // MEMORY.md, and unlink siblings relative to the pinned directory.
+        let Ok(entries) = fs::read_dir(self.directory.path()) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return };
+            let name = entry.file_name();
+            if name != NOTES
+                && rustix::fs::unlinkat(
+                    self.directory.descriptor(),
+                    &name,
+                    rustix::fs::AtFlags::empty(),
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Ok(mut idle) = self.source.idle.lock() {
+            let previous = idle.insert(self.id, folder);
+            drop(idle);
+            drop(previous);
         }
     }
 
@@ -245,25 +363,37 @@ impl Working {
         Some(next.original)
     }
 
-    /// Tool boundaries flush synchronously. For longer commands and editor
-    /// renames, also detect changes that stay stable across two samples.
+    /// Tool completion and settlement still save synchronously, including
+    /// when the OS cannot provide a watch. Only sample in response to events.
     pub(crate) fn watch(
         self: &Arc<Self>,
         allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
+        let mut closed = self.closed.subscribe();
         let allowed = Arc::new(allowed);
+        let changes = changes::Changes::new(self.directory.path());
         tokio::spawn(async move {
-            let mut candidate = None;
+            let Ok(mut changes) = changes else { return };
             loop {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                let Some(copy) = weak.upgrade() else { break };
-                let permitted = allowed.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || copy.observe(candidate, || permitted()))
-                        .await;
-                let Ok(next) = result else { break };
-                candidate = next;
+                tokio::select! {
+                    _ = closed.changed() => break,
+                    result = changes.changed() => if result.is_err() { break },
+                }
+                // Coalesce bursts and confirm a stable sample before publishing.
+                // A refused edit waits for another write, never a retry loop.
+                let mut candidate = None;
+                for _ in 0..2 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let Some(copy) = weak.upgrade() else { return };
+                    let permitted = allowed.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        copy.observe(candidate, || permitted())
+                    })
+                    .await;
+                    let Ok(Some(next)) = result else { break };
+                    candidate = Some(next);
+                }
             }
         })
     }

@@ -70,7 +70,7 @@ async fn finish(client: &mut Client, run: &Run, stream: &mut TcpStream) {
     );
 }
 
-async fn store_note(client: &mut Client, listener: &TcpListener, session: &Session) {
+async fn store_note(client: &mut Client, listener: &TcpListener, session: &Session) -> String {
     let run = settings::turn(client, session, "Remember the service name.").await;
     let (mut stream, first) = wire(listener).await;
     let path = working_path(&first);
@@ -87,6 +87,7 @@ async fn store_note(client: &mut Client, listener: &TcpListener, session: &Sessi
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "write");
     assert!(!calls[0].outcome.as_ref().unwrap().is_error);
+    path
 }
 
 #[tokio::test]
@@ -96,7 +97,7 @@ async fn saved_notes_follow_only_their_chat_and_forget_stops_recall() {
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let session = fixture.session(&mut client).await;
     no_offer(&mut client, session.id).await;
-    store_note(&mut client, &listener, &session).await;
+    let path = store_note(&mut client, &listener, &session).await;
     no_offer(&mut client, session.id).await;
     let notes = fixture
         .paths
@@ -110,16 +111,20 @@ async fn saved_notes_follow_only_their_chat_and_forget_stops_recall() {
     let other = fixture.session(&mut client).await;
     let run = settings::turn(&mut client, &other, "What do you know?").await;
     let (mut stream, other_body) = wire(&listener).await;
+    assert_ne!(working_path(&other_body), path);
     assert_recall(&other_body, false);
     assert!(!other_body["messages"].to_string().contains(NOTE));
     finish(&mut client, &run, &mut stream).await;
+    assert_eq!(fs::read_to_string(&path).unwrap().trim_end(), NOTE);
     drop(client);
     daemon.stop().await;
+    assert!(!PathBuf::from(&path).exists());
 
     let (daemon, mut client) = fixture.start(&endpoint).await;
     no_offer(&mut client, session.id).await;
     let run = settings::turn(&mut client, &session, "Forget the service name.").await;
     let (mut stream, resumed) = wire(&listener).await;
+    assert_ne!(working_path(&resumed), path);
     assert_recall(&resumed, true);
     reply(
         &mut stream,
@@ -149,10 +154,11 @@ async fn ordinary_search_and_in_place_edit_sync_through_the_daemon() {
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let session = fixture.session(&mut client).await;
-    store_note(&mut client, &listener, &session).await;
+    let path = store_note(&mut client, &listener, &session).await;
     let run = settings::turn(&mut client, &session, "Correct our service name.").await;
     let (mut stream, first) = wire(&listener).await;
-    let path = working_path(&first);
+    // Use the exact path from the previous turn for both tools.
+    assert_eq!(working_path(&first), path);
     reply(
         &mut stream,
         &tool(
@@ -200,7 +206,7 @@ async fn large_memory_has_a_small_preview_and_a_searchable_editable_tail() {
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let session = fixture.session(&mut client).await;
-    store_note(&mut client, &listener, &session).await;
+    let path = store_note(&mut client, &listener, &session).await;
     let saved = fixture
         .paths
         .state
@@ -222,7 +228,8 @@ async fn large_memory_has_a_small_preview_and_a_searchable_editable_tail() {
     )
     .await;
     let (mut stream, first) = wire(&listener).await;
-    let path = working_path(&first);
+    assert_eq!(working_path(&first), path);
+    assert_eq!(fs::read_to_string(&path).unwrap(), notes);
     let preview = suffix(&first);
     assert!(preview.contains(prefix.trim_end()));
     assert!(preview.contains("More notes in MEMORY.md"));
@@ -325,7 +332,7 @@ async fn only_an_explicit_spawn_request_shares_the_parent_notes() {
         let (listener, endpoint) = listener().await;
         let (daemon, mut client) = fixture.start(&endpoint).await;
         let parent = fixture.session(&mut client).await;
-        store_note(&mut client, &listener, &parent).await;
+        let path = store_note(&mut client, &listener, &parent).await;
         settings::turn(&mut client, &parent, "Delegate this check.").await;
         let (mut stream, _) = wire(&listener).await;
         let objective = "Inspect the fixture.";
@@ -346,9 +353,11 @@ async fn only_an_explicit_spawn_request_shares_the_parent_notes() {
             Some(objective)
         );
         assert_recall(&body, inherit);
+        assert_ne!(working_path(&body), path);
         assert_eq!(body["messages"].to_string().contains(NOTE), inherit);
         agents::say(&mut stream, "Checked.").await;
-        let (mut stream, _) = wire(&listener).await;
+        let (mut stream, parent_body) = wire(&listener).await;
+        assert_eq!(working_path(&parent_body), path);
         let resumed = agents::active_run(&mut client, parent.id).await;
         finish(&mut client, &resumed, &mut stream).await;
         daemon.stop().await;
@@ -860,7 +869,8 @@ async fn review_across_compaction(case: Review) {
     else {
         panic!("expected approved reviewer")
     };
-    let (mut stream, _) = Box::pin(wire(&listener)).await;
+    let (mut stream, first) = Box::pin(wire(&listener)).await;
+    let review_path = working_path(&first);
     let reviewer = Box::pin(agents::active_run(&mut client, child)).await;
     let mut summaries = 0;
     let mut pages = 0;
@@ -997,6 +1007,16 @@ async fn review_across_compaction(case: Review) {
             .await
             .is_err()
     );
+    if case == Review::Recover {
+        // The reviewer updated the parent's notes, but its grant covered
+        // only its own temporary copy, even within the same daemon.
+        let run = Box::pin(settings::turn(&mut client, &parent, "Continue.")).await;
+        let (mut stream, body) = Box::pin(wire(&listener)).await;
+        let path = working_path(&body);
+        assert_ne!(path, review_path);
+        assert_eq!(fs::read_to_string(path).unwrap().trim_end(), REVIEW_NOTE);
+        Box::pin(finish(&mut client, &run, &mut stream)).await;
+    }
     daemon.stop().await;
 }
 

@@ -35,6 +35,7 @@ const EDITIONS: &[&[&str]] = &[
         "Mac capacity reports can include timings for simultaneous requests.",
     ],
     &[
+        "Quip keeps the same MEMORY.md path across turns and watches for edits.",
         "Use /agents clear to hide finished agents. /agents history shows them again.",
         "Copy keeps more Markdown, tabs and line breaks in long or narrow messages.",
     ],

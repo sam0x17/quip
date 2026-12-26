@@ -339,15 +339,29 @@ impl ModelCoordination {
         let source = self.coordination.memory.clone().with_secrets(secrets);
         // Only the ordinary working copy is optional. Failure to check a
         // review grant above must stop execution before project discovery.
-        let working = tokio::task::spawn_blocking(move || source.working(id))
-            .await
-            .unwrap_or_else(|_| Err("Could not prepare chat memory.".to_owned()));
+        let review = self.review.is_some();
+        let working = tokio::task::spawn_blocking(move || {
+            if review {
+                source.working(id)
+            } else {
+                source.session_working(id)
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("Could not prepare chat memory.".to_owned()));
         match working {
             Ok(copy) => self.working = Some(Arc::new(copy)),
             Err(error) if self.review.is_some() => return Err(error),
             Err(_) => {}
         }
         Ok(())
+    }
+
+    pub(in crate::execution) fn session_file(&self) -> Option<Arc<Working>> {
+        self.working
+            .as_ref()
+            .filter(|_| self.review.is_none())
+            .cloned()
     }
 
     pub(in crate::execution) fn watch_memory(&self) -> Option<tokio::task::JoinHandle<()>> {

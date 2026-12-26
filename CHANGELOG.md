@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- Quip keeps a chat’s working `MEMORY.md` path across turns and uses
+  filesystem notifications on Linux and macOS to detect edits.
 - Use `/agents clear` to hide finished agents in this chat. `/agents history`
   shows the full list. A new task brings an agent back automatically.
 - Open `/agents` to see how many more agents could run now and how many

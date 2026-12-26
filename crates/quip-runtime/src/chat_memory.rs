@@ -7,6 +7,7 @@ use crate::settings::{
 };
 use quip_agent::redact::SecretRedactor;
 use quip_secrets::KnownSecrets;
+mod changes;
 mod working;
 use quip_types::{BranchId, NodeId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,11 @@ const STORAGE: &str = "Cannot access private chat memory. Check the Quip state d
 pub(crate) struct Memory {
     state: PathBuf,
     secrets: Option<Arc<SecretRedactor>>,
+    idle: Arc<working::Idle>,
 }
 
 // Compare an edit by its original bytes, even when two edits would
-// produce the same public text. Never retain a raw sample between polls.
+// produce the same public text. Never retain a raw sample between notifications.
 type Stamp = [u8; 32];
 
 fn stamp(text: &str) -> Stamp {
@@ -98,6 +100,7 @@ impl Memory {
         Self {
             state: state.to_owned(),
             secrets: None,
+            idle: Arc::default(),
         }
     }
 

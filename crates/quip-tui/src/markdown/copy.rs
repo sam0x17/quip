@@ -250,13 +250,6 @@ impl Document {
     }
 
     pub(super) fn attach(text: &str, source: &str, nodes: &[Node<'_>], rows: &mut Rows) {
-        // A placeholder may have shifted later offsets within its block.
-        // Discard those pieces before checking source boundaries.
-        for range in &rows.plain_blocks {
-            for row in &mut rows.sources[range.clone()] {
-                row.pieces = None;
-            }
-        }
         let mut doc = Self {
             text: source.to_owned(),
             bytes: source
@@ -283,6 +276,14 @@ impl Document {
                 .collect();
         }
         doc.syntax(nodes);
+        // A selection can expand into layout bytes even without a drawn
+        // piece. Exclude the fallback block from both mappings.
+        for block in &rows.plain_blocks {
+            doc.bytes[block.source.clone()].fill(Byte::Hidden);
+            for row in &mut rows.sources[block.rows.clone()] {
+                row.pieces = None;
+            }
+        }
         let mut found = false;
         for row in &rows.sources {
             for part in row.pieces.as_deref().unwrap_or_default() {
@@ -298,8 +299,8 @@ impl Document {
             for row in &mut rows.sources {
                 row.markdown = Some(doc.clone());
             }
-            for range in &rows.plain_blocks {
-                for row in &mut rows.sources[range.clone()] {
+            for block in &rows.plain_blocks {
+                for row in &mut rows.sources[block.rows.clone()] {
                     row.markdown = None;
                 }
             }

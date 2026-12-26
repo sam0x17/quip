@@ -1839,7 +1839,7 @@ impl Executor {
                         // Keep notes out of saved messages and stable prefixes.
                         hint.push_str("\nQuip chat memory file: ");
                         hint.push_str(path);
-                        hint.push_str("\n[Quip] Use only this turn's path. ");
+                        hint.push_str("\n[Quip] Use this path for this chat. Quip restores saved notes here each turn, even if the path changes after a restart. ");
                         if tools.memory_migration()
                             || prepared_permissions
                                 .is_none_or(|p| p.files == AgentFileAccess::ReadWrite)

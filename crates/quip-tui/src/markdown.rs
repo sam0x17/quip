@@ -308,7 +308,13 @@ struct Rows {
     substituted: bool,
     /// Top-level blocks whose end or byte offsets are uncertain.
     /// Keep their visible spelling without discarding adjacent Markdown.
-    plain_blocks: Vec<Range<usize>>,
+    plain_blocks: Vec<PlainBlock>,
+}
+
+#[derive(Clone)]
+struct PlainBlock {
+    rows: Range<usize>,
+    source: Range<usize>,
 }
 
 impl Rows {
@@ -442,13 +448,23 @@ impl Renderer<'_> {
                 // Keep the blank line between different copy modes with
                 // the plain rows. The source mapping skips that block.
                 if let Some(last) = lines.plain_blocks.last_mut()
-                    && last.end == previous_end
+                    && last.rows.end == previous_end
                 {
-                    last.end = lines.sources.len();
+                    last.rows.end = lines.sources.len();
                 }
                 let end = lines.len() + next.len();
                 if next.substituted || end == MAX_ROWS {
-                    lines.plain_blocks.push(previous_end..end);
+                    // At the row limit, later blocks have no rows at all.
+                    // A substitution affects only the current block.
+                    let source_end = if end == MAX_ROWS {
+                        self.source.len()
+                    } else {
+                        nodes[index - 1].range.end
+                    };
+                    lines.plain_blocks.push(PlainBlock {
+                        rows: previous_end..end,
+                        source: first.range.start..source_end,
+                    });
                 }
             }
             lines.append(&mut next);
