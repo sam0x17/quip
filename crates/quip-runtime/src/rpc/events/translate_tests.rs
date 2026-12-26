@@ -1180,12 +1180,14 @@ fn chat_changes_write_their_records() {
     let mut chat = Chat::new();
     let queue = vec![
         QueuedInputPreview {
+            waiting_for_workspace: false,
             id: None,
             goal_id: None,
             kind: QueuedInputKind::Steering,
             preview: "stop".into(),
         },
         QueuedInputPreview {
+            waiting_for_workspace: false,
             id: None,
             goal_id: None,
             kind: QueuedInputKind::FollowUp,

@@ -140,9 +140,9 @@ pub(crate) fn validate_command(
     blobs: Option<&BlobStore>,
 ) -> Result<()> {
     match command {
-        Command::QueueInput { input, .. } | Command::QueueGoalInput { input, .. } => {
-            verify(input, blobs)?
-        }
+        Command::QueueInput { input, .. }
+        | Command::QueueWorkspaceInput { input, .. }
+        | Command::QueueGoalInput { input, .. } => verify(input, blobs)?,
         Command::BeginTurn {
             session_id,
             branch_id,

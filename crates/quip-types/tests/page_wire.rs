@@ -187,3 +187,156 @@ fn agent_capacity_is_an_opt_in_on_the_existing_list_request() {
         assert_eq!(additional_agents, room);
     }
 }
+
+#[test]
+fn compact_history_is_an_opt_in_on_the_existing_branch_request() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum PreviousAction {
+        ReadBranch {
+            branch_id: BranchId,
+            before: Option<NodeId>,
+            limit: u32,
+        },
+    }
+
+    let old = json!({"type":"read_branch","data":{
+        "branch_id":BRANCH,"before":NODE,"limit":100
+    }});
+    let plain: ClientAction = serde_json::from_value(old.clone()).unwrap();
+    assert!(matches!(
+        plain,
+        ClientAction::ReadBranch { compact: false, .. }
+    ));
+    assert_eq!(serde_json::to_value(plain).unwrap(), old);
+
+    let request = serde_json::to_value(ClientAction::ReadBranch {
+        branch_id: BRANCH.parse().unwrap(),
+        before: Some(NODE.parse().unwrap()),
+        limit: 100,
+        compact: true,
+    })
+    .unwrap();
+    assert_eq!(request["data"]["compact"], true);
+    let PreviousAction::ReadBranch {
+        branch_id,
+        before,
+        limit,
+    } = serde_json::from_value(request).unwrap();
+    assert_eq!(branch_id.to_string(), BRANCH);
+    assert_eq!(before.unwrap().to_string(), NODE);
+    assert_eq!(limit, 100);
+}
+
+fn history_pair() -> [ConversationNode; 2] {
+    let older = ConversationNode {
+        id: NODE.parse().unwrap(),
+        parent: Some(NodeId::new()),
+        session_id: SESSION.parse().unwrap(),
+        branch_id: BRANCH.parse().unwrap(),
+        payload: NodePayload::Message(Message::text(Role::User, "one\n\ttwo")),
+        created_at: 1_700_000_000_000,
+        step_ms: None,
+    };
+    let newer = ConversationNode {
+        id: NodeId::new(),
+        parent: Some(older.id),
+        payload: NodePayload::ContextEdit {
+            target: older.id,
+            replacement: None,
+        },
+        created_at: older.created_at + 1,
+        step_ms: Some(0),
+        ..older.clone()
+    };
+    [newer, older]
+}
+
+#[test]
+fn compact_history_round_trips_the_page_boundary_content_and_timing() {
+    for parent in [None, Some(NodeId::new())] {
+        let mut nodes = history_pair();
+        nodes[1].parent = parent;
+        let plain = serde_json::to_vec(&ServerResult::Nodes(nodes.to_vec())).unwrap();
+        let wire = serde_json::to_vec(&BranchPage::reply(nodes.to_vec())).unwrap();
+        assert!(wire.len() < plain.len());
+        let ServerResult::BranchPage(page) = serde_json::from_slice(&wire).unwrap() else {
+            panic!("expected shared branch identifiers");
+        };
+        nodes.reverse();
+        assert_eq!(page.into_chronological().unwrap(), nodes);
+    }
+}
+
+#[test]
+fn compact_history_falls_back_when_nodes_cannot_share_a_header() {
+    let [newer, older] = history_pair();
+    let ordinary = |nodes: Vec<ConversationNode>| {
+        let reply = BranchPage::reply(nodes.clone());
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            json!({"type":"nodes","data":nodes})
+        );
+    };
+    ordinary(vec![]);
+    ordinary(vec![older.clone()]);
+    let mut fork = older.clone();
+    fork.branch_id = BranchId::new();
+    ordinary(vec![newer.clone(), fork]);
+    let mut foreign = older.clone();
+    foreign.session_id = SessionId::new();
+    ordinary(vec![newer.clone(), foreign]);
+    let mut gap = older;
+    gap.id = NodeId::new();
+    ordinary(vec![newer, gap]);
+}
+
+#[test]
+fn compact_history_keeps_the_same_json_depth_for_imported_entries() {
+    let mut nodes = history_pair();
+    let request_id = CommandId::new();
+    let readable = |result| {
+        let wire = serde_json::to_vec(&ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id,
+            result: Ok(result),
+        })
+        .unwrap();
+        serde_json::from_slice::<ServerResponse>(&wire).is_ok()
+    };
+    let mut nested = json!(null);
+    let mut covered = false;
+    for depth in 1..=128 {
+        nested = serde_json::Value::Array(vec![nested]);
+        if depth < 110 {
+            continue;
+        }
+        nodes[0].payload = NodePayload::ImportedOpaque {
+            source_format: "test".into(),
+            original: nested.clone(),
+        };
+        if readable(ServerResult::Nodes(nodes.to_vec())) {
+            covered = true;
+            assert!(readable(BranchPage::reply(nodes.to_vec())), "depth {depth}");
+        }
+    }
+    assert!(covered);
+}
+
+#[test]
+fn compact_history_rejects_missing_or_repeated_origins() {
+    let mut data = serde_json::to_value(BranchPage::reply(history_pair().to_vec())).unwrap();
+    let origin = data["data"][1]["origin"].take();
+    assert_eq!(origin["session_id"], SESSION);
+    assert_eq!(origin["branch_id"], BRANCH);
+    let invalid = |data| {
+        let ServerResult::BranchPage(page) = serde_json::from_value(data).unwrap() else {
+            panic!("expected a compact page");
+        };
+        assert!(page.into_chronological().is_none());
+    };
+    invalid(data.clone());
+    data["data"][1]["origin"] = origin.clone();
+    data["data"][0]["origin"] = origin;
+    invalid(data);
+}

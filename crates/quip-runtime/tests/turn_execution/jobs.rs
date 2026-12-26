@@ -1492,8 +1492,11 @@ async fn cancel_and_delete_kill_jobs() {
     assert!(
         matches!(
             &refused,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
-                if message == "a shared child is still working in this directory"
+            RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::Conflict,
+                detail: Some(ErrorDetail::WorkspaceBusy),
+                ..
+            })
         ),
         "{refused:?}"
     );
@@ -1751,6 +1754,132 @@ async fn a_shared_writer_starts_beside_an_answer_run() {
     })
     .await;
     assert_no_unknown_effects(&mut client, &[root.id, finished.id, writer.id]).await;
+    daemon.stop().await;
+}
+
+/// A saved prompt has priority over the completion mail that releases it.
+/// Replaying its receipt, even after delivery, must never start more work.
+#[tokio::test]
+async fn idle_parent_queues_messages_once_while_its_shared_writer_runs() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (1, 1))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let writer = spawn_shared_child(&mut client, root.id, "Edit the fixture.").await;
+    let mut requests = Requests::new(&listener);
+    let (mut writing, _) = requests.child().await;
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: root.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let mut start = prompt(&root, branch.context_revision);
+    let Command::BeginTurn { message, .. } = &mut start.command else {
+        unreachable!()
+    };
+    *message = Message::text(Role::User, NEWS);
+    assert!(matches!(
+        bounded(client.request(ClientAction::StartTurn(Box::new(start)))).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::Conflict,
+            detail: Some(ErrorDetail::WorkspaceBusy),
+            ..
+        }))
+    ));
+
+    let queue = |id, message: &str| {
+        ClientAction::Execute(Box::new(CommandRequest::new(
+            Command::QueueWorkspaceInput {
+                expected_metadata_revision: root.metadata_revision,
+                session_id: root.id,
+                branch_id: root.active_branch,
+                expected_revision: branch.context_revision,
+                input: QueuedInput {
+                    id,
+                    kind: QueuedInputKind::Steering,
+                    text: message.into(),
+                    expanded: None,
+                    attachments: vec![],
+                },
+            },
+        )))
+    };
+    let ids = [NodeId::new(), NodeId::new()];
+    let first = queue(ids[0], NEWS);
+    // A connection-specific launch cannot silently enqueue work that
+    // will later run under the default resources.
+    let mut custom = fixture.paths.clone();
+    custom.launch = LaunchResources {
+        no_context_files: true,
+        ..Default::default()
+    }
+    .into();
+    let mut other = bounded(Client::connect(&custom)).await.unwrap();
+    assert!(matches!(
+        bounded(other.request(first.clone())).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }))
+    ));
+    drop(other);
+    let receipt = command(ask(&mut client, first.clone()).await);
+    assert_eq!(receipt.result, CommandResult::QueuedInput(ids[0]));
+
+    // A new terminal retries the exact mutation after losing the reply.
+    drop(client);
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    assert_eq!(command(ask(&mut client, first.clone()).await), receipt);
+    assert_eq!(
+        command(ask(&mut client, queue(ids[1], MORE_NEWS)).await).result,
+        CommandResult::QueuedInput(ids[1])
+    );
+    let read = ClientAction::GetQueuedInputs {
+        session_id: root.id,
+        branch_id: root.active_branch,
+    };
+    let ServerResult::QueuedInputs(shown) = ask(&mut client, read.clone()).await else {
+        panic!("expected saved messages");
+    };
+    assert!(shown.iter().all(|row| row.waiting_for_workspace));
+    assert_eq!(
+        shown.iter().map(|row| row.id).collect::<Vec<_>>(),
+        ids.map(Some)
+    );
+    requests.none(Duration::from_millis(200)).await;
+    assert!(client_idle(&mut client, root.id).await);
+
+    say(&mut writing, RESULT).await;
+    child_at(&mut client, writer.id, AgentState::Complete).await;
+    let (call, body) = requests.root().await;
+    let run = active_run(&mut client, root.id).await;
+    assert_eq!(run_origin(&mut client, run.id).await, None);
+    let messages = text(&body);
+    assert_eq!(messages.matches(NEWS).count(), 1);
+    assert_eq!(messages.matches(MORE_NEWS).count(), 1);
+    assert!(messages.find(NEWS) < messages.find(MORE_NEWS));
+    assert!(
+        matches!(ask(&mut client, read).await, ServerResult::QueuedInputs(rows) if rows.is_empty())
+    );
+    close(&mut client, root.id, call, "Both updates received.").await;
+    assert_eq!(command(ask(&mut client, first).await), receipt);
+    requests.none(Duration::from_millis(200)).await;
+    let delivered = history(&mut client, root.active_branch)
+        .await
+        .into_iter()
+        .filter(|node| {
+            matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)
+        })
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, ids);
     daemon.stop().await;
 }
 

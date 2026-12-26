@@ -258,7 +258,9 @@ fn scrub_action(action: &mut ClientAction, filter: &Filter) -> Checked<()> {
         | ClientAction::StartHeldTurn { request, .. } => match &mut request.command {
             Command::BeginTurn { message: m, .. } => message(filter, m)?,
             Command::AppendNode { payload, .. } => node(filter, payload)?,
-            Command::QueueInput { input, .. } | Command::QueueGoalInput { input, .. } => {
+            Command::QueueInput { input, .. }
+            | Command::QueueWorkspaceInput { input, .. }
+            | Command::QueueGoalInput { input, .. } => {
                 for body in std::iter::once(&mut input.text).chain(&mut input.expanded) {
                     match body {
                         QueuedBody::Inline(text) | QueuedBody::Restored { text_base64: text } => {

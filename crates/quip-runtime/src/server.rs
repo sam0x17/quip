@@ -2602,6 +2602,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         "daemon has no configured inference endpoint",
                     ))
                 }
+            } else if (control.is_none() || !resources.paths().launch.uses_chat_defaults())
+                && matches!(&request.action, ClientAction::Execute(request)
+                    if matches!(request.command, Command::QueueWorkspaceInput { .. }))
+            {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "This connection cannot schedule prompts with saved chat settings.",
+                ))
             } else if control.is_some() && actor_command(&request.action) {
                 Err(protocol(
                     ErrorCode::InvalidRequest,
@@ -2635,6 +2643,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         Command::SelectBranch { .. }
                         | Command::NavigateTree { .. }
                         | Command::TakeQueuedInput { .. }
+                        | Command::QueueWorkspaceInput { .. }
                         | Command::TakeQueuedInputs { .. } => {
                             (None, mail_views.as_ref().map(|views| views.signal_handle()))
                         }
@@ -2948,6 +2957,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::AppendNode { session_id, .. }
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
+            | Command::QueueWorkspaceInput { session_id, .. }
             | Command::QueueGoalInput { session_id, .. }
             | Command::TakeQueuedInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
@@ -3018,7 +3028,10 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::MonitorEngine => true,
         ClientAction::Execute(request) => matches!(
             request.command,
-            Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
+            Command::CreateSession { .. }
+                | Command::ForkSession { .. }
+                | Command::SendMail { .. }
+                | Command::QueueWorkspaceInput { .. }
         ),
         _ => false,
     }
@@ -3399,7 +3412,15 @@ fn dispatch(
             branch_id,
             before,
             limit,
-        } => ServerResult::Nodes(store.read_branch(branch_id, before, limit)?),
+            compact,
+        } => {
+            let nodes = store.read_branch(branch_id, before, limit)?;
+            if compact {
+                quip_types::BranchPage::reply(nodes)
+            } else {
+                ServerResult::Nodes(nodes)
+            }
+        }
         ClientAction::ReadBranchAfter {
             branch_id,
             after,

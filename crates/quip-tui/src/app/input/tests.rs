@@ -655,7 +655,7 @@ fn tree_uses_the_rebound_clear_for_double_press_exit() {
     app.open_tree(tree::Mode::Tree, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::ReadTree { .. })));
     assert!(!app.key(ctrl('c'), &tx));
-    assert!(app.input.close_hint_until.is_none());
+    assert!(app.input.close_deadline.is_none());
     assert!(!app.key(function(6), &tx));
     assert!(app.tree.is_none());
     assert!(app.key(function(6), &tx));
@@ -942,14 +942,14 @@ fn double_clear_pauses_the_goal_once_and_exits_only_after_its_receipt() {
         let (tx, mut rx) = mpsc::channel(4);
         let shown = app.displayed_goal_id().unwrap();
         assert!(!app.key(press, &tx));
-        assert!(app.input.close_hint_until.is_some());
+        assert!(app.input.close_deadline.is_some());
         assert!(matches!(rx.try_recv(), Ok(Action::Goal {
             session_id,
             action: crate::goal::Action::Change(Some(id), crate::goal::Change::Pause),
             ..
         }) if session_id == app.session.as_ref().unwrap().id && id == shown));
         assert!(!app.key(press, &tx));
-        assert!(app.input.close_hint_until.is_none());
+        assert!(app.input.closing && app.input.close_deadline.is_some());
         assert_eq!(app.editor.text(), "unfinished draft");
         assert!(app.worker_update(
             crate::network::Update::GoalNotice("Goal paused.".into()),
@@ -1460,6 +1460,7 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
 
 fn queued(text: &str) -> quip_types::QueuedInputPreview {
     quip_types::QueuedInputPreview {
+        waiting_for_workspace: false,
         id: Some(quip_types::NodeId::new()),
         goal_id: None,
         kind: QueuedInputKind::FollowUp,
@@ -1884,6 +1885,108 @@ fn a_pending_command_cannot_redirect_a_double_clear_to_another_run() {
 }
 
 #[test]
+fn another_signal_or_rebound_clear_detaches_once_without_retrying_the_pause() {
+    for signal in [false, true] {
+        let mut app = attached();
+        bind(&mut app, &[(AppClear, "f2")]);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.goal_loaded = true;
+        let (tx, mut rx) = mpsc::channel(4);
+        let press = |app: &mut App| {
+            if signal {
+                app.interrupt_signal(&tx)
+            } else {
+                app.key(function(2), &tx)
+            }
+        };
+        assert!(!press(&mut app));
+        assert!(!press(&mut app));
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+        assert!(document(&mut app).contains("f2 detach now"));
+        assert!(press(&mut app));
+        assert!(app.exit_warning().unwrap().contains("Stop unconfirmed"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn typing_disarms_a_stalled_close_but_explicit_detach_keeps_its_warning() {
+    for detach in [false, true] {
+        let mut app = attached();
+        app.goal_loaded = true;
+        app.run = Some(running(&app));
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+        if detach {
+            assert!(app.key(ctrl('d'), &tx));
+            assert!(app.exit_warning().is_some());
+        } else {
+            assert!(!app.key(plain(KeyCode::Char('a')), &tx));
+            assert!(app.input.close_deadline.is_none() && !app.input.closing);
+            assert_eq!(app.editor.text(), "a");
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn an_unacknowledged_first_message_leaves_a_warning_and_resume_command() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("pending text").unwrap();
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(app.key(ctrl('c'), &tx));
+    let warning = app.exit_warning().unwrap();
+    assert!(warning.contains("delivery unconfirmed") && !warning.contains("pending text"));
+    for fullscreen in [false, true] {
+        app.fullscreen = fullscreen;
+        let lines = app.exit_document(100, 32);
+        assert_eq!(
+            lines.last().unwrap().to_string(),
+            format!("quip resume {id}")
+        );
+        assert!(lines.iter().all(|line| {
+            let text = line.to_string();
+            !text.contains("pending text") && !text.contains("Sending ·")
+        }));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_refused_message_during_close_keeps_the_recovered_draft_open() {
+    use crate::network::Update;
+    let mut app = attached();
+    prime_patch_subscription(&mut app);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.run = Some(running(&app));
+    app.goal_loaded = true;
+    app.editor.set_text("pending follow-up").unwrap();
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::QueueInput { .. })));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(app.input.closing);
+    assert!(!app.worker_update(
+        Update::Error {
+            message: "Message refused".into(),
+            draft: Some("pending follow-up".into()),
+        },
+        &tx
+    ));
+    assert!(app.input.close_deadline.is_none());
+    assert_eq!(app.editor.text(), "pending follow-up");
+    assert!(app.exit_warning().is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn pause_rejection_keeps_chat_open_and_preserves_the_error() {
     use crate::network::Update;
     for status in [
@@ -1906,7 +2009,8 @@ fn pause_rejection_keeps_chat_open_and_preserves_the_error() {
             },
             &tx
         ));
-        assert!(!app.input.closing);
+        assert!(!app.input.closing && app.input.close_deadline.is_none());
+        assert!(app.exit_warning().is_none());
         assert_eq!(app.status, "Pause refused.");
         assert!(rx.try_recv().is_err());
     }

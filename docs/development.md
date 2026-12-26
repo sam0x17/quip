@@ -8832,7 +8832,7 @@ A timer says only that time has passed. Verify the result before
 reporting success.
 
 For a standalone timer, Escape or `/pause` cancels the displayed wait.
-Double Ctrl+C cancels it and closes the terminal after confirmation.
+Double Ctrl+C requests cancellation and waits up to five seconds for confirmation.
 Ctrl+D and `/close` leave the timer running. A paused or cleared goal
 drops its timer and can continue when explicitly resumed or reopened.
 
@@ -9105,9 +9105,28 @@ shared child that writes works alone in its checkout. A job that a restarted
 daemon re-attaches holds the directory its chat runs in, the chat's override
 when it has one, as before the restart. While a shared child's
 job runs, no other chat starts a turn or a `!` command in an overlapping
-directory, and the root says `a shared child is still working in this
-directory`; while any other job runs there, a shared child that writes does
-not start one. A chat's own jobs never hold it up. A one-turn answer run only
+directory. An idle saved root can queue messages for delivery when the
+checkout becomes available. Other jobs there keep a shared child that
+writes from starting. A chat's own jobs never hold it up.
+
+The daemon refuses a fresh start with `WorkspaceBusy` only when the
+terminal can retry it as `QueueWorkspaceInput`. The terminal keeps the
+command ID, message ID, branch revision, template expansion and file
+references. A successful queue receipt outlives the client. An older
+daemon's refusal returns the draft for review. A connection failure
+retries the original command to recover its receipt. Neither case gives
+the terminal permission to redirect a prompt to a different run.
+
+Only these queued messages can start a user turn on their own. Once the
+directory is free, the daemon rechecks the active branch, environment,
+engine and run admission. It claims the saved messages in order and
+starts one turn in the same journal transaction. Taking the last message
+for editing withdraws that start. Archiving the chat also withdraws it.
+A private chat, a held goal, a stopped run or a launch with custom
+resources keeps its own admission rules. No foreground approval carries
+over to a queued turn.
+
+A one-turn answer run only
 reads files and sends mail, so it starts beside any job or shared child and
 keeps no directory busy: a paused or finished shared child still answers, and
 a shared child that writes starts while another chat answers mail in its
@@ -9842,7 +9861,7 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Pause a running or waiting goal while retaining the draft and queue. Otherwise clear the draft and show “Press Ctrl+C again to close” for 500 ms |
-| Ctrl-C twice | Pause the observed turn, cancel the displayed agents and close after acknowledgement |
+| Ctrl-C twice | Request a pause of the observed turn and cancellation of the displayed agents. Wait up to five seconds for acknowledgement. Another Ctrl-C detaches immediately |
 | Ctrl-D on an empty draft, `/quit` or `/close` | Detach the client while accepted work continues in saved chats |
 
 When Esc interrupts work it also stops the active children, even if the
@@ -9853,6 +9872,9 @@ Left closes the panel. The terminal pins each displayed assignment by
 chat ID and assignment event. A stale target invalidates the whole batch.
 The daemon retires only matching waits and sends no waking cancellation
 mail for this keyboard action. A scheduled reminder remains active.
+If the client detaches without confirmation, it prints a warning when it
+returns to the shell. Check the chat and the saved queue before sending
+the message again. Local drafts disappear when the terminal closes.
 
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the

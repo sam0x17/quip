@@ -1,11 +1,14 @@
 //! An explicit second clear in the chat can stop its work. Disconnects,
 //! EOF, /close and ordinary exit keys never enter this path. Keep the
-//! worker alive until the daemon confirms the exact pause.
+//! worker alive for the exact receipts, but allow a bounded local exit
+//! if the worker or connection stalls.
 use super::{App, Screen, interrupt::GoalPause};
 use crate::network::{Action, Timer, Update};
 use quip_types::{RunLease, SessionId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+pub(super) const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Target {
@@ -135,15 +138,18 @@ impl App {
 
     fn clear_for_exit(&mut self, actions: &mpsc::Sender<Action>, editor: bool) -> bool {
         if self.input.closing {
-            return false;
+            // A further clear detaches locally. Never send a second request.
+            return true;
         }
-        if self.input.press_clear(Instant::now()) {
+        let now = Instant::now();
+        if self.input.press_clear(now) {
             if matches!(self.input.close_target, Target::Idle | Target::Confirmed)
                 && self.input.close_agents.is_none()
             {
                 return true;
             }
             self.input.closing = true;
+            self.input.close_deadline = Some(now + RECEIPT_WAIT);
             // Never consume saved input into an editor about to close.
             self.pause_restore = None;
             return self.finish_close(actions);
@@ -157,14 +163,18 @@ impl App {
                 None => {
                     // A full worker channel or a missing identity. A second
                     // press must not silently detach after a failed pause.
-                    self.input.close_hint_until = None;
+                    self.input.close_deadline = None;
                     Target::Idle
                 }
             };
         } else {
             if editor {
                 self.input.menu.close();
-                self.editor.clear();
+                // A later Enter may have been blocked by the previous send.
+                // Keep that draft available until the user commits to leaving.
+                if !self.unconfirmed_input() {
+                    self.editor.clear();
+                }
             }
             if self.is_working()
                 && let Some(run) = &self.run
@@ -177,9 +187,28 @@ impl App {
         false
     }
 
+    pub(super) fn unconfirmed_input(&self) -> bool {
+        self.prompt_in_transit.is_some() || self.fresh.has_first_turn()
+    }
+
+    /// Compute this before the exit frame clears the close state. Never
+    /// put prompt text or attachment names in terminal diagnostics.
+    pub(super) fn exit_warning(&self) -> Option<String> {
+        let mut warning = match (self.input.closing, self.unconfirmed_input()) {
+            (true, true) => "Stop and message delivery unconfirmed. Work may still be running. Check the chat and queue before resending.",
+            (true, false) => "Stop unconfirmed. Work may still be running. Reopen the chat to check.",
+            (false, true) => "Message delivery unconfirmed. Check the chat and queue before resending.",
+            (false, false) => return None,
+        }.to_owned();
+        if !self.editor.is_empty() {
+            warning.push_str(" Your local draft was discarded.");
+        }
+        Some(warning)
+    }
+
     pub(super) fn interrupt_signal(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        if self.input.closing
-            || self.input.close_hint_until.is_some()
+        if self.input.close_deadline.is_some()
+            || self.unconfirmed_input()
             || self.is_working()
             || !self.active_agents().is_empty()
             || self.standalone_timer().is_some()
@@ -243,6 +272,13 @@ impl App {
             {
                 self.input.close_target = Target::Confirmed;
             }
+            // A refused prompt is about to return to the editor or input
+            // history. Do not close over it when the command slot clears.
+            Update::Error { draft: Some(_), .. } | Update::Upgrade { draft: Some(_) }
+                if self.unconfirmed_input() =>
+            {
+                self.input.disarm_close();
+            }
             Update::Error { .. } | Update::Upgrade { .. }
                 if matches!(
                     self.input.close_target,
@@ -262,6 +298,7 @@ impl App {
         match self.input.close_target {
             Target::Idle | Target::Confirmed => {
                 if self.input.close_agents.is_none() {
+                    self.input.disarm_close();
                     return true;
                 }
                 if self.pending || self.switching {

@@ -876,3 +876,30 @@ fn raw_markdown_partial_live_drag_keeps_only_whole_tabs() {
     assert_eq!(drawn.copy(start, end), "  X\tend  \nmo");
     assert_eq!(drawn.copy(end, start), "  X\tend  \nmo");
 }
+
+#[test]
+fn raw_markdown_live_drag_distinguishes_empty_rows_spaces_and_tabs() {
+    for width in [1, 2, 3, 4, 5, 80] {
+        // A blank row needs a display cell. A real one-space row must
+        // survive copying. Some widths also substitute a wide grapheme.
+        let tail = "A\tB  \n\n \n界\u{17d8}\tC  \nD";
+        let body = format!("{}{}", "\t\n".repeat(crate::markdown::MAX_ROWS), tail);
+        let (lines, sources, clipped) =
+            Transcript::new().assistant_preview_rows(&body, "", false, None, width);
+        assert!(clipped);
+        let drawn = Drawn {
+            lines,
+            sources,
+            width: width.into(),
+        };
+        let expected = match width {
+            1 => tail.replace(['界', '\u{17d8}'], "�"),
+            2 | 4 => tail.replace('\u{17d8}', "�"),
+            _ => tail.to_owned(),
+        };
+        let start = drawn.find("A");
+        let end = drawn.find_end("D");
+        assert_eq!(drawn.copy(start, end), expected, "width {width}");
+        assert_eq!(drawn.copy(end, start), expected, "width {width}");
+    }
+}

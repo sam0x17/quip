@@ -31,6 +31,7 @@ impl BindingProblem {
             }
             ErrorDetail::StorageFull { .. }
             | ErrorDetail::GoalOnHold { .. }
+            | ErrorDetail::WorkspaceBusy
             | ErrorDetail::Unknown => None,
         }
     }

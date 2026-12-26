@@ -527,7 +527,14 @@ fn apply_with_waiting(
                 None => (*expected_revision, false),
             };
             let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
-            if deliver_pending && from_queue.is_none() {
+            if input_queue::workspace::waiting(c, *branch_id)? {
+                // A new prompt can beat the scheduler to a newly free
+                // checkout. Validate its revision before draining older
+                // messages, then append it at the resulting head.
+                revision(branch(c, *branch_id)?.context_revision, expected_revision)?;
+                input_queue::workspace::deliver(c, &run, context.queue_blobs, now)?;
+                expected_revision = branch(c, *branch_id)?.context_revision;
+            } else if deliver_pending && from_queue.is_none() {
                 input_queue::append_before_prompt(c, &run, message, context.queue_blobs, now)?;
                 expected_revision = branch(c, *branch_id)?.context_revision;
             }
@@ -574,6 +581,21 @@ fn apply_with_waiting(
             *session_id,
             *branch_id,
             *lease,
+            input,
+            now,
+        ),
+        Command::QueueWorkspaceInput {
+            session_id,
+            branch_id,
+            expected_metadata_revision,
+            expected_revision,
+            input,
+        } => input_queue::workspace::enqueue(
+            c,
+            request_steps(steps)?,
+            (*session_id, *expected_metadata_revision),
+            *branch_id,
+            *expected_revision,
             input,
             now,
         ),
@@ -1078,6 +1100,15 @@ pub(super) fn begin_run(
         return Err(StoreError::Busy("session already has a live run".into()));
     }
     goals::require_settled_attempt(c, session_id)?;
+    // An unattended wake cannot take a deferred user's place. An
+    // answer-only run has its own admission and never drains the queue.
+    if input_queue::workspace::waiting(c, branch_id)?
+        && (!append_user_message || goals::has_active_goal(c, session_id)?)
+    {
+        return Err(StoreError::Conflict(
+            "The parent has messages waiting for its working directory.".into(),
+        ));
+    }
     if session_has_unknown(c, session_id)? {
         return Err(StoreError::Conflict(
             "reconcile unknown tool outcomes before starting another run".into(),

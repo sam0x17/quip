@@ -399,7 +399,7 @@ impl ResidencyGate {
             dispatch.settling = Some(marker.clone());
             let pending = matches!(row.state, Stream::Ended).then_some(row.hold);
             (
-                total.saturating_add(64).min(row.reservation.window()),
+                MacCopy::settled_tokens(total, row.reservation.window()),
                 pending,
             )
         };

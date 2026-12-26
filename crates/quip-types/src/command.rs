@@ -237,6 +237,17 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from_queue: Option<QueuedDraftId>,
     },
+    /// An idle root whose prompt was refused while a shared child writes.
+    /// Only send this after the daemon advertises WorkspaceBusy. The
+    /// scheduler claims the input once it can safely use this branch.
+    QueueWorkspaceInput {
+        session_id: SessionId,
+        /// Pin the directory and environment shown when the user sent it.
+        expected_metadata_revision: Revision,
+        branch_id: BranchId,
+        expected_revision: Revision,
+        input: QueuedInput,
+    },
     QueueInput {
         session_id: SessionId,
         branch_id: BranchId,
@@ -381,6 +392,7 @@ impl Command {
             Self::BeginRun { .. } => "begin_run",
             Self::BeginGoalContinuation { .. } => "begin_goal_continuation",
             Self::BeginTurn { .. } => "begin_turn",
+            Self::QueueWorkspaceInput { .. } => "queue_workspace_input",
             Self::QueueInput { .. } => "queue_input",
             Self::QueueGoalInput { .. } => "queue_goal_input",
             Self::TakeQueuedInput { .. } => "take_queued_input",

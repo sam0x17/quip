@@ -621,6 +621,7 @@ fn the_daemon_command_serves_a_copied_fixture_bound_to_its_new_location() {
                 branch_id: target.branch_id,
                 before: None,
                 limit: 100,
+                compact: false,
             })
             .await
             .unwrap()

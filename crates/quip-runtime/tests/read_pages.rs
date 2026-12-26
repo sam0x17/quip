@@ -188,6 +188,7 @@ async fn path(client: &mut Client, branch_id: BranchId) -> Vec<ConversationNode>
                 branch_id,
                 before,
                 limit: 7,
+                compact: false,
             },
         )
         .await

@@ -90,6 +90,66 @@ fn double_clear_pins_assignments_and_waits_for_the_daemon_before_closing() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_send_cannot_hold_double_clear_open_with_an_active_child() {
+    use crate::app::{close::RECEIPT_WAIT, sleep_until};
+    let mut app = attached();
+    children(&mut app, vec![child("Ada")]);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("first message").unwrap();
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+    app.editor.set_text("later draft").unwrap();
+    press(&mut app, &tx, KeyCode::Enter);
+    let clear = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.key(clear, &tx));
+    assert_eq!(app.editor.text(), "later draft");
+    let before = std::time::Instant::now();
+    assert!(!app.key(clear, &tx));
+    let deadline = app.input.close_deadline.unwrap();
+    assert!(deadline >= before + RECEIPT_WAIT);
+    assert!(deadline <= std::time::Instant::now() + RECEIPT_WAIT);
+    assert!(app.inline_document(100, 32).iter().any(|row| {
+        let text = row.to_string();
+        text.contains("ctrl+c detach now") && text.contains("delivery unconfirmed")
+    }));
+    // The UI's timer wakes even if the worker never reads the submit.
+    sleep_until(Some(deadline)).await;
+    assert!(app.input.close_deadline_elapsed());
+    let warning = app.exit_warning().unwrap();
+    assert!(warning.contains("delivery unconfirmed") && warning.contains("still be running"));
+    assert!(warning.contains("draft was discarded"));
+    assert!(!warning.contains("first message") && !warning.contains("later draft"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn child_stop_waits_on_the_original_deadline_and_never_targets_a_replacement() {
+    let mut app = attached();
+    super::super::tests::prime_patch_subscription(&mut app);
+    let first = child("Ada");
+    children(&mut app, vec![first.clone()]);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("first message").unwrap();
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+    let clear = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.key(clear, &tx));
+    assert!(!app.key(clear, &tx));
+    let deadline = app.input.close_deadline.unwrap();
+    children(&mut app, vec![child("Ada")]);
+    assert!(!app.worker_update(Update::Accepted, &tx));
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::CancelAgents { assignments, .. })
+        if assignments == [(first.agent_id, 123)])
+    );
+    assert_eq!(app.input.close_deadline, Some(deadline));
+    assert!(app.key(clear, &tx));
+    let warning = app.exit_warning().unwrap();
+    assert!(warning.contains("Stop unconfirmed") && !warning.contains("delivery"));
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn escape_stops_children_when_the_parent_is_waiting_or_working_and_preserves_the_draft() {
     for working in [false, true] {

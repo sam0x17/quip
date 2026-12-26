@@ -1,6 +1,7 @@
 use crate::*;
 
 pub(super) mod bodies;
+pub(super) mod workspace;
 
 const MAX_QUEUED_INPUTS: u32 = 128;
 // The queue and command receipt both have to fit a journal record.
@@ -65,7 +66,8 @@ impl Store {
         }
         let goal = follow_up_owner(&self.connection)?;
         let mut statement = self.connection.prepare(&format!(
-            "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END
+            "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END,
+                    json_extract(record, '$.workspace_session') IS NOT NULL
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -81,6 +83,7 @@ impl Store {
                 .transpose()
                 .map_err(|_| StoreError::Corrupt("invalid queued goal ID".into()))?;
             previews.push(QueuedInputPreview {
+                waiting_for_workspace: row.get(4)?,
                 id: Some(id),
                 goal_id,
                 kind: if row.get::<_, u32>(0)? == 0 {
@@ -310,7 +313,7 @@ pub(super) fn enqueue(
         steps,
         session_id,
         branch_id,
-        delivery_target(c, &run)?,
+        Recipient::Turn(delivery_target(c, &run)?),
         input,
         now,
     )
@@ -367,7 +370,15 @@ pub(super) fn enqueue_goal(
             "the goal just finished its turn. Check its status and send your message again".into(),
         ));
     }
-    insert(c, steps, session_id, branch_id, Some(goal_id), input, now)
+    insert(
+        c,
+        steps,
+        session_id,
+        branch_id,
+        Recipient::Turn(Some(goal_id)),
+        input,
+        now,
+    )
 }
 
 // Only the settled goal's own stopped turn can yield. Keep ordinary
@@ -434,6 +445,11 @@ pub(super) fn check_held_turn(c: &Connection, target: GoalTarget, command: &Comm
     Ok(())
 }
 
+enum Recipient {
+    Turn(Option<GoalId>),
+    Workspace,
+}
+
 // Keep goal provenance for older readers. Steering belongs to the branch
 // and follows it across attempts. Only follow-ups wait for their recipient.
 fn insert(
@@ -441,7 +457,7 @@ fn insert(
     steps: schema::Steps<'_>,
     session_id: SessionId,
     branch_id: BranchId,
-    target: Option<GoalId>,
+    recipient: Recipient,
     input: &QueuedInput,
     now: TimestampMs,
 ) -> Result<CommandResult> {
@@ -482,7 +498,15 @@ fn insert(
     }
     commands::unused(c, "nodes", &input.id.to_string())?;
     user_shell::require_unreserved(c, input.id)?;
-    let record = json(input)?;
+    let (target, record) = match recipient {
+        Recipient::Turn(_) if workspace::waiting(c, branch_id)? => {
+            return Err(StoreError::Conflict(
+                "The parent has messages waiting for its working directory.".into(),
+            ));
+        }
+        Recipient::Turn(goal) => (goal, json(input)?),
+        Recipient::Workspace => (None, workspace::record(session_id, input)?),
+    };
     let (count, bytes): (u32, i64) = if enabled(c)? {
         commands::unused(c, "queued_inputs", &input.id.to_string())?;
         c.query_row(
@@ -910,6 +934,7 @@ mod tests {
     use super::*;
 
     mod stored_tests;
+    mod workspace_tests;
 
     #[test]
     fn queue_advance_and_retrieval_share_the_run_and_command_transactions() {

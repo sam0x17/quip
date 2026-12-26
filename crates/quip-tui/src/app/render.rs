@@ -1227,7 +1227,12 @@ impl App {
         }
         // The picker draws the status under its list; the transcript behind
         // it must not repeat it.
-        if visible_status(&self.status) && self.screen != Screen::Picker {
+        let showing_send = self.prompt_in_transit.is_some()
+            && matches!(
+                self.status.as_str(),
+                "Queueing prompt..." | "Sending agent guidance..."
+            );
+        if !showing_send && visible_status(&self.status) && self.screen != Screen::Picker {
             lines.push(Line::raw(""));
             lines.extend(
                 wrap_preview(&self.status, width.saturating_sub(1))
@@ -1248,6 +1253,7 @@ impl App {
             ));
         }
         self.push_queued(lines, width);
+        self.push_sending(lines, width);
         if self.standalone_timer().is_some() && !self.pending {
             let hint = format!("Waiting on a timer{}", self.cancel_hint());
             lines.push(clip_line(
@@ -1512,7 +1518,11 @@ impl App {
         }
         self.input.disarm_close();
         self.lay_out_images_for_exit();
+        // The pending preview belongs to the live editor. Keep the
+        // warning and reconnect hint, never print the draft as history.
+        let pending = self.prompt_in_transit.take();
         let mut surface = self.surface(width, height).owned(self.view.focus.clone());
+        self.prompt_in_transit = pending;
         if !self.fullscreen {
             // Rows in scrollback keep the highlight they were printed with.
             self.hold_highlight(&mut surface.document, (width, height));
@@ -1521,7 +1531,7 @@ impl App {
         if let Some(session) = &self.session
             && !self.paths.as_ref().is_some_and(|paths| paths.is_remote())
             && self.fresh.id.is_none()
-            && (!self.transcript.is_empty() || self.goal.is_some())
+            && (!self.transcript.is_empty() || self.goal.is_some() || self.unconfirmed_input())
         {
             lines.push(Line::styled("To resume this session:", role("dim")));
             lines.push(Line::raw(format!("quip resume {}", session.id)));
@@ -1636,7 +1646,10 @@ impl App {
                 + status_label(goal.status).width()
                 + primary.width();
         }
-        let load = if self.service_notice.is_none() && self.connection.is_none() {
+        let load = if self.service_notice.is_none()
+            && self.connection.is_none()
+            && !self.unconfirmed_input()
+        {
             self.models.load_label(Instant::now())
         } else {
             None
@@ -1929,22 +1942,22 @@ impl App {
             width,
         );
         let location = if self.input.closing {
-            Line::styled(
-                truncate(
-                    if matches!(
-                        self.input.close_target,
-                        super::close::Target::CancellingAgents(_)
-                    ) {
-                        "Waiting for agent cancellation…"
-                    } else {
-                        "Waiting for pause confirmation…"
-                    },
-                    width,
-                    "...",
-                ),
-                role("accent"),
-            )
-        } else if self.input.close_hint_until.is_some() {
+            let waiting = match self.input.close_target {
+                _ if self.unconfirmed_input() => "Message delivery unconfirmed",
+                super::close::Target::CancellingAgents(_) => "Waiting for agent cancellation…",
+                super::close::Target::CancellingTimer(_) => "Waiting for timer cancellation…",
+                super::close::Target::Idle | super::close::Target::Confirmed => {
+                    "Waiting for the current command…"
+                }
+                _ => "Waiting for pause confirmation…",
+            };
+            let hint = format!(
+                "{} detach now · closing after {}s · {waiting}",
+                self.keymap.text(AppClear),
+                super::close::RECEIPT_WAIT.as_secs()
+            );
+            Line::styled(truncate(&hint, width, "…"), role("accent"))
+        } else if self.input.close_deadline.is_some() {
             Line::styled(
                 truncate(
                     &format!(
@@ -1952,8 +1965,22 @@ impl App {
                         self.keymap.text(AppClear),
                         if self.anonymous.active() {
                             "close and discard this anonymous chat"
+                        } else if self.unconfirmed_input() && !self.editor.is_empty() {
+                            if self.input.close_agents.is_some()
+                                || !matches!(self.input.close_target, super::close::Target::Idle)
+                            {
+                                "stop work and close · your local draft will be discarded"
+                            } else {
+                                "close and discard the draft · message delivery unconfirmed"
+                            }
                         } else if self.input.close_agents.is_some() {
-                            "stop work, cancel agents and close · /close leaves work running"
+                            if self.input_queue.as_ref().is_some_and(|(_, items)| {
+                                items.iter().any(|item| item.waiting_for_workspace)
+                            }) {
+                                "cancel agents and close · queued messages can still run"
+                            } else {
+                                "stop work, cancel agents and close · /close leaves work running"
+                            }
                         } else if matches!(self.input.close_target, super::close::Target::Timer(_))
                         {
                             "cancel timer and close · /close leaves it running"

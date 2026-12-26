@@ -51,12 +51,14 @@ fn queue(app: &mut App) {
         branch_id,
         items: vec![
             QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: None,
                 goal_id: None,
                 kind: QueuedInputKind::Steering,
                 preview: "Check the tests too.".into(),
             },
             QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: None,
                 goal_id: None,
                 kind: QueuedInputKind::FollowUp,

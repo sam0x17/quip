@@ -2093,6 +2093,7 @@ async fn session_action(
             branch_id: get_session(client, id).await?.active_branch,
             before: None,
             limit,
+            compact: false,
         },
         SessionAction::Export(_) | SessionAction::Import(_) | SessionAction::External { .. } => {
             unreachable!("transfers are handled before request dispatch")

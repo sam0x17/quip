@@ -612,9 +612,11 @@ async fn run_client(
                 }
                 dirty = true;
             }
-            _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
+            _ = sleep_until(app.input.close_deadline) => {
+                if app.input.close_deadline_elapsed() {
+                    break;
+                }
                 frames.receive(Cause::Tick, dirty);
-                app.input.disarm_close();
                 dirty = true;
             }
             result = app.stream.read(), if app.stream.loading() => {
@@ -935,6 +937,7 @@ async fn run_client(
                     }
                     dirty = true;
                 },
+                None if app.input.closing => break,
                 None => {
                     #[cfg(any(test, feature = "native-secrets"))]
                     events.finish(&mut app, &mut terminal).await?;
@@ -1173,12 +1176,16 @@ async fn run_client(
         return Ok(app.anonymous.next.take());
     }
     // Only ordinary sessions print their transcript back to the main screen.
+    let warning = app.exit_warning();
     let mut lines = app.exit_document(size.width, size.height);
     let images = app.inline_images(&mut lines);
     let links = app.composed_links();
     #[cfg(any(test, feature = "native-secrets"))]
     events.finish(&mut app, &mut terminal).await?;
     terminal.finish(size.width, size.height, lines, links, images)?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     // Both layouts crop document rows at the terminal width. Let the
     // terminal wrap a long command naturally so copying it keeps the ID.
     if let Some(command) = app.exit_connect_command(options.connect_command.as_deref()) {
@@ -2117,6 +2124,13 @@ impl App {
                 return (false, true);
             }
             self.attachments.cancel();
+            // This clear explicitly cancels an unfinished paste, even
+            // while we are waiting for an earlier send's receipt.
+            if self.screen == Screen::Chat
+                && matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press)
+            {
+                self.editor.clear();
+            }
         }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -2132,7 +2146,7 @@ impl App {
                 // Alt+O's item focus, as a typed character does.
                 self.focus = None;
                 self.agent_panel.focus = None;
-                let had_hint = self.input.close_hint_until.is_some();
+                let had_hint = self.input.close_deadline.is_some();
                 self.input.disarm_close();
                 if self.restoring_inputs
                     || self.input.queue_picker.is_some()
@@ -3137,12 +3151,13 @@ impl App {
             Update::Accepted | Update::SteeringAccepted { .. } => {
                 self.prompt_in_transit = None;
                 if let Update::SteeringAccepted {
+                    waiting_for_workspace,
                     branch_id,
                     input_id,
                     preview,
                 } = update
                 {
-                    self.accept_steering(branch_id, input_id, preview);
+                    self.accept_steering(branch_id, input_id, preview, waiting_for_workspace);
                 }
                 self.attachments.submitted = None;
                 self.submitted_queue_source = None;
@@ -3948,6 +3963,14 @@ impl App {
             self.editor.queued = queued;
             self.status =
                 "Quip updated. Press Enter after the chat reopens to send your draft.".into();
+            return false;
+        }
+        if self.pending
+            && self.prompt_in_transit.is_some()
+            && (queued.is_some() || follow_up || !input.starts_with('/'))
+        {
+            self.status =
+                "Draft not sent. Press Enter again after the previous message is confirmed.".into();
             return false;
         }
         if queued.is_some() && self.pending {
@@ -6326,6 +6349,7 @@ mod tests {
                 app.update(Update::InputQueue {
                     branch_id: branch.id,
                     items: vec![QueuedInputPreview {
+                        waiting_for_workspace: false,
                         id: Some(NodeId::new()),
                         kind: QueuedInputKind::Steering,
                         goal_id: None,
@@ -6586,7 +6610,7 @@ mod tests {
         let interrupt = Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!app.event(interrupt.clone(), &actions).0);
         assert!(!app.attachments.reading && app.editor.is_empty());
-        assert!(app.input.close_hint_until.is_some());
+        assert!(app.input.close_deadline.is_some());
         assert!(app.event(interrupt, &actions).0);
         assert!(received.try_recv().is_err());
     }
@@ -6646,6 +6670,49 @@ mod tests {
             rx.try_recv(),
             Ok(Action::New { prompt: None, .. })
         ));
+    }
+
+    #[test]
+    fn pending_send_stays_visible_and_later_input_remains_an_unsent_draft() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(3);
+        app.editor.set_text("first message\nline two").unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(matches!(rx.try_recv(), Ok(Action::Submit { .. })));
+        app.update(Update::Status("Busy".into()));
+        app.editor.set_text("second message").unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        let screen = drawn_screen(&mut app, 96, 24);
+        assert!(
+            screen.contains("Sending · awaiting confirmation · first message…"),
+            "{screen}"
+        );
+        assert!(screen.contains("Draft not sent."));
+        assert!(!screen.contains("Queued for"));
+        assert_eq!(app.editor.text(), "second message");
+        assert!(rx.try_recv().is_err());
+        app.update(Update::Accepted);
+        assert!(!drawn_screen(&mut app, 96, 24).contains("awaiting confirmation"));
+        assert_eq!(app.editor.text(), "second message");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_unconfirmed_prompt_preview_never_crosses_chats_or_shows_private_input() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.pending = true;
+        for text in ["/secret sample", "secret`sample`", "/agents tell X sample"] {
+            app.prompt_in_transit = Some((id, text.into()));
+            let screen = drawn_screen(&mut app, 80, 24);
+            assert!(screen.contains("awaiting confirmation"));
+            assert!(!screen.contains("sample"));
+        }
+        app.prompt_in_transit = Some((SessionId::new(), "other message".into()));
+        assert!(!drawn_screen(&mut app, 80, 24).contains("other message"));
+        app.ephemeral = true;
+        app.prompt_in_transit = Some((id, "private message".into()));
+        assert!(!drawn_screen(&mut app, 80, 24).contains("private message"));
     }
 
     #[test]
@@ -6994,14 +7061,14 @@ mod tests {
     fn ctrl_z_suspends_without_dropping_the_draft_or_queuing_an_agent_action() {
         let mut app = attached();
         app.editor.set_text("pending draft").unwrap();
-        app.input.close_hint_until = Some(Instant::now() + Duration::from_secs(1));
+        app.input.close_deadline = Some(Instant::now() + Duration::from_secs(1));
         app.attachments.reading = true;
         let (tx, mut rx) = mpsc::channel(1);
         let mut ctrl_z = key(KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.event(Event::Key(ctrl_z), &tx), (false, true));
         assert!(std::mem::take(&mut app.input.suspend));
         assert_eq!(app.editor.text(), "pending draft");
-        assert!(app.input.close_hint_until.is_none());
+        assert!(app.input.close_deadline.is_none());
         assert!(rx.try_recv().is_err());
 
         ctrl_z.kind = KeyEventKind::Release;
@@ -7099,11 +7166,14 @@ mod tests {
         let mut paused = app.run.clone().unwrap();
         assert!(matches!(rx.try_recv(), Ok(Action::Pause(target)) if target == paused.lease()));
         assert!(app.pending);
-        assert!(!app.key(ctrl_c, &tx));
+        let mut repeat = ctrl_c;
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(!app.key(repeat, &tx));
         assert!(!app.worker_update(Update::Status("Reconnecting…".into()), &tx));
         paused.pause_requested = true;
         assert!(!app.worker_update(Update::Run(Some(paused)), &tx));
         assert!(app.worker_update(Update::Accepted, &tx));
+        assert!(app.exit_warning().is_none());
         assert!(
             app.exit_document(100, 32)
                 .iter()
@@ -7122,9 +7192,9 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(2);
             let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
             assert!(!app.key(ctrl_c, &tx));
-            assert!(app.input.close_hint_until.is_some());
+            assert!(app.input.close_deadline.is_some());
             assert_eq!(app.event(event, &tx), (false, true));
-            assert!(app.input.close_hint_until.is_none());
+            assert!(app.input.close_deadline.is_none());
             assert_eq!(app.editor.text(), "λ");
             assert!(!app.key(ctrl_c, &tx));
             assert!(rx.try_recv().is_err());

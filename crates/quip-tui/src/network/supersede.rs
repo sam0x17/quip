@@ -28,7 +28,7 @@ pub(super) fn waits_for_executor(pending: &Pending, error: &ProtocolError) -> bo
 /// turn changed. Neither resuming a goal nor resuming the old run is a
 /// prerequisite for chatting.
 pub(super) fn refused(pending: &Pending, error: &ProtocolError) -> Option<Update> {
-    let After::Submit { draft } = &pending.after else {
+    let After::Submit { draft, .. } = &pending.after else {
         return None;
     };
     (error.code == ErrorCode::Conflict && replaces(pending)).then(|| Update::Error {

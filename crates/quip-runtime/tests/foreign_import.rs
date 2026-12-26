@@ -248,6 +248,7 @@ async fn history(client: &mut Client, session: &Session) -> String {
         branch_id: session.active_branch,
         before: None,
         limit: 1_000,
+        compact: false,
     }))
     .await
     .unwrap() else {

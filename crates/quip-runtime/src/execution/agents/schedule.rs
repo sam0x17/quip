@@ -138,6 +138,9 @@ impl Supervisor {
         if !self.review_parents.is_empty() {
             Box::pin(self.finish_memory_reviews()).await;
         }
+        // A writer's completion can both free the directory and wake the
+        // parent with mail. Give the user's queued turn the first claim.
+        self.schedule_workspace_inputs().await?;
         let mut after = None;
         loop {
             let view = self.mail_views().view();
@@ -292,6 +295,115 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    /// Pending user messages have no run to wake. The queue commit, an
+    /// owner's completion and daemon recovery all signal this scheduler.
+    async fn schedule_workspace_inputs(&mut self) -> Result<()> {
+        let mut after = None;
+        while !self.at_active_work_limit() && !self.stopping {
+            let page = self
+                .journal
+                .call(move |store| store.workspace_input_candidates(after, PAGE))
+                .await
+                .map_err(runtime_error)?;
+            if page.is_empty() {
+                break;
+            }
+            let more = page.len() == PAGE as usize;
+            let view = self.mail_views().view();
+            for id in page {
+                after = Some(id);
+                if self.at_active_work_limit() || self.dispatch_closed() {
+                    return Ok(());
+                }
+                if self.branch_summaries.owns_session(id)
+                    || self.active.values().any(|run| run.session_id == id)
+                {
+                    continue;
+                }
+                let session = match self
+                    .journal
+                    .call(move |store| {
+                        if !store.agent_can_dispatch(id, view)? {
+                            return Ok(None);
+                        }
+                        store.get_session(id).map(Some)
+                    })
+                    .await
+                {
+                    Ok(Some(session))
+                        if !session.archived
+                            && session.parent_id.is_none()
+                            && session.root_id == id =>
+                    {
+                        session
+                    }
+                    Ok(_) => continue,
+                    Err(_) => {
+                        self.workspace_input_error(id);
+                        continue;
+                    }
+                };
+                let prepared = match self.prepare_execution(session.clone()) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.unprepared(&session, None, error).await?;
+                        continue;
+                    }
+                };
+                if self.workspace_busy(&prepared) {
+                    continue;
+                }
+                let claimed = self
+                    .journal
+                    .call(move |store| {
+                        // The preparation above used this exact working directory
+                        // and snapshot. Recheck them and the selected provider
+                        // alongside the store's atomic branch and queue checks.
+                        let current = store.get_session(id)?;
+                        if current.active_branch != session.active_branch
+                            || current.binding != session.binding
+                            || current.environment != session.environment
+                            || current.effective_cwd() != session.effective_cwd()
+                            || !store.agent_can_dispatch(id, view)?
+                        {
+                            return Ok(None);
+                        }
+                        store.claim_workspace_inputs(id, crate::now_ms())
+                    })
+                    .await;
+                match claimed {
+                    Ok(Some(run)) => {
+                        self.binding_skips.retain(|(session, _)| *session != id);
+                        // No live client review or Gent submission belongs
+                        // to this deferred turn.
+                        self.spawn_run(
+                            &run,
+                            prepared,
+                            None,
+                            None,
+                            RunOrigin::Interactive(None),
+                            None,
+                        );
+                    }
+                    Ok(None) | Err(StoreError::Busy(_) | StoreError::Conflict(_)) => {}
+                    Err(_) => self.workspace_input_error(id),
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    // A damaged queue or missing attachment must neither stop other chats
+    // nor print any of the failed message in the daemon log.
+    fn workspace_input_error(&mut self, id: SessionId) {
+        if self.binding_skips.insert((id, "workspace input")) {
+            eprintln!("quip: chat {id} could not start its queued turn");
+        }
     }
 
     /// Only a fresh assignment can fail here. A pending child may be

@@ -45,6 +45,7 @@ async fn history(
         branch_id,
         before: None,
         limit: 64,
+        compact: false,
     }))
     .await
     .unwrap() else {

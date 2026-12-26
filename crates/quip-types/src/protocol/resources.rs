@@ -47,6 +47,16 @@ impl std::fmt::Debug for LaunchResources {
 }
 
 impl LaunchResources {
+    /// Deferred user input can run with saved chat settings. Exact
+    /// session selection affects which chat opens, not how it runs.
+    pub fn uses_chat_defaults(&self) -> bool {
+        *self
+            == Self {
+                exact_session: self.exact_session,
+                ..Self::default()
+            }
+    }
+
     /// Cap both the client-side selection and what the daemon will accept
     /// from another protocol client. Include JSON escaping of both paths
     /// and prompt text when the combined selection approaches one frame.

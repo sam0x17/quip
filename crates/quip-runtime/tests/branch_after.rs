@@ -257,6 +257,7 @@ async fn a_client_from_before_the_request_is_refused_with_a_mismatch() {
             branch_id: session.active_branch,
             before: None,
             limit: 100,
+            compact: false,
         },
     }))
     .await
@@ -270,5 +271,42 @@ async fn a_client_from_before_the_request_is_refused_with_a_mismatch() {
             "protocol {previous} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
         )
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn compact_and_ordinary_history_pages_share_cursors_and_exact_nodes() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let session = chat(
+        &mut client,
+        ClientAction::Execute(Box::new(fixture.create())),
+    )
+    .await;
+    let first = append(&mut client, &session, "first").await;
+    let second = append(&mut client, &session, "second").await;
+    let third = append(&mut client, &session, "third").await;
+    let fourth = append(&mut client, &session, "fourth").await;
+    let read = |before, compact| ClientAction::ReadBranch {
+        branch_id: session.active_branch,
+        before,
+        limit: 2,
+        compact,
+    };
+    let ServerResult::Nodes(plain) = ask(&mut client, read(None, false)).await else {
+        panic!("expected ordinary nodes for an older client");
+    };
+    let ServerResult::BranchPage(page) = ask(&mut client, read(None, true)).await else {
+        panic!("expected compact history");
+    };
+    let mut recent = page.into_chronological().unwrap();
+    recent.reverse();
+    assert_eq!(recent, plain);
+    assert_eq!(recent, [fourth, third]);
+    let ServerResult::BranchPage(page) = ask(&mut client, read(Some(recent[1].id), true)).await
+    else {
+        panic!("expected a compact second page");
+    };
+    assert_eq!(page.into_chronological().unwrap(), [first, second]);
     daemon.stop().await;
 }

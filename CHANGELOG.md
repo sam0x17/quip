@@ -992,6 +992,9 @@ journal format or the library APIs.
 
 ### Changed
 
+- Opening a chat and scrolling back transfer fewer bytes. The terminal
+  requests shared identifiers for consecutive messages on one branch.
+  Older clients and daemons keep using the original format.
 - Quip offers `gent_wake_schedule` for scheduled Gent dashboard refreshes
   and recommends its own timers for other reminders and recurring checks.
 - Esc during work and double Ctrl+C cancel active agents and their
@@ -1318,6 +1321,17 @@ journal format or the library APIs.
 
 ### Fixed
 
+- An idle parent can queue messages while a child writes in the shared
+  directory. The messages survive reconnects and start one turn in order
+  when the directory is free. Older daemons leave the draft in the editor.
+- A pending send stays visible until confirmation. Double Ctrl+C waits
+  up to five seconds for a stop confirmation and warns if the outcome is
+  unknown. Another Ctrl+C detaches immediately during that wait.
+- Copying a narrow live reply keeps real spaces on otherwise blank lines
+  and preserves tabs after wide characters.
+- The Mac capacity evaluator now compares two and four simultaneous
+  requests at their measured sizes, including the same headroom used
+  when admitting each request.
 - Copying Markdown preserves complete blocks beside clipped or very wide
   text. Plain previews and saved messages retain tabs and hard line breaks.
 - Copying Markdown preserves nested code fences, empty table rows and

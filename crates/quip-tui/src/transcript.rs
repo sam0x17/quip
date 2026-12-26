@@ -2597,12 +2597,14 @@ impl Rows {
 
     fn plain_preview(&mut self, text: &str, width: u16, style: Style) {
         let first = self.pushed;
+        let columns = if width >= 4 { width - 2 } else { width.max(1) };
+        let text = saved::fit_graphemes(text, usize::from(columns));
         let expanded = text.replace('\t', "    ");
         self.padded(&expanded, width, style, style, false);
         let kept = (self.pushed - first).min(self.rows.len());
         let start = self.rows.len() - kept;
         saved::plain_copy(
-            text,
+            &text,
             Some(&expanded),
             self.rows
                 .range(start..)
@@ -2720,10 +2722,11 @@ impl Rows {
                             .map(|&(_, size, _, link)| (size, link)),
                     ),
                 ),
-                ..RowSource::from(pad as u16)
+                // The filler for a blank line is decoration, even without
+                // padding. A real single space still starts at column zero.
+                ..RowSource::from(u16::from(pad > 0 || line.is_empty()))
             };
             if line.is_empty() {
-                // An empty line of the text.
                 self.push_with(Line::styled(" ", style), source);
             } else {
                 self.push_with(Line::from(line).style(style), source);

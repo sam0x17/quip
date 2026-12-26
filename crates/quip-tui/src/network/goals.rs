@@ -404,6 +404,7 @@ impl Worker {
                 }),
             },
             after: After::Submit {
+                queue_source: None,
                 draft: draft.clone(),
             },
         })

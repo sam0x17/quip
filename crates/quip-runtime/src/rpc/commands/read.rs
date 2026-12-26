@@ -200,6 +200,7 @@ async fn path_page(
             branch_id,
             before,
             limit: PAGE,
+            compact: false,
         })
         .await?
     {

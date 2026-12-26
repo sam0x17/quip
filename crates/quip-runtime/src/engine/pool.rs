@@ -61,6 +61,11 @@ pub struct MacCopy {
 }
 
 impl MacCopy {
+    /// Leave room for token accounting differences up to the reserved window.
+    pub(crate) fn settled_tokens(total: u64, window: u64) -> u64 {
+        total.saturating_add(64).min(window)
+    }
+
     /// oMLX pads every row to the longest. With overlapping dispatches
     /// attention can grow to a power-of-two rung while the old cache still
     /// lives. Charge the old half-rung until the batch is gone.

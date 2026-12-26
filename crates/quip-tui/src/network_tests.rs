@@ -190,7 +190,7 @@ async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before
             // The refresh request has arrived but has no answer yet.
             let _refresh = read_request(&mut stream).await;
             assert!(matches!(received.recv().await,
-                Some(Update::SteeringAccepted { branch_id, input_id, preview })
+                Some(Update::SteeringAccepted { branch_id, input_id, preview, waiting_for_workspace: false })
                 if branch_id == branch.id && input_id == input.id && preview == "new direction"
             ));
         };
@@ -471,6 +471,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
                         assert_eq!(requested, branch_id);
                         read_queue = true;
                         ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            waiting_for_workspace: false,
                             id: None,
                             goal_id: None,
                             kind: input.kind,
@@ -2557,7 +2558,9 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
         assert_eq!(*kind, TextBlobKind::Text);
         assert!(preview.len() <= 16 * 1024);
         assert!(text.starts_with(preview));
-        assert!(matches!(&pending.after, After::Submit { draft: original } if original == draft));
+        assert!(
+            matches!(&pending.after, After::Submit { draft: original, .. } if original == draft)
+        );
         server.await.unwrap();
     })
     .await
@@ -6034,6 +6037,7 @@ async fn engine_restart_sends_one_forced_request_alongside_a_pending_receipt() {
                 action: ClientAction::Engine(EngineCommand::Status),
                 after: After::Submit {
                     draft: "Unacknowledged input".into(),
+                    queue_source: None,
                 },
             });
             worker.handle(Action::RestartEngine).await.unwrap();
@@ -6081,7 +6085,7 @@ async fn engine_restart_sends_one_forced_request_alongside_a_pending_receipt() {
                 result.unwrap();
             }
             assert!(matches!(worker.pending.unwrap().after,
-                After::Submit { draft } if draft == "Unacknowledged input"));
+                After::Submit { draft, .. } if draft == "Unacknowledged input"));
             assert!(rx.try_recv().is_err());
         }
     })
@@ -15841,4 +15845,177 @@ async fn removing_a_draft_mid_read_retires_the_following_image_chunks() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_refusal_queues_the_same_input_once_across_a_lost_receipt() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let (updates, mut received) = mpsc::channel(8);
+        let mut client = worker(paths);
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        client.updates = updates;
+        let file = Attachment::text("notes.txt".into(), "contents".into()).item;
+        let prompt = UserPrompt::new(
+            "/review notes.txt".into(),
+            vec![Attachment::stored(file.clone())],
+        );
+        client.pending = Some(
+            prompt_pending(
+                chat.clone(),
+                branch.clone(),
+                &prompt,
+                Some("frozen template"),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let server = async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let start = read_request(&mut stream).await;
+            let ClientAction::StartTurn(request) = &start.action else {
+                panic!()
+            };
+            let Command::BeginTurn { user_node_id, .. } = request.command else {
+                panic!()
+            };
+            reply_result(
+                &mut stream,
+                &start,
+                Err(ProtocolError::new(ErrorCode::Conflict, "busy")
+                    .with_detail(ErrorDetail::WorkspaceBusy)),
+            )
+            .await;
+            let first = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &first.action else {
+                panic!()
+            };
+            let Command::QueueWorkspaceInput {
+                expected_metadata_revision,
+                session_id,
+                branch_id,
+                expected_revision,
+                input,
+            } = &command.command
+            else {
+                panic!()
+            };
+            assert_eq!(command.id, request.id);
+            assert_eq!(*expected_metadata_revision, chat.metadata_revision);
+            assert_eq!(input.id, user_node_id);
+            assert_eq!(
+                (*session_id, *branch_id, *expected_revision),
+                (chat.id, branch.id, branch.context_revision)
+            );
+            assert_eq!(input.text.complete(), Some("/review notes.txt"));
+            assert_eq!(input.expanded, Some("frozen template".into()));
+            assert_eq!(input.attachments, [file]);
+            drop(stream);
+            for id in [NodeId::new(), input.id] {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let retry = read_request(&mut stream).await;
+                assert!(
+                    matches!(&retry.action, ClientAction::Execute(replayed) if replayed == command)
+                );
+                let receipt = command_receipt(command, CommandResult::QueuedInput(id));
+                reply(&mut stream, &retry, receipt).await;
+                if id == input.id {
+                    let _refresh = read_request(&mut stream).await;
+                    while let Some(update) = received.recv().await {
+                        match update {
+                            Update::Status(_) => {}
+                            Update::SteeringAccepted {
+                                waiting_for_workspace: true,
+                                input_id,
+                                preview,
+                                ..
+                            } => {
+                                assert_eq!(input_id, user_node_id);
+                                assert_eq!(preview, prompt.text);
+                                assert!(received.try_recv().is_err());
+                                return;
+                            }
+                            _ => panic!("unexpected update before the queue receipt"),
+                        }
+                    }
+                    panic!("missing receipt");
+                }
+            }
+        };
+        tokio::select! {
+            () = server => {}
+            () = async {
+                for _ in 0..3 {
+                    client.finish_pending().await.unwrap();
+                    assert!(client.pending.is_some());
+                }
+            } => panic!("refresh must wait for the server")
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_read_after_a_queue_receipt_cannot_reject_the_next_send() {
+    let (_directory, paths, listener) = fixture();
+    let (chat, branch) = session();
+    let mut client = worker(paths);
+    client.attached = Some(chat);
+    client.branch = Some(branch);
+    let (updates, mut rx) = mpsc::channel(8);
+    client.updates = updates;
+    let server = async {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let refresh = read_request(&mut stream).await;
+        reply_result(
+            &mut stream,
+            &refresh,
+            Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "fixture read refused",
+            )),
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(client.refresh_after_send(), server);
+    result.unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::Status(text)) if text.contains("fixture read refused"))
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_older_shared_child_refusal_returns_the_draft_and_releases_the_worker() {
+    let (_directory, paths, listener) = fixture();
+    let (chat, branch) = session();
+    let mut client = worker(paths);
+    client.attached = Some(chat.clone());
+    client.pending = Some(prompt_pending(chat, branch, &"draft".into(), None, None, None).unwrap());
+    let (updates, mut rx) = mpsc::channel(8);
+    client.updates = updates;
+    let server = async {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let first = read_request(&mut stream).await;
+        reply_result(
+            &mut stream,
+            &first,
+            Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "a shared child is still working in this directory",
+            )),
+        )
+        .await;
+    };
+    let (_, result) = tokio::join!(server, client.finish_pending());
+    result.unwrap();
+    assert!(client.pending.is_none());
+    assert!(
+        matches!(rx.try_recv(),Ok(Update::Error {message, draft:Some(text)})
+        if text == "draft" && message.contains("shared agent") && !message.contains("reconnect"))
+    );
 }

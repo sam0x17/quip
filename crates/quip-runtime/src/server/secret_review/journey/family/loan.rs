@@ -34,7 +34,9 @@ impl Traffic {
             ClientAction::Execute(request)
                 if matches!(
                     request.command,
-                    Command::QueueInput { .. } | Command::QueueGoalInput { .. }
+                    Command::QueueInput { .. }
+                        | Command::QueueWorkspaceInput { .. }
+                        | Command::QueueGoalInput { .. }
                 ) =>
             {
                 panic!("approval became input")

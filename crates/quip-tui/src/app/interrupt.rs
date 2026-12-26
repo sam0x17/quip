@@ -146,6 +146,7 @@ impl App {
         branch_id: BranchId,
         input_id: NodeId,
         preview: String,
+        waiting_for_workspace: bool,
     ) {
         if self
             .branch
@@ -166,6 +167,7 @@ impl App {
             items.insert(
                 index,
                 quip_types::QueuedInputPreview {
+                    waiting_for_workspace,
                     id: Some(input_id),
                     kind: QueuedInputKind::Steering,
                     goal_id: None,
@@ -184,6 +186,9 @@ impl App {
         let run = self.run.as_ref()?;
         let preview = self.preview.as_ref()?;
         let (queued_branch, items) = self.input_queue.as_ref()?;
+        if items.first().is_some_and(|item| item.waiting_for_workspace) {
+            return None;
+        }
         if self.agent.is_some()
             || session.parent_id.is_some()
             || session.id != run.session_id

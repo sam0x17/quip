@@ -312,6 +312,7 @@ async fn reconnect_and_restart_replay_receipts_without_reverting_later_revisions
             branch_id: initial.active_branch,
             before: None,
             limit: 1,
+            compact: false,
         },
     )
     .await
@@ -333,6 +334,7 @@ async fn reconnect_and_restart_replay_receipts_without_reverting_later_revisions
             branch_id: initial.active_branch,
             before: Some(newest[0].id),
             limit: 1,
+            compact: false,
         },
     )
     .await
@@ -1052,6 +1054,7 @@ async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
             branch_id: initial.active_branch,
             before: None,
             limit: 10,
+            compact: false,
         },
         ClientAction::ReadEvents {
             after: 0,

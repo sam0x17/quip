@@ -108,6 +108,7 @@ pub(super) fn archive(
         goals::require_no_unfinished_goals(c, member.id)?;
     }
     steps.archive()?;
+    input_queue::workspace::disarm(c, id)?;
     agents::cancel_descendants(c, id, DELETED_REASON, now)?;
     for run in dormant {
         commands::apply(

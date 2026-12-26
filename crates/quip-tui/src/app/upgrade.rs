@@ -362,8 +362,7 @@ impl App {
             && self.input.goal_commands.is_empty()
             && self.input.goal_pause.is_none()
             && self.input.interrupt_agents.is_none()
-            && !self.input.closing
-            && self.input.close_hint_until.is_none()
+            && self.input.close_deadline.is_none()
     }
 
     // SSH can reattach only to a saved chat. Pin both IDs across the

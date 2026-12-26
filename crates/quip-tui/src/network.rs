@@ -38,6 +38,7 @@ pub(crate) mod totals;
 mod tree;
 pub(crate) mod trust;
 mod window;
+mod workspace;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
 pub(crate) use engine::RestartFailure;
@@ -676,6 +677,7 @@ pub(crate) enum Update {
     /// Release the editor and show the saved input together. Escape can
     /// arrive before the next full queue read.
     SteeringAccepted {
+        waiting_for_workspace: bool,
         branch_id: BranchId,
         input_id: NodeId,
         preview: String,
@@ -840,6 +842,7 @@ enum After {
     },
     Submit {
         draft: String,
+        queue_source: Option<Box<workspace::Source>>,
     },
     Rename {
         session_id: SessionId,
@@ -912,7 +915,7 @@ impl Pending {
     fn rejected_draft(self) -> Option<String> {
         match self.after {
             After::OpeningPrompt(opening) => Some(opening.prompt.text),
-            After::Submit { draft }
+            After::Submit { draft, .. }
             | After::QueueInput { draft, .. }
             | After::Goal { draft, .. }
             | After::Move { draft, .. }
@@ -947,15 +950,21 @@ fn prompt_pending(
     from_queue: Option<QueuedDraftId>,
 ) -> Result<Pending, TuiError> {
     let (message, uploads) = prompt.prepare_with_text(expanded)?;
-    Ok(start_pending(
+    let mut pending = start_pending(
         session,
         branch,
         message,
         prompt.text.clone(),
         supersede,
         from_queue,
-    )
-    .with_uploads(uploads.into()))
+    );
+    if supersede.is_none()
+        && from_queue.is_none()
+        && let After::Submit { queue_source, .. } = &mut pending.after
+    {
+        *queue_source = Some(Box::new(workspace::Source::new(prompt, expanded)?));
+    }
+    Ok(pending.with_uploads(uploads.into()))
 }
 
 fn queue_pending(
@@ -1019,7 +1028,10 @@ fn start_pending(
             from_queue,
             supersede,
         }))),
-        after: After::Submit { draft },
+        after: After::Submit {
+            draft,
+            queue_source: None,
+        },
     }
 }
 
@@ -3387,6 +3399,11 @@ impl Worker {
         }
         let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if workspace::refused(&pending, &error) =>
+            {
+                return Ok(self.workspace_refused(pending, &error).await);
+            }
             // An active goal owns this turn until it ends. Retrying the same
             // command would tie up the worker and prevent /goal resume.
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
@@ -3429,9 +3446,6 @@ impl Worker {
                             ..
                         }
                     )
-                    || (matches!(pending.action, ClientAction::StartHeldTurn { .. })
-                        && refusal(&error)
-                            == "a shared child is still working in this directory")
                     || (matches!(pending.after, After::Delete { .. } | After::Move { .. })
                         && !transient_busy(&error)) =>
             {
@@ -3482,7 +3496,7 @@ impl Worker {
                     return self.refresh_refused(*refresh, error).await;
                 }
                 let refused = match (&pending.after, &pending.action) {
-                    (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
+                    (After::Submit { draft, .. }, _) => Some(Refused::Turn(draft.clone())),
                     (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
                     _ => None,
                 };
@@ -3561,24 +3575,27 @@ impl Worker {
                 return Ok(false);
             }
             Err(error) => {
-                // A turn on another branch can stay paused indefinitely.
-                // Confirm it before ending the retry, leaving transient
-                // admission refusals and uncertain receipts alone.
+                // Never change the target of a refused start to a turn
+                // launched by another client. Return the draft for review.
                 if let TuiError::Runtime(RuntimeError::Remote(problem)) = &error
                     && problem.code == ErrorCode::Busy
                     && refusal(problem) == "session already has a live run"
-                    && let (After::Submit { draft }, ClientAction::StartTurn(request)) =
+                    && let (After::Submit { draft, .. }, ClientAction::StartTurn(request)) =
                         (&pending.after, &pending.action)
                     && let Command::BeginTurn {
                         session_id,
                         branch_id,
                         ..
                     } = request.command
-                    && let Ok(Some(run)) = self.active_run(session_id).await
-                    && run.branch_id != branch_id
                 {
+                    let message = match self.active_run(session_id).await {
+                        Ok(Some(run)) if run.branch_id != branch_id => OTHER_BRANCH_RUN,
+                        _ => {
+                            "The active turn changed. Check the chat and press Enter to send your draft."
+                        }
+                    };
                     self.emit(Update::Error {
-                        message: OTHER_BRANCH_RUN.into(),
+                        message: message.into(),
                         draft: Some(draft.clone()),
                     })
                     .await;
@@ -3699,6 +3716,23 @@ impl Worker {
                 },
                 cancelled,
             })
+            .await;
+            return Ok(false);
+        }
+        if let ClientAction::Execute(request) = &pending.action
+            && let Command::QueueWorkspaceInput { input, .. } = &request.command
+            && !matches!(&reply, ServerResult::Command(receipt)
+                if receipt.command_id == request.id
+                    && receipt.result == CommandResult::QueuedInput(input.id))
+        {
+            self.client = None;
+            if let After::QueueInput { uncertain, .. } = &mut pending.after {
+                *uncertain = true;
+            }
+            self.pending = Some(pending);
+            self.emit(Update::Status(
+                "Checking the saved message after a mismatched queue receipt…".into(),
+            ))
             .await;
             return Ok(false);
         }
@@ -3899,6 +3933,8 @@ impl Worker {
                 self.input_queue = None;
                 self.emit(match steering {
                     Some(branch_id) => Update::SteeringAccepted {
+                        waiting_for_workspace: matches!(&pending.action, ClientAction::Execute(command)
+                            if matches!(command.command, Command::QueueWorkspaceInput { .. })),
                         branch_id,
                         input_id,
                         preview: draft.chars().take(256).collect(),
@@ -3906,7 +3942,7 @@ impl Worker {
                     None => Update::Accepted,
                 })
                 .await;
-                self.refresh().await?;
+                self.refresh_after_send().await?;
             }
             (After::TakeQueuedInputs, CommandResult::TakenInputs(items))
                 if items.iter().all(QueuedInput::complete) =>
@@ -3962,7 +3998,25 @@ impl Worker {
         self.preview = None;
         self.emit(Update::Run(Some(run))).await;
         self.emit(Update::Accepted).await;
-        Box::pin(self.refresh()).await
+        self.refresh_after_send().await
+    }
+
+    // Enter becomes available as soon as we publish the receipt. A
+    // failed read after that must not reject a newer draft in flight.
+    async fn refresh_after_send(&mut self) -> Result<(), TuiError> {
+        if let Err(error) = Box::pin(self.refresh()).await {
+            // Outages are handled by the reconnect loop, which never
+            // rejects a draft. A protocol mismatch needs an upgrade.
+            if self.is_outage(&error)
+                || matches!(&error, TuiError::Runtime(RuntimeError::Remote(remote)) if quip_runtime::refused_as_older(remote))
+            {
+                return Err(error);
+            }
+            if !self.connection_failed(&error).await {
+                self.emit(Update::Status(error.to_string())).await;
+            }
+        }
+        Ok(())
     }
 
     async fn session(&mut self, id: SessionId) -> Result<Session, TuiError> {
@@ -3990,6 +4044,7 @@ impl Worker {
                 branch_id: id,
                 before,
                 limit: window::PAGE,
+                compact: true,
             })
             .await?
         {
@@ -3997,6 +4052,9 @@ impl Worker {
                 nodes.reverse();
                 Ok(nodes)
             }
+            ServerResult::BranchPage(page) => page
+                .into_chronological()
+                .ok_or_else(|| TuiError::Message("invalid history page".into())),
             _ => Err(TuiError::Message("unexpected history response".into())),
         }
     }
@@ -4732,9 +4790,12 @@ impl Worker {
         }
         if self.run.is_some()
             || previous_run.is_some()
-            // Another client can also queue while the goal has no run.
+            // A second terminal can queue while a goal is idle or a
+            // shared child owns the directory. Reuse the slower poll.
             || (self.goal_refresh.is_some_and(|at| Instant::now() >= at)
-                && matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal()))
+                && (matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal())
+                    || (session.parent_id.is_none()
+                        && self.mailbox.as_ref().is_some_and(|mail| !mail.active_agents.is_empty()))))
             || self
                 .input_queue
                 .as_ref()

@@ -264,6 +264,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: Some(draft.input_id),
                 goal_id: None,
                 kind: QueuedInputKind::Steering,
@@ -322,6 +323,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: Some(draft.input_id),
                 goal_id: None,
                 kind: QueuedInputKind::Steering,
@@ -394,6 +396,7 @@ mod tests {
         let session_id = app.session.as_ref().unwrap().id;
         let branch_id = app.branch.as_ref().unwrap().id;
         let preview = QueuedInputPreview {
+            waiting_for_workspace: false,
             id: Some(draft.input_id),
             goal_id: None,
             kind: QueuedInputKind::Steering,

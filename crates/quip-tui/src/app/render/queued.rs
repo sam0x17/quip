@@ -51,6 +51,45 @@ impl App {
         }
     }
 
+    // A local send is neither a transcript entry nor an editable queue item.
+    // Keep it separate even when a poll or another Enter replaces the status.
+    pub(super) fn push_sending(&self, lines: &mut Vec<Line<'static>>, width: u16) {
+        if width < 5 || !self.pending || self.ephemeral || self.screen != Screen::Chat {
+            return;
+        }
+        let Some((id, draft)) = self.prompt_in_transit.as_ref() else {
+            return;
+        };
+        if self.session.as_ref().is_none_or(|chat| chat.id != *id) {
+            return;
+        }
+        let label = if width >= 38 {
+            "Sending · awaiting confirmation"
+        } else {
+            "Sending…"
+        };
+        // Bound the work on each frame, even for a multi-megabyte prompt.
+        // Never echo commands, private input or attachment data here.
+        let mut preview = String::new();
+        if draft.len() <= 4096
+            && !draft.trim_start().starts_with('/')
+            && !crate::terminal::markers::marked(draft)
+        {
+            let first = draft.trim().lines().next().unwrap_or_default();
+            let snippet: String = first.chars().take(96).collect();
+            if !snippet.is_empty() {
+                preview = format!(" · {}", safe_text(&snippet));
+                if snippet.len() < draft.trim().len() {
+                    preview.push('…');
+                }
+            }
+        }
+        lines.push(clip_line(
+            Line::styled(format!("• {label}{preview}"), role("accent")),
+            usize::from(width),
+        ));
+    }
+
     pub(super) fn push_queued(&self, lines: &mut Vec<Line<'static>>, width: u16) {
         if width >= 5 {
             for (index, (draft, wait)) in self.queued_goal_previews().enumerate() {
@@ -88,6 +127,7 @@ impl App {
                 continue;
             }
             let heading = match item.kind {
+                _ if item.waiting_for_workspace => "Queued until the shared directory is free",
                 QueuedInputKind::Steering if self.is_working() => "Queued for the next response",
                 QueuedInputKind::Steering => "Messages for the next turn",
                 QueuedInputKind::FollowUp
@@ -101,7 +141,8 @@ impl App {
             if last != Some(heading) {
                 lines.push(Line::raw(""));
                 let key = self.turn_interrupt_hint();
-                let detail = if item.kind == QueuedInputKind::Steering
+                let detail = if !item.waiting_for_workspace
+                    && item.kind == QueuedInputKind::Steering
                     && !key.is_empty()
                     && self.can_steer_now()
                 {

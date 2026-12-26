@@ -800,7 +800,7 @@ impl Worker {
     ) -> Result<(), TuiError> {
         let Pending {
             action: ClientAction::StartTurn(request),
-            after: After::Submit { draft },
+            after: After::Submit { draft, .. },
         } = pending
         else {
             self.emit(Update::Error {

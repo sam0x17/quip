@@ -311,6 +311,7 @@ fn action_names_come_from_the_frame_tag() {
             branch_id: BranchId::new(),
             before: Some(NodeId::new()),
             limit: 100,
+            compact: false,
         },
         ClientAction::ReadBranchAfter {
             branch_id: BranchId::new(),
@@ -766,6 +767,7 @@ async fn served_attach_helper() {
             branch_id,
             before: None,
             limit: 100,
+            compact: false,
         },
         ClientAction::GetChatModels { session_id },
     ] {

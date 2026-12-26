@@ -682,6 +682,7 @@ fn changeable(c: &Connection, id: SessionId, action: &str) -> Result<Session> {
             "restore this chat before {action}"
         )));
     }
+    input_queue::workspace::require_settled(c, id)?;
     Ok(chat)
 }
 

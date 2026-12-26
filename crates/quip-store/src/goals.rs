@@ -989,10 +989,18 @@ fn validate_checkpoint(slot: GoalSlot, checkpoint: &GoalCheckpoint) -> Result<()
 }
 
 fn require_slot(c: &Connection, session_id: SessionId, id: GoalId, slot: GoalSlot) -> Result<()> {
-    if slot == GoalSlot::Active && active_goal(c, session_id)?.is_some_and(|goal| goal.id != id) {
-        return Err(StoreError::Conflict(
-            "session already has an active goal".into(),
-        ));
+    if slot == GoalSlot::Active {
+        if let Some(goal) = active_goal(c, session_id)? {
+            if goal.id != id {
+                return Err(StoreError::Conflict(
+                    "session already has an active goal".into(),
+                ));
+            }
+        } else if input_queue::workspace::waiting(c, session(c, session_id)?.active_branch)? {
+            return Err(StoreError::Conflict(
+                "Finish or edit the messages waiting for the working directory before starting a goal.".into(),
+            ));
+        }
     }
     Ok(())
 }

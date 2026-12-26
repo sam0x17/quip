@@ -317,7 +317,13 @@ figures. From the traces it reports:
   daemon read for one request of each action sent before `attach_done`
   grew (`ipc.record_independence`, without `get_session_stats`, which reads
   the whole session by design). The report's IPC section lists every action
-  of each fixture's window;
+  of each fixture's window. The terminal opts into compact `read_branch`
+  replies. For two or more consecutive nodes on the same branch, the
+  oldest entry holds the session ID, branch ID and parent outside the
+  page. Each newer entry points to the next older entry by position.
+  Page limits still apply to the full nodes before encoding. Pages that
+  cross forks, requests without the opt-in and older daemons use full
+  nodes. The IPC microbenchmarks retain the original full-node format;
 - `check.trace.idle_frames`, every frame in the idle window: the fixtures'
   windows are saturated, so the logo is out of view and its frames count
   too;

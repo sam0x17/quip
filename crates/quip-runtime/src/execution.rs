@@ -1358,7 +1358,6 @@ impl Supervisor {
                 "a retired ephemeral run already recorded external effects",
             ));
         }
-        self.check_turn_capacity()?;
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)
         {
@@ -1390,17 +1389,50 @@ impl Supervisor {
         // Validate the execution environment before durably accepting the prompt.
         let session = journal.get_session(session_id).await.map_err(store_error)?;
         let prepared = self.prepare_scoped_execution(session, ephemeral.clone(), launch)?;
+        let ordinary_start = ephemeral.is_none()
+            && prepared.root_session
+            && prepared.turn.launch.uses_chat_defaults()
+            && held.is_none()
+            && review.is_none()
+            && matches!(
+                request.command,
+                Command::BeginTurn {
+                    supersede: None,
+                    from_queue: None,
+                    ..
+                }
+            );
         if self.workspace_busy(&prepared) {
+            // Receipt lookup precedes admission. Only a definitively refused
+            // fresh start may become an ordinary queued user message.
+            if ordinary_start {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    "A shared agent is writing in this directory. Your message has not been sent.",
+                )
+                .with_detail(ErrorDetail::WorkspaceBusy));
+            }
             return Err(protocol(
                 ErrorCode::Busy,
                 "a shared child is still working in this directory",
             ));
         }
+        // A child may own both the directory and the last execution
+        // slot. Recognize that wait before asking the client to retry.
+        self.check_turn_capacity()?;
         let private = ephemeral.is_some();
         let previous_owner = matches!(request.command, Command::BeginTurn { .. })
             && self.active.values().any(|run| run.session_id == session_id);
         let mut execution = journal
             .call(move |store| {
+                if !ordinary_start
+                    && let Command::BeginTurn { branch_id, .. } = request.command
+                    && store.has_workspace_inputs(branch_id)?
+                {
+                    return Err(quip_store::StoreError::Conflict(
+                        "Wait for queued messages to run with their saved chat settings before sending this prompt.".into(),
+                    ));
+                }
                 // A fresh run ID is no substitute for retiring the old actor.
                 // Check in the same journal job as admission so a completion
                 // between control dispatch and this point cannot slip through.

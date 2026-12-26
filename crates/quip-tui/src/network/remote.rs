@@ -11,6 +11,7 @@ pub(super) fn timeout(action: &ClientAction) -> Duration {
             if matches!(
                 request.command,
                 Command::QueueInput { .. }
+                    | Command::QueueWorkspaceInput { .. }
                     | Command::QueueGoalInput { .. }
                     | Command::TakeQueuedInput { .. }
                     | Command::TakeQueuedInputs { .. }

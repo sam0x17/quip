@@ -341,6 +341,7 @@ async fn read_page(
             branch_id,
             before,
             limit: PAGE,
+            compact: false,
         },
     )
     .await

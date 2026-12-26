@@ -186,6 +186,7 @@ async fn nodes(client: &mut Client, run: &Run) -> Vec<ConversationNode> {
             branch_id: run.branch_id,
             before: None,
             limit: 16,
+            compact: false,
         },
     )
     .await

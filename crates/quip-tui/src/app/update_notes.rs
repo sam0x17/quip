@@ -39,6 +39,13 @@ const EDITIONS: &[&[&str]] = &[
         "Use /agents clear to hide finished agents. /agents history shows them again.",
         "Copy keeps more Markdown, tabs and line breaks in long or narrow messages.",
     ],
+    &[
+        "Parent messages wait in the queue while an agent writes in the same directory.",
+        "Quip shows unconfirmed sends. Double Ctrl+C can exit even if the connection stalls.",
+        "Opening chats and scrolling back now use less data, including over SSH.",
+        "Copying narrow live replies keeps tabs and spaces on otherwise blank lines.",
+        "Mac capacity checks now account for how many requests run together.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -32,12 +32,14 @@ fn previews(app: &mut App) {
         branch,
         vec![
             QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: None,
                 goal_id: None,
                 kind: QueuedInputKind::Steering,
                 preview: "steer one".into(),
             },
             QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: None,
                 goal_id: None,
                 kind: QueuedInputKind::FollowUp,
@@ -123,6 +125,7 @@ fn escape_immediately_after_the_first_steering_receipt_never_pauses_the_run() {
         assert!(app.pending);
         let input_id = NodeId::new();
         app.update(Update::SteeringAccepted {
+            waiting_for_workspace: false,
             branch_id: run.branch_id,
             input_id,
             preview: "new direction".into(),
@@ -857,6 +860,7 @@ fn protected_queue_filters_before_staging_and_never_promotes_the_only_safe_templ
         let previews = [rejected.id, accepted.id, later]
             .into_iter()
             .map(|id| QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: Some(id),
                 goal_id: None,
                 kind: QueuedInputKind::FollowUp,

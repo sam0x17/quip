@@ -380,6 +380,7 @@ mod tests {
         app.input_queue = Some((
             branch.id,
             vec![QueuedInputPreview {
+                waiting_for_workspace: false,
                 id: None,
                 goal_id: None,
                 kind: QueuedInputKind::Steering,

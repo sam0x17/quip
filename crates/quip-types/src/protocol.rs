@@ -1,10 +1,12 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod branch;
 mod mcp;
 pub(crate) mod prompt_text;
 mod resources;
 
+pub use branch::BranchPage;
 pub use mcp::*;
 pub use resources::*;
 
@@ -1058,6 +1060,10 @@ pub enum ClientAction {
         branch_id: BranchId,
         before: Option<NodeId>,
         limit: u32,
+        /// Accept a shared header for a contiguous history page. Older
+        /// daemons ignore this field and always return ordinary nodes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        compact: bool,
     },
     ReadSessionTree {
         session_id: SessionId,
@@ -1408,6 +1414,9 @@ pub enum ServerResult {
         cards: Vec<SessionCardEntry>,
         more: Vec<SessionId>,
     },
+    // performance
+    /// Only sent in response to an explicit opt-in on ReadBranch.
+    BranchPage(BranchPage),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1540,6 +1549,9 @@ pub struct ContextMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ErrorDetail {
+    /// This BeginTurn was refused before admission. A saved root can
+    /// submit its prompt to the branch queue instead of retrying the turn.
+    WorkspaceBusy,
     /// Enter raced a goal going on hold. No input was queued. A new
     /// ordinary prompt can use these revisions with StartHeldTurn.
     GoalOnHold {

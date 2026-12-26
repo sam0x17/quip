@@ -446,3 +446,132 @@ fn throttling_a_mac_launch_never_increases_the_measured_window() {
         assert_eq!(copies[0].staged_sequences, 8);
     }
 }
+
+// Make the window and single-stream ratios one. The remaining factor
+// uses twice the baseline decode at two streams and four times at four.
+fn reference_score(spec: &CapacityPlan, memory: &MemoryBudget) -> Candidate {
+    let host = profile("omlx");
+    let mut data = mac_measurements(&host, spec, memory);
+    data.baseline_window = evaluate(spec, memory).unwrap().largest_single;
+    for (count, rate) in &mut data.aggregate {
+        *rate = data.baseline_decode * f64::from(*count);
+    }
+    Candidate::new(&host, spec.clone(), memory, &data).unwrap()
+}
+
+fn admits_together(limits: &Evaluation, windows: &[u64]) -> bool {
+    let ledger = Ledger::new(limits.admission.clone()).unwrap();
+    let root = SessionId::new();
+    let mut held = Vec::new();
+    for &tokens in windows {
+        let mut next = std::pin::pin!(ledger.acquire(Request {
+            root,
+            session: SessionId::new(),
+            copy: 0,
+            tokens,
+            exclusive: false,
+        }));
+        let Poll::Ready(Ok(row)) = next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            return false;
+        };
+        held.push(row);
+    }
+    true
+}
+
+#[tokio::test]
+async fn mac_score_prices_the_reference_batches_at_their_actual_occupancy() {
+    let spec = plan(8, Memory::Resident);
+    for (pool, each) in [(729_088, 65_536), (360_448, 32_768)] {
+        let candidate = reference_score(&spec, &mac_memory(8, Memory::Resident, pool));
+        let limits = candidate.evaluation();
+        assert_eq!(limits.window_each, each);
+        // A root and one child, then four children without a root.
+        assert!(admits_together(limits, &[66_048, 33_280]));
+        assert!(admits_together(limits, &[33_280; 4]));
+        assert!(!admits_together(limits, &[66_048; 8]));
+        assert!((candidate.score() - 1.9).abs() < 1e-12);
+    }
+}
+
+#[tokio::test]
+async fn mac_score_respects_padding_growth_row_cost_and_the_window_pin() {
+    for (pool, extra, cap, pair, four, expected) in [
+        (253_952, 0, None, false, false, 1.0),
+        (258_048, 4 * MIB, None, true, false, 1.5),
+        (258_048, 0, None, true, true, 1.9),
+        (729_088, 0, Some(65_536), false, true, 1.6),
+        (729_088, 0, Some(32_768), false, false, 1.0),
+    ] {
+        let mut spec = plan(4, Memory::Resident);
+        spec.copies[0].pool_tokens = cap;
+        let MemoryBudget::Mac(mut mac) = mac_memory(4, Memory::Resident, pool) else {
+            unreachable!()
+        };
+        mac.copies[0].1.bytes_per_row += extra;
+        let candidate = reference_score(&spec, &MemoryBudget::Mac(mac));
+        let limits = candidate.evaluation();
+        assert_eq!(admits_together(limits, &[66_048, 33_280]), pair);
+        assert_eq!(admits_together(limits, &[33_280; 4]), four);
+        assert!(
+            (candidate.score() - expected).abs() < 1e-12,
+            "{pool} {extra} {cap:?}"
+        );
+    }
+}
+
+#[test]
+fn mac_score_uses_the_live_stream_limit_and_keeps_multi_alias_bounds() {
+    // Three children fit, four would not. The rate is for three streams.
+    let mut spec = plan(8, Memory::Resident);
+    spec.copies[0].sequences = 3;
+    let memory = mac_memory(8, Memory::Resident, 253_952);
+    assert!((reference_score(&spec, &memory).score() - 1.4).abs() < 1e-12);
+
+    let (mut spec, memory) = mixed_aliases();
+    spec.copies[0].role = Role::Agents;
+    spec.copies[1].role = Role::Main;
+    spec.copies[1].pool_tokens = Some(65_536);
+    assert!((reference_score(&spec, &memory).score() - 1.6).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn mac_score_reserves_the_same_token_slack_as_a_settled_request() {
+    let spec = plan(4, Memory::Resident);
+    let MemoryBudget::Mac(mut mac) = mac_memory(4, Memory::Resident, 258_048) else {
+        unreachable!()
+    };
+    mac.copies[0].1.bytes_per_row += 2 * MIB;
+    let candidate = reference_score(&spec, &MemoryBudget::Mac(mac));
+    let limits = candidate.evaluation();
+    // Four children would fit if we priced only input and output.
+    assert!(admits_together(limits, &[33_280; 4]));
+    assert!(!admits_together(limits, &[33_344; 4]));
+    assert!(admits_together(limits, &[66_112, 33_344]));
+    assert!((candidate.score() - 1.5).abs() < 1e-12);
+}
+
+#[test]
+fn mac_prefers_faster_pairs_when_the_eight_row_windows_are_equal() {
+    let host = profile("omlx");
+    let memory = mac_memory(8, Memory::Resident, 729_088);
+    let candidate = |limit, pair_rate| {
+        let mut spec = plan(8, Memory::Resident);
+        spec.copies[0].pool_tokens = Some(limit);
+        let mut data = mac_measurements(&host, &spec, &memory);
+        data.aggregate.insert(2, pair_rate);
+        Candidate::new(&host, spec, &memory, &data).unwrap()
+    };
+    let mut choices = [candidate(524_288, 200.), candidate(557_056, 140.)];
+    for _ in 0..2 {
+        for choice in &choices {
+            assert_eq!(choice.evaluation().window_each, 65_536);
+        }
+        let best = select(&host, &choices, &Default::default(), None)
+            .recommended
+            .unwrap();
+        assert_eq!(best.evaluation().largest_single, 524_288);
+        choices.reverse();
+    }
+}

@@ -259,6 +259,7 @@ impl Connection {
                 if matches!(
                     command.command,
                     Command::QueueInput { .. }
+                        | Command::QueueWorkspaceInput { .. }
                         | Command::QueueGoalInput { .. }
                         | Command::NavigateTree { .. }
                         | Command::SelectBranch { .. }

@@ -402,6 +402,7 @@ async fn history(client: &mut Client, branch_id: BranchId) -> Vec<ConversationNo
             branch_id,
             before: None,
             limit: 100,
+            compact: false,
         },
     )
     .await

@@ -297,8 +297,8 @@ pub(super) fn plain_copy<'a>(
         pieces.push((row, piece));
     }
     let offset = if let Some(expanded) = tail {
-        // At narrow widths a wide grapheme may have been replaced, or
-        // an empty row filled with a space. Don't guess the tab positions.
+        // Never infer tab positions if the remaining rows have diverged
+        // from their terminal-safe source.
         let Some(prefix) = expanded.strip_suffix(&visible) else {
             return;
         };
@@ -319,6 +319,29 @@ pub(super) fn plain_copy<'a>(
     }
 }
 
+/// Match the display's replacement of oversized graphemes before
+/// expanding tabs. Otherwise a single substitution can shift every
+/// subsequent byte offset in the selection.
+pub(super) fn fit_graphemes(text: &str, width: usize) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() {
+        return text.into();
+    }
+    let mut result = String::new();
+    let mut start = 0;
+    for (index, cluster) in text.grapheme_indices(true) {
+        if cluster.width() > width {
+            result.push_str(&text[start..index]);
+            result.push('�');
+            start = index + cluster.len();
+        }
+    }
+    if start == 0 {
+        return text.into();
+    }
+    result.push_str(&text[start..]);
+    result.into()
+}
+
 fn wrap_saved(
     text: &str,
     width: usize,
@@ -329,15 +352,7 @@ fn wrap_saved(
     let start = lines.len();
     let mut scan = text.len();
     let safe = sanitize_body(text, usize::MAX, &mut scan, true).0;
-    // Match the transcript's replacement for a wide grapheme on a
-    // one-column screen, before recording any byte offsets.
-    let safe = if width == 1 {
-        safe.graphemes(true)
-            .map(|g| if g.width() > width { "�" } else { g })
-            .collect()
-    } else {
-        safe
-    };
+    let safe = fit_graphemes(&safe, width);
     let complete = wrap_safe(&safe.replace('\t', "    "), width, style, lines, sources);
     plain_copy(
         &safe,

@@ -32,7 +32,9 @@ pub(super) struct Input {
     pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
     pub(super) suspend: bool,
-    pub(super) close_hint_until: Option<Instant>,
+    /// First the window for a second clear, then a single deadline covering
+    /// the pending command, pause and any child cancellations.
+    pub(super) close_deadline: Option<Instant>,
     pub(super) close_target: super::close::Target,
     pub(super) close_agents: Option<super::close::Agents>,
     pub(super) interrupt_agents: Option<super::close::Agents>,
@@ -45,26 +47,27 @@ pub(super) struct Input {
 
 impl Input {
     pub(super) fn disarm_close(&mut self) {
-        self.close_hint_until = None;
+        self.close_deadline = None;
         self.close_target = super::close::Target::Idle;
         self.close_agents = None;
         self.closing = false;
     }
 
     pub(super) fn press_clear(&mut self, now: Instant) -> bool {
-        if self.close_hint_until.take().is_some_and(|end| now < end) {
+        if self.close_deadline.take().is_some_and(|end| now < end) {
             return true;
         }
         self.disarm_close();
-        self.close_hint_until = Some(now + DOUBLE_INTERRUPT);
+        self.close_deadline = Some(now + DOUBLE_INTERRUPT);
         false
     }
 
-    pub(super) async fn wait_for_close_hint(until: Option<Instant>) {
-        match until {
-            Some(end) => tokio::time::sleep_until(end.into()).await,
-            None => std::future::pending().await,
+    pub(super) fn close_deadline_elapsed(&mut self) -> bool {
+        if self.closing {
+            return true;
         }
+        self.disarm_close();
+        false
     }
 }
 
@@ -107,7 +110,14 @@ impl App {
             return false;
         }
         let clear = self.keymap.matches(AppClear, &key);
-        if !clear {
+        if clear && key.kind == KeyEventKind::Repeat {
+            return false;
+        }
+        // The ordinary detach key may still exit while awaiting a receipt.
+        // Keep its warning intact. Other edits withdraw the local exit.
+        let detach =
+            self.input.closing && self.editor.is_empty() && self.keymap.matches(AppExit, &key);
+        if !clear && !detach {
             self.input.disarm_close();
         }
         // A visible mouse selection takes its copy keys, Cmd+C among them, and Esc.
@@ -923,11 +933,11 @@ mod close_hint_tests {
         let mut input = Input::default();
         assert!(!input.press_clear(now));
         let end = now + DOUBLE_INTERRUPT;
-        assert_eq!(input.close_hint_until, Some(end));
+        assert_eq!(input.close_deadline, Some(end));
         assert!(!input.press_clear(end));
-        assert_eq!(input.close_hint_until, Some(end + DOUBLE_INTERRUPT));
+        assert_eq!(input.close_deadline, Some(end + DOUBLE_INTERRUPT));
         assert!(input.press_clear(end + DOUBLE_INTERRUPT - Duration::from_millis(1)));
-        assert!(input.close_hint_until.is_none());
+        assert!(input.close_deadline.is_none());
     }
 }
 

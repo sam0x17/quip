@@ -269,7 +269,9 @@ Press **Down** with an empty draft or click **[+]** in fullscreen to see each ag
 
 **Esc** closes a newly opened agent list. Move with **↑** or **↓** to select a child. When the row says **esc cancel**, press **Esc** to cancel that agent and its descendants, or **Left** to close the list. You can also use `/agents cancel NAME` or `/agents kill NAME`, including for a paused agent.
 
-When **Esc** interrupts a chat, it also cancels its active agents. This works while the parent waits for them. Press **Ctrl+C** twice to stop the work and close, or **Ctrl+D** with an empty draft to leave it running. Scheduled reminders survive either choice.
+When **Esc** interrupts a chat, it also cancels its active agents. This works while the parent waits for them. Press **Ctrl+C** twice to stop the work and close, or **Ctrl+D** with an empty draft to leave it running. Scheduled reminders survive either choice. If the daemon stops responding, Quip waits up to five seconds for confirmation. Press **Ctrl+C** once more to detach immediately. If the stop or delivery is unconfirmed, check the chat and queue when you reconnect.
+
+While an agent writes in a shared checkout, the idle parent can still accept messages. **Sending** means the terminal is waiting for confirmation. **Queued until the shared directory is free** means the daemon saved your message. You can edit it with the shortcut shown under the queue or disconnect and let Quip deliver the messages together, in order. Stopping the child can free the directory and start this turn.
 
 To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 

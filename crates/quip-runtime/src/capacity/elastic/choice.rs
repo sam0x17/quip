@@ -105,6 +105,25 @@ impl Measurements {
     }
 }
 
+impl Evaluation {
+    // On one Mac copy each live row is padded to the longest request.
+    // Price the same stream count used for the measured decode rate.
+    fn mac_score_fits(&self, streams: usize, longest: u64) -> bool {
+        if let pool::Plan::Mac { bytes, copies } = &self.admission
+            && let [copy] = copies.as_slice()
+        {
+            let rows = streams.min(copy.sequences);
+            let settled = pool::MacCopy::settled_tokens(longest, copy.window);
+            return longest <= copy.window
+                && copy.charge(rows, settled, rows > 1)
+                    <= u128::from(bytes.saturating_sub(copy.weights));
+        }
+        // Without a specific placement across aliases, keep the
+        // conservative window that fits every row simultaneously.
+        self.window_each >= longest
+    }
+}
+
 impl Candidate {
     pub fn new(
         profile: &CapacityProfile,
@@ -177,13 +196,13 @@ impl Candidate {
             let mac = matches!(memory, MemoryBudget::Mac(_));
             let fixed = plan.copies[0].layout == Layout::Fixed;
             let two_fit = if mac {
-                evaluation.window_each >= AGENT_WINDOW + 512
+                evaluation.mac_score_fits(2, AGENT_WINDOW + 512)
             } else {
                 fixed || evaluation.largest_single >= AGENT_WINDOW + MINIMUM_CONTEXT + 1024
             };
             let four_fit = fixed
                 || if mac {
-                    evaluation.window_each >= MINIMUM_CONTEXT + 512
+                    evaluation.mac_score_fits(4, MINIMUM_CONTEXT + 512)
                 } else {
                     evaluation.largest_single >= 4 * (MINIMUM_CONTEXT + 512)
                 };
