@@ -34,6 +34,10 @@ const EDITIONS: &[&[&str]] = &[
         "Copying Markdown keeps nested fences, table separators and wrapped code spacing.",
         "Mac capacity reports can include timings for simultaneous requests.",
     ],
+    &[
+        "Use /agents clear to hide finished agents. /agents history shows them again.",
+        "Copy keeps more Markdown, tabs and line breaks in long or narrow messages.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -69,6 +69,7 @@ async fn children(client: &mut Client, parent_id: SessionId) -> Vec<AgentRecord>
             parent_id,
             after: None,
             limit: 3,
+            visible_only: false,
             include_capacity: false,
         })
         .await

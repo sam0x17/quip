@@ -785,3 +785,75 @@ fn raw_markdown_narrow_table_omits_comments_and_keeps_code_literals() {
         );
     }
 }
+
+#[test]
+fn raw_markdown_table_edges_survive_hidden_comments() {
+    for role in [Role::Assistant, Role::User] {
+        for width in [8, 60] {
+            for table in [
+                "| A | B |\n|---|---|\n| x | y<!--a-hint--> |",
+                "| <!--a-hint-->A | B |\n|---|---|\n| x | y |",
+                "| A | B |\n|---|---|\n| x | **y**<!--a-hint--> |",
+            ] {
+                let drawn = Drawn::new(&[text(role, table)], width);
+                let expected = table.replace("<!--a-hint-->", "");
+                assert_eq!(drawn.copy_all(), expected, "{width} {role:?}");
+                if width == 60 {
+                    assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_markdown_preserves_complete_blocks_before_the_row_limit() {
+    let table = "| A | B |\n|---|---|\n| x | y |";
+    let source = format!(
+        "{}\n**Start**\n\n{table}\n\n{}\n\n[omitted](https://hidden.example)",
+        "earlier\n".repeat(20),
+        "Z\n".repeat(4200)
+    );
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, &source)], 42);
+        assert_eq!(
+            drawn.copy(drawn.find("Start"), drawn.find_end("Start")),
+            "**Start**"
+        );
+        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        let copy = drawn.copy_all();
+        assert!(copy.contains(table));
+        assert!(!copy.contains("omitted") && !copy.contains("hidden.example"));
+    }
+}
+
+#[test]
+fn raw_markdown_one_substitution_preserves_independent_blocks() {
+    let source = "**X**\n\n| A | B |\n|---|---|\n| x | 界 |\n\n*Y*";
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, source)], 1);
+        let copy = drawn.copy_all();
+        assert_eq!(copy, source.replace('界', "�"));
+        assert!(copy.contains('�') && !copy.contains('界'), "{copy}");
+        assert!(copy.ends_with("*Y*"), "{copy}");
+    }
+}
+
+#[test]
+fn raw_markdown_partial_live_drag_keeps_only_whole_tabs() {
+    let body = format!(
+        "{}left\tX\tend  \nmore",
+        "\n".repeat(crate::markdown::MAX_ROWS)
+    );
+    let (lines, sources, _) = Transcript::new().assistant_preview_rows(&body, "", false, None, 12);
+    let drawn = Drawn {
+        lines,
+        sources,
+        width: 12,
+    };
+    let left = drawn.find_end("left");
+    let start = DocPoint::at(left.row, left.col + 3);
+    let end = drawn.find_end("mo");
+    assert_eq!(drawn.copy(start, end), "  X\tend  \nmo");
+    assert_eq!(drawn.copy(end, start), "  X\tend  \nmo");
+}

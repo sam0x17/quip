@@ -209,6 +209,7 @@ impl Cells {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Byte {
     Hidden,
+    Comment,
     Layout,
     Inline,
     Drawn,
@@ -217,6 +218,8 @@ enum Byte {
 #[derive(PartialEq, Eq)]
 pub(crate) struct Document {
     text: String,
+    /// Empty for a literal preview. Large saved replies need no
+    /// per-byte markup map or selection bitmap.
     bytes: Vec<Byte>,
     /// A complete inline selection includes both its delimiters. Selecting
     /// only part of the label never adds a URL or half of a delimiter pair.
@@ -235,11 +238,24 @@ impl std::fmt::Debug for Document {
 }
 
 impl Document {
+    /// The bounded, terminal-safe text actually displayed by a plain
+    /// preview. Only hard newlines can lie between the selected pieces.
+    pub(crate) fn plain(text: String, tabs: Vec<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            bytes: Vec::new(),
+            inline: Vec::new(),
+            tabs,
+        })
+    }
+
     pub(super) fn attach(text: &str, source: &str, nodes: &[Node<'_>], rows: &mut Rows) {
-        if rows.len() >= MAX_ROWS || rows.substituted {
-            // A truncated preview has no reliable end boundary. The
-            // one-column wrapper may have replaced a wider grapheme.
-            return;
+        // A placeholder may have shifted later offsets within its block.
+        // Discard those pieces before checking source boundaries.
+        for range in &rows.plain_blocks {
+            for row in &mut rows.sources[range.clone()] {
+                row.pieces = None;
+            }
         }
         let mut doc = Self {
             text: source.to_owned(),
@@ -281,6 +297,11 @@ impl Document {
             let doc = Arc::new(doc);
             for row in &mut rows.sources {
                 row.markdown = Some(doc.clone());
+            }
+            for range in &rows.plain_blocks {
+                for row in &mut rows.sources[range.clone()] {
+                    row.markdown = None;
+                }
             }
         }
     }
@@ -343,7 +364,12 @@ impl Document {
                 {
                     self.bytes[range.start - 1] = Byte::Layout;
                 }
-                Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
+                Event::InlineHtml(_) if raw.starts_with("<!--") => {
+                    // A comment can sit between a visible cell and its
+                    // outer pipe. Skip it when finding the line boundary.
+                    self.bytes[range].fill(Byte::Comment);
+                }
+                Event::Html(_) if raw.starts_with("<!--") => {
                     self.bytes[range].fill(Byte::Hidden);
                 }
                 _ => {}
@@ -352,7 +378,40 @@ impl Document {
         }
     }
 
+    /// A drag over unformatted rows is contiguous, apart from their
+    /// hard line breaks. Work only on selected text, even when the
+    /// expanded inspection is many times larger than the viewport.
+    fn selected_plain(&self, ranges: &[Range<usize>]) -> Option<String> {
+        let mut first = ranges.first()?.start;
+        let mut end = first;
+        for range in ranges {
+            if !self.text.get(end..range.start)?.bytes().all(|b| b == b'\n') {
+                return None;
+            }
+            self.text.get(range.clone())?;
+            end = range.end;
+        }
+        if self.text.get(first..end)?.trim().is_empty() {
+            return None;
+        }
+        let mut result = String::with_capacity(end - first);
+        let index = self.tabs.partition_point(|&at| at < first);
+        for &tab in &self.tabs[index..] {
+            if tab + 4 > end {
+                break;
+            }
+            result.push_str(self.text.get(first..tab)?);
+            result.push('\t');
+            first = tab + 4;
+        }
+        result.push_str(self.text.get(first..end)?);
+        Some(result)
+    }
+
     pub(crate) fn selected(&self, ranges: Vec<Range<usize>>) -> Option<String> {
+        if self.bytes.is_empty() {
+            return self.selected_plain(&ranges);
+        }
         if ranges.is_empty() {
             return None;
         }
@@ -390,15 +449,20 @@ impl Document {
             .find('\n')
             .map_or(self.text.len(), |at| end + at);
         let layout = |a, b| self.bytes[a..b].iter().all(|kind| *kind == Byte::Layout);
-        let whole = layout(left, start) && layout(end, right);
+        let edge = |a, b| {
+            self.bytes[a..b]
+                .iter()
+                .all(|kind| matches!(kind, Byte::Layout | Byte::Comment))
+        };
+        let whole = edge(left, start) && edge(end, right);
         let several = self.text[start..end].contains('\n');
-        if (whole || several) && layout(left, start) {
+        if (whole || several) && edge(left, start) {
             start = left;
             if layout(0, left) {
                 start = 0;
             }
         }
-        if (whole || several) && layout(end, right) {
+        if (whole || several) && edge(end, right) {
             end = right;
             if layout(right, self.text.len()) {
                 end = self.text.len();

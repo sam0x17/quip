@@ -135,6 +135,7 @@ async fn interrupted_integration(crash: Crash) {
             parent_id: root.id,
             after: None,
             limit: 8,
+            visible_only: false,
             include_capacity: false,
         },
     )

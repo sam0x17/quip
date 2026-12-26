@@ -644,6 +644,30 @@ fn a_parents_reason_for_its_pause_opens_the_childs_answer_run() {
 }
 
 #[test]
+fn failed_agents_can_be_cleared_without_discarding_stopped_runs() {
+    for state in [RunState::Blocked, RunState::Interrupted] {
+        let mut f = Fixture::new();
+        let root = f.root;
+        let (child, lease, _) = running(&mut f);
+        run_state(&mut f, lease, state);
+        f.operation(AgentActor::Controller, &change(&child, AgentState::Failed))
+            .unwrap();
+        f.store.settle_agent_turn(lease.run_id, 10).unwrap();
+        let failed = f.store.get_agent(child.id).unwrap();
+        let markers = f.store.clearable_agents(root).unwrap();
+        assert_eq!(markers, [(failed.id, failed.revision)]);
+        assert!(
+            f.store
+                .listed_agents(root, None, 1, &markers)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(f.store.get_run(lease.run_id).unwrap().state, state);
+        assert_eq!(f.store.list_agents(root, None, 1).unwrap(), [failed]);
+    }
+}
+
+#[test]
 fn question_to_a_finished_child_starts_an_answer_run() {
     for state in [AgentState::Complete, AgentState::Failed] {
         check_finished_answer(state);
@@ -663,6 +687,8 @@ fn check_finished_answer(state: AgentState) {
         .settle_agent_turn(child_lease.run_id, 4)
         .unwrap();
     let finished = fixture.store.get_agent(child.id).unwrap();
+    let cleared = fixture.store.clearable_agents(root).unwrap();
+    assert_eq!(cleared, [(finished.id, finished.revision)]);
     let sent = accepted(
         fixture
             .operation(
@@ -690,6 +716,14 @@ fn check_finished_answer(state: AgentState) {
         finished,
         "the claim leaves the agent as it was"
     );
+    assert!(fixture.store.clearable_agents(root).unwrap().is_empty());
+    assert_eq!(
+        fixture
+            .store
+            .listed_agents(root, None, 1, &cleared)
+            .unwrap(),
+        std::slice::from_ref(&finished)
+    );
     let view = fixture.policy.mail_view();
     let summary = fixture.store.mailbox_summary(root, view, 9).unwrap();
     assert!(
@@ -711,6 +745,13 @@ fn check_finished_answer(state: AgentState) {
     assert_eq!(ended.state, RunState::Completed);
     fixture.store.settle_agent_turn(ended.id, 10).unwrap();
     assert_eq!(fixture.store.get_agent(child.id).unwrap(), finished);
+    assert!(
+        fixture
+            .store
+            .listed_agents(root, None, 1, &cleared)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         fixture
             .store

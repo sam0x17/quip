@@ -351,6 +351,7 @@ async fn a_chat_is_told_that_a_research_workspace_keeps_writes_from_its_sub_agen
             parent_id: session.id,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

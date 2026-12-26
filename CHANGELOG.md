@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- Use `/agents clear` to hide finished agents in this chat. `/agents history`
+  shows the full list. A new task brings an agent back automatically.
 - Open `/agents` to see how many more agents could run now and how many
   you could add in total, including queued work.
 - An explicit check of simultaneous requests on a Mac can save request
@@ -1314,6 +1316,8 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Copying Markdown preserves complete blocks beside clipped or very wide
+  text. Plain previews and saved messages retain tabs and hard line breaks.
 - Copying Markdown preserves nested code fences, empty table rows and
   alignment markers, even when a paragraph follows. Partial selections keep
   spaces in wrapped inline code and the original spelling of link entities.

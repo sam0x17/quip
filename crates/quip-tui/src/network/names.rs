@@ -115,6 +115,7 @@ impl Worker {
                     parent_id: parent,
                     after,
                     limit: PAGE,
+                    visible_only: false,
                     include_capacity: false,
                 })
                 .await

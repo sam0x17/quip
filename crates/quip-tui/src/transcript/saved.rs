@@ -3,7 +3,10 @@
 //! window, so a large inspection cannot evict other messages or controls.
 
 use super::*;
-use crate::keymap::{Action, Hints};
+use crate::{
+    keymap::{Action, Hints},
+    markdown::copy::{Document, Piece},
+};
 
 pub(super) fn visible(block: &ContentBlock) -> bool {
     matches!(
@@ -220,7 +223,7 @@ impl Inspection {
             crate::palette::role("text")
         };
         let columns = usize::from(width.saturating_sub(1)).max(1);
-        if !wrap_inspection(text, columns, style, &mut lines, &mut sources) {
+        if !wrap_saved(text, columns, style, &mut lines, &mut sources) {
             lines.push(Line::styled(
                 clip_columns("Display limit reached. Saved text is unchanged.", columns),
                 theme.dim,
@@ -265,10 +268,99 @@ impl Inspection {
 // empty lines or get wrapped at a single-column terminal width.
 pub(crate) const INSPECTION_ROWS: usize = 32_768;
 
+/// A saved inspection starts at the first byte. A live preview retains the
+/// tail. In both cases, build the copy from just the rows still on screen.
+/// Only restore tabs for which all four display spaces survived clipping.
+pub(super) fn plain_copy<'a>(
+    text: &str,
+    tail: Option<&str>,
+    rows: impl Iterator<Item = (&'a Line<'static>, &'a mut RowSource)>,
+) {
+    if !text.contains('\t') && !text.contains(" \n") && !text.ends_with(' ') {
+        return;
+    }
+    let mut visible = String::new();
+    let mut pieces = Vec::new();
+    let mut newline = false;
+    for (line, row) in rows {
+        if newline {
+            visible.push('\n');
+        }
+        newline = row.wraps.is_none();
+        let start = visible.len();
+        let content = line.to_string();
+        visible.push_str(&content[usize::from(row.start)..]);
+        let piece = Piece {
+            columns: row.start..line.width() as u16,
+            source: start..visible.len(),
+        };
+        pieces.push((row, piece));
+    }
+    let offset = if let Some(expanded) = tail {
+        // At narrow widths a wide grapheme may have been replaced, or
+        // an empty row filled with a space. Don't guess the tab positions.
+        let Some(prefix) = expanded.strip_suffix(&visible) else {
+            return;
+        };
+        prefix.len()
+    } else {
+        0
+    };
+    let tabs = text
+        .match_indices('\t')
+        .enumerate()
+        .filter_map(|(i, (at, _))| (at + 3 * i).checked_sub(offset))
+        .take_while(|at| at + 4 <= visible.len())
+        .collect();
+    let doc = Document::plain(visible, tabs);
+    for (row, piece) in pieces {
+        row.markdown = Some(doc.clone());
+        row.pieces = Some(Arc::new([piece]));
+    }
+}
+
+fn wrap_saved(
+    text: &str,
+    width: usize,
+    style: Style,
+    lines: &mut Vec<Line<'static>>,
+    sources: &mut Vec<RowSource>,
+) -> bool {
+    let start = lines.len();
+    let mut scan = text.len();
+    let safe = sanitize_body(text, usize::MAX, &mut scan, true).0;
+    // Match the transcript's replacement for a wide grapheme on a
+    // one-column screen, before recording any byte offsets.
+    let safe = if width == 1 {
+        safe.graphemes(true)
+            .map(|g| if g.width() > width { "�" } else { g })
+            .collect()
+    } else {
+        safe
+    };
+    let complete = wrap_safe(&safe.replace('\t', "    "), width, style, lines, sources);
+    plain_copy(
+        &safe,
+        None,
+        lines[start..].iter().zip(&mut sources[start..]),
+    );
+    complete
+}
+
 /// Plain, terminal-safe text for a byte-bounded source. A copy skips
 /// synthetic controls and joins soft wraps on grapheme boundaries.
 pub(crate) fn wrap_inspection(
     text: &str,
+    width: usize,
+    style: Style,
+    lines: &mut Vec<Line<'static>>,
+    sources: &mut Vec<RowSource>,
+) -> bool {
+    wrap_safe(&safe_text_whole(text), width, style, lines, sources)
+}
+
+fn wrap_safe(
+    safe: &str,
     width: usize,
     style: Style,
     lines: &mut Vec<Line<'static>>,
@@ -285,7 +377,6 @@ pub(crate) fn wrap_inspection(
         });
         true
     };
-    let safe = safe_text_whole(text);
     for part in safe.split('\n') {
         let mut begin = 0;
         let mut used = 0;
@@ -305,4 +396,51 @@ pub(crate) fn wrap_inspection(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copied(sources: &[RowSource]) -> String {
+        let doc = sources[0].markdown.as_ref().unwrap();
+        let ranges = sources
+            .iter()
+            .map(|row| {
+                assert!(Arc::ptr_eq(row.markdown.as_ref().unwrap(), doc));
+                row.pieces.as_ref().unwrap()[0].source.clone()
+            })
+            .collect();
+        doc.selected(ranges).unwrap()
+    }
+
+    #[test]
+    fn saved_copy_preserves_tabs_and_hard_breaks_before_the_display_limit() {
+        let blanks = "\n".repeat(INSPECTION_ROWS - 6);
+        let input = format!("ab\x1b]0;hidden\x07\tcd  \ny\n{blanks}x\tunseen");
+        let mut lines = Vec::new();
+        let mut sources = Vec::new();
+        assert!(!wrap_saved(
+            &input,
+            3,
+            Style::default(),
+            &mut lines,
+            &mut sources,
+        ));
+        assert_eq!(lines.len(), INSPECTION_ROWS);
+        // The display limit falls halfway through the final tab.
+        assert_eq!(copied(&sources), format!("ab\tcd  \ny\n{blanks}x  "));
+    }
+
+    #[test]
+    fn live_copy_only_restores_complete_tabs_in_the_retained_tail() {
+        let blanks = "\t\n".repeat(MAX_ROWS - 4);
+        let input = format!("unseen\nxy\tAB\n{blanks}a\tb  \nend");
+        let (lines, sources, clipped) =
+            Transcript::new().assistant_preview_rows(&input, "hidden", false, None, 6);
+        assert!(clipped);
+        assert_eq!(lines.len(), MAX_ROWS);
+        // The first visible row begins halfway through a four-space tab.
+        assert_eq!(copied(&sources), format!("  AB\n{blanks}a\tb  \nend"));
+    }
 }

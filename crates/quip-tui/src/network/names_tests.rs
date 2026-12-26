@@ -183,7 +183,7 @@ fn list_children_after(parent: SessionId, cursor: Option<SessionId>, reply: Repl
         assert!(
             matches!(
                 action,
-                ClientAction::ListAgents { parent_id, after, limit: 256, include_capacity: false }
+                ClientAction::ListAgents { parent_id, after, limit: 256, visible_only: false, include_capacity: false }
                     if *parent_id == parent && *after == cursor
             ),
             "{action:?}"

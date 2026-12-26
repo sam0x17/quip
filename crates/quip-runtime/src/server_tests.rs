@@ -259,6 +259,7 @@ async fn a_busy_supervisor_cannot_hold_up_the_first_agent_page() {
                 parent_id,
                 after: None,
                 limit: 8,
+                visible_only: false,
                 include_capacity: true,
             },
         };

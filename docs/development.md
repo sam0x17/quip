@@ -8583,7 +8583,7 @@ engine is stopped. Mail to a paused child or to a child below a paused
 chat starts one answering turn, and the result says so.
 
 A completed or failed child stays closed. Its result and timeline
-remain available in **Agent history** under `/agents`. The standalone
+remain available under `/agents history`. The standalone
 `quip resume` picker and the SSH launch picker show only root chats,
 including when searching or filtering by folder. Agent activity still
 contributes to the parent's rank and counts. The in-chat `/resume` picker
@@ -8999,7 +8999,19 @@ turn.
 `/agents` lists the chat's direct agents with their state and pause cause,
 whether each is answering mail in a one-turn run, its unread mail in both
 directions and the questions it has open; `/agents help` lists every command.
-The first page also shows active children from later pages. Name lookup
+The first page also shows active children from later pages.
+
+Use `/agents clear` in a saved chat to hide its completed, failed and cancelled
+assignments from `/agents` and `/agents list` across all pages. Running, waiting
+and paused agents stay visible, including an agent answering a question.
+Quip saves the list preference on the daemon host, so it survives reconnects.
+A new assignment brings a cleared agent back into the list.
+Use `/agents history` for the full list, including cleared agents.
+For the next page, use `/agents history ID` with the last ID shown.
+Clearing the list leaves results, mail, workspaces, agent limits, name
+lookups and the list returned by `quip agents` unchanged.
+
+Name lookup
 checks up to 512 assignments across the levels it searches. You can use
 a name, ID or unique prefix of either. If Quip cannot
 verify all names on a level, use the full agent ID. A name

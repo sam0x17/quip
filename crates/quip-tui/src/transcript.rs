@@ -2570,7 +2570,7 @@ impl Rows {
         // Tabs can expand a bounded live tail past the Markdown reader's
         // input limit. This source has already been sanitized.
         if live && text.len() + 3 * text.matches('\t').count() > MAX_NODE_BYTES {
-            self.padded(&text.replace('\t', "    "), width, style, style, false);
+            self.plain_preview(text, width, style);
             return;
         }
         let (lines, sources) = render_cached(text, content_width, style, options, cache);
@@ -2578,7 +2578,7 @@ impl Rows {
         // live preview, wrap the sanitized source instead so the bounded
         // row queue keeps the newest output and offers inspection.
         if live && lines.len() == crate::markdown::MAX_ROWS {
-            self.padded(&text.replace('\t', "    "), width, style, style, false);
+            self.plain_preview(text, width, style);
             return;
         }
         for (mut line, source) in lines.into_iter().zip(sources) {
@@ -2593,6 +2593,21 @@ impl Rows {
                 self.push_with(line, source.shifted(u16::from(pad)));
             }
         }
+    }
+
+    fn plain_preview(&mut self, text: &str, width: u16, style: Style) {
+        let first = self.pushed;
+        let expanded = text.replace('\t', "    ");
+        self.padded(&expanded, width, style, style, false);
+        let kept = (self.pushed - first).min(self.rows.len());
+        let start = self.rows.len() - kept;
+        saved::plain_copy(
+            text,
+            Some(&expanded),
+            self.rows
+                .range(start..)
+                .zip(self.sources.range_mut(start..)),
+        );
     }
 
     fn styled(&mut self, spans: &[Span<'_>], width: u16, style: Style, word_wrap: bool) {

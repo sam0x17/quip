@@ -306,6 +306,9 @@ struct Rows {
     /// A grapheme could not fit in a single column. Byte offsets after
     /// its placeholder need the plain displayed-text fallback.
     substituted: bool,
+    /// Top-level blocks whose end or byte offsets are uncertain.
+    /// Keep their visible spelling without discarding adjacent Markdown.
+    plain_blocks: Vec<Range<usize>>,
 }
 
 impl Rows {
@@ -421,6 +424,7 @@ impl Renderer<'_> {
                 continue;
             }
             trailing_comment = false;
+            let previous_end = lines.len();
             if let Some(prev) = previous {
                 let prev: &Node<'_> = prev;
                 let blank = self.blank_between(prev.range.end, first.range.start);
@@ -434,6 +438,19 @@ impl Renderer<'_> {
                 lines.push(Line::default());
             }
             next.truncate(MAX_ROWS - lines.len());
+            if outer {
+                // Keep the blank line between different copy modes with
+                // the plain rows. The source mapping skips that block.
+                if let Some(last) = lines.plain_blocks.last_mut()
+                    && last.end == previous_end
+                {
+                    last.end = lines.sources.len();
+                }
+                let end = lines.len() + next.len();
+                if next.substituted || end == MAX_ROWS {
+                    lines.plain_blocks.push(previous_end..end);
+                }
+            }
             lines.append(&mut next);
             previous = Some(&nodes[index - 1]);
         }

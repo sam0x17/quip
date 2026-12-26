@@ -423,6 +423,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
             parent_id: child.id,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

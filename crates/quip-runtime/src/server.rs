@@ -37,6 +37,7 @@ use tokio::{
     task::JoinSet,
 };
 
+mod agent_list;
 mod handoff;
 mod secret_input;
 mod secret_review;
@@ -1605,6 +1606,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::SteerTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::ClearAgentList { .. }
                 | ClientAction::DecideMemoryMigration { .. }
                 | ClientAction::GentSecretDecision { .. }
                 | ClientAction::KillJob { .. }
@@ -2222,6 +2224,30 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
+        } else if let ClientAction::ClearAgentList { parent_id } = request.action {
+            if bound.is_none()
+                && inspection_session == Some(parent_id)
+                && !tool_connection
+                && !quip_tools::is_tool_process(pid)
+                && let Ok(Some(permit)) = activity
+            {
+                agent_list::clear(journal, state.clone(), parent_id, permit).await
+            } else {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "Open this saved chat in a Quip terminal before clearing its agent list.",
+                ))
+            }
+        } else if let ClientAction::ListAgents {
+            parent_id,
+            after,
+            limit,
+            visible_only: true,
+            ..
+        } = request.action
+            && bound.is_none()
+        {
+            agent_list::list(journal, state.clone(), parent_id, after, limit).await
         } else if let ClientAction::GetToolPatch { tool_id, max_bytes } = &request.action {
             if *max_bytes == 0 || *max_bytes > MAX_TOOL_PATCH_BYTES {
                 Err(protocol(
@@ -2945,6 +2971,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::ClearAgentList { parent_id } => Some(*parent_id),
         ClientAction::DecideMemoryMigration { session_id, .. }
         | ClientAction::GentSecretDecision { session_id, .. } => Some(*session_id),
         ClientAction::SessionEnvironment(request) => match &request.command {
@@ -2974,6 +3001,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::CancelFirstShell(_)
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::ClearAgentList { .. }
         | ClientAction::DecideMemoryMigration { .. }
         | ClientAction::GentSecretDecision { .. }
         | ClientAction::DeliverExternalMail(_)
@@ -3332,6 +3360,7 @@ fn dispatch(
         | ClientAction::PollAnonymousStats { .. }
         | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::ClearAgentList { .. }
         | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreBlobPart { .. }
         | ClientAction::StoreImageBlob { .. }

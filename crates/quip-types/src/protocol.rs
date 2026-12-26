@@ -894,10 +894,18 @@ pub enum ClientAction {
     GetAgent {
         agent_id: AgentId,
     },
+    /// Hide terminal assignments from this parent's interactive list.
+    /// This changes only the display preference on the daemon host.
+    ClearAgentList {
+        parent_id: SessionId,
+    },
     ListAgents {
         parent_id: SessionId,
         after: Option<AgentId>,
         limit: u32,
+        /// The default preserves full history, including for name lookup.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visible_only: bool,
         /// Accept [`ServerResult::AgentsWithCapacity`] on the first page.
         /// A plain list remains valid, including from an older daemon.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1295,6 +1303,7 @@ pub enum ServerResult {
     AgentCommand(Box<AgentOutcome>),
     AgentWorkspace(Box<ToolOutcome>),
     Agent(Box<AgentRecord>),
+    AgentListCleared(u32),
     Agents(Vec<AgentRecord>),
     /// Only for a client that requested capacity on its first list page.
     AgentsWithCapacity {

@@ -182,6 +182,7 @@ async fn exercise(crash: Crash) {
             parent_id: parent,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

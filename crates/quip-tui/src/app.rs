@@ -4194,7 +4194,9 @@ impl App {
                     return false;
                 };
                 let ceiling = match action {
-                    agents::Action::List(_) => self.agent_permissions(),
+                    agents::Action::List(_) | agents::Action::History(_) => {
+                        self.agent_permissions()
+                    }
                     _ => None,
                 };
                 // Agent mail uses the same acceptance receipt as a prompt.

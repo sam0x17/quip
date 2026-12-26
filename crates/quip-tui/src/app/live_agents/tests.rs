@@ -372,6 +372,43 @@ fn enter_on_agents_kill_cancels_the_named_child_without_submitting_input() {
 }
 
 #[test]
+fn enter_on_agents_clear_and_history_leaves_the_active_child_alone() {
+    for (command, expected) in [
+        ("/agents clear", agents::Action::Clear),
+        ("/agents history", agents::Action::History(None)),
+    ] {
+        let mut app = attached();
+        let parent = app.session.as_ref().unwrap().id;
+        app.update(Update::Run(Some(running(&app))));
+        let agent = child("Hume");
+        let id = agent.agent_id;
+        children(&mut app, vec![agent]);
+        let (tx, mut rx) = mpsc::channel(4);
+        for ch in command.chars() {
+            press(&mut app, &tx, KeyCode::Char(ch));
+        }
+        press(&mut app, &tx, KeyCode::Enter);
+        let Ok(Action::AgentActivity {
+            session,
+            action,
+            draft,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected agent list action, got {}", app.status);
+        };
+        assert_eq!(session.id, parent);
+        assert_eq!(action, expected);
+        assert_eq!(draft, command);
+        assert!(app.editor.is_empty() && app.prompt_in_transit.is_none());
+        assert!(app.pending && !app.switching);
+        app.update(Update::AgentNotice("Agent history".into()));
+        assert_eq!(app.active_agents()[0].agent_id, id);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn reading_agent_activity_still_allows_typing() {
     let mut app = attached();
     let (tx, mut rx) = mpsc::channel(1);

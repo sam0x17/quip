@@ -154,6 +154,7 @@ pub(super) async fn children(client: &mut Client, parent: SessionId) -> Vec<Agen
             parent_id: parent,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

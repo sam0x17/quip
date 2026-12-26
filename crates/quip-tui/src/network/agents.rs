@@ -254,7 +254,48 @@ impl Worker {
                 .await;
             }
             agents::Action::Help => self.emit(Update::AgentNotice(agents::HELP.into())).await,
-            agents::Action::List(after) => self.agent_list(&session, after, ceiling).await?,
+            agents::Action::List(after) => self.agent_list(&session, after, ceiling, false).await?,
+            agents::Action::History(after) => {
+                self.agent_list(&session, after, ceiling, true).await?
+            }
+            agents::Action::Clear => {
+                if self.private_scope.is_some() {
+                    return Err(TuiError::Message(
+                        "Only saved chats can clear their agent list.".into(),
+                    ));
+                }
+                // A local reconnect may leave the main socket unbound. Use
+                // a dedicated binding without disturbing pending reviews.
+                let mut client =
+                    super::inspection_reader(&self.paths, session.id, super::SideBinding::Saved)
+                        .await
+                        .ok_or_else(|| {
+                            TuiError::Message(
+                                "Could not open this saved chat to clear its agent list.".into(),
+                            )
+                        })?;
+                let ServerResult::AgentListCleared(count) = super::exchange(
+                    &mut client,
+                    ClientAction::ClearAgentList {
+                        parent_id: session.id,
+                    },
+                )
+                .await?
+                else {
+                    return Err(TuiError::Message(
+                        "Could not confirm the agent list was cleared. Check /agents.".into(),
+                    ));
+                };
+                let message = match count {
+                    0 => "No finished agents to clear.".into(),
+                    1 => "Cleared 1 finished agent.".into(),
+                    n => format!("Cleared {n} finished agents."),
+                };
+                self.emit(Update::AgentNotice(format!(
+                    "{message} See /agents history for the full list."
+                )))
+                .await;
+            }
             agents::Action::Inbox { all, before } => {
                 let items = self
                     .inbox_page(session.id, !all, before, ACTIVITY_PAGE)
@@ -655,6 +696,7 @@ impl Worker {
         mut after: Option<AgentId>,
         limit: usize,
         include_capacity: bool,
+        visible_only: bool,
     ) -> Result<ChildPage, TuiError> {
         let mut records = Vec::new();
         let mut capacity = None;
@@ -667,6 +709,7 @@ impl Worker {
                     after,
                     limit: count,
                     include_capacity,
+                    visible_only,
                 })
                 .await?
             {
@@ -713,11 +756,12 @@ impl Worker {
         parent: SessionId,
         remaining: usize,
     ) -> Result<Vec<(AgentRecord, String)>, TuiError> {
-        let ChildPage { records, more, .. } =
-            self.child_records(parent, None, remaining, false).await?;
+        let ChildPage { records, more, .. } = self
+            .child_records(parent, None, remaining, false, false)
+            .await?;
         if more {
             return Err(TuiError::Message(
-                "Too many assignments to match a name safely. Use the full agent ID from /agents."
+                "Too many assignments to match a name safely. Use the full agent ID from /agents history."
                     .into(),
             ));
         }
@@ -1100,6 +1144,7 @@ impl Worker {
         session: &Session,
         after: Option<AgentId>,
         ceiling: Option<AgentPermissions>,
+        show_cleared: bool,
     ) -> Result<(), TuiError> {
         let ChildPage {
             records,
@@ -1111,6 +1156,7 @@ impl Worker {
                 after,
                 ACTIVITY_PAGE as usize,
                 self.private_scope.is_none(),
+                !show_cleared && self.private_scope.is_none(),
             )
             .await?;
         let mut rows = Vec::new();
@@ -1239,7 +1285,8 @@ impl Worker {
             rows.push(CANCEL_HINT.into());
         }
         if let Some(last) = records.last().filter(|_| more) {
-            rows.push(format!("Next page /agents list {}", last.id));
+            let command = if show_cleared { "history" } else { "list" };
+            rows.push(format!("Next page /agents {command} {}", last.id));
         }
         self.emit(Update::AgentNotice(rows.join("\n"))).await;
         Ok(())

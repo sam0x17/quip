@@ -565,6 +565,7 @@ async fn child_turns_wait_to_start_until_the_settings_read() {
             parent_id: parent.id,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

@@ -25,6 +25,8 @@ mod external;
 mod goal_clear;
 #[path = "agents/jobs.rs"]
 mod jobs;
+#[path = "agents/listing.rs"]
+mod listing;
 #[path = "agents/obligations.rs"]
 mod obligations;
 #[path = "agents/secret_use.rs"]

@@ -14,6 +14,7 @@ pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<Agent
             parent_id,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )
@@ -40,6 +41,7 @@ async fn only_the_requested_first_agent_page_includes_capacity() {
             parent_id: parent,
             after,
             limit: 9,
+            visible_only: false,
             include_capacity: true,
         };
         let first = ask(&mut client, page(None)).await;
@@ -71,6 +73,93 @@ async fn only_the_requested_first_agent_page_includes_capacity() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn clearing_the_bound_agent_list_survives_reconnect_without_changing_history() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent_id = fixture.session(&mut client).await.id;
+    let child = spawn_research_child(&mut client, parent_id, "Report the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    let original = child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, _) = request(&listener).await;
+    let run = active_run(&mut client, parent_id).await;
+    acknowledge(&mut client, call, &run).await;
+
+    let bind = |session_id| ClientAction::BindSession { session_id };
+    let clear = ClientAction::ClearAgentList { parent_id };
+    let visible = ClientAction::ListAgents {
+        parent_id,
+        after: None,
+        limit: 10,
+        visible_only: true,
+        include_capacity: false,
+    };
+    let mut terminal = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    for session in [None, Some(child.id)] {
+        if let Some(id) = session {
+            ask(&mut terminal, bind(id)).await;
+        }
+        assert!(matches!(
+            bounded(terminal.request(clear.clone())).await,
+            Err(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }))
+        ));
+    }
+    ask(&mut terminal, bind(parent_id)).await;
+    assert!(matches!(
+        ask(&mut terminal, visible.clone()).await,
+        ServerResult::Agents(rows) if rows.as_slice() == std::slice::from_ref(&original)
+    ));
+    let ServerResult::Status { last_event, .. } = ask(&mut client, ClientAction::Status).await
+    else {
+        panic!("expected status");
+    };
+    for expected in [1, 0] {
+        assert!(matches!(
+            ask(&mut terminal, clear.clone()).await,
+            ServerResult::AgentListCleared(count) if count == expected
+        ));
+    }
+    drop(terminal);
+    let mut terminal = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    ask(&mut terminal, bind(parent_id)).await;
+    assert!(matches!(
+        ask(&mut terminal, visible.clone()).await,
+        ServerResult::Agents(rows) if rows.is_empty()
+    ));
+    assert_eq!(list(&mut terminal, parent_id).await, [original]);
+    assert!(matches!(
+        ask(&mut client, ClientAction::Status).await,
+        ServerResult::Status { last_event: after, .. } if after == last_event
+    ));
+    root_is_idle(&mut client, &listener, parent_id).await;
+
+    // A new assignment shows the same agent again, even after it finishes.
+    user_mail(
+        &mut client,
+        (parent_id, child.id),
+        MailKind::Redirect,
+        "Check the archive too.",
+    )
+    .await;
+    let (mut call, _) = next_child_request(&listener).await;
+    assert!(matches!(
+        ask(&mut terminal, clear).await,
+        ServerResult::AgentListCleared(0)
+    ));
+    say(&mut call, "The archive value is 43.").await;
+    let current = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert!(matches!(
+        ask(&mut terminal, visible).await,
+        ServerResult::Agents(rows) if rows == [current]
+    ));
+    daemon.stop().await;
 }
 
 async fn child_name(client: &mut Client, session_id: SessionId) -> String {

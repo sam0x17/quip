@@ -680,6 +680,7 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
             parent_id: parent.id,
             after: None,
             limit: 10,
+            visible_only: false,
             include_capacity: false,
         },
     )

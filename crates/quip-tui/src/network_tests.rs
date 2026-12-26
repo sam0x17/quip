@@ -7197,7 +7197,9 @@ async fn reply_children(
 ) {
     let request = read_request(stream).await;
     assert!(
-        matches!(request.action, ClientAction::ListAgents { parent_id, include_capacity: false, .. } if parent_id == parent),
+        matches!(request.action, ClientAction::ListAgents {
+            parent_id, visible_only: false, include_capacity: false, ..
+        } if parent_id == parent),
         "{:?}",
         request.action
     );
@@ -7830,6 +7832,94 @@ async fn an_unverified_name_cannot_hide_an_ambiguous_agent_target() {
 }
 
 #[tokio::test]
+async fn agents_clear_only_requests_a_list_change_and_reports_the_confirmed_count() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for remote in [false, true] {
+            check_agents_clear(remote).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn check_agents_clear(remote: bool) {
+    let (_directory, mut paths, listener) = fixture();
+    paths.remote = remote;
+    let (chat, _) = session();
+    let parent = chat.id;
+    let cases = [
+        (2, "Cleared 2 finished agents."),
+        (1, "Cleared 1 finished agent."),
+        (0, "No finished agents to clear."),
+    ];
+    let bound = chat.clone();
+    let server = tokio::spawn(async move {
+        for result in cases
+            .map(|(count, _)| Some(ServerResult::AgentListCleared(count)))
+            .into_iter()
+            .chain([Some(ServerResult::Agents(vec![])), None])
+        {
+            // Every clear binds its own socket, including after a reconnect.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            assert!(
+                matches!(bind.action, ClientAction::BindSession { session_id } if session_id == parent)
+            );
+            let session = if result.is_some() {
+                bound.clone()
+            } else {
+                session().0
+            };
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            if let Some(result) = result {
+                let request = read_request(&mut stream).await;
+                assert!(
+                    matches!(request.action, ClientAction::ClearAgentList { parent_id } if parent_id == parent)
+                );
+                reply(&mut stream, &request, result).await;
+            }
+            // No cancellation, and no clear at all after a mismatched bind.
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        }
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(chat.clone());
+    for (_, expected) in cases {
+        agents_command(&mut worker, chat.clone(), "clear").await;
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+            panic!("expected a clear confirmation");
+        };
+        assert!(
+            notice.starts_with(expected) && notice.contains("/agents history"),
+            "{notice}"
+        );
+    }
+    for _ in 0..2 {
+        agents_command(&mut worker, chat.clone(), "clear").await;
+        assert!(
+            matches!(rx.recv().await, Some(Update::Error { draft: Some(draft), .. })
+            if draft == "/agents clear")
+        );
+    }
+    server.await.unwrap();
+
+    worker.private_scope = Some(parent);
+    agents_command(&mut worker, chat, "clear").await;
+    assert!(next_error(&mut rx).await.contains("Only saved chats"));
+}
+
+#[tokio::test]
 async fn empty_agent_pages_show_only_the_estimate_requested_for_that_page() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -7851,7 +7941,7 @@ async fn empty_agent_pages_show_only_the_estimate_requested_for_that_page() {
             for (after, capacity, _) in cases {
                 let request = read_request(&mut stream).await;
                 assert!(matches!(request.action, ClientAction::ListAgents {
-                    parent_id, after: requested, include_capacity, ..
+                    parent_id, after: requested, include_capacity, visible_only: true, ..
                 } if parent_id == parent && requested == after && include_capacity == after.is_none()));
                 let result = match capacity {
                     Some(additional_agents) => ServerResult::AgentsWithCapacity {
@@ -7878,6 +7968,15 @@ async fn empty_agent_pages_show_only_the_estimate_requested_for_that_page() {
 
 #[tokio::test]
 async fn old_pages_of_history_cannot_hide_a_working_agent() {
+    check_agent_pages("", "list", true).await;
+}
+
+#[tokio::test]
+async fn agents_history_includes_cleared_assignments_on_every_page() {
+    check_agent_pages("history", "history", false).await;
+}
+
+async fn check_agent_pages(command: &str, next: &str, filtered: bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (chat, _) = session();
@@ -7893,8 +7992,8 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
             // The first page ends early, e.g. because of the byte budget.
             for (after, range) in [(None, 0..3), (Some(records[2].id), 3..9)] {
                 let list = read_request(&mut stream).await;
-                assert!(matches!(list.action, ClientAction::ListAgents { after: cursor, include_capacity, .. }
-                    if cursor == after && include_capacity == after.is_none()));
+                assert!(matches!(list.action, ClientAction::ListAgents { after: cursor, include_capacity, visible_only, .. }
+                    if cursor == after && include_capacity == after.is_none() && visible_only == filtered));
                 let agents = records[range].to_vec();
                 let page = if after.is_none() {
                     ServerResult::AgentsWithCapacity {
@@ -7930,14 +8029,14 @@ async fn old_pages_of_history_cannot_hide_a_working_agent() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(chat.clone());
-        agents_command(&mut worker, chat, "").await;
+        agents_command(&mut worker, chat, command).await;
         let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
         assert!(notice.starts_with(&format!(
             "Additional agents · 2 can run now · 7 total including queued\nTuring · {active} · running · fixture · max\nAgent history\n"
         )));
         assert_eq!(notice.matches("Additional agents").count(), 1);
         assert!(notice.contains("/agents cancel NAME"));
-        assert!(notice.ends_with(&format!("Next page /agents list {last}")));
+        assert!(notice.ends_with(&format!("Next page /agents {next} {last}")));
         server.await.unwrap();
     }).await.unwrap();
 }

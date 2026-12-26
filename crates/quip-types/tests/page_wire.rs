@@ -132,6 +132,7 @@ fn agent_capacity_is_an_opt_in_on_the_existing_list_request() {
     assert!(matches!(
         plain,
         ClientAction::ListAgents {
+            visible_only: false,
             include_capacity: false,
             ..
         }
@@ -146,10 +147,12 @@ fn agent_capacity_is_an_opt_in_on_the_existing_list_request() {
         parent_id: parent,
         after: None,
         limit: 9,
+        visible_only: true,
         include_capacity: true,
     })
     .unwrap();
     assert_eq!(request["data"]["include_capacity"], true);
+    assert_eq!(request["data"]["visible_only"], true);
     let PreviousAction::ListAgents {
         parent_id,
         after,
