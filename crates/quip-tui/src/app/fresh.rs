@@ -10,6 +10,8 @@ pub(super) struct State {
     pub(super) moved_from: Option<SessionId>,
     pub(super) opening: Option<SessionId>,
     entered: Option<String>,
+    // An attempted send before a saved chat attached. A hint only.
+    unsent: Option<(SessionId, u64)>,
     early_save: Option<EarlySave>,
     first: Option<(SessionId, Box<Action>)>,
     first_branch: Option<BranchId>,
@@ -93,14 +95,37 @@ impl App {
             || !self.can_wait_for_open()
             || input.starts_with(['/', '!'])
         {
-            self.status = "Attach or create a chat before sending a prompt.".into();
+            if let Some(id) = self.opening_resume
+                && self.session.is_none()
+                && kind == QueuedInputKind::Steering
+                && !input.starts_with(['/', '!'])
+                && self.editor.queued.is_none()
+                && self.attachments.is_empty()
+            {
+                self.fresh.unsent = Some((id, self.editor.revision));
+                self.status = "Draft not sent. Wait for the chat to open.".into();
+            } else {
+                self.status = "Attach or create a chat before sending a prompt.".into();
+            }
         } else if !self.defer_chat_switch() {
             self.fresh.entered = Some(text);
             self.status = OPENING.into();
         }
     }
 
+    pub(super) fn show_unsent_hint(&self) -> bool {
+        self.fresh.unsent.is_some_and(|(id, revision)| {
+            self.session.as_ref().is_some_and(|chat| chat.id == id)
+                && !self.ephemeral
+                && self.editor.revision == revision
+                && !self.pending
+                && self.screen == Screen::Chat
+                && !self.dialog_open()
+        })
+    }
+
     pub(super) fn cancel_early_enter(&mut self) {
+        self.fresh.unsent = None;
         if self.fresh.entered.take().is_some() && self.status == OPENING {
             self.status.clear();
         }
@@ -127,6 +152,19 @@ impl App {
     /// refusal, trust question or change of target ends the opportunity
     /// even if a retry later attaches the very same chat.
     pub(super) fn opening_enter(&mut self, update: &Update) -> Option<String> {
+        if let Some((target, _)) = self.fresh.unsent {
+            match update {
+                Update::Attached {
+                    session, ephemeral, ..
+                } if *ephemeral || session.id != target => {
+                    self.fresh.unsent = None;
+                }
+                Update::Picker(_) | Update::AnonymousOpened(_) | Update::Error { .. } => {
+                    self.fresh.unsent = None;
+                }
+                _ => {}
+            }
+        }
         if self.fresh.early_save.is_some() {
             match update {
                 Update::TrustQuestion { .. } => {
@@ -597,6 +635,69 @@ pub(super) mod tests {
         // The ordinary attach step asks for visible patches even on an empty page.
         std::iter::from_fn(|| rx.try_recv().ok())
             .find(|action| !matches!(action, Action::ToolPatches { .. }))
+    }
+
+    #[test]
+    fn enter_before_resume_needs_a_visible_retry_after_attachment() {
+        use crate::app::tests::{drawn_screen, running};
+        let id = SessionId::new();
+        let mut app = App {
+            opening_resume: Some(id),
+            ..App::default()
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        enter(&mut app, "Check later", &tx);
+        assert!(app.status.contains("Draft not sent"));
+        assert!(app.fresh.entered.is_none());
+        app.worker_update(binding(id, false), &tx);
+        let run = running(&app);
+        app.observe_run(Some(run.clone()));
+        app.worker_update(Update::Status("Answering mail".into()), &tx);
+        assert!(next_action(&mut rx).is_none());
+        let shown = drawn_screen(&mut app, 82, 24);
+        assert!(
+            shown.contains("Draft not sent. Press Enter again."),
+            "{shown}"
+        );
+        assert!(shown.contains("Answering mail"));
+        assert_eq!(app.editor.text(), "Check later");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(!app.show_unsent_hint());
+        assert!(matches!(next_action(&mut rx), Some(Action::QueueInput {
+            target: network::QueueTarget::Run(lease), text, ..
+        }) if lease == run.lease() && text == "Check later"));
+        assert!(next_action(&mut rx).is_none());
+    }
+
+    #[test]
+    fn a_resume_retry_hint_belongs_only_to_the_unedited_draft_in_that_chat() {
+        let (tx, mut rx) = mpsc::channel(16);
+        for event in ["changed", "picker", "different", "ephemeral", "typed"] {
+            let id = SessionId::new();
+            let mut app = App {
+                opening_resume: Some(id),
+                ..App::default()
+            };
+            enter(&mut app, "Only here", &tx);
+            match event {
+                "changed" => app.editor.set_text("New draft").unwrap(),
+                "picker" => {
+                    app.worker_update(Update::Picker(Vec::new()), &tx);
+                }
+                "different" => {
+                    app.worker_update(binding(SessionId::new(), false), &tx);
+                }
+                "ephemeral" => {
+                    app.worker_update(binding(id, true), &tx);
+                }
+                _ => {
+                    app.key(key(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+                }
+            }
+            app.worker_update(binding(id, false), &tx);
+            assert!(!app.show_unsent_hint(), "{event}");
+            assert!(next_action(&mut rx).is_none(), "{event}");
+        }
     }
 
     #[test]

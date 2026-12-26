@@ -480,6 +480,92 @@ fn a_split_probe_step_stops_on_any_gpu_and_names_it() {
 }
 
 #[test]
+fn a_gpu_limit_counts_the_whole_probe_group_on_its_own_card() {
+    let owned = |pid, used_mib, gpu: &str| GpuProcess {
+        pid,
+        name: None,
+        used_mib: Some(used_mib),
+        gpu: Some(gpu.into()),
+    };
+    let sample = |at, extra| {
+        let mut sample = split_sample(at);
+        let cards = sample.gpus.as_mut().unwrap();
+        cards[0].owned.push(owned(WORKER, 16_000, FIRST_GPU));
+        cards[0].free_mib = Some(8_066);
+        cards[1].owned = vec![
+            owned(WORKER, 11_900, SECOND_GPU),
+            owned(ROUTER, extra, SECOND_GPU),
+        ];
+        cards[1].free_mib = Some(24_210 - 11_900 - extra);
+        sample
+    };
+    let limits = [None, Some(12_000)];
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sample(0.0, 101)).with_limits(&limits);
+    let abort = watch.current_abort().unwrap();
+    assert_eq!(abort.action(), AbortAction::CancelRequest);
+    assert_eq!(
+        abort.to_string(),
+        format!("Quip used at least 12,001 MiB on {SECOND_GPU}, over the 12,000 MiB limit")
+    );
+    assert_eq!(watch.observe(sample(1.0, 100)), None);
+    let mut busy = sample(2.0, 101);
+    busy.gpus.as_mut().unwrap()[0]
+        .foreign
+        .push(foreign_on(FOREIGN, 16, FIRST_GPU));
+    assert!(matches!(
+        watch.observe(busy),
+        Some(Abort::ForeignCompute(_))
+    ));
+
+    assert_eq!(watch.observe(sample(3.0, 101)), Some(abort));
+    watch.cancelled(seconds(3.0));
+    watch.observe(sample(4.0, 101));
+    assert!(!watch.must_stop_engine());
+    watch.observe(sample(5.0, 101));
+    assert!(watch.must_stop_engine());
+}
+
+#[test]
+fn partial_gpu_readings_keep_known_overruns_and_defer_unverifiable_budgets() {
+    let sample = |at, card: usize, used_mib| {
+        let mut sample = split_sample(at);
+        let gpu = &mut sample.gpus.as_mut().unwrap()[card];
+        gpu.owned = vec![
+            GpuProcess {
+                pid: WORKER,
+                name: None,
+                used_mib: Some(used_mib),
+                gpu: None,
+            },
+            GpuProcess {
+                pid: ROUTER,
+                name: None,
+                used_mib: None,
+                gpu: None,
+            },
+        ];
+        sample
+    };
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sample(0.0, 0, 15_000))
+        .with_limits(&[None, Some(12_000)]);
+    assert_eq!(watch.observe(sample(1.0, 0, 15_000)), None);
+    assert_eq!(watch.observe(sample(2.0, 1, 11_999)), None);
+    assert_eq!(watch.observe(split_sample(3.0)), None);
+    assert_eq!(watch.observe(sample(4.0, 1, 12_000)), None);
+    assert_eq!(
+        watch.observe(sample(5.0, 1, 12_000)),
+        Some(Abort::Unreadable(Reading::GpuUsage))
+    );
+    assert!(matches!(
+        watch.observe(sample(6.0, 1, 12_001)),
+        Some(Abort::GpuLimit {
+            used_mib: 12_001,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_refused_gate_lists_every_condition_once_with_its_worst_value() {
     let mut samples = quiet_linux();
     samples[0].gpus.as_mut().unwrap()[0].foreign = vec![foreign(FOREIGN, Some(9_216))];

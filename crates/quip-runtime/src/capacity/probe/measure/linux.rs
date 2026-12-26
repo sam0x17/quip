@@ -206,12 +206,15 @@ pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> St
         };
         let reason = match step.outcome {
             Outcome::DecodeSlow => step.detail.as_deref().unwrap_or("decode slowed at depth"),
-            // Only recall_failure() and the fixed decode diagnostics
-            // supply details for these two outcomes. Worker errors stay private.
+            // Recall, decode and memory guard details come from Quip.
+            // Never copy the worker's error text into a failure reason.
             Outcome::RecallFailed => step.detail.as_deref().unwrap_or("recall failed"),
             Outcome::Spilled => "full GPU placement could not be verified",
             Outcome::LoadFailed => "the worker could not load the model",
-            Outcome::ReserveShort => "free memory fell below the reserve",
+            Outcome::ReserveShort => step
+                .detail
+                .as_deref()
+                .unwrap_or("free memory fell below the reserve"),
             Outcome::Error => "the worker could not finish the validation request",
             _ => "validation stopped",
         };
@@ -554,7 +557,7 @@ where
         self.state.steps.push(step);
         self.stop_engine(cx).await;
         match abort {
-            Abort::GpuReserve { .. } => Ok(LinuxLoad::Failed),
+            Abort::GpuReserve { .. } | Abort::GpuLimit { .. } => Ok(LinuxLoad::Failed),
             abort => Err(deferral(&abort, self.gpus())),
         }
     }
@@ -629,7 +632,7 @@ where
         } else {
             LinuxContract { reserve_mib: 0 }
         };
-        let mut watch = LinuxWatch::new(contract, baseline);
+        let mut watch = LinuxWatch::new(contract, baseline).with_limits(&self.limits_mib);
         let Some(session) = self.state.session.as_mut() else {
             return Ok(LinuxLoad::Failed);
         };
@@ -993,7 +996,8 @@ where
         kind: ProbeStepKind,
         prompt: u64,
     ) -> Result<Option<(ProbeStep, Answer)>, End> {
-        let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
+        let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await)
+            .with_limits(&self.limits_mib);
         let started = self.clock.now();
         let Some(session) = self.state.session.as_mut() else {
             return Ok(None);
@@ -1050,7 +1054,7 @@ where
                     self.stop_engine(cx).await;
                 }
                 match abort {
-                    Abort::GpuReserve { .. } => Ok(None),
+                    Abort::GpuReserve { .. } | Abort::GpuLimit { .. } => Ok(None),
                     abort => Err(deferral(&abort, self.gpus())),
                 }
             }

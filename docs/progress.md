@@ -4,6 +4,26 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+A message entered before a saved chat attaches stays in the editor.
+After attachment, a reminder beside the draft shows the submit key.
+The reminder follows only the original chat and draft. A key press or
+paste dismisses it. Nothing goes to the daemon until the user retries.
+
+An isolated Linux check of the installed client and daemon on c1003704
+used a simulated SSH tunnel and a scripted provider. Two messages stayed
+in the parent queue across detach and reconnect. They arrived once each,
+in order, after the shared writer finished and any mail reply ended.
+Both completion orders passed. A separate check interrupted the isolated
+daemon after a shell receipt and a four-segment summary had committed.
+After restart, resuming the run kept both records. A later turn read the
+marker from the summary. The shell effect happened once. Live hardware
+and service recovery remain separate checks.
+
+Linux probe tests exercise per-card memory limits during loading and
+recall, including a transient overrun on just the second GPU. A sample
+at the limit can pass. Going one MiB over disqualifies the size. If
+both validations fail, the earlier receipt stays in place.
+
 When a child holds the shared directory and its parent is answering
 mail, Enter in the saved parent chat queues a separate message.
 The reply cannot consume that message. The next ordinary turn waits

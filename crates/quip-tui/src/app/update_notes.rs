@@ -63,6 +63,10 @@ const EDITIONS: &[&[&str]] = &[
         "Quip sends it when the reply ends and the directory is free.",
         "Esc during that reply leaves your message in the regular queue.",
     ],
+    &[
+        "If you send before a saved chat opens, Quip reminds you to retry.",
+        "On Linux, Quip checks each GPU’s memory limit throughout a probe.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

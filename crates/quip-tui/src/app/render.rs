@@ -1311,6 +1311,16 @@ impl App {
         }
         self.push_queued(lines, width);
         self.push_sending(lines, width);
+        if self.show_unsent_hint() {
+            let hint = match self.keymap.display(TuiInputSubmit) {
+                "" => "Draft not sent.".into(),
+                key => format!("Draft not sent. Press {key} again."),
+            };
+            lines.push(clip_line(
+                Line::styled(hint, role("warning")),
+                usize::from(width),
+            ));
+        }
         if self.standalone_timer().is_some() && !self.pending {
             let hint = format!("Waiting on a timer{}", self.cancel_hint());
             lines.push(clip_line(

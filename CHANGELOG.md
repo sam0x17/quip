@@ -1327,6 +1327,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- If you press Enter before a saved chat opens, the editor keeps your
+  draft and shows how to send it once the chat opens.
+- Linux capacity probes check each card’s memory limit during loading,
+  warmup and recall. A sample above the limit rules out that size even
+  when the card still has plenty of free memory.
+
 - Press Enter in the parent chat while it answers an agent’s question.
   If another agent is writing in the same directory, the message stays
   queued until both finish. Pressing Esc during the reply keeps the

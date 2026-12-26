@@ -1715,6 +1715,15 @@ enough free memory for the load and the safety reserve. Other programs
 can therefore reduce what fits. Check `quip status` for the saved budget
 and the share in effect for each GPU.
 
+During a Linux probe, Quip checks memory attributed to the probe’s
+processes on each selected GPU as it samples loading, warmup and recall.
+The load must leave room for growth. Recall can use that allowance up
+to the configured limit. If a sample exceeds the limit, the probe
+rejects that size. If two consecutive samples cannot establish Quip’s
+memory use on a capped GPU, the probe stops. A failed probe preserves
+the previous measurement.
+These checks can miss peaks between samples.
+
 With two qualified cards, a small positive limit can leave one card
 unable to hold even the smallest supported share of the model. If the
 other card is at 100%, Quip can skip the smaller share and try that

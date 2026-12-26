@@ -411,6 +411,9 @@ struct LinuxScript {
     split_warmup: Option<Answer>,
     /// Allocation limits for the fake sampler's CUDA order.
     limits_mib: Option<Vec<Option<u64>>>,
+    /// One reading on the last card, indexed by requests sent (zero
+    /// during warmup). Subsequent samples use the worker's usual size.
+    worker_readings_mib: Vec<(usize, u64)>,
     /// A GPU exclusion on the first load, or a reduction during recall.
     change_after_recall: Option<bool>,
     replies: Vec<Answer>,
@@ -547,6 +550,7 @@ impl Default for LinuxScript {
         Self {
             split_warmup: None,
             limits_mib: None,
+            worker_readings_mib: Vec::new(),
             change_after_recall: None,
             replies: Vec::new(),
             idle_free_mib: 24_066,
@@ -658,7 +662,7 @@ impl Sampler for LinuxSampler {
                 Vec::new()
             }
         };
-        let gpus = if let Some(two) = world.script.split {
+        let mut gpus = if let Some(two) = world.script.split {
             // The worker on each GPU; another job shows up on GPU 1.
             (0..2)
                 .map(|index| {
@@ -712,6 +716,19 @@ impl Sampler for LinuxSampler {
                 foreign: foreign(None),
             }]
         };
+        if let Some(&(asks, used)) = world.script.worker_readings_mib.first()
+            && asks == world.asks.len()
+            && let Some(card) = gpus.last_mut()
+            && let Some(worker) = card.owned.first_mut()
+        {
+            world.script.worker_readings_mib.remove(0);
+            let idle = world
+                .script
+                .split
+                .map_or(world.script.idle_free_mib, |two| two.idle_free_mib[1]);
+            worker.used_mib = Some(used);
+            card.free_mib = Some(idle.saturating_sub(used));
+        }
         LinuxSample {
             at: world.clock.now(),
             gpus: Some(gpus),
@@ -2360,26 +2377,34 @@ fn loads(world: &Shared<LinuxWorld>) -> Vec<(u64, bool)> {
     lock(world).loads.clone()
 }
 
+fn capped_script(split: bool, context: u64) -> (LinuxScript, u64) {
+    if split {
+        let split = two_gpu_split();
+        let second = q3().predict_device(&split.layout, &split.devices[1].load, context);
+        let limit = second.div_ceil(MIB) + 32;
+        let mut script = two_gpus([1_000, 1_000]);
+        script.limits_mib = Some(vec![None, Some(limit)]);
+        (script, limit)
+    } else {
+        let limit = q3().predict(context).div_ceil(MIB) + 32;
+        let script = LinuxScript {
+            idle_free_mib: 48_000,
+            limits_mib: Some(vec![Some(limit)]),
+            ..LinuxScript::default()
+        };
+        (script, limit)
+    }
+}
+
 #[tokio::test]
 async fn a_capped_probe_loads_the_smaller_ceiling_and_keeps_physical_readings() {
     let context = 262_144;
     for split in [false, true] {
         let (_root, state) = state();
         let target = linux_target();
-        let script = if split {
-            let split = two_gpu_split();
-            let second = q3().predict_device(&split.layout, &split.devices[1].load, context);
-            LinuxScript {
-                limits_mib: Some(vec![None, Some(second.div_ceil(MIB) + 32)]),
-                ..two_gpus([1_000, 1_000])
-            }
-        } else {
-            LinuxScript {
-                idle_free_mib: 48_000,
-                limits_mib: Some(vec![Some(q3().predict(context).div_ceil(MIB) + 32)]),
-                ..LinuxScript::default()
-            }
-        };
+        let (mut script, limit) = capped_script(split, context);
+        // Spending the growth allowance at depth is permitted.
+        script.worker_readings_mib = vec![(1, limit)];
         let mut probe = linux_probe(script);
         let run = probe_run(
             &state,
@@ -2402,6 +2427,83 @@ async fn a_capped_probe_loads_the_smaller_ceiling_and_keeps_physical_readings() 
             assert_eq!(report.conditions.gpu_free_bytes, Some(48_000 * MIB));
         }
     }
+}
+
+#[tokio::test]
+async fn a_brief_budget_overrun_during_warmup_or_recall_requires_a_smaller_load() {
+    let context = 262_144;
+    for (split, asks) in [(false, 1), (true, 1), (true, 0)] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let (mut script, limit) = capped_script(split, context);
+        script.worker_readings_mib = vec![(asks, limit + 1)];
+        let mut probe = linux_probe(script);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-budget", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let receipt = applied_receipt(&state, &target, 1);
+        assert!(receipt.context_tokens < context);
+        if asks == 1 {
+            assert_eq!(receipt.context_tokens, context - 4_096);
+        }
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        let rejected = &report.steps[asks];
+        assert_eq!(rejected.context_tokens, Some(context));
+        assert_eq!(rejected.outcome, ProbeStepOutcome::ReserveShort);
+        let usage = rejected
+            .linux_usage
+            .as_ref()
+            .unwrap()
+            .devices
+            .last()
+            .unwrap();
+        assert_eq!(usage.peak_owned_mib, Some(limit + 1));
+        assert!(usage.min_free_mib.unwrap() > 1_024);
+        let detail = rejected.detail.as_deref().unwrap();
+        assert!(detail.contains(if split { SPLIT_LABELS[1] } else { "the GPU" }));
+        assert!(detail.contains("MiB limit"));
+        let world = lock(&probe.world);
+        assert_eq!(world.asks.len(), asks + 1);
+        assert!(world.running.is_none());
+    }
+}
+
+#[tokio::test]
+async fn exceeding_the_gpu_limit_on_both_recall_attempts_preserves_the_receipt() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let previous = previous_receipt(&state, &target);
+    let (mut script, limit) = capped_script(true, 262_144);
+    script.worker_readings_mib = vec![(1, limit + 1), (2, limit + 1)];
+    let mut probe = linux_probe(script);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-budget-failed", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    let detail = run.outcome.detail.unwrap();
+    assert!(detail.contains(SPLIT_LABELS[1]), "{detail}");
+    assert!(detail.contains("MiB limit"), "{detail}");
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    let world = lock(&probe.world);
+    assert_eq!(world.asks.len(), 2);
+    assert!(world.running.is_none());
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
 }
 
 #[tokio::test]

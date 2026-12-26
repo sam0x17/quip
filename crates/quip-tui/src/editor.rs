@@ -112,7 +112,6 @@ pub(crate) struct Editor {
     instance: Instance,
     /// Distinguish a new public edit even when it replaces a label with
     /// identical text. Undo and recalled text cannot restore authority.
-    #[cfg(any(test, feature = "native-secrets"))]
     pub(crate) revision: u64,
     text: String,
     cursor: usize,
@@ -194,7 +193,6 @@ impl Editor {
         self.instance.0
     }
 
-    #[cfg(any(test, feature = "native-secrets"))]
     fn revised(&mut self) {
         self.revision = fresh_id();
     }
@@ -385,7 +383,6 @@ impl Editor {
         let normalized = normalize(text, MAX_INPUT_BYTES)?;
         self.anchor = None;
         self.pin.set(None);
-        #[cfg(any(test, feature = "native-secrets"))]
         self.revised();
         self.layout.get_mut().clear();
         self.leave_history();
@@ -400,7 +397,6 @@ impl Editor {
     pub fn take(&mut self) -> String {
         self.anchor = None;
         self.pin.set(None);
-        #[cfg(any(test, feature = "native-secrets"))]
         self.revised();
         self.layout.get_mut().clear();
         self.leave_history();
@@ -1052,7 +1048,6 @@ impl Editor {
         self.history[index].unclaimed = false;
         self.text.clone_from(&self.history[index].text);
         self.queued = self.history[index].queued;
-        #[cfg(any(test, feature = "native-secrets"))]
         self.revised();
         self.layout.get_mut().clear();
         self.pin.set(None);
@@ -1089,7 +1084,6 @@ impl Editor {
     fn show_later_entry(&mut self, index: usize) {
         self.anchor = None;
         self.reset_undo();
-        #[cfg(any(test, feature = "native-secrets"))]
         self.revised();
         self.layout.get_mut().clear();
         self.pin.set(None);
@@ -1382,7 +1376,6 @@ impl Editor {
     }
 
     fn invalidate_edit(&mut self, offset: usize) {
-        #[cfg(any(test, feature = "native-secrets"))]
         self.revised();
         let mut cursor = GraphemeCursor::new(offset, self.text.len(), true);
         let affected = if cursor

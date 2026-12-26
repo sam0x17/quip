@@ -104,6 +104,8 @@ pub enum Reading {
     GpuProcesses,
     /// The GPU's free memory.
     GpuMemory,
+    /// The probe's VRAM use on GPUs with a configured limit.
+    GpuUsage,
     /// The GPU's utilization.
     GpuUtilization,
     /// `MemAvailable`.
@@ -121,6 +123,7 @@ impl fmt::Display for Reading {
             Self::Neighbor => "the legacy Qwen backend's status",
             Self::GpuProcesses => "the GPU's compute processes",
             Self::GpuMemory => "the GPU's free memory",
+            Self::GpuUsage => "Quip’s GPU memory use",
             Self::GpuUtilization => "the GPU's utilization",
             Self::SystemMemory => "available system memory",
             Self::SwapCounters => "the swap counters",
@@ -437,6 +440,12 @@ pub enum Abort {
         reserve_mib: u64,
         gpu: Option<String>,
     },
+    /// The probe's own processes exceeded this GPU's configured budget.
+    GpuLimit {
+        used_mib: u64,
+        limit_mib: u64,
+        gpu: Option<String>,
+    },
     /// `MemAvailable` fell under 8 GiB.
     HostMemory { available_kib: u64 },
     /// Memory pressure `full avg10` rose over 5.
@@ -481,6 +490,7 @@ impl Abort {
         match self {
             Self::ForeignCompute(_) | Self::NeighborLoading(_) => ProbeStepOutcome::ForeignWorkload,
             Self::GpuReserve { .. }
+            | Self::GpuLimit { .. }
             | Self::HostMemory { .. }
             | Self::FreeMemory { .. }
             | Self::Footprint { .. } => ProbeStepOutcome::ReserveShort,
@@ -513,6 +523,17 @@ impl fmt::Display for Abort {
                 gpu_name(gpu.as_deref()),
                 grouped(*free_mib),
                 grouped(*reserve_mib)
+            ),
+            Self::GpuLimit {
+                used_mib,
+                limit_mib,
+                gpu,
+            } => write!(
+                formatter,
+                "Quip used at least {} MiB on {}, over the {} MiB limit",
+                grouped(*used_mib),
+                gpu_name(gpu.as_deref()),
+                grouped(*limit_mib)
             ),
             Self::HostMemory { available_kib } => write!(
                 formatter,
@@ -980,6 +1001,7 @@ impl MacWatch {
 /// Judges one Linux step's samples as they arrive and keeps its summary.
 pub struct LinuxWatch {
     contract: LinuxContract,
+    limits_mib: Vec<Option<u64>>,
     recent: Recent<LinuxSample>,
     gpu_free_mib: Option<Summary>,
     min_device_free_mib: Option<u64>,
@@ -1019,6 +1041,7 @@ impl LinuxWatch {
     pub fn new(contract: LinuxContract, baseline: LinuxSample) -> Self {
         let mut watch = Self {
             contract,
+            limits_mib: Vec::new(),
             recent: Recent::new(),
             gpu_free_mib: None,
             min_device_free_mib: None,
@@ -1036,6 +1059,14 @@ impl LinuxWatch {
         watch
     }
 
+    /// Use the launch's limits in CUDA order, including for the baseline.
+    pub(super) fn with_limits(mut self, limits_mib: &[Option<u64>]) -> Self {
+        if limits_mib.iter().any(Option::is_some) {
+            self.limits_mib = limits_mib.to_vec();
+        }
+        self
+    }
+
     /// Account for `sample` and say whether the step must stop.
     pub fn observe(&mut self, sample: LinuxSample) -> Option<Abort> {
         self.record(sample);
@@ -1044,7 +1075,52 @@ impl LinuxWatch {
 
     /// Judge the latest sample, including the baseline, without recording it twice.
     pub(super) fn current_abort(&mut self) -> Option<Abort> {
-        linux_abort(&self.contract, self.recent.as_slice())
+        linux_abort(&self.contract, self.recent.as_slice()).or_else(|| self.budget_abort())
+    }
+
+    /// Free memory protects the system. Only memory attributed to the
+    /// probe's process group counts against the user's per-card budget.
+    /// Growth is already in that budget, so do not charge it twice.
+    fn budget_abort(&self) -> Option<Abort> {
+        if self.limits_mib.is_empty() {
+            return None;
+        }
+        let cards = self.recent.latest()?.gpu_samples();
+        // Only a full list can be matched to the configured CUDA order.
+        if cards.len() == self.limits_mib.len() {
+            for (card, limit) in cards.iter().zip(&self.limits_mib) {
+                let Some(limit_mib) = *limit else { continue };
+                // Even when a process has no reading, the known subtotal
+                // can already prove that this card exceeded its limit.
+                let used_mib = card
+                    .owned
+                    .iter()
+                    .filter_map(|p| p.used_mib)
+                    .fold(0_u64, u64::saturating_add);
+                if used_mib > limit_mib {
+                    return Some(Abort::GpuLimit {
+                        used_mib,
+                        limit_mib,
+                        gpu: card.label.clone(),
+                    });
+                }
+            }
+        }
+        let missing = self
+            .recent
+            .iter()
+            .rev()
+            .take(UNREADABLE_SAMPLES)
+            .filter(|sample| {
+                let cards = sample.gpu_samples();
+                cards.len() != self.limits_mib.len()
+                    || cards
+                        .iter()
+                        .zip(&self.limits_mib)
+                        .any(|(card, limit)| limit.is_some() && card.owned_mib().is_none())
+            })
+            .count();
+        (missing == UNREADABLE_SAMPLES).then_some(Abort::Unreadable(Reading::GpuUsage))
     }
 
     /// Lowest observed free memory on any single GPU across the step.
@@ -1175,7 +1251,8 @@ impl LinuxWatch {
     /// After [`cancelled`](Self::cancelled), whether the probe router's
     /// process group must be stopped now. From [`ESCALATION_WINDOW`] after
     /// the cancel on, it must when the latest sample has a GPU's
-    /// `memory.free` under the reserve or `MemAvailable` under 8 GiB, when either value stayed
+    /// `memory.free` under the reserve or `MemAvailable` under 8 GiB, when
+    /// Quip still exceeds a GPU limit, when either reading stayed
     /// unreadable for [`UNREADABLE_SAMPLES`] samples, or once the probe's
     /// GPU memory, the GPU memory in use or the worker's resident memory
     /// rose more than [`ESCALATION_GROWTH_BYTES`] past the most it reached
@@ -1191,6 +1268,7 @@ impl LinuxWatch {
             return false;
         }
         cancelled.rose
+            || self.budget_abort().is_some()
             || latest
                 .gpu_samples()
                 .iter()
