@@ -622,6 +622,16 @@ async fn run_client(
                 frames.receive(Cause::Tick, dirty);
                 dirty = true;
             }
+            slot = actions.reserve(), if app.needs_close_slot() => {
+                // The foreground loop is the only sender. Return this
+                // slot for the close path to recheck the pinned target.
+                let Ok(permit) = slot else { break };
+                drop(permit);
+                if app.finish_close(&actions) {
+                    break;
+                }
+                dirty = true;
+            }
             result = app.stream.read(), if app.stream.loading() => {
                 frames.receive(Cause::Update, dirty);
                 app.received_stream(result);
@@ -954,13 +964,15 @@ async fn run_client(
                     dirty |= source.prepare(&mut app)?;
                 }
                 let mut exit = false;
-                probe.tick(|event| {
-                    preview_update.delivered(&event, &app, &actions, &mut upgrade);
-                    frames.receive(Cause::of(&event), dirty);
-                    let (quit, redraw) = app.event(event, &actions);
-                    exit |= quit;
-                    dirty |= redraw;
-                });
+                if events.standard() && !app.gent.reader_paused() {
+                    probe.tick(Instant::now(), crate::terminal::events::input_ready, |event| {
+                        preview_update.delivered(&event, &app, &actions, &mut upgrade);
+                        frames.receive(Cause::of(&event), dirty);
+                        let (quit, redraw) = app.event(event, &actions);
+                        exit |= quit;
+                        dirty |= redraw;
+                    })?;
+                }
                 if exit { break; }
                 frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
@@ -3931,6 +3943,12 @@ impl App {
                 }
                 self.switching |= switching;
                 true
+            }
+            Err(mpsc::error::TrySendError::Full(
+                Action::QueueInput { .. } | Action::Submit { .. },
+            )) => {
+                self.status = "Draft not sent. Client queue is busy. Try again shortly.".into();
+                false
             }
             Err(_) => {
                 self.status = "Client queue is busy; try again shortly.".into();
@@ -7643,7 +7661,13 @@ mod tests {
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
 
         // No reply: the fallback stays.
-        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        probe
+            .tick(
+                Instant::now(),
+                || unreachable!(),
+                |event| panic!("unexpected input {event:?}"),
+            )
+            .unwrap();
         assert!(!app.take_palette(&mut probe));
         assert_eq!(cell_style(&mut app, 60, 20, "Prompt about opal"), fallback);
 

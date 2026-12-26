@@ -340,16 +340,22 @@ impl App {
         let queue = &self.input.goal_commands;
         queue.waiting_for_space
             || (queue.waiting_for_settings && !self.chat_settings_pending())
-            || (!self.pending
-                && !self.switching
-                && matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))))
+            || (!self.pending && !self.switching && self.pause_ready_to_retry())
+    }
+
+    fn pause_ready_to_retry(&self) -> bool {
+        match self.input.goal_pause {
+            Some(GoalPause::AfterReceipt(..)) => true,
+            Some(GoalPause::BeforeCard(_)) => self.goal_loaded,
+            _ => false,
+        }
     }
 
     pub(super) fn retry_goal_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if !self.goal_commands_need_tick() || (actions.capacity() == 0 && !actions.is_closed()) {
             return false;
         }
-        if matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))) {
+        if self.pause_ready_to_retry() {
             self.follow_pause(actions);
         }
         self.follow_goal_commands(actions);

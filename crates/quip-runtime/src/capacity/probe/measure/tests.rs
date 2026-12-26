@@ -750,6 +750,12 @@ impl Sampler for LinuxSampler {
 
 impl ProbeSampler for LinuxSampler {
     fn watch(&mut self, watched: Watched) {
+        assert!(watched.worker.is_none());
+        lock(&self.0).identified = false;
+    }
+
+    fn watch_loaded(&mut self, watched: Watched, worker: Option<(u32, u64)>) {
+        assert_eq!(worker, Some((WORKER_PID, 1_000)));
         lock(&self.0).identified = watched.worker == Some(WORKER_PID);
     }
 }
@@ -815,6 +821,10 @@ impl ProbeEngines for Routers {
 struct Router(Shared<LinuxWorld>);
 
 impl ProbeSession for Router {
+    fn loaded_worker(&self) -> Option<(u32, u64)> {
+        Some((WORKER_PID, 1_000))
+    }
+
     async fn load(&mut self) -> Result<Loaded, OracleError> {
         let (twist, clock, cancel) = {
             let world = lock(&self.0);

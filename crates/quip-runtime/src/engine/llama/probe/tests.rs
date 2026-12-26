@@ -1045,11 +1045,122 @@ async fn the_probe_waits_for_memory_measurement_without_retrying_the_load() {
 }
 
 #[tokio::test]
+async fn replacement_during_warmup_invalidates_the_original_placement() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
+    let (hold, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    harness.fake.with(|state| state.hold_chats = Some(hold));
+    let pid = harness.fake.model_pid().unwrap();
+    let stat = harness._proc.path().join(pid.to_string()).join("stat");
+    let replace = async {
+        let reply = calls.recv().await.unwrap();
+        let original = fs::read_to_string(&stat).unwrap();
+        fs::write(&stat, original.replace(&format!("{pid}77"), "123")).unwrap();
+        reply.respond.send(None).unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(harness.oracle.load(&warmup), replace)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(OracleError::Backend(reason)) if reason.contains("changed during warmup"))
+    );
+    assert!(harness.oracle.loaded_worker().is_none());
+    assert_eq!(harness.fake.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn only_the_loaded_worker_can_report_memory_during_simultaneous_recall() {
+    use crate::capacity::{
+        elastic::{KvCache, Layout},
+        plan::LinuxLayout,
+        probe::overlap::Target,
+    };
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
+    harness.oracle.load(&warmup).await.unwrap();
+    let worker = harness.oracle.loaded_worker().unwrap();
+    let key = crate::capacity::digest(&["concurrent"]);
+    let target = || Target {
+        run_id: "trial",
+        primary_digest: &key,
+        allocation_digest: &key,
+        shape: LinuxLayout::new(2, Layout::Fixed, KvCache::F16).unwrap(),
+        backend_window: 40_960,
+    };
+    let oracle = &harness.oracle;
+    let spec = spec();
+    let prepare = || {
+        Trial::prepare(target(), worker, oracle.provider(), &spec, || async {
+            Ok(())
+        })
+    };
+    let (trial, mut requests) = prepare().await.unwrap();
+    let (hold, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    harness.fake.with(|state| state.hold_chats = Some(hold));
+    let second = requests.pop().unwrap();
+    let first = requests.pop().unwrap();
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let poll = async {
+        let a = calls.recv().await.unwrap();
+        assert_eq!(a.request["id_slot"], 0);
+        let rows = |count, busy| {
+            harness.fake.with(|state| {
+                state.slots = serde_json::json!([
+                    {"id":0,"n_ctx":40960,"is_processing":true,"id_task":7,
+                     "next_token":[{"n_decoded":count}]},
+                    {"id":1,"n_ctx":40960,"is_processing":busy,"id_task":8,
+                     "next_token":[{"n_decoded":count}]}
+                ]);
+            });
+        };
+        rows(1, false);
+        let (trial, decoding) = oracle.poll_overlap(trial).await.unwrap();
+        assert!(decoding);
+        start.send(()).unwrap();
+        let b = calls.recv().await.unwrap();
+        assert_eq!(b.request["id_slot"], 1);
+        rows(3, true);
+        let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
+        rows(300, true);
+        let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
+        a.respond.send(None).unwrap();
+        b.respond.send(None).unwrap();
+        trial
+    };
+    let (a, b, trial) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            first.send(|_| Ok(())),
+            async {
+                ready.await.unwrap();
+                second.send(|_| Ok(())).await
+            },
+            poll
+        )
+    })
+    .await
+    .unwrap();
+    let proof = trial.finish(vec![a.unwrap(), b.unwrap()]).unwrap().unwrap();
+    assert_eq!(proof.busy_rss_anon_peak_bytes(), Some(390_484 * 1024));
+
+    let (next, _) = prepare().await.unwrap();
+    let stat = harness._proc.path().join(worker.0.to_string()).join("stat");
+    let original = fs::read_to_string(&stat).unwrap();
+    fs::write(&stat, original.replace(&worker.1.to_string(), "123")).unwrap();
+    assert!(oracle.poll_overlap(next).await.is_err());
+    harness.fake.with(|state| assert_eq!(state.slot_reads, 3));
+    oracle.unload().await;
+}
+
+#[tokio::test]
 async fn simultaneous_recall_sizes_cold_prompts_and_binds_their_slots() {
     use crate::capacity::{
         elastic::{KvCache, Layout},
         plan::LinuxLayout,
-        probe::overlap::{Target, Trial},
+        probe::overlap::Target,
     };
     let mut harness = Harness::new(FULL_RSS_KIB).await;
     harness.oracle.ready_to_count().await.unwrap();
@@ -1131,6 +1242,11 @@ async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked(
     );
     assert_eq!(load.placement.rss_file_bytes, Some(FULL_RSS_KIB * 1024));
     assert_eq!(load.worker_pid, harness.fake.model_pid());
+    let pid = load.worker_pid.unwrap();
+    assert_eq!(
+        harness.oracle.loaded_worker(),
+        Some((pid, u64::from(pid) * 100 + 77))
+    );
     assert_eq!(load.reported_gpu_model_bytes, Some(17_157_376_512));
     assert_eq!(load.reported_host_model_bytes, Some(12_060_602_368));
     assert_eq!(

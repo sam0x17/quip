@@ -105,7 +105,10 @@ impl App {
                 && let Some(run) = &self.run
             {
                 let lease = run.lease();
-                if self.pending || self.switching {
+                if self.pending
+                    || self.switching
+                    || (actions.capacity() == 0 && !actions.is_closed())
+                {
                     self.input.goal_pause = Some(GoalPause::BeforeCard(lease));
                 } else {
                     self.pause(actions);
@@ -118,7 +121,7 @@ impl App {
             }
             return true;
         };
-        if self.pending || self.switching {
+        if self.pending || self.switching || (actions.capacity() == 0 && !actions.is_closed()) {
             self.input.goal_pause = Some(GoalPause::AfterReceipt(session_id, id));
             self.status = "Pausing goal after the current command…".into();
             return true;
@@ -304,7 +307,9 @@ impl App {
                 Some(GoalPause::BeforeCard(lease))
                     if self.run.as_ref().is_some_and(|run| run.lease() == lease) =>
                 {
-                    if !self.goal_loaded {
+                    if !self.goal_loaded
+                        || (self.active_goal() && actions.capacity() == 0 && !actions.is_closed())
+                    {
                         self.input.goal_pause = Some(GoalPause::BeforeCard(lease));
                     } else if self.active_goal() {
                         // Bind the stop to the displayed turn. A newer goal

@@ -35,6 +35,7 @@ use crate::{
         PlacementFacts, PlacementSignal, PlacementVerdict, ProbeDeviceMemory,
         probe::{
             Answer, GPU_CHOICE_CHANGED, GpuRefusal, Oracle, OracleError, RecallPrompt, collect,
+            overlap::Trial,
         },
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
@@ -620,6 +621,8 @@ pub struct LlamaOracle {
     gpu: Option<(GpuRead, ProbeNeed)>,
     /// Identity checked at the start of a load under a per-card limit.
     capped_worker: Option<placement::Worker>,
+    /// The worker whose placement was checked before warmup.
+    loaded_worker: Option<placement::Worker>,
     gpu_choice: Option<ChoiceCheck>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
@@ -664,6 +667,7 @@ impl LlamaOracle {
             placement,
             gpu: None,
             capped_worker: None,
+            loaded_worker: None,
             gpu_choice: None,
             provider,
             timing,
@@ -728,6 +732,43 @@ impl LlamaOracle {
             .map_err(OracleError::Backend)
     }
 
+    /// Poll a dedicated simultaneous recall trial. Consuming the trial
+    /// prevents a timeout or a cancelled read from preserving stale proof.
+    /// The caller retains the reservations until the streams drain.
+    pub async fn poll_overlap<'a>(
+        &self,
+        mut trial: Trial<'a>,
+    ) -> Result<(Trial<'a>, bool), OracleError> {
+        let changed = || OracleError::Backend("The probe worker changed during recall.".into());
+        let worker = self.loaded_worker.ok_or_else(changed)?;
+        let check = || async {
+            self.check_gpu_choice()?;
+            self.check_worker().await?;
+            if self.placement.worker(self.router_pid).await != Some(worker) {
+                return Err(changed());
+            }
+            self.verify()
+        };
+        timeout(super::CONTROL_TIMEOUT, async {
+            check().await?;
+            let path = format!("/slots?model={}&autoload=false", self.router.model_id);
+            let slots = self.router.control.get(&path).await.map_err(|_| {
+                OracleError::Backend("Could not read the probe worker’s slots.".into())
+            })?;
+            check().await?;
+            let first = trial
+                .observe_local(
+                    (worker.pid, worker.start),
+                    &slots,
+                    self.placement.process_files(),
+                )
+                .await?;
+            Ok((trial, first))
+        })
+        .await
+        .map_err(|_| OracleError::Backend("The probe worker’s slot check timed out.".into()))?
+    }
+
     async fn admit_prompt(&self) -> Result<(), OracleError> {
         if let Err(error) = self
             .check_worker()
@@ -771,6 +812,8 @@ impl LlamaOracle {
 
     /// Request a load and wait until the router reports the model loaded.
     async fn start_load(&mut self) -> Result<StartedLoad, OracleError> {
+        self.loaded_worker = None;
+        self.capped_worker = None;
         let (mark, started, limited) = self.request_load().await?;
         self.wait_loaded(started).await?;
         let load_time = started.elapsed();
@@ -912,6 +955,10 @@ impl LlamaOracle {
 impl Oracle for LlamaOracle {
     type Load = LlamaLoad;
 
+    fn loaded_worker(&self) -> Option<(u32, u64)> {
+        self.loaded_worker.map(|worker| (worker.pid, worker.start))
+    }
+
     fn provider(&self) -> &OpenAiProvider {
         &self.provider
     }
@@ -971,6 +1018,13 @@ impl Oracle for LlamaOracle {
             });
         }
         let warmup = self.ask(warmup).await?;
+        if worker.is_some() && self.placement.worker(self.router_pid).await != worker {
+            self.unload().await;
+            return Err(OracleError::Backend(
+                "The probe worker changed during warmup.".into(),
+            ));
+        }
+        self.loaded_worker = worker;
         Ok(LlamaLoad {
             load_time,
             worker_pid: worker.map(|worker| worker.pid),

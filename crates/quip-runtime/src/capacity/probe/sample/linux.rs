@@ -265,6 +265,13 @@ impl LinuxSampler {
         self.worker = pid.map(|pid| self.known(pid));
     }
 
+    pub(in crate::capacity::probe) fn watch_verified_worker(&mut self, worker: Option<(u32, u64)>) {
+        self.worker = worker.map(|(pid, start)| Known {
+            pid,
+            start_time: Some(start),
+        });
+    }
+
     fn known(&self, pid: u32) -> Known {
         Known {
             pid,
@@ -337,20 +344,15 @@ impl LinuxSampler {
 
     fn worker(&self) -> Option<WorkerSample> {
         let watched = self.worker?;
-        let stat = self.root.process_stat(watched.pid).ok()?;
-        if watched.start_time != Some(stat.start_time) || stat.is_zombie() {
-            return None;
-        }
-        let memory = self.root.process_memory(watched.pid).ok();
-        Some(WorkerSample {
-            pid: watched.pid,
-            rss_file_bytes: memory.and_then(|memory| memory.rss_file_bytes),
-            rss_anon_bytes: memory.and_then(|memory| memory.rss_anon_bytes),
-            read_bytes: self
-                .root
-                .process_io(watched.pid)
-                .ok()
-                .map(|io| io.read_bytes),
+        let pid = watched.pid;
+        self.root.read_live_process(pid, watched.start_time?, || {
+            let memory = self.root.process_memory(pid).ok();
+            WorkerSample {
+                pid,
+                rss_file_bytes: memory.and_then(|memory| memory.rss_file_bytes),
+                rss_anon_bytes: memory.and_then(|memory| memory.rss_anon_bytes),
+                read_bytes: self.root.process_io(pid).ok().map(|io| io.read_bytes),
+            }
         })
     }
 }

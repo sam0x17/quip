@@ -9893,6 +9893,20 @@ If the client detaches without confirmation, it prints a warning when it
 returns to the shell. Check the chat and the saved queue before sending
 the message again. Local drafts disappear when the terminal closes.
 
+For a check started from saved Mac settings, the daemon takes the
+settings lock and then the receipt lock without waiting. It rechecks
+the saved plan and measured capacity while holding both through route
+publication or a stopped preview. It releases the locks before waiting
+for any process. This serializes saves through Quip. Manual edits can
+bypass advisory locks.
+
+The terminal can finish answering a color query while Quip draws a
+frame. Quip checks for buffered input before releasing an incomplete
+sequence. It waits 40 ms for ambiguous prefixes such as Alt+] and up
+to 500 ms between characters after recognizing `rgb:`, `rgba:` or `#`.
+Focus, resize and mouse events pass through during that wait. This
+keeps the final control character out of the editor shortcuts.
+
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
 file to close, as in `external_editor = "code --wait"`. Saving and exiting

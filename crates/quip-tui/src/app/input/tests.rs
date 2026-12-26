@@ -2023,9 +2023,89 @@ fn full_control_queue_cannot_make_double_clear_detach() {
     assert!(tx.try_send(Action::CheckEphemeral).is_ok());
     assert!(!app.key(ctrl('c'), &tx));
     assert!(!app.key(ctrl('c'), &tx));
-    assert!(!app.pending && !app.input.closing && app.status.contains("busy"));
+    assert!(!app.pending && app.needs_close_slot() && app.status.contains("busy"));
+    let deadline = app.input.close_deadline;
+    assert!(document(&mut app).contains("detach now"));
+    assert!(!app.finish_close(&tx));
+    assert_eq!(app.input.close_deadline, deadline);
+    assert!(app.input.close_deadline_elapsed());
+    assert!(app.exit_warning().unwrap().contains("Stop unconfirmed"));
     assert!(matches!(rx.try_recv(), Ok(Action::CheckEphemeral)));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_full_channel_keeps_the_original_stop_until_space_or_detach() {
+    for detach in [false, true] {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.goal_loaded = true;
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(Action::Latest).is_ok());
+        app.editor.set_text("follow up").unwrap();
+        assert!(!app.key(plain(KeyCode::Enter), &tx));
+        assert_eq!(app.editor.text(), "follow up");
+        assert!(app.status.contains("Draft not sent"));
+        assert!(!app.pending);
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(app.needs_close_slot());
+        if detach {
+            assert!(app.key(ctrl('c'), &tx));
+            assert!(app.exit_warning().is_some());
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::Latest)));
+        if !detach {
+            assert!(!app.finish_close(&tx));
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+            assert!(!app.needs_close_slot());
+            assert!(!app.finish_close(&tx));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_full_channel_at_first_clear_preserves_a_goal_pause_and_the_exit_deadline() {
+    let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+    let (tx, mut rx) = mpsc::channel(1);
+    assert!(tx.try_send(Action::CheckEphemeral).is_ok());
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(app.input.closing && app.goal_commands_need_tick());
+    let deadline = app.input.close_deadline;
+    assert!(matches!(rx.try_recv(), Ok(Action::CheckEphemeral)));
+    assert!(app.retry_goal_commands(&tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+    assert!(app.pending && app.input.closing);
+    assert_eq!(app.input.close_deadline, deadline);
+    assert!(app.key(ctrl('c'), &tx));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_goal_without_an_id_retries_the_same_turn_on_a_silent_drain() {
+    for replaced in [false, true] {
+        let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+        app.goal.as_mut().unwrap().id = None;
+        let lease = app.run.as_ref().unwrap().lease();
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(Action::Latest).is_ok());
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(app.goal_commands_need_tick());
+        assert!(!app.retry_goal_commands(&tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Latest)));
+        if replaced {
+            app.run.as_mut().unwrap().epoch += 1;
+        }
+        assert!(app.retry_goal_commands(&tx));
+        if !replaced {
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(target)) if target == lease));
+        }
+        assert!(!app.goal_commands_need_tick());
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[test]

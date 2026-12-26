@@ -205,7 +205,9 @@ impl Worker {
             Ok(())
         };
         self.summary_update(compaction, id, update).await;
-        result
+        // The completion notice releases Enter before the worker loop
+        // sees this result. A failed history read belongs to that refresh.
+        self.report_refresh(result).await
     }
 
     async fn summary_update(&self, compaction: bool, id: CommandId, state: SummaryUpdate) {

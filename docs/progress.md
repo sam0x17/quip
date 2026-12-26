@@ -4,6 +4,29 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When the local command queue fills before a send, Quip keeps the draft
+in the editor and tells you it was not sent. Once the client accepts
+a send, wait for its receipt before trying again.
+
+A full client queue used to cancel the deadline for double Ctrl+C.
+Quip now waits for a free slot while keeping the same stop target and
+deadline. If the stop cannot be confirmed, the exit message warns that
+work may still be running. A refusal from the daemon keeps the chat open.
+
+A failed background refresh of a saved chat leaves the pending message
+in place. The queue command can still return the draft on refusal.
+During a slow frame, terminal color reports can remain buffered beyond
+the input timeout. The client checks for pending input before releasing
+the keys of an incomplete report.
+
+Linux probes retain the worker PID and start time observed at placement.
+They recheck that identity after warmup and around process memory reads.
+A simulated router holds two pinned requests while the probe reads slot
+counters. The peak anonymous resident memory includes only readings
+between polls with the same tasks active in every slot. The value
+includes other allocations, so it cannot establish a cache budget.
+The ordinary probe still measures one request at a time.
+
 The Mac settings editor can check a saved plan without removing it.
 Quip checks the model, settings revision and file contents, including
 the choice to use automatic sizing. It rechecks that choice after

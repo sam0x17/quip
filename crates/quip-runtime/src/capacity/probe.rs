@@ -94,6 +94,12 @@ pub trait Oracle {
     /// The provider that sizes and sends this engine's prompts.
     fn provider(&self) -> &OpenAiProvider;
 
+    /// The worker verified by the last successful load, identified by PID
+    /// and start time in clock ticks from Linux /proc.
+    fn loaded_worker(&self) -> Option<(u32, u64)> {
+        None
+    }
+
     /// A count can itself use the worker. Check again before each send.
     fn check_gpu_choice(&self) -> Result<(), OracleError> {
         Ok(())

@@ -16045,7 +16045,7 @@ async fn a_failed_read_after_a_queue_receipt_cannot_reject_the_next_send() {
         )
         .await;
     };
-    let (result, ()) = tokio::join!(client.refresh_after_send(), server);
+    let (result, ()) = tokio::join!(client.refresh_while_editing(), server);
     result.unwrap();
     assert!(
         matches!(rx.try_recv(), Ok(Update::Status(text)) if text.contains("fixture read refused"))

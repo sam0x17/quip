@@ -22,6 +22,9 @@ pub(crate) const ROLE_COUNT: usize = system::ROLE_COUNT;
 
 const INITIAL_WAIT: Duration = Duration::from_millis(100);
 const REPLY_GAP: Duration = Duration::from_millis(40);
+// A recognizable color can arrive in several reads over a slow link.
+// Keep the short deadline for Alt+] and ambiguous prefixes.
+const COLOR_GAP: Duration = Duration::from_millis(500);
 const MAX_REPLY: usize = 32;
 const PREFIXES: [&str; 3] = ["4;", "10;", "11;"];
 /// One bit per color a probe asks for: foreground, background and the 16 palette colors.
@@ -485,8 +488,17 @@ impl Probe {
             deliver(event);
             return;
         }
-        self.release_expired(now, &mut deliver);
         if !self.pending.is_empty() {
+            // Drawing a frame can take longer than REPLY_GAP while the
+            // rest of a complete reply is already in the input queue.
+            // Only a tick that observes an empty queue may time it out.
+            if matches!(
+                event,
+                Event::Resize(..) | Event::FocusGained | Event::FocusLost | Event::Mouse(_)
+            ) {
+                deliver(event);
+                return;
+            }
             if matches_key(&event, 'g', KeyModifiers::CONTROL)
                 || matches_key(&event, '\\', KeyModifiers::ALT)
             {
@@ -504,7 +516,14 @@ impl Probe {
                 self.payload.push(ch);
                 if self.payload.len() <= MAX_REPLY && is_report_prefix(&self.payload) {
                     self.pending.push(event);
-                    self.deadline = Some(now + REPLY_GAP);
+                    // In a valid prefix, only rgb:, rgba: and # can
+                    // supply either of these characters.
+                    let gap = if self.payload.contains([':', '#']) {
+                        COLOR_GAP
+                    } else {
+                        REPLY_GAP
+                    };
+                    self.deadline = Some(now + gap);
                     return;
                 }
             }
@@ -522,15 +541,17 @@ impl Probe {
         self.deadline.is_some() || self.changed
     }
 
-    /// Deliver the keys of a report that stopped arriving.
-    pub(crate) fn tick(&mut self, mut deliver: impl FnMut(Event)) {
-        self.release_expired(Instant::now(), &mut deliver);
-    }
-
-    fn release_expired(&mut self, now: Instant, deliver: &mut impl FnMut(Event)) {
-        if self.deadline.is_some_and(|deadline| deadline <= now) {
-            self.release(deliver);
+    /// Release an incomplete sequence only after a gap in terminal input.
+    pub(crate) fn tick(
+        &mut self,
+        now: Instant,
+        input_ready: impl FnOnce() -> io::Result<bool>,
+        mut deliver: impl FnMut(Event),
+    ) -> io::Result<()> {
+        if self.deadline.is_some_and(|deadline| deadline <= now) && !input_ready()? {
+            self.release(&mut deliver);
         }
+        Ok(())
     }
 
     fn release(&mut self, deliver: &mut impl FnMut(Event)) {
@@ -844,7 +865,13 @@ mod tests {
         assert_eq!(role("accent"), fallback);
         assert_eq!(logo(), logo_styles(None, true));
 
-        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        probe
+            .tick(
+                Instant::now(),
+                || unreachable!(),
+                |event| panic!("unexpected input {event:?}"),
+            )
+            .unwrap();
         assert_eq!(probe.take_changed(), None);
         assert!(!probe.needs_tick());
         assert_eq!(role("accent"), fallback);
@@ -890,7 +917,13 @@ mod tests {
         assert_eq!(solved.fg, Some(Color::Rgb(228, 91, 226)));
 
         let mut probe = fixtures::probe(dark.clone());
-        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        probe
+            .tick(
+                Instant::now(),
+                || unreachable!(),
+                |event| panic!("unexpected input {event:?}"),
+            )
+            .unwrap();
         assert_eq!(probe.take_changed(), None);
         assert_eq!(role("accent"), solved);
 
@@ -1076,9 +1109,107 @@ mod tests {
         );
         probe.filter(alt_bracket.clone(), |event| delivered.push(event));
         let later = Instant::now() + REPLY_GAP;
-        probe.release_expired(later, &mut |event| delivered.push(event));
+        probe
+            .tick(later, || Ok(false), |event| delivered.push(event))
+            .unwrap();
         assert_eq!(delivered.last(), Some(&alt_bracket));
         assert_eq!(probe.take_changed_at(later + INITIAL_WAIT), None);
+    }
+
+    #[test]
+    fn a_slow_frame_cannot_turn_a_buffered_palette_report_into_editor_keys() {
+        let now = Instant::now();
+        let later = now + REPLY_GAP * 2;
+        let mut colors = Reports::default();
+        colors.palette[12] = Some([92, 92, 255]);
+        let events = fixtures::replies(&colors);
+        for split in 1..events.len() {
+            for tick_first in [true, false] {
+                let mut probe = Probe::new(now, Reports::default());
+                let mut delivered = Vec::new();
+                for event in &events[..split] {
+                    probe.filter_at(event.clone(), now, |e| delivered.push(e));
+                }
+                if tick_first {
+                    probe
+                        .tick(later, || Ok(true), |e| delivered.push(e))
+                        .unwrap();
+                }
+                assert!(!probe.can_handoff_at(later + INITIAL_WAIT));
+                for event in &events[split..] {
+                    probe.filter_at(event.clone(), later, |e| delivered.push(e));
+                }
+                assert_eq!(probe.reports.palette[12], colors.palette[12]);
+                assert!(
+                    delivered.is_empty(),
+                    "split at {split}, tick first {tick_first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_recognizable_color_gets_a_longer_but_bounded_gap() {
+        let now = Instant::now();
+        let reports = fixtures::reports(Some([20, 40, 60]), None);
+        let events = fixtures::replies(&reports);
+        // Alt+] followed by "10;rgb:".
+        let (head, tail) = events.split_at(8);
+        for complete in [false, true] {
+            let mut probe = Probe::new(now, Reports::default());
+            let mut delivered = Vec::new();
+            for event in head {
+                probe.filter_at(event.clone(), now, |e| delivered.push(e));
+            }
+            let later = now + Duration::from_millis(200);
+            probe
+                .tick(later, || Ok(false), |e| delivered.push(e))
+                .unwrap();
+            assert!(delivered.is_empty());
+            if complete {
+                for event in tail {
+                    probe.filter_at(event.clone(), later, |e| delivered.push(e));
+                }
+                assert_eq!(probe.reports.foreground, reports.foreground);
+                assert!(delivered.is_empty());
+            } else {
+                probe
+                    .tick(now + COLOR_GAP, || Ok(false), |e| delivered.push(e))
+                    .unwrap();
+                assert_eq!(delivered, head);
+                assert!(!probe.needs_tick());
+            }
+        }
+    }
+
+    #[test]
+    fn non_key_events_leave_a_partial_color_report_intact() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let now = Instant::now();
+        let mut probe = Probe::new(now, Reports::default());
+        let mut delivered = Vec::new();
+        let reports = fixtures::reports(Some([20, 40, 60]), None);
+        let mut input = fixtures::replies(&reports);
+        let controls = [
+            Event::Resize(80, 30),
+            Event::FocusLost,
+            Event::FocusGained,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 4,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ];
+        input.splice(8..8, controls.clone());
+        let ordinary = Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        input.push(ordinary.clone());
+        for event in input {
+            probe.filter_at(event, now, |e| delivered.push(e));
+        }
+        assert_eq!(delivered[..controls.len()], controls);
+        assert_eq!(delivered[controls.len()..], [ordinary]);
+        assert_eq!(probe.reports.foreground, reports.foreground);
     }
 
     #[test]

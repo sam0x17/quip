@@ -96,6 +96,13 @@ impl Monitor {
         self.first
     }
 
+    /// Includes prefill. A slot with no counter can still be busy.
+    pub(super) fn all_busy(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.task.is_some() && !slot.ended)
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.failure.is_some()
     }
@@ -114,13 +121,19 @@ impl Monitor {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        if let Err(error) = self.record(worker, slots_json) {
-            self.failure = Some(error);
-            self.first = false;
-            self.proof = None;
-            return Err(error);
-        }
-        Ok(())
+        self.record(worker, slots_json)
+            .map_err(|error| self.revoke(error))
+    }
+
+    fn revoke(&mut self, error: &'static str) -> &'static str {
+        self.failure = Some(error);
+        self.first = false;
+        self.proof = None;
+        error
+    }
+
+    pub(super) fn worker_changed(&mut self) -> &'static str {
+        self.revoke(CHANGED)
     }
 
     fn record(&mut self, worker: (u32, u64), bytes: &[u8]) -> Result<(), &'static str> {

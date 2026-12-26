@@ -709,7 +709,19 @@ fn idle_timer_double_clear_pins_the_first_invocation_and_waits_for_confirmation(
         assert!(!app.key(clear, &tx));
         assert!(rx.try_recv().is_err());
         let replacement = stale.then(|| idle_timer(&mut app));
+        if stale {
+            for _ in 0..2 {
+                assert!(tx.try_send(Action::Latest).is_ok());
+            }
+        }
         assert!(!app.key(clear, &tx));
+        if stale {
+            assert!(app.needs_close_slot());
+            for _ in 0..2 {
+                assert!(matches!(rx.try_recv(), Ok(Action::Latest)));
+            }
+            assert!(!app.finish_close(&tx));
+        }
         assert!(matches!(rx.try_recv(), Ok(Action::CancelTimer(target)) if target == timer));
         assert!(!app.worker_update(Update::Status("Reconnecting…".into()), &tx));
         assert!(app.input.closing && app.pending);

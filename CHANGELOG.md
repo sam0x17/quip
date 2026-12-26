@@ -1327,6 +1327,18 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Quip tells you when a full client queue prevented a send and leaves
+  the draft in the editor for you to retry.
+- Double Ctrl+C keeps its five-second exit deadline even when the
+  local command queue is full. Press Ctrl+C again to detach immediately.
+- Quip checks the saved Mac plan and its measurement together before
+  publishing the result. A concurrent save can require another check.
+- A failed background chat refresh keeps the current send pending
+  until Quip receives its own reply.
+- A slow redraw no longer turns buffered terminal color replies into
+  draft text or an external editor shortcut.
+- Linux probes reject a worker change during warmup and discard memory
+  readings from a replacement process.
 - In `/settings` on a Mac, choose **Check saved plan** to measure the
   current request count and context together. Quip checks that the
   measured plan still matches your settings before applying it.

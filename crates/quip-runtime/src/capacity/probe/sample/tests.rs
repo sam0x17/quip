@@ -760,6 +760,88 @@ fn a_linux_sample_reads_every_gpu_of_a_split_from_one_query_of_each_kind() {
 }
 
 #[test]
+fn watching_after_warmup_keeps_the_original_router_and_worker_identities() {
+    use crate::capacity::probe::{ProbeSampler, Watched};
+    let clock = Arc::new(ManualClock::default());
+    let (mut sampler, _, proc) = linux_sampler(
+        &clock,
+        GpuFrame::idle().with_app(SELECTED, WORKER, Some(9_216)),
+    );
+    proc.process(ROUTER, ROUTER, 900, "router");
+    let mut processes = Watched {
+        engine: Some(ROUTER),
+        worker: None,
+    };
+    sampler.watch(processes);
+    processes.worker = Some(WORKER);
+    proc.process(WORKER, ROUTER, 1_000, "llama-server");
+    proc.worker(WORKER, 234, 567, 89);
+    let placement = Some((WORKER, 1_000));
+    sampler.watch_loaded(processes, placement);
+    let sample = sampler.sample();
+    assert_eq!(sample.worker.unwrap().read_bytes, Some(89));
+    assert!(sample.foreign().is_none());
+
+    // Neither an absent placement nor a different worker is a reason
+    // to rediscover the PID from the current contents of /proc.
+    for unverified in [None, Some((FOREIGN, 1_000))] {
+        sampler.watch_loaded(processes, unverified);
+        assert!(sampler.sample().worker.is_none());
+    }
+    proc.process(WORKER, ROUTER, 2_000, "replacement");
+    proc.process(ROUTER, ROUTER, 1_900, "replacement");
+    sampler.watch_loaded(processes, placement);
+    let sample = sampler.sample();
+    assert!(sample.worker.is_none());
+    assert_eq!(sample.foreign().unwrap().pid, WORKER);
+}
+
+#[test]
+fn worker_readings_are_discarded_if_the_process_changes_during_sampling() {
+    let proc = FakeProc::new();
+    proc.process(WORKER, ROUTER, 1_000, "llama-server");
+    let root = proc.root();
+    let replaced = root.read_live_process(WORKER, 1_000, || {
+        proc.process(WORKER, 1, 2_000, "replacement");
+        proc.worker(WORKER, 5_000, 6_000, 777);
+        root.process_memory(WORKER).unwrap().rss_anon_bytes
+    });
+    assert_eq!(replaced, None);
+    assert_eq!(
+        root.read_live_process(WORKER, 1_000, || panic!()),
+        None::<u64>
+    );
+    assert_eq!(
+        root.read_live_process(WORKER, 2_000, || {
+            let value = root.process_memory(WORKER).unwrap().rss_anon_bytes;
+            proc.remove(WORKER);
+            value
+        }),
+        None
+    );
+}
+
+#[test]
+fn invalid_worker_rss_does_not_replace_a_missing_reading_with_a_peak() {
+    let clock = Arc::new(ManualClock::default());
+    let (mut sampler, _, proc) = linux_sampler(&clock, GpuFrame::idle());
+    proc.process(WORKER, ROUTER, 1_000, "llama-server");
+    sampler.watch_worker(Some(WORKER));
+    for anon in [
+        "RssAnon: 1 kB\nRssAnon: 2 kB",
+        "RssAnon: 18014398509481984 kB",
+    ] {
+        proc.write(
+            &format!("{WORKER}/status"),
+            &format!("RssFile: 7 kB\n{anon}\n"),
+        );
+        let seen = sampler.sample().worker.unwrap();
+        assert_eq!(seen.rss_file_bytes, Some(7 * 1024));
+        assert_eq!(seen.rss_anon_bytes, None);
+    }
+}
+
+#[test]
 fn a_linux_sample_leaves_unreadable_values_out_and_never_reads_a_reused_worker_pid() {
     let clock = Arc::new(ManualClock::default());
     let (mut sampler, gpus, proc) = linux_sampler(&clock, GpuFrame::idle());

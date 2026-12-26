@@ -70,6 +70,9 @@ const EDITIONS: &[&[&str]] = &[
     &[
         "On Mac, use Check saved plan in /settings to test it without removing it.",
         "Cancelling a probe only stops the run you saw. Use /probe status to review a new one.",
+        "Double Ctrl+C still closes within five seconds when the client queue fills.",
+        "Quip shows when a draft was never sent and keeps pending sends visible during refresh errors.",
+        "Slow redraws no longer turn queued terminal colors into editor shortcuts.",
     ],
 ];
 

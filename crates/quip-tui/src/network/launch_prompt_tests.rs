@@ -567,6 +567,44 @@ async fn a_picker_choice_that_fails_once_shown_returns_the_prompt() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_failed_queue_read_after_attach_keeps_the_new_editor_open() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "named");
+        let id = chat.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(chat, branch)];
+            daemon.failures = vec![(
+                |action| matches!(action, ClientAction::GetQueuedInputs { .. }),
+                transient(),
+            )];
+        }
+        let _seen = serve_directory(listener, daemon);
+        let mode = LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| {
+                matches!(update, Update::Status(text) if text == &transient_message())
+                    || matches!(update, Update::Error { .. })
+            })
+            .await;
+        client
+            .until(|update| matches!(update, Update::InputQueue { .. }))
+            .await;
+        let updates = client.stop().await;
+        assert!(shown(&updates).is_some_and(|chat| chat.id == id));
+        assert!(errors(&updates).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 /// The chat `--session` names that is shown and then fails a read returns
 /// the prompt to the editor once, with the error.
 #[tokio::test]

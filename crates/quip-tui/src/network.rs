@@ -1544,6 +1544,12 @@ impl Worker {
     /// polled even when the refresh failed, since they show for themselves
     /// what an outage means for a download or an install that waits.
     async fn tick(&mut self) -> Result<(), TuiError> {
+        // Enter can put a message in the channel during a poll. Snapshot
+        // the kind of work before a command or an attach can finish.
+        let polling_chat = self.attached.is_some()
+            && !self.command_pending()
+            && !self.link.retry_picker
+            && !self.trust.holds_attach();
         let result = if self.summary.is_some() {
             self.poll_summary().await
         } else if self.pending.is_some() {
@@ -1572,7 +1578,11 @@ impl Worker {
             self.retry_image_fetch().await;
         }
         self.poll_service().await;
-        result
+        if polling_chat {
+            self.report_refresh(result).await
+        } else {
+            result
+        }
     }
 
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
@@ -3195,7 +3205,10 @@ impl Worker {
             }
             Action::Older(before) => {
                 if let Some(branch) = self.branch.clone() {
-                    let nodes = self.history(branch.id, Some(before)).await?;
+                    let nodes = match self.history(branch.id, Some(before)).await {
+                        Ok(nodes) => nodes,
+                        Err(error) => return self.report_refresh(Err(error)).await,
+                    };
                     if nodes.is_empty() {
                         self.emit(Update::Status("Beginning of this branch.".into()))
                             .await;
@@ -3224,7 +3237,7 @@ impl Worker {
                 self.branch = None;
                 // `/latest` reads the newest page in full.
                 self.window.forget();
-                self.refresh().await?;
+                self.refresh_while_editing().await?;
             }
         }
         Ok(())
@@ -3919,7 +3932,7 @@ impl Worker {
                     branch,
                 })
                 .await;
-                self.refresh().await?;
+                self.refresh_while_editing().await?;
             }
             (After::Submit { .. } | After::RunControl, CommandResult::Run(run)) => {
                 self.accept_run(run).await?;
@@ -3944,20 +3957,20 @@ impl Worker {
                     None => Update::Accepted,
                 })
                 .await;
-                self.refresh_after_send().await?;
+                self.refresh_while_editing().await?;
             }
             (After::TakeQueuedInputs, CommandResult::TakenInputs(items))
                 if items.iter().all(QueuedInput::complete) =>
             {
                 self.emit(Update::RestoredInputs(items)).await;
-                self.refresh().await?;
+                self.refresh_while_editing().await?;
             }
             (After::TakeAfterPause { branch_id }, CommandResult::TakenInputs(items))
                 if items.iter().all(QueuedInput::complete) =>
             {
                 self.emit(Update::RestoredAfterPause { branch_id, items })
                     .await;
-                self.refresh().await?;
+                self.refresh_while_editing().await?;
             }
             (After::Directory(step), result) => self.directory_done(*step, result).await?,
             (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
@@ -4000,13 +4013,18 @@ impl Worker {
         self.preview = None;
         self.emit(Update::Run(Some(run))).await;
         self.emit(Update::Accepted).await;
-        self.refresh_after_send().await
+        self.refresh_while_editing().await
     }
 
-    // Enter becomes available as soon as we publish the receipt. A
-    // failed read after that must not reject a newer draft in flight.
-    async fn refresh_after_send(&mut self) -> Result<(), TuiError> {
-        if let Err(error) = Box::pin(self.refresh()).await {
+    async fn refresh_while_editing(&mut self) -> Result<(), TuiError> {
+        let result = Box::pin(self.refresh()).await;
+        self.report_refresh(result).await
+    }
+
+    // The editor can submit during a poll, while paging history, or as
+    // soon as it sees a receipt. A read error must leave that draft alone.
+    async fn report_refresh(&mut self, result: Result<(), TuiError>) -> Result<(), TuiError> {
+        if let Err(error) = result {
             // Outages are handled by the reconnect loop, which never
             // rejects a draft. A protocol mismatch needs an upgrade.
             if self.is_outage(&error)
@@ -4452,11 +4470,13 @@ impl Worker {
             .refresh_input_queue(session.id, session.active_branch)
             .await
         {
-            let Some(prompt) = prompt else {
-                return Err(error);
-            };
-            self.return_launch_prompt(id, prompt, error).await;
-            return Ok(());
+            if let Some(prompt) = prompt {
+                self.return_launch_prompt(id, prompt, error).await;
+                return Ok(());
+            }
+            // Attached already opened the editor. The next poll can
+            // retry the queue read without rejecting new input.
+            self.report_refresh(Err(error)).await?;
         }
         if offer_draft {
             self.restore_queued_draft(&session).await;

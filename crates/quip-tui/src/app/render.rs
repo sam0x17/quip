@@ -2011,6 +2011,7 @@ impl App {
         let location = if self.input.closing {
             let waiting = match self.input.close_target {
                 _ if self.unconfirmed_input() => "Message delivery unconfirmed",
+                _ if self.needs_close_slot() => "Waiting to send stop request…",
                 super::close::Target::CancellingAgents(_) => "Waiting for agent cancellation…",
                 super::close::Target::CancellingTimer(_) => "Waiting for timer cancellation…",
                 super::close::Target::Idle | super::close::Target::Confirmed => {

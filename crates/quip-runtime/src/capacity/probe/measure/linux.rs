@@ -644,7 +644,7 @@ where
         match stepped {
             Stepped::Done(Ok(loaded)) => {
                 self.state.processes.worker = loaded.worker_pid;
-                stepper.watch(self.state.processes);
+                stepper.watch_loaded(self.state.processes, session.loaded_worker());
                 let after = stepper.sample().await;
                 // Worker discovery can be the first reading to see pressure
                 // or a competing job. Check it before pricing this load.

@@ -323,6 +323,15 @@ impl ManagedOmlxPlan {
         self.rows_for(&saved.settings)
     }
 
+    /// Never wait for an activation that may itself be awaiting an engine
+    /// transition. Hold only while checking and publishing the measurement.
+    pub(crate) fn lock_plan_settings(&self) -> SettingsResult<crate::settings::SettingsActivation> {
+        self.live_settings
+            .as_ref()
+            .ok_or(SettingsError::Missing)?
+            .lock_activation()
+    }
+
     /// Read the file directly for a probe tied to an exact save. An
     /// unreadable file cannot establish the absence of a fixed plan.
     pub(crate) fn matches_saved_plan(
@@ -2884,7 +2893,13 @@ mod tests {
         edited.capacity.plan = Some(CapacityPlanSettings::rows(4, 131_072));
         let pinned = store.update(&initial.stamp, edited.clone()).unwrap();
         let expected = Some(Rows::new(4, 131_072).unwrap());
+        let publishing = plan.lock_plan_settings().unwrap();
         assert!(plan.matches_saved_plan(&pinned.stamp, expected));
+        assert!(store.lock_activation().is_err());
+        drop(publishing);
+        let writer = store.lock_activation().unwrap();
+        assert!(plan.lock_plan_settings().is_err());
+        drop(writer);
         assert!(!plan.matches_saved_plan(&pinned.stamp, None));
         assert!(!plan.matches_saved_plan(&initial.stamp, None));
         let mut different = pinned.stamp.clone();

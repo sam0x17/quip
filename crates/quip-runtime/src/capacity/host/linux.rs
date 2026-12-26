@@ -49,6 +49,14 @@ pub struct KernelGpu {
 }
 
 impl LinuxRoot {
+    /// Use the same process tree that the router checked at placement.
+    pub(crate) fn with_proc(proc: PathBuf) -> Self {
+        Self {
+            proc,
+            ..Self::system()
+        }
+    }
+
     /// `/proc` and `/sys/fs/cgroup`.
     pub fn system() -> Self {
         Self {
@@ -127,6 +135,25 @@ impl LinuxRoot {
     /// The state, process group and start time in `/proc/<pid>/stat`.
     pub fn process_stat(&self, pid: u32) -> io::Result<ProcessStat> {
         ProcessStat::parse(&self.read(&format!("{pid}/stat"))?).ok_or_else(|| unparsable("stat"))
+    }
+
+    /// Only attribute counters to the worker if its identity is still
+    /// current after reading the separate files under `/proc/<pid>`.
+    pub(crate) fn read_live_process<T>(
+        &self,
+        pid: u32,
+        start: u64,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let current = || {
+            self.process_stat(pid)
+                .is_ok_and(|stat| stat.start_time == start && !stat.is_zombie())
+        };
+        if !current() {
+            return None;
+        }
+        let result = read();
+        current().then_some(result)
     }
 
     /// The resident memory in `/proc/<pid>/status`.
@@ -438,14 +465,16 @@ pub struct ProcessMemory {
 impl ProcessMemory {
     pub fn parse(text: &str) -> Self {
         let field = |name: &str| {
-            let value = text.lines().find_map(|line| {
+            let mut values = text.lines().filter_map(|line| {
                 line.strip_prefix(name)
                     .and_then(|rest| rest.strip_prefix(':'))
-            })?;
-            let mut fields = value.split_whitespace();
+            });
+            let mut fields = values.next()?.split_whitespace();
             let kib: u64 = fields.next()?.parse().ok()?;
-            (fields.next() == Some("kB") && fields.next().is_none())
-                .then(|| kib.saturating_mul(1024))
+            if values.next().is_some() || fields.next() != Some("kB") || fields.next().is_some() {
+                return None;
+            }
+            kib.checked_mul(1024)
         };
         Self {
             rss_file_bytes: field("RssFile"),

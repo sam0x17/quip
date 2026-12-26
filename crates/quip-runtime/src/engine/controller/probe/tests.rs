@@ -1417,13 +1417,14 @@ fn save_mac_probe(harness: &mut Harness, rows: Option<(u8, u64)>) -> CapacityCom
 async fn a_saved_mac_probe_publishes_only_its_own_measurement() {
     use crate::capacity::elastic::rows_check;
     for rows in [None, Some((4, 131_072))] {
-        for replaced in [false, true] {
+        for (replaced, saving) in [(false, false), (true, false), (false, true)] {
             let mut harness = Harness::new(Some(ScriptedResult {
                 context_tokens: 729_088,
                 instances: 1,
             }));
             harness.initialize().await;
             harness.measure(1, 524_288);
+            let previous = harness.receipt().unwrap();
             let command = save_mac_probe(&mut harness, rows);
             let mut client = harness.start().await;
             harness.script.hold_launch();
@@ -1446,9 +1447,34 @@ async fn a_saved_mac_probe_publishes_only_its_own_measurement() {
             if rows.is_some() {
                 rows_check::save_fixture(state, &current);
             }
+            // A cooperating writer can take the settings lock while
+            // the new engine starts. Never wait for it or publish over it.
+            let store = SettingsStore::open(&harness.paths.config).unwrap();
+            let writer = saving.then(|| store.lock_activation().unwrap());
             harness.script.let_launch();
             let run = finished(&mut client).await;
+            drop(writer);
             assert_eq!(run.run_id, started.run_id);
+            if saving {
+                assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+                assert!(run.after.is_none());
+                assert!(
+                    run.detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("Settings are being saved")
+                );
+                assert_eq!(harness.receipt(), Some(previous));
+                assert!(
+                    read_capacity_history(state)
+                        .unwrap()
+                        .unwrap_or_default()
+                        .events
+                        .is_empty()
+                );
+                harness.stop().await;
+                continue;
+            }
             assert_eq!(harness.receipt().as_ref(), Some(&current));
             let applied = read_applied(state).unwrap().unwrap();
             let window = rows.map_or(current.context_tokens, |(_, window)| window);

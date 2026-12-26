@@ -42,6 +42,179 @@ async fn reconnect(listener: &UnixListener, chat: &Session) -> BufReader<UnixStr
 }
 
 #[tokio::test]
+async fn a_failed_chat_poll_cannot_reject_input_waiting_in_the_client() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for remote in [false, true] {
+            let (_directory, mut paths, listener) = fixture();
+            paths.remote = remote;
+            let (chat, branch) = session();
+            let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+            let run = running(&chat, RunId::new());
+            worker.run = Some(run.clone());
+            let (inputs, mut actions) = mpsc::channel(1);
+            let server = tokio::spawn(async move {
+                let mut stream = if remote {
+                    reconnect(&listener, &chat).await
+                } else {
+                    BufReader::new(listener.accept().await.unwrap().0)
+                };
+                serve(&mut stream, vec![get_session(&chat)]).await;
+                let read = read_request(&mut stream).await;
+                assert!(matches!(read.action, ClientAction::GetBranch { .. }));
+                // Enter arrives while the daemon is answering the poll.
+                let input = Action::QueueInput {
+                    session_id: chat.id,
+                    branch_id: branch.id,
+                    target: QueueTarget::Run(run.lease()),
+                    kind: QueuedInputKind::Steering,
+                    text: "check progress".into(),
+                    literal: false,
+                    attachments: vec![],
+                };
+                assert!(inputs.try_send(input).is_ok());
+                reply_result(&mut stream, &read, refused(ErrorCode::Busy)).await;
+
+                let send = read_request(&mut stream).await;
+                let ClientAction::Execute(command) = &send.action else {
+                    panic!("expected the queued message")
+                };
+                assert!(
+                    matches!(&command.command, Command::QueueInput { lease, input, .. }
+                    if *lease == run.lease() && input.text.complete() == Some("check progress"))
+                );
+                reply_result(&mut stream, &send, refused(ErrorCode::Conflict)).await;
+                finished(stream).await;
+            });
+            worker.tick().await.unwrap();
+            assert!(
+                matches!(drain(&mut rx).as_slice(), [Update::Status(message)]
+                if message.contains("refused"))
+            );
+            // Only the queue request's own refusal returns the draft.
+            worker.handle(actions.try_recv().unwrap()).await.unwrap();
+            assert!(
+                matches!(drain(&mut rx).as_slice(), [Update::Error { draft: Some(text), .. }]
+                if text == "check progress")
+            );
+            drop(worker);
+            server.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn history_navigation_failures_do_not_reject_a_pending_send() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for older in [true, false] {
+            let (_directory, mut paths, listener) = fixture();
+            paths.remote = true;
+            let (chat, branch) = session();
+            let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+            let before = NodeId::new();
+            let action = if older { Action::Older(before) } else { Action::Latest };
+            let server = async {
+                let mut stream = reconnect(&listener, &chat).await;
+                let read = read_request(&mut stream).await;
+                if older {
+                    assert!(matches!(read.action, ClientAction::ReadBranch { before: Some(id), .. } if id == before));
+                } else {
+                    assert!(matches!(read.action, ClientAction::GetSession { .. }));
+                }
+                reply_result(&mut stream, &read, refused(ErrorCode::Busy)).await;
+            };
+            let (result, ()) = tokio::join!(worker.handle(action), server);
+            result.unwrap();
+            assert!(
+                matches!(drain(&mut rx).as_slice(), [Update::Status(message)]
+                if message.contains("refused"))
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_read_after_compaction_does_not_reject_the_next_send() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.remote = true;
+        let (chat, branch) = session();
+        let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+        let id = CommandId::new();
+        let request = CompactionRequest {
+            id,
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            summary_node_id: NodeId::new(),
+            instructions: None,
+        };
+        let server = async {
+            let mut stream = reconnect(&listener, &chat).await;
+            let start = read_request(&mut stream).await;
+            assert!(matches!(start.action, ClientAction::Compact(_)));
+            let done = CompactionStatus::Completed(Box::new(chat.clone()));
+            reply_result(&mut stream, &start, Ok(ServerResult::Compaction(done))).await;
+            let read = read_request(&mut stream).await;
+            assert!(matches!(read.action, ClientAction::GetSession { .. }));
+            reply_result(&mut stream, &read, refused(ErrorCode::Busy)).await;
+        };
+        let (result, ()) = tokio::join!(worker.handle(Action::Compact(request)), server);
+        result.unwrap();
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Compaction { id: finished, state: SummaryUpdate::Finished(_) }, Update::Status(message)]
+                if *finished == id && message.contains("refused")
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ssh_chat_polls_still_signal_upgrade_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for upgrade in [false, true] {
+            let (_directory, mut paths, listener) = fixture();
+            paths.remote = true;
+            let (chat, branch) = session();
+            let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+            let server = async {
+                let mut stream = reconnect(&listener, &chat).await;
+                let read = read_request(&mut stream).await;
+                assert!(matches!(read.action, ClientAction::GetSession { .. }));
+                if upgrade {
+                    let error = ProtocolError::new(
+                        ErrorCode::VersionMismatch,
+                        quip_runtime::NEWER_DAEMON_HINT,
+                    );
+                    reply_result(&mut stream, &read, Err(error)).await;
+                }
+            };
+            let (result, ()) = tokio::join!(worker.tick(), server);
+            let error = result.unwrap_err();
+            if !worker.connection_failed(&error).await {
+                worker.error(error, None).await;
+            }
+            let updates = drain(&mut rx);
+            if upgrade {
+                assert!(matches!(
+                    updates.as_slice(),
+                    [Update::Upgrade { draft: None }]
+                ));
+            } else {
+                assert!(matches!(updates.as_slice(), [Update::Connection(Some(_))]));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn ssh_slow_history_and_catch_up_reach_a_running_turn() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, mut paths, listener) = fixture();

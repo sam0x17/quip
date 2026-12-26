@@ -1,5 +1,5 @@
 use super::*;
-use crate::capacity::digest;
+use crate::capacity::{digest, probe::sample::tests::FakeProc};
 
 const WORKER: (u32, u64) = (23, 900);
 
@@ -17,7 +17,20 @@ fn replies(trial: &Trial<'_>, depths: Vec<u64>) -> Vec<Reply> {
 }
 
 fn sample(trial: &mut Trial<'_>, count: u64) {
-    let rows: Vec<_> = (0..trial.target.shape.sequences())
+    assert!(
+        trial
+            .observe(WORKER, &readings(trial, count, true))
+            .unwrap()
+    );
+}
+
+async fn observe(trial: &mut Trial<'_>, count: u64, all_busy: bool, root: LinuxRoot) {
+    let rows = readings(trial, count, all_busy);
+    assert!(trial.observe_local(WORKER, &rows, root).await.unwrap());
+}
+
+fn readings(trial: &Trial<'_>, count: u64, all_busy: bool) -> Vec<u8> {
+    let mut rows: Vec<_> = (0..trial.target.shape.sequences())
         .map(|id| {
             serde_json::json!({
                 "id": id, "n_ctx":trial.target.backend_window, "is_processing":true, "id_task":id+1,
@@ -25,11 +38,10 @@ fn sample(trial: &mut Trial<'_>, count: u64) {
             })
         })
         .collect();
-    assert!(
-        trial
-            .observe(WORKER, &serde_json::to_vec(&rows).unwrap())
-            .unwrap()
-    );
+    if !all_busy {
+        rows[1]["is_processing"] = serde_json::json!(false);
+    }
+    serde_json::to_vec(&rows).unwrap()
 }
 
 pub(in crate::capacity) fn scripted(target: Target<'_>) -> Option<Proof> {
@@ -124,4 +136,112 @@ fn distinguish_void_overlap_from_an_unrelated_or_invalid_measurement() {
             .checked("try-2", &digest(&["other"]), &digest(&["wrong"]))
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn only_readings_between_polls_with_every_slot_busy_count_towards_the_peak() {
+    for poll_idle in [false, true] {
+        let (mut trial, depths) = pair();
+        let answers = replies(&trial, depths);
+        let proc = FakeProc::new();
+        proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+        // The very first and last readings are larger than either
+        // reading during confirmed overlap. Neither can establish a peak.
+        for (count, busy, anon) in [
+            (1, false, 900),
+            (2, true, 25),
+            (90, true, 11),
+            (300, true, 800),
+        ] {
+            proc.worker(WORKER.0, 1_000_000, anon, 0);
+            observe(&mut trial, count, busy, proc.root()).await;
+        }
+        if poll_idle {
+            observe(&mut trial, 320, false, proc.root()).await;
+        }
+        let proof = trial.finish(answers).unwrap().unwrap();
+        assert_eq!(proof.busy_rss_anon_peak_bytes(), Some(25 * 1024));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_overlap_reading_is_distinct_from_zero() {
+    for present in [false, true] {
+        let (mut trial, depths) = pair();
+        let answers = replies(&trial, depths);
+        let proc = FakeProc::new();
+        proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+        if present {
+            proc.worker(WORKER.0, 123, 0, 0);
+        }
+        observe(&mut trial, 1, true, proc.root()).await;
+        proc.worker(WORKER.0, 123, 999, 0);
+        observe(&mut trial, 300, true, proc.root()).await;
+        let proof = trial.finish(answers).unwrap().unwrap();
+        assert_eq!(proof.busy_rss_anon_peak_bytes(), present.then_some(0));
+    }
+}
+
+#[tokio::test]
+async fn losing_the_worker_during_a_memory_read_revokes_a_completed_overlap() {
+    for replacement in [false, true] {
+        let (mut trial, depths) = pair();
+        let answers = replies(&trial, depths);
+        sample(&mut trial, 1);
+        sample(&mut trial, 300);
+        assert!(trial.monitor.joint().is_some());
+        let proc = FakeProc::new();
+        if replacement {
+            proc.process(WORKER.0, 1, WORKER.1 + 1, "replacement");
+        }
+        let rows = readings(&trial, 310, true);
+        assert!(
+            trial
+                .observe_local(WORKER, &rows, proc.root())
+                .await
+                .is_err()
+        );
+        proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+        assert!(
+            trial
+                .observe_local(WORKER, &rows, proc.root())
+                .await
+                .is_err()
+        );
+        assert!(trial.finish(answers).is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_idle_poll_must_still_verify_the_worker_that_completed_the_overlap() {
+    let (mut trial, depths) = pair();
+    let answers = replies(&trial, depths);
+    let proc = FakeProc::new();
+    proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+    observe(&mut trial, 1, true, proc.root()).await;
+    observe(&mut trial, 300, true, proc.root()).await;
+    assert!(trial.monitor.joint().is_some());
+    proc.process(WORKER.0, 1, WORKER.1 + 1, "replacement");
+    let idle = readings(&trial, 310, false);
+    assert!(
+        trial
+            .observe_local(WORKER, &idle, proc.root())
+            .await
+            .is_err()
+    );
+    assert!(trial.finish(answers).is_err());
+}
+
+#[tokio::test]
+async fn an_unmeasured_poll_breaks_the_memory_interval() {
+    let (mut trial, depths) = pair();
+    let answers = replies(&trial, depths);
+    let proc = FakeProc::new();
+    proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+    proc.worker(WORKER.0, 0, 123, 0);
+    observe(&mut trial, 1, true, proc.root()).await;
+    sample(&mut trial, 50);
+    observe(&mut trial, 300, true, proc.root()).await;
+    let proof = trial.finish(answers).unwrap().unwrap();
+    assert_eq!(proof.busy_rss_anon_peak_bytes(), None);
 }

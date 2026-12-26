@@ -956,13 +956,20 @@ pub(super) struct SavedPlan {
     receipt: Option<Box<crate::capacity::CapacityReceipt>>,
 }
 
+/// Both writers stay excluded through the synchronous route or preview
+/// update. Drop these guards before any process waits or restoration.
+pub(super) struct PublicationGuard {
+    _receipt: crate::capacity::ReceiptGuard,
+    _settings: crate::settings::SettingsActivation,
+}
+
 impl SavedPlan {
     pub(super) fn check_generation(
         &self,
         state: &Path,
         plan: &EnginePlan,
         config: &crate::ExecutionConfig,
-    ) -> crate::Result<crate::capacity::ReceiptGuard> {
+    ) -> crate::Result<PublicationGuard> {
         let rows = config
             .managed_inference
             .as_ref()
@@ -978,9 +985,23 @@ impl SavedPlan {
         plan: &EnginePlan,
         applied: Option<&crate::capacity::AppliedCapacity>,
         rows: Option<Rows>,
-    ) -> crate::Result<crate::capacity::ReceiptGuard> {
+    ) -> crate::Result<PublicationGuard> {
         use crate::capacity::{ReceiptGuard, current_receipt, elastic::rows_check::applied_to};
 
+        let EnginePlan::Omlx(mac) = plan else {
+            return Err(RuntimeError::State(PLAN_CHANGED.into()));
+        };
+        let settings = mac.lock_plan_settings().map_err(|error| match error {
+            crate::settings::SettingsError::Io(ref io)
+                if io.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                RuntimeError::State(
+                    "Settings are being saved. Reopen /settings and retry the capacity check."
+                        .into(),
+                )
+            }
+            _ => RuntimeError::State(PLAN_CHANGED.into()),
+        })?;
         let guard = ReceiptGuard::acquire(state).map_err(super::state_error)?;
         if !self.matches(plan) {
             return Err(RuntimeError::State(PLAN_CHANGED.into()));
@@ -1004,7 +1025,10 @@ impl SavedPlan {
                 "Quip could not confirm the measured Mac capacity. Check installed models and reopen /settings.".into()
             ));
         }
-        Ok(guard)
+        Ok(PublicationGuard {
+            _receipt: guard,
+            _settings: settings,
+        })
     }
 
     fn matches(&self, plan: &EnginePlan) -> bool {

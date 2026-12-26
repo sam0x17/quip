@@ -668,7 +668,7 @@ pub(super) fn votes(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Worker {
     pub pid: u32,
-    start: u64,
+    pub(super) start: u64,
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -854,6 +854,10 @@ impl PlacementCheck {
 
     pub async fn worker(&self, router: u32) -> Option<Worker> {
         self.discover(router, None).await
+    }
+
+    pub(super) fn process_files(&self) -> crate::capacity::host::LinuxRoot {
+        crate::capacity::host::LinuxRoot::with_proc(self.proc_root.clone())
     }
 
     pub(super) async fn discover(

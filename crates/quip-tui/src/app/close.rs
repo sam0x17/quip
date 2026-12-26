@@ -161,7 +161,7 @@ impl App {
                 Some(GoalPause::TurnSent(lease)) => Target::Requested(lease),
                 Some(_) => Target::Goal,
                 None => {
-                    // A full worker channel or a missing identity. A second
+                    // No safe target for a pause. A second
                     // press must not silently detach after a failed pause.
                     self.input.close_deadline = None;
                     Target::Idle
@@ -196,6 +196,7 @@ impl App {
     pub(super) fn exit_warning(&self) -> Option<String> {
         let mut warning = match (self.input.closing, self.unconfirmed_input()) {
             (true, true) => "Stop and message delivery unconfirmed. Work may still be running. Check the chat and queue before resending.",
+            (true, false) if self.needs_close_slot() => "Stop unconfirmed. The client queue was full. Work may still be running. Reopen the chat to check.",
             (true, false) => "Stop unconfirmed. Work may still be running. Reopen the chat to check.",
             (false, true) => "Message delivery unconfirmed. Check the chat and queue before resending.",
             (false, false) => return None,
@@ -291,8 +292,27 @@ impl App {
         }
     }
 
+    /// Wait for a channel slot only for a stop that has not yet been
+    /// sent. Never retry a request awaiting its receipt.
+    pub(super) fn needs_close_slot(&self) -> bool {
+        self.input.closing
+            && !self.pending
+            && !self.switching
+            && match self.input.close_target {
+                Target::Turn(_) | Target::Timer(_) => true,
+                Target::Idle | Target::Confirmed => self.input.close_agents.is_some(),
+                _ => false,
+            }
+    }
+
     pub(super) fn finish_close(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if !self.input.closing {
+            return false;
+        }
+        if self.needs_close_slot() && actions.capacity() == 0 {
+            // Preserve the original lease, timer or assignments and the
+            // same deadline until the worker takes another action.
+            self.status = "Client queue busy. Waiting to send the stop request…".into();
             return false;
         }
         match self.input.close_target {

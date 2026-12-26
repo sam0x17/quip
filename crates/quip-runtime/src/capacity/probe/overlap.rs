@@ -8,6 +8,7 @@ use super::{
 };
 use crate::capacity::{
     elastic::{CopySpec, KvCache, Layout},
+    host::LinuxRoot,
     plan::{LinuxLayout, MINIMUM_CONTEXT},
     records::{check_run_id, valid_receipt_digest},
 };
@@ -105,9 +106,20 @@ pub struct Proof {
     allocation_digest: String,
     primary_digest: String,
     evidence: Evidence,
+    busy_rss_anon_peak_bytes: Option<u64>,
 }
 
 impl Proof {
+    /// The highest worker `RssAnon` between consecutive
+    /// [local polls](crate::engine::llama::LlamaOracle::poll_overlap)
+    /// with every task busy.
+    /// Missing readings stay unknown. This diagnostic includes all anonymous
+    /// allocations and cannot establish the cost of a host prompt cache.
+    /// It is separate from the validation saved for a plan.
+    pub fn busy_rss_anon_peak_bytes(&self) -> Option<u64> {
+        self.busy_rss_anon_peak_bytes
+    }
+
     pub(in crate::capacity) fn checked(
         self,
         run: &str,
@@ -124,6 +136,8 @@ impl Proof {
 pub struct Trial<'a> {
     target: Target<'a>,
     monitor: slots::Monitor,
+    pending_rss_anon: Option<u64>,
+    busy_rss_anon_peak_bytes: Option<u64>,
     id: Arc<()>,
 }
 
@@ -192,6 +206,8 @@ impl<'a> Trial<'a> {
             Self {
                 target,
                 monitor,
+                pending_rss_anon: None,
+                busy_rss_anon_peak_bytes: None,
                 id: Arc::new(()),
             },
             depths,
@@ -251,10 +267,44 @@ impl<'a> Trial<'a> {
 
     /// Returns whether slot zero is decoding, the signal to start its neighbours.
     pub fn observe(&mut self, worker: (u32, u64), slots_json: &[u8]) -> Result<bool, OracleError> {
+        self.pending_rss_anon = None;
         self.monitor
             .observe(worker, slots_json)
             .map_err(|error| OracleError::Backend(error.into()))?;
         Ok(self.monitor.first_decoding())
+    }
+
+    /// Called after the probe has verified the router around a slots read.
+    pub(crate) async fn observe_local(
+        &mut self,
+        worker: (u32, u64),
+        slots_json: &[u8],
+        root: LinuxRoot,
+    ) -> Result<bool, OracleError> {
+        let previous = self.pending_rss_anon.take();
+        let first = self.observe(worker, slots_json)?;
+        // A worker can finish a task between reading /slots and reading
+        // its memory. Count a sample only after another poll confirms the
+        // same tasks are still active. Never count an unconfirmed tail.
+        let busy = self.monitor.all_busy();
+        // A missing counter is diagnostic only. Losing the worker, even
+        // on the first idle poll, invalidates the entire trial.
+        self.pending_rss_anon = tokio::task::spawn_blocking(move || {
+            root.read_live_process(worker.0, worker.1, || {
+                if !busy {
+                    return None;
+                }
+                root.process_memory(worker.0).ok()?.rss_anon_bytes
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| OracleError::Backend(self.monitor.worker_changed().into()))?;
+        if busy {
+            self.busy_rss_anon_peak_bytes = self.busy_rss_anon_peak_bytes.max(previous);
+        }
+        Ok(first)
     }
 
     /// Insufficient overlap alone is retryable. Bad recall, a changed
@@ -288,6 +338,7 @@ impl<'a> Trial<'a> {
             allocation_digest: self.target.allocation_digest.into(),
             primary_digest: self.target.primary_digest.into(),
             evidence,
+            busy_rss_anon_peak_bytes: self.busy_rss_anon_peak_bytes,
         }))
     }
 }

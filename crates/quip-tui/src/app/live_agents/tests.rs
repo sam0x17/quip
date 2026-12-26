@@ -124,6 +124,29 @@ async fn stalled_send_cannot_hold_double_clear_open_with_an_active_child() {
 }
 
 #[test]
+fn a_full_channel_keeps_the_displayed_assignment_until_the_stop_can_be_sent() {
+    let mut app = attached();
+    let first = child("Ada");
+    children(&mut app, vec![first.clone()]);
+    let (tx, mut rx) = mpsc::channel(1);
+    assert!(tx.try_send(Action::Latest).is_ok());
+    let clear = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.key(clear, &tx));
+    assert!(!app.key(clear, &tx));
+    assert!(app.needs_close_slot());
+    let deadline = app.input.close_deadline;
+    children(&mut app, vec![child("Ada")]);
+    assert!(matches!(rx.try_recv(), Ok(Action::Latest)));
+    assert!(!app.finish_close(&tx));
+    assert_eq!(app.input.close_deadline, deadline);
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::CancelAgents { assignments, .. })
+        if assignments == [(first.agent_id, 123)])
+    );
+    assert!(!app.needs_close_slot());
+}
+
+#[test]
 fn child_stop_waits_on_the_original_deadline_and_never_targets_a_replacement() {
     let mut app = attached();
     super::super::tests::prime_patch_subscription(&mut app);

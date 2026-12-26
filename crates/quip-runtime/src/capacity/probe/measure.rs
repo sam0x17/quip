@@ -99,6 +99,11 @@ impl From<LlamaLoad> for Loaded {
 
 /// A started probe engine as a measurement drives it.
 pub trait ProbeSession: Send {
+    /// The PID and start time checked at placement, if available.
+    fn loaded_worker(&self) -> Option<(u32, u64)> {
+        None
+    }
+
     /// Observe counters during the next request when the engine supports them.
     fn observe_prompt(&mut self, _observer: Option<super::PromptObserver>) {}
 
@@ -193,6 +198,10 @@ where
     O: Oracle + Send + Sync,
     O::Load: Into<Loaded>,
 {
+    fn loaded_worker(&self) -> Option<(u32, u64)> {
+        self.oracle.loaded_worker()
+    }
+
     fn observe_prompt(&mut self, observer: Option<super::PromptObserver>) {
         self.observer = observer;
     }
@@ -276,6 +285,12 @@ pub trait ProbeEngines: Send {
 /// A [`Sampler`] a measurement can point at its probe engine.
 pub trait ProbeSampler: Sampler {
     fn watch(&mut self, processes: Watched);
+
+    /// Continue watching the engine after load. The identity, when
+    /// available, was recorded before the worker answered the warmup.
+    fn watch_loaded(&mut self, processes: Watched, _worker: Option<(u32, u64)>) {
+        self.watch(processes);
+    }
 }
 
 impl ProbeSampler for MacSampler {
@@ -288,6 +303,12 @@ impl ProbeSampler for LinuxSampler {
     fn watch(&mut self, processes: Watched) {
         self.own_group(processes.engine);
         self.watch_worker(processes.worker);
+    }
+
+    fn watch_loaded(&mut self, processes: Watched, worker: Option<(u32, u64)>) {
+        // Keep the router identity from startup. Re-reading either start
+        // time here could adopt a process that reused the PID during load.
+        self.watch_verified_worker(worker.filter(|&(pid, _)| Some(pid) == processes.worker));
     }
 }
 
@@ -634,6 +655,13 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .watch(processes);
+    }
+
+    fn watch_loaded(&self, processes: Watched, worker: Option<(u32, u64)>) {
+        self.sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch_loaded(processes, worker);
     }
 
     /// Read the host on a blocking thread.
