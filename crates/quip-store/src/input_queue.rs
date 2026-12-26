@@ -288,8 +288,8 @@ fn remove_input(c: &Connection, branch: BranchId, id: NodeId) -> Result<()> {
 pub(super) fn enqueue(
     c: &Connection,
     steps: schema::Steps<'_>,
-    session_id: SessionId,
-    branch_id: BranchId,
+    (session_id, branch_id): (SessionId, BranchId),
+    saved_input: bool,
     lease: RunLease,
     input: &QueuedInput,
     now: TimestampMs,
@@ -300,10 +300,16 @@ pub(super) fn enqueue(
             "the active turn changed before the input was queued".into(),
         ));
     }
-    // A run that answers mail while a shared child keeps the directory busy
-    // takes no input, and no turn may follow it until the directory is free:
-    // input is refused there as a prompt is, and stays the user's draft.
-    if agents::answer_record(c, run.id)?.is_some_and(|record| record.busy) {
+    // Answer runs never consume steering. The executing lease above
+    // identifies the exact reply even as mail changes the branch revision.
+    if let Some(answer) = agents::answer_record(c, run.id)?.filter(|record| record.busy) {
+        if saved_input
+            && input.kind == QueuedInputKind::Steering
+            && answer.resumed.is_none()
+            && answer.epoch == Some(run.epoch)
+        {
+            return workspace::during_answer(c, steps, &run, input, now);
+        }
         return Err(StoreError::Conflict(
             "a shared child is still working in this directory".into(),
         ));

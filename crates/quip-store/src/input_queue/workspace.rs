@@ -1,6 +1,6 @@
-//! A parent blocked by a shared writer has no run lease to queue against.
-//! Only the explicit workspace command gives an idle queue permission to
-//! start a turn. Taking the last such message withdraws that permission.
+//! A parent blocked by a shared writer may be idle or answering mail.
+//! In either case the message waits for a separate ordinary turn.
+//! Taking the last such message withdraws permission to start it.
 
 use super::*;
 
@@ -102,7 +102,39 @@ pub(crate) fn enqueue(
     if input.kind != QueuedInputKind::Steering {
         return Err(StoreError::Invalid("Expected an idle chat prompt.".into()));
     }
-    legacy_import::require_executable(c, &chat, &branch)?;
+    save(c, steps, &chat, &branch, input, now)
+}
+
+/// The caller checked the current lease, answer and input kind. Require
+/// the same chat and queue conditions as an idle send. Dispatch still
+/// requires no live run and a free directory, in either completion order.
+pub(super) fn during_answer(
+    c: &Connection,
+    steps: schema::Steps<'_>,
+    run: &Run,
+    input: &QueuedInput,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let chat = commands::writable_session(c, run.session_id)?;
+    if chat.active_branch != run.branch_id || !ordinary_chat(c, &chat)? {
+        return Err(StoreError::Conflict(
+            "The chat changed before the message could be queued. Check the chat and send it again.".into(),
+        ));
+    }
+    let branch = commands::own_branch(c, run.session_id, run.branch_id)?;
+    save(c, steps, &chat, &branch, input, now)
+}
+
+fn save(
+    c: &Connection,
+    steps: schema::Steps<'_>,
+    chat: &Session,
+    branch: &Branch,
+    input: &QueuedInput,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let (session_id, branch_id) = (chat.id, branch.id);
+    legacy_import::require_executable(c, chat, branch)?;
     require_own_queue(c, session_id, branch_id)?;
     insert(
         c,
@@ -116,9 +148,12 @@ pub(crate) fn enqueue(
 }
 
 fn eligible(c: &Connection, chat: &Session) -> Result<bool> {
+    Ok(ordinary_chat(c, chat)? && commands::live_run(c, chat.id)?.is_none())
+}
+
+fn ordinary_chat(c: &Connection, chat: &Session) -> Result<bool> {
     Ok(chat.parent_id.is_none()
         && !chat.archived
-        && commands::live_run(c, chat.id)?.is_none()
         && !goals::has_active_goal(c, chat.id)?
         && !commands::session_has_unknown(c, chat.id)?
         && !user_shell::running_in_session(c, chat.id)?)
@@ -147,6 +182,21 @@ pub(crate) fn disarm(c: &Connection, session: SessionId) -> Result<()> {
              WHERE CASE WHEN json_valid(record) THEN json_extract(record, '$.workspace_session') END = ?1",
             [session.to_string()],
         )?;
+    }
+    Ok(())
+}
+
+/// Only the stopped answer's branch loses its automatic start. The
+/// text, attachments and order stay available after reconnecting.
+pub(crate) fn stop(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
+    if enabled(c)?
+        && c.execute(
+            "UPDATE queued_inputs SET record = json_remove(record, '$.workspace_session')
+         WHERE branch_id = ?1 AND json_extract(record, '$.workspace_session') = ?2",
+            params![run.branch_id.to_string(), run.session_id.to_string()],
+        )? > 0
+    {
+        changed(c, run.session_id, run.branch_id, now)?;
     }
     Ok(())
 }

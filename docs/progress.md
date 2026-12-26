@@ -4,6 +4,13 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When a child holds the shared directory and its parent is answering
+mail, Enter in the saved parent chat queues a separate message.
+The reply cannot consume that message. The next ordinary turn waits
+for the reply to finish and the child to release the directory. Escape
+during the reply leaves the message editable without starting work.
+An explicit follow-up for that reply stays in the editor.
+
 Agent previews and registration use the ordinary model limits and the
 saved prompt. Registration checks the settings again after approval.
 A root’s launch prompt applies only to that root. Tests change the

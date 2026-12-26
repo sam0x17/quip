@@ -2919,41 +2919,48 @@ fn a_resumed_child_answers_while_its_directory_is_busy() {
     }
 }
 
-/// Input typed while an idle root answers mail in a busy directory is
-/// refused, as a prompt there is, so it stays the user's draft instead of a
-/// queue that no turn would take.
+fn busy_input(run: &Run, kind: QueuedInputKind) -> CommandRequest {
+    CommandRequest::new(Command::QueueInput {
+        session_id: run.session_id,
+        branch_id: run.branch_id,
+        lease: run.lease(),
+        input: QueuedInput {
+            id: NodeId::new(),
+            kind,
+            text: "Also check the tests.".into(),
+            expanded: None,
+            attachments: Vec::new(),
+        },
+    })
+}
+
+/// A journal-only send cannot schedule work. Even a saved chat needs
+/// ordinary Enter and the current answer's lease to defer a prompt.
 #[test]
-fn input_typed_in_a_busy_roots_answer_run_is_refused() {
+fn a_busy_reply_refuses_journal_only_input_follow_ups_and_stale_leases() {
     let mut fixture = Fixture::new();
     let (root, branch) = (fixture.root, fixture.branch);
-    let (child, _, actor) = running(&mut fixture);
-    fixture
-        .operation(
-            actor,
-            &send(child.id, root, MailKind::Question, None, "Which file?"),
-        )
-        .unwrap();
-    let answering = busy_answer_run(&mut fixture, root, 10);
-    let refused = fixture.store.execute(
-        &CommandRequest::new(Command::QueueInput {
-            session_id: root,
-            branch_id: branch,
-            lease: answering.run.lease(),
-            input: QueuedInput {
-                id: NodeId::new(),
-                kind: QueuedInputKind::FollowUp,
-                text: "Also check the tests.".into(),
-                expanded: None,
-                attachments: Vec::new(),
-            },
-        }),
-        11,
-    );
-    assert!(
-        matches!(&refused, Err(StoreError::Conflict(message))
-            if message == "a shared child is still working in this directory"),
-        "{refused:?}"
-    );
+    child_awaiting_answer(&mut fixture);
+    let mut run = busy_answer_run(&mut fixture, root, 6).run;
+    let enter = busy_input(&run, QueuedInputKind::Steering);
+    let follow = busy_input(&run, QueuedInputKind::FollowUp);
+    for refused in [
+        fixture.store.execute(&enter, 7),
+        fixture.store.execute(&follow, 7),
+        fixture.store.queue_saved_input(&follow, 7),
+    ] {
+        assert!(
+            matches!(&refused, Err(StoreError::Conflict(message))
+                if message == "a shared child is still working in this directory"),
+            "{refused:?}"
+        );
+    }
+    run.epoch += 1;
+    let stale = busy_input(&run, QueuedInputKind::Steering);
+    assert!(matches!(
+        fixture.store.queue_saved_input(&stale, 8),
+        Err(StoreError::Conflict(_))
+    ));
     assert!(
         fixture
             .store
@@ -2961,6 +2968,67 @@ fn input_typed_in_a_busy_roots_answer_run_is_refused() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn escape_in_a_busy_root_answer_keeps_saved_input_editable_without_starting_it() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (_, question) = child_awaiting_answer(&mut fixture);
+    let run = busy_answer_run(&mut fixture, root, 6).run;
+    let enter = busy_input(&run, QueuedInputKind::Steering);
+    let receipt = fixture.store.queue_saved_input(&enter, 7).unwrap();
+    let CommandResult::QueuedInput(id) = receipt.result else {
+        panic!("expected a saved message");
+    };
+    assert_eq!(fixture.store.queue_saved_input(&enter, 8).unwrap(), receipt);
+    let queued = fixture.store.queued_inputs(root, branch).unwrap();
+    assert!(matches!(queued.as_slice(), [row] if row.id == Some(id) && row.waiting_for_workspace));
+    assert!(
+        fixture
+            .store
+            .claim_workspace_inputs(root, 8)
+            .unwrap()
+            .is_none()
+    );
+
+    consume(
+        &mut fixture,
+        root,
+        branch,
+        run.lease(),
+        question.item.sequence,
+    );
+    escape(&mut fixture, run.lease());
+    assert_eq!(
+        end_stopped(&mut fixture, run.id, 10).state,
+        RunState::Completed
+    );
+    // A lost receipt can arrive after Esc. Replay must not rearm delivery.
+    assert_eq!(
+        fixture.store.queue_saved_input(&enter, 11).unwrap(),
+        receipt
+    );
+    assert!(
+        fixture
+            .store
+            .claim_workspace_inputs(root, 12)
+            .unwrap()
+            .is_none()
+    );
+    let queued = fixture.store.queued_inputs(root, branch).unwrap();
+    assert!(matches!(queued.as_slice(), [row] if row.id == Some(id) && !row.waiting_for_workspace));
+    let take = CommandRequest::new(Command::TakeQueuedInput {
+        session_id: root,
+        branch_id: branch,
+        id,
+        max_bytes: 100,
+    });
+    let CommandResult::TakenInputs(items) = fixture.store.execute(&take, 13).unwrap().result else {
+        panic!("expected the saved text for editing");
+    };
+    assert!(matches!(items.as_slice(), [item]
+        if item.id == id && item.text.complete() == Some("Also check the tests.")));
 }
 
 /// A child's completion that an idle root reads in a busy answer run owes

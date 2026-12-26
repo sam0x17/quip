@@ -2657,12 +2657,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     },
                     _ => (None, None),
                 };
+                let saved_input = control.is_some()
+                    && bound.is_none()
+                    && resources.paths().launch.uses_chat_defaults();
                 let submitted = ephemeral_chats
                     .enqueue(destination, || {
                         journal.0.try_send(Box::new(move |store| {
                             let _activity = activity;
                             let result = crate::perf_trace::daemon::Job::run(job, || {
-                                dispatch(store, &blobs, view, request.action).map_err(store_error)
+                                dispatch(store, &blobs, view, saved_input, request.action)
+                                    .map_err(store_error)
                             });
                             if result.is_ok()
                                 && let Some(signal) = wake
@@ -3081,6 +3085,7 @@ fn dispatch(
     store: &mut Store,
     blobs: &BlobStore,
     view: quip_store::MailView,
+    saved_input: bool,
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
@@ -3135,6 +3140,11 @@ fn dispatch(
                 return Err(quip_store::StoreError::Invalid(
                     "environment refreshes and directory overrides use the session environment request, which checks the snapshot and directory first".into(),
                 ));
+            }
+            if saved_input && matches!(command.command, Command::QueueInput { .. }) {
+                return Ok(ServerResult::Command(Box::new(
+                    store.queue_saved_input(&command, now_ms())?,
+                )));
             }
             if matches!(command.command, Command::ArchiveSession { .. }) {
                 return Ok(ServerResult::Command(Box::new(

@@ -581,6 +581,9 @@ fn end_busy(c: &Connection, run: &Run, stopped: bool, now: TimestampMs) -> Resul
         )?;
         return Ok(());
     }
+    // Escape stops the turn this answer replaced. Leave the user's
+    // messages editable without scheduling a new turn on release.
+    input_queue::workspace::stop(c, run, now)?;
     turns::clear_owed_turn(c, run.session_id)?;
     if let Some(mut agent) = agent {
         agent.state = AgentState::Paused;

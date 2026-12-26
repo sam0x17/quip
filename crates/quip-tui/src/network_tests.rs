@@ -166,6 +166,70 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
 }
 
 #[tokio::test]
+async fn a_mismatched_active_queue_receipt_rechecks_the_original_send() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        let mut original = None;
+        for attempt in 0..2 {
+            let serve = async {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let query = read_request(&mut stream).await;
+                let ClientAction::Execute(command) = &query.action else {
+                    panic!("expected a queue command")
+                };
+                let Command::QueueInput { input, .. } = &command.command else {
+                    panic!("expected a queued input")
+                };
+                assert_eq!(original.get_or_insert_with(|| command.clone()), command);
+                let mut wrong = command.as_ref().clone();
+                let id = if attempt == 0 {
+                    wrong.id = CommandId::new();
+                    input.id
+                } else {
+                    NodeId::new()
+                };
+                reply(
+                    &mut stream,
+                    &query,
+                    command_receipt(&wrong, CommandResult::QueuedInput(id)),
+                )
+                .await;
+            };
+            let send = async {
+                if attempt == 0 {
+                    client
+                        .handle(queue("still waiting")(chat.clone(), branch.clone()))
+                        .await
+                        .unwrap();
+                } else {
+                    client.finish_pending().await.unwrap();
+                }
+            };
+            tokio::join!(serve, send);
+            assert!(
+                matches!(received.try_recv(), Ok(Update::Status(text)) if text.contains("receipt"))
+            );
+            assert!(received.try_recv().is_err());
+            assert!(matches!(
+                client.pending.as_ref().unwrap().after,
+                After::QueueInput {
+                    uncertain: true,
+                    ..
+                }
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before_refresh() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();

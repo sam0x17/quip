@@ -1327,6 +1327,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Press Enter in the parent chat while it answers an agent’s question.
+  If another agent is writing in the same directory, the message stays
+  queued until both finish. Pressing Esc during the reply keeps the
+  message in the regular queue without starting a separate turn.
+
 - Child context choices now reflect the saved prompt and context settings
   even when the engine has been running since before the last change.
   If Auto is too small, Quip shows which larger windows can still work.

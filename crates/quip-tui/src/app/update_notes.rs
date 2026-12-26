@@ -58,6 +58,11 @@ const EDITIONS: &[&[&str]] = &[
         "Linux probes keep your limits if another GPU job appears just after loading.",
         "Shared workers on one GPU now reserve more system memory before loading.",
     ],
+    &[
+        "If a child is writing, Enter queues your message while the parent answers mail.",
+        "Quip sends it when the reply ends and the directory is free.",
+        "Esc during that reply leaves your message in the regular queue.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -6,6 +6,7 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
 
 #[derive(Default)]
 pub(super) struct RequestContext<'a> {
+    pub saved_input: bool,
     pub process_exited: Option<&'a ExitCheck>,
     pub queue_blobs: Option<&'a BlobStore>,
 }
@@ -578,8 +579,8 @@ fn apply_with_waiting(
         } => input_queue::enqueue(
             c,
             request_steps(steps)?,
-            *session_id,
-            *branch_id,
+            (*session_id, *branch_id),
+            context.saved_input,
             *lease,
             input,
             now,

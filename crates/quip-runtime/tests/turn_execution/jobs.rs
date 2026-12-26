@@ -332,8 +332,19 @@ pub(super) async fn queue_message(
     kind: QueuedInputKind,
     message: &str,
 ) {
+    let action = queue_action(run, goal, NodeId::new(), kind, message);
+    command(ask(client, action).await);
+}
+
+fn queue_action(
+    run: &Run,
+    goal: Option<GoalId>,
+    id: NodeId,
+    kind: QueuedInputKind,
+    message: &str,
+) -> ClientAction {
     let input = QueuedInput {
-        id: NodeId::new(),
+        id,
         kind,
         text: message.into(),
         expanded: None,
@@ -353,8 +364,7 @@ pub(super) async fn queue_message(
             input,
         },
     };
-    let action = ClientAction::Execute(Box::new(CommandRequest::new(target)));
-    command(ask(client, action).await);
+    ClientAction::Execute(Box::new(CommandRequest::new(target)))
 }
 
 /// The shell cannot finish until both the current turn and another user
@@ -1923,25 +1933,15 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
             .map(|origin| origin.kind),
         Some(AgentTurnKind::Answer)
     );
-    // No turn may follow the answer run while the writer works, so input
-    // the user types meanwhile is refused, as a prompt would be, and stays
-    // the user's draft.
-    let refused = bounded(
-        client.request(ClientAction::Execute(Box::new(CommandRequest::new(
-            Command::QueueInput {
-                session_id: root.id,
-                branch_id: root.active_branch,
-                lease: answering.lease(),
-                input: QueuedInput {
-                    id: NodeId::new(),
-                    kind: QueuedInputKind::FollowUp,
-                    text: "Also check the tests.".into(),
-                    expanded: None,
-                    attachments: Vec::new(),
-                },
-            },
-        )))),
-    )
+    // A follow-up targets this answer run. Only ordinary Enter can
+    // schedule a separate user turn once the directory is free.
+    let refused = bounded(client.request(queue_action(
+        &answering,
+        None,
+        NodeId::new(),
+        QueuedInputKind::FollowUp,
+        "Also check the tests.",
+    )))
     .await
     .unwrap_err();
     assert!(
@@ -2005,6 +2005,110 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
         Some(AgentTurnKind::Work)
     );
     close(&mut client, root.id, call, "Noted.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, other.id, writer.id]).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn parent_steering_during_mail_answer_waits_for_shared_writer() {
+    queue_during_busy_answer(false).await;
+}
+
+#[tokio::test]
+async fn parent_steering_during_mail_answer_waits_for_answer_after_writer_finishes() {
+    queue_during_busy_answer(true).await;
+}
+
+/// Keep both model requests open through the receipt. Completing just one
+/// must never expose the user's message to the read-only answer.
+async fn queue_during_busy_answer(writer_first: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let other = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    let writer = spawn_shared_child(&mut client, root.id, "Edit the fixture.").await;
+    let (mut writing, _) = requests.child().await;
+    let asked = user_mail(
+        &mut client,
+        (other.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = requests.root().await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    assert!(text(&body).contains(BUSY));
+    let answering = active_run(&mut client, root.id).await;
+    let id = NodeId::new();
+    let enter = queue_action(&answering, None, id, QueuedInputKind::Steering, NEWS);
+    let receipt = command(ask(&mut client, enter.clone()).await);
+    assert_eq!(receipt.result, CommandResult::QueuedInput(id));
+
+    drop(client);
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    assert_eq!(command(ask(&mut client, enter.clone()).await), receipt);
+    let read = ClientAction::GetQueuedInputs {
+        session_id: root.id,
+        branch_id: root.active_branch,
+    };
+    let check_waiting = async |client: &mut Client| {
+        let ServerResult::QueuedInputs(shown) = ask(client, read.clone()).await else {
+            panic!("expected a saved message");
+        };
+        assert!(matches!(shown.as_slice(), [row] if row.id == Some(id)
+            && row.waiting_for_workspace && row.kind == QueuedInputKind::Steering
+            && row.preview == NEWS));
+    };
+    check_waiting(&mut client).await;
+
+    if writer_first {
+        say(&mut writing, RESULT).await;
+        child_at(&mut client, writer.id, AgentState::Complete).await;
+    }
+    let answer = json!({"kind": "answer", "reply_to": asked.item.mail.id, "body": ANSWER});
+    reply(&mut call, &send_call("answer", answer)).await;
+    let (call, body) = requests.root().await;
+    assert_eq!(active_run(&mut client, root.id).await.id, answering.id);
+    assert!(!text(&body).contains(NEWS));
+    assert_eq!(
+        newest_mail(&mut client, other.id).await.item.mail.body,
+        ANSWER
+    );
+    if writer_first {
+        check_waiting(&mut client).await;
+        requests.none(Duration::from_millis(200)).await;
+    }
+    close(&mut client, root.id, call, "Answered.").await;
+    if !writer_first {
+        assert!(client_idle(&mut client, root.id).await);
+        check_waiting(&mut client).await;
+        requests.none(Duration::from_millis(200)).await;
+        say(&mut writing, RESULT).await;
+        child_at(&mut client, writer.id, AgentState::Complete).await;
+    }
+    let (call, body) = requests.root().await;
+    let run = active_run(&mut client, root.id).await;
+    assert_ne!(run.id, answering.id);
+    assert_eq!(run_origin(&mut client, run.id).await, None);
+    assert_eq!(text(&body).matches(NEWS).count(), 1);
+    assert!(
+        matches!(ask(&mut client, read).await, ServerResult::QueuedInputs(rows) if rows.is_empty())
+    );
+    close(&mut client, root.id, call, "Noted.").await;
+    assert_eq!(command(ask(&mut client, enter).await), receipt);
+    requests.none(Duration::from_millis(200)).await;
+    assert_eq!(
+        history(&mut client, root.active_branch)
+            .await
+            .into_iter()
+            .filter(|node| node.id == id)
+            .count(),
+        1
+    );
     assert_no_unknown_effects(&mut client, &[root.id, other.id, writer.id]).await;
     daemon.stop().await;
 }

@@ -126,6 +126,7 @@ pub struct CommandExecution {
 #[derive(Clone, Copy)]
 enum CommandIntent<'a> {
     Ordinary(&'a CommandRequest),
+    SavedInput(&'a CommandRequest),
     HeldTurn(&'a CommandRequest, GoalTarget),
     FirstTurn(&'a FirstTurnRequest),
 }
@@ -133,7 +134,9 @@ enum CommandIntent<'a> {
 impl<'a> CommandIntent<'a> {
     fn request(self) -> &'a CommandRequest {
         match self {
-            Self::Ordinary(request) | Self::HeldTurn(request, _) => request,
+            Self::Ordinary(request) | Self::SavedInput(request) | Self::HeldTurn(request, _) => {
+                request
+            }
             Self::FirstTurn(first) => &first.turn,
         }
     }
@@ -273,6 +276,22 @@ impl Store {
         now: TimestampMs,
     ) -> Result<CommandExecution> {
         self.execute_guarded(CommandIntent::Ordinary(request), now)
+    }
+
+    /// Queue an input sent to a saved chat through an executor using its
+    /// normal settings. A parent answering mail for a busy directory may
+    /// defer Enter to a separate turn. Journal-only callers cannot do so.
+    pub fn queue_saved_input(
+        &mut self,
+        request: &CommandRequest,
+        now: TimestampMs,
+    ) -> Result<CommandOutcome> {
+        if !matches!(request.command, Command::QueueInput { .. }) {
+            return Err(StoreError::Invalid("expected an active turn input".into()));
+        }
+        Ok(self
+            .execute_guarded(CommandIntent::SavedInput(request), now)?
+            .outcome)
     }
 
     /// A steering refusal is only valid while the same goal is still
@@ -1062,7 +1081,7 @@ fn execute_command(
     sql_integer(now)?;
     let before = last_sequence(connection)?;
     let settings = match intent {
-        CommandIntent::Ordinary(_) => None,
+        CommandIntent::Ordinary(_) | CommandIntent::SavedInput(_) => None,
         CommandIntent::HeldTurn(_, target) => {
             input_queue::check_held_turn(connection, target, &request.command)?;
             None
@@ -1082,6 +1101,7 @@ fn execute_command(
         &request.command,
         now,
         commands::RequestContext {
+            saved_input: matches!(intent, CommandIntent::SavedInput(_)),
             process_exited,
             queue_blobs,
         },

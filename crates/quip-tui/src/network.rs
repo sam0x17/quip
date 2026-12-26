@@ -3720,7 +3720,9 @@ impl Worker {
             return Ok(false);
         }
         if let ClientAction::Execute(request) = &pending.action
-            && let Command::QueueWorkspaceInput { input, .. } = &request.command
+            && let Command::QueueInput { input, .. }
+            | Command::QueueWorkspaceInput { input, .. }
+            | Command::QueueGoalInput { input, .. } = &request.command
             && !matches!(&reply, ServerResult::Command(receipt)
                 if receipt.command_id == request.id
                     && receipt.result == CommandResult::QueuedInput(input.id))
