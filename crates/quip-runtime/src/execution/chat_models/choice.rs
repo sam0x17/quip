@@ -140,9 +140,8 @@ impl ChatInference {
         })
     }
 
-    pub(in crate::execution) fn endpoint_grants(&self) -> quip_store::ContextGrantTable {
-        self.context
-            .child_grants(None, self.context.effective(None), false)
+    pub(in crate::execution) fn child_context(&self) -> &super::ContextChoices {
+        self.saved_context.as_deref().unwrap_or(&self.context)
     }
 
     pub(super) fn select_child(

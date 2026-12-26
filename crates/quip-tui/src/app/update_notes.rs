@@ -52,6 +52,12 @@ const EDITIONS: &[&[&str]] = &[
         "Quip skips rebuilding an unchanged chat header while you type.",
         "/changelog keeps recent changes and your installed version together.",
     ],
+    &[
+        "Child agents use the saved prompt and selected model to check context sizes.",
+        "When work is queued, Quip stops promising that a new agent can start right away.",
+        "Linux probes keep your limits if another GPU job appears just after loading.",
+        "Shared workers on one GPU now reserve more system memory before loading.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -1081,9 +1081,7 @@ impl LinuxWatch {
         self.recent.push(sample);
     }
 
-    /// A load's last sample after resolving the worker PID contributes
-    /// observations without changing the already completed step's outcome.
-    pub(super) fn record_usage(&mut self, sample: &LinuxSample) {
+    fn record_usage(&mut self, sample: &LinuxSample) {
         // Include the post-load counters even if that sample lost its GPU
         // readings. One observation alone establishes no swap interval.
         if let Some(vmstat) = sample.vmstat {

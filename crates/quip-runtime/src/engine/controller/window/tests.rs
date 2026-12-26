@@ -360,7 +360,9 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
     assert_eq!(fixture.routes.local_activity(), (0, 1));
     assert_eq!(fixture.routes.capacity().capacity.limit, SINGLE_CONTEXT);
     let mut policy = quip_store::AgentPolicy::new(fixture.model.clone());
-    fixture.routes.child_grants(&mut policy, None);
+    fixture
+        .routes
+        .child_grants(&mut policy, None, &fixture.routes.capacity().choices);
     assert!(matches!(
         policy.context_grants,
         Some(quip_store::ContextGrantTable::Ready {

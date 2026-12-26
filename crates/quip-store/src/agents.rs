@@ -326,8 +326,13 @@ impl ContextGrantTable {
                 minimum,
                 model_limit,
                 ..
-            } if *minimum > 0 && minimum <= default && default <= full && full <= model_limit => {
+            } if *minimum > 0 && minimum <= full && default <= full && full <= model_limit => {
                 match requested {
+                    Default if default < minimum => {
+                        return Err(StoreError::Invalid(format!(
+                            "Auto is too small for the saved prompt. Choose a child window of at least {minimum} tokens."
+                        )));
+                    }
                     Default => (Some(*default), None),
                     // Save a larger ordinary grant when following Auto would
                     // shrink it. Never turn Full into a dedicated 1M request.

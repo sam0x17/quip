@@ -1582,12 +1582,45 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
 }
 
 #[tokio::test]
+async fn child_room_matches_the_snapshot_when_an_earlier_waiter_is_cancelled() {
+    let ledger = llama(4, 524_288);
+    let parent = ledger.acquire(request(262_144)).await.unwrap();
+    let child = request(131_072);
+    let check = |expected: Option<(u16, u16)>| {
+        let mut rows = SlotSnapshot {
+            child: Some(child),
+            ..Default::default()
+        };
+        ledger.snapshot(&mut rows);
+        assert_eq!(parent.child_room(child.tokens), expected);
+        assert_eq!(rows.parallel_now, expected.map(|(now, _)| now));
+    };
+    check(Some((2, 4)));
+    // An exclusive request bars new arrivals. A larger request might
+    // allow backfill, but the estimate cannot assume it will.
+    for waiter in [
+        Request {
+            exclusive: true,
+            ..request(1)
+        },
+        request(393_216),
+    ] {
+        let mut waiting = Box::pin(ledger.acquire(waiter));
+        assert!(poll(&mut waiting).is_pending());
+        check(None);
+        assert!(poll(&mut waiting).is_pending());
+        drop(waiting);
+        check(Some((2, 4)));
+    }
+}
+
+#[tokio::test]
 async fn child_room_releases_only_its_ticket_and_preserves_a_siblings_charge_through_drain() {
     let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
-    let request = request(262_144);
-    let parent = ledger.acquire(request).await.unwrap();
+    let original = request(262_144);
+    let parent = ledger.acquire(original).await.unwrap();
     // Another request for the same chat, with the same original window.
-    let other = ledger.acquire(request).await.unwrap();
+    let other = ledger.acquire(original).await.unwrap();
     assert_eq!(parent.child_room(131_072), Some((0, 2)));
     let mut other = other.settle(131_072).await.unwrap();
     assert_eq!(parent.child_room(131_072), Some((1, 3)));
@@ -1600,7 +1633,14 @@ async fn child_room_releases_only_its_ticket_and_preserves_a_siblings_charge_thr
     let drain = other.abandon();
     assert_eq!(parent.child_room(131_072), Some((1, 3)));
     ledger.expire_orphans();
-    assert_eq!(parent.child_room(131_072), Some((1, 3)));
+    assert_eq!(parent.child_room(131_072), None);
+    let mut slots = SlotSnapshot {
+        child: Some(request(131_072)),
+        ..Default::default()
+    };
+    assert_eq!(ledger.snapshot(&mut slots).orphaned, 1);
+    assert_eq!(slots.parallel_now, None);
+    assert_eq!(slots.pool.unwrap().reserved_tokens, Some(393_216));
     ledger.confirm_idle(drain);
     assert_eq!(parent.child_room(131_072), Some((2, 4)));
     ledger.close();
@@ -1649,7 +1689,7 @@ async fn shared_admission_keeps_the_margin_and_the_exact_window_on_retry() {
     assert!(poll(&mut later).is_pending());
     drop((sibling, other));
     let mut alone = granted(&mut retry);
-    assert_eq!(alone.child_room(131_072), Some((0, 4)));
+    assert_eq!(alone.child_room(131_072), None);
     assert!(poll(&mut later).is_pending());
     assert!(alone.prepare_fixed(original.tokens, 1).is_err());
     drop(alone);

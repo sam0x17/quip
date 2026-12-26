@@ -811,6 +811,80 @@ pub(crate) struct ContextChoices {
     fixed: FixedContextCosts,
     /// Whether the backend's tokenizer counted `fixed`'s system prompt.
     counted: bool,
+    /// Saved turn costs before choosing one of the managed models.
+    by_model: Option<Arc<PromptCounts>>,
+}
+
+struct PromptCounts {
+    estimate: FixedContextCosts,
+    tokens: std::collections::BTreeMap<String, u64>,
+}
+
+impl PromptCounts {
+    fn costs(&self, model: &str) -> (FixedContextCosts, bool) {
+        match self.tokens.get(model) {
+            Some(&tokens) => (self.estimate.with_counted_prompt(tokens), true),
+            None => (self.estimate, false),
+        }
+    }
+}
+
+/// A saved prompt may change while the parent is waiting for approval.
+/// Share the same cost calculation between turn preparation and preflight.
+pub(super) struct SavedContexts {
+    capacity: ContextCapacity,
+    policy: CompactionPolicy,
+    base: String,
+    tools: Arc<NativeTools>,
+    tokens: SystemTokenCache,
+    model: Option<String>,
+    cached: std::sync::Mutex<Option<((u64, u64), ContextChoices)>>,
+}
+
+impl SavedContexts {
+    pub(super) fn new(config: &ExecutionConfig, tools: Arc<NativeTools>) -> Self {
+        Self {
+            capacity: config.capacity.clone(),
+            policy: config.policy,
+            base: config.base_system_prompt.clone(),
+            tools,
+            tokens: config.system_tokens.clone(),
+            model: config.chat_models.first().map(|model| model.id.clone()),
+            cached: Default::default(),
+        }
+    }
+
+    pub(super) fn for_spawn(&self, hot: &crate::settings::HotSettings) -> ContextChoices {
+        self.choices(
+            hot.generation,
+            &hot.custom_system_prompt,
+            self.policy.with_overrides(hot.context.into()),
+        )
+    }
+
+    fn choices(&self, generation: u64, custom: &str, policy: CompactionPolicy) -> ContextChoices {
+        let key = (generation, self.tokens.revision());
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((built, choices)) = &*cached
+            && *built == key
+        {
+            return choices.clone();
+        }
+        let counts = self.model.as_deref().map(|model| (&self.tokens, model));
+        let choices = ContextChoices::with_prompt(
+            &self.capacity,
+            policy,
+            &self.base,
+            &self.tools,
+            custom,
+            counts,
+        );
+        *cached = Some((key, choices.clone()));
+        choices
+    }
 }
 
 impl ContextChoices {
@@ -819,22 +893,49 @@ impl ContextChoices {
     /// endpoint Quip does not manage, `policy` is already at the ceiling of
     /// `config`'s capacity; a managed engine's is the backend's maximum,
     /// which [`Self::refit`] lowers to each generation's ceiling.
-    pub(super) fn new(
+    #[cfg(test)]
+    fn new(
         config: &ExecutionConfig,
         tools: &NativeTools,
         custom_system_prompt: &str,
         policy: CompactionPolicy,
     ) -> Self {
-        Self::for_capacity(
-            config,
+        Self::with_prompt(
             &config.capacity,
+            policy,
+            &config.base_system_prompt,
             tools,
             custom_system_prompt,
-            policy,
+            config.default_counts(),
         )
     }
 
-    /// [`Self::new`] for a model whose launch resolved `capacity`.
+    fn with_prompt(
+        capacity: &ContextCapacity,
+        policy: CompactionPolicy,
+        base: &str,
+        tools: &NativeTools,
+        custom: &str,
+        counts: Option<(&SystemTokenCache, &str)>,
+    ) -> Self {
+        let (estimate, _) = fixed_context_costs(base, tools, custom, None);
+        let Some((cache, primary)) = counts else {
+            return Self::with_cost(capacity, policy, estimate, false);
+        };
+        let tokens = cache.configured_counts(ConfiguredPrompt::new(base, custom));
+        if tokens.is_empty() {
+            return Self::with_cost(capacity, policy, estimate, false);
+        }
+        // A count from the primary model cannot replace the estimate
+        // for an uncounted alias, even if both share one worker.
+        let by_model = PromptCounts { estimate, tokens };
+        let (fixed, counted) = by_model.costs(primary);
+        let mut turn = Self::with_cost(capacity, policy, fixed, counted);
+        turn.by_model = Some(Arc::new(by_model));
+        turn
+    }
+
+    /// Per-model choices under the capacity resolved at launch.
     fn for_capacity(
         config: &ExecutionConfig,
         capacity: &crate::capacity::ContextCapacity,
@@ -863,6 +964,7 @@ impl ContextChoices {
             policy,
             fixed,
             counted,
+            by_model: None,
         }
     }
 
@@ -918,7 +1020,7 @@ impl ContextChoices {
     /// Recheck the current prompt, tool costs and health before advertising
     /// a full window, whether it is served directly or by a temporary engine.
     fn for_managed_model(&self, routes: &EngineRoutes, model: &str) -> Self {
-        let mut choices = routes.choices_of(model).refit(self);
+        let mut choices = routes.choices_of(model).refit_for_model(self, model);
         if self.policy.context_window < FULL_CONTEXT_TOKENS {
             return choices;
         }
@@ -955,6 +1057,10 @@ impl ContextChoices {
         row.context = self.model_context();
     }
 
+    pub(super) fn endpoint_grants(&self) -> quip_store::ContextGrantTable {
+        self.child_grants(None, self.effective(None), false)
+    }
+
     pub(crate) fn child_grants(
         &self,
         cap: Option<u64>,
@@ -962,20 +1068,20 @@ impl ContextChoices {
         fallback: bool,
     ) -> quip_store::ContextGrantTable {
         let full = self.dispatch_limit(cap).min(model_limit);
+        // The picker keeps Auto selectable even when a larger prompt
+        // outgrows it. Every grant must actually fit the child's prompt.
         let mut offered = self
             .choices
             .iter()
             .copied()
-            .filter(|tokens| *tokens < full)
+            .filter(|tokens| *tokens < full && self.holds_fixed(*tokens))
             .collect::<Vec<_>>();
         // A health cap can be between two offered choices. Recheck
         // the fixed prompt and tool costs before offering that ceiling.
-        if self
-            .policy
-            .with_ceiling(Some(full))
-            .is_ok_and(|policy| policy.holds_fixed_costs(self.fixed))
-        {
+        if self.holds_fixed(full) {
             offered.push(full);
+        } else {
+            offered.clear();
         }
         quip_store::ContextGrantTable::Ready {
             fallback,
@@ -1002,18 +1108,33 @@ impl ContextChoices {
     /// lowered to the generation's ceiling; the reason, hint and fallback
     /// flag stay the generation's.
     fn refit(&self, fitted: &Self) -> Self {
-        let policy = fitted
-            .policy
-            .with_ceiling(Some(self.limit))
-            .unwrap_or(fitted.policy);
+        self.refit_cost(fitted.policy, fitted.fixed, fitted.counted)
+    }
+
+    pub(crate) fn refit_for_model(&self, turn: &Self, model: &str) -> Self {
+        let Some(counts) = &turn.by_model else {
+            return self.refit(turn);
+        };
+        let (fixed, counted) = counts.costs(model);
+        self.refit_cost(turn.policy, fixed, counted)
+    }
+
+    fn refit_cost(
+        &self,
+        policy: CompactionPolicy,
+        fixed: FixedContextCosts,
+        counted: bool,
+    ) -> Self {
+        let policy = policy.with_ceiling(Some(self.limit)).unwrap_or(policy);
         Self {
             limit: policy.context_window,
             normal: policy.context_window,
             automatic: self.automatic.min(policy.context_window),
-            choices: self.ticks(policy, fitted.fixed).into(),
+            choices: self.ticks(policy, fixed).into(),
             policy,
-            fixed: fitted.fixed,
-            counted: fitted.counted,
+            fixed,
+            counted,
+            by_model: None,
             ..self.clone()
         }
     }
@@ -1302,6 +1423,9 @@ pub(super) struct ChatInference {
     /// engine's come from its current generation, refitted to the same
     /// settings and prompt by [`Self::context`].
     context: ContextChoices,
+    /// Only present when a launch prompt changes this root's fixed costs.
+    /// Children start from the saved prompt and the same turn policy.
+    saved_context: Option<Arc<ContextChoices>>,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
@@ -2449,6 +2573,9 @@ impl Supervisor {
             default_reasoning: self.config.request_options.reasoning,
             thinking: Arc::new(turn.thinking.clone()),
             context: self.context_choices(turn),
+            saved_context: turn
+                .has_launch_prompt()
+                .then(|| Arc::new(self.saved_context_choices(turn))),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
@@ -2554,7 +2681,7 @@ impl Supervisor {
     pub(super) fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
         // The shared generation cache only covers saved settings. A launch
         // prompt must neither use its cost nor change another client's view.
-        if turn.launch.system_prompt.is_some() || !turn.launch.append_system_prompt.is_empty() {
+        if turn.has_launch_prompt() {
             let base = turn
                 .launch
                 .system_prompt
@@ -2569,28 +2696,24 @@ impl Supervisor {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-            let (fixed, counted) =
-                fixed_context_costs(base, &self.tools, &custom, self.config.default_counts());
-            return ContextChoices::with_cost(&self.config.capacity, turn.policy, fixed, counted);
+            return ContextChoices::with_prompt(
+                &self.config.capacity,
+                turn.policy,
+                base,
+                &self.tools,
+                &custom,
+                self.config.default_counts(),
+            );
         }
-        let key = (turn.generation, self.config.system_tokens.revision());
-        let mut cached = self
-            .context_choices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*cached {
-            Some((built, choices)) if *built == key => choices.clone(),
-            _ => {
-                let choices = ContextChoices::new(
-                    &self.config,
-                    &self.tools,
-                    &turn.custom_system_prompt,
-                    turn.policy,
-                );
-                *cached = Some((key, choices.clone()));
-                choices
-            }
-        }
+        self.saved_context_choices(turn)
+    }
+
+    fn saved_context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        self.coordination.saved_contexts.choices(
+            turn.generation,
+            &turn.custom_system_prompt,
+            turn.policy,
+        )
     }
 
     pub(super) async fn chat_models(
@@ -2814,6 +2937,38 @@ mod tests {
     }
 
     #[test]
+    fn child_choices_drop_auto_when_only_a_larger_ordinary_window_fits() {
+        let policy = automatic(FULL_CONTEXT_TOKENS, 32_768);
+        let mut generation = ContextChoices::with_cost(
+            &ContextCapacity::configured(FULL_CONTEXT_TOKENS),
+            policy,
+            prompt(8_000),
+            true,
+        );
+        generation.automatic = 65_536;
+        let mut turn = generation.clone();
+        turn.fixed = prompt(45_000);
+        let fitted = generation.refit(&turn);
+        assert!(fitted.choices.contains(&65_536));
+        let quip_store::ContextGrantTable::Ready {
+            offered,
+            minimum,
+            default,
+            full,
+            ..
+        } = fitted.child_grants(Some(150_000), FULL_CONTEXT_TOKENS, false)
+        else {
+            panic!()
+        };
+        assert_eq!((minimum, default, full), (131_072, 65_536, 150_000));
+        assert_eq!(offered, [131_072, 150_000]);
+        assert!(matches!(
+            fitted.child_grants(Some(65_536), FULL_CONTEXT_TOKENS, false),
+            quip_store::ContextGrantTable::Ready { minimum: 0, .. }
+        ));
+    }
+
+    #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
             context_choices(automatic(1_048_576, 32_768), prompt(8_000)),
@@ -3021,6 +3176,7 @@ mod tests {
             default_reasoning: Some(ReasoningLevel::High),
             thinking: Arc::default(),
             context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+            saved_context: None,
             provider: config.provider.clone(),
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
@@ -4378,6 +4534,7 @@ mod tests {
             let (initial, capacity) = generation(None);
             let routes = Arc::new(EngineRoutes::launched(initial, capacity));
             let mut chat = inference(vec![]);
+            chat.context.policy = config().policy;
             chat.managed = Some(routes.clone());
             chat.journal = journal;
             let status = chat
@@ -4418,13 +4575,135 @@ mod tests {
         }
 
         #[test]
+        fn spawn_rechecks_a_prompt_saved_during_approval_without_changing_the_parent() {
+            use crate::settings::{LiveSettings, Settings, SettingsBaseline, SettingsStore};
+            let root = tempfile::tempdir().unwrap();
+            let store = SettingsStore::open(root.path().join("config")).unwrap();
+            let initial = store.initialize(Settings::default()).unwrap();
+            let live = LiveSettings::new(SettingsBaseline::new(
+                store.clone(),
+                Some(initial.clone()),
+                initial.settings.clone(),
+            ));
+            let cache = SavedContexts::new(&config(), Arc::new(NativeTools::new()));
+            let before = live.current();
+            let parent = cache.choices(
+                before.generation,
+                &before.custom_system_prompt,
+                config().policy,
+            );
+            let (backend, capacity) = generation(Some(262_144));
+            let routes = EngineRoutes::launched(backend, capacity);
+            let minimum = |turn: &ContextChoices| {
+                let mut policy = quip_store::AgentPolicy::new("alias".into());
+                routes.child_grants(&mut policy, None, turn);
+                let Some(quip_store::ContextGrantTable::Ready { minimum, .. }) =
+                    policy.context_grants
+                else {
+                    panic!()
+                };
+                minimum
+            };
+            let original = minimum(&parent);
+            let mut settings = initial.settings;
+            settings.system_prompt = "Project rule. ".repeat(6_000);
+            settings.context.reserve_tokens = Some(8_192);
+            store.update(&initial.stamp, settings).unwrap();
+            let child = cache.for_spawn(&live.current());
+            assert_eq!(child.policy.overrides.reserve, Some(8_192));
+            assert!(minimum(&child) > original);
+            assert_eq!(minimum(&parent), original);
+        }
+
+        #[test]
+        fn child_windows_use_each_models_latest_matching_prompt_count() {
+            let primary = "qwen4-abliterated";
+            let other = "qwen4-standard";
+            let mut config = config();
+            config.configure_chat_models("oMLX", [primary, other]);
+            config.capacity = ContextCapacity::configured(262_144);
+            config.other_capacity = vec![(other.into(), ContextCapacity::configured(262_144))];
+            let backend = ManagedInference::serving(vec![
+                (primary, config.provider.clone(), Arc::new(OpenGate)),
+                (
+                    other,
+                    config.provider.clone().for_model(other),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            let routes =
+                EngineRoutes::launched(backend, Arc::new(GenerationCapacity::new(&config)));
+            let cache = SavedContexts::new(&config, Arc::new(NativeTools::new()));
+            let choices = || cache.choices(1, "", automatic(FULL_CONTEXT_TOKENS, 32_768));
+            let prompt = SystemState::new(&config.base_system_prompt, vec![], vec![]);
+            let configured = ConfiguredPrompt::new(&config.base_system_prompt, "");
+            let keep = |model, settings, tokens| {
+                let key = compaction::SystemKey::with_settings(model, &prompt, settings);
+                config.system_tokens.insert(key.clone(), configured, tokens);
+                key
+            };
+            let floors = |turn: &ContextChoices| {
+                let mut policy = quip_store::AgentPolicy::new(primary.into());
+                routes.child_grants(&mut policy, Some(other), turn);
+                [primary, other].map(|model| {
+                    let quip_store::ContextGrantTable::Ready { minimum, .. } =
+                        &policy.context_by_model[model]
+                    else {
+                        panic!()
+                    };
+                    let display = turn.for_managed_model(&routes, model);
+                    assert_eq!(display.choices[0], *minimum);
+                    *minimum
+                })
+            };
+            let estimated = floors(&choices());
+            keep(primary, "primary", 45_000);
+            assert_eq!(floors(&choices()), [131_072, estimated[1]]);
+            let larger = keep(other, "larger", 45_000);
+            keep(other, "smaller", 8_000);
+            let before = choices();
+            assert_eq!(floors(&before), [131_072, 16_384]);
+            assert_eq!(config.system_tokens.get(&larger), Some(45_000));
+            assert_eq!(floors(&choices()), [131_072, 131_072]);
+            assert_eq!(floors(&before), [131_072, 16_384]);
+        }
+
+        #[test]
+        fn child_windows_and_registration_follow_prompt_changes_without_a_relaunch() {
+            let (backend, capacity) = generation(Some(262_144));
+            let routes = Arc::new(EngineRoutes::launched(backend, capacity));
+            let mut chat = inference(vec![]);
+            chat.managed = Some(routes.clone());
+            chat.context.policy = automatic(FULL_CONTEXT_TOKENS, 32_768);
+            for (tokens, floor) in [(8_000, 16_384), (45_000, 131_072), (8_000, 16_384)] {
+                chat.context.fixed = prompt(tokens);
+                let row = &chat.child_models()[0]["child_context"];
+                assert_eq!(row["minimum_window_tokens"], floor);
+                assert_eq!(row["full_window_tokens"], 262_144);
+                let mut policy = quip_store::AgentPolicy::new("alias".into());
+                routes.child_grants(&mut policy, None, chat.child_context());
+                let quip_store::ContextGrantTable::Ready {
+                    minimum, offered, ..
+                } = policy.context_grants.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(minimum, floor);
+                assert_eq!(offered.first(), Some(&floor));
+                assert_eq!(offered.last(), Some(&262_144));
+            }
+        }
+
+        #[test]
         fn child_grants_follow_the_published_generation_and_defer_while_stopped() {
             use quip_store::{AgentPolicy, ContextGrantTable};
             let (inference, capacity) = generation(Some(262_144));
             let routes = EngineRoutes::launched(inference, capacity);
+            let config = config();
+            let turn = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
             let grants = || {
                 let mut policy = AgentPolicy::new("alias".into());
-                routes.child_grants(&mut policy, None);
+                routes.child_grants(&mut policy, None, &turn);
                 assert!(policy.context_by_model.contains_key("qwen4-abliterated"));
                 policy.context_grants.unwrap()
             };
@@ -4620,6 +4899,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                saved_context: None,
                 turn_models: None,
             };
 
@@ -4933,6 +5213,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                saved_context: None,
                 turn_models: None,
             };
 
@@ -5020,6 +5301,51 @@ mod tests {
             assert_eq!(resident, [false, true]);
             drop((lease, route));
             worker.abort();
+        }
+
+        #[tokio::test]
+        async fn independent_child_hints_use_the_limit_of_the_selected_model() {
+            let primary = "qwen4-abliterated";
+            let selected = "qwen4-standard";
+            for limit in [131_072, 524_288] {
+                let (journal, session) = journal_with_chat().await;
+                let mut config = config();
+                config.configure_chat_models("oMLX", [primary, selected]);
+                config.capacity = ContextCapacity::configured(262_144);
+                config.other_capacity = vec![(selected.into(), ContextCapacity::configured(limit))];
+                let backend = ManagedInference::serving(vec![
+                    (primary, config.provider.clone(), Arc::new(OpenGate)),
+                    (
+                        selected,
+                        config.provider.clone().for_model("local-qwen4-standard"),
+                        Arc::new(OpenGate),
+                    ),
+                ]);
+                let routes = Arc::new(EngineRoutes::launched(
+                    backend,
+                    Arc::new(GenerationCapacity::new(&config)),
+                ));
+                let chats = ChatInference {
+                    journal,
+                    managed: Some(routes.clone()),
+                    default_model: Some(selected.into()),
+                    context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                    ..inference(config.chat_models.to_vec())
+                };
+                let Routing::Ready(route) = chats.route(session, None, false).await.unwrap() else {
+                    panic!("the selected model must route");
+                };
+                let _permit = route.permit.try_acquire().unwrap();
+                let model = route.model.as_deref().unwrap();
+                assert_eq!(model, selected);
+                assert_eq!(route.provider.model(), "local-qwen4-standard");
+                let child = chats.default_child_window(model).unwrap();
+                assert_eq!(child, limit);
+                assert_eq!(route.context_tokens, Some(child));
+                // The parent occupies the selected model's only worker.
+                assert_eq!(routes.independent_child_room(model, child), Some((0, 1)));
+                assert_eq!(routes.independent_child_room(model, child + 1), None);
+            }
         }
 
         #[tokio::test]
@@ -5436,6 +5762,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                saved_context: None,
                 turn_models: None,
             };
             let mut preferences = chats.preferences(standard).await.unwrap();
@@ -5536,7 +5863,11 @@ mod tests {
                 Routing::Blocked(_)
             ));
             let mut policy = quip_store::AgentPolicy::new("alias".into());
-            routes.child_grants(&mut policy, Some("qwen4-standard"));
+            routes.child_grants(
+                &mut policy,
+                Some("qwen4-standard"),
+                &routes.capacity().choices,
+            );
             use quip_store::ContextGrantTable::Ready;
             assert!(matches!(
                 policy.context_grants,

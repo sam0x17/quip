@@ -1538,7 +1538,7 @@ async fn wait_for_router(
 impl LlamaConfig {
     /// Price the exact primary section without creating links or starting a
     /// router. Return its digest, the required free MiB in CUDA order and
-    /// the split's additional host bytes above the ordinary memory floor.
+    /// the shared worker's host bytes above the ordinary memory floor.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn shared_fit(
         &self,
@@ -1581,10 +1581,7 @@ impl LlamaConfig {
         }) {
             return Err(LlamaError::Invalid("shared worker exceeds a GPU budget"));
         }
-        let host = staged
-            .split
-            .map_or_else(|| budget.checkpoint_bytes(), |split| split.host_bytes);
-        Ok((key, budget.free_mib, host))
+        Ok((key, budget.free_mib, budget.host_bytes))
     }
 
     /// Stage the production router's generation under the engine lease of

@@ -131,6 +131,32 @@ fn a_child_grant_cannot_trigger_a_reload_but_a_later_user_pin_can() {
 }
 
 #[test]
+fn an_oversized_prompt_requires_an_explicit_usable_window() {
+    for context in [Automatic, Tokens(65_536), Tokens(140_000), Full] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = Some(ContextGrantTable::Ready {
+            fallback: false,
+            minimum: 131_072,
+            default: 65_536,
+            full: 170_496,
+            offered: vec![131_072, 170_496],
+            model_limit: FULL_CONTEXT_TOKENS,
+        });
+        let input = request(fixture.root, Some(context));
+        if context == Automatic || context == Tokens(65_536) {
+            let error = fixture.operation(AgentActor::User, &input).unwrap_err();
+            assert!(error.to_string().contains("131072"), "{error}");
+            continue;
+        }
+        let child = start(&mut fixture, &input);
+        let expected = if context == Full { 170_496 } else { 131_072 };
+        assert_eq!(child.context.unwrap().window_tokens, Some(expected));
+        let saved = fixture.store.chat_model_preferences(child.id).unwrap();
+        assert_eq!(saved.context_tokens, Some(expected));
+    }
+}
+
+#[test]
 fn receipt_replays_original_grant_after_a_plan_change_and_rejects_changed_intent() {
     let mut fixture = Fixture::new();
     fixture.policy.context_grants = Some(windows());

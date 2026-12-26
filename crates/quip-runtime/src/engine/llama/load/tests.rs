@@ -2578,6 +2578,67 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
 }
 
 #[tokio::test]
+async fn single_gpu_shared_load_reserves_graph_inputs_and_checkpoints_once() {
+    use crate::capacity::{elastic::KvCache, plan::LinuxLayout};
+    use crate::engine::llama::tests::{device, fixture, unreadable_gpu};
+
+    let root = private_temp();
+    let mut model = fixture(root.path());
+    std::fs::write(&model.executable, []).unwrap();
+    model.context_tokens = 65_536;
+    let devices = device(unreadable_gpu());
+    let worker = LinuxLayout::shared(2, KvCache::F16, 135_168).unwrap();
+    // Both slots use the physical pool, including the safety margin.
+    let inputs = 21_105_984 + 271 * 2 * 135_168;
+    let checkpoints = (2 * 8 * 631 * MIB).div_ceil(10);
+    let extra = inputs + checkpoints;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(model.shared_fit_on(worker, &devices).unwrap().2, extra);
+    let staged = model
+        .prepare_inventory(Some(&devices), &[], worker)
+        .await
+        .unwrap();
+    assert!(staged.split.is_none());
+    let mut harness = Harness::gpu_sized(
+        FULL_RSS_KIB,
+        None,
+        timing(),
+        private_temp(),
+        model.context_tokens,
+        Some(ESTIMATE),
+    )
+    .await;
+    let loader = &mut harness.gate.loader;
+    assert_eq!(loader.minimum_ram_kib(true), MINIMUM_AVAILABLE_RAM_KIB);
+    loader.pool = staged.pool;
+    let floor = MINIMUM_AVAILABLE_RAM_KIB + extra.div_ceil(1024);
+    assert_eq!(loader.minimum_ram_kib(true), floor);
+    assert_eq!(loader.minimum_ram_kib(false), MINIMUM_AVAILABLE_RAM_KIB);
+
+    // At the ordinary floor a cold fallback is still possible. Reaching
+    // the shared floor admits the larger worker and resets the count.
+    let mut dispatch = Dispatch {
+        cold_short: Some(0),
+        ..Default::default()
+    };
+    for (available, count) in [(MINIMUM_AVAILABLE_RAM_KIB, 1), (floor - 1, 2), (floor, 0)] {
+        harness
+            .fake
+            .with(|state| state.gpu.available_ram_kib = available);
+        let result = loader
+            .admit(loader.need(), Target::Load, None, &mut dispatch)
+            .await;
+        assert_eq!(dispatch.cold_short, Some(count));
+        if available < floor {
+            assert!(matches!(result, Ok(Admit::Wait(_))));
+            dispatch.waited = true;
+        } else {
+            assert!(matches!(result, Ok(Admit::Go(_))));
+        }
+    }
+}
+
+#[tokio::test]
 async fn cold_shared_refit_retries_only_when_the_ordinary_split_fits_consecutively() {
     use crate::capacity::{elastic::KvCache, plan::LinuxLayout};
     use crate::engine::llama::tests::{fixture, two_gpus, unreadable_gpu};

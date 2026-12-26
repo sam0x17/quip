@@ -147,6 +147,15 @@ impl SystemTokenCache {
         let index = counts.entries.iter().position(|entry| entry.key == *key)?;
         let entry = counts.entries.remove(index);
         let tokens = entry.tokens;
+        // Only a newer count for this model and configured prompt can
+        // change what configured() returns when this entry moves to the end.
+        if counts.entries[index..]
+            .iter()
+            .rfind(|newer| newer.key.model == key.model && newer.configured == entry.configured)
+            .is_some_and(|newer| newer.tokens != tokens)
+        {
+            counts.revision = counts.revision.wrapping_add(1);
+        }
         counts.entries.push(entry);
         Some(tokens)
     }
@@ -207,8 +216,23 @@ impl SystemTokenCache {
             .map(|entry| entry.tokens)
     }
 
-    /// Changes with every count kept, so values built from the counts know
-    /// when to rebuild.
+    /// Snapshot the latest count for each model using these prompts.
+    /// A turn can compare models without mixing counts from later requests.
+    pub fn configured_counts(
+        &self,
+        configured: ConfiguredPrompt,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let mut tokens = std::collections::BTreeMap::new();
+        for entry in &self.counts().entries {
+            if entry.configured == configured {
+                // Entries are ordered from least to most recently used.
+                tokens.insert(entry.key.model.clone(), entry.tokens);
+            }
+        }
+        tokens
+    }
+
+    /// Changes on insertion and when a lookup changes a configured count.
     pub fn revision(&self) -> u64 {
         self.counts().revision
     }
@@ -334,12 +358,11 @@ mod tests {
         let configured = ConfiguredPrompt::new("Base instructions.", "Keep the tests green.");
         assert_eq!(cache.configured("qwen", configured), None);
         let revision = cache.revision();
-        cache.insert(
-            SystemKey::new("qwen", &system("one chat")),
-            configured,
-            40_000,
-        );
+        let first = SystemKey::new("qwen", &system("one chat"));
+        cache.insert(first.clone(), configured, 40_000);
         assert_ne!(cache.revision(), revision, "a new count is a new revision");
+        let same_size = SystemKey::new("qwen", &system("same size"));
+        cache.insert(same_size.clone(), configured, 40_000);
         let child = ConfiguredPrompt::new("Base instructions. Report to the parent.", "");
         cache.insert(SystemKey::new("qwen", &system("a child")), child, 1);
         cache.insert(
@@ -349,12 +372,24 @@ mod tests {
         );
         assert_eq!(cache.configured("qwen", configured), Some(41_000));
         // Using a count makes it the newest.
-        assert_eq!(
-            cache.get(&SystemKey::new("qwen", &system("one chat"))),
-            Some(40_000)
-        );
+        let revision = cache.revision();
+        assert_eq!(cache.get(&first), Some(40_000));
+        assert_ne!(cache.revision(), revision);
         assert_eq!(cache.configured("qwen", configured), Some(40_000));
         assert_eq!(cache.configured("other", configured), None);
+        // Only the newest matching count matters, even when an intervening
+        // count differs or another model or prompt was used more recently.
+        cache.insert(SystemKey::new("other", &system("one chat")), configured, 12);
+        cache.insert(SystemKey::new("qwen", &system("a child")), child, 2);
+        let revision = cache.revision();
+        assert_eq!(cache.get(&same_size), Some(40_000));
+        assert_eq!(cache.revision(), revision);
+        let counts = cache.configured_counts(configured);
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts["qwen"], 40_000);
+        assert_eq!(counts["other"], 12);
+        assert_eq!(cache.get(&same_size), Some(40_000));
+        assert_eq!(cache.revision(), revision);
         assert_eq!(
             cache.configured(
                 "qwen",

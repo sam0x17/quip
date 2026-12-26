@@ -22,9 +22,10 @@
 //! A model split across several GPUs is admitted on each: every GPU must
 //! have no other compute process and the free memory its own share needs,
 //! from that GPU's record of the last full load or its part of the
-//! estimate, and the host must also have the split's pinned graph inputs
-//! available beside the 16 GiB floor. A GPU of the split that the driver no longer
-//! lists refuses the dispatch until the engine restarts without it.
+//! estimate. Split loads need pinned graph inputs above the 16 GiB host
+//! floor. Multi-slot loads need graph inputs and checkpoints even on one
+//! GPU. A GPU of the split that the driver no longer lists refuses the
+//! dispatch until the engine restarts without it.
 //!
 //! A load that spills, or that fails, is unloaded and waits the same way when
 //! the same load fit before or another compute process was on the GPU around
@@ -341,9 +342,7 @@ pub(super) struct SplitLoad {
     pub layout: LayerLayout,
     /// Each GPU's part of the model with full offload, in CUDA order.
     pub devices: Vec<DeviceLoad>,
-    /// `H(C)`: the pinned host memory of the split's graph inputs at the
-    /// launch's context, which a load needs available beside the 16 GiB
-    /// floor.
+    /// Pinned graph inputs plus checkpoints for multi-slot workers.
     pub host_bytes: u64,
 }
 
@@ -353,6 +352,8 @@ pub(super) struct SplitLoad {
 pub(super) struct PoolBudget {
     pub slots: u8,
     pub shared_pool: Option<u32>,
+    /// Extra host memory for a multi-slot load, including graph inputs.
+    pub host_bytes: u64,
     pub context_bytes: Vec<u64>,
     pub free_mib: Vec<u64>,
     pub reserve_mib: u64,
@@ -381,14 +382,6 @@ impl OrdinaryBudget {
 }
 
 impl PoolBudget {
-    pub(super) fn checkpoint_bytes(&self) -> u64 {
-        if self.slots > 1 {
-            (u64::from(self.slots) * 8 * 631 * (1 << 20)).div_ceil(10)
-        } else {
-            0
-        }
-    }
-
     /// The forecast admits a cold load. Only the current reading can
     /// establish that every card still has its reserve after loading.
     /// A short reading alone does not disqualify this worker.
@@ -1185,9 +1178,8 @@ impl Loader {
         })
     }
 
-    /// The system memory a dispatch needs available: 16 GiB, and for a
-    /// load split across several GPUs also the split's pinned graph inputs,
-    /// which a loaded model already holds.
+    /// Reserve the staged host buffers once, at load time. A split's
+    /// figure includes any multi-slot costs.
     fn minimum_ram_kib(&self, loading: bool) -> u64 {
         let inputs = match &self.offload {
             Some(Offload {
@@ -1196,7 +1188,7 @@ impl Loader {
             Some(_) if loading => self
                 .pool
                 .as_ref()
-                .map_or(0, |pool| pool.checkpoint_bytes().div_ceil(1024)),
+                .map_or(0, |pool| pool.host_bytes.div_ceil(1024)),
             _ => 0,
         };
         MINIMUM_AVAILABLE_RAM_KIB + inputs

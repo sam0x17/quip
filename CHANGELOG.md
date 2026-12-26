@@ -1327,6 +1327,19 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Child context choices now reflect the saved prompt and context settings
+  even when the engine has been running since before the last change.
+  If Auto is too small, Quip shows which larger windows can still work.
+- Agent capacity hints use the selected model’s own token count and
+  context limit. When a queued request has priority or the engine is
+  waiting to confirm that a slot is free, Quip keeps the total agent
+  limit visible and leaves immediate capacity unknown.
+- Linux probes check for competing GPU jobs and low system memory again
+  when they identify the loaded worker. If the check fails, Quip keeps
+  your previous limits.
+- On a single GPU, shared workers now reserve system memory for graph
+  inputs as well as checkpoints before loading a model.
+
 - `/changelog` shows your installed build beside the latest changes at
   the bottom of the transcript. Scroll up to read previous updates.
 

@@ -44,6 +44,7 @@ impl MailViews {
 
 pub(super) struct Coordination {
     pub(super) memory: Memory,
+    pub(super) saved_contexts: chat_models::SavedContexts,
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
@@ -79,6 +80,7 @@ impl Coordination {
     ) -> Self {
         Self {
             memory: Memory::new(&paths.state),
+            saved_contexts: chat_models::SavedContexts::new(config, tools.clone()),
             workspaces: workspace::Workspaces::new(
                 &paths.state,
                 journal.clone(),
@@ -485,15 +487,26 @@ impl Coordination {
         }
         let check = spec.clone();
         let mut policy = self.policy(settings);
-        if let Some(routes) = &self.engine_routes {
+        if !selection.external && (self.engine_routes.is_some() || args.context.is_some()) {
+            // Approval can outlive a settings change. Price the child's
+            // next turn using the same snapshot as the saved default.
             let hot = self.live_settings.as_ref().map(|live| live.current());
-            routes.child_grants(
-                &mut policy,
-                hot.as_ref()
-                    .and_then(|settings| settings.default_model.as_deref()),
-            );
-        } else if !selection.external && args.context.is_some() {
-            policy.context_grants = Some(checkout.inference.endpoint_grants());
+            let fresh = hot
+                .as_ref()
+                .map(|settings| self.saved_contexts.for_spawn(settings));
+            let context = fresh
+                .as_ref()
+                .unwrap_or_else(|| checkout.inference.child_context());
+            if let Some(routes) = &self.engine_routes {
+                routes.child_grants(
+                    &mut policy,
+                    hot.as_ref()
+                        .and_then(|settings| settings.default_model.as_deref()),
+                    context,
+                );
+            } else {
+                policy.context_grants = Some(context.endpoint_grants());
+            }
         }
         policy.automatic_name = args.name.is_none();
         policy.child_model = Some(selection);

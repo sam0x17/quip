@@ -55,8 +55,15 @@ impl Grants {
                 full,
                 model_limit,
                 ..
-            }) if *minimum > 0 && minimum <= default && default <= full && full <= model_limit => {
-                windows.default_window_tokens = Some(*default);
+            }) if *minimum > 0 && minimum <= full && default <= full && full <= model_limit => {
+                if minimum <= default {
+                    windows.default_window_tokens = Some(*default);
+                } else {
+                    notes.push(
+                        "Auto is too small for the saved prompt. Choose a larger child window."
+                            .into(),
+                    );
+                }
                 windows.full_window_tokens = Some(*full);
                 windows.minimum_window_tokens = Some(*minimum);
                 if let Some(local) = row.local {
@@ -179,8 +186,8 @@ impl ParallelChildren {
 impl ChatInference {
     pub(super) fn grants(&self) -> Grants {
         match &self.managed {
-            Some(routes) => Grants::Managed(routes.child_windows()),
-            None => Grants::Endpoint(self.endpoint_grants()),
+            Some(routes) => Grants::Managed(routes.child_windows(self.child_context())),
+            None => Grants::Endpoint(self.child_context().endpoint_grants()),
         }
     }
 

@@ -457,6 +457,12 @@ struct TurnSettings {
     default_model: Option<String>,
 }
 
+impl TurnSettings {
+    fn has_launch_prompt(&self) -> bool {
+        self.launch.system_prompt.is_some() || !self.launch.append_system_prompt.is_empty()
+    }
+}
+
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
     /// The settings and state directories and the Lightpanda program a
@@ -485,10 +491,6 @@ pub(crate) struct Supervisor {
     /// How many goals startup recovery paused because the saved settings do
     /// not resume goals after a restart. Lifecycle inspections report it.
     goals_paused_at_startup: u64,
-    /// Rebuilt when the turn settings' generation changes, because the custom
-    /// prompt and the configured reserve decide the smallest usable ceiling,
-    /// and when a turn counts a system prompt, keyed by both.
-    context_choices: std::sync::Mutex<Option<((u64, u64), chat_models::ContextChoices)>>,
     /// Claude resolutions, endpoint memories and per-chat estimate state.
     external: Arc<external::ExternalProviders>,
     browsers: Option<Browsers>,
@@ -621,7 +623,6 @@ impl Supervisor {
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
             goals_paused_at_startup: 0,
-            context_choices: std::sync::Mutex::new(None),
             external,
             browsers: config
                 .lightpanda

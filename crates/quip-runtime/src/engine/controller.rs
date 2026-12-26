@@ -1084,8 +1084,13 @@ impl EngineRoutes {
     }
 
     /// Use each model's dispatch limit for its child grants too.
-    pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
-        for (id, grants) in self.child_windows() {
+    pub(crate) fn child_grants(
+        &self,
+        policy: &mut quip_store::AgentPolicy,
+        default: Option<&str>,
+        turn: &crate::execution::ContextChoices,
+    ) {
+        for (id, grants) in self.child_windows(turn) {
             if policy.context_grants.is_none() || default == Some(&id) {
                 policy.context_grants = Some(grants.clone());
             }
@@ -1093,7 +1098,10 @@ impl EngineRoutes {
         }
     }
 
-    pub(crate) fn child_windows(&self) -> Vec<(String, quip_store::ContextGrantTable)> {
+    pub(crate) fn child_windows(
+        &self,
+        turn: &crate::execution::ContextChoices,
+    ) -> Vec<(String, quip_store::ContextGrantTable)> {
         // A temporary profile serves one request. It must never change
         // the default inherited by a child, even during its launch.
         let capacity = self.capacity();
@@ -1107,11 +1115,15 @@ impl EngineRoutes {
                 let grants = if !available {
                     quip_store::ContextGrantTable::Stopped { model_limit }
                 } else {
-                    let cap = self.health_cap(&capacity, &model.id);
+                    let cap = choices.dispatch_limit(self.health_cap(&capacity, &model.id));
                     let fallback = model
                         .local
                         .is_some_and(|info| info.receipt == quip_types::LocalReceipt::Fallback);
-                    choices.child_grants(cap, model_limit, fallback)
+                    choices.refit_for_model(turn, &model.id).child_grants(
+                        Some(cap),
+                        model_limit,
+                        fallback,
+                    )
                 };
                 (model.id.clone(), grants)
             })
@@ -1525,7 +1537,7 @@ impl EngineRoutes {
             || current.profile == Profile::Draining
             || current.activity.retiring.is_cancelled()
             || current.activity.revoked.is_cancelled()
-            || !(1..=current.capacity.capacity.limit).contains(&tokens)
+            || !(1..=current.capacity.of(model).0.limit).contains(&tokens)
             || self.removals.withdrawn(model)
         {
             return None;

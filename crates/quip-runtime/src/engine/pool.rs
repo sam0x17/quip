@@ -502,11 +502,18 @@ impl State {
     /// supplied, is the caller's own active ticket on the same copy.
     fn child_room(&self, child: Request, release: Option<u64>) -> Option<u16> {
         self.validate(child).ok()?;
-        let occupied = self
-            .rows
-            .values()
-            .filter(|row| row.order.request.copy == child.copy)
-            .count();
+        // Neither a chat nor its model can predict backfill, cross-worker
+        // routing or when an orphaned request will release the engine.
+        if self.group.is_some() || !self.waiting.is_empty() {
+            return None;
+        }
+        let mut occupied = 0;
+        for row in self.rows.values() {
+            if matches!(row.phase, Phase::Orphaned) {
+                return None;
+            }
+            occupied += usize::from(row.order.request.copy == child.copy);
+        }
         let slots = self.copies[child.copy].slots.len() - occupied + usize::from(release.is_some());
         Some(
             (1..=slots)
@@ -840,12 +847,9 @@ impl Ledger {
     pub(in crate::engine) fn snapshot(&self, snapshot: &mut SlotSnapshot) -> Activity {
         let state = self.lock();
         let activity = Self::summarize(&state, Some(&mut snapshot.owners), None);
-        // A queued caller may have priority over new children. Do not
-        // predict backfill or count slots on an independently routed group.
         snapshot.orphaned = activity.orphaned != 0;
         snapshot.parallel_now = snapshot
             .child
-            .filter(|_| state.group.is_none() && state.waiting.is_empty() && activity.orphaned == 0)
             .and_then(|child| state.child_room(child, None));
         // An oMLX worker switches aliases. Show the active alias's cap,
         // or its largest checked allocation before the first reservation.
@@ -1213,16 +1217,14 @@ impl Reservation {
 
     /// Additional same-model requests this allocation could hold now and
     /// after this ticket (including any cache write) has cleared. Other
-    /// charges stay put. Queued work can claim the room before a child does.
+    /// charges stay put. An earlier waiter makes both estimates unknown.
     pub(in crate::engine) fn child_room(&self, tokens: u64) -> Option<(u16, u16)> {
         let state = self.ledger.lock();
         let held = state.rows.get(&self.order.ticket)?;
-        if state.group.is_some()
-            || !matches!(
-                held.phase,
-                Phase::Reserved | Phase::PendingStore | Phase::Streaming
-            )
-        {
+        if !matches!(
+            held.phase,
+            Phase::Reserved | Phase::PendingStore | Phase::Streaming
+        ) {
             return None;
         }
         let child = Request {

@@ -2002,7 +2002,7 @@ pub(super) mod tests {
         }
         trial.steps[0].placement = None;
         assert!(!trial.full_context_passed());
-        // A separate post-load reading can be lower than the watch saw.
+        // Older reports recorded post-load placement outside the watch.
         let mut placement = report().steps[0].placement.clone().unwrap();
         placement.gpu_free_bytes = Some((1 << 30) - 1);
         trial.steps[0].placement = Some(placement);

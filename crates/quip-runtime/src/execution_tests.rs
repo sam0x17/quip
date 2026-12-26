@@ -154,6 +154,27 @@ async fn mac_row_fixture(model: &str, rows: crate::capacity::elastic::rows_check
 }
 
 #[tokio::test]
+async fn child_capacity_ignores_a_prompt_only_the_parent_launched_with() {
+    use crate::capacity::elastic::rows_check::Rows;
+    let fixture = mac_row_fixture("qwen4-abliterated", Rows::new(4, 131_072).unwrap()).await;
+    let supervisor = &fixture.supervisor;
+    let mut turn = supervisor.turn_settings();
+    let children = |turn: &TurnSettings| {
+        supervisor
+            .chat_inference_for(&fixture.journal, turn)
+            .child_models()[0]["child_context"]
+            .clone()
+    };
+    let expected = children(&turn);
+    assert!(expected["minimum_window_tokens"].as_u64().is_some());
+    turn.launch = Arc::new(LaunchResources {
+        append_system_prompt: "larger prompt ".repeat(60_000),
+        ..Default::default()
+    });
+    assert_eq!(children(&turn), expected);
+}
+
+#[tokio::test]
 async fn child_capacity_reports_checked_mac_rows_only_on_the_ordinary_worker() {
     use crate::capacity::elastic::rows_check::Rows;
 

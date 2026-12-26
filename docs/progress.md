@@ -4,6 +4,26 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Agent previews and registration use the ordinary model limits and the
+saved prompt. Registration checks the settings again after approval.
+A root’s launch prompt applies only to that root. Tests change the
+saved prompt without restarting the engine, check
+two models with different limits, and exercise an explicit window above
+an unusable automatic size.
+
+Each turn keeps a snapshot of prompt counts by model. Reusing an earlier
+count can change the next turn’s minimum. A model without a matching
+count uses the estimate. Both the model and the terminal withhold
+parallel capacity estimates while a request is queued or the engine
+cannot confirm that a previous request has finished.
+
+The Linux probe checks the reading taken when it identifies the worker
+before accepting a load measurement. A simulated GPU job that appears
+only in this reading defers the probe and preserves the prior receipt.
+Tests also cover low host memory, cancellation and the time limit.
+For a two-slot worker on one GPU, the admission test checks the same
+system memory estimate as the preview, including pinned graph inputs.
+
 Linux planning tests model two GPUs with a lower memory limit on one
 card. Moving one layer to the other card fits four shared 128K windows
 instead of three. The preview, staged allocation and saved profile must

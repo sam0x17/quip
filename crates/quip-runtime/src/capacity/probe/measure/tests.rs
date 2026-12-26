@@ -584,7 +584,17 @@ fn q3() -> VramModel {
     VramModel::for_tier(&tier, ProjectorPlacement::Pinned, QWEN4_B13085_OVERHEAD).unwrap()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WorkerFault {
+    ForeignJob,
+    LowMemory,
+    Cancel,
+    Timeout,
+}
+
 struct LinuxWorld {
+    identified: bool,
+    first_worker_fault: Option<WorkerFault>,
     check_stopping: Option<tokio::sync::watch::Receiver<ProbeProgress>>,
     script: LinuxScript,
     caches: Vec<crate::capacity::elastic::KvCache>,
@@ -617,13 +627,27 @@ impl Sampler for LinuxSampler {
     fn sample(&mut self) -> LinuxSample {
         let mut world = lock(&self.0);
         world.clock.advance(Duration::from_secs(1));
+        let fault = if world.identified {
+            world.first_worker_fault.take()
+        } else {
+            None
+        };
+        let available_gib = match fault {
+            Some(WorkerFault::LowMemory) => 7,
+            _ => world.script.available_gib,
+        };
+        match fault {
+            Some(WorkerFault::Cancel) => world.cancel.cancel(),
+            Some(WorkerFault::Timeout) => world.clock.advance(Duration::from_secs(3_600)),
+            _ => {}
+        }
         let warmup = if world.worker_vram.is_some() || world.shares.is_some() {
             world.script.warmup_free_mib.take()
         } else {
             None
         };
         let foreign = |gpu: Option<&str>| {
-            if world.foreign {
+            if world.foreign || matches!(fault, Some(WorkerFault::ForeignJob)) {
                 vec![GpuProcess {
                     pid: 48_213,
                     name: Some("python3".into()),
@@ -693,7 +717,7 @@ impl Sampler for LinuxSampler {
             gpus: Some(gpus),
             memory: Some(MemInfo {
                 total_kib: Some(64_u64.max(world.script.available_gib) * 1024 * 1024),
-                available_kib: Some(world.script.available_gib * 1024 * 1024),
+                available_kib: Some(available_gib * 1024 * 1024),
                 swap_total_kib: Some(0),
                 swap_free_kib: Some(0),
             }),
@@ -708,7 +732,9 @@ impl Sampler for LinuxSampler {
 }
 
 impl ProbeSampler for LinuxSampler {
-    fn watch(&mut self, _: Watched) {}
+    fn watch(&mut self, watched: Watched) {
+        lock(&self.0).identified = watched.worker == Some(WORKER_PID);
+    }
 }
 
 struct Routers(Shared<LinuxWorld>);
@@ -957,6 +983,8 @@ fn linux_probe(script: LinuxScript) -> LinuxProbe {
 fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
     let world = Arc::new(Mutex::new(LinuxWorld {
+        identified: false,
+        first_worker_fault: None,
         check_stopping: None,
         script: script.clone(),
         caches: Vec::new(),
@@ -3910,6 +3938,60 @@ async fn another_job_on_either_gpu_of_a_split_stops_the_probe() {
         )
     );
     assert_eq!(lock(&probe.world).running, None);
+}
+
+/// Only the first reading with the worker PID sees the problem.
+#[tokio::test]
+async fn worker_discovery_rechecks_the_load_before_accepting_its_cost() {
+    use WorkerFault::*;
+    for (fault, phase, reason) in [
+        (ForeignJob, ProbePhase::Deferred, Some(DeferReason::GpuBusy)),
+        (
+            LowMemory,
+            ProbePhase::Deferred,
+            Some(DeferReason::MemoryPressure),
+        ),
+        (Cancel, ProbePhase::Cancelled, None),
+        (Timeout, ProbePhase::Failed, None),
+    ] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(two_gpus([1_000, 1_000]));
+        let cancel = {
+            let mut world = lock(&probe.world);
+            world.first_worker_fault = Some(fault);
+            world.cancel.clone()
+        };
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-worker-sample", target.clone()),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(
+            (run.outcome.phase, run.outcome.deferred),
+            (phase, reason),
+            "{fault:?}: {:?}",
+            run.outcome
+        );
+        if matches!(fault, Timeout) {
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        }
+        let world = lock(&probe.world);
+        assert!(world.first_worker_fault.is_none());
+        assert_eq!((world.starts, world.loads.len()), (1, 1));
+        assert!(world.asks.is_empty());
+        assert_eq!(world.running, None);
+        drop(world);
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+    }
 }
 
 /// The router's admission refuses a split's start on the GPUs or the

@@ -1419,7 +1419,7 @@ fn post_load_counters_cover_the_last_sample_even_when_gpu_readings_are_missing()
         pswpin: 17,
         pswpout: 31,
     });
-    watch.record_usage(&after);
+    assert_eq!(watch.observe(after.clone()), None);
     let usage = watch.into_usage();
     assert_eq!(usage.samples, 3);
     assert_eq!(
@@ -1430,14 +1430,14 @@ fn post_load_counters_cover_the_last_sample_even_when_gpu_readings_are_missing()
 
     let mut watch = LinuxWatch::new(LinuxContract::V1, first.clone());
     after.vmstat = None;
-    watch.record_usage(&after);
+    assert_eq!(watch.observe(after), None);
     let unknown = watch.into_usage();
     assert_eq!(
         (unknown.swap_in_pages, unknown.swap_out_pages),
         (None, None)
     );
     let mut watch = LinuxWatch::new(LinuxContract::V1, first);
-    watch.record_usage(&linux_sample(1.0));
+    assert_eq!(watch.observe(linux_sample(1.0)), None);
     let reset = watch.into_usage();
     assert_eq!((reset.swap_in_pages, reset.swap_out_pages), (None, None));
 }

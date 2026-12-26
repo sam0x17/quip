@@ -640,7 +640,7 @@ mod tests {
         );
         assert_eq!(routes.local_models().len(), 1);
         let mut policy = quip_store::AgentPolicy::new(FIRST.into());
-        routes.child_grants(&mut policy, None);
+        routes.child_grants(&mut policy, None, &routes.capacity().choices);
         assert!(policy.context_by_model.contains_key(FIRST));
         assert!(!policy.context_by_model.contains_key(SECOND));
         // Even a reinstallation must stage a new generation before a

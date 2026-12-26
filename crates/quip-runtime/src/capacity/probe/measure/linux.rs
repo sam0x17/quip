@@ -541,6 +541,24 @@ where
         }
     }
 
+    async fn abort_load(
+        &mut self,
+        cx: &mut MeasureContext<'_>,
+        mut step: ProbeStep,
+        watch: LinuxWatch,
+        abort: Abort,
+    ) -> Result<LinuxLoad, End> {
+        step.linux_usage = Some(watch.into_usage());
+        step.outcome = abort.outcome();
+        step.detail = Some(abort.to_string());
+        self.state.steps.push(step);
+        self.stop_engine(cx).await;
+        match abort {
+            Abort::GpuReserve { .. } => Ok(LinuxLoad::Failed),
+            abort => Err(deferral(&abort, self.gpus())),
+        }
+    }
+
     /// Start a router at `context`, load the model and measure the
     /// worker's VRAM and the GPU's free memory after the short request.
     /// A load passes only when its placement was verified entirely on the
@@ -625,7 +643,14 @@ where
                 self.state.processes.worker = loaded.worker_pid;
                 stepper.watch(self.state.processes);
                 let after = stepper.sample().await;
-                watch.record_usage(&after);
+                // Worker discovery can be the first reading to see pressure
+                // or a competing job. Check it before pricing this load.
+                if let Some(abort) = watch.observe(after.clone()) {
+                    return self.abort_load(cx, step, watch, abort).await;
+                }
+                if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
+                    return Err(End::interrupted(&cx.cancel));
+                }
                 let cost = meter.finish(&after);
                 cost.record(&mut step);
                 self.state.costs.record(&cost);
@@ -836,17 +861,7 @@ where
                 self.stop_engine(cx).await;
                 end.map_or(Ok(LinuxLoad::Failed), Err)
             }
-            Stepped::Aborted { abort, .. } => {
-                step.linux_usage = Some(watch.into_usage());
-                step.outcome = abort.outcome();
-                step.detail = Some(abort.to_string());
-                self.state.steps.push(step);
-                self.stop_engine(cx).await;
-                match abort {
-                    Abort::GpuReserve { .. } => Ok(LinuxLoad::Failed),
-                    abort => Err(deferral(&abort, self.gpus())),
-                }
-            }
+            Stepped::Aborted { abort, .. } => self.abort_load(cx, step, watch, abort).await,
             Stepped::Cancelled => Err(End::Cancelled),
             Stepped::OutOfTime => Err(End::OutOfTime),
         }

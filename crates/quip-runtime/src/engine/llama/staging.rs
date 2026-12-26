@@ -212,6 +212,7 @@ impl Section {
                 slots: 1,
                 ordinary: None,
                 shared_pool: None,
+                host_bytes: 0,
                 context_bytes: vec![
                     66_158_592 + 10 * estimate.overhead.kv_bytes_per_attention_block * window,
                 ],
@@ -253,6 +254,15 @@ impl Section {
         let vram = cache_model(weights);
         let pool = u64::from(pool);
         let reserve = self.worker.reserve();
+        // Graph inputs scale with the physical pool and slot count even
+        // on one GPU. Allow eight 63.1 MiB checkpoints per slot. Every
+        // section has a zero host prompt cache budget.
+        let host_bytes = if slots > 1 {
+            let n = u64::from(slots);
+            layout.pipeline.host_bytes(n * pool) + (n * 8 * 631 * MIB).div_ceil(10)
+        } else {
+            0
+        };
         if layout.gpus == 1 {
             if self.worker.shared_pool().is_none()
                 || q8
@@ -269,6 +279,7 @@ impl Section {
                 slots,
                 ordinary: None,
                 shared_pool: self.worker.shared_pool(),
+                host_bytes,
                 context_bytes: vec![
                     recurrent_bytes(0..40, 10)? * u64::from(slots)
                         + 10 * vram.overhead.kv_bytes_per_attention_block * pool,
@@ -323,6 +334,7 @@ impl Section {
             slots,
             ordinary: None,
             shared_pool: self.worker.shared_pool(),
+            host_bytes,
             context_bytes,
             free_mib,
             reserve_mib: reserve / MIB,
@@ -561,13 +573,8 @@ impl Inventory {
         if let Some(load) = &mut split
             && section.worker.sequences() > 1
         {
-            // The split's graph inputs scale with sequences and pool
-            // size. Price eight host checkpoints of 63.1 MiB per slot
-            // above the existing host reserve. Every cache budget is zero.
             load.fixed_slots = Some(section.worker.sequences());
-            let slots = u64::from(section.worker.sequences());
-            let inputs = layout.pipeline.host_bytes(slots * u64::from(context));
-            load.host_bytes = inputs + pool.as_ref().expect("multi-slot budget").checkpoint_bytes();
+            load.host_bytes = pool.as_ref().expect("multi-slot budget").host_bytes;
         }
         Ok(PreparedModel {
             preset_digest,
