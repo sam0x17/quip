@@ -320,7 +320,37 @@ impl ManagedOmlxPlan {
     /// concurrency of the engine still running with its startup settings.
     pub(crate) fn rows_pin(&self) -> Option<Rows> {
         let saved = self.live_settings.as_ref()?.load_cached().ok()?;
-        let settings = &saved.settings;
+        self.rows_for(&saved.settings)
+    }
+
+    /// Read the file directly for a probe tied to an exact save. An
+    /// unreadable file cannot establish the absence of a fixed plan.
+    pub(crate) fn matches_saved_plan(
+        &self,
+        stamp: &crate::SettingsStamp,
+        rows: Option<Rows>,
+    ) -> bool {
+        let Some(saved) = self
+            .live_settings
+            .as_ref()
+            .and_then(|store| store.load().ok())
+        else {
+            return false;
+        };
+        if saved.stamp != *stamp {
+            return false;
+        }
+        match rows {
+            Some(rows) => self.rows_for(&saved.settings) == Some(rows),
+            None => {
+                saved.settings.capacity.plan.is_none()
+                    && self.managed.instances.is_none()
+                    && matches!(&saved.settings.execution, crate::settings::ExecutionSettings::ManagedOmlx(mac) if mac == &self.managed)
+            }
+        }
+    }
+
+    fn rows_for(&self, settings: &Settings) -> Option<Rows> {
         if !matches!(&settings.execution, crate::settings::ExecutionSettings::ManagedOmlx(mac) if mac == &self.managed)
         {
             return None;
@@ -733,10 +763,22 @@ impl ManagedOmlxPlan {
         endpoint: EndpointConfig,
         state: &Path,
     ) -> RuntimeResult<ExecutionConfig> {
+        self.preview_capacity(endpoint, state)
+            .map(|(execution, _, _)| execution)
+    }
+
+    /// Keep the same inventory and measurement for both the preview and
+    /// its validation. Nothing has launched, so leave execution.launched empty.
+    pub(crate) fn preview_capacity(
+        &self,
+        endpoint: EndpointConfig,
+        state: &Path,
+    ) -> RuntimeResult<(ExecutionConfig, Option<AppliedCapacity>, Option<Rows>)> {
         let others = self.others(state);
         let mut execution = self.execution_serving(endpoint, &others)?;
-        execution.capacity = self.resolve_launch(state, !others.is_empty()).0;
-        Ok(execution)
+        let (capacity, applied, checked) = self.resolve_launch(state, !others.is_empty());
+        execution.capacity = capacity;
+        Ok((execution, applied, checked.map(|checked| checked.rows)))
     }
 
     /// [`Self::execution`] for a generation that also serves `others`,
@@ -2841,6 +2883,13 @@ mod tests {
         let mut edited = settings.clone();
         edited.capacity.plan = Some(CapacityPlanSettings::rows(4, 131_072));
         let pinned = store.update(&initial.stamp, edited.clone()).unwrap();
+        let expected = Some(Rows::new(4, 131_072).unwrap());
+        assert!(plan.matches_saved_plan(&pinned.stamp, expected));
+        assert!(!plan.matches_saved_plan(&pinned.stamp, None));
+        assert!(!plan.matches_saved_plan(&initial.stamp, None));
+        let mut different = pinned.stamp.clone();
+        different.digest.push('0');
+        assert!(!plan.matches_saved_plan(&different, expected));
         assert_eq!(
             plan.resolve_launch(state.path(), false).0.limit,
             base.context_tokens
@@ -2861,7 +2910,10 @@ mod tests {
             plan.resolve_launch(state.path(), true).0.limit,
             base.context_tokens
         );
-        store.update(&pinned.stamp, settings).unwrap();
+        let automatic = store.update(&pinned.stamp, settings).unwrap();
+        assert!(!plan.matches_saved_plan(&pinned.stamp, expected));
+        assert!(plan.matches_saved_plan(&automatic.stamp, None));
+        assert!(!plan.matches_saved_plan(&automatic.stamp, expected));
         assert_eq!(
             plan.resolve_launch(state.path(), false).0.limit,
             base.context_tokens

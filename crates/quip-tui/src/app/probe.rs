@@ -44,6 +44,7 @@ use std::time::Duration;
 
 const TITLE: &str = "Hardware probe";
 const USAGE: &str = "Usage: /probe [context|instances|dry-run|status|cancel]";
+const RUN_CHANGED: &str = "The probe changed. Review /probe status before cancelling.";
 /// The plan's note when `/probe instances` cannot decide as `quip probe
 /// --instances-only` does.
 const INSTANCES_NOTE: &str = "This terminal cannot check the instance count by itself: Start \
@@ -131,6 +132,9 @@ pub(super) struct Probe {
     pub(super) modal: Option<Modal>,
     /// The run this terminal started or watched, so its end is seen once.
     followed: Option<String>,
+    /// Background polls may follow another run. Only reopening the
+    /// probe can transfer cancellation to that replacement.
+    cancel_target: Option<String>,
     /// Requests for the network worker, sent after an update.
     pub(super) requests: Vec<CapacityCommand>,
     /// The first status was asked for, for the banner.
@@ -144,6 +148,8 @@ pub(super) struct Probe {
     /// A background status read is wanted: for the banner once a chat is
     /// open, after a settings save, and when `/model` opens.
     pub(super) check: bool,
+    /// The worker can free queue space without sending an update.
+    pub(super) retry_reads: bool,
     /// The last refusal of a background read, said once.
     background_error: Option<String>,
     /// Banners this terminal or, for offers and automatic outcomes, an
@@ -208,6 +214,16 @@ impl Probe {
             .run
             .as_ref()
             .filter(|run| !run.phase.is_finished())
+    }
+
+    /// A failed request must not count as reviewing a replacement.
+    pub(super) fn review_run(&mut self) {
+        self.cancel_target = self.running().map(|run| run.run_id.clone());
+    }
+
+    pub(super) fn reviewed_run_active(&self) -> bool {
+        self.running()
+            .is_some_and(|run| self.cancel_target.as_ref() == Some(&run.run_id))
     }
 
     /// Includes the wait for the first status after starting a probe.
@@ -287,8 +303,16 @@ impl Probe {
             "dry-run" | "--dry-run" => (start(CapacityScope::Full, true), View::Progress),
             "status" | "--status" => (CapacityCommand::Status, View::Progress),
             "cancel" | "--cancel" => {
-                self.requests.push(CapacityCommand::Cancel);
-                return Some("Cancelling the hardware probe…".into());
+                let Some(run) = self.running() else {
+                    return Some("No active probe shown. Check /probe status first.".into());
+                };
+                if !self.reviewed_run_active() {
+                    return Some(RUN_CHANGED.into());
+                }
+                let run_id = run.run_id.clone();
+                self.requests
+                    .push(CapacityCommand::CancelObserved { run_id });
+                return None;
             }
             _ => return Some(USAGE.into()),
         };
@@ -369,6 +393,12 @@ impl Probe {
         {
             previous.probe_model = None;
         }
+        // Two runs can follow one another between frames, even on the
+        // same model. Don't transfer the old screen's cancel key.
+        let changed_run = matches!(
+            (&self.modal, &self.cancel_target, &status),
+            (Some(_), Some(id), Ok(next)) if next.run.as_ref().is_none_or(|run| &run.run_id != id)
+        );
         let invalid_plan = self.modal.as_ref().is_some_and(|modal| {
             // A replacement daemon can already be probing a different model.
             // Never show that run's progress or controls under the old plan.
@@ -376,16 +406,9 @@ impl Probe {
                 return false;
             };
             let Ok(next) = &status else { return true };
-            // Two runs of the same model can follow one another between
-            // frames. Do not transfer the previous screen's cancel key.
-            next.probe_model.as_ref() != Some(model)
-                || self.running().is_some_and(|previous| {
-                    next.run
-                        .as_ref()
-                        .is_none_or(|new| new.run_id != previous.run_id)
-                })
+            changed_run || next.probe_model.as_ref() != Some(model)
         });
-        if invalid_plan {
+        if invalid_plan || changed_run {
             self.modal = None;
         }
         let status = match status {
@@ -416,11 +439,13 @@ impl Probe {
             self.generation = generation;
         }
         let mut notice = None;
+        // A new daemon can have no final record for the previous run.
+        let followed = self.followed.take();
         if let Some(run) = &status.run {
             if !run.phase.is_finished() {
+                self.cancel_target.get_or_insert_with(|| run.run_id.clone());
                 self.followed = Some(run.run_id.clone());
-            } else if self.followed.as_deref() == Some(run.run_id.as_str()) {
-                self.followed = None;
+            } else if followed.as_deref() == Some(run.run_id.as_str()) {
                 if run.phase == CapacityPhase::Applied {
                     self.refetch = true;
                 }
@@ -448,7 +473,6 @@ impl Probe {
                 .run
                 .as_ref()
                 .is_none_or(|run| run.phase.is_finished())
-            && self.followed.is_none()
             && notice.is_none()
         {
             // `/probe status` with nothing running shows the last result.
@@ -472,6 +496,9 @@ impl Probe {
             return Some(Said::Notice(
                 "The probe target changed. Reopen /model to review the selection.".into(),
             ));
+        }
+        if changed_run {
+            return Some(Said::Notice(RUN_CHANGED.into()));
         }
         notice.filter(|_| self.modal.is_none()).map(Said::Notice)
     }
@@ -768,7 +795,9 @@ impl Modal {
                         model: model.clone(),
                         run_id: run.run_id.clone(),
                     }),
-                    (Some(_), None) => Effect::Send(CapacityCommand::Cancel),
+                    (Some(run), None) => Effect::Send(CapacityCommand::CancelObserved {
+                        run_id: run.run_id.clone(),
+                    }),
                     (None, _) => Effect::Stay,
                 },
                 _ => Effect::Stay,
@@ -1055,8 +1084,16 @@ impl Modal {
                     }
                 }
                 rows.push(Line::raw(""));
+                let cancel = if run.is_some_and(|run| !run.phase.is_finished()) {
+                    "c"
+                } else {
+                    ""
+                };
                 rows.push(hint(
-                    &[("c", "cancel probe"), (keys.compact_cancel("esc"), "hide")],
+                    &[
+                        (cancel, "cancel probe"),
+                        (keys.compact_cancel("esc"), "hide"),
+                    ],
                     muted,
                 ));
             }

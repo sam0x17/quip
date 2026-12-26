@@ -470,7 +470,7 @@ async fn a_late_receipt_or_revocation_reaps_the_unpublished_generation() {
             }
         }
         let result = managed
-            .publish_generation(&paths, config, false, false)
+            .publish_generation(&paths, config, false, false, None)
             .await;
         drop(guard);
         assert!(result.is_err());

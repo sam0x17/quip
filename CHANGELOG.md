@@ -1327,6 +1327,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- In `/settings` on a Mac, choose **Check saved plan** to measure the
+  current request count and context together. Quip checks that the
+  measured plan still matches your settings before applying it.
+- Cancelling a hardware probe targets the run you saw. If it has ended,
+  review the next one with `/probe status` before cancelling it.
 - If you press Enter before a saved chat opens, the editor keeps your
   draft and shows how to send it once the chat opens.
 - Linux capacity probes check each card’s memory limit during loading,

@@ -14,6 +14,35 @@ fn capacity_commands_have_stable_wire_forms() {
     round_trip(&CapacityCommand::Status, json!({"type": "status"}));
     round_trip(&CapacityCommand::Cancel, json!({"type": "cancel"}));
     round_trip(
+        &CapacityCommand::CancelObserved {
+            run_id: "r1".into(),
+        },
+        json!({"type":"cancel_observed","data":{"run_id":"r1"}}),
+    );
+    round_trip(
+        &CapacityCommand::ProbeAutomaticMac {
+            revision: 7,
+            digest: "snapshot".into(),
+            model: "qwen4-standard".into(),
+        },
+        json!({"type":"probe_automatic_mac","data":{
+            "revision":7, "digest":"snapshot", "model":"qwen4-standard"
+        }}),
+    );
+    round_trip(
+        &CapacityCommand::ProbePlan {
+            revision: 7,
+            digest: "snapshot".into(),
+            model: "qwen4-standard".into(),
+            sequences: 2,
+            window_tokens: 65_536,
+        },
+        json!({"type":"probe_plan","data":{
+            "revision":7, "digest":"snapshot", "model":"qwen4-standard",
+            "sequences":2, "window_tokens":65536,
+        }}),
+    );
+    round_trip(
         &CapacityCommand::CancelRun {
             model: "qwen4-standard".into(),
             run_id: "r1".into(),

@@ -731,7 +731,9 @@ async fn an_interrupt_cancels_and_a_deferred_run_says_why() {
     assert_eq!(
         followed.sent[2..],
         [
-            CapacityCommand::Cancel,
+            CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            },
             CapacityCommand::Status,
             CapacityCommand::Status
         ]
@@ -941,6 +943,44 @@ async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
     }
 }
 
+#[tokio::test]
+async fn probe_cancellation_stays_with_the_run_being_followed() {
+    for (args, presses) in [(&["--cancel"][..], 0), (&[][..], 1)] {
+        let mut previous = run(CapacityPhase::Measuring, None);
+        previous.run_id = "original".into();
+        for response in [
+            Ok(status(Some(run(CapacityPhase::Measuring, None)))),
+            Ok(status(None)),
+            Err(Refused {
+                code: ErrorCode::Conflict,
+                message: "The displayed probe ended.".into(),
+            }),
+            Err(Refused {
+                code: ErrorCode::InvalidRequest,
+                message: "Older daemon.".into(),
+            }),
+        ] {
+            let followed = attempt(
+                args,
+                vec![Ok(status(Some(previous.clone()))), response],
+                Mode::Lines,
+                Presses(presses),
+            )
+            .await;
+            assert!(followed.result.is_err());
+            assert_eq!(
+                followed.sent,
+                [
+                    CapacityCommand::Status,
+                    CapacityCommand::CancelObserved {
+                        run_id: "original".into()
+                    },
+                ]
+            );
+        }
+    }
+}
+
 /// A second Ctrl-C stops following a run the first one cancelled, and the
 /// first one already does for `--cancel`; the daemon still ends the run.
 #[tokio::test]
@@ -963,7 +1003,9 @@ async fn a_second_interrupt_stops_following() {
         followed.sent[1..],
         [
             CapacityCommand::Start(CapacityProbeRequest::default()),
-            CapacityCommand::Cancel,
+            CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            },
             CapacityCommand::Status,
         ]
     );
@@ -989,7 +1031,12 @@ async fn a_second_interrupt_stops_following() {
     assert_eq!(exit_status(&followed.result), Some(130));
     assert_eq!(
         followed.sent,
-        [CapacityCommand::Status, CapacityCommand::Cancel]
+        [
+            CapacityCommand::Status,
+            CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            }
+        ]
     );
 }
 
@@ -1044,7 +1091,9 @@ async fn a_phase_this_client_does_not_know_ends_the_following() {
         followed.sent,
         [
             CapacityCommand::Status,
-            CapacityCommand::Cancel,
+            CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            },
             CapacityCommand::Status
         ]
     );

@@ -469,7 +469,10 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
         }
     );
     let screen = drawn_screen(&mut app, 110, 40);
-    assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
+    assert!(screen.contains("esc hide"), "{screen}");
+    assert!(!screen.contains("cancel probe"), "{screen}");
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert!(sent(&mut messages).is_empty());
 }
 
 #[test]
@@ -517,7 +520,12 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
     assert!(screen.contains("• probe 1:14 elapsed"), "{screen}");
 
     press(&mut app, &actions, KeyCode::Char('c'));
-    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Cancel]));
+    assert_eq!(
+        sent(&mut messages),
+        [CapacityCommand::CancelObserved {
+            run_id: "r1".into()
+        }]
+    );
     press(&mut app, &actions, KeyCode::Esc);
     assert!(app.probe.modal.is_none());
     let screen = drawn_screen(&mut app, 110, 40);
@@ -527,6 +535,221 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
     app.command("/probe status", &actions);
     assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
     assert!(drawn_screen(&mut app, 110, 40).contains(" c cancel probe  esc hide"));
+}
+
+#[test]
+fn a_replacement_probe_needs_review_before_cancelling_even_after_escape() {
+    for hidden in [false, true] {
+        let mut app = attached();
+        let mut paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        paths.remote = true;
+        app.paths = Some(paths);
+        let (actions, mut messages) = mpsc::channel(8);
+        app.command("/probe status", &actions);
+        assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+        capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 1))));
+        assert!(drawn_screen(&mut app, 110, 40).contains("c cancel probe"));
+        if hidden {
+            press(&mut app, &actions, KeyCode::Esc);
+            capacity(&mut app, status(Some(run(CapacityPhase::Applied, 6))));
+        }
+        let next = status(Some(CapacityRun {
+            run_id: "r2".into(),
+            ..run(CapacityPhase::Measuring, 1)
+        }));
+        capacity(&mut app, next.clone());
+        assert!(app.probe.modal.is_none());
+        // A status command that never left the client is not a review.
+        let (full, mut waiting) = mpsc::channel(1);
+        assert!(full.try_send(Action::CapacityCheck).is_ok());
+        app.command("/probe status", &full);
+        assert!(app.probe.modal.is_none());
+        assert!(checked(&mut waiting));
+        app.command("/probe --cancel", &actions);
+        assert!(app.status.contains("/probe status"));
+        assert!(sent(&mut messages).is_empty());
+
+        app.command("/probe status", &actions);
+        assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+        capacity(&mut app, next);
+        press(&mut app, &actions, KeyCode::Char('c'));
+        assert_eq!(
+            sent(&mut messages),
+            [CapacityCommand::CancelObserved {
+                run_id: "r2".into()
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_missing_probe_after_reconnect_does_not_leave_a_starting_message() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 1))));
+    capacity(&mut app, status(None));
+    app.command("/probe status", &actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    capacity(&mut app, status(None));
+    assert!(!app.probe.showing_progress());
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(!screen.contains("Starting the probe"), "{screen}");
+    assert!(!screen.contains("cancel probe"), "{screen}");
+}
+
+#[test]
+fn typed_probe_cancel_requires_a_running_probe_in_the_footer() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(8);
+    for phase in [None, Some(CapacityPhase::Cancelled)] {
+        capacity(&mut app, status(phase.map(|phase| run(phase, 1))));
+        app.command("/probe cancel", &actions);
+        assert!(app.status.contains("/probe status"));
+        assert!(sent(&mut messages).is_empty());
+    }
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 2))));
+    app.command("/probe cancel", &actions);
+    assert_eq!(
+        sent(&mut messages),
+        [CapacityCommand::CancelObserved {
+            run_id: "r1".into()
+        }]
+    );
+    assert!(app.probe.modal.is_none());
+}
+
+#[test]
+fn a_probe_cancellation_notice_lasts_only_while_its_run_is_active() {
+    for outcome in [
+        "cancelled",
+        "refused",
+        "missing",
+        "replaced",
+        "newer notice",
+    ] {
+        let mut app = attached();
+        let (actions, mut messages) = mpsc::channel(8);
+        capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 1))));
+        app.editor.set_text("/probe cancel").unwrap();
+        press(&mut app, &actions, KeyCode::Enter);
+        assert_eq!(
+            sent(&mut messages),
+            [CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            }]
+        );
+        capacity(&mut app, status(Some(run(CapacityPhase::Restoring, 2))));
+        assert!(drawn_screen(&mut app, 110, 40).contains("Cancelling the hardware probe"));
+        match outcome {
+            "refused" => app.update(Update::Capacity {
+                status: Err("The displayed probe ended.".into()),
+                generation: None,
+                requested: true,
+            }),
+            "missing" => capacity(&mut app, status(None)),
+            "replaced" => capacity(
+                &mut app,
+                status(Some(CapacityRun {
+                    run_id: "r2".into(),
+                    ..run(CapacityPhase::Measuring, 1)
+                })),
+            ),
+            _ => {
+                if outcome == "newer notice" {
+                    app.update(Update::Status("Checking tasks".into()));
+                }
+                capacity(&mut app, status(Some(run(CapacityPhase::Cancelled, 2))));
+            }
+        }
+        let screen = drawn_screen(&mut app, 110, 40);
+        assert!(
+            !screen.contains("Cancelling the hardware probe"),
+            "{screen}"
+        );
+        match outcome {
+            "refused" => assert!(screen.contains("The displayed probe ended."), "{screen}"),
+            "cancelled" => assert!(screen.contains("Hardware probe cancelled"), "{screen}"),
+            "newer notice" => assert!(screen.contains("Checking tasks"), "{screen}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_full_queue_reports_unsent_probe_requests_without_replaying_them() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(1);
+    assert!(actions.try_send(Action::CapacityCheck).is_ok());
+    app.editor.set_text("/probe context").unwrap();
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(app.probe.modal.is_none());
+    assert!(drawn_screen(&mut app, 110, 40).contains("Probe request not sent"));
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 1))));
+    app.editor.set_text("/probe cancel").unwrap();
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(drawn_screen(&mut app, 110, 40).contains("Probe cancellation not sent"));
+    assert!(checked(&mut messages));
+    app.send_probe_requests(&actions);
+    assert!(messages.try_recv().is_err());
+
+    app.command("/probe status", &actions);
+    assert!(!app.status.contains("not sent"));
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    assert!(app.probe.modal.is_some());
+    assert!(drawn_screen(&mut app, 110, 40).contains("Probe cancellation not sent"));
+    press(&mut app, &actions, KeyCode::Char('c'));
+    assert_eq!(
+        sent(&mut messages),
+        [CapacityCommand::CancelObserved {
+            run_id: "r1".into()
+        }]
+    );
+}
+
+#[test]
+fn silent_queue_drain_retries_only_background_reads_and_stops_ticking() {
+    use crate::app::frame_trace::Frames;
+    for closed in [false, true] {
+        let mut app = attached();
+        let (actions, mut messages) = mpsc::channel(1);
+        app.probe.check = true;
+        app.probe.refetch = true;
+        app.send_probe_requests(&actions);
+        assert!(app.ticking());
+        assert!(matches!(messages.try_recv(), Ok(Action::CapacityCheck)));
+        if closed {
+            messages.close();
+        }
+        for _ in 0..2 {
+            app.draw_tick(&actions, &mut Frames::new(None), false, |_, _, _| Ok(()))
+                .unwrap();
+            assert!(!app.ticking());
+        }
+        if !closed {
+            assert!(matches!(messages.try_recv(), Ok(Action::ReadChatModels(id))
+                if Some(id) == app.session.as_ref().map(|s| s.id)));
+        }
+        assert!(messages.try_recv().is_err());
+    }
+}
+
+#[test]
+fn background_probe_reads_wait_for_queue_space() {
+    let mut app = attached();
+    let (actions, mut messages) = mpsc::channel(1);
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 1))));
+    capacity(&mut app, status(Some(run(CapacityPhase::Applied, 2))));
+    app.probe.check = true;
+    app.send_probe_requests(&actions);
+    assert!(matches!(messages.try_recv(), Ok(Action::CapacityCheck)));
+    app.worker_update(Update::Status("Ready".into()), &actions);
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(Action::ReadChatModels(id)) if id == app.session.as_ref().unwrap().id
+    ));
+    app.send_probe_requests(&actions);
+    assert!(messages.try_recv().is_err());
 }
 
 #[test]
@@ -836,20 +1059,19 @@ fn probe_subcommands_map_to_the_cli_flags() {
             full_context: false,
         })
     };
-    for (argument, expected, modal) in [
-        ("", CapacityCommand::Status, true),
-        ("context", start(CapacityScope::ContextOnly, false), true),
+    for (argument, expected) in [
+        ("", CapacityCommand::Status),
+        ("context", start(CapacityScope::ContextOnly, false)),
         // Without the host's decision, the plan opens with a note.
-        ("instances", CapacityCommand::Status, true),
-        ("dry-run", start(CapacityScope::Full, true), true),
-        ("status", CapacityCommand::Status, true),
-        ("cancel", CapacityCommand::Cancel, false),
+        ("instances", CapacityCommand::Status),
+        ("dry-run", start(CapacityScope::Full, true)),
+        ("status", CapacityCommand::Status),
     ] {
         let mut app = attached();
         let (actions, mut messages) = mpsc::channel(8);
         app.command(format!("/probe {argument}").trim_end(), &actions);
         assert_eq!(sent(&mut messages), [expected], "/probe {argument}");
-        assert_eq!(app.probe.modal.is_some(), modal, "/probe {argument}");
+        assert!(app.probe.modal.is_some(), "/probe {argument}");
     }
     let mut app = attached();
     let (actions, mut messages) = mpsc::channel(8);
@@ -1580,7 +1802,7 @@ fn a_model_probe_does_not_follow_another_models_run_after_reconnection() {
     capacity(&mut app, replacement);
     assert!(app.probe.modal.is_none());
     press(&mut app, &actions, KeyCode::Char('c'));
-    assert!(!sent(&mut messages).contains(&CapacityCommand::Cancel));
+    assert!(sent(&mut messages).is_empty());
 }
 
 /// While a probe runs, the context row reads `probing…` and cannot change;

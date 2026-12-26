@@ -112,6 +112,9 @@ use tokio::{
 /// Transcript rows per mouse wheel event.
 const WHEEL_ROWS: isize = 3;
 const COUNTING_CHAT: &str = "Reading chat statistics…";
+const CANCELLING_PROBE: &str = "Cancelling the hardware probe…";
+const PROBE_NOT_SENT: &str = "Probe request not sent. Try again shortly.";
+const CANCEL_NOT_SENT: &str = "Probe cancellation not sent. Check /probe status and try again.";
 /// Image headers the worker reads per request, each at most 64 KiB.
 const IMAGE_READS_PER_BATCH: usize = 8;
 
@@ -1798,16 +1801,51 @@ impl App {
             self.probe.check = true;
         }
         for command in std::mem::take(&mut self.probe.requests) {
-            let _ = actions.try_send(Action::Capacity(command));
+            let cancel = matches!(
+                command,
+                CapacityCommand::CancelObserved { .. } | CapacityCommand::CancelRun { .. }
+            );
+            let Ok(slot) = actions.try_reserve() else {
+                self.status = if cancel {
+                    CANCEL_NOT_SENT
+                } else {
+                    self.probe.modal = None;
+                    PROBE_NOT_SENT
+                }
+                .into();
+                continue;
+            };
+            slot.send(Action::Capacity(command));
+            if cancel {
+                self.status = CANCELLING_PROBE.into();
+            } else {
+                self.probe.review_run();
+                if matches!(self.status.as_str(), PROBE_NOT_SENT | CANCEL_NOT_SENT) {
+                    self.status.clear();
+                }
+            }
         }
-        if std::mem::take(&mut self.probe.check) {
-            let _ = actions.try_send(Action::CapacityCheck);
+        self.send_probe_reads(actions);
+    }
+
+    /// Background reads wait behind model installs, stops and replacements.
+    /// A silent drain can resume these reads, never a start or cancellation.
+    fn send_probe_reads(&mut self, actions: &mpsc::Sender<Action>) {
+        if actions.is_closed() {
+            self.probe.check = false;
+            self.probe.refetch = false;
+        } else if !self.install_requests_pending() {
+            if self.probe.check && actions.try_send(Action::CapacityCheck).is_ok() {
+                self.probe.check = false;
+            }
+            if self.probe.refetch
+                && let Some(session) = &self.session
+                && actions.try_send(Action::ReadChatModels(session.id)).is_ok()
+            {
+                self.probe.refetch = false;
+            }
         }
-        if std::mem::take(&mut self.probe.refetch)
-            && let Some(session) = &self.session
-        {
-            let _ = actions.try_send(Action::ReadChatModels(session.id));
-        }
+        self.probe.retry_reads = self.probe.check || (self.probe.refetch && self.session.is_some());
     }
 
     /// The probe modal's loader turns while a probe runs.
@@ -2906,12 +2944,18 @@ impl App {
                 generation,
                 requested,
             } => {
-                match self.probe.update(
+                let refused = requested && status.is_err();
+                let said = self.probe.update(
                     status,
                     generation,
                     requested,
                     self.clock.since(self.started),
-                ) {
+                );
+                if self.status == CANCELLING_PROBE && (refused || !self.probe.reviewed_run_active())
+                {
+                    self.status.clear();
+                }
+                match said {
                     Some(probe::Said::Notice(message))
                         if self.probe.modal.is_none() && !self.models.shown() =>
                     {

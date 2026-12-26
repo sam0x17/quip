@@ -783,15 +783,20 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
+                            }
+                            EngineRequest::Capacity(CapacityCommand::CancelObserved { run_id })
+                                if !handle.observed_run(run_id) =>
+                            {
+                                Err(protocol(ErrorCode::Conflict, "The displayed probe has ended. Check /probe status before cancelling another run."))
                             }
                             EngineRequest::Capacity(CapacityCommand::CancelRun { model, run_id })
                                 if !handle.matches_run(model, run_id) =>
                             {
                                 Err(protocol(ErrorCode::Conflict, "The displayed probe has ended. Check /probe status before cancelling another run."))
                             }
-                            EngineRequest::Capacity(CapacityCommand::Cancel | CapacityCommand::CancelRun { .. }) => {
+                            EngineRequest::Capacity(CapacityCommand::Cancel | CapacityCommand::CancelRun { .. } | CapacityCommand::CancelObserved { .. }) => {
                                 handle.stop(ProbeStop::Cancel);
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
@@ -832,7 +837,7 @@ async fn serve_inner(
                             let _ = control.reply.send(result);
                             continue;
                         }
-                        EngineRequest::Capacity(CapacityCommand::CancelRun { .. }) => {
+                        EngineRequest::Capacity(CapacityCommand::CancelRun { .. } | CapacityCommand::CancelObserved { .. }) => {
                             let _ = control.reply.send(Err(protocol(ErrorCode::Conflict, "The displayed probe has ended.")));
                             continue;
                         }
@@ -850,7 +855,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -865,6 +870,14 @@ async fn serve_inner(
                                 CapacityCommand::ProbeSavedGpus { revision, digest } => {
                                     controller.begin_saved_gpu_probe(&paths, crate::SettingsStamp { revision, digest }).await
                                 }
+                                CapacityCommand::ProbePlan { revision, digest, model, sequences, window_tokens } => {
+                                    let saved = crate::SettingsStamp { revision, digest };
+                                    controller.begin_plan_probe(&paths, saved, model, Some((sequences, window_tokens))).await
+                                }
+                                CapacityCommand::ProbeAutomaticMac { revision, digest, model } => {
+                                    let saved = crate::SettingsStamp { revision, digest };
+                                    controller.begin_plan_probe(&paths, saved, model, None).await
+                                }
                                 CapacityCommand::FullContext { start, wait_seconds } => {
                                     let request = CapacityProbeRequest {
                                         start,
@@ -875,7 +888,7 @@ async fn serve_inner(
                                     };
                                     controller.begin_probe(&paths, request).await
                                 }
-                                CapacityCommand::Status | CapacityCommand::Cancel | CapacityCommand::CancelRun { .. } => unreachable!("matched above"),
+                                CapacityCommand::Status | CapacityCommand::Cancel | CapacityCommand::CancelRun { .. } | CapacityCommand::CancelObserved { .. } => unreachable!("matched above"),
                             };
                             match begun {
                                 Ok((handle, transition)) => {

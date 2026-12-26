@@ -582,9 +582,7 @@ impl Session for EditSession {
         Box::pin(async move {
             // update_live keeps concurrent edits to unrelated fields. A model
             // change can therefore be part of our saved revision.
-            let target = draft
-                .as_ref()
-                .and_then(|edit| Some((edit.model_alias.clone()?, edit.gpus.clone()?)));
+            let target = self.probe_target(draft.as_ref());
             let (applied, stamp) = self.save_draft(draft, control).await?;
             if applied.retry.is_some() {
                 // A mixed save may still be waiting for the new model.
@@ -1038,16 +1036,51 @@ impl EditSession {
     }
 }
 
+/// The target reviewed before saving. A concurrent edit must not turn
+/// a fixed rows check into an ordinary probe, or the reverse.
+enum ProbeTarget {
+    Gpus(String, quip_tui::settings::GpuDraft),
+    Mac(String, Option<FixedRows>),
+}
+
 impl EditSession {
-    /// After a save, measure the daemon that runs the saved settings: the
-    /// context at a saved count, as `quip probe --context-only` does, or a
-    /// full probe, which chooses an automatic count. A daemon that does not
-    /// run them yet, such as a foreground one, is not probed.
+    fn probe_target(&self, edit: Option<&Draft>) -> Option<ProbeTarget> {
+        if let Some(edit) = edit {
+            let model = edit.model_alias.clone()?;
+            if let Some(choice) = &edit.gpus {
+                return Some(ProbeTarget::Gpus(model, choice.clone()));
+            }
+            if !edit.managed_omlx?.automatic
+                || !matches!(
+                    self.baseline().1.execution,
+                    ExecutionSettings::ManagedOmlx(_)
+                )
+            {
+                return None;
+            }
+            return Some(ProbeTarget::Mac(
+                model,
+                edit.fixed_rows.filter(|rows| !rows.remove),
+            ));
+        }
+        // Apply without edits uses the plan displayed when the editor opened.
+        let (_, settings) = self.baseline();
+        if probe_scope(&settings) != CapacityScope::Full {
+            return None;
+        }
+        Some(ProbeTarget::Mac(
+            settings.execution.managed_model()?.to_owned(),
+            fixed_rows(&settings),
+        ))
+    }
+
+    /// After a save, measure only the daemon that runs the saved settings.
+    /// A fixed Mac plan needs both the ordinary and concurrency checks.
     async fn probe_saved(
         &self,
         mut applied: Applied,
         stamp: Option<SettingsStamp>,
-        target: Option<(String, quip_tui::settings::GpuDraft)>,
+        target: Option<ProbeTarget>,
     ) -> Applied {
         // Inspect first. A second editor can save while we await the daemon.
         let connection = connect(&self.paths).await;
@@ -1068,9 +1101,9 @@ impl EditSession {
                 return applied;
             }
         };
-        if let Some((model, choice)) = target
+        if let Some(ProbeTarget::Gpus(model, choice)) = &target
             && (snapshot.settings.execution.managed_model() != Some(model.as_str())
-                || gpus::draft(&snapshot.settings) != Some(choice))
+                || gpus::draft(&snapshot.settings).as_ref() != Some(choice))
         {
             applied.message.push_str(
                 " Probe skipped because the model or GPU selection changed during the save. Reopen /settings to review them.",
@@ -1078,36 +1111,49 @@ impl EditSession {
             return applied;
         }
         let scope = probe_scope(&snapshot.settings);
-        let (command, measuring) = match scope {
-            CapacityScope::Full => (
-                "quip probe",
-                "Measuring this Mac's capacity, which chooses the instance count",
-            ),
-            _ if matches!(
-                snapshot.settings.execution,
-                ExecutionSettings::ManagedLlamaCpp(_)
-            ) =>
+        if let Some(ProbeTarget::Mac(model, rows)) = target {
+            let note = if scope != CapacityScope::Full
+                || snapshot.settings.execution.managed_model() != Some(model.as_str())
+                || snapshot.settings.capacity.plan.is_some() != rows.is_some()
+                || fixed_rows(&snapshot.settings) != rows
             {
-                (
-                    "quip probe --context-only",
-                    "Measuring the context for the saved GPUs",
-                )
-            }
-            _ => (
-                "quip probe --context-only",
-                "Measuring the context for the new instance count",
-            ),
+                PLAN_CHANGED.into()
+            } else {
+                match connection {
+                    Ok((mut client, status))
+                        if self.is_applied(&status, &snapshot.stamp).unwrap_or(false) =>
+                    {
+                        check_saved_plan(&mut client, snapshot.stamp, model, rows).await
+                    }
+                    _ => "Reopen /settings to check the saved plan once the daemon runs these \
+                          settings."
+                        .into(),
+                }
+            };
+            applied.message.push(' ');
+            applied.message.push_str(&note);
+            return applied;
+        }
+        if scope == CapacityScope::Full || snapshot.settings.capacity.plan.is_some() {
+            applied.message.push(' ');
+            applied.message.push_str(PLAN_CHANGED);
+            return applied;
+        }
+        let linux = matches!(
+            snapshot.settings.execution,
+            ExecutionSettings::ManagedLlamaCpp(_)
+        );
+        let command = "quip probe --context-only";
+        let measuring = if linux {
+            "Measuring the context for the saved GPUs"
+        } else {
+            "Measuring the context for the new instance count"
         };
         applied.message = match connection {
             Ok((mut client, status))
                 if self.is_applied(&status, &snapshot.stamp).unwrap_or(false) =>
             {
-                let saved = matches!(
-                    snapshot.settings.execution,
-                    ExecutionSettings::ManagedLlamaCpp(_)
-                )
-                .then_some(snapshot.stamp);
-                match start_probe(&mut client, scope, saved).await {
+                match start_context_probe(&mut client, linux.then_some(snapshot.stamp)).await {
                     Ok(run) => format!(
                         "{} {measuring} (probe run {run}); `quip probe --status` shows its \
                          progress.",
@@ -1128,6 +1174,77 @@ impl EditSession {
     }
 }
 
+const PLAN_CHANGED: &str = "Probe skipped because the model or capacity plan changed during the save. \
+     Reopen /settings to review them.";
+
+/// Only the daemon that understands the exact plan may start this check.
+/// An older daemon must never receive an ordinary probe as a fallback.
+async fn check_saved_plan(
+    client: &mut Client,
+    stamp: SettingsStamp,
+    model: String,
+    rows: Option<FixedRows>,
+) -> String {
+    let SettingsStamp { revision, digest } = stamp;
+    let request = match rows {
+        Some(rows) => CapacityCommand::ProbePlan {
+            revision,
+            digest,
+            model: model.clone(),
+            sequences: rows.requests,
+            window_tokens: rows.window_tokens,
+        },
+        None => CapacityCommand::ProbeAutomaticMac {
+            revision,
+            digest,
+            model: model.clone(),
+        },
+    };
+    let reply = client
+        .request(ClientAction::Capacity(Box::new(request)))
+        .await;
+    if let Err(RuntimeError::Remote(error)) = &reply {
+        if error.code == quip_types::ErrorCode::InvalidRequest {
+            return format!(
+                "The daemon refused the saved plan check. {} Update Quip if the daemon is older, \
+                 then reopen /settings.",
+                error.message
+            );
+        }
+        return format!(
+            "The daemon refused the saved plan check. {} Reopen /settings to review the plan.",
+            error.message
+        );
+    }
+    if let Ok(ServerResult::Capacity(status)) = reply
+        && status.backend == quip_types::EngineBackend::Omlx
+        && status.probe_model.as_deref() == Some(model.as_str())
+        && let Some(run) = status.run
+        && !run.automatic
+        && !run.run_id.trim().is_empty()
+        && !run.phase.is_finished()
+        && run.phase != quip_types::CapacityPhase::Unknown
+    {
+        let Some(rows) = rows else {
+            return format!(
+                "Measuring this Mac’s capacity to choose the instance count (probe run {}). \
+                 Use `quip probe --status` to follow progress.",
+                run.run_id
+            );
+        };
+        return format!(
+            "Checking this Mac’s capacity and the saved plan for {} concurrent requests at {} \
+             tokens each (probe run {}). Use `quip probe --status` to follow progress.",
+            rows.requests,
+            grouped(rows.window_tokens),
+            run.run_id
+        );
+    }
+    "Quip could not confirm the saved plan check. Use `quip probe --status` before retrying. \
+     Make sure the client and daemon are up to date."
+        .into()
+}
+
 /// What a probe after a save measures: everything when the oMLX instance
 /// count is automatic, so the probe chooses it, and otherwise the context
 /// at the saved count.
@@ -1140,11 +1257,9 @@ fn probe_scope(settings: &Settings) -> CapacityScope {
     }
 }
 
-/// Start a probe of `scope` that lets running turns finish first, and
-/// return its run ID.
-async fn start_probe(
+/// This legacy path never asks the daemon to select a Mac plan.
+async fn start_context_probe(
     client: &mut Client,
-    scope: CapacityScope,
     saved: Option<SettingsStamp>,
 ) -> Result<String, String> {
     let request = match saved {
@@ -1152,7 +1267,7 @@ async fn start_probe(
             CapacityCommand::ProbeSavedGpus { revision, digest }
         }
         None => CapacityCommand::Start(CapacityProbeRequest {
-            scope,
+            scope: CapacityScope::ContextOnly,
             start: CapacityStart::TurnBoundary,
             dry_run: false,
             wait_seconds: None,
@@ -4128,31 +4243,7 @@ enabled = true
             let response = quip_types::ServerResponse {
                 version: request.version,
                 request_id: request.request_id,
-                result: Ok(ServerResult::Capacity(Box::new(
-                    quip_types::CapacityStatus {
-                        backend: quip_types::EngineBackend::Omlx,
-                        probe_model: None,
-                        current: None,
-                        run: Some(quip_types::CapacityRun {
-                            run_id: "r9".into(),
-                            phase: quip_types::CapacityPhase::Pending,
-                            started_at: 1,
-                            updated_at: 1,
-                            detail: None,
-                            deferred: None,
-                            progress: None,
-                            before: None,
-                            after: None,
-                            proposal: None,
-                            applies_at_next_start: false,
-                            automatic: false,
-                        }),
-                        work: None,
-                        other_health: Default::default(),
-                        health: None,
-                        auto_probe: Default::default(),
-                    },
-                ))),
+                result: Ok(ServerResult::Capacity(Box::new(probe_status()))),
             };
             let mut bytes = serde_json::to_vec(&response).unwrap();
             bytes.push(b'\n');
@@ -4160,12 +4251,7 @@ enabled = true
             command
         });
         let mut client = Client::connect(&paths).await.unwrap();
-        assert_eq!(
-            start_probe(&mut client, CapacityScope::ContextOnly, None)
-                .await
-                .unwrap(),
-            "r9"
-        );
+        assert_eq!(start_context_probe(&mut client, None).await.unwrap(), "r9");
         assert_eq!(
             daemon.await.unwrap(),
             CapacityCommand::Start(CapacityProbeRequest {
@@ -4220,6 +4306,32 @@ enabled = true
         );
     }
 
+    fn probe_status() -> quip_types::CapacityStatus {
+        quip_types::CapacityStatus {
+            backend: quip_types::EngineBackend::Omlx,
+            probe_model: None,
+            current: None,
+            run: Some(quip_types::CapacityRun {
+                run_id: "r9".into(),
+                phase: quip_types::CapacityPhase::Pending,
+                started_at: 1,
+                updated_at: 1,
+                detail: None,
+                deferred: None,
+                progress: None,
+                before: None,
+                after: None,
+                proposal: None,
+                applies_at_next_start: false,
+                automatic: false,
+            }),
+            work: None,
+            other_health: Default::default(),
+            health: None,
+            auto_probe: Default::default(),
+        }
+    }
+
     /// Serve the daemon `identity` and record the probe it was asked for.
     fn probe_daemon(
         paths: &RuntimePaths,
@@ -4229,31 +4341,13 @@ enabled = true
             ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect) => {
                 Ok(crate::fake_daemon::lifecycle(identity.clone()))
             }
-            ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(
-                quip_types::CapacityStatus {
-                    backend: quip_types::EngineBackend::Omlx,
-                    probe_model: None,
-                    current: None,
-                    run: Some(quip_types::CapacityRun {
-                        run_id: "r9".into(),
-                        phase: quip_types::CapacityPhase::Pending,
-                        started_at: 1,
-                        updated_at: 1,
-                        detail: None,
-                        deferred: None,
-                        progress: None,
-                        before: None,
-                        after: None,
-                        proposal: None,
-                        applies_at_next_start: false,
-                        automatic: false,
-                    }),
-                    work: None,
-                    other_health: Default::default(),
-                    health: None,
-                    auto_probe: Default::default(),
-                },
-            ))),
+            ClientAction::Capacity(command) => {
+                let mut status = probe_status();
+                if let CapacityCommand::ProbeAutomaticMac { model, .. } = &**command {
+                    status.probe_model = Some(model.clone());
+                }
+                Ok(ServerResult::Capacity(Box::new(status)))
+            }
             other => panic!("unexpected request {other:?}"),
         })
     }
@@ -4265,6 +4359,9 @@ enabled = true
             .filter_map(|action| match action {
                 ClientAction::Capacity(command) => match &**command {
                     CapacityCommand::Start(request) => Some(request.scope),
+                    CapacityCommand::ProbePlan { .. }
+                    | CapacityCommand::ProbeAutomaticMac { .. } => Some(CapacityScope::Full),
+                    CapacityCommand::ProbeSavedGpus { .. } => Some(CapacityScope::ContextOnly),
                     _ => None,
                 },
                 _ => None,
@@ -4277,18 +4374,16 @@ enabled = true
     /// the probe can choose the recommended one.
     #[tokio::test]
     async fn the_probe_after_a_save_chooses_an_automatic_count() {
-        for (instances, scope, message) in [
+        for (instances, message) in [
             (
                 Some(1),
-                CapacityScope::ContextOnly,
                 "Settings applied. Measuring the context for the new instance count (probe run \
                  r9); `quip probe --status` shows its progress.",
             ),
             (
                 None,
-                CapacityScope::Full,
-                "Settings applied. Measuring this Mac's capacity, which chooses the instance \
-                 count (probe run r9); `quip probe --status` shows its progress.",
+                "Settings applied. Measuring this Mac’s capacity to choose the instance count \
+                 (probe run r9). Use `quip probe --status` to follow progress.",
             ),
         ] {
             let (_root, session, snapshot) = saved_session(omlx_settings(instances));
@@ -4314,11 +4409,259 @@ enabled = true
                         retry: None,
                     },
                     stamp,
-                    None,
+                    session.probe_target(None),
                 )
                 .await;
             assert_eq!(applied.message, message);
-            assert_eq!(started_scopes(&daemon.await.unwrap()), [scope]);
+            let asked = daemon.await.unwrap();
+            if instances.is_some() {
+                assert_eq!(started_scopes(&asked), [CapacityScope::ContextOnly]);
+            } else {
+                assert_bound_probe(&asked, automatic_probe(&snapshot));
+            }
+        }
+    }
+
+    fn automatic_probe(snapshot: &SettingsSnapshot) -> CapacityCommand {
+        CapacityCommand::ProbeAutomaticMac {
+            revision: snapshot.stamp.revision,
+            digest: snapshot.stamp.digest.clone(),
+            model: snapshot
+                .settings
+                .execution
+                .managed_model()
+                .unwrap()
+                .to_owned(),
+        }
+    }
+
+    fn assert_bound_probe(asked: &[ClientAction], expected: CapacityCommand) {
+        use quip_types::LifecycleCommand::Inspect;
+        // The settings inspection and the binding check use the same socket.
+        assert!(
+            matches!(
+                asked,
+                [ClientAction::Lifecycle(Inspect), ClientAction::Lifecycle(Inspect),
+                 ClientAction::Capacity(actual)] if **actual == expected
+            ),
+            "{asked:?}"
+        );
+    }
+
+    fn saved_rows() -> Settings {
+        let mut settings = omlx_settings(None);
+        settings.capacity.plan = Some(quip_runtime::capacity::elastic::CapacityPlanSettings::rows(
+            4, 65_536,
+        ));
+        settings
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn checking_an_unchanged_plan_from_settings_uses_the_displayed_revision() {
+        let (_root, session, snapshot) = saved_session(saved_rows());
+        let model = snapshot
+            .settings
+            .execution
+            .managed_model()
+            .unwrap()
+            .to_owned();
+        let identity = crate::fake_daemon::identity(&session.paths, true);
+        session
+            .store
+            .record_applied(
+                &session.paths.state,
+                Some(&snapshot),
+                &snapshot.settings,
+                &identity,
+                1,
+            )
+            .unwrap();
+        let mut status = probe_status();
+        status.probe_model = Some(model.clone());
+        let daemon =
+            crate::fake_daemon::serve_connections(&session.paths, 2, move |action| match action {
+                ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect) => {
+                    Ok(crate::fake_daemon::lifecycle(identity.clone()))
+                }
+                ClientAction::GetDisplayProfile => Ok(ServerResult::DisplayProfile(None)),
+                ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(status.clone()))),
+                other => panic!("unexpected request {other:?}"),
+            });
+        let session = Arc::new(session);
+        let applied = session
+            .clone()
+            .save_and_probe(None, SaveControl::new().0)
+            .await
+            .unwrap();
+        assert!(
+            applied.message.contains("probe run r9"),
+            "{}",
+            applied.message
+        );
+        assert_eq!(session.store.load().unwrap().stamp, snapshot.stamp);
+        let asked = daemon.await.unwrap();
+        assert!(matches!(
+            &asked[..2],
+            [ClientAction::Lifecycle(_), ClientAction::GetDisplayProfile]
+        ));
+        assert_bound_probe(
+            &asked[2..],
+            CapacityCommand::ProbePlan {
+                revision: snapshot.stamp.revision,
+                digest: snapshot.stamp.digest,
+                model,
+                sequences: 4,
+                window_tokens: 65_536,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_plan_probe_binds_the_model_rows_window_and_exact_revision() {
+        for (fixed, case) in [
+            (true, "accepted"),
+            (true, "old daemon"),
+            (true, "no model"),
+            (true, "wrong model"),
+            (true, "no run"),
+            (false, "old daemon"),
+            (false, "plan added"),
+        ] {
+            let settings = if fixed {
+                saved_rows()
+            } else {
+                omlx_settings(None)
+            };
+            let (_root, session, snapshot) = saved_session(settings);
+            let model = snapshot
+                .settings
+                .execution
+                .managed_model()
+                .unwrap()
+                .to_owned();
+            let identity = crate::fake_daemon::identity(&session.paths, true);
+            session
+                .store
+                .record_applied(
+                    &session.paths.state,
+                    Some(&snapshot),
+                    &snapshot.settings,
+                    &identity,
+                    1,
+                )
+                .unwrap();
+            let expected = if fixed {
+                CapacityCommand::ProbePlan {
+                    revision: snapshot.stamp.revision,
+                    digest: snapshot.stamp.digest.clone(),
+                    model: model.clone(),
+                    sequences: 4,
+                    window_tokens: 65_536,
+                }
+            } else {
+                automatic_probe(&snapshot)
+            };
+            let mut status = probe_status();
+            status.probe_model = Some(model);
+            match case {
+                "no model" => status.probe_model = None,
+                "wrong model" => status.probe_model = Some("other".into()),
+                "no run" => status.run = None,
+                _ => {}
+            }
+            let store = session.store.clone();
+            let stamp = snapshot.stamp.clone();
+            let mut inspections = 0;
+            let daemon = crate::fake_daemon::serve(&session.paths, move |action| match action {
+                ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect) => {
+                    inspections += 1;
+                    if case == "plan added" && inspections == 2 {
+                        store.update(&stamp, saved_rows()).unwrap();
+                    }
+                    Ok(crate::fake_daemon::lifecycle(identity.clone()))
+                }
+                ClientAction::Capacity(_) if case == "plan added" => {
+                    assert_ne!(store.load().unwrap().stamp, stamp);
+                    Err(quip_types::ProtocolError::new(
+                        quip_types::ErrorCode::Conflict,
+                        "saved settings changed",
+                    ))
+                }
+                ClientAction::Capacity(_) if case == "old daemon" => {
+                    Err(quip_types::ProtocolError::new(
+                        quip_types::ErrorCode::InvalidRequest,
+                        "unknown request",
+                    ))
+                }
+                ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(status.clone()))),
+                other => panic!("unexpected request {other:?}"),
+            });
+            let mut edit = draft(&snapshot.settings);
+            if case == "plan added" {
+                // The user confirmed removal and asked to measure Automatic.
+                edit.fixed_rows = fixed_rows(&saved_rows());
+                edit.fixed_rows.as_mut().unwrap().remove = true;
+            }
+            let target = session.probe_target((case != "accepted").then_some(&edit));
+            let applied = session
+                .probe_saved(settings_applied(None, None), Some(snapshot.stamp), target)
+                .await;
+            assert_bound_probe(&daemon.await.unwrap(), expected);
+            let message = applied.message;
+            assert!(!message.contains("choose the instance count"), "{message}");
+            assert!(!message.contains("`quip probe`"), "{message}");
+            match case {
+                "accepted" => {
+                    assert!(message.contains("4 concurrent requests at 65,536 tokens each"));
+                    assert!(message.contains("probe run r9"));
+                }
+                "old daemon" => assert!(message.contains("Update Quip"), "{message}"),
+                "plan added" => assert!(message.contains("saved settings changed"), "{message}"),
+                _ => assert!(message.contains("could not confirm"), "{message}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_plan_probe_cannot_follow_a_concurrent_plan_edit() {
+        for case in ["removed", "added", "count", "window", "model"] {
+            let before = if case == "added" {
+                omlx_settings(None)
+            } else {
+                saved_rows()
+            };
+            let (_root, session, snapshot) = saved_session(before);
+            let mut edit = draft(&snapshot.settings);
+            edit.auto_update = !edit.auto_update;
+            let mut changed = saved_rows();
+            match case {
+                "removed" => changed.capacity.plan = None,
+                "count" => changed.capacity.plan.as_mut().unwrap().copies[0].sequences = Some(2),
+                "window" => changed.capacity.plan.as_mut().unwrap().window_tokens = Some(32_768),
+                "model" => {
+                    let ExecutionSettings::ManagedOmlx(mac) = &mut changed.execution else {
+                        unreachable!()
+                    };
+                    mac.model = "qwen4-standard".into();
+                }
+                _ => {}
+            }
+            session.store.update(&snapshot.stamp, changed).unwrap();
+            let identity = crate::fake_daemon::identity(&session.paths, true);
+            let daemon = probe_daemon(&session.paths, identity);
+            let applied = Arc::new(session)
+                .save_and_probe(Some(edit), SaveControl::new().0)
+                .await
+                .unwrap();
+            assert!(applied.message.contains(PLAN_CHANGED), "{case}");
+            assert!(
+                daemon
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|action| !matches!(action, ClientAction::Capacity(_)))
+            );
         }
     }
 
@@ -4356,7 +4699,7 @@ enabled = true
                 .probe_saved(
                     settings_applied(None, None),
                     Some(snapshot.stamp.clone()),
-                    Some((confirmed, choice.clone())),
+                    Some(ProbeTarget::Gpus(confirmed, choice.clone())),
                 )
                 .await;
             let requests = daemon.await.unwrap();
@@ -4521,13 +4864,13 @@ enabled = true
                     retry: None,
                 },
                 Some(snapshot.stamp),
-                None,
+                session.probe_target(None),
             )
             .await;
         assert_eq!(
             applied.message,
-            "Settings saved. Restart the foreground daemon to apply them. Run `quip probe` once \
-             the daemon runs these settings."
+            "Settings saved. Restart the foreground daemon to apply them. Reopen /settings to \
+             check the saved plan once the daemon runs these settings."
         );
         let asked = daemon.await.unwrap();
         assert!(

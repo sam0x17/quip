@@ -864,10 +864,15 @@ impl EngineRoutes {
         }
     }
 
+    /// A probe can hold requests even when no generation can serve them.
+    fn has_published_generation(&self) -> bool {
+        self.current.lock().expect("engine routes mutex").is_some()
+    }
+
     /// Whether a model request can expect an engine: one is published, or a
     /// capacity probe holds requests until production is back.
     pub fn is_available(&self) -> bool {
-        self.current.lock().expect("engine routes mutex").is_some()
+        self.has_published_generation()
             || self.dispatch.probing.load(Ordering::Acquire)
             || self.windows.switching.load(Ordering::Acquire)
     }
@@ -2811,13 +2816,7 @@ impl Managed {
 
     async fn start(&mut self, paths: &RuntimePaths) -> Result<()> {
         self.release_retired()?;
-        if self
-            .routes
-            .current
-            .lock()
-            .expect("engine routes mutex")
-            .is_some()
-        {
+        if self.routes.has_published_generation() {
             return Ok(());
         }
         if self.process.is_some() {
@@ -2846,7 +2845,7 @@ impl Managed {
             .launch_selected_inventory(paths, models.as_deref(), devices.as_deref())
             .await?;
         self.process = Some(process);
-        self.publish_generation(paths, config, models.is_some(), true)
+        self.publish_generation(paths, config, models.is_some(), true, None)
             .await?;
         if models.is_some() {
             // The pending preview could have changed while shutdown was deferred.
@@ -2880,10 +2879,20 @@ impl Managed {
         only: Option<&[String]>,
         devices: Option<&super::linux_managed::LaunchedGpus>,
     ) -> Result<()> {
+        self.relaunch_checked(paths, only, devices, None).await
+    }
+
+    async fn relaunch_checked(
+        &mut self,
+        paths: &RuntimePaths,
+        only: Option<&[String]>,
+        devices: Option<&super::linux_managed::LaunchedGpus>,
+        saved: Option<&probe::SavedPlan>,
+    ) -> Result<()> {
         self.release_retired()?;
         let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
         self.process = Some(process);
-        self.publish_generation(paths, config, only.is_some(), false)
+        self.publish_generation(paths, config, only.is_some(), false, saved)
             .await?;
         self.relaunch_pending = None;
         Ok(())
@@ -2896,8 +2905,14 @@ impl Managed {
         mut config: ExecutionConfig,
         keep_pending: bool,
         enable: bool,
+        saved: Option<&probe::SavedPlan>,
     ) -> Result<()> {
-        let result = self.commit_generation(paths, &mut config, keep_pending, enable);
+        // The plan may have changed while acquiring the engine lease or
+        // starting the new process. Discard it before publishing routes.
+        let result = saved
+            .map(|saved| saved.check_generation(&paths.state, &self.plan, &config))
+            .transpose()
+            .and_then(|_guard| self.commit_generation(paths, &mut config, keep_pending, enable));
         if result.is_err()
             && let Some(process) = &mut self.process
         {

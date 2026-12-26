@@ -1241,6 +1241,297 @@ async fn a_probe_that_cannot_drain_defers_and_a_second_start_is_refused() {
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn a_saved_plan_cannot_change_while_waiting_or_measuring() {
+    use crate::capacity::elastic::CapacityPlanSettings;
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.initialize().await;
+    harness.measure(1, 524_288);
+    let previous = harness.receipt().unwrap();
+    let store = SettingsStore::open(&harness.paths.config).unwrap();
+    let managed = ManagedOmlxSettings::new(harness.python.join("python"));
+    let model = managed.model.clone();
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    settings.capacity.plan = Some(CapacityPlanSettings::rows(2, 65_536));
+    let saved = store.initialize(settings.clone()).unwrap();
+    let command = |stamp: &crate::SettingsStamp, count| CapacityCommand::ProbePlan {
+        revision: stamp.revision,
+        digest: stamp.digest.clone(),
+        model: model.clone(),
+        sequences: count,
+        window_tokens: 65_536,
+    };
+    harness.live_settings = true;
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    let original = engine(&mut client, EngineCommand::Status).await.unwrap();
+    let wrong = command(&saved.stamp, 4);
+    let error = ask(&mut client, ClientAction::Capacity(Box::new(wrong)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+
+    // Keep an ordinary request open until a different plan is saved.
+    let running = turn_run(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(begin_turn(&session))),
+        )
+        .await,
+    );
+    let (mut stream, _) = upstream.chat().await;
+    capacity(&mut client, command(&saved.stamp, 2)).await;
+    run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
+    settings.capacity.plan = Some(CapacityPlanSettings::rows(4, 65_536));
+    let edited = store.update(&saved.stamp, settings.clone()).unwrap();
+    sse(&mut stream, &answer("Done.")).await;
+    assert_eq!(
+        settled(&mut client, running.id).await.state,
+        RunState::Completed
+    );
+    let refused = finished(&mut client).await;
+    assert_eq!(refused.phase, CapacityPhase::Deferred, "{refused:?}");
+    assert!(
+        refused
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("saved Mac capacity plan")
+    );
+    let unchanged = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(unchanged.process_id, original.process_id);
+    assert_eq!(harness.receipt(), Some(previous.clone()));
+    let stale = command(&saved.stamp, 2);
+    let error = ask(&mut client, ClientAction::Capacity(Box::new(stale)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+
+    // If the selection disappears after the trial starts, the result
+    // cannot replace the old measurement or turn into an ordinary run.
+    capacity(&mut client, command(&edited.stamp, 4)).await;
+    let pid = bounded(harness.script.measuring()).await;
+    settings.capacity.plan = None;
+    store.update(&edited.stamp, settings).unwrap();
+    harness.script.release();
+    let rejected = finished(&mut client).await;
+    assert_eq!(rejected.phase, CapacityPhase::Failed, "{rejected:?}");
+    assert!(
+        rejected
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("saved Mac capacity plan")
+    );
+    assert_eq!(harness.receipt(), Some(previous));
+    assert!(!alive(pid));
+    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_fixed_plan_during_automatic_relaunch_rolls_back_the_measurement() {
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.initialize().await;
+    harness.measure(1, 524_288);
+    let previous = harness.receipt().unwrap();
+    let store = SettingsStore::open(&harness.paths.config).unwrap();
+    let managed = ManagedOmlxSettings::new(harness.python.join("python"));
+    let model = managed.model.clone();
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    let saved = store.initialize(settings.clone()).unwrap();
+    harness.live_settings = true;
+    let mut client = harness.start().await;
+    harness.script.hold_launch();
+    harness.script.release();
+    let command = CapacityCommand::ProbeAutomaticMac {
+        revision: saved.stamp.revision,
+        digest: saved.stamp.digest.clone(),
+        model,
+    };
+    capacity(&mut client, command.clone()).await;
+    bounded(harness.script.launch_held()).await;
+    assert_ne!(harness.receipt(), Some(previous.clone()));
+    settings.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
+        2, 65_536,
+    ));
+    store.update(&saved.stamp, settings).unwrap();
+    harness.script.let_launch();
+    let refused = finished(&mut client).await;
+    assert_eq!(refused.phase, CapacityPhase::Failed, "{refused:?}");
+    assert!(
+        refused
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("previous limits are restored")
+    );
+    assert_eq!(harness.receipt(), Some(previous));
+    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    let error = ask(&mut client, ClientAction::Capacity(Box::new(command)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    harness.stop().await;
+}
+
+/// Save the exact model and plan the daemon will be asked to check.
+fn save_mac_probe(harness: &mut Harness, rows: Option<(u8, u64)>) -> CapacityCommand {
+    use crate::capacity::elastic::CapacityPlanSettings;
+    let managed = ManagedOmlxSettings::new(harness.python.join("python"));
+    let model = managed.model.clone();
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    settings.capacity.plan = rows.map(|(count, window)| CapacityPlanSettings::rows(count, window));
+    let store = SettingsStore::open(&harness.paths.config).unwrap();
+    let crate::SettingsStamp { revision, digest } = store.initialize(settings).unwrap().stamp;
+    harness.live_settings = true;
+    match rows {
+        Some((sequences, window_tokens)) => CapacityCommand::ProbePlan {
+            revision,
+            digest,
+            model,
+            sequences,
+            window_tokens,
+        },
+        None => CapacityCommand::ProbeAutomaticMac {
+            revision,
+            digest,
+            model,
+        },
+    }
+}
+
+/// A different measurement can have identical limits and model. The
+/// accepted launch and the run must refer to the same base receipt.
+#[tokio::test]
+async fn a_saved_mac_probe_publishes_only_its_own_measurement() {
+    use crate::capacity::elastic::rows_check;
+    for rows in [None, Some((4, 131_072))] {
+        for replaced in [false, true] {
+            let mut harness = Harness::new(Some(ScriptedResult {
+                context_tokens: 729_088,
+                instances: 1,
+            }));
+            harness.initialize().await;
+            harness.measure(1, 524_288);
+            let command = save_mac_probe(&mut harness, rows);
+            let mut client = harness.start().await;
+            harness.script.hold_launch();
+            harness.script.release();
+            let started = capacity(&mut client, command).await.run.unwrap();
+            bounded(harness.script.launch_held()).await;
+            let state = &harness.paths.state;
+            let candidate = read_probe_run(state).unwrap().unwrap().candidate.unwrap();
+            assert_eq!(candidate.context_tokens, 729_088);
+            assert_eq!(harness.receipt().as_ref(), Some(&candidate));
+
+            let mut current = candidate.clone();
+            if replaced {
+                current.measured_at_ms += 1;
+                write_receipt(state, &current).unwrap();
+            }
+            // Scripted measurements produce only the base receipt. Give
+            // the selected base a matching, valid four-row check, so even
+            // a competing measurement can launch the requested layout.
+            if rows.is_some() {
+                rows_check::save_fixture(state, &current);
+            }
+            harness.script.let_launch();
+            let run = finished(&mut client).await;
+            assert_eq!(run.run_id, started.run_id);
+            assert_eq!(harness.receipt().as_ref(), Some(&current));
+            let applied = read_applied(state).unwrap().unwrap();
+            let window = rows.map_or(current.context_tokens, |(_, window)| window);
+            assert_eq!(applied.context_tokens, window);
+            if rows.is_some() {
+                assert!(rows_check::applied_to(state, &current, &applied));
+            } else {
+                assert_eq!(applied.receipt_digest, Some(current.digest()));
+            }
+            let history = read_capacity_history(state).unwrap().unwrap_or_default();
+            if replaced {
+                assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+                assert!(run.after.is_none());
+                assert!(history.events.is_empty());
+                assert!(run.detail.as_deref().unwrap().contains("left untouched"));
+            } else {
+                assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+                assert_eq!(run.after.unwrap().context_tokens, window);
+                assert_eq!(history.events.len(), 1);
+                assert_eq!(history.events[0].run_id, run.run_id);
+            }
+            harness.stop().await;
+        }
+    }
+}
+
+/// A stopped engine can preview an ordinary measurement. A scripted
+/// measurement without a matching rows check cannot authorize a fixed
+/// plan, even when the ordinary ceiling would leave plenty of room.
+#[tokio::test]
+async fn a_stopped_mac_probe_cannot_substitute_ordinary_capacity_for_fixed_rows() {
+    for rows in [None, Some((4, 131_072))] {
+        let mut harness = Harness::new(Some(ScriptedResult {
+            context_tokens: 729_088,
+            instances: 1,
+        }));
+        harness.initialize().await;
+        harness.measure(1, 524_288);
+        let previous = harness.receipt().unwrap();
+        harness.inhibit();
+        let command = save_mac_probe(&mut harness, rows);
+        let mut client = harness.start().await;
+        let state = &harness.paths.state;
+        let generations = harness.generations();
+        let applied = read_applied(state).unwrap();
+        harness.script.release();
+        capacity(&mut client, command).await;
+        let run = finished(&mut client).await;
+        let candidate = read_probe_run(state).unwrap().unwrap().candidate.unwrap();
+        assert_eq!(candidate.context_tokens, 729_088);
+        assert_eq!(read_applied(state).unwrap(), applied);
+        assert_eq!(harness.generations(), generations);
+        let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+        assert!(status.inhibited);
+        assert!(status.process_id.is_none());
+        let history = read_capacity_history(state).unwrap().unwrap_or_default();
+        let expected = if rows.is_some() {
+            assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+            assert!(!run.applies_at_next_start);
+            assert!(run.after.is_none());
+            assert!(history.events.is_empty());
+            previous
+        } else {
+            assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+            assert!(run.applies_at_next_start);
+            assert_eq!(run.after.unwrap().context_tokens, candidate.context_tokens);
+            assert_eq!(history.events.len(), 1);
+            assert!(history.events[0].applies_at_next_start);
+            candidate
+        };
+        assert_eq!(harness.receipt().as_ref(), Some(&expected));
+        let shown = capacity(&mut client, CapacityCommand::Status).await;
+        assert_eq!(
+            shown.current.unwrap().context_tokens,
+            expected.context_tokens
+        );
+        engine(&mut client, EngineCommand::Start).await.unwrap();
+        let launched = read_applied(state).unwrap().unwrap();
+        assert_eq!(launched.receipt_digest, Some(expected.digest()));
+        harness.stop().await;
+    }
+}
+
 /// Cancelling a pending or measuring probe, or a measurement that fails,
 /// keeps the receipt that was in place and brings production back with
 /// it; the probe engine's process group is gone.
@@ -1264,9 +1555,16 @@ async fn an_ended_probe_restores_the_old_receipt_and_production() {
     );
     let (mut stream, _) = upstream.chat().await;
     capacity(&mut client, start(CapacityStart::TurnBoundary)).await;
-    run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
-    capacity(&mut client, CapacityCommand::Cancel).await;
+    let pending = run_until(&mut client, |run| run.phase == CapacityPhase::Pending).await;
+    let cancel = CapacityCommand::CancelObserved {
+        run_id: pending.run_id,
+    };
+    capacity(&mut client, cancel.clone()).await;
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
+    let stale = ask(&mut client, ClientAction::Capacity(Box::new(cancel)))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Conflict);
     sse(&mut stream, &answer("Done.")).await;
     settled(&mut client, running.id).await;
 

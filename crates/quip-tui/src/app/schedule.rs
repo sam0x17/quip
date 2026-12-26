@@ -163,6 +163,7 @@ impl App {
             || self.chat_model_needs_tick()
             || self.settings_pending()
             || self.install_requests_pending()
+            || self.probe.retry_reads
             || self.downloading_in_terminal()
             || self.model_catalog_reading()
             || self.preference_writes.saving()

@@ -34,6 +34,7 @@ use crate::{
         auto_probe::{
             AutoProbeInputs, AutoProbeRecord, AutoProbeSkip, auto_probe_due, write_auto_probe,
         },
+        elastic::rows_check::Rows,
         host::{DetectedGpus, GpuFacts, HostFacts},
         probe::{
             DEFAULT_PROBE_WAIT, ProbeCancel, ProbeController, ProbeHost, ProbeMode, ProbeOutcome,
@@ -130,7 +131,11 @@ impl ProbeHandle {
 
     /// The server checks this on the same handle that receives cancellation.
     pub fn matches_run(&self, model: &str, run_id: &str) -> bool {
-        self.probe_model == model && self.run_id == run_id
+        self.probe_model == model && self.observed_run(run_id)
+    }
+
+    pub fn observed_run(&self, run_id: &str) -> bool {
+        self.run_id == run_id
     }
 
     /// Cancel the probe for `stop`. The run ends through `Restoring` and
@@ -605,6 +610,38 @@ impl EngineController {
         .await
     }
 
+    pub(crate) async fn begin_plan_probe(
+        self,
+        paths: &RuntimePaths,
+        stamp: crate::SettingsStamp,
+        model: String,
+        request: Option<(u8, u64)>,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        let rows = match request
+            .map(|(count, window)| Rows::new(count, window))
+            .transpose()
+        {
+            Ok(rows) => rows,
+            Err(reason) => {
+                return Err(Box::new((
+                    self,
+                    protocol(ErrorCode::InvalidRequest, reason),
+                )));
+            }
+        };
+        self.begin_run(
+            paths,
+            RunKind::Measure(CapacityProbeRequest::default()),
+            Some(ProbeCheck::Plan(SavedPlan {
+                stamp,
+                model,
+                rows,
+                receipt: None,
+            })),
+        )
+        .await
+    }
+
     pub(crate) async fn begin_saved_gpu_probe(
         self,
         paths: &RuntimePaths,
@@ -734,6 +771,21 @@ impl EngineController {
         let routes = managed.routes.clone();
         let run_id = CommandId::new().to_string();
         let plan = managed.plan.clone();
+        // The inventory and engine status reads can yield while a second
+        // editor saves a different plan. Keep the exact rows from this
+        // request through measurement, even if the file changes later.
+        let saved_plan = match check {
+            Some(ProbeCheck::Plan(saved)) => {
+                if target.profile.model != saved.model || !saved.matches(&plan) {
+                    return Err(Box::new((
+                        self,
+                        protocol(ErrorCode::Conflict, PLAN_CHANGED),
+                    )));
+                }
+                Some(saved)
+            }
+            _ => None,
+        };
         let launch_gpus = gpus.as_deref().map(LaunchedGpus::selected);
         let previous_gpus = routes.gpus.ordinary();
         let previous_models = managed.process.as_ref().map(|_| routes.served_ids());
@@ -751,15 +803,28 @@ impl EngineController {
                     )),
                     None => {
                         engines::DaemonMeasurement::new(
-                            plan, paths, &run_id, &target, &request, gpus,
+                            plan,
+                            paths,
+                            &run_id,
+                            &target,
+                            &request,
+                            gpus,
+                            saved_plan.as_ref(),
                         )
                         .await
                     }
                 };
                 #[cfg(not(test))]
-                let measurement =
-                    engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request, gpus)
-                        .await;
+                let measurement = engines::DaemonMeasurement::new(
+                    plan,
+                    paths,
+                    &run_id,
+                    &target,
+                    &request,
+                    gpus,
+                    saved_plan.as_ref(),
+                )
+                .await;
                 let mode = if request.full_context {
                     ProbeMode::FullContext
                 } else if request.dry_run {
@@ -823,6 +888,7 @@ impl EngineController {
             controller: self,
             paths: paths.clone(),
             launch_gpus,
+            saved_plan,
             previous_gpus,
             previous_models,
             policy: start,
@@ -876,6 +942,75 @@ fn matches_saved_gpus(
 enum ProbeCheck {
     Model(String),
     Gpus(crate::SettingsStamp),
+    Plan(SavedPlan),
+}
+
+const PLAN_CHANGED: &str =
+    "Quip could not confirm the saved Mac capacity plan. Reopen /settings and review it.";
+
+pub(super) struct SavedPlan {
+    stamp: crate::SettingsStamp,
+    model: String,
+    rows: Option<Rows>,
+    // Filled only after the measured receipt is published.
+    receipt: Option<Box<crate::capacity::CapacityReceipt>>,
+}
+
+impl SavedPlan {
+    pub(super) fn check_generation(
+        &self,
+        state: &Path,
+        plan: &EnginePlan,
+        config: &crate::ExecutionConfig,
+    ) -> crate::Result<crate::capacity::ReceiptGuard> {
+        let rows = config
+            .managed_inference
+            .as_ref()
+            .and_then(|inference| inference.checked_rows(&self.model));
+        self.check_capacity(state, plan, config.launched.as_ref(), rows)
+    }
+
+    /// Check the exact measurement while the writer lock still protects
+    /// the launch or preview. A matching row count alone could be a fallback.
+    fn check_capacity(
+        &self,
+        state: &Path,
+        plan: &EnginePlan,
+        applied: Option<&crate::capacity::AppliedCapacity>,
+        rows: Option<Rows>,
+    ) -> crate::Result<crate::capacity::ReceiptGuard> {
+        use crate::capacity::{ReceiptGuard, current_receipt, elastic::rows_check::applied_to};
+
+        let guard = ReceiptGuard::acquire(state).map_err(super::state_error)?;
+        if !self.matches(plan) {
+            return Err(RuntimeError::State(PLAN_CHANGED.into()));
+        }
+        let matches = self
+            .receipt
+            .as_deref()
+            .zip(applied)
+            .is_some_and(|(base, actual)| {
+                current_receipt(state, &base.profile).as_ref() == Some(base)
+                    && actual.model == self.model
+                    && rows == self.rows
+                    && if rows.is_some() {
+                        applied_to(state, base, actual)
+                    } else {
+                        actual.receipt_digest.as_deref() == Some(base.digest().as_str())
+                    }
+            });
+        if !matches {
+            return Err(RuntimeError::State(
+                "Quip could not confirm the measured Mac capacity. Check installed models and reopen /settings.".into()
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn matches(&self, plan: &EnginePlan) -> bool {
+        matches!(plan, EnginePlan::Omlx(mac)
+            if mac.probe_model() == self.model && mac.matches_saved_plan(&self.stamp, self.rows))
+    }
 }
 
 /// What a run does once production has stopped.
@@ -924,6 +1059,7 @@ struct DaemonHost {
     /// Apply on the measured GPUs. The watcher handles a later settings edit
     /// as a separate switch once this generation is published.
     launch_gpus: Option<LaunchedGpus>,
+    saved_plan: Option<SavedPlan>,
     /// Revoking the routes when production stops clears this snapshot.
     previous_gpus: Option<LaunchedGpus>,
     previous_models: Option<Vec<String>>,
@@ -1048,7 +1184,30 @@ impl Managed {
         &self,
         paths: &RuntimePaths,
         expected: Option<&LaunchedGpus>,
+        saved: Option<&SavedPlan>,
     ) -> Result<(), String> {
+        if let Some(saved) = saved {
+            let EnginePlan::Omlx(plan) = self.plan.as_ref() else {
+                return Err(PLAN_CHANGED.into());
+            };
+            let endpoint =
+                quip_models::EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
+                    .map_err(|error| error.to_string())?;
+            let plan = plan.clone();
+            let state = paths.state.clone();
+            let (config, applied, rows) =
+                tokio::task::spawn_blocking(move || plan.preview_capacity(endpoint, &state))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+            let _guard = saved
+                .check_capacity(&paths.state, &self.plan, applied.as_ref(), rows)
+                .map_err(|error| error.to_string())?;
+            self.routes
+                .show_capacity(Arc::new(GenerationCapacity::new(&config)));
+            self.routes.inventory().clear();
+            return Ok(());
+        }
         let (EnginePlan::Llama(plan), Some(snapshot)) = (
             self.plan.as_ref(),
             expected.filter(|snapshot| snapshot.probe_receipt.is_some()),
@@ -1130,8 +1289,10 @@ impl ProbeHost for DaemonHost {
     }
 
     async fn stop_production(&mut self) -> Result<(), ProductionError> {
+        self.check_plan().map_err(ProductionError::Busy)?;
+        let saved_plan = &self.saved_plan;
         let (wait, cancel, policy) = (self.wait, self.cancel.clone(), self.policy);
-        let managed = self.managed();
+        let managed = self.controller.managed.as_mut().expect("a managed probe");
         let routes = managed.routes.clone();
         routes.check_probe_stop()?;
         // A waiter can cancel while the probe acquires the transition
@@ -1179,6 +1340,12 @@ impl ProbeHost for DaemonHost {
         };
         // Status and listener checks also yield to other tasks.
         routes.check_probe_stop()?;
+        if saved_plan
+            .as_ref()
+            .is_some_and(|saved| !saved.matches(&managed.plan))
+        {
+            return Err(ProductionError::Busy(PLAN_CHANGED.into()));
+        }
         routes.revoke();
         if let Err(error) = process.stop_prepared(permit).await {
             // Keep an unreaped router under observation. Restoration must
@@ -1194,10 +1361,26 @@ impl ProbeHost for DaemonHost {
             .map_err(|error| ProductionError::Failed(error.to_string()))
     }
 
+    fn check_plan(&self) -> Result<(), String> {
+        if let Some(saved) = &self.saved_plan {
+            let managed = self.controller.managed.as_ref().expect("a managed probe");
+            if !saved.matches(&managed.plan) {
+                return Err(PLAN_CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
     async fn launch_measured(
         &mut self,
         receipt: &crate::capacity::CapacityReceipt,
     ) -> Result<(), String> {
+        // A save can race receipt publication. Use the normal rollback
+        // path before launching a generation with a different plan.
+        self.check_plan()?;
+        if let Some(saved) = &mut self.saved_plan {
+            saved.receipt = Some(Box::new(receipt.clone()));
+        }
         if let Some(snapshot) = self.launch_gpus.as_mut() {
             snapshot.probe_receipt = Some(receipt.digest());
         } else if matches!(self.managed().plan.as_ref(), EnginePlan::Llama(_)) {
@@ -1219,10 +1402,20 @@ impl ProbeHost for DaemonHost {
         let flags = self.flags.clone();
         let expected = self.launch_gpus.clone();
         let models = self.previous_models.clone();
-        let managed = self.managed();
+        let managed = self.controller.managed.as_mut().expect("a managed probe");
+        let saved = self.saved_plan.as_ref();
         if managed.process.is_some() {
-            // Production never stopped.
-            return Ok(());
+            // A failed stop can leave the exit monitor holding a process
+            // whose routes were withdrawn or never published. Keep the
+            // handle and never start a second process over it.
+            if managed.routes.has_published_generation() {
+                return Ok(());
+            }
+            return Err(
+                "Quip could not confirm the previous engine exited. Check `quip engine status` \
+                 and wait for it to exit before retrying"
+                    .into(),
+            );
         }
         if flags.inhibit.load(Ordering::Acquire) || managed.inhibited {
             // `quip engine stop` asked for this, and production must stay
@@ -1233,14 +1426,14 @@ impl ProbeHost for DaemonHost {
                 eprintln!("quip: could not record that the engine was stopped: {error}");
             }
             managed
-                .show_probe_capacity(&paths, expected.as_ref())
+                .show_probe_capacity(&paths, expected.as_ref(), saved)
                 .await?;
             self.left_stopped = true;
             return Ok(());
         }
         if flags.skip_relaunch.load(Ordering::Acquire) {
             managed
-                .show_probe_capacity(&paths, expected.as_ref())
+                .show_probe_capacity(&paths, expected.as_ref(), saved)
                 .await?;
             managed.relaunch_pending = Some(Relaunch::Probe {
                 devices: expected.map(Box::new),
@@ -1253,13 +1446,15 @@ impl ProbeHost for DaemonHost {
         if let Some(script) = self.controller.probe_script.clone() {
             script.before_launch().await;
         }
-        self.managed()
-            .relaunch_serving(&paths, models.as_deref(), expected.as_ref())
+        managed
+            .relaunch_checked(&paths, models.as_deref(), expected.as_ref(), saved)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn restore_production(&mut self) -> Result<(), String> {
+        // The approval for a new generation must never block restoration.
+        self.saved_plan = None;
         // A failed apply has already rolled back the receipt. Cancellation
         // and dry runs also bring back the last ordinary generation.
         if let Some(previous) = self.previous_gpus.take() {

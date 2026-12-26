@@ -1535,12 +1535,18 @@ Use the exact token count in the file. Every ordinary chat, including
 the parent chat, shares that limit. Quip leaves dedicated 1M chat
 validation and queueing separate.
 
-Run `quip probe` explicitly after saving. Quip first measures the
-capacity of one copy. It then checks recall, memory use and concurrent
-replies. All requests in a batch must produce visible text during a
-common interval. Quip also checks that the last text from each request
-arrives within a two-second span and that the streams finish within a
-two-second span.
+In `/settings`, select **Check saved plan**, review the request count
+and context, then choose **Apply and probe**. This keeps the plan in
+place. The daemon checks the saved revision, file contents and model
+before stopping the engine and before applying the result. If another
+editor changes the settings, reopen `/settings` to review them.
+After a manual edit, you can also run `quip probe` from the shell.
+
+Quip first measures the capacity of one copy. It then checks recall,
+memory use and concurrent replies. All requests in a batch must produce
+visible text during a common interval. Quip also checks that the last
+text from each request arrives within a two-second span and that the
+streams finish within a two-second span.
 
 For a 128K or 256K plan, the concurrency check ends with one full
 request alongside 64K requests in the remaining slots. Each chat keeps
@@ -11222,8 +11228,15 @@ start `quip probe --context-only` and `--dry-run`, and **Start probe** runs
 the default full probe. `/probe instances` decides as `quip probe
 --instances-only` does: for a pinned, unchanged or Linux count it says why
 and starts nothing, and when the automatic count would change it starts the
-full probe that measures it. `/probe status` and `/probe cancel` match
-`--status` and `--cancel`. The terminal also reads the daemon's capacity in
+full probe that measures it.
+
+Use `/probe status` to review the current run. Press `c` in the progress
+view or use `/probe cancel` to cancel that run. If a different probe
+starts, review the new run before cancelling it. The CLI also checks the
+run ID when you use `quip probe --cancel` or press Ctrl+C while following
+a probe. A late request cannot stop a replacement run.
+
+The terminal also reads the daemon's capacity in
 the background once a chat opens, when `/model` opens, after a settings save
 and on a new connection, so a restarted daemon or a probe started elsewhere
 shows, and asks a running probe for its progress once a second however the

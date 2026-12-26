@@ -824,6 +824,9 @@ fn a_replacement_install_waits_for_its_own_receipt() {
             };
             update(&mut app, late, &tx);
             assert_eq!(install_command(&app), second);
+            // The capacity check queued on opening the panel must wait
+            // for both the withdrawal and the new install.
+            assert!(app.probe.check);
             assert!(!notices(&mut app).join(" ").contains("stale failure"));
             assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
             install_tick(&mut app, &tx);
@@ -855,6 +858,18 @@ fn a_replacement_install_waits_for_its_own_receipt() {
             );
             assert!(screen(&app, 110).contains(" Downloading model"));
             assert!(app.models.installs.waiting.is_empty());
+            // Let the watch update through, then ensure the deferred
+            // read survives and is issued exactly once.
+            let mut checks = 0;
+            for _ in 0..3 {
+                while let Ok(action) = rx.try_recv() {
+                    checks += usize::from(matches!(action, Action::CapacityCheck));
+                }
+                install_tick(&mut app, &tx);
+            }
+            assert_eq!(checks, 1);
+            assert!(!app.probe.check);
+            assert!(!app.probe.retry_reads);
         }
     }
 }

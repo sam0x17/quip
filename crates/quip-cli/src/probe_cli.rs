@@ -796,6 +796,20 @@ const INTERRUPTED: i32 = 130;
 /// any command Ctrl-C ends.
 const STOPPED_FOLLOWING: i32 = INTERRUPTED;
 
+/// The status poll is not a lease. A later Ctrl-C must refer to the
+/// exact probe that the user saw, even when another run has since started.
+async fn cancel_observed(client: &mut impl CapacityClient, run_id: &str) -> Result<CapacityStatus> {
+    let status = client
+        .request(CapacityCommand::CancelObserved {
+            run_id: run_id.to_owned(),
+        })
+        .await?;
+    if status.run.as_ref().is_none_or(|run| run.run_id != run_id) {
+        return Err("Cancellation could not be confirmed. Check `quip probe --status`.".into());
+    }
+    Ok(status)
+}
+
 /// Start, apply or cancel what `args` asks for and follow the run until it
 /// ends, cancelling it at the first interrupt and no longer following it at
 /// the second. Returns the final status, or `None` when `--cancel` found
@@ -822,7 +836,7 @@ pub(crate) async fn follow_command(
             output.status(&current)?;
             return Ok(None);
         };
-        let status = client.request(CapacityCommand::Cancel).await?;
+        let status = cancel_observed(client, &run.run_id).await?;
         output.line(&format!("Cancelling probe run {}.", run.run_id))?;
         output.event(&status, clock.now())?;
         (run.run_id, current.current)
@@ -866,7 +880,7 @@ pub(crate) async fn follow_command(
                     "Cancelling the probe; production comes back with its limits. Press Ctrl-C \
                      again to stop waiting.",
                 )?;
-                output.wait_for_update(client.request(CapacityCommand::Cancel), &mut clock).await?;
+                output.wait_for_update(cancel_observed(client, &run_id), &mut clock).await?;
             }
             () = clock.sleep(POLL) => {}
         }

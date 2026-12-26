@@ -97,13 +97,14 @@ impl DaemonMeasurement {
     /// `gpus`, the inventory read with `target`: every used GPU, in CUDA
     /// order, which the GPU reader and the probe's sampler read. Errors
     /// name what this host lacks.
-    pub(in crate::engine) async fn new(
+    pub(super) async fn new(
         plan: Arc<EnginePlan>,
         paths: &RuntimePaths,
         run_id: &str,
         target: &CapacityTarget,
         request: &CapacityProbeRequest,
         gpus: Option<Arc<DetectedGpus>>,
+        saved: Option<&super::SavedPlan>,
     ) -> Result<Self, String> {
         if request.full_context
             && (!request.dry_run
@@ -146,7 +147,7 @@ impl DaemonMeasurement {
                     && !request.dry_run
                     && !request.include_offload
                 {
-                    omlx.rows_pin()
+                    saved.map_or_else(|| omlx.rows_pin(), |plan| plan.rows)
                 } else {
                     None
                 };

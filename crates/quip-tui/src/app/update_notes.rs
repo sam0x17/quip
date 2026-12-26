@@ -67,6 +67,10 @@ const EDITIONS: &[&[&str]] = &[
         "If you send before a saved chat opens, Quip reminds you to retry.",
         "On Linux, Quip checks each GPU’s memory limit throughout a probe.",
     ],
+    &[
+        "On Mac, use Check saved plan in /settings to test it without removing it.",
+        "Cancelling a probe only stops the run you saw. Use /probe status to review a new one.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

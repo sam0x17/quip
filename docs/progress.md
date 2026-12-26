@@ -4,6 +4,23 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The Mac settings editor can check a saved plan without removing it.
+Quip checks the model, settings revision and file contents, including
+the choice to use automatic sizing. It rechecks that choice after
+waiting for other work. Both the launch and the preview for a stopped
+engine must use the measurement from this run. If a different writer
+replaced it, rollback leaves that newer measurement alone.
+
+The terminal and CLI send the observed probe ID with cancellation.
+A replacement run needs a fresh review. Older daemons can refuse the
+new requests. Quip never retries them as unqualified starts or stops.
+
+An isolated test of the installed Linux client and daemon used one
+inference slot, a simulated SSH connection and a scripted provider.
+A parent and child exchanged a question, answer and result. Esc and
+double Ctrl+C each stopped a child and released the slot. Another
+message succeeded after reconnect. This test used no live model.
+
 A message entered before a saved chat attaches stays in the editor.
 After attachment, a reminder beside the draft shows the submit key.
 The reminder follows only the original chat and draft. A key press or

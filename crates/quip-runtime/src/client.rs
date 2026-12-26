@@ -475,7 +475,10 @@ impl Client {
             ClientAction::Capacity(command) => {
                 matches!(
                     **command,
-                    CapacityCommand::ProbeModel { .. } | CapacityCommand::CancelRun { .. }
+                    CapacityCommand::ProbeModel { .. }
+                        | CapacityCommand::ProbePlan { .. }
+                        | CapacityCommand::ProbeAutomaticMac { .. }
+                        | CapacityCommand::CancelRun { .. }
                 )
             }
             _ => false,

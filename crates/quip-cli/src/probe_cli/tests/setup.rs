@@ -216,7 +216,12 @@ async fn ctrl_c_cancels_only_the_probe_and_keeps_the_fallback() {
     assert_eq!(setup.capacity, SetupCapacity::Ended);
     assert_eq!(
         setup.sent[2..],
-        [CapacityCommand::Cancel, CapacityCommand::Status]
+        [
+            CapacityCommand::CancelObserved {
+                run_id: "r1".into()
+            },
+            CapacityCommand::Status
+        ]
     );
     assert_eq!(
         setup.lines[setup.lines.len() - 2..],

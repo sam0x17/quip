@@ -60,6 +60,12 @@ pub trait ProbeHost: Send {
     /// stop keeps running.
     fn launch_production(&mut self) -> impl Future<Output = Result<(), String>> + Send;
 
+    /// Recheck a user-selected plan before publishing either its row
+    /// measurements or its base receipt.
+    fn check_plan(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Apply a specific receipt. A host that resolves the launch against
     /// fresh hardware facts can check it used this exact measurement.
     fn launch_measured(
@@ -677,6 +683,11 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
 
+        if let Err(reason) = self.host.check_plan() {
+            return self
+                .finish(run, ProbePhase::Failed, outcome.detail(reason))
+                .await;
+        }
         if let Err(error) = measurement.save_rows(&self.state_dir, &receipt) {
             return self
                 .finish(run, ProbePhase::Failed, outcome.record(error))

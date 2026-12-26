@@ -26,31 +26,43 @@ pub(crate) fn paths() -> (tempfile::TempDir, RuntimePaths) {
 /// asked for, in order.
 pub(crate) fn serve(
     paths: &RuntimePaths,
+    answer: impl FnMut(&ClientAction) -> Result<ServerResult, ProtocolError> + Send + 'static,
+) -> tokio::task::JoinHandle<Vec<ClientAction>> {
+    serve_connections(paths, 1, answer)
+}
+
+/// Accept a known number of successive connections to the same daemon.
+pub(crate) fn serve_connections(
+    paths: &RuntimePaths,
+    count: usize,
     mut answer: impl FnMut(&ClientAction) -> Result<ServerResult, ProtocolError> + Send + 'static,
 ) -> tokio::task::JoinHandle<Vec<ClientAction>> {
     let listener = tokio::net::UnixListener::bind(paths.socket()).unwrap();
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
         let mut asked = Vec::new();
-        loop {
-            let mut line = String::new();
-            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-                return asked;
-            }
-            let request: ClientRequest = serde_json::from_str(&line).unwrap();
-            let response = ServerResponse {
-                version: request.version,
-                request_id: request.request_id,
-                result: answer(&request.action),
-            };
-            asked.push(request.action);
-            let mut bytes = serde_json::to_vec(&response).unwrap();
-            bytes.push(b'\n');
-            if stream.write_all(&bytes).await.is_err() {
-                return asked;
+        for _ in 0..count {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let response = ServerResponse {
+                    version: request.version,
+                    request_id: request.request_id,
+                    result: answer(&request.action),
+                };
+                asked.push(request.action);
+                let mut bytes = serde_json::to_vec(&response).unwrap();
+                bytes.push(b'\n');
+                if stream.write_all(&bytes).await.is_err() {
+                    break;
+                }
             }
         }
+        asked
     })
 }
 

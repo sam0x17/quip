@@ -40,6 +40,22 @@ pub enum CapacityCommand {
     /// A separate command keeps an older daemon from silently measuring a
     /// different selection if another editor changed the file.
     ProbeSavedGpus { revision: u64, digest: String },
+    /// Verify the fixed Mac plan the user saved. A daemon that predates
+    /// this command must refuse it instead of starting an ordinary probe.
+    ProbePlan {
+        revision: u64,
+        digest: String,
+        model: String,
+        sequences: u8,
+        window_tokens: u64,
+    },
+    /// Check automatic Mac sizing with no fixed rows. A concurrent
+    /// save must not turn this into a check of a newly pinned plan.
+    ProbeAutomaticMac {
+        revision: u64,
+        digest: String,
+        model: String,
+    },
     /// A separate full-window trial. Older daemons refuse an unknown
     /// command before they can run an ordinary probe or replace its report.
     FullContext {
@@ -53,6 +69,9 @@ pub enum CapacityCommand {
     /// Cancel the running probe. Production comes back with the limits it
     /// had.
     Cancel,
+    /// Cancel only the run shown by a probe status request. Unlike a
+    /// model picker, a connected chat has no local model directory.
+    CancelObserved { run_id: String },
     /// Cancel only the run shown by a model picker. A delayed request
     /// must never cancel a replacement run, even for the same model.
     CancelRun { model: String, run_id: String },

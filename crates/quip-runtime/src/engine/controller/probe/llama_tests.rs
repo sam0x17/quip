@@ -257,6 +257,13 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     bounded(script.measuring()).await;
     // A delayed cancellation from an earlier run cannot stop this one.
     let active = &started.run.as_ref().unwrap().run_id;
+    let stale = CapacityCommand::CancelObserved {
+        run_id: "previous".into(),
+    };
+    let error = ask(&mut client, ClientAction::Capacity(Box::new(stale)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
     for (model, run_id) in [
         (profile.model.as_str(), "previous"),
         ("other", active.as_str()),
@@ -446,6 +453,63 @@ mod gpu_edits {
                 ..Default::default()
             }));
         (plan, store, paths)
+    }
+
+    #[tokio::test]
+    async fn a_retained_process_cannot_stand_in_for_restored_routes() {
+        use super::super::{DEFAULT_PROBE_WAIT, DaemonHost, ProbeCancel, ProbeHost};
+
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _store, paths) = two_gpu_plan(root.path());
+        let runtime = Mutex::new(Some(private(root.path().join("router runtime"))));
+        let launch: RouterLaunch = Arc::new(move |config, others, _| {
+            assert!(others.is_empty());
+            let path = runtime.lock().unwrap().take().expect("unexpected relaunch");
+            Box::pin(launch_fixture_router(config, path))
+        });
+        let (controller, _) = EngineController::initialize(
+            &paths,
+            Some(EnginePlan::Llama(plan.with_launch(launch))),
+            None,
+        )
+        .await
+        .unwrap();
+        let routes = controller.routes().unwrap();
+        let pid = controller.monitor().process_id.unwrap();
+        let mut host = DaemonHost {
+            controller,
+            paths: paths.clone(),
+            launch_gpus: None,
+            saved_plan: None,
+            previous_gpus: None,
+            previous_models: None,
+            policy: CapacityStart::TurnBoundary,
+            wait: DEFAULT_PROBE_WAIT,
+            cancel: ProbeCancel::new(),
+            flags: Arc::default(),
+            guard: None,
+            left_stopped: false,
+        };
+        bounded(host.drained()).await;
+        // A stop refused before revocation leaves the original routes intact.
+        host.restore_production().await.unwrap();
+        // Simulate the state after a rejected launch fails to stop. The
+        // drain barrier keeps requests waiting until the host reopens.
+        routes.revoke();
+        assert!(routes.is_available());
+        let result = host.restore_production().await;
+        host.reopen().await;
+        let retained = host.controller.monitor().process_id;
+        let available = routes.is_available();
+        host.controller
+            .command(&paths, EngineCommand::Stop { force: true })
+            .await
+            .unwrap();
+        assert_eq!(retained, Some(pid));
+        assert!(!available);
+        let error = result.unwrap_err();
+        assert!(error.contains("quip engine status"), "{error}");
+        assert!(error.contains("wait for it to exit"), "{error}");
     }
 
     /// Production starts on FIRST. Save another choice while the probe

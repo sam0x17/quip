@@ -53,6 +53,7 @@ const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply", "Apply and probe", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 const MEMORY_TITLE: &str = "Model memory";
+const CHECK_PLAN_CHOICES: [&str; 3] = ["Back", "Apply and probe", "Other probe options"];
 const PLAN_CHOICES: [&str; 3] = [
     "Keep saved plan",
     "Remove plan and save",
@@ -355,6 +356,7 @@ enum Mode {
     MemoryChange(Box<Draft>),
     /// The proposed replacement lives only on this confirmation page.
     ReplaceRows(Box<Draft>),
+    CheckRows,
     Gpus,
     Unavailable(&'static str, &'static str),
     /// A read-only explanation the host wrote.
@@ -875,6 +877,7 @@ impl Modal {
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
             Mode::ReplaceRows(_) => PLAN_CHOICES.len(),
+            Mode::CheckRows => CHECK_PLAN_CHOICES.len(),
             Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
             Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
@@ -1070,6 +1073,7 @@ impl Modal {
                             .into(),
                     );
                 }
+                MainRow::Probe if self.draft.fixed_rows.is_some() => self.show(Mode::CheckRows),
                 MainRow::Probe => return Effect::Probe,
                 MainRow::Gpus => self.open_gpus(),
                 MainRow::OsReserve => self.edit(Field::OsReserve),
@@ -1149,6 +1153,14 @@ impl Modal {
             Mode::Instances => self.select_instances(),
             Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::ReplaceRows(_) => self.confirm_replacement(),
+            Mode::CheckRows => match self.selected {
+                1 => {
+                    self.back();
+                    self.start_save(true);
+                }
+                2 => return Effect::Probe,
+                _ => self.back(),
+            },
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
             Mode::Gpus if self.allocation => return self.apply_allocation(),
@@ -1901,7 +1913,7 @@ impl Modal {
             MainRow::Probe => {
                 let measurement = self.hardware_probe.as_deref().unwrap_or("not measured");
                 if self.draft.fixed_rows.is_some() {
-                    format!("Hardware probe: ordinary capacity {measurement} · Re-run")
+                    format!("Check saved plan · ordinary capacity {measurement}")
                 } else {
                     format!("Hardware probe: {measurement} · Re-run")
                 }
@@ -2035,6 +2047,17 @@ impl Modal {
                 note: None,
             },
             Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
+            Mode::CheckRows => ListPage {
+                title: "Check the saved plan?".into(),
+                context: vec![
+                    self.draft.fixed_rows?.label(),
+                    "Quip applies the saved settings and waits for current turns to finish. \
+                     The probe temporarily stops the engine and checks this plan on one copy."
+                        .into(),
+                ],
+                options: CHECK_PLAN_CHOICES.iter().map(|choice| (*choice).into()).collect(),
+                note: None,
+            },
             Mode::ReplaceRows(candidate) => {
                 let plan = candidate.fixed_rows?.label();
                 let managed = candidate.managed_omlx?;
@@ -2281,6 +2304,7 @@ impl Modal {
                 | Mode::Instances
                 | Mode::InstanceChange(_)
                 | Mode::ReplaceRows(_)
+                | Mode::CheckRows
                 | Mode::Memory
                 | Mode::MemoryChange(_)
                 | Mode::Gpus
@@ -4471,6 +4495,47 @@ mod tests {
         assert!(modal.draft == host.initial);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert!(host.session.probed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checking_saved_rows_from_settings_keeps_the_plan_and_requires_confirmation() {
+        let (host, mut modal) = fixed_modal(true, Some(3));
+        assert!(option(&modal, MainRow::Probe).contains("Check saved plan"));
+        select_row(&mut modal, MainRow::Probe);
+        assert_eq!(modal.selected, 0);
+        let page = text(&mut modal).join("\n");
+        assert!(page.contains("4 concurrent requests at 131,072 tokens each"));
+        assert!(page.contains("Apply and probe"));
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(!modal.pending());
+        assert!(modal.draft == host.initial);
+        select_row(&mut modal, MainRow::Probe);
+        select(&mut modal, 0);
+        assert!(!modal.pending());
+        select_row(&mut modal, MainRow::Probe);
+        select(&mut modal, 1);
+        assert!(modal.pending());
+        assert!(plan_save(&mut modal).await.close);
+        assert!(matches!(
+            host.session.probed.lock().unwrap().as_slice(),
+            [None]
+        ));
+        assert!(host.session.saved.lock().unwrap().is_empty());
+        assert!(modal.draft == host.initial);
+    }
+
+    #[test]
+    fn saved_rows_still_offer_the_general_probe_and_require_a_clean_editor() {
+        let (_, mut modal) = fixed_modal(false, None);
+        modal.draft.auto_update = !modal.draft.auto_update;
+        select_row(&mut modal, MainRow::Probe);
+        assert!(modal.error.as_deref().unwrap().contains("Save or discard"));
+        assert!(matches!(modal.mode, Mode::Main));
+        modal.draft = modal.original.clone();
+        select_row(&mut modal, MainRow::Probe);
+        modal.key(key(KeyCode::Down));
+        modal.key(key(KeyCode::Down));
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Probe);
     }
 
     async fn plan_save(modal: &mut Modal) -> Outcome {
