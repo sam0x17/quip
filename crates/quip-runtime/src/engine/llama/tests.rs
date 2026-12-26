@@ -736,7 +736,10 @@ fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
             .collect::<Vec<_>>(),
         ["GPU 1 (GPU-00000001…)", "GPU 0 (GPU-00000002…)"]
     );
-    assert_eq!(set.split_devices().unwrap(), two_4090s());
+    assert_eq!(
+        set.split_devices(SplitEstimate::single()).unwrap(),
+        two_4090s()
+    );
 
     // The first GPU of the set a later listing of the driver leaves out,
     // whatever the case of its UUID.
@@ -2847,7 +2850,7 @@ fn uneven_caps_change_the_split_consistently_without_rewriting_card_sizes() {
         assert_eq!(set.visible_devices(), format!("{FIRST},{SECOND}"));
         assert_eq!(host.memory_total_mib, [Some(24_564); 2]);
         let planned = host.split_devices().unwrap();
-        assert_eq!(set.split_devices().unwrap(), planned);
+        assert_eq!(set.split_devices(SplitEstimate::single()).unwrap(), planned);
         let layout = GpuLayout::for_tier(entry, files, &planned).unwrap();
         let probe = probe_split(entry, files, &set.gpus).unwrap().unwrap();
         assert_eq!(layout.counts, probe.counts);

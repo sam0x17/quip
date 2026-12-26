@@ -2577,6 +2577,77 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
     assert_eq!(harness.recorded().unwrap()[1], GPU_1_LOAD);
 }
 
+#[tokio::test]
+async fn cold_shared_refit_retries_only_when_the_ordinary_split_fits_consecutively() {
+    use crate::capacity::{elastic::KvCache, plan::LinuxLayout};
+    use crate::engine::llama::tests::{fixture, two_gpus, unreadable_gpu};
+
+    let root = private_temp();
+    let mut model = fixture(root.path());
+    std::fs::write(&model.executable, []).unwrap();
+    model.context_tokens = 262_144;
+    let mut devices = two_gpus(unreadable_gpu());
+    devices.gpus[1].limit_mib = Some(14_247); // 58% of 24,564 MiB
+    let worker = LinuxLayout::shared(4, KvCache::F16, 528_384).unwrap();
+    let staged = model
+        .prepare_inventory(Some(&devices), &[], worker)
+        .await
+        .unwrap();
+    let mut harness = Harness::split(model.context_tokens).await;
+    harness.fake.with(|state| {
+        state.gpu.uuid.clone_from(&devices.gpus[0].uuid);
+        state.more_gpus[0].uuid.clone_from(&devices.gpus[1].uuid);
+        state.more_gpus[0].limit_mib = devices.gpus[1].limit_mib;
+    });
+    let loader = &mut harness.gate.loader;
+    loader.offload.as_mut().unwrap().split = staged.split;
+    loader.pool = staged.pool;
+    let ordinary = loader.pool.as_ref().unwrap().ordinary.as_ref().unwrap();
+    // At the same chat window, the shared 27/15 split puts one more
+    // block on GPU 0 than the 26/16 ordinary worker.
+    let context = u64::from(model.context_tokens);
+    assert_eq!(ordinary.need.mib, [17_433, 10_685]);
+    assert_eq!(ordinary.host_bytes, PIPELINE_MODE.host_bytes(context));
+    assert_eq!(
+        forecast_mib(
+            &ESTIMATE,
+            context,
+            loader.offload.as_ref().unwrap().split.as_ref()
+        ),
+        [17_806, 10_312]
+    );
+
+    let mut dispatch = Dispatch {
+        cold_short: Some(0),
+        ..Default::default()
+    };
+    // The second reading would fit only with the wrong split. It must
+    // reset the count even though the shared pool is still too large.
+    for (free, count) in [
+        ([17_600, 20_000], 1),
+        ([20_000, 10_500], 0),
+        ([17_600, 20_000], 1),
+        ([17_600, 20_000], 2),
+        ([17_600, 20_000], LOW_RESERVE_READINGS),
+    ] {
+        harness.fake.with(|state| {
+            state.gpu.idle_free_mib = free[0];
+            state.more_gpus[0].idle_free_mib = free[1];
+        });
+        let result = loader
+            .admit(loader.need(), Target::Load, None, &mut dispatch)
+            .await;
+        assert_eq!(dispatch.cold_short, Some(count));
+        if count == LOW_RESERVE_READINGS {
+            assert!(matches!(result, Err(LoadError::SmallerPool)));
+        } else {
+            assert!(matches!(result, Ok(Admit::Wait(_))));
+            dispatch.waited = true;
+        }
+    }
+    assert_eq!(harness.fake.load_requests(), 0);
+}
+
 mod fixed_slots {
     mod routes;
     use super::*;

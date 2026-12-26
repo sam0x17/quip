@@ -90,6 +90,63 @@ impl Surface {
     }
 }
 
+/// The startup instructions stay in the document for selection and search
+/// even while only the editor logo is turning. The resource listing below
+/// them has its own inputs and cache.
+#[derive(Default)]
+pub(super) struct HeaderCache {
+    last: Option<HeaderLayout>,
+    rows: Vec<Line<'static>>,
+    #[cfg(test)]
+    draws: usize,
+}
+
+struct HeaderLayout {
+    width: u16,
+    expanded: bool,
+    frame: usize,
+    quiet: quip_types::QuietStartup,
+    hints: Hints,
+    palette: u64,
+}
+
+impl HeaderCache {
+    fn rows(
+        &mut self,
+        width: u16,
+        expanded: bool,
+        frame: usize,
+        quiet: quip_types::QuietStartup,
+        hints: &Hints,
+    ) -> Vec<Line<'static>> {
+        let palette = crate::palette::generation();
+        let fresh = self.last.as_ref().is_some_and(|last| {
+            last.width == width
+                && last.expanded == expanded
+                && last.frame == frame
+                && last.quiet == quiet
+                && last.hints.same_generation(hints)
+                && last.palette == palette
+        });
+        if !fresh {
+            self.rows = header(width, expanded, frame, quiet, hints);
+            self.last = Some(HeaderLayout {
+                width,
+                expanded,
+                frame,
+                quiet,
+                hints: hints.clone(),
+                palette,
+            });
+            #[cfg(test)]
+            {
+                self.draws += 1;
+            }
+        }
+        self.rows.clone()
+    }
+}
+
 /// What the last frame showed besides the viewport itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TranscriptView {
@@ -1095,7 +1152,7 @@ impl App {
     }
 
     fn document_view(&mut self, width: u16) -> (DocumentView, Vec<usize>) {
-        let mut lines = header(
+        let mut lines = self.header.rows(
             width,
             self.startup_expanded,
             self.logo_frame,
@@ -3827,6 +3884,72 @@ mod header_tests {
             diagnostics: vec!["Context file is too large".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_startup_header_tracks_layout_shortcuts_and_palette() {
+        use crate::{keymap::Keymap, palette::TestPalette};
+
+        let mut app = crate::app::tests::attached();
+        let check = |app: &mut App, width, draws| {
+            let expected = header(
+                width,
+                app.startup_expanded,
+                app.logo_frame,
+                app.preferences.quiet_startup,
+                &app.keymap.hints,
+            );
+            for _ in 0..2 {
+                let (document, _) = app.document(width);
+                assert_eq!(app.view.listing.start, expected.len());
+                assert_eq!(&document[..expected.len()], expected.as_slice());
+                assert_eq!(app.header.draws, draws);
+            }
+        };
+        check(&mut app, 120, 1);
+        check(&mut app, 72, 2);
+        app.set_keymap(Keymap::test_bindings(&[(AppToolsExpand, "ctrl+q")]));
+        check(&mut app, 72, 3);
+        app.preferences.quiet_startup = QuietStartup::Header;
+        check(&mut app, 72, 4);
+        app.startup_expanded = true;
+        check(&mut app, 72, 5);
+        {
+            let _palette = TestPalette::Dark.install();
+            check(&mut app, 72, 6);
+        }
+        check(&mut app, 72, 7);
+        app.preferences.quiet_startup = QuietStartup::On;
+        check(&mut app, 72, 8);
+    }
+
+    #[test]
+    fn typing_and_editor_animation_reuse_the_hidden_header_until_it_turns() {
+        use crate::app::{
+            Update,
+            tests::{fullscreen_chat, redraw, running, screen},
+        };
+
+        let (mut app, mut terminal) = fullscreen_chat(32, 120, 40);
+        assert!(!app.logo_visible);
+        app.editor.set_text("draft").unwrap();
+        redraw(&mut app, &mut terminal);
+        app.update(Update::Run(Some(running(&app))));
+        redraw(&mut app, &mut terminal);
+        assert!(app.advance_logos(LOGO_FRAMES / 4));
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.editor_logo_frame, LOGO_FRAMES / 4);
+        assert_eq!(app.header.draws, 1);
+
+        app.scroll.scroll_to(0, true);
+        redraw(&mut app, &mut terminal);
+        assert!(app.logo_visible);
+        let before = screen(&terminal);
+        assert_eq!(app.header.draws, 1);
+        assert!(app.advance_logos(LOGO_FRAMES / 2));
+        redraw(&mut app, &mut terminal);
+        assert_ne!(screen(&terminal)[..5], before[..5]);
+        assert_eq!(app.header.draws, 2);
     }
 
     /// On a narrow screen the intro wraps at its spaces, and the hints that

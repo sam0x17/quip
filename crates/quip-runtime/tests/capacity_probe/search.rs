@@ -4,7 +4,7 @@
 //! footprint the admitted requests imply.
 
 use crate::{
-    fake_omlx::{FakeOmlx, GIB, RowCase, RowCheck, Script, TextDeltas},
+    fake_omlx::{FakeOmlx, GIB, GuardPoint, RowCase, RowCheck, Script, TextDeltas},
     recall::{oracle, spec},
 };
 use quip_runtime::{
@@ -72,20 +72,26 @@ impl ProbeEngines for Engines {
         &mut self,
         start: EngineSpec,
     ) -> Result<StartedEngine<RecallSession<OmlxOracle>>, OracleError> {
+        let mut client = oracle(&self.server);
         if let Some(rows) = start.mac_rows {
             assert_eq!(self.rows, Some((rows, start.context_tokens)));
+            client = client.with_row_guard(96 * GIB);
             self.server.with(|s| {
                 s.rows = rows;
                 // The second process can have its own dynamic guard ceiling.
-                let ceiling = match self.row_case {
-                    Some(RowCase::Guard(limit)) => limit,
-                    _ => Some(86 * GIB),
-                };
+                let mut ceiling = Some(86 * GIB);
+                match self.row_case {
+                    Some(RowCase::Guard(limit)) => ceiling = limit,
+                    Some(RowCase::GuardOnce(point, nth, limit)) => {
+                        s.guard_once = Some((point, nth, limit));
+                    }
+                    _ => {}
+                }
                 s.reported_ceiling = Some(serde_json::json!(ceiling));
             });
         }
         Ok(StartedEngine {
-            session: RecallSession::new(oracle(&self.server), spec(false)),
+            session: RecallSession::new(client, spec(false)),
             identity: None,
             processes: Watched {
                 engine: Some(std::process::id()),
@@ -160,7 +166,11 @@ impl Sampler for Footprints {
 }
 
 impl ProbeSampler for Footprints {
-    fn watch(&mut self, _: Watched) {}
+    fn watch(&mut self, _: Watched) {
+        // The row launch reuses the fake's PID, but a new engine has
+        // its own lifetime peak, independent of the ordinary validation.
+        self.lifetime = UNLOADED;
+    }
 }
 
 #[derive(Default)]
@@ -311,6 +321,10 @@ async fn probe_with_rows(
     assert!(
         server.with(|s| s.next_reply.is_none()),
         "scripted reply was not sent"
+    );
+    assert!(
+        server.with(|s| s.guard_once.is_none()),
+        "scripted guard sample was never read: {row_case:?}"
     );
     assert_eq!(controller.host().launches, 1);
     assert!(!controller.host().closed);
@@ -626,6 +640,86 @@ async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
 }
 
 #[tokio::test]
+async fn rows_guard_follows_both_health_samples_through_the_last_inventory() {
+    use GuardPoint::{LastInventory, Load, Reply};
+    let (_root, state) = state();
+    let probe = |point, nth, limit| {
+        probe_with_rows(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Some((2, 32_768)),
+            Some(RowCase::GuardOnce(point, nth, limit)),
+        )
+    };
+
+    // The first half-batch reply sees 70 GiB once, then 86 GiB again.
+    // The ordinary launch's higher peak and guard belong to another engine.
+    let good = probe(Reply(1), 1, Some(70 * GIB)).await;
+    assert_eq!(
+        good.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        good.outcome
+    );
+    assert_eq!(good.row_check.unwrap().inventory_at, [0, 5]);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.conditions.omlx_final_ceiling_bytes,
+        Some(1_000 * GIB)
+    );
+    assert_eq!(report.decision.parallel, 1);
+    let rows = serde_json::to_value(report.rows.as_deref().unwrap()).unwrap();
+    assert_eq!(rows["guard_bytes"], 70 * GIB);
+    assert_eq!(rows["staged_bytes"], 96 * GIB);
+    assert_eq!(
+        rows["budget_bytes"],
+        mac_probe_budget(MEMORY, 85, UNLOADED).bytes
+    );
+    let before = saved_rows(&state);
+
+    // One bad reading must stop the next batch. A ceiling of 59 GiB
+    // still covers 58 GiB resident, but misses the nearly 60 GiB peak.
+    for (point, nth, limit, sent) in [
+        // Two status checks around the warmup, then the load reading.
+        (Load, 1, None, 0),
+        (Load, 2, Some(96 * GIB + 1), 0),
+        (Load, 3, Some(0), 0),
+        (Load, 4, None, 0),
+        (Load, 5, Some(96 * GIB + 1), 0),
+        (Reply(1), 1, None, 1),
+        (Reply(1), 2, Some(0), 1),
+        (Reply(1), 1, Some(96 * GIB + 1), 1),
+        (Reply(1), 2, Some(59 * GIB), 1),
+        (LastInventory, 2, Some(59 * GIB), 5),
+    ] {
+        let failed = probe(point, nth, limit).await;
+        assert_eq!(
+            failed.outcome.phase,
+            ProbePhase::Failed,
+            "{point:?} sample {nth} {limit:?} {:?}",
+            failed.outcome
+        );
+        if matches!(point, Load) {
+            assert!(failed.outcome.detail.unwrap().contains("memory guard"));
+            assert!(failed.row_check.is_none());
+        } else {
+            let check = failed.row_check.unwrap();
+            assert_eq!(check.chats, sent, "{point:?} sample {nth} {limit:?}");
+            if matches!(point, LastInventory) {
+                assert_eq!(check.inventory_at, [0, 5]);
+            }
+        }
+        assert_eq!(failed.receipt, good.receipt);
+        assert_eq!(saved_rows(&state), before);
+    }
+}
+
+#[tokio::test]
 async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
     use quip_runtime::{
         ExecutionSettings, ManagedOmlxSettings, Settings,
@@ -697,8 +791,15 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
         .collect::<Vec<_>>();
     mixed.sort_unstable();
     assert_eq!(mixed, [(SHORT, sent[2]), (SHORT, sent[3]), (LONG, sent[4])]);
+    let rows = &persisted["rows"];
+    let guard = rows["guard_bytes"].as_u64().unwrap();
+    let budget = rows["budget_bytes"].as_u64().unwrap();
+    assert!(guard < budget);
     for (field, wrong) in [
         ("/schema_version", serde_json::json!(1)),
+        ("/rows/resident_bytes", serde_json::json!(guard + 1)),
+        ("/rows/mixed/peak_bytes", serde_json::json!(guard + 1)),
+        ("/rows/full/peak_bytes", serde_json::json!(guard + 1)),
         ("/rows/output_tokens", serde_json::json!(4096)),
         ("/rows/half/requests/0/sent_ns", serde_json::json!(u64::MAX)),
         ("/run_id", serde_json::json!("other-run")),

@@ -26,6 +26,7 @@ pub use managed::{
     ManagedOmlxPlan, clean_offline_cache, has_cache, maximum_instances,
     maximum_instances_with_reserve,
 };
+pub(crate) use probe::RowGuard;
 pub use probe::{OmlxLoad, OmlxOracle};
 #[cfg(any(
     all(test, target_os = "macos", target_arch = "aarch64"),

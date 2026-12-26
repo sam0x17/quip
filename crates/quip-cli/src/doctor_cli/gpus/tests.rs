@@ -248,7 +248,7 @@ fn a_split_names_each_gpus_layers_from_the_installed_tier() {
         describe(two(), &all, Some(&holdings)),
         (
             Status::Ok,
-            "2 GPUs listed; the model is split across both (capacity.gpus = all). GPU 0 \
+            "2 GPUs listed. Estimated split across both for one request (capacity.gpus = all). GPU 0 \
              (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, layers 0–19 and the \
              vision projector; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX \
              4090, 24,564 MiB: CUDA1, layers 20–39 and the output layer."

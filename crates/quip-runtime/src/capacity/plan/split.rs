@@ -143,9 +143,19 @@ impl SplitDevice {
     /// Keep physical headroom independent of a Quip allocation limit.
     /// The cost model subtracts driver and reserve bytes from the total.
     /// Neither belongs to Quip's allocation. Keep creep inside the cap.
-    pub(crate) fn with_limit(mut self, limit_mib: Option<u64>) -> Self {
+    pub(crate) fn with_limit(self, limit_mib: Option<u64>) -> Self {
+        self.with_limit_for(limit_mib, SplitEstimate::single())
+    }
+
+    pub(crate) fn with_limit_for(
+        mut self,
+        limit_mib: Option<u64>,
+        estimate: SplitEstimate,
+    ) -> Self {
         if let Some(limit) = limit_mib {
-            let outside = (SPLIT_DRIVER_ALLOWANCE_BYTES + GPU_RESERVE_BYTES) / MIB;
+            // The planner removes this exact reserve again. Charging the
+            // mixed-workload increment to the user cap would deduct it twice.
+            let outside = (SPLIT_DRIVER_ALLOWANCE_BYTES + estimate.shape.reserve()) / MIB;
             self.memory_total_mib = self.memory_total_mib.min(limit.saturating_add(outside));
         }
         self

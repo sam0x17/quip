@@ -74,8 +74,30 @@ fn a_skipped_update_is_shown_after_newer_notes_unless_already_dismissed() {
         assert!(Notes::load(profile).is_none());
         assert!(rx.try_recv().is_err());
     }
+}
+
+#[test]
+fn the_changelog_keeps_recent_notes_and_build_details_on_the_last_page() {
     let all = changelog();
-    assert!(all.find(latest).unwrap() < all.find(older).unwrap());
+    let mut rest = all.as_str();
+    for change in EDITIONS.iter().flat_map(|edition| edition.iter()) {
+        rest = rest.split_once(*change).expect("chronological change").1;
+    }
+    let (tx, mut rx) = mpsc::channel(4);
+    let (mut app, mut terminal) = fullscreen_chat(10, 100, 16);
+    app.command("/changelog", &tx);
+    redraw(&mut app, &mut terminal);
+    let text = screen(&terminal).join("\n");
+    let change = EDITIONS.last().unwrap().last().unwrap();
+    let version = format!("Quip {}", env!("CARGO_PKG_VERSION"));
+    assert!(text.contains(change), "{text}");
+    assert!(text.contains(&version), "{text}");
+    assert!(text.contains("Source revision:"), "{text}");
+    assert!(
+        text.contains("https://github.com/sam0x17/quip/commits/main"),
+        "{text}"
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

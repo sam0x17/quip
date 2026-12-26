@@ -382,7 +382,7 @@ use crate::capacity::probe::{
     sample::{Neighbor, Peak, PeakSource},
     search::VALIDATION_MARGIN_TOKENS,
 };
-use crate::engine::omlx::OmlxOracle;
+use crate::engine::omlx::{OmlxOracle, RowGuard};
 use std::time::Instant;
 
 fn failed() -> End {
@@ -398,26 +398,42 @@ fn sized_for(window: u64, counted: u64) -> bool {
         })
 }
 
+/// The dedicated rows process has its own peak and dynamic memory
+/// guard. Only the host budget comes from ordinary calibration.
+pub(crate) struct RowLoad {
+    pub(crate) resident_bytes: u64,
+    pub(crate) guard: RowGuard,
+    pub(crate) staged_bytes: u64,
+    pub(crate) budget_bytes: u64,
+    pub(crate) peak: Peak,
+}
+
 /// Each batch still has its own peak and resource limits. Keep the
 /// first reading as well so a rising swap count or a new neighbour
 /// cannot hide at the boundary between batches.
 struct RowWatch {
     initial: MacSample,
+    guard: RowGuard,
+    high: Peak,
     contract: MacContract,
     step: MacWatch,
     baseline_abort: Option<Abort>,
 }
 
 impl RowWatch {
-    fn new(budget_bytes: u64, initial: MacSample) -> Self {
-        let contract = MacContract { budget_bytes };
+    fn new(load: &RowLoad, initial: MacSample) -> Self {
+        let contract = MacContract {
+            budget_bytes: load.budget_bytes,
+        };
         let mut watch = Self {
             step: MacWatch::new(contract, initial.clone()),
-            initial,
+            initial: initial.clone(),
+            guard: load.guard.clone(),
+            high: load.peak,
             contract,
             baseline_abort: None,
         };
-        watch.baseline_abort = watch.check(&watch.initial);
+        watch.baseline_abort = watch.check(&initial);
         watch
     }
 
@@ -428,7 +444,7 @@ impl RowWatch {
 
     // A single missed reading invalidates this check, even if the next
     // reading succeeds. Ordinary single-request probes keep their grace.
-    fn check(&self, sample: &MacSample) -> Option<Abort> {
+    fn check(&mut self, sample: &MacSample) -> Option<Abort> {
         if sample.engine.is_none()
             || sample.engine != self.initial.engine
             || sample.footprint.is_none_or(|f| f.current_bytes == 0)
@@ -445,19 +461,33 @@ impl RowWatch {
             return Some(Abort::Unreadable(Reading::Neighbor));
         }
         // The lifetime counter can also rise in between two steps.
-        let peak = sample
-            .footprint
-            .and_then(|f| f.lifetime_max_bytes)
-            .map(|bytes| Peak {
+        let footprint = sample.footprint?;
+        if footprint.current_bytes > self.high.bytes {
+            self.high = Peak {
+                bytes: footprint.current_bytes,
+                source: PeakSource::Sampled,
+            };
+        }
+        if let Some(bytes) = footprint.lifetime_max_bytes
+            && bytes > self.high.bytes
+        {
+            self.high = Peak {
                 bytes,
                 source: PeakSource::LifetimeMaximum,
-            });
+            };
+        }
         mac_abort(
-            &self.contract,
+            &MacContract {
+                budget_bytes: self.limit(),
+            },
             &self.initial,
-            peak,
+            Some(self.high),
             std::slice::from_ref(sample),
         )
+    }
+
+    fn limit(&self) -> u64 {
+        self.contract.budget_bytes.min(self.guard.minimum())
     }
 }
 
@@ -490,7 +520,9 @@ async fn guarded<S: ProbeSampler<Sample = MacSample> + 'static, T>(
     match stepper.step(watch, work).await {
         Stepped::Done(result) => {
             let peak = watch.step.peak().ok_or_else(failed)?.bytes;
-            if peak == 0 || peak > watch.contract.budget_bytes {
+            // A response can tighten the ceiling after the last
+            // sampler tick, including during the final inventory.
+            if peak == 0 || peak.max(watch.high.bytes) > watch.limit() {
                 return Err(failed());
             }
             Ok((result?, peak))
@@ -504,10 +536,10 @@ async fn guarded<S: ProbeSampler<Sample = MacSample> + 'static, T>(
 impl Rows {
     pub(crate) async fn check<S: ProbeSampler<Sample = MacSample> + 'static>(
         self,
-        (oracle, mut spec): (OmlxOracle, RecallSpec),
+        (mut oracle, mut spec): (OmlxOracle, RecallSpec),
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
-        budget_bytes: u64,
+        load: &RowLoad,
         previous_steps: u32,
         base_context: u64,
     ) -> Result<MeasuredRows, End> {
@@ -523,7 +555,9 @@ impl Rows {
         progress(cx, 1, "Preparing independent Mac row prompts".into());
         // Size all prompts before the first batch so another full request
         // can follow the burst without a token-counting round trip.
-        let mut watch = RowWatch::new(budget_bytes, stepper.sample().await);
+        let budget_bytes = load.budget_bytes;
+        oracle.row_guard = Some(load.guard.clone());
+        let mut watch = RowWatch::new(load, stepper.sample().await);
         let sampled_pid = watch.initial.engine;
         let alias = quip_models::catalog::catalog_entry(&cx.profile.model)
             .ok_or_else(failed)?
@@ -1645,6 +1679,22 @@ mod tests {
         }
     }
 
+    fn test_watch(initial: MacSample) -> RowWatch {
+        RowWatch::new(
+            &RowLoad {
+                resident_bytes: 600,
+                guard: RowGuard::new(900, 850),
+                staged_bytes: 900,
+                budget_bytes: 800,
+                peak: Peak {
+                    bytes: 600,
+                    source: PeakSource::Sampled,
+                },
+            },
+            initial,
+        )
+    }
+
     fn reading() -> MacSample {
         use crate::capacity::host::mac::ProcessFootprint;
         MacSample {
@@ -1676,10 +1726,10 @@ mod tests {
             // The initial sample establishes the process identity. A
             // different process can only be detected on a later read.
             assert_eq!(
-                RowWatch::new(800, bad.clone()).current_abort().is_none(),
+                test_watch(bad.clone()).current_abort().is_none(),
                 fault == 3
             );
-            let mut rows = RowWatch::new(800, reading());
+            let mut rows = test_watch(reading());
             assert!(rows.observe(bad.clone()).is_some(), "fault {fault}");
             rows.next_batch(bad);
             assert!(rows.current_abort().is_some(), "fault {fault}");
@@ -1687,9 +1737,32 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_guard_must_cover_prior_samples_without_a_lifetime_counter() {
+        let mut sample = reading();
+        sample.footprint.as_mut().unwrap().lifetime_max_bytes = None;
+        let mut rows = test_watch(sample.clone());
+        let mut spike = sample.clone();
+        spike.footprint.as_mut().unwrap().current_bytes = 750;
+        assert_eq!(rows.observe(spike), None);
+        rows.next_batch(sample.clone());
+        assert_eq!(rows.step.peak().unwrap().bytes, 600);
+        rows.guard.observe(Some(750)).unwrap();
+        assert_eq!(rows.observe(sample.clone()), None);
+        rows.guard.observe(Some(749)).unwrap();
+        assert!(matches!(
+            rows.observe(sample),
+            Some(Abort::Footprint {
+                bytes: 750,
+                budget_bytes: 749,
+                source: PeakSource::Sampled,
+            })
+        ));
+    }
+
+    #[test]
     fn batches_keep_their_own_peak_and_the_initial_swap_limit() {
         use crate::capacity::probe::contract::MAC_SWAP_GROWTH_BYTES;
-        let mut rows = RowWatch::new(800, reading());
+        let mut rows = test_watch(reading());
         assert_eq!(rows.current_abort(), None);
         let mut next = reading();
         next.swap_used_bytes = Some(MAC_SWAP_GROWTH_BYTES);
@@ -1727,7 +1800,7 @@ mod tests {
             ProbeCancel::new(),
             TimeBudget::mac(clock),
         );
-        let mut rows = RowWatch::new(800, stepper.sample().await);
+        let mut rows = test_watch(stepper.sample().await);
         assert_eq!(
             guarded(&stepper, &mut rows, async { Ok(()) }).await,
             Ok(((), 600))

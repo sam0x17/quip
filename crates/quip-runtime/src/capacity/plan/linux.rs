@@ -133,7 +133,7 @@ pub(crate) fn fit_shared<T>(
     window: u64,
     maximum: u64,
     grow: bool,
-    price: impl Fn(LinuxLayout) -> Option<T>,
+    mut price: impl FnMut(LinuxLayout) -> Option<T>,
 ) -> Option<(LinuxLayout, T)> {
     let unit = window.min(crate::capacity::elastic::ROOT_WINDOW);
     if unit < MINIMUM_CONTEXT {
@@ -162,7 +162,7 @@ pub(crate) fn fit_shared<T>(
         if grow {
             // Probe the aligned excess, never an invalid undersized pool.
             let extra = largest_context(limit - floor, |more| {
-                layout(floor + more).and_then(&price).is_some()
+                layout(floor + more).and_then(&mut price).is_some()
             });
             if let Some(extra) = extra {
                 let best = layout(floor + extra)?;

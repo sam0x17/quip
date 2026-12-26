@@ -191,6 +191,17 @@ impl MeasuredRows {
 
 impl MacRowObservations {
     fn replay(&self, base: &CapacityReceipt) -> Result<Check, &'static str> {
+        // Preserve the independently calculated host budget in the
+        // record. The lowest live guard can only restrict that budget.
+        let limit = self.budget_bytes.min(self.guard_bytes);
+        if !(1..=limit).contains(&self.resident_bytes)
+            || [&self.half, &self.full, &self.after_burst, &self.sequential]
+                .into_iter()
+                .chain(self.mixed.iter())
+                .any(|batch| !(1..=limit).contains(&batch.peak_bytes))
+        {
+            return Err(INVALID);
+        }
         let layout = Rows::new(self.layout.count, self.layout.window)?;
         if (layout.window > super::super::AGENT_WINDOW) != self.mixed.is_some() {
             return Err(INVALID);
@@ -261,7 +272,6 @@ impl MacRowObservations {
                 != crate::engine::omlx::output_tokens(profile.max_output_tokens, window)
             || !(1..=self.staged_bytes).contains(&self.guard_bytes)
             || !(1..=self.staged_bytes).contains(&self.budget_bytes)
-            || !(1..=self.budget_bytes).contains(&self.resident_bytes)
         {
             return Err(INVALID);
         }

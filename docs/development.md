@@ -26,7 +26,9 @@ For each batch, append a short list of visible changes to `EDITIONS` in
 Keep earlier entries in order. The client remembers the last dismissed
 edition in the local profile, including for remote chats. Press F8 or click
 the dismiss button in fullscreen to close the box. Use `/changelog` to read
-it again. Display and dismissal never start a turn.
+it again. The card lists unread updates newest first. The transcript
+lists changes in date order so the latest notes and installed build
+stay together at the bottom. Display and dismissal never start a turn.
 
 ## Toolchains and checks
 

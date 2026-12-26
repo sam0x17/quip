@@ -52,7 +52,8 @@ pub(super) async fn check(
             &choice,
         )
         .map_err(|error| error.to_string())?;
-        // The installed tier's split, which names each GPU's layers.
+        // The saved settings give the one-slot split. Shared workers
+        // can move layers to accommodate additional requests.
         let holdings = installed_holdings(&installed, &config, &read.facts());
         Ok((read, holdings))
     })
@@ -133,7 +134,11 @@ pub(super) fn describe(
                 (count, listed) if count == listed => format!("all {count}"),
                 (count, _) => count.to_string(),
             };
-            format!("{listed}; the model is split across {across} ({chosen}).")
+            if holdings.is_some_and(|cards| cards.len() == used.len()) {
+                format!("{listed}. Estimated split across {across} for one request ({chosen}).")
+            } else {
+                format!("{listed}; the model is split across {across} ({chosen}).")
+            }
         }
         Some(gpu) => format!(
             "{listed}; the model uses {}{} ({chosen}).",

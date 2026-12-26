@@ -15,6 +15,10 @@ use crate::capacity::probe::{
 use quip_models::{EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits};
 use std::{
     net::SocketAddrV4,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -34,12 +38,44 @@ pub struct OmlxLoad {
     pub warmup: Answer,
 }
 
+/// Every answer in one fixed-row check shares this low-water mark.
+/// The configured ceiling is independent of the ordinary probe budget.
+#[derive(Clone)]
+pub(crate) struct RowGuard {
+    staged: u64,
+    lowest: Arc<AtomicU64>,
+}
+
+impl RowGuard {
+    pub(crate) fn new(staged: u64, initial: u64) -> Self {
+        Self {
+            staged,
+            lowest: Arc::new(AtomicU64::new(initial)),
+        }
+    }
+
+    pub(crate) fn observe(&self, bytes: Option<u64>) -> Result<(), OracleError> {
+        let Some(bytes) = bytes.filter(|bytes| (1..=self.staged).contains(bytes)) else {
+            return Err(OracleError::Backend(
+                "could not verify the Mac rows memory guard".into(),
+            ));
+        };
+        self.lowest.fetch_min(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn minimum(&self) -> u64 {
+        self.lowest.load(Ordering::Relaxed)
+    }
+}
+
 /// Loads a probe engine's model and sends it recall prompts.
 #[derive(Clone)]
 pub struct OmlxOracle {
     control: Control,
     pid: u32,
     provider: OpenAiProvider,
+    pub(crate) row_guard: Option<RowGuard>,
 }
 
 impl OmlxOracle {
@@ -70,6 +106,7 @@ impl OmlxOracle {
             .map_err(invalid)?;
         Ok(Self {
             control: Control::new(address, api_key)?,
+            row_guard: None,
             pid,
             provider: OpenAiProvider::new(
                 endpoint,
@@ -80,14 +117,28 @@ impl OmlxOracle {
         })
     }
 
+    /// Require valid guard readings throughout a dedicated rows load,
+    /// including the status reads after the warmup.
+    pub fn with_row_guard(mut self, staged_bytes: u64) -> Self {
+        self.row_guard = Some(RowGuard::new(staged_bytes, staged_bytes));
+        self
+    }
+
     async fn status(&self) -> Result<super::OmlxStatus, OracleError> {
-        self.control
-            .inspect(self.pid)
+        let (status, samples) = self
+            .control
+            .inspect_with_guards(self.pid, &crate::service::SystemCommandRunner)
             .await
             .map_err(|error| match error {
                 OmlxError::Unreachable => OracleError::Disconnected,
                 error => OracleError::Backend(error.to_string()),
-            })
+            })?;
+        if let Some(guard) = &self.row_guard {
+            for bytes in samples {
+                guard.observe(bytes)?;
+            }
+        }
+        Ok(status)
     }
 }
 
@@ -110,6 +161,12 @@ impl Oracle for OmlxOracle {
             .guard_ceiling(self.pid)
             .await
             .map_err(|error| OracleError::Backend(error.to_string()))?;
+        let guard_ceiling_bytes = if let Some(guard) = &self.row_guard {
+            guard.observe(guard_ceiling_bytes)?;
+            Some(guard.minimum())
+        } else {
+            guard_ceiling_bytes
+        };
         Ok(OmlxLoad {
             load_time,
             model_bytes: status.accounted_model_bytes,

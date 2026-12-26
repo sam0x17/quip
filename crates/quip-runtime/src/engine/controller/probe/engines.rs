@@ -481,7 +481,14 @@ impl ProbeEngines for OmlxProbeEngines {
             )
             .await
             .map_err(backend)?;
-        let oracle = OmlxOracle::new(&engine).map_err(backend)?;
+        let mut oracle = OmlxOracle::new(&engine).map_err(backend)?;
+        if rows.is_some() {
+            oracle =
+                oracle.with_row_guard(crate::capacity::plan::instances::mac_budget_with_reserve(
+                    plan.host_memory_bytes(),
+                    plan.os_reserve_percent(),
+                ));
+        }
         let pid = engine.pid();
         let identity = engine_identity(pid, probe.directory());
         self.engine = Some(engine);

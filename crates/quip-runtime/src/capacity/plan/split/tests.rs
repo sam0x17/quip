@@ -676,6 +676,30 @@ fn a_split_names_each_gpus_layers_projector_and_output() {
 }
 
 #[test]
+fn shared_split_keeps_physical_reserve_outside_the_cap_and_growth_inside() {
+    use crate::capacity::{elastic::KvCache, plan::LinuxLayout};
+    let worker = LinuxLayout::shared(4, KvCache::F16, 528_384).unwrap();
+    let cost = SplitEstimate::new(worker, 64 * MIB, 1_000, 58 * MIB, None).unwrap();
+    let mut devices = gpus(&[RTX_4090, RTX_4090]);
+    devices[0] = devices[0].clone().with_limit_for(Some(RTX_4090), cost);
+    devices[1] = devices[1].clone().with_limit_for(Some(14_012), cost);
+    let plan = plan_split_for(
+        &devices,
+        layout("Q3_K_M"),
+        PROJECTOR,
+        &QWEN4_B13085_OVERHEAD,
+        PipelineMode::Off,
+        LIMIT,
+        cost,
+    );
+    assert_eq!(
+        plan.devices[0].usable_bytes,
+        (RTX_4090 - 512 - 1088 - 90) * MIB
+    );
+    assert_eq!(plan.devices[1].usable_bytes, (14_012 - 90) * MIB);
+}
+
+#[test]
 fn linux_layout_split_charges_compute_per_window_and_kv_per_pool() {
     use crate::capacity::{
         elastic::{KvCache, Layout},

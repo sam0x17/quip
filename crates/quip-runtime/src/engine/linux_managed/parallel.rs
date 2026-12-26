@@ -145,7 +145,13 @@ impl ManagedLlamaPlan {
         )?;
         let window = u64::from(config.context_tokens);
         let maximum = config.model_limit;
-        let ceiling = layout.packing(config.placement, gpus.facts().known()?, capacity, maximum)?;
+        let ceiling = llama::GpuLayout::packing(
+            self.catalog,
+            tier.files,
+            gpus.facts().known()?,
+            capacity,
+            maximum,
+        )?;
         self.shared_output(&mut config, capacity);
         let grow = capacity.can_grow_shared();
         let inventory = self.inventory.clone();

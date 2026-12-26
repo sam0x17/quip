@@ -356,6 +356,28 @@ pub(super) struct PoolBudget {
     pub context_bytes: Vec<u64>,
     pub free_mib: Vec<u64>,
     pub reserve_mib: u64,
+    /// The single-slot worker that would replace this pool on a cold
+    /// shortage. Its tensor split and host buffers can both differ.
+    pub ordinary: Option<OrdinaryBudget>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OrdinaryBudget {
+    need: LoadNeed,
+    host_bytes: u64,
+}
+
+impl OrdinaryBudget {
+    pub(super) fn new(model: &VramModel, context_tokens: u32, split: Option<&SplitLoad>) -> Self {
+        Self {
+            need: LoadNeed {
+                context_tokens,
+                mib: forecast_mib(model, u64::from(context_tokens), split),
+                source: NeedSource::Estimated,
+            },
+            host_bytes: split.map_or(0, |load| load.host_bytes),
+        }
+    }
 }
 
 impl PoolBudget {
@@ -1201,29 +1223,25 @@ impl Loader {
         {
             return false;
         }
-        let Some(offload) = &self.offload else {
+        let Some(ordinary) = &pool.ordinary else {
             return false;
         };
-        let Some(model) = offload.estimate else {
+        if ordinary.need.context_tokens != self.context_tokens
+            || ordinary.need.mib.len() != gpu.devices.len()
+        {
             return false;
-        };
-        let context = u64::from(self.context_tokens);
-        let ordinary = LoadNeed {
-            context_tokens: self.context_tokens,
-            mib: forecast_mib(&model, context, offload.split.as_ref()),
-            source: NeedSource::Estimated,
-        };
-        let inputs = offload.split.as_ref().map_or(0, |_| {
-            crate::capacity::plan::PIPELINE_MODE.host_bytes(context)
-        });
+        }
         matches!(
             admission(
                 gpu,
-                Some(&ordinary),
-                MINIMUM_AVAILABLE_RAM_KIB + inputs.div_ceil(1024)
+                Some(&ordinary.need),
+                MINIMUM_AVAILABLE_RAM_KIB + ordinary.host_bytes.div_ceil(1024)
             ),
             Admission::Admit
-        ) && matches!(gpu.load_limit_wait(&ordinary.mib, RESERVE_MIB), Ok(None))
+        ) && matches!(
+            gpu.load_limit_wait(&ordinary.need.mib, RESERVE_MIB),
+            Ok(None)
+        )
     }
 
     /// Check the dispatch against the GPU. `target` says whether it loads

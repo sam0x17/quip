@@ -39,9 +39,17 @@ pub enum TextDeltas {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum GuardPoint {
+    Load,
+    Reply(usize),
+    LastInventory,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum RowCase {
     Reply(u64, TextDeltas),
     Guard(Option<u64>),
+    GuardOnce(GuardPoint, u8, Option<u64>),
     WrongProcess,
     ReplacedAlias,
     ExtraAlias,
@@ -72,6 +80,9 @@ pub struct Script {
     /// What `/health` reports as `engine_pool.final_ceiling` instead of
     /// `ceiling_bytes`, as a later oMLX might.
     pub reported_ceiling: Option<Value>,
+    /// Override just the nth health sample at this point. The next read
+    /// sees the usual ceiling, even within the same status check.
+    pub guard_once: Option<(GuardPoint, u8, Option<u64>)>,
     /// Above this many prompt tokens the first two markers come back
     /// swapped.
     pub recall_limit: Option<u64>,
@@ -109,6 +120,7 @@ impl Default for Script {
             ceiling_bytes: 96 * GIB,
             margin_bytes: 3 * GIB,
             reported_ceiling: None,
+            guard_once: None,
             recall_limit: None,
             disconnect: false,
             pressure: false,
@@ -125,6 +137,31 @@ impl Default for Script {
             storing: 0,
             arrived_during_burst_store: false,
         }
+    }
+}
+
+impl Script {
+    fn engine_pool(&mut self) -> Value {
+        if let Some((point, nth, bytes)) = self.guard_once {
+            let matches = match (point, &self.row_check) {
+                (GuardPoint::Load, None) => true,
+                (GuardPoint::Reply(n), Some(check)) => check.chats == n,
+                (GuardPoint::LastInventory, Some(check)) => check.inventory_at.len() == 2,
+                _ => false,
+            };
+            if matches {
+                if nth == 1 {
+                    self.guard_once = None;
+                    return bytes.map_or_else(|| json!({}), |n| json!({"final_ceiling": n}));
+                }
+                self.guard_once = Some((point, nth - 1, bytes));
+            }
+        }
+        let ceiling = self
+            .reported_ceiling
+            .clone()
+            .unwrap_or_else(|| json!(self.ceiling_bytes));
+        json!({"final_ceiling": ceiling})
     }
 }
 
@@ -186,16 +223,10 @@ impl FakeOmlx {
         let mut stream = stream.into_inner();
         let (status, content_type, response) = match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
-                let ceiling = self.with(|script| {
-                    script
-                        .reported_ceiling
-                        .clone()
-                        .unwrap_or_else(|| json!(script.ceiling_bytes))
-                });
                 let health = json!({
                     "status": "healthy",
                     "pid": std::process::id(),
-                    "engine_pool": {"final_ceiling": ceiling},
+                    "engine_pool": self.with(Script::engine_pool),
                 });
                 ("200 OK", "application/json", health.to_string())
             }

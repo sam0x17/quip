@@ -78,7 +78,7 @@ pub fn round_down(tokens: u64) -> u64 {
 /// The largest multiple of the granularity, at most `limit`, for which
 /// `fits` holds, given that `fits` holds for every smaller context once it
 /// holds for a larger one.
-pub(crate) fn largest_context(limit: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+pub(crate) fn largest_context(limit: u64, mut fits: impl FnMut(u64) -> bool) -> Option<u64> {
     let (mut low, mut high) = (0, limit / GRANULARITY);
     // Invariant: `low` steps fit (or `low` is 0) and steps above `high` do
     // not.

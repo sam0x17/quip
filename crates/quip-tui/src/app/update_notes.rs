@@ -46,11 +46,19 @@ const EDITIONS: &[&[&str]] = &[
         "Copying narrow live replies keeps tabs and spaces on otherwise blank lines.",
         "Mac capacity checks now account for how many requests run together.",
     ],
+    &[
+        "On Linux, Quip can rebalance a shared model across GPUs to fit more chats.",
+        "On Mac, concurrent request checks now watch for falling memory limits.",
+        "Quip skips rebuilding an unchanged chat header while you type.",
+        "/changelog keeps recent changes and your installed version together.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
     let mut text = String::from("What’s new in Quip");
-    for edition in EDITIONS.iter().rev() {
+    // A command opens at the end of the transcript. Keep the latest
+    // changes beside the installed version, even in terminal scrollback.
+    for edition in EDITIONS {
         text.push('\n');
         for change in *edition {
             text.push_str("\n• ");

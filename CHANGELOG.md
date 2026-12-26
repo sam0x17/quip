@@ -992,6 +992,12 @@ journal format or the library APIs.
 
 ### Changed
 
+- When several chats share a model on Linux, Quip can adjust how many
+  layers each GPU holds for the requested concurrency. This can fit more
+  chats on cards with different sizes or memory limits.
+- The terminal reuses the chat header while its contents and layout
+  stay the same, reducing work on each keystroke.
+
 - Opening a chat and scrolling back transfer fewer bytes. The terminal
   requests shared identifiers for consecutive messages on one branch.
   Older clients and daemons keep using the original format.
@@ -1320,6 +1326,13 @@ journal format or the library APIs.
   `/settings`, which also holds the rows that save at once, or `/appearance`.
 
 ### Fixed
+
+- `/changelog` shows your installed build beside the latest changes at
+  the bottom of the transcript. Scroll up to read previous updates.
+
+- During a Mac probe of simultaneous requests, Quip checks the lowest
+  reported memory limit against the highest usage it observed. A brief
+  drop can now stop the probe and preserve your previous limits.
 
 - An idle parent can queue messages while a child writes in the shared
   directory. The messages survive reconnects and start one turn in order

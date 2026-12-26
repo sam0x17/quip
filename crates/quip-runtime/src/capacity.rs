@@ -354,12 +354,17 @@ impl GpuPreview {
     /// Apply the same per-chat limit and split as launch. Do not read the
     /// driver here. Free memory can reduce concurrency at load time.
     pub fn packing(&self, capacity: &ContextCapacity) -> Option<GpuPacking> {
-        use crate::engine::llama::{GpuLayout, WeightPlacement};
+        use crate::engine::llama::GpuLayout;
         let window = capacity.limit;
         let small = elastic::ROOT_WINDOW;
         let large = small * 2;
         let set = self.target.gpus.known()?;
-        if set.used.is_empty() || window < small || self.target.allow_partial_offload {
+        if set.used.is_empty()
+            || set.used.len() != set.memory_total_mib.len()
+            || set.memory_total_mib.iter().any(Option::is_none)
+            || window < small
+            || self.target.allow_partial_offload
+        {
             return None;
         }
         if capacity.measured.is_none()
@@ -372,13 +377,8 @@ impl GpuPreview {
         let files = self.tier.files;
         if plan::OverheadEstimate::find(linux.gguf_architecture, linux.backend_source_revision)
             == Some(plan::QWEN4_B13085_OVERHEAD)
-            && let Ok(layout) = GpuLayout::for_tier(entry, files, &set.split_devices()?)
-            && let Some(shape) = layout.packing(
-                WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
-                set,
-                capacity,
-                self.target.model_limit?,
-            )
+            && let Some(shape) =
+                GpuLayout::packing(entry, files, set, capacity, self.target.model_limit?)
         {
             let usable = shape.usable_pool()?;
             let slots = u64::from(shape.sequences());
@@ -965,7 +965,8 @@ fn installed_tier(
 /// What each GPU of `set`'s used GPUs, in CUDA order, holds of the model
 /// managed llama.cpp runs with these settings and the weights installed
 /// under `config_dir` (or the tier setup installs): the whole model on one
-/// GPU, and on several each GPU's layers of the split a launch plans.
+/// GPU, and on several each GPU's layers for a single-slot launch.
+/// A shared worker may use a different split.
 /// `None` for other backends, when a GPU's total memory is unknown or the
 /// weights pin no layer layout, which a split is planned from, and on
 /// several GPUs with `allow_partial_offload`, whose preset carries no split:
@@ -1028,8 +1029,7 @@ impl LlamaSet {
     ) -> Option<Self> {
         let layout = match gpus.known().filter(|set| set.used.len() > 1) {
             Some(set) => {
-                crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
-                    .ok()?
+                crate::engine::llama::GpuLayout::for_worker(entry, tier.files, set, worker)?
             }
             None => crate::engine::llama::GpuLayout::one(),
         };

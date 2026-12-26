@@ -1413,6 +1413,7 @@ struct App {
     /// The terminal's own theme and keybinding loads: their files, and
     /// their diagnostics, listed after the chat's resources.
     client_resources: listing::ClientResources,
+    header: render::HeaderCache,
     /// The listing's rows from the last frame.
     listing: listing::ListingCache,
     /// The extension command waiting for its outcome. Escape cancels it.
@@ -1624,6 +1625,7 @@ impl Default for App {
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
             client_resources: listing::ClientResources::default(),
+            header: render::HeaderCache::default(),
             listing: listing::ListingCache::default(),
             extension_running: None,
             git_branch: None,

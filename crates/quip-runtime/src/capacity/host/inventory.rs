@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     capacity::{
-        plan::split::SplitDevice,
+        plan::{SplitDevice, SplitEstimate},
         records::{read_record, write_record},
     },
     settings::{ExecutionSettings, Settings},
@@ -109,6 +109,13 @@ impl GpuSetFacts {
     /// The used GPUs as the split planner reads them, or `None` when
     /// `nvidia-smi` does not report a total.
     pub fn split_devices(&self) -> Option<Vec<SplitDevice>> {
+        self.split_devices_for(SplitEstimate::single())
+    }
+
+    pub(crate) fn split_devices_for(&self, estimate: SplitEstimate) -> Option<Vec<SplitDevice>> {
+        if self.used.len() != self.memory_total_mib.len() {
+            return None;
+        }
         self.used
             .iter()
             .zip(&self.memory_total_mib)
@@ -118,10 +125,11 @@ impl GpuSetFacts {
                         uuid: uuid.clone(),
                         memory_total_mib: (*total)?,
                     }
-                    .with_limit(
+                    .with_limit_for(
                         self.limits
                             .as_ref()
                             .and_then(|choice| choice.limit_mib(uuid, *total)),
+                        estimate,
                     ),
                 )
             })

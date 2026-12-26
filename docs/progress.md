@@ -4,6 +4,19 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Linux planning tests model two GPUs with a lower memory limit on one
+card. Moving one layer to the other card fits four shared 128K windows
+instead of three. The preview, staged allocation and saved profile must
+agree on the split. This is a projection. Hardware qualification still
+requires measured memory use, recall and concurrent requests.
+
+The optional Mac check for simultaneous requests tracks the lowest
+guard reading from model load through the last inventory check. Fake
+server tests cover a transient drop, a rebound and missing readings.
+The ordinary probe keeps its own budget and model load measurements.
+The latest Studio timing attempt stopped before measuring because
+another workload exceeded the CPU limits.
+
 Linux recovery tests simulate a worker outliving its router, a changed
 boot ID, an intervening stop and a failed launch on the new boot. The
 recovery attempt leaves the daemon reachable. The engine status and

@@ -53,8 +53,8 @@ use crate::capacity::{
     elastic::{KvCache, Layout},
     host::DetectedGpus,
     plan::{
-        LinuxLayout, OverheadEstimate, VramModel,
-        split::{LayerLayout, PIPELINE_MODE, PipelineMode, SplitDevice, plan_split},
+        LinuxLayout, OverheadEstimate, SplitEstimate, VramModel,
+        split::{LayerLayout, PIPELINE_MODE, PipelineMode, SplitDevice, plan_split_for},
         vram::DeviceLoad,
     },
 };
@@ -245,7 +245,7 @@ pub(crate) struct GpuLayout {
     layer_layout: Option<LayerLayout>,
     pipeline: PipelineMode,
     /// The largest context the split fits on every GPU's total memory,
-    /// from [`plan_split`]; `None` for one GPU, or when no context of at
+    /// from [`plan_split_for`]; `None` for one GPU, or when no context of at
     /// least 32,768 tokens fits.
     static_ceiling: Option<u64>,
 }
@@ -277,18 +277,39 @@ impl GpuLayout {
         overhead: Option<&OverheadEstimate>,
         model_limit: u64,
     ) -> Result<Self, String> {
+        Self::plan_for(
+            devices,
+            layout,
+            projector_bytes,
+            overhead,
+            model_limit,
+            SplitEstimate::single(),
+        )
+    }
+
+    /// Optimize each sequence count at its static ceiling. The pool
+    /// search can shrink the cache without moving blocks between cards.
+    fn plan_for(
+        devices: &[SplitDevice],
+        layout: Option<&LayerLayout>,
+        projector_bytes: u64,
+        overhead: Option<&OverheadEstimate>,
+        model_limit: u64,
+        estimate: SplitEstimate,
+    ) -> Result<Self, String> {
         if devices.len() <= 1 {
             return Ok(Self::one());
         }
         let layout = layout.ok_or("the installed weights pin no layer layout")?;
         let overhead = overhead.ok_or("this llama.cpp build has no planning coefficients")?;
-        let plan = plan_split(
+        let plan = plan_split_for(
             devices,
             layout,
             projector_bytes,
             overhead,
             PIPELINE_MODE,
             model_limit,
+            estimate,
         );
         let shares = plan
             .devices
@@ -358,6 +379,31 @@ impl GpuLayout {
             .as_ref(),
             u64::from(entry.mac_profile.context_tokens),
         )
+    }
+
+    /// Use the same cost model and per-card caps when forecasting a
+    /// shared worker or reconstructing its saved preset for validation.
+    pub(crate) fn for_worker(
+        entry: &quip_models::catalog::CatalogEntry,
+        files: quip_models::catalog::LinuxModelFiles,
+        cards: &crate::capacity::host::GpuSetFacts,
+        worker: LinuxLayout,
+    ) -> Option<Self> {
+        let candidate = entry.linux_candidate;
+        let overhead = OverheadEstimate::find(
+            candidate.gguf_architecture,
+            candidate.backend_source_revision,
+        );
+        let estimate = staging::split_estimate(worker, overhead.as_ref()).ok()?;
+        Self::plan_for(
+            &cards.split_devices_for(estimate)?,
+            files.weights_bytes.layer_layout,
+            files.projector_bytes.gpu_resident,
+            overhead.as_ref(),
+            u64::from(entry.mac_profile.context_tokens),
+            estimate,
+        )
+        .ok()
     }
 
     /// What each GPU holds of a split loaded with `compute` at `context`
@@ -552,13 +598,16 @@ impl GpuSet {
 
     /// The GPUs as the split planner reads them, each with its total
     /// memory.
-    fn split_devices(&self) -> Result<Vec<SplitDevice>, String> {
-        split_devices(&self.gpus)
+    fn split_devices(&self, estimate: SplitEstimate) -> Result<Vec<SplitDevice>, String> {
+        split_devices(&self.gpus, estimate)
     }
 }
 
 /// `gpus` as a split plans them, each with its total memory.
-fn split_devices(gpus: &[LaunchedGpu]) -> Result<Vec<SplitDevice>, String> {
+fn split_devices(
+    gpus: &[LaunchedGpu],
+    estimate: SplitEstimate,
+) -> Result<Vec<SplitDevice>, String> {
     gpus.iter()
         .map(|gpu| {
             Ok(SplitDevice {
@@ -570,7 +619,7 @@ fn split_devices(gpus: &[LaunchedGpu]) -> Result<Vec<SplitDevice>, String> {
                     )
                 })?,
             }
-            .with_limit(gpu.limit_mib))
+            .with_limit_for(gpu.limit_mib, estimate))
         })
         .collect()
 }
@@ -593,7 +642,7 @@ pub(crate) fn probe_split(
     if gpus.len() <= 1 {
         return Ok(None);
     }
-    let layout = GpuLayout::for_tier(entry, files, &split_devices(gpus)?)?;
+    let layout = GpuLayout::for_tier(entry, files, &split_devices(gpus, SplitEstimate::single())?)?;
     let layer_layout = layout
         .layer_layout
         .ok_or("the installed weights pin no layer layout")?;
@@ -1513,7 +1562,7 @@ impl LlamaConfig {
         let staged = inventory.add_section(
             self,
             Some(device),
-            &self.validated_layout(Some(device))?,
+            &self.validated_worker_layout(Some(device), worker)?,
             section,
         )?;
         let key = primary_digest(
@@ -1635,6 +1684,14 @@ impl LlamaConfig {
 
     /// How a launch on `device` divides the model among its GPUs.
     fn layout(&self, device: Option<&GpuSet>) -> Result<GpuLayout, LlamaError> {
+        self.worker_layout(device, LinuxLayout::default())
+    }
+
+    fn worker_layout(
+        &self,
+        device: Option<&GpuSet>,
+        worker: LinuxLayout,
+    ) -> Result<GpuLayout, LlamaError> {
         let Some(set) = device.filter(|set| set.gpus.len() > 1) else {
             return Ok(GpuLayout::one());
         };
@@ -1642,12 +1699,14 @@ impl LlamaConfig {
             gpus: set.gpus.len(),
             reason,
         };
-        GpuLayout::plan(
-            &set.split_devices().map_err(split)?,
+        let estimate = staging::split_estimate(worker, self.overhead.as_ref()).map_err(split)?;
+        GpuLayout::plan_for(
+            &set.split_devices(estimate).map_err(split)?,
             self.layer_layout,
             self.placement.projector_bytes,
             self.overhead.as_ref(),
             self.model_limit,
+            estimate,
         )
         .map_err(split)
     }
@@ -1657,6 +1716,14 @@ impl LlamaConfig {
     }
 
     fn validated_layout(&self, device: Option<&GpuSet>) -> Result<GpuLayout, LlamaError> {
+        self.validated_worker_layout(device, LinuxLayout::default())
+    }
+
+    fn validated_worker_layout(
+        &self,
+        device: Option<&GpuSet>,
+        worker: LinuxLayout,
+    ) -> Result<GpuLayout, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -1683,7 +1750,7 @@ impl LlamaConfig {
                 return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
             }
         }
-        let layout = self.layout(device)?;
+        let layout = self.worker_layout(device, worker)?;
         if self.kv_cache == KvCache::Q8
             && (self.compute(device.is_some()) != Compute::PartialOffload
                 || layout.gpus != 1
@@ -1714,7 +1781,7 @@ impl LlamaConfig {
         let primary = staging::Section::for_model(worker, true);
         let companion = staging::Section::for_model(worker, false);
         let mut inventory = staging::Inventory::new(self, others, &launch)?;
-        let layout = self.validated_layout(device)?;
+        let layout = self.validated_worker_layout(device, worker)?;
         let root = self.working_directory.canonicalize()?;
         private_directory(&root)?;
         if fs::read_dir(&root)?.next().is_some() {

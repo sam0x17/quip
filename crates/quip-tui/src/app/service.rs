@@ -32,9 +32,9 @@ impl App {
 fn changelog(revision: Option<&str>) -> String {
     let revision = revision.unwrap_or("unavailable (not a tracked Cargo Git install)");
     format!(
-        "Quip {}\nSource revision: {revision}\nRecent changes: {CHANGES}\n\n{}",
-        env!("CARGO_PKG_VERSION"),
-        super::update_notes::changelog()
+        "{}\n\nQuip {}\nSource revision: {revision}\nRecent changes: {CHANGES}",
+        super::update_notes::changelog(),
+        env!("CARGO_PKG_VERSION")
     )
 }
 

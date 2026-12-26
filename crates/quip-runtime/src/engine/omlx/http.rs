@@ -118,8 +118,20 @@ impl Control {
         pid: u32,
         runner: &dyn CommandRunner,
     ) -> Result<OmlxStatus, OmlxError> {
+        self.inspect_with_guards(pid, runner)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// Retain both samples around the authenticated request. Ordinary
+    /// status callers tolerate missing ceilings. A row check needs both.
+    pub(super) async fn inspect_with_guards(
+        &self,
+        pid: u32,
+        runner: &dyn CommandRunner,
+    ) -> Result<(OmlxStatus, [Option<u64>; 2]), OmlxError> {
         self.verify_listener(pid, runner).await?;
-        self.verify_health(pid).await?;
+        let before = self.guard_ceiling(pid).await?;
         let status: BackendStatus = self.get("/api/status", true).await?;
         if status.version != OMLX_VERSION {
             return Err(OmlxError::VersionMismatch);
@@ -130,16 +142,19 @@ impl Control {
         {
             return Err(OmlxError::InvalidStatus);
         }
-        self.verify_health(pid).await?;
-        Ok(OmlxStatus {
-            pid,
-            discovered_models: status.models_discovered,
-            loaded_models: status.models_loaded,
-            loading_models: status.models_loading,
-            active_requests: status.active_requests,
-            queued_requests: status.waiting_requests,
-            accounted_model_bytes: status.model_memory_used,
-        })
+        let after = self.guard_ceiling(pid).await?;
+        Ok((
+            OmlxStatus {
+                pid,
+                discovered_models: status.models_discovered,
+                loaded_models: status.models_loaded,
+                loading_models: status.models_loading,
+                active_requests: status.active_requests,
+                queued_requests: status.waiting_requests,
+                accounted_model_bytes: status.model_memory_used,
+            },
+            [before, after],
+        ))
     }
 
     /// Ask oMLX to unload the model it discovered in the instance directory

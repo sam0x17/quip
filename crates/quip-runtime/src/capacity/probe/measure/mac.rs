@@ -9,7 +9,9 @@ use super::{
 };
 use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
-    ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome, grouped,
+    ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    elastic::rows_check::RowLoad,
+    grouped,
     plan::{
         GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context,
         instances::{mac_budget_with_reserve, plan_mac_with_reserve},
@@ -182,14 +184,6 @@ struct MacState<Session> {
     attempts: u32,
     previous: Option<(u64, &'static str)>,
     notice: Option<String>,
-}
-
-/// The second process can have a different footprint and live guard
-/// from the ordinary calibration, even with the same staged ceiling.
-struct RowLoad {
-    resident_bytes: u64,
-    guard_bytes: u64,
-    staged_bytes: u64,
 }
 
 impl<Session> MacState<Session> {
@@ -481,10 +475,21 @@ where
                                 "The Mac rows probe could not verify the memory guard. The previous limits stay in place.".into()
                             ));
                         };
+                        let limit = guard_bytes.min(self.state.budget_bytes);
+                        let Some(peak) = watch
+                            .peak()
+                            .filter(|peak| resident > 0 && resident.max(peak.bytes) <= limit)
+                        else {
+                            return Err(End::Failed(
+                                "The Mac rows load exceeded its memory guard or probe budget. The previous limits stay in place.".into()
+                            ));
+                        };
                         self.state.row_load = Some(RowLoad {
                             resident_bytes: resident,
-                            guard_bytes,
+                            guard: crate::engine::omlx::RowGuard::new(ceiling, guard_bytes),
                             staged_bytes: ceiling,
+                            budget_bytes: self.state.budget_bytes,
+                            peak,
                         });
                     } else {
                         // Keep the ordinary validation as the last step of
@@ -1126,7 +1131,9 @@ where
                     client,
                     &stepper,
                     cx,
-                    self.state.budget_bytes,
+                    self.state.row_load.as_ref().ok_or_else(|| {
+                        End::Failed("The Mac rows probe did not measure the model load.".into())
+                    })?,
                     Self::STEPS,
                     result.context_tokens,
                 )
@@ -1380,7 +1387,7 @@ where
             report,
             base,
             load.resident_bytes,
-            load.guard_bytes,
+            load.guard.minimum(),
             load.staged_bytes,
         )
     }
