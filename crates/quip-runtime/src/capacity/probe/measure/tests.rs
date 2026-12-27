@@ -5115,6 +5115,21 @@ async fn a_dry_run_writes_a_candidate_and_relaunches_production_unchanged() {
 /// drains, stops production, writes the receipt and relaunches with it,
 /// without measuring; a failed launch restores the previous receipt.
 #[tokio::test]
+async fn a_host_without_a_prepared_plan_cannot_claim_a_successful_switch() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let base = previous_receipt(&state, &target);
+    let mut change = request("unprepared", target.clone());
+    change.mode = ProbeMode::ApplyPlan(Box::new(base.clone()));
+    let mut unused = Scripted(Measured::Failed("measured".into()));
+    let run = probe_run(&state, Production::default(), change, &mut unused, None).await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(run.outcome.receipt.is_none());
+    assert_eq!(run.production.events, ["drained", "reopen"]);
+    assert_eq!(current_receipt(&state, &target.profile), Some(base));
+}
+
+#[tokio::test]
 async fn an_installed_candidate_applies_without_measuring_and_rolls_back_a_failed_launch() {
     let (_root, state) = state();
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
@@ -5615,6 +5630,26 @@ fn crash_recovery_marks_pending_and_measuring_runs_interrupted() {
 
     // A finished run needs nothing.
     assert_eq!(recovery_plan(&recovered, None), None);
+}
+
+#[test]
+fn an_interrupted_plan_change_never_rolls_back_a_measurement() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let (_root, state) = state();
+    let base = previous_receipt(&state, &target);
+    let mut run = recorded_run(ProbePhase::Applying, Some(base.clone()), None);
+    run.engine = None;
+    write_probe_run(&state, &run).unwrap();
+    let plan = recovery_plan(&run, None).unwrap();
+    assert_eq!(plan.restore_receipt, None);
+    assert_eq!(plan.mark, ProbePhase::Interrupted);
+    let _held = crate::capacity::ReceiptGuard::acquire(&state).unwrap();
+    recover(&state, &mut run, &plan).unwrap();
+    assert_eq!(
+        read_probe_run(&state).unwrap().unwrap().phase,
+        ProbePhase::Interrupted
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(base));
 }
 
 #[test]

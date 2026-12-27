@@ -22,7 +22,7 @@ mod slots;
 #[cfg(test)]
 pub(in crate::capacity) mod tests;
 
-pub(super) const OUTPUT: u64 = 768;
+pub(crate) const OUTPUT: u64 = 768;
 const MIN_JOINT: u64 = 256;
 
 fn invalid() -> OracleError {
@@ -30,12 +30,36 @@ fn invalid() -> OracleError {
 }
 
 /// A shared worker reports its physical pool. A fixed one reports each slot's window.
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub shape: LinuxLayout,
     pub backend_window: u64,
     pub run_id: &'a str,
     pub allocation_digest: &'a str,
     pub primary_digest: &'a str,
+}
+
+/// Two consecutive text recall trials on one dedicated worker. No new
+/// validation or mixed-workload memory estimate can be derived from this
+/// diagnostic. Missing measurements stay unknown.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub joint_decode_tokens: [Vec<u64>; 2],
+    pub busy_rss_anon_peak_bytes: [Option<u64>; 2],
+    pub busy_gpu_growth: Option<Vec<GpuGrowth>>,
+}
+
+impl Diagnostic {
+    pub(crate) fn from_trials(first: Proof, second: Proof) -> Self {
+        Self {
+            busy_gpu_growth: second.busy_gpu_growth_since(&first),
+            busy_rss_anon_peak_bytes: [
+                first.busy_rss_anon_peak_bytes(),
+                second.busy_rss_anon_peak_bytes(),
+            ],
+            joint_decode_tokens: [first.evidence.joint, second.evidence.joint],
+        }
+    }
 }
 
 fn targets(layout: Layout, cache: KvCache, slots: u8, window: u64) -> Option<Vec<u64>> {
@@ -197,23 +221,36 @@ impl Request {
     ) -> Result<Reply, OracleError> {
         let slot = self.slot;
         let dispatch = Arc::new(dispatch);
-        let provider = self.provider.with_llama_slot_dispatch(move || {
+        self.send_bound(move || {
             let dispatch = dispatch.clone();
             Ok(LlamaSlot::new(slot, OUTPUT as u32, move || dispatch(slot)))
-        });
+        })
+        .await
+    }
+
+    /// Consume the exact ledger preparation, retaining its worker guard.
+    pub(crate) async fn send_bound(
+        self,
+        take: impl Fn() -> Result<LlamaSlot, ModelError> + Sync + Send + 'static,
+    ) -> Result<Reply, OracleError> {
+        let provider = self.provider.with_llama_slot_dispatch(take);
         let answer = collect(&provider, &self.prompt).await?;
         if !answer.passed() || answer.output_tokens != Some(OUTPUT) {
             return Err(invalid());
         }
         Ok(Reply {
             id: self.id,
-            slot,
+            slot: self.slot,
             input: answer.counted_tokens,
         })
     }
 }
 
 impl<'a> Trial<'a> {
+    pub(crate) fn active_slots(&self) -> u16 {
+        self.monitor.active_slots()
+    }
+
     fn start(target: Target<'a>, worker: (u32, u64)) -> Result<(Self, Vec<u64>), OracleError> {
         let n = target.shape.sequences();
         let window = target.backend_window;

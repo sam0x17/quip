@@ -305,6 +305,8 @@ pub(super) struct RouterState {
     pub properties: Value,
     pub slots: Value,
     pub slot_reads: usize,
+    /// Coordinate scripted streams with the actual observations sent to the probe.
+    pub observed_slots: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     /// A sibling changes state between the slot and metric reads.
     pub after_slots: Option<(Value, u64)>,
     /// The worker's work counters. A new worker starts at zero, and each
@@ -381,6 +383,7 @@ impl Default for RouterState {
             properties: Value::Null,
             slots: Value::Null,
             slot_reads: 0,
+            observed_slots: None,
             after_slots: None,
             prompt_tokens: 0,
             predicted_tokens: 0,
@@ -875,6 +878,9 @@ impl FakeRouter {
             ("GET", "/slots?model=local-qwen4&autoload=false") => {
                 state.slot_reads += 1;
                 let observed = state.slots.to_string();
+                if let Some(observer) = &state.observed_slots {
+                    let _ = observer.send(state.slots.clone());
+                }
                 if let Some((slots, processing)) = state.after_slots.take() {
                     state.slots = slots;
                     state.processing = processing;

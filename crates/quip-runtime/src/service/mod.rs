@@ -57,6 +57,29 @@ use std::{
     time::Duration,
 };
 
+pub(crate) struct CapacityChangeLock {
+    _guard: ownership::OperationLock,
+}
+
+/// A foreground daemon may have no registration. Use the same short,
+/// nonblocking exclusion as setup and update before publishing a plan.
+pub(crate) fn lock_capacity_change(config: &Path) -> ServiceResult<CapacityChangeLock> {
+    let directory = config.join("service");
+    let guard = ownership::lock_capacity_directory(&directory)?;
+    for record in ["setup.json", "update.json", ownership::CHAT_IMPORT_RECORD] {
+        match directory.join(record).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(ServiceError::Busy(
+                    "finish the pending service operation before changing capacity".into(),
+                ));
+            }
+        }
+    }
+    Ok(CapacityChangeLock { _guard: guard })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     #[error(transparent)]

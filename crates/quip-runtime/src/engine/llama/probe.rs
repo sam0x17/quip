@@ -55,6 +55,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod diagnostic;
+
 /// MiB of GPU memory the probe router's memory accounting keeps free. With
 /// one model and no other to unload it changes nothing the router does; it
 /// turns on the router's memory figures.
@@ -781,27 +783,25 @@ impl LlamaOracle {
     /// The caller retains the reservations until the streams drain.
     pub async fn poll_overlap<'a>(
         &self,
-        mut trial: Trial<'a>,
+        trial: Trial<'a>,
     ) -> Result<(Trial<'a>, bool), OracleError> {
-        let changed = || OracleError::Backend("The probe worker changed during recall.".into());
-        let worker = self.loaded_worker.ok_or_else(changed)?;
+        self.poll_with_budget(trial, None).await
+    }
+
+    async fn poll_with_budget<'a>(
+        &self,
+        mut trial: Trial<'a>,
+        budget: Option<&ProbeNeed>,
+    ) -> Result<(Trial<'a>, bool), OracleError> {
+        let worker = self.loaded_worker.ok_or(OracleError::Evicted)?;
         let poll = self.overlap_polls.begin();
-        let check = || async {
-            self.check_gpu_choice()?;
-            let state = self.check_worker().await?;
-            if self.placement.worker(self.router_pid).await != Some(worker) {
-                return Err(changed());
-            }
-            self.verify()?;
-            Ok(state)
-        };
         timeout(super::CONTROL_TIMEOUT, async {
-            let before = check().await?;
+            let before = self.check_overlap_worker(worker, budget).await?;
             let path = format!("/slots?model={}&autoload=false", self.router.model_id);
             let slots = self.router.control.get(&path).await.map_err(|_| {
                 OracleError::Backend("Could not read the probe worker’s slots.".into())
             })?;
-            let after = check().await?;
+            let after = self.check_overlap_worker(worker, budget).await?;
             let readings = self.overlap_readings(worker, before, after);
             let first = trial
                 .observe_local(

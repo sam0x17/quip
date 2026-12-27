@@ -82,6 +82,10 @@ const EDITIONS: &[&[&str]] = &[
         "The footer shows tokens per second. Use /statistics for speed and token totals by configuration.",
         "Compare speeds by verified GPU or Apple chip. Machine names stay private.",
     ],
+    &[
+        "On Mac, list measured options with quip capacity plans.",
+        "Switch with quip capacity use. Running turns finish first.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- On a Mac with one resident model, `quip capacity plans` lists measured
+  choices. Switch with `quip capacity use` after running turns finish.
 - `/statistics` separates generation speed by verified GPU model and card
   count or Apple chip. The footer resets its average when the hardware changes.
 - The system theme highlights keywords in violet and functions in magenta

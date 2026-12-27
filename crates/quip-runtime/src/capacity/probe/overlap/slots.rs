@@ -103,6 +103,16 @@ impl Monitor {
             .all(|slot| slot.task.is_some() && !slot.ended)
     }
 
+    pub(super) fn active_slots(&self) -> u16 {
+        self.slots.iter().enumerate().fold(0, |mask, (id, slot)| {
+            if slot.task.is_some() && !slot.ended {
+                mask | (1 << id)
+            } else {
+                mask
+            }
+        })
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.failure.is_some()
     }

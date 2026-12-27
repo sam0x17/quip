@@ -34,34 +34,11 @@ enum Choice {
 
 impl Choice {
     fn edit(self, source: &Settings) -> SettingsResult<Settings> {
-        let ExecutionSettings::ManagedOmlx(mac) = &source.execution else {
-            return Err(SettingsError::Invalid("this change requires managed oMLX"));
-        };
-        if mac.instances.is_some() || mac.context_tokens.is_some() || mac.qwen4_ple_ssd_offload {
-            return Err(SettingsError::Invalid(
-                "review the existing execution pins first",
-            ));
-        }
-        let mut next = source.clone();
-        next.capacity.plan = match self {
+        let rows = match self {
+            Self::Fixed(rows) => Some(rows),
             Self::Automatic => None,
-            Self::Fixed(rows) => {
-                let mut proposed = CapacityPlanSettings::rows(rows.count, rows.window);
-                // Both an explicit resident pin and an omitted value are valid.
-                if let Some(current) = &source.capacity.plan {
-                    current
-                        .validate_rows(&source.execution)
-                        .map_err(SettingsError::Invalid)?;
-                    proposed.copies[0].memory = current.copies[0].memory;
-                }
-                Some(proposed)
-            }
         };
-        next.validate()?;
-        if next == *source {
-            return Err(SettingsError::Invalid("the saved plan is unchanged"));
-        }
-        Ok(next)
+        crate::capacity::mac_plans::edit(source, rows)
     }
 }
 
@@ -162,14 +139,6 @@ fn invalid() -> SettingsError {
     SettingsError::Invalid("invalid Mac plan record")
 }
 
-// A larger revision number can make rollback exceed the byte limit.
-// Check recovered documents independently, even when both stamps match.
-fn check_rollback(edit: &SetupSettings) -> SettingsResult<()> {
-    let restored = edit.restored()?.ok_or_else(invalid)?;
-    Settings::from_toml(&restored)?;
-    Ok(())
-}
-
 fn require_intent(directory: &Directory, expected: &[u8]) -> SettingsResult<()> {
     if directory.read(PENDING, LIMIT)?.as_deref() != Some(expected) {
         return Err(SettingsError::Conflict);
@@ -241,7 +210,7 @@ impl Pending {
             desired,
         };
         require_stamp(&lock.desired_stamp(&documents)?, &plan.desired)?;
-        check_rollback(&documents)?;
+        documents.restored()?.ok_or_else(invalid)?;
         Ok(documents)
     }
 }
@@ -274,7 +243,6 @@ fn stage(
     if prepared.settings != next {
         return Err(invalid());
     }
-    check_rollback(&edit)?;
     let mut pending = Pending {
         schema: 2,
         binding: Binding {

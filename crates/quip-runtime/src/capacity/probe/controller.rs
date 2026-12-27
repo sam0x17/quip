@@ -66,6 +66,12 @@ pub trait ProbeHost: Send {
         Ok(())
     }
 
+    /// Only a host with a pending settings change bound to this exact
+    /// measurement can commit it while publishing the new generation.
+    fn accepts_plan_change(&self, _receipt: &CapacityReceipt) -> bool {
+        false
+    }
+
     /// Apply a specific receipt. A host that resolves the launch against
     /// fresh hardware facts can check it used this exact measurement.
     fn launch_measured(
@@ -99,6 +105,9 @@ pub enum ProbeMode {
     /// still matches the profile (`quip probe --apply`), with the same
     /// drain, stop, relaunch and rollback as a measured one.
     Install(Box<CapacityReceipt>),
+    /// Switch settings using existing evidence. Leave both the active
+    /// measurement and the candidate file alone, even during recovery.
+    ApplyPlan(Box<CapacityReceipt>),
 }
 
 /// One requested run.
@@ -479,6 +488,16 @@ impl<H: ProbeHost> ProbeController<H> {
             Some(true) => {}
         }
 
+        if let ProbeMode::ApplyPlan(receipt) = &request.mode
+            && !self.host.accepts_plan_change(receipt)
+        {
+            return self.record_end(
+                run,
+                ProbePhase::Failed,
+                outcome.detail("no matching capacity plan change was prepared"),
+            );
+        }
+
         // Stopping production. Until it is asked to stop, ending the run
         // leaves production as it is.
         if let Err(error) = self.advance(run, ProbePhase::Stopping) {
@@ -503,6 +522,33 @@ impl<H: ProbeHost> ProbeController<H> {
             return self
                 .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
                 .await;
+        }
+        if let ProbeMode::ApplyPlan(receipt) = &request.mode {
+            // No receipt replacement to undo. A restart reads the settings
+            // file on whichever side of its atomic rename survived.
+            if let Err(error) = self.advance(run, ProbePhase::Applying) {
+                return self
+                    .finish(run, ProbePhase::Failed, outcome.record(error))
+                    .await;
+            }
+            return match self.host.launch_production().await {
+                Ok(()) => {
+                    outcome.receipt = Some((**receipt).clone());
+                    self.record_end(
+                        run,
+                        ProbePhase::Applied,
+                        outcome.detail("applied the verified Mac capacity plan"),
+                    )
+                }
+                Err(error) => {
+                    let phase = if cancel.is_cancelled() {
+                        ProbePhase::Cancelled
+                    } else {
+                        ProbePhase::Failed
+                    };
+                    self.finish(run, phase, outcome.detail(error)).await
+                }
+            };
         }
         if let ProbeMode::Install(receipt) = &request.mode {
             let receipt = (**receipt).clone();

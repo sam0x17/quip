@@ -13,6 +13,12 @@ pub(super) struct Cutover {
     legacy: LegacySnapshot,
 }
 
+impl Cutover {
+    pub(super) fn allows_capacity_change(&self) -> bool {
+        self.version == 1 && self.phase != Phase::RollingBack
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {

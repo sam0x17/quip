@@ -25,6 +25,8 @@ pub mod elastic;
 mod fingerprint;
 pub mod gguf;
 pub mod health;
+pub(crate) mod mac_plans;
+pub use mac_plans::{MacPlans, mac_plans};
 pub mod host;
 pub mod plan;
 pub mod probe;

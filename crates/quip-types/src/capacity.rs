@@ -56,6 +56,18 @@ pub enum CapacityCommand {
         digest: String,
         model: String,
     },
+    /// Switch a single resident Mac model to a previously verified layout.
+    /// The exact settings and the model must still match at publication.
+    /// An explicit null selects automatic sizing. Omitting rows is invalid.
+    ApplyPlan {
+        revision: u64,
+        digest: String,
+        model: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        rows: Option<(u8, u64)>,
+        start: CapacityStart,
+        wait_seconds: Option<u64>,
+    },
     /// A separate full-window trial. Older daemons refuse an unknown
     /// command before they can run an ordinary probe or replace its report.
     FullContext {
@@ -497,4 +509,30 @@ pub struct CapacityStatus {
     /// it sends none, which reads as `prompt`.
     #[serde(default, skip_serializing_if = "AutoProbe::is_prompt")]
     pub auto_probe: AutoProbe,
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_change_requires_an_explicit_choice() {
+        for rows in [None, Some((2, 131_072))] {
+            let command = CapacityCommand::ApplyPlan {
+                revision: 7,
+                digest: "stamp".into(),
+                model: "model".into(),
+                rows,
+                start: CapacityStart::TurnBoundary,
+                wait_seconds: None,
+            };
+            let mut wire = serde_json::to_value(&command).unwrap();
+            assert_eq!(
+                serde_json::from_value::<CapacityCommand>(wire.clone()).unwrap(),
+                command
+            );
+            wire["data"].as_object_mut().unwrap().remove("rows");
+            assert!(serde_json::from_value::<CapacityCommand>(wire).is_err());
+        }
+    }
 }

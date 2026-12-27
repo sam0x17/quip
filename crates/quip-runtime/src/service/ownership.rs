@@ -246,6 +246,19 @@ pub(super) fn lock(layout: &Layout) -> ServiceResult<OperationLock> {
     lock_directory(&layout.directory)
 }
 
+pub(super) fn lock_capacity_directory(directory: &Path) -> ServiceResult<OperationLock> {
+    create_directory(directory, true)?;
+    let guard = lock_directory(directory)?;
+    if let Some(cutover) = read_cutover_in(directory)?
+        && !cutover.allows_capacity_change()
+    {
+        return Err(ServiceError::Busy(
+            "finish restoring the previous setup before changing capacity".into(),
+        ));
+    }
+    Ok(guard)
+}
+
 pub(super) fn lock_directory(directory: &Path) -> ServiceResult<OperationLock> {
     owned_directory(directory, true)?;
     let path = directory.join("operation.lock");
@@ -431,7 +444,11 @@ pub(super) fn remove_setup(layout: &Layout) -> ServiceResult<()> {
 }
 
 pub(super) fn read_cutover(layout: &Layout) -> ServiceResult<Option<cutover::Cutover>> {
-    match read_private(&layout.directory.join("cutover.json"), MAX_MANIFEST_BYTES) {
+    read_cutover_in(&layout.directory)
+}
+
+fn read_cutover_in(directory: &Path) -> ServiceResult<Option<cutover::Cutover>> {
+    match read_private(&directory.join("cutover.json"), MAX_MANIFEST_BYTES) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

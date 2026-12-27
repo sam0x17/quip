@@ -241,6 +241,11 @@ fn saved(state: &Path, base: &CapacityReceipt) -> Option<(usize, Record)> {
         })
 }
 
+/// Only offer the exact window and concurrency recorded for this base.
+pub(crate) fn verified_rows(state: &Path, base: &CapacityReceipt) -> Option<Rows> {
+    saved(state, base).map(|(_, record)| record.check.rows)
+}
+
 /// A derived receipt is evidence of a launch only for the base that
 /// authorized its rows and the same model, profile and context.
 pub(crate) fn applied_to(

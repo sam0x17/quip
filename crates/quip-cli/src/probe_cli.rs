@@ -36,6 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod plans;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Shown by `quip probe --help`.
@@ -819,8 +821,8 @@ pub(crate) async fn follow_command(
     client: &mut impl CapacityClient,
     args: &ProbeArgs,
     output: &mut Output,
-    mut clock: impl Clock,
-    mut interrupts: impl Interrupts,
+    clock: impl Clock,
+    interrupts: impl Interrupts,
 ) -> Result<Option<CapacityStatus>> {
     output.dry_run = args.dry_run;
     output.full_context = args.full_context;
@@ -866,7 +868,30 @@ pub(crate) async fn follow_command(
             Err(error) => return Err(error),
         }
     };
-    let mut cancelled = args.cancel;
+    follow_run(
+        client,
+        output,
+        clock,
+        interrupts,
+        run_id,
+        before,
+        args.cancel,
+    )
+    .await
+    .map(Some)
+}
+
+/// Both a probe and a plan change can be interrupted. Only the run ID the
+/// daemon acknowledged may receive that interrupt or supply the outcome.
+async fn follow_run(
+    client: &mut impl CapacityClient,
+    output: &mut Output,
+    mut clock: impl Clock,
+    mut interrupts: impl Interrupts,
+    run_id: String,
+    before: Option<CapacitySummary>,
+    mut cancelled: bool,
+) -> Result<CapacityStatus> {
     loop {
         tokio::select! {
             biased;
@@ -876,10 +901,12 @@ pub(crate) async fn follow_command(
                     return Err(ProbeExit(STOPPED_FOLLOWING).into());
                 }
                 cancelled = true;
-                output.line(
+                output.line(if output.changing_plan.is_some() {
+                    "Requesting cancellation of the plan change. Press Ctrl-C again to stop waiting."
+                } else {
                     "Cancelling the probe; production comes back with its limits. Press Ctrl-C \
-                     again to stop waiting.",
-                )?;
+                     again to stop waiting."
+                })?;
                 output.wait_for_update(cancel_observed(client, &run_id), &mut clock).await?;
             }
             () = clock.sleep(POLL) => {}
@@ -900,7 +927,7 @@ pub(crate) async fn follow_command(
         output.event(&status, clock.now())?;
         if run.phase.is_finished() || run.phase == CapacityPhase::Unknown {
             output.finished(&status, before.as_ref())?;
-            return Ok(Some(status));
+            return Ok(status);
         }
     }
 }
@@ -971,6 +998,8 @@ pub(crate) struct Output {
     full_context: bool,
     /// The run keeps a candidate for `--apply`.
     dry_run: bool,
+    /// `capacity use` shares the probe's progress protocol without measuring.
+    changing_plan: Option<plans::Plan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1034,6 +1063,7 @@ impl Output {
             draw_spinner: false,
             dry_run: false,
             full_context: false,
+            changing_plan: None,
         }
     }
 
@@ -1041,6 +1071,9 @@ impl Output {
     fn line(&mut self, text: &str) -> io::Result<()> {
         match self.mode {
             Mode::Json => Ok(()),
+            Mode::Lines if self.changing_plan.is_some() => {
+                writeln!(self.writer, "capacity: {text}")
+            }
             Mode::Lines => writeln!(self.writer, "probe: {text}"),
             Mode::Terminal => match &self.spinner {
                 // The line goes above the spinner, which is redrawn below it.
@@ -1227,6 +1260,9 @@ impl Output {
         if let Some(spinner) = self.spinner.take() {
             spinner.finish_and_clear();
         }
+        if self.changing_plan.is_some() {
+            return self.line("Stopped waiting. Check the result with `quip probe --status`.");
+        }
         self.line(
             "Stopped waiting; the daemon still cancels the probe and brings production back. \
              Run `quip probe --status` to see how it ends.",
@@ -1249,6 +1285,16 @@ impl Output {
             return Ok(());
         };
         let detail = run.detail.as_deref().unwrap_or("no detail");
+        if let Some(plan) = self.changing_plan {
+            if run.phase != CapacityPhase::Applied {
+                return self.line(&format!("Plan change {}. {detail}", phase_label(run.phase)));
+            }
+            return self.line(&if run.applies_at_next_start {
+                format!("Saved {plan}. It applies at the next `quip engine start`.")
+            } else {
+                format!("Applied {plan}.")
+            });
+        }
         let before = run.before.as_ref().or(before);
         match run.phase {
             CapacityPhase::Applied => {

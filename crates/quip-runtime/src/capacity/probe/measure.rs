@@ -331,6 +331,12 @@ impl ProbeCancel {
         self.0.send_replace(true);
     }
 
+    /// Keep cancellation ordered against a synchronous final commit.
+    pub(crate) fn while_active<T>(&self, commit: impl FnOnce() -> T) -> Option<T> {
+        let cancelled = self.0.borrow();
+        (!*cancelled).then(commit)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }

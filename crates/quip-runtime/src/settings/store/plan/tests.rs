@@ -431,6 +431,18 @@ fn recovery_rejects_a_rollback_that_would_exceed_the_document_limit() {
     let staged = snapshot_from_document(config, desired).unwrap();
     assert_eq!(staged.stamp.revision, 9);
     assert!(staged.toml.len() < MAX_SETTINGS_BYTES);
+    // The live operation must detect this before it stops production.
+    let path = config.join("settings.toml");
+    fs::write(&path, &before.toml).unwrap();
+    {
+        let lock = f.store.lock_activation().unwrap();
+        let automatic = Choice::Automatic.edit(&old).unwrap();
+        assert!(matches!(
+            lock.prepare_plan(&before.stamp, automatic),
+            Err(SettingsError::Invalid("document exceeds the byte limit"))
+        ));
+        assert!(fs::read(&path).unwrap() == before.toml.as_bytes());
+    }
     let bytes = {
         let (settings, receipts) = lock(&f.store, &f.state).unwrap();
         let directory = receipts.plan_directory();
@@ -731,4 +743,35 @@ fn a_preview_or_an_unmeasured_extra_model_cannot_prove_a_launch() {
     }
     assert!(f.recover().unwrap());
     assert!(f.store.load().unwrap().settings.capacity.plan.is_none());
+}
+
+#[test]
+fn mac_plans_offer_only_the_live_base_and_its_verified_rows() {
+    use crate::capacity::mac_plans::available;
+    let f = Fixture::new();
+    let initial = f.store.load().unwrap();
+    let (plans, receipt) = available(&initial, &f.state, &f.host, false).unwrap();
+    assert_eq!(receipt, f.base);
+    assert_eq!(plans.model, f.managed.model);
+    assert_eq!(plans.stamp, f.initial);
+    assert_eq!(plans.saved, None);
+    assert_eq!(plans.fixed, Some((4, 131_072)));
+    assert_eq!(plans.automatic, 729_088);
+    assert!(available(&initial, &f.state, &f.host, true).is_err());
+    let saved = f
+        .store
+        .update(&initial.stamp, fixed().edit(&initial.settings).unwrap())
+        .unwrap();
+    let mut newer = f.base.clone();
+    newer.measured_at_ms += 1;
+    write_receipt(&f.state, &newer).unwrap();
+    let (plans, receipt) = available(&saved, &f.state, &f.host, false).unwrap();
+    assert_eq!(receipt, newer);
+    assert_eq!(plans.fixed, None);
+    assert_eq!(plans.saved, Some((4, 131_072)));
+    let mut foreign = f.host.clone();
+    foreign.arch = "x86_64".into();
+    assert!(available(&saved, &f.state, &foreign, false).is_err());
+    assert!(available(&saved, &f.state.join("empty"), &f.host, false).is_err());
+    assert_eq!(f.store.load().unwrap().stamp, saved.stamp);
 }

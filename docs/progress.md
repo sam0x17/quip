@@ -4,6 +4,17 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+For one resident Mac model, the daemon can switch between automatic
+sizing and a measured concurrency plan. It uses the probe queue to
+drain work. The new selection stays in memory until the daemon checks
+the proposed launch or stopped preview. A single settings rename
+commits the choice. Recovery has no candidate measurement to restore.
+
+The Linux test router exercises two bursts of concurrent recall in one
+load. It checks worker identity, reserved slots, joint decoding, memory
+peaks and cancellation. Production probes still launch a single slot.
+Hardware qualification of the multi-slot diagnostic remains open.
+
 The system theme carries violet and magenta into Markdown code blocks.
 File previews and explicit theme files retain their own syntax colors.
 

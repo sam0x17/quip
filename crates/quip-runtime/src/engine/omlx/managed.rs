@@ -64,6 +64,9 @@ const PREVIOUS_GENERATIONS_KEPT: usize = 3;
 pub struct ManagedOmlxPlan {
     settings: Settings,
     live_settings: Option<SettingsStore>,
+    // Only a private, unpublished generation can carry a proposed edit.
+    // Automatic must explicitly override an existing fixed pin.
+    proposed_rows: Option<Option<Rows>>,
     managed: ManagedOmlxSettings,
     catalog: &'static CatalogEntry,
     /// The model's reviewed repository code, which every staging checks.
@@ -255,6 +258,7 @@ impl ManagedOmlxPlan {
         Ok(Self {
             settings: settings.clone(),
             live_settings: SettingsStore::open(&config_dir).ok(),
+            proposed_rows: None,
             managed: managed.clone(),
             catalog,
             reviewed,
@@ -315,7 +319,27 @@ impl ManagedOmlxPlan {
         u64::from(self.catalog.mac_profile.context_tokens)
     }
 
-    /// Only a currently saved pin can authorize more than one row.
+    /// Clone for a single unpublished launch. Normal launches continue
+    /// to use the current file, including after a failed change.
+    pub(crate) fn proposed(&self, rows: Option<Rows>) -> Self {
+        Self {
+            proposed_rows: Some(rows),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn change_inventory(&self, settings: &Settings) -> Option<HostFacts> {
+        if settings.model_storage != self.settings.model_storage
+            || !matches!(&settings.execution, crate::ExecutionSettings::ManagedOmlx(mac) if mac == &self.managed)
+        {
+            return None;
+        }
+        let (others, skipped) =
+            installed_others(settings, &self.config_dir, self.probe_model(), self.review);
+        (others.is_empty() && skipped.is_empty()).then(|| (self.host)())
+    }
+
+    /// Only a currently saved pin can authorize more than one ordinary row.
     /// A pending change to another execution profile cannot raise the
     /// concurrency of the engine still running with its startup settings.
     pub(crate) fn rows_pin(&self) -> Option<Rows> {
@@ -392,7 +416,8 @@ impl ManagedOmlxPlan {
         };
         let mut lookup = target.lookup(state);
         let rows = self
-            .rows_pin()
+            .proposed_rows
+            .unwrap_or_else(|| self.rows_pin())
             .and_then(|rows| rows.resolve(state, &lookup, has_other_models).ok());
         let capacity = if let Some(checked) = &rows {
             lookup = ReceiptLookup::Matched(checked.receipt.clone());
@@ -847,6 +872,7 @@ impl ManagedOmlxPlan {
         Self {
             settings,
             live_settings: SettingsStore::open(&config_dir).ok(),
+            proposed_rows: None,
             managed,
             catalog,
             reviewed,
@@ -2844,6 +2870,7 @@ mod tests {
         let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
         let plan = ManagedOmlxPlan {
             settings: settings.clone(),
+            proposed_rows: None,
             live_settings: SettingsStore::open(state.path()).ok(),
             managed: managed.clone(),
             catalog,
@@ -2904,6 +2931,7 @@ mod tests {
         let initial = store.initialize(settings.clone()).unwrap();
         let plan = ManagedOmlxPlan {
             settings: settings.clone(),
+            proposed_rows: None,
             live_settings: Some(store.clone()),
             managed,
             catalog,
@@ -2943,6 +2971,12 @@ mod tests {
             base.context_tokens
         );
         crate::capacity::elastic::rows_check::save_fixture(state.path(), &base);
+        let candidate = plan.proposed(None);
+        assert_eq!(
+            candidate.resolve_launch(state.path(), false).0.limit,
+            base.context_tokens
+        );
+        assert_eq!(store.load().unwrap().stamp, pinned.stamp);
         let (capacity, applied, rows) = plan.resolve_launch(state.path(), false);
         assert_eq!(capacity.limit, 131_072);
         assert_eq!(
@@ -2961,6 +2995,13 @@ mod tests {
         let automatic = store.update(&pinned.stamp, settings).unwrap();
         assert!(!plan.matches_saved_plan(&pinned.stamp, expected));
         assert!(plan.matches_saved_plan(&automatic.stamp, None));
+        let candidate = plan.proposed(expected);
+        assert_eq!(
+            candidate.resolve_launch(state.path(), false).0.limit,
+            131_072
+        );
+        assert!(candidate.resolve_launch(state.path(), true).2.is_none());
+        assert_eq!(store.load().unwrap().stamp, automatic.stamp);
         assert!(!plan.matches_saved_plan(&automatic.stamp, expected));
         assert_eq!(
             plan.resolve_launch(state.path(), false).0.limit,

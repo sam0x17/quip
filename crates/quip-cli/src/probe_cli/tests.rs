@@ -1183,6 +1183,7 @@ fn unpin_names_only_pins_earlier_setups_wrote() {
     assert_eq!(managed.instances, None);
 }
 
+mod capacity_plans;
 mod setup;
 mod unpin;
 

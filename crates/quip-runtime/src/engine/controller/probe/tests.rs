@@ -3006,3 +3006,5 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Cancelled);
     harness.stop().await;
 }
+
+mod plan_changes;

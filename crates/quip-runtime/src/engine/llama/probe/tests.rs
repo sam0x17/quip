@@ -17,6 +17,8 @@ use quip_models::vision::ImageTokenProfile;
 use quip_types::ToolDefinition;
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
+mod diagnostic;
+
 const EXPECTED: WeightPlacement = WeightPlacement {
     gpu_bytes: 17_157_345_792,
     host_bytes: 29_715_747_712 - 17_644_137_984,

@@ -783,7 +783,7 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::CancelObserved { run_id })
@@ -855,13 +855,17 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
                             }
                             let controller = engine.take().expect("engine controller");
                             let begun = match command {
+                                CapacityCommand::ApplyPlan { revision, digest, model, rows, start, wait_seconds } => {
+                                    let stamp = crate::SettingsStamp { revision, digest };
+                                    controller.begin_plan_change(&paths, stamp, model, rows, start, wait_seconds).await
+                                }
                                 CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
                                 CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
                                 CapacityCommand::ProbeModel { model, request } => {

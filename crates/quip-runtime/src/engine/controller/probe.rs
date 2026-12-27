@@ -12,6 +12,7 @@
 //! `route_model`, shown as `WaitingForModel`, instead of failing or being
 //! revoked. Production is stopped only once local inference is idle.
 
+mod change;
 mod engines;
 #[cfg(test)]
 mod llama_tests;
@@ -637,6 +638,7 @@ impl EngineController {
                 model,
                 rows,
                 receipt: None,
+                change: None,
             })),
         )
         .await
@@ -667,7 +669,7 @@ impl EngineController {
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
         let trigger = match &kind {
             RunKind::Measure(request) => request.trigger,
-            RunKind::Install(_) => CapacityTrigger::Explicit,
+            RunKind::Install(_) | RunKind::Change(..) => CapacityTrigger::Explicit,
         };
         let Some(managed) = self.managed.as_mut() else {
             return Err(Box::new((
@@ -834,6 +836,18 @@ impl EngineController {
                 };
                 (measurement, mode, request.start, request.wait_seconds)
             }
+            RunKind::Change(start, wait_seconds) => {
+                let receipt = saved_plan
+                    .as_ref()
+                    .and_then(|plan| plan.receipt.clone())
+                    .expect("reviewed plan has a measurement");
+                (
+                    Ok(engines::DaemonMeasurement::Installed),
+                    ProbeMode::ApplyPlan(receipt),
+                    start,
+                    wait_seconds,
+                )
+            }
             RunKind::Install(request) => match installable(paths, &request.run_id, &target) {
                 Ok(receipt) => (
                     Ok(engines::DaemonMeasurement::Installed),
@@ -853,7 +867,11 @@ impl EngineController {
         let wait = wait_seconds
             .map_or(DEFAULT_PROBE_WAIT, Duration::from_secs)
             .min(MAX_PROBE_WAIT);
-        let cancel = ProbeCancel::new();
+        let cancel = saved_plan
+            .as_ref()
+            .and_then(|plan| plan.change.as_ref())
+            .map(|change| change.cancel.clone())
+            .unwrap_or_default();
         let flags = Arc::new(Flags::default());
         let auto_probe = managed.plan.capacity_settings().auto_probe;
         let automatic = trigger == CapacityTrigger::Automatic;
@@ -952,18 +970,38 @@ pub(super) struct SavedPlan {
     stamp: crate::SettingsStamp,
     model: String,
     rows: Option<Rows>,
-    // Filled only after the measured receipt is published.
+    // A change reuses a receipt. A new probe fills this after measuring.
     receipt: Option<Box<crate::capacity::CapacityReceipt>>,
+    change: Option<Box<change::Change>>,
 }
 
 /// Both writers stay excluded through the synchronous route or preview
 /// update. Drop these guards before any process waits or restoration.
 pub(super) struct PublicationGuard {
     _receipt: crate::capacity::ReceiptGuard,
-    _settings: crate::settings::SettingsActivation,
+    settings: crate::settings::SettingsActivation,
+    _operation: Option<crate::service::CapacityChangeLock>,
+    decision: Option<change::Decision>,
+}
+
+impl PublicationGuard {
+    pub(super) fn commit(&self) -> crate::Result<()> {
+        if let Some(decision) = &self.decision {
+            decision.commit(&self.settings)?;
+        }
+        Ok(())
+    }
 }
 
 impl SavedPlan {
+    pub(super) fn proposed_launch(&self, plan: &EnginePlan) -> Option<EnginePlan> {
+        self.change.as_ref()?;
+        let EnginePlan::Omlx(mac) = plan else {
+            return None;
+        };
+        Some(EnginePlan::Omlx(mac.proposed(self.rows)))
+    }
+
     pub(super) fn check_generation(
         &self,
         state: &Path,
@@ -974,7 +1012,7 @@ impl SavedPlan {
             .managed_inference
             .as_ref()
             .and_then(|inference| inference.checked_rows(&self.model));
-        self.check_capacity(state, plan, config.launched.as_ref(), rows)
+        self.check_capacity(state, plan, config.launched.as_ref(), rows, config, false)
     }
 
     /// Check the exact measurement while the writer lock still protects
@@ -985,12 +1023,19 @@ impl SavedPlan {
         plan: &EnginePlan,
         applied: Option<&crate::capacity::AppliedCapacity>,
         rows: Option<Rows>,
+        config: &crate::ExecutionConfig,
+        preview: bool,
     ) -> crate::Result<PublicationGuard> {
         use crate::capacity::{ReceiptGuard, current_receipt, elastic::rows_check::applied_to};
 
         let EnginePlan::Omlx(mac) = plan else {
             return Err(RuntimeError::State(PLAN_CHANGED.into()));
         };
+        let operation = self
+            .change
+            .as_ref()
+            .map(|change| change.operation())
+            .transpose()?;
         let settings = mac.lock_plan_settings().map_err(|error| match error {
             crate::settings::SettingsError::Io(ref io)
                 if io.kind() == std::io::ErrorKind::WouldBlock =>
@@ -1003,7 +1048,7 @@ impl SavedPlan {
             _ => RuntimeError::State(PLAN_CHANGED.into()),
         })?;
         let guard = ReceiptGuard::acquire(state).map_err(super::state_error)?;
-        if !self.matches(plan) {
+        if self.change.is_none() && !self.matches(plan) {
             return Err(RuntimeError::State(PLAN_CHANGED.into()));
         }
         let matches = self
@@ -1025,15 +1070,38 @@ impl SavedPlan {
                 "Quip could not confirm the measured Mac capacity. Check installed models and reopen /settings.".into()
             ));
         }
+        let decision = if let Some(change) = &self.change {
+            let actual = applied.expect("checked measurement");
+            if !config.other_capacity.is_empty()
+                || config.capacity.limit != actual.context_tokens
+                || config.capacity.instances != 1
+                || config.capacity.automatic != actual.automatic
+                || preview != config.managed_inference.is_none()
+            {
+                return Err(RuntimeError::State(PLAN_CHANGED.into()));
+            }
+            Some(change.prepare(mac, self, &settings, actual, preview)?)
+        } else {
+            None
+        };
         Ok(PublicationGuard {
             _receipt: guard,
-            _settings: settings,
+            settings,
+            _operation: operation,
+            decision,
         })
     }
 
     fn matches(&self, plan: &EnginePlan) -> bool {
-        matches!(plan, EnginePlan::Omlx(mac)
-            if mac.probe_model() == self.model && mac.matches_saved_plan(&self.stamp, self.rows))
+        let EnginePlan::Omlx(mac) = plan else {
+            return false;
+        };
+        match self.change.as_ref() {
+            Some(change) => change.recheck(mac, self).is_ok(),
+            None => {
+                mac.probe_model() == self.model && mac.matches_saved_plan(&self.stamp, self.rows)
+            }
+        }
     }
 }
 
@@ -1042,6 +1110,7 @@ enum RunKind {
     Measure(CapacityProbeRequest),
     /// Apply a dry run's candidate.
     Install(CapacityApplyRequest),
+    Change(CapacityStart, Option<u64>),
 }
 
 /// The receipt of `run_id`'s candidate, while it still applies to
@@ -1217,18 +1286,30 @@ impl Managed {
             let endpoint =
                 quip_models::EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
                     .map_err(|error| error.to_string())?;
-            let plan = plan.clone();
+            let plan = if saved.change.is_some() {
+                plan.proposed(saved.rows)
+            } else {
+                plan.clone()
+            };
             let state = paths.state.clone();
             let (config, applied, rows) =
                 tokio::task::spawn_blocking(move || plan.preview_capacity(endpoint, &state))
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?;
-            let _guard = saved
-                .check_capacity(&paths.state, &self.plan, applied.as_ref(), rows)
+            let guard = saved
+                .check_capacity(
+                    &paths.state,
+                    &self.plan,
+                    applied.as_ref(),
+                    rows,
+                    &config,
+                    true,
+                )
                 .map_err(|error| error.to_string())?;
-            self.routes
-                .show_capacity(Arc::new(GenerationCapacity::new(&config)));
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            guard.commit().map_err(|error| error.to_string())?;
+            self.routes.show_capacity(capacity);
             self.routes.inventory().clear();
             return Ok(());
         }
@@ -1395,6 +1476,12 @@ impl ProbeHost for DaemonHost {
         Ok(())
     }
 
+    fn accepts_plan_change(&self, receipt: &crate::capacity::CapacityReceipt) -> bool {
+        self.saved_plan
+            .as_ref()
+            .is_some_and(|plan| plan.change.is_some() && plan.receipt.as_deref() == Some(receipt))
+    }
+
     async fn launch_measured(
         &mut self,
         receipt: &crate::capacity::CapacityReceipt,
@@ -1428,6 +1515,9 @@ impl ProbeHost for DaemonHost {
         let models = self.previous_models.clone();
         let managed = self.controller.managed.as_mut().expect("a managed probe");
         let saved = self.saved_plan.as_ref();
+        if saved.is_some_and(|plan| plan.change.is_some()) && self.cancel.is_cancelled() {
+            return Err("capacity change cancelled before publication".into());
+        }
         if managed.process.is_some() {
             // A failed stop can leave the exit monitor holding a process
             // whose routes were withdrawn or never published. Keep the

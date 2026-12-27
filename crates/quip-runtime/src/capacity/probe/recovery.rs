@@ -34,7 +34,8 @@ pub struct RecoveryPlan {
 /// with the receipt it had, which the run never replaced. One that was
 /// applying launched the candidate only if `applied` names its receipt from
 /// a launch at or after the run's last record; otherwise the previous
-/// receipt is restored.
+/// receipt is restored. A settings-only change has no candidate and
+/// never replaces a receipt. Restart reads the last committed settings.
 pub fn recovery_plan(run: &ProbeRun, applied: Option<&AppliedCapacity>) -> Option<RecoveryPlan> {
     plan(run, applied, None)
 }
@@ -62,7 +63,7 @@ fn plan(
         .then(|| run.engine.clone())
         .flatten();
     let plan = match run.phase {
-        ProbePhase::Applying => {
+        ProbePhase::Applying if run.candidate.is_some() => {
             let launched = run.candidate.as_ref().is_some_and(|candidate| {
                 applied.is_some_and(|applied| {
                     applied.applied_at_ms >= run.updated_at_ms

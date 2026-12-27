@@ -382,6 +382,11 @@ enum Action {
     /// Measure this host's model capacity, or plan it with --plan.
     #[command(after_long_help = probe_cli::AFTER_HELP)]
     Probe(probe_cli::ProbeArgs),
+    /// List or select measured capacity plans for a resident model on this Mac.
+    Capacity {
+        #[command(subcommand)]
+        command: probe_cli::plans::Command,
+    },
     /// Inspect and update global settings.
     Settings {
         #[command(subcommand)]
@@ -1118,6 +1123,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Probe(args) => probe_cli::run(&paths, &args).await?,
+        Action::Capacity { command } => probe_cli::plans::run(&paths, command).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Skills { command } => companion::run(&paths, command)?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
@@ -1261,6 +1267,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Provider { .. }
                 | Action::Setup(_)
                 | Action::Probe(_)
+                | Action::Capacity { .. }
                 | Action::Settings { .. }
                 | Action::Skills { .. }
                 | Action::Mcp { .. }

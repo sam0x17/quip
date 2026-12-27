@@ -477,6 +477,7 @@ impl Client {
                     **command,
                     CapacityCommand::ProbeModel { .. }
                         | CapacityCommand::ProbePlan { .. }
+                        | CapacityCommand::ApplyPlan { .. }
                         | CapacityCommand::ProbeAutomaticMac { .. }
                         | CapacityCommand::CancelRun { .. }
                 )

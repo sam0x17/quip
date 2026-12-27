@@ -481,6 +481,23 @@ pub(crate) struct SetupSettings {
 }
 
 impl SettingsActivation {
+    /// Build a proposed edit without making it visible to any other launch.
+    pub(crate) fn prepare_plan(
+        &self,
+        stamp: &SettingsStamp,
+        planned: Settings,
+    ) -> SettingsResult<SetupSettings> {
+        require_writable(&self.directory)?;
+        let edit = self.prepare(Some(stamp), planned.clone())?;
+        let prepared = self.desired_snapshot(&edit)?;
+        let mut expected = planned;
+        expected.revision = prepared.stamp.revision;
+        if prepared.settings != expected {
+            return Err(SettingsError::Conflict);
+        }
+        Ok(edit)
+    }
+
     pub(crate) fn prepare(
         &self,
         expected: Option<&SettingsStamp>,
@@ -611,7 +628,11 @@ impl SetupSettings {
         let revision = next_revision(Settings::from_toml(&self.desired)?.revision)?;
         let mut restored = parse_document(before)?;
         replace_item(&mut restored["revision"], toml_edit::value(revision as i64));
-        Ok(Some(restored.to_string()))
+        // Restoring the original fields may need an extra revision digit.
+        // Validate those bytes before draining and again during recovery.
+        let restored = restored.to_string();
+        Settings::from_toml(&restored)?;
+        Ok(Some(restored))
     }
 }
 

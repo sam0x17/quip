@@ -1,0 +1,282 @@
+use super::*;
+use crate::{
+    capacity::{
+        elastic::{KvCache, Layout},
+        plan::LinuxLayout,
+        probe::{ProbeCancel, overlap::Target},
+    },
+    engine::llama::fake_router::{FREE_AFTER_MIB, MODEL},
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+fn target(shape: LinuxLayout) -> Target<'static> {
+    const KEY: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    Target {
+        run_id: "replay",
+        primary_digest: KEY,
+        allocation_digest: KEY,
+        shape,
+        backend_window: shape.shared_pool().map(u64::from).unwrap_or(40_960),
+    }
+}
+
+fn fixed() -> Target<'static> {
+    target(LinuxLayout::new(2, Layout::Fixed, KvCache::F16).unwrap())
+}
+
+fn rows(target: Target<'_>, task: u64, busy: u8, count: u64) -> Value {
+    Value::Array(
+        (0..target.shape.sequences())
+            .map(|id| {
+                json!({
+                    "id":id, "n_ctx":target.backend_window, "is_processing":id<busy,
+                    "id_task":task+u64::from(id), "next_token":[{"n_decoded":count}]
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn loaded(target: Target<'_>, capped: bool) -> Harness {
+    let mut harness = Harness::split_with(262_144, |gpus| {
+        if capped {
+            gpus[1].limit_mib = Some(WORKER_MIB + 16);
+        }
+    })
+    .await;
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
+    harness.oracle.load(&warmup).await.unwrap();
+    harness
+        .fake
+        .with(|state| state.slots = rows(target, 0, 0, 0));
+    harness
+}
+
+async fn stop(fake: &FakeRouter) {
+    fake.control().unload(MODEL).await.unwrap();
+    fake.wait_for("unloaded").await;
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
+    for (target, capped) in [
+        (fixed(), true),
+        (
+            target(LinuxLayout::shared(4, KvCache::F16, 163_840).unwrap()),
+            false,
+        ),
+    ] {
+        let harness = loaded(target, capped).await;
+        let (hold, mut calls) = mpsc::unbounded_channel();
+        let (observe, mut observations) = mpsc::unbounded_channel();
+        let fake = &harness.fake;
+        fake.with(|state| {
+            state.hold_chats = Some(hold);
+            state.observed_slots = Some(observe);
+        });
+        let count = target.shape.sequences();
+        let script = async {
+            for task in [10, 20] {
+                let first = calls.recv().await.unwrap();
+                assert_eq!(first.request["id_slot"], 0);
+                assert_eq!(first.request["max_tokens"], 768);
+                assert!(calls.is_empty());
+                fake.with(|state| state.slots = rows(target, task, 1, 1));
+                let mut responses = vec![first.respond];
+                let mut neighbours = Vec::new();
+                for _ in 1..count {
+                    let next = calls.recv().await.unwrap();
+                    neighbours.push(next.request["id_slot"].as_u64().unwrap());
+                    responses.push(next.respond);
+                }
+                neighbours.sort_unstable();
+                assert_eq!(neighbours, (1..u64::from(count)).collect::<Vec<_>>());
+                let end = rows(target, task, count, 300);
+                fake.with(|state| {
+                    state.slots = rows(target, task, count, 3);
+                    state.after_slots = Some((end.clone(), u64::from(count)));
+                });
+                while observations.recv().await.unwrap() != end {}
+                // A subsequent burst must use the same worker, after all
+                // previous streams have returned and all slots are idle.
+                fake.with(|state| {
+                    state.slots = rows(target, task, 0, 0);
+                    state.processing = 0;
+                    state.gpu.worker_mib = Some(WORKER_MIB - 7);
+                    state.more_gpus[0].worker_mib = Some(WORKER_MIB + 15);
+                });
+                for done in responses.into_iter().rev() {
+                    done.send(None).unwrap();
+                }
+            }
+        };
+        let spec = spec();
+        let cancel = ProbeCancel::new();
+        let (result, ()) = timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                harness.oracle.measure_overlap(target, &spec, &cancel),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        let measurement = result.unwrap().unwrap();
+        assert_eq!(
+            measurement.busy_rss_anon_peak_bytes,
+            [Some(390_484 * 1024); 2]
+        );
+        assert_eq!(
+            measurement.joint_decode_tokens,
+            [vec![297; count as usize], vec![297; count as usize]]
+        );
+        if capped {
+            let cards = measurement.busy_gpu_growth.unwrap();
+            assert_eq!(cards.len(), 2);
+            assert_eq!(cards[0].growth_mib(), 0);
+            assert_eq!(cards[1].growth_mib(), 15);
+            assert_eq!(cards[1].minimum_free_mib, FREE_AFTER_MIB - 15);
+        } else {
+            assert!(measurement.busy_gpu_growth.is_none());
+        }
+        fake.with(|state| {
+            assert_eq!(state.chats.len(), 1 + 2 * usize::from(count));
+            assert_ne!(
+                state.chat_markers[1],
+                state.chat_markers[1 + usize::from(count)]
+            );
+            assert_eq!(state.load_requests, 1);
+        });
+        stop(fake).await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_refuses_unavailable_slots_or_unsafe_resources_before_sending() {
+    for issue in 0..5 {
+        let mut harness = loaded(fixed(), true).await;
+        harness.fake.with(|state| match issue {
+            0 => state.slots = rows(fixed(), 7, 1, 4),
+            1 => state.deferred = 1,
+            2 => state.more_gpus[0].non_compute_mib = FREE_AFTER_MIB - 1_087,
+            3 => state.slots = rows(target(LinuxLayout::default()), 0, 0, 0),
+            _ => harness.oracle.gpu_choice = Some(Arc::new(|| false)),
+        });
+        let result = harness
+            .oracle
+            .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+            .await;
+        assert!(result.is_err(), "issue {issue}");
+        assert_eq!(harness.fake.with(|state| state.chats.len()), 1);
+        stop(&harness.fake).await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_checks_request_gauges_again_after_idle_slots() {
+    let harness = loaded(fixed(), true).await;
+    let (slots, metrics) = harness.fake.with(|state| {
+        // Only the request gauge changes. The slot list still looks idle.
+        state.after_slots = Some((state.slots.clone(), 1));
+        (state.slot_reads, state.metric_reads)
+    });
+    let result = harness
+        .oracle
+        .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+        .await;
+    assert!(result.is_err());
+    harness.fake.with(|state| {
+        assert!(state.slot_reads > slots);
+        assert_eq!(state.metric_reads, metrics + 2);
+        assert_eq!(state.chats.len(), 1);
+    });
+    stop(&harness.fake).await;
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_reserves_split_buffers_only_at_load() {
+    for available in [MINIMUM_AVAILABLE_RAM_KIB, MINIMUM_AVAILABLE_RAM_KIB - 1] {
+        let harness = loaded(fixed(), true).await;
+        assert!(harness.oracle.gpu.as_ref().unwrap().1.ram_kib > MINIMUM_AVAILABLE_RAM_KIB);
+        harness
+            .fake
+            .with(|state| state.gpu.available_ram_kib = available);
+        let result = harness
+            .oracle
+            .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+            .await;
+        let chats = harness.fake.with(|state| state.chats.len());
+        if available == MINIMUM_AVAILABLE_RAM_KIB {
+            // The fake returns the first reply without showing joint decoding.
+            assert!(result.unwrap().is_none());
+            assert_eq!(chats, 2);
+        } else {
+            assert!(matches!(
+                result,
+                Err(OracleError::Gpu(GpuRefusal::HostMemory {
+                    need_kib: MINIMUM_AVAILABLE_RAM_KIB,
+                    ..
+                }))
+            ));
+            assert_eq!(chats, 1);
+        }
+        stop(&harness.fake).await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_a_completed_first_stream_cannot_trigger_a_second_trial() {
+    let harness = loaded(fixed(), true).await;
+    // The fake sends a good reply without ever showing joint decoding.
+    let result = harness
+        .oracle
+        .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+        .await;
+    assert!(result.unwrap().is_none());
+    assert_eq!(
+        harness.fake.with(|state| state.chat_slots.clone()),
+        [None, Some(0)]
+    );
+    stop(&harness.fake).await;
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_cancellation_drops_a_held_stream_without_sending_neighbours() {
+    let harness = loaded(fixed(), true).await;
+    let (hold, mut calls) = mpsc::unbounded_channel();
+    harness.fake.with(|state| state.hold_chats = Some(hold));
+    let cancel = ProbeCancel::new();
+    let held = async {
+        let first = calls.recv().await.unwrap();
+        cancel.cancel();
+        first
+    };
+    let spec = spec();
+    let (result, first) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            harness.oracle.measure_overlap(fixed(), &spec, &cancel),
+            held
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(OracleError::Cancelled)));
+    assert_eq!(first.request["id_slot"], 0);
+    assert!(calls.is_empty());
+    drop(first);
+    stop(&harness.fake).await;
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_has_one_deadline_including_preflight() {
+    let mut harness = loaded(fixed(), true).await;
+    harness.oracle.timing.limit = Duration::ZERO;
+    let result = harness
+        .oracle
+        .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+        .await;
+    assert!(matches!(result, Err(OracleError::Backend(error)) if error.contains("timed out")));
+    assert_eq!(harness.fake.with(|state| state.chats.len()), 1);
+    stop(&harness.fake).await;
+}

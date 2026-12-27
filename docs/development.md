@@ -1573,6 +1573,35 @@ installed model on the same server prevents activation because oMLX
 shares its scheduler across models. `quip doctor` reports the reason
 when Quip keeps the ordinary limits.
 
+#### Switching between measured Mac plans
+
+Run `quip capacity plans` to list the saved selection, the automatic
+limit and any verified fixed layout. Add `--json` for a machine-readable
+list. Each fixed ID combines the number of simultaneous requests and
+the token limit per request. For example, if the list includes
+`4x131072`, use `quip capacity use 4x131072` to switch to four 128K
+requests. Use `quip capacity use automatic` to return to the measured
+single-copy limit. A saved layout with stale evidence is unavailable
+until another successful check. To try a layout that has never been
+checked, follow the [concurrency check](#simultaneous-requests-on-a-mac).
+
+These commands require one installed model, one measured resident
+copy and no execution pins for context, copies or SSD offload. A switch
+reuses the existing measurement. The daemon waits up to ten minutes
+for turns to finish. Set a different limit with `--wait 2m`, or choose
+`--at-request-boundary` to let running turns continue at the new limit
+after their current model requests finish. Ctrl+C requests cancellation.
+Use `quip probe --status` to check progress after leaving the command.
+
+The daemon launches privately and saves the selection only after it
+checks the model, settings and measurements again. If the engine was
+explicitly stopped, Quip checks the proposed limits and leaves it stopped.
+The new limits take effect at the next start. On a conflict, review
+`quip capacity plans` again. A failed launch leaves the saved selection
+alone and Quip tries to bring the engine back.
+
+#### Concurrent request reports
+
 A successful fixed concurrency check can add a `rows` section to the
 schema 2 capacity report. It records the second engine’s memory guard,
 budget, resident size, fixed window and output limit. Each batch records
@@ -1607,9 +1636,9 @@ The retry policy permits at most two such retries. A retry on the
 same engine can reuse completed summary chunks after checking that
 the conversation and settings still match.
 
-To return to automatic sizing, remove the plan and its copies and
-restart the engine. Remove these
-tables before rolling back to an older build.
+To return to automatic sizing, run `quip capacity use automatic` or
+remove the plan and its copies manually and restart the engine.
+Remove these tables before rolling back to an older build.
 
 #### Capacity settings
 

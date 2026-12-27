@@ -63,6 +63,10 @@ You can also run setup over SSH on a Mac without a desktop login. Quip registers
 
 Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Setup uses your existing measurements or estimates a context of up to 262,144 tokens from unified memory, model memory mode and instance count. You can start chatting immediately. Run `quip doctor` to check the installation.
 
+If you have one installed model running entirely in memory, run `quip probe` to measure its limit. Then use `quip capacity plans` to see the saved choice and available measurements. If Quip has also verified the fixed plan `2x65536`, for example, `quip capacity use 2x65536` allows two concurrent requests with 65,536 tokens each. Return to automatic sizing with `quip capacity use automatic`.
+
+The daemon waits for running turns to finish before switching plans. Add `--wait 2m` to limit the wait to two minutes, or `--at-request-boundary` to switch between model requests during a turn. A stopped engine stays stopped until you run `quip engine start`.
+
 ### Linux
 
 On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and at least 60 GiB of system RAM visible to Linux, use the Linux candidate:

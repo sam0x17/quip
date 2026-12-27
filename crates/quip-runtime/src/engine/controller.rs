@@ -2894,7 +2894,12 @@ impl Managed {
         saved: Option<&probe::SavedPlan>,
     ) -> Result<()> {
         self.release_retired()?;
-        let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
+        let (config, process) =
+            if let Some(candidate) = saved.and_then(|s| s.proposed_launch(&self.plan)) {
+                candidate.launch(paths).await?
+            } else {
+                self.launch_selected_inventory(paths, only, devices).await?
+            };
         self.process = Some(process);
         self.publish_generation(paths, config, only.is_some(), false, saved)
             .await?;
@@ -2916,7 +2921,9 @@ impl Managed {
         let result = saved
             .map(|saved| saved.check_generation(&paths.state, &self.plan, &config))
             .transpose()
-            .and_then(|_guard| self.commit_generation(paths, &mut config, keep_pending, enable));
+            .and_then(|guard| {
+                self.commit_generation(paths, &mut config, keep_pending, enable, guard.as_ref())
+            });
         if result.is_err()
             && let Some(process) = &mut self.process
         {
@@ -2934,6 +2941,7 @@ impl Managed {
         config: &mut ExecutionConfig,
         keep_pending: bool,
         enable: bool,
+        approval: Option<&probe::PublicationGuard>,
     ) -> Result<()> {
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         rejoin::before_publish();
@@ -2965,6 +2973,12 @@ impl Managed {
             config,
             Some(&self.routes.health),
         ));
+        if let Some(approval) = approval {
+            if config.managed_inference.is_none() {
+                return Err(state_error("the approved engine has no managed routes"));
+            }
+            approval.commit()?;
+        }
         record_applied(paths, &self.routes, config);
         self.routes
             .gpus
