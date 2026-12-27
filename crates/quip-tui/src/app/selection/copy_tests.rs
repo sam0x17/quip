@@ -922,6 +922,28 @@ fn raw_markdown_live_drag_distinguishes_empty_rows_spaces_and_tabs() {
 }
 
 #[test]
+fn raw_markdown_live_drag_preserves_nonbreaking_spaces_in_clipped_replies() {
+    // Without tabs or trailing ASCII spaces, the nonbreaking space alone
+    // must still distinguish its line from the empty line above it.
+    let tail = "A\n\n\u{a0}\nB";
+    let body = format!("{}{tail}", "x\n".repeat(crate::markdown::MAX_ROWS));
+    for width in [1, 12] {
+        let (lines, sources, clipped) =
+            Transcript::new().assistant_preview_rows(&body, "", false, None, width);
+        assert!(clipped);
+        let drawn = Drawn {
+            lines,
+            sources,
+            width: width.into(),
+        };
+        let start = drawn.find("A");
+        let end = drawn.find("B");
+        assert_eq!(drawn.copy(start, end), tail, "width {width}");
+        assert_eq!(drawn.copy(end, start), tail, "width {width}");
+    }
+}
+
+#[test]
 fn aligned_tables_keep_raw_markdown_in_previews_and_saved_messages() {
     let table = "| City | Stage | Total |\n|:---|:---:|---:|\n| New York | **done** | 123 |\n| Québec | a\\|b | 78 |";
     let source = format!("**Report**\n\n{table}\n\nFinished.");

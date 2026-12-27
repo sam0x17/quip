@@ -787,11 +787,14 @@ impl ManagedOmlxPlan {
         context_tokens: u32,
         ple_ssd_offload: bool,
     ) -> RuntimeResult<OmlxEngine> {
-        self.start_probe_generation(probe, instances, context_tokens, ple_ssd_offload, None)
+        self.spawn_probe_generation(probe, instances, context_tokens, ple_ssd_offload, None)?
+            .complete_start(super::STARTUP_TIMEOUT)
             .await
+            .map_err(engine_error)
     }
 
-    pub(crate) async fn start_probe_generation(
+    /// Transfer the child and both claims before the first readiness wait.
+    pub(in crate::engine) fn spawn_probe_generation(
         &self,
         probe: &ProbeGenerations,
         instances: NonZeroU32,
@@ -829,9 +832,7 @@ impl ManagedOmlxPlan {
                     rows,
                 )
                 .map_err(engine_error)?;
-            match prepared
-                .launch_with_lease(&self.managed.python, Some(probe.lease()?), &[&serving])
-                .await
+            match prepared.spawn_with_lease(&self.managed.python, Some(probe.lease()?), &[&serving])
             {
                 Ok(mut engine) => {
                     engine.stores.insert(self.catalog.id, serving);
@@ -1057,7 +1058,7 @@ async fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
     .await
 }
 
-fn engine_lease(parent: &Path) -> Result<File, OmlxError> {
+pub(in crate::engine) fn engine_lease(parent: &Path) -> Result<File, OmlxError> {
     let lock = File::from(
         rustix::fs::open(
             parent.join("engine.lock"),

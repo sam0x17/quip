@@ -1473,6 +1473,11 @@ run until it ends and prints the context and instances before and after:
   client's running probe would not honor, 4 for a cancelled run, 130 when a
   second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
   unknown phase, a missing daemon or a refused request.
+- On a Mac, a probe records its oMLX process before waiting for the
+  listener. Cancelling during startup stops that process too. If Quip
+  cannot confirm shutdown, it leaves the previous limits in place and
+  blocks another launch. Retry `quip engine stop` to finish cleanup
+  before running `quip engine start`.
 - `quip probe --overlap` checks simultaneous text recall on Linux x86-64
   with managed Qwen4 Q3_K_M and two qualified RTX 4090s. Both GPUs must
   support full offload with the saved memory limits. The diagnostic checks

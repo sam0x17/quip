@@ -4,6 +4,13 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+On a Mac, a capacity probe holds the production lock locally until
+oMLX starts. A staging or spawn failure releases it before restoration.
+The daemon records the child before waiting for readiness and retains
+its lock and recovery record if it cannot confirm exit. An explicit
+engine command can retry cleanup. This applies to ordinary probes and
+checks of fixed capacity plans.
+
 Linux capacity probes retain their engine and weight leases when shutdown
 fails. The daemon records the process before waiting for readiness and
 keeps recovery information until it can confirm shutdown. CPU fixtures

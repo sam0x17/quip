@@ -72,7 +72,7 @@ async fn an_orphan_probe_engine_and_its_group_are_stopped_by_identity() {
     let engine = recorded(leader, generation(root.path(), "probe-run 1"));
     assert!(process_identity(child).is_some());
 
-    stop_orphan(&engine).await.unwrap();
+    stop_orphan(&engine, root.path()).await.unwrap();
     assert!(gone(leader).await, "the recorded engine still runs");
     assert!(gone(child).await, "a process of its group still runs");
     assert!(!engine.generation.exists());
@@ -84,10 +84,10 @@ async fn a_process_that_only_shares_the_pid_is_left_alone() {
     let (leader, child) = group();
     let mut engine = recorded(leader, generation(root.path(), "probe-run 2"));
     engine.start_time += 1;
-    stop_orphan(&engine).await.unwrap();
+    stop_orphan(&engine, root.path()).await.unwrap();
     let mut other = recorded(child, generation(root.path(), "probe-run 3"));
     other.executable = PathBuf::from("/not/the/recorded/engine");
-    stop_orphan(&other).await.unwrap();
+    stop_orphan(&other, root.path()).await.unwrap();
 
     assert!(process_identity(leader).is_some());
     assert!(process_identity(child).is_some());
@@ -108,8 +108,26 @@ async fn only_a_directory_inside_a_probe_directory_is_removed() {
         executable: PathBuf::from("/bin/sh"),
         generation: production.clone(),
     };
-    stop_orphan(&engine).await.unwrap();
+    stop_orphan(&engine, root.path()).await.unwrap();
     assert!(production.exists());
+}
+
+#[tokio::test]
+async fn a_probe_without_a_matching_process_keeps_its_directory_until_the_omlx_lease_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let path = generation(root.path(), "probe-held");
+    let engine = ProbeEngine {
+        pid: u32::MAX,
+        start_time: 0,
+        executable: PathBuf::from("/bin/sh"),
+        generation: path.parent().unwrap().to_owned(),
+    };
+    let lease = crate::engine::omlx::engine_lease(&root.path().join("managed-omlx")).unwrap();
+    assert!(stop_orphan(&engine, root.path()).await.is_err());
+    assert!(path.join("settings.json").exists());
+    drop(lease);
+    stop_orphan(&engine, root.path()).await.unwrap();
+    assert!(!engine.generation.exists());
 }
 
 #[cfg(target_os = "linux")]

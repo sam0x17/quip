@@ -4,12 +4,14 @@
 //! A run's probe engines live in `probe-<run>` under the production
 //! engine's lease directory and hold its lease, so production cannot start
 //! beside them. A confirmed stop releases the directory and lease. When
-//! a llama.cpp stop fails, both follow the router back to the controller.
+//! a stop fails, both follow the owned process back to the controller.
 
+#[cfg(test)]
+mod omlx_tests;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod overlap;
 
-use super::{PendingProbe, process_identity};
+use super::{PendingProbe, ProbeProcess, process_identity};
 use crate::{
     RuntimePaths,
     capacity::{
@@ -28,10 +30,10 @@ use crate::{
         read_report,
     },
     engine::{
-        EnginePlan, ProbeGenerations, ProbeStartError,
+        EnginePlan, ProbeStartError,
         llama::{self, LaunchedGpu, LlamaOracle},
         llama_weights::GgufTier,
-        omlx::{OmlxEngine, OmlxOracle},
+        omlx::OmlxOracle,
     },
 };
 use quip_models::{catalog::CatalogEntry, vision::ImageTokenProfile};
@@ -54,7 +56,11 @@ pub(in crate::engine) enum DaemonMeasurement {
 
 impl Measurement for DaemonMeasurement {
     fn shutdown_pending(&self) -> bool {
-        matches!(self, Self::Linux(linux) if linux.shutdown_pending())
+        match self {
+            Self::Mac(mac) => mac.shutdown_pending(),
+            Self::Linux(linux) => linux.shutdown_pending(),
+            _ => false,
+        }
     }
 
     fn calibration_instances(&self, configured: u32) -> u32 {
@@ -124,12 +130,13 @@ impl DaemonMeasurement {
     }
 
     /// A failed stop leaves both claims with the controller until a later
-    /// engine command can confirm the router's entire group has exited.
+    /// engine command can confirm exit.
     pub(super) fn take_pending(&mut self) -> Option<Box<PendingProbe>> {
-        let Self::Linux(linux) = self else {
-            return None;
-        };
-        linux.engines_mut().active.take()
+        match self {
+            Self::Mac(mac) => mac.engines_mut().active.take(),
+            Self::Linux(linux) => linux.engines_mut().active.take(),
+            _ => None,
+        }
     }
 
     /// The measurement of `target` for `request` with probe engines of
@@ -223,8 +230,7 @@ impl DaemonMeasurement {
                     paths: paths.clone(),
                     run_id: run_id.to_owned(),
                     spec,
-                    probe: None,
-                    engine: None,
+                    active: None,
                 };
                 mac_measurement(engines, inputs)
             }
@@ -460,6 +466,23 @@ fn backend(error: impl std::fmt::Display) -> OracleError {
     OracleError::Backend(error.to_string())
 }
 
+async fn wait_ready(active: &mut Option<Box<PendingProbe>>) -> Result<(), OracleError> {
+    match &mut active.as_mut().expect("spawned probe engine").process {
+        ProbeProcess::Llama(router) => router.wait_ready().await.map_err(backend),
+        ProbeProcess::Omlx(engine) => engine.wait_ready().await.map_err(backend),
+    }
+}
+
+async fn checked_stop(active: &mut Option<Box<PendingProbe>>) -> bool {
+    if let Some(owner) = active {
+        if !owner.stop().await {
+            return false;
+        }
+        active.take().expect("confirmed probe exit").finish();
+    }
+    true
+}
+
 /// oMLX probe engines of the production plan, one at a time.
 pub(in crate::engine) struct OmlxProbeEngines {
     rows: Option<crate::capacity::elastic::rows_check::Rows>,
@@ -467,12 +490,32 @@ pub(in crate::engine) struct OmlxProbeEngines {
     paths: RuntimePaths,
     run_id: String,
     spec: RecallSpec,
-    probe: Option<ProbeGenerations>,
-    engine: Option<OmlxEngine>,
+    active: Option<Box<PendingProbe>>,
 }
 
 impl ProbeEngines for OmlxProbeEngines {
     type Session = RecallSession<OmlxOracle>;
+
+    fn has_pending_engine(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn pending_identity(&self) -> Option<ProbeEngine> {
+        self.active.as_ref()?.identity.clone()
+    }
+
+    async fn wait_ready(&mut self) -> Result<(), OracleError> {
+        wait_ready(&mut self.active).await?;
+        // A launcher can replace itself with Python. Only the same
+        // retained process can supply a new executable for recovery.
+        let active = self.active.as_mut().expect("started oMLX engine");
+        let identity = active.identity.as_mut().expect("identified oMLX engine");
+        let (_, executable) = process_identity(identity.pid)
+            .filter(|(start, _)| *start == identity.start_time)
+            .ok_or_else(|| backend("Could not verify the ready oMLX probe engine."))?;
+        identity.executable = executable;
+        Ok(())
+    }
 
     fn planned_rows(&self) -> Option<(u8, u64)> {
         let rows = self.rows?;
@@ -483,10 +526,10 @@ impl ProbeEngines for OmlxProbeEngines {
         let EnginePlan::Omlx(plan) = &*self.plan else {
             return None;
         };
-        let oracle = self
-            .engine
-            .as_ref()?
-            .row_oracle(plan.probe_model(), self.rows?)?;
+        let ProbeProcess::Omlx(engine) = &self.active.as_ref()?.process else {
+            return None;
+        };
+        let oracle = engine.row_oracle(plan.probe_model(), self.rows?)?;
         Some((oracle, self.spec.clone()))
     }
 
@@ -497,14 +540,9 @@ impl ProbeEngines for OmlxProbeEngines {
         let EnginePlan::Omlx(plan) = &*self.plan else {
             return Err(OracleError::Backend("not an oMLX engine".into()));
         };
-        if self.probe.is_none() {
-            self.probe = Some(
-                plan.begin_probe(&self.paths, &self.run_id)
-                    .await
-                    .map_err(backend)?,
-            );
+        if self.has_pending_engine() {
+            return Err(backend("the previous oMLX probe engine is still stopping"));
         }
-        let probe = self.probe.as_ref().expect("probe directory");
         let rows = match spec.mac_rows {
             Some(count) => Some(
                 self.rows
@@ -513,17 +551,33 @@ impl ProbeEngines for OmlxProbeEngines {
             ),
             None => None,
         };
+        // Keep the lease local through staging. If spawn fails it must be
+        // available to the previous generation before this measurement drops.
+        let probe = plan
+            .begin_probe(&self.paths, &self.run_id)
+            .await
+            .map_err(backend)?;
         let engine = plan
-            .start_probe_generation(
-                probe,
+            .spawn_probe_generation(
+                &probe,
                 NonZeroU32::new(spec.instances).unwrap_or(NonZeroU32::MIN),
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
                 spec.ple_ssd_offload,
                 rows,
             )
-            .await
             .map_err(backend)?;
-        let mut oracle = OmlxOracle::new(&engine).map_err(backend)?;
+        let pid = engine.pid();
+        let identity = engine_identity(pid, probe.directory());
+        let oracle = OmlxOracle::new(&engine);
+        self.active = Some(Box::new(PendingProbe {
+            identity: identity.clone(),
+            probe,
+            process: ProbeProcess::Omlx(Box::new(engine)),
+            run_id: self.run_id.clone(),
+        }));
+        let identity =
+            identity.ok_or_else(|| backend("Could not identify the oMLX probe engine."))?;
+        let mut oracle = oracle.map_err(backend)?;
         if rows.is_some() {
             oracle =
                 oracle.with_row_guard(crate::capacity::plan::instances::mac_budget_with_reserve(
@@ -531,12 +585,9 @@ impl ProbeEngines for OmlxProbeEngines {
                     plan.os_reserve_percent(),
                 ));
         }
-        let pid = engine.pid();
-        let identity = engine_identity(pid, probe.directory());
-        self.engine = Some(engine);
         Ok(StartedEngine {
             session: RecallSession::new(oracle, self.spec.clone()),
-            identity,
+            identity: Some(identity),
             processes: Watched {
                 engine: Some(pid),
                 worker: None,
@@ -545,16 +596,11 @@ impl ProbeEngines for OmlxProbeEngines {
     }
 
     async fn stop(&mut self) {
-        if let Some(mut engine) = self.engine.take()
-            && let Err(error) = engine.stop(true).await
-        {
-            eprintln!("quip: could not stop the oMLX probe engine: {error}");
-        }
-        if let Some(probe) = self.probe.take()
-            && let Err(error) = probe.finish()
-        {
-            eprintln!("quip: could not remove the oMLX probe directory: {error}");
-        }
+        self.checked_stop().await;
+    }
+
+    async fn checked_stop(&mut self) -> bool {
+        checked_stop(&mut self.active).await
     }
 }
 
@@ -585,13 +631,7 @@ impl ProbeEngines for LlamaProbeEngines {
     }
 
     async fn wait_ready(&mut self) -> Result<(), OracleError> {
-        self.active
-            .as_mut()
-            .expect("spawned probe router")
-            .router
-            .wait_ready()
-            .await
-            .map_err(backend)
+        wait_ready(&mut self.active).await
     }
 
     fn gpu_choice_current(&self) -> bool {
@@ -647,17 +687,18 @@ impl ProbeEngines for LlamaProbeEngines {
             error => backend(error),
         })?;
         let pid = router.pid();
+        let oracle = router.oracle();
         let active = self.active.insert(Box::new(PendingProbe {
             identity: router.recovery_identity(probe.directory()),
             probe,
-            router,
+            process: ProbeProcess::Llama(Box::new(router)),
             run_id: self.run_id.clone(),
         }));
         let identity = active
             .identity
             .clone()
             .ok_or_else(|| backend("Could not identify the probe router."))?;
-        let oracle = active.router.oracle().map_err(backend)?;
+        let oracle = oracle.map_err(backend)?;
         Ok(StartedEngine {
             session: RecallSession::new(oracle, self.spec.clone()),
             identity: Some(identity),
@@ -673,14 +714,7 @@ impl ProbeEngines for LlamaProbeEngines {
     }
 
     async fn checked_stop(&mut self) -> bool {
-        if let Some(active) = self.active.as_mut() {
-            if let Err(error) = active.router.stop().await {
-                eprintln!("quip: could not stop the llama.cpp probe router: {error}");
-                return false;
-            }
-            self.active.take().expect("confirmed probe exit").finish();
-        }
-        true
+        checked_stop(&mut self.active).await
     }
 }
 

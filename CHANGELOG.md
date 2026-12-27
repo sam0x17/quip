@@ -1355,6 +1355,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- If a Mac capacity probe fails before starting oMLX, the previous engine
+  can reclaim its lock immediately. After launch Quip tracks the process
+  through startup and cancellation. If Quip cannot confirm shutdown, it
+  keeps the previous limits and lets you retry with `quip engine stop`.
+- Copying a long reply from its preview preserves nonbreaking spaces on
+  otherwise blank lines.
 - A Linux capacity probe waits for its router and workers to exit before
   saving limits or launching another model. If shutdown fails, Quip keeps
   the previous limits and explains how to retry.

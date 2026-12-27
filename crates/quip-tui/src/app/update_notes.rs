@@ -109,6 +109,11 @@ const EDITIONS: &[&[&str]] = &[
         "On Linux with two RTX 4090s, try quip probe --overlap for Qwen4 Q3_K_M.",
         "It checks simultaneous decoding in two 32K slots and leaves your limits alone.",
     ],
+    &[
+        "Mac probes now release the engine lock if startup fails.",
+        "If shutdown is uncertain, Quip keeps the old limits. Retry quip engine stop.",
+        "Copying a long reply preserves nonbreaking spaces in the preview.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -19,6 +19,7 @@ pub use config::{
 };
 pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::clean_cache;
+pub(super) use managed::engine_lease;
 #[cfg(target_os = "macos")]
 pub use managed::exclude_existing_caches;
 pub(crate) use managed::{
@@ -310,6 +311,17 @@ impl PreparedOmlx {
         process_lease: Option<File>,
         stores: &[&crate::engine::weight_removal::Serving],
     ) -> Result<OmlxEngine, OmlxError> {
+        self.spawn_with_lease(python, process_lease, stores)?
+            .complete_start(STARTUP_TIMEOUT)
+            .await
+    }
+
+    fn spawn_with_lease(
+        &self,
+        python: &Path,
+        process_lease: Option<File>,
+        stores: &[&crate::engine::weight_removal::Serving],
+    ) -> Result<OmlxEngine, OmlxError> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(OmlxError::UnsupportedPlatform);
         }
@@ -319,7 +331,7 @@ impl PreparedOmlx {
             // the engine lease held if the parent dies before reaping the child.
             command.stdin(Stdio::from(lease));
         }
-        OmlxEngine::start(self, command, STARTUP_TIMEOUT, stores).await
+        OmlxEngine::spawn(self, command, stores)
     }
 
     fn command(&self, python: &Path) -> Result<Command, OmlxError> {
@@ -355,10 +367,21 @@ impl PreparedOmlx {
 }
 
 impl OmlxEngine {
+    #[cfg(test)]
     async fn start(
         prepared: &PreparedOmlx,
-        mut command: Command,
+        command: Command,
         startup_timeout: Duration,
+        stores: &[&crate::engine::weight_removal::Serving],
+    ) -> Result<Self, OmlxError> {
+        Self::spawn(prepared, command, stores)?
+            .complete_start(startup_timeout)
+            .await
+    }
+
+    fn spawn(
+        prepared: &PreparedOmlx,
+        mut command: Command,
         stores: &[&crate::engine::weight_removal::Serving],
     ) -> Result<Self, OmlxError> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, prepared.port.get());
@@ -375,7 +398,7 @@ impl OmlxEngine {
             stores.iter().copied(),
         )?;
         let pid = child.id().ok_or(OmlxError::StartupExit)?;
-        let mut engine = Self {
+        Ok(Self {
             child,
             pid,
             control,
@@ -392,20 +415,33 @@ impl OmlxEngine {
             })),
             stores: Default::default(),
             probe: None,
-        };
-        let readiness = timeout(startup_timeout, engine.wait_until_ready())
-            .await
-            .unwrap_or(Err(OmlxError::StartupTimeout));
-        if let Err(error) = readiness {
+        })
+    }
+
+    async fn complete_start(mut self, startup_timeout: Duration) -> Result<Self, OmlxError> {
+        if let Err(error) = self.activate(startup_timeout).await {
             // A rejected activation finishes reaping before returning so a
             // caller can stage a replacement without an old child starting up.
-            timeout(SHUTDOWN_TIMEOUT, engine.child.kill())
+            timeout(SHUTDOWN_TIMEOUT, self.child.kill())
                 .await
                 .map_err(|_| OmlxError::ShutdownTimeout)??;
             return Err(error);
         }
-        engine.admission.0.open.store(true, Ordering::Release);
-        Ok(engine)
+        Ok(self)
+    }
+
+    /// A daemon probe records the process before waiting. On any error the
+    /// controller still owns the child and performs a checked stop.
+    pub(in crate::engine) async fn wait_ready(&mut self) -> Result<(), OmlxError> {
+        self.activate(STARTUP_TIMEOUT).await
+    }
+
+    async fn activate(&mut self, startup_timeout: Duration) -> Result<(), OmlxError> {
+        timeout(startup_timeout, self.wait_until_ready())
+            .await
+            .map_err(|_| OmlxError::StartupTimeout)??;
+        self.admission.0.open.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn wait_until_ready(&mut self) -> Result<(), OmlxError> {

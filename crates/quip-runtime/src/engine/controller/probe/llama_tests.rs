@@ -482,7 +482,7 @@ mod gpu_edits {
     #[tokio::test]
     async fn a_retained_probe_blocks_launch_and_holds_both_leases_until_recovery() {
         use super::super::{
-            PendingProbe, engines::engine_identity, process_identity, recorded_run,
+            PendingProbe, ProbeProcess, engines::engine_identity, process_identity, recorded_run,
         };
         use crate::{
             capacity::{
@@ -551,7 +551,7 @@ mod gpu_edits {
         };
         write_probe_run(&paths.state, &run).unwrap();
         managed.retain_probe(Box::new(PendingProbe {
-            router,
+            process: ProbeProcess::Llama(Box::new(router)),
             probe,
             identity: run.engine.clone(),
             run_id: run_id.into(),

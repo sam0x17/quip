@@ -266,7 +266,7 @@ pub trait ProbeEngines: Send {
         spec: EngineSpec,
     ) -> impl Future<Output = Result<StartedEngine<Self::Session>, OracleError>> + Send;
 
-    /// Linux records the engine identity before waiting for its listener.
+    /// Record the engine identity before waiting for its listener.
     fn wait_ready(&mut self) -> impl Future<Output = Result<(), OracleError>> + Send {
         std::future::ready(Ok(()))
     }
@@ -282,8 +282,7 @@ pub trait ProbeEngines: Send {
         None
     }
 
-    /// Stop the running probe engine, if any: SIGTERM, then SIGKILL of its
-    /// process group after 10 seconds.
+    /// Stop the running probe engine, if any, with a bounded escalation.
     fn stop(&mut self) -> impl Future<Output = ()> + Send;
 
     /// Startup can fail between spawning a process and returning a session.

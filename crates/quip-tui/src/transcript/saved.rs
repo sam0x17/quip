@@ -276,7 +276,13 @@ pub(super) fn plain_copy<'a>(
     tail: Option<&str>,
     rows: impl Iterator<Item = (&'a Line<'static>, &'a mut RowSource)>,
 ) {
-    if !text.contains('\t') && !text.contains(" \n") && !text.ends_with(' ') {
+    // Copying the drawn rows trims all JavaScript whitespace at line ends,
+    // including nonbreaking spaces that belong to the message.
+    if !text.contains('\t')
+        && !text
+            .lines()
+            .any(|line| line.ends_with(quip_types::fuzzy::is_js_whitespace))
+    {
         return;
     }
     let mut visible = String::new();

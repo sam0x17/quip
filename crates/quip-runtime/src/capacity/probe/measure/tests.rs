@@ -172,6 +172,13 @@ impl MacScript {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacStartFault {
+    NoSession,
+    NotReady,
+    CancelReadiness,
+}
+
 struct MacWorld {
     script: MacScript,
     clock: Arc<ManualClock>,
@@ -187,9 +194,20 @@ struct MacWorld {
     loads: usize,
     starts: Vec<EngineSpec>,
     first_stop: Option<std::time::Instant>,
+    rows: Option<(u8, u64)>,
+    start_fault: Option<(usize, MacStartFault)>,
+    refuse_stop_at: Option<usize>,
 }
 
 impl MacWorld {
+    fn identity(&self) -> Option<ProbeEngine> {
+        // Reuse the PID, but distinguish the row engine from the first one.
+        self.running.map(|_| ProbeEngine {
+            start_time: self.starts.len() as u64,
+            ..identity(MAC_PID)
+        })
+    }
+
     fn resident(&self) -> u64 {
         let spec = self.running.expect("an engine runs");
         let one = if spec.ple_ssd_offload {
@@ -251,6 +269,18 @@ struct MacEngines(Shared<MacWorld>);
 impl ProbeEngines for MacEngines {
     type Session = MacSession;
 
+    fn planned_rows(&self) -> Option<(u8, u64)> {
+        lock(&self.0).rows
+    }
+
+    fn has_pending_engine(&self) -> bool {
+        lock(&self.0).running.is_some()
+    }
+
+    fn pending_identity(&self) -> Option<ProbeEngine> {
+        lock(&self.0).identity()
+    }
+
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<MacSession>, OracleError> {
         let mut world = lock(&self.0);
         world.starts.push(spec);
@@ -259,14 +289,54 @@ impl ProbeEngines for MacEngines {
         world.current = world.script.unloaded;
         world.lifetime = world.script.unloaded;
         world.pending = None;
+        if world.start_fault == Some((world.starts.len(), MacStartFault::NoSession)) {
+            return Err(OracleError::Backend("no session after spawn".into()));
+        }
+        // Simulate an executable change between spawn and readiness.
+        // A failed stop after readiness must leave the server on record.
+        let mut identity = world.identity().unwrap();
+        if world.start_fault.is_none() && world.refuse_stop_at == Some(world.starts.len()) {
+            identity.executable = "/fixture/launcher".into();
+        }
         Ok(StartedEngine {
             session: MacSession(Arc::clone(&self.0)),
-            identity: Some(identity(MAC_PID)),
+            identity: Some(identity),
             processes: Watched {
                 engine: Some(MAC_PID),
                 worker: None,
             },
         })
+    }
+
+    async fn wait_ready(&mut self) -> Result<(), OracleError> {
+        {
+            let world = lock(&self.0);
+            let Some((at, fault)) = world.start_fault else {
+                return Ok(());
+            };
+            if world.starts.len() != at {
+                return Ok(());
+            }
+            match fault {
+                MacStartFault::NoSession => panic!("startup failed before readiness"),
+                MacStartFault::NotReady => return Err(OracleError::Disconnected),
+                MacStartFault::CancelReadiness => world.cancel.cancel(),
+            }
+        }
+        tokio::task::yield_now().await;
+        panic!("cancellation should drop the readiness wait")
+    }
+
+    async fn checked_stop(&mut self) -> bool {
+        {
+            let mut world = lock(&self.0);
+            if world.refuse_stop_at == Some(world.starts.len()) {
+                world.refuse_stop_at = None;
+                return false;
+            }
+        }
+        self.stop().await;
+        true
     }
 
     async fn stop(&mut self) {
@@ -398,6 +468,9 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
         loads: 0,
         starts: Vec::new(),
         first_stop: None,
+        rows: None,
+        start_fault: None,
+        refuse_stop_at: None,
     }));
     let measurement = MacMeasurement::new(
         MacEngines(Arc::clone(&world)),
@@ -3132,6 +3205,120 @@ async fn a_failed_probe_journal_write_during_mac_offload_fails_the_run() {
             assert!(world.starts[1].ple_ssd_offload);
         }
         assert!(world.running.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_or_cancelled_mac_start_stops_the_child_before_restoration() {
+    use MacStartFault::{CancelReadiness, NoSession, NotReady};
+    for (fault, phase) in [
+        (NoSession, ProbePhase::Failed),
+        (NotReady, ProbePhase::Failed),
+        (CancelReadiness, ProbePhase::Cancelled),
+    ] {
+        let (_root, state) = state();
+        let target = mac_target(InstancePolicy::Pinned(1), None);
+        let mut probe = mac_probe(MacScript::default(), target.instances, false);
+        lock(&probe.world).start_fault = Some((1, fault));
+        let cancel = lock(&probe.world).cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-start", target),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(run.outcome.phase, phase, "{:?}", run.outcome);
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert!(read_probe_run(&state).unwrap().unwrap().engine.is_none());
+        assert!(!probe.measurement.shutdown_pending());
+        let world = lock(&probe.world);
+        assert_eq!(world.loads, 0);
+        assert!(world.running.is_none() && world.first_stop.is_some());
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_mac_stop_retains_the_exact_engine_until_explicit_recovery() {
+    use MacStartFault::{CancelReadiness, NoSession, NotReady};
+    // Fail the ordinary stop, the transition to fixed rows or the stop
+    // of a second child that failed during startup.
+    for (fixed, engine, fault) in [
+        (false, 1, None),
+        (true, 1, None),
+        (true, 2, Some(NoSession)),
+        (true, 2, Some(NotReady)),
+        (true, 2, Some(CancelReadiness)),
+    ] {
+        let (_root, state) = state();
+        let target = mac_target(InstancePolicy::Pinned(1), None);
+        let previous = previous_receipt(&state, &target);
+        let mut probe = mac_probe(MacScript::default(), target.instances, false);
+        let cancel = {
+            let mut world = lock(&probe.world);
+            world.rows = fixed.then_some((2, 32_768));
+            world.start_fault = fault.map(|fault| (engine, fault));
+            world.refuse_stop_at = Some(engine);
+            world.cancel.clone()
+        };
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-stop", target.clone()),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert_eq!(run.production.events, ["drained", "stop", "reopen"]);
+        assert!(run.outcome.report.is_none() && run.outcome.receipt.is_none());
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        let mut record = read_probe_run(&state).unwrap().unwrap();
+        assert_eq!(record.phase, ProbePhase::Measuring);
+        let plan = recovery_plan(&record, None).unwrap();
+        let expected = ProbeEngine {
+            start_time: engine as u64,
+            ..identity(MAC_PID)
+        };
+        assert_eq!(plan.stop_engine, Some(expected));
+        assert!(probe.measurement.shutdown_pending());
+
+        // The next stop would succeed. A new measurement cannot retry it.
+        let result = probe
+            .measurement
+            .measure(&mut MeasureContext {
+                kv_cache: crate::capacity::elastic::KvCache::F16,
+                run_id: "mac-retry",
+                trigger: ProbeTrigger::Explicit,
+                profile: &target.profile,
+                full_context: false,
+                cancel: ProbeCancel::new(),
+                reusable: None,
+                recorder: &mut FailingJournal {
+                    starts: 0,
+                    fail_at: 1,
+                    clearing: false,
+                    failed: false,
+                },
+            })
+            .await;
+        assert!(matches!(result, Measured::Failed(_)));
+        {
+            let world = lock(&probe.world);
+            assert_eq!(world.starts.len(), engine);
+            assert_eq!(world.loads, 1);
+            assert_eq!(world.refuse_stop_at, None);
+            assert_eq!(world.identity(), plan.stop_engine);
+            assert_eq!(world.running.unwrap().mac_rows, (engine == 2).then_some(2));
+        }
+        assert!(probe.measurement.engines_mut().checked_stop().await);
+        recover(&state, &mut record, &plan).unwrap();
+        assert_eq!(record.phase, ProbePhase::Interrupted);
+        assert!(record.engine.is_none());
     }
 }
 

@@ -160,6 +160,8 @@ pub struct MacMeasurement<E: ProbeEngines, S> {
     clock: Arc<dyn Clock>,
     inputs: MacProbeInputs,
     state: MacState<E::Session>,
+    // Only explicit recovery may retry a stop whose outcome is unknown.
+    shutdown_pending: bool,
 }
 
 /// What one run has measured so far. Every run starts from a new one, so a
@@ -250,6 +252,7 @@ where
             clock,
             inputs,
             state: MacState::new(),
+            shutdown_pending: false,
         }
     }
 
@@ -265,6 +268,10 @@ where
 
     pub fn engines(&self) -> &E {
         &self.engines
+    }
+
+    pub(crate) fn engines_mut(&mut self) -> &mut E {
+        &mut self.engines
     }
 
     /// The planned steps: the gate, the load, two calibrations and up to
@@ -329,15 +336,33 @@ where
     }
 
     async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) -> Result<(), End> {
+        let unconfirmed = || End::Failed("Quip could not confirm that the probe stopped.".into());
+        if self.shutdown_pending {
+            return Err(unconfirmed());
+        }
         self.state.loaded = false;
-        if self.state.session.take().is_some() {
+        let started = self.state.session.take().is_some();
+        if started || self.engines.has_pending_engine() {
+            // A child can outlive a failed startup. Journal its identity
+            // before stopping it, even if no session reached the search.
+            let recorded = if !started && let Some(identity) = self.engines.pending_identity() {
+                cx.recorder.engine(Some(identity))
+            } else {
+                Ok(())
+            };
             // A stop can wait for the process to exit. Clear the previous
             // prompt and its estimate before the first wait, even on cancel.
             let notice = self.state.notice.take();
             self.update_progress(cx, "Stopping the probe engine".into(), None, None);
             self.state.notice = notice;
-            self.engines.stop().await;
-            cx.recorder.engine(None).map_err(End::record)?;
+            // A dropped stop future must also leave the identity intact.
+            self.shutdown_pending = true;
+            if !self.engines.checked_stop().await {
+                return Err(unconfirmed());
+            }
+            self.shutdown_pending = false;
+            let cleared = cx.recorder.engine(None);
+            recorded.and(cleared).map_err(End::record)?;
         }
         Ok(())
     }
@@ -356,6 +381,7 @@ where
             return Err(End::interrupted(&cx.cancel));
         }
         self.update_progress(cx, "Starting the probe engine".into(), None, None);
+        let failed = |error| End::Failed(format!("the probe engine did not start: {error}"));
         let started = self
             .engines
             .start(EngineSpec {
@@ -370,13 +396,28 @@ where
                 kv_cache: crate::capacity::elastic::KvCache::F16,
             })
             .await
-            .map_err(|error| End::Failed(format!("the probe engine did not start: {error}")))?;
+            .map_err(failed)?;
         let recorded = cx.recorder.engine(started.identity.clone());
         stepper.watch(started.processes);
         self.state.session = Some(started.session);
         self.state.instances = instances;
         self.state.offload = offload;
-        recorded.map_err(End::record)
+        recorded.map_err(End::record)?;
+        // Keep the session and recovery identity across the readiness wait.
+        tokio::select! {
+            biased;
+            _ = cx.cancel.cancelled() => return Err(End::Cancelled),
+            result = self.engines.wait_ready() => result.map_err(failed)?,
+        }
+        if let Some(ready) = self.engines.pending_identity()
+            && Some(&ready) != started.identity.as_ref()
+        {
+            cx.recorder.engine(Some(ready)).map_err(End::record)?;
+        }
+        if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
+            return Err(End::interrupted(&cx.cancel));
+        }
+        Ok(())
     }
 
     /// Stop the engine, watch the host for 30 seconds and check the start
@@ -1474,6 +1515,10 @@ where
     E: ProbeEngines,
     S: ProbeSampler<Sample = MacSample> + 'static,
 {
+    fn shutdown_pending(&self) -> bool {
+        self.shutdown_pending
+    }
+
     fn calibration_instances(&self, _configured: u32) -> u32 {
         self.inputs.initial_count()
     }

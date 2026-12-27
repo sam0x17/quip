@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     SettingsStamp, SettingsStore,
     capacity::{elastic::KvCache, plan::MINIMUM_CONTEXT},
-    engine::{ManagedLlamaPlan, linux_managed::OverlapBinding},
+    engine::{ManagedLlamaPlan, ProbeGenerations, linux_managed::OverlapBinding},
 };
 
 const CHANGED: &str =

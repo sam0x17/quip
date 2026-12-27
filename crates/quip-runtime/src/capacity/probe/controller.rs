@@ -626,7 +626,11 @@ impl<H: ProbeHost> ProbeController<H> {
         if measurement.shutdown_pending() {
             // Keep Measuring and the engine identity durable. Production
             // must not restart or accept results until recovery confirms exit.
-            let detail = "Quip could not confirm that the probe stopped. No new limits were saved. Check the GPU driver and retry quip engine stop.";
+            let detail = if run.backend == "omlx" {
+                "Quip could not confirm that the oMLX probe stopped. No new limits were saved. Retry quip engine stop."
+            } else {
+                "Quip could not confirm that the probe stopped. No new limits were saved. Check the GPU driver and retry quip engine stop."
+            };
             run.detail = Some(detail.into());
             run.updated_at_ms = run.updated_at_ms.max(crate::now_ms());
             if let Err(error) = write_probe_run(&self.state_dir, run) {

@@ -47,7 +47,10 @@ use crate::{
         },
         read_applied, read_candidate, read_probe_run,
     },
-    engine::{ProbeGenerations, linux_managed::LaunchedGpus, llama::ProbeRouter, state_error},
+    engine::{
+        ProbeGenerations, linux_managed::LaunchedGpus, llama::ProbeRouter, omlx::OmlxEngine,
+        state_error,
+    },
     execution::{GenerationCapacity, protocol},
 };
 use quip_types::*;
@@ -70,33 +73,56 @@ const MAX_PROBE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How long an orphan probe engine gets to exit after SIGTERM.
 const ORPHAN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A failed probe handed back to the daemon. Keep the group leader
-/// unreaped, its weight lease, and the probe's directory and engine lease
-/// together. The ordinary process monitor must never reap this leader.
+/// The probe owns this process from spawn through confirmed exit. A
+/// failed stop hands it back to the daemon, outside the normal monitor.
 pub(super) struct PendingProbe {
-    // Drop the directory owner while an unconfirmed router still holds
+    // Drop the directory owner while an unconfirmed process still holds
     // its claim. Recovery needs this directory after a daemon shutdown.
     probe: ProbeGenerations,
-    router: ProbeRouter,
+    process: ProbeProcess,
     identity: Option<ProbeEngine>,
     run_id: String,
 }
 
-impl PendingProbe {
-    /// Release both leases only after the router confirmed group exit.
-    fn finish(self) {
-        drop(self.router);
-        if let Err(error) = self.probe.finish() {
-            eprintln!("quip: could not remove the llama.cpp probe directory: {error}");
-        }
-    }
+enum ProbeProcess {
+    Llama(Box<ProbeRouter>),
+    Omlx(Box<OmlxEngine>),
 }
 
-fn probe_still_stopping() -> ProtocolError {
-    protocol(
-        ErrorCode::Busy,
-        "Quip cannot confirm that the llama.cpp probe stopped. Check the GPU driver and retry `quip engine stop`.",
-    )
+impl PendingProbe {
+    async fn stop(&mut self) -> bool {
+        let error = match &mut self.process {
+            ProbeProcess::Llama(router) => router.stop().await.err().map(|e| e.to_string()),
+            ProbeProcess::Omlx(engine) => engine.stop(true).await.err().map(|e| e.to_string()),
+        };
+        if let Some(error) = error {
+            eprintln!("quip: could not stop the probe engine: {error}");
+            return false;
+        }
+        true
+    }
+
+    /// Release both leases only after confirming exit.
+    fn finish(self) {
+        drop(self.process);
+        if let Err(error) = self.probe.finish() {
+            eprintln!("quip: could not remove the probe directory: {error}");
+        }
+    }
+
+    fn still_stopping(&self) -> ProtocolError {
+        protocol(
+            ErrorCode::Busy,
+            match &self.process {
+                ProbeProcess::Llama(_) => {
+                    "Quip cannot confirm that the llama.cpp probe stopped. Check the GPU driver and retry `quip engine stop`."
+                }
+                ProbeProcess::Omlx(_) => {
+                    "Quip cannot confirm that the oMLX probe stopped. Retry `quip engine stop` before starting another engine."
+                }
+            },
+        )
+    }
 }
 
 impl Managed {
@@ -109,8 +135,8 @@ impl Managed {
     }
 
     pub(super) fn ensure_probe_stopped(&self) -> Result<(), ProtocolError> {
-        if self.pending_probe.is_some() {
-            return Err(probe_still_stopping());
+        if let Some(pending) = &self.pending_probe {
+            return Err(pending.still_stopping());
         }
         Ok(())
     }
@@ -125,9 +151,8 @@ impl Managed {
         let Some(pending) = self.pending_probe.as_mut() else {
             return Ok(());
         };
-        if let Err(error) = pending.router.stop().await {
-            eprintln!("quip: could not stop the llama.cpp probe router: {error}");
-            return Err(probe_still_stopping().into());
+        if !pending.stop().await {
+            return Err(pending.still_stopping().into());
         }
         let run = record_probe_exit(&paths.state, pending)?;
         if let Some(last) = last_probe
@@ -144,7 +169,7 @@ impl Managed {
     }
 }
 
-/// The retained router confirmed exit itself. Never send another signal
+/// The retained engine confirmed exit itself. Never send another signal
 /// using a recorded PID, or roll back a receipt this run never published.
 fn record_probe_exit(state: &Path, pending: &PendingProbe) -> crate::Result<ProbeRun> {
     let mut run = read_probe_run(state)
@@ -1751,7 +1776,9 @@ pub(super) async fn recover(paths: &RuntimePaths) -> crate::Result<Option<Capaci
         return Ok(Some(recorded_run(&run)));
     };
     if let Some(engine) = &plan.stop_engine {
-        stop_orphan(engine).await.map_err(state_error)?;
+        stop_orphan(engine, &paths.state)
+            .await
+            .map_err(state_error)?;
     }
     if let Err(error) = wait_for_writer(|| recover_run(&paths.state, &mut run, &plan)).await {
         if plan.restore_receipt.is_some() {
@@ -1893,7 +1920,7 @@ fn signal_orphan(
 
 /// Only signal an identified process. Once the leader has exited, wait
 /// for its workers without ever signalling the unverified group again.
-async fn stop_orphan(engine: &ProbeEngine) -> std::io::Result<()> {
+async fn stop_orphan(engine: &ProbeEngine, state: &Path) -> std::io::Result<()> {
     use rustix::process::{Pid, Signal};
     if still_runs(engine)
         && let Some(pid) = i32::try_from(engine.pid).ok().and_then(Pid::from_raw)
@@ -1916,6 +1943,15 @@ async fn stop_orphan(engine: &ProbeEngine) -> std::io::Result<()> {
             "Quip could not confirm that the interrupted probe stopped. Check the GPU driver and retry starting the daemon.",
         ));
     }
+    // A launcher can exec the real server before readiness is recorded.
+    // A different executable must never receive a signal. Its inherited
+    // lease protects the generation even if we cannot read its PID.
+    let root = state.join("managed-omlx");
+    let _lease = if engine.generation.starts_with(&root) && root.try_exists()? {
+        Some(crate::engine::omlx::engine_lease(&root).map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
     remove_generation(&engine.generation);
     Ok(())
 }
