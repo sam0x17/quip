@@ -16,7 +16,13 @@ pub(super) struct ReserveMiss {
     model: String,
     original_run: String,
     measured_at_ms: TimestampMs,
-    failed: u64,
+    // Keep the original conditions when updating the receipt. Legacy
+    // records came from automatic rechecks with a numeric breach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub(super) explicit_only: bool,
+    pub(super) failed: u64,
     pub(super) passed: u64,
     profile: String,
     receipt: String,
@@ -49,40 +55,61 @@ pub(crate) fn removal_file(directory: &Directory, model: &str) -> Option<String>
     (saved.model == model).then_some(name)
 }
 
+fn budget_with_reserve(report: &super::CapacityProbeReport, reserve: u8) -> Option<u64> {
+    let total = report
+        .host_facts
+        .iter()
+        .find(|f| f.name == "hw.memsize")?
+        .value
+        .parse()
+        .ok()?;
+    Some(super::probe::contract::budget_from_others(
+        total,
+        report.conditions.others_bytes?,
+        reserve,
+    ))
+}
+
+pub(super) fn recorded_budget(report: &super::CapacityProbeReport) -> Option<u64> {
+    budget_with_reserve(report, report.conditions.os_reserve_percent?)
+}
+
 /// A disconnected or evicted worker also reports ReserveShort. Only a
 /// recorded limit breach is a reason to repeat a smaller validation.
 pub(super) fn breached_limit(report: &super::CapacityProbeReport, step: &super::ProbeStep) -> bool {
+    use super::ProbeStepOutcome::{GuardRejected, ReserveShort};
+    if !matches!(step.outcome, ReserveShort | GuardRejected) {
+        return false;
+    }
     if let (Some(estimated), Some(limit)) = (step.estimated_bytes, step.limit_bytes)
         && limit > 0
         && estimated > limit
     {
         return true;
     }
-    let total = report
-        .host_facts
-        .iter()
-        .find(|f| f.name == "hw.memsize")
-        .and_then(|f| f.value.parse::<u64>().ok());
-    let (Some(total), Some(others), Some(peak)) =
-        (total, report.conditions.others_bytes, step.peak_bytes)
-    else {
+    let Some(peak) = step.peak_bytes else {
         return false;
     };
     let reserve = report
         .conditions
         .os_reserve_percent
         .unwrap_or(crate::settings::ManagedOmlxSettings::DEFAULT_OS_RESERVE_PERCENT);
-    let budget = super::probe::contract::budget_from_others(total, others, reserve);
-    budget > 0 && peak > budget
+    budget_with_reserve(report, reserve).is_some_and(|budget| budget > 0 && peak > budget)
 }
 
 impl ReserveMiss {
     fn validate(&self) -> Result<(), &'static str> {
+        if !records::valid_receipt_digest(Some(&self.receipt)) {
+            return Err("invalid Mac validation receipt");
+        }
+        self.validate_observation()
+    }
+
+    fn validate_observation(&self) -> Result<(), &'static str> {
         records::check_run_id(&self.original_run)?;
         if self.schema_version != 1
             || self.probe_version != super::probe::search::PROBE_VERSION
             || !records::valid_receipt_digest(Some(&self.profile))
-            || !records::valid_receipt_digest(Some(&self.receipt))
             || self.passed == 0
             || self.failed <= self.passed
             || !self.passed.is_multiple_of(super::plan::GRANULARITY)
@@ -93,17 +120,26 @@ impl ReserveMiss {
         Ok(())
     }
 
-    pub(super) fn new(receipt: &CapacityReceipt, run_id: &str, failed: u64) -> Self {
+    pub(super) fn observed(report: &super::CapacityProbeReport, failed: u64) -> Self {
         Self {
             schema_version: 1,
-            probe_version: super::probe::search::PROBE_VERSION,
-            model: receipt.profile.model.clone(),
-            original_run: run_id.to_owned(),
-            measured_at_ms: receipt.measured_at_ms,
+            probe_version: report.probe_version,
+            model: report.profile.model.clone(),
+            original_run: report.run_id.clone(),
+            measured_at_ms: report.measured_at_ms,
+            budget_bytes: recorded_budget(report),
+            // A guard stop without numbers can guide an explicit search.
+            // Carrying it through a pass cannot add evidence for Auto.
+            explicit_only: !report.steps.iter().any(|step| {
+                step.kind == super::ProbeStepKind::Validate
+                    && step.context_tokens == Some(failed)
+                    && breached_limit(report, step)
+            }),
             failed,
-            passed: receipt.context_tokens,
-            profile: receipt.profile.digest(),
-            receipt: receipt.digest(),
+            passed: report.decision.context_tokens,
+            profile: report.profile.digest(),
+            // Bind to the new receipt only after a fresh validation.
+            receipt: String::new(),
         }
     }
 
@@ -113,7 +149,7 @@ impl ReserveMiss {
     }
 
     pub(super) fn matches(&self, receipt: &CapacityReceipt, limit: u64, now: TimestampMs) -> bool {
-        self.validate().is_ok()
+        self.validate_observation().is_ok()
             && self.passed == receipt.context_tokens
             && self.failed <= limit
             && self.profile == receipt.profile.digest()

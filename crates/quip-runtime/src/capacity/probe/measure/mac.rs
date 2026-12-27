@@ -178,6 +178,8 @@ struct MacState<Session> {
     conditions: ProbeConditions,
     prefill: f64,
     forecast_floor: Option<u64>,
+    refining: bool,
+    resuming: bool,
     guard_bytes_per_token: Option<u64>,
     progress: u32,
     // Count validation attempts, including retries at the same size.
@@ -202,6 +204,8 @@ impl<Session> MacState<Session> {
             conditions: ProbeConditions::default(),
             prefill: PLANNED_PREFILL_TOKENS_PER_SECOND,
             forecast_floor: None,
+            refining: false,
+            resuming: false,
             guard_bytes_per_token: None,
             progress: 0,
             attempts: 0,
@@ -267,6 +271,14 @@ where
     /// three validations.
     const STEPS: u32 = 7;
 
+    fn search_steps(&self) -> u32 {
+        if self.state.refining {
+            4 + crate::capacity::probe::search::MAX_MAC_REFINED_VALIDATIONS
+        } else {
+            Self::STEPS
+        }
+    }
+
     fn progress(
         &mut self,
         cx: &mut MeasureContext<'_>,
@@ -274,7 +286,11 @@ where
         eta: Option<Duration>,
         estimate: Option<ProbeEstimate>,
     ) {
-        let steps = if cx.full_context { 3 } else { Self::STEPS };
+        let steps = if cx.full_context {
+            3
+        } else {
+            self.search_steps()
+        };
         self.state.progress = (self.state.progress + 1).min(steps);
         self.update_progress(cx, detail, eta, estimate);
     }
@@ -289,9 +305,9 @@ where
         let steps = if cx.full_context {
             3
         } else if let Some((_, window)) = self.engines.planned_rows() {
-            Self::STEPS + crate::capacity::elastic::rows_check::steps(window)
+            self.search_steps() + crate::capacity::elastic::rows_check::steps(window)
         } else {
-            Self::STEPS
+            self.search_steps()
         };
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
@@ -556,6 +572,11 @@ where
         let (mut recall_retried, mut foreign_retried, mut evict_retried) = (false, false, false);
         loop {
             self.state.begin_request(kind);
+            if stepper.budget.mac_refinement_extended()
+                && let Some(notice) = &mut self.state.notice
+            {
+                notice.push_str(" · Resuming search with a 45-minute total limit");
+            }
             if !self.state.loaded {
                 let loading = self.forecast(stage, prompt, &stepper.budget, recall_retried);
                 self.ensure_loaded(stepper, cx, Some(self.loading(loading)))
@@ -644,14 +665,15 @@ where
                 Stepped::Done(Err(OracleError::Guard(rejection))) => {
                     step.estimated_bytes = rejection.estimated_bytes;
                     step.limit_bytes = rejection.limit_bytes;
+                    // A guard can stop an admitted prompt between samples.
+                    // Keep the cause even when it sends no numeric limit.
+                    step.outcome = ProbeStepOutcome::GuardRejected;
                     if rejection.aborted {
-                        step.outcome = ProbeStepOutcome::ReserveShort;
                         step.detail = Some("the memory guard stopped the prefill".into());
                         self.state
                             .record_request(step, "Memory guard stopped the prompt");
                         return Ok(Asked::Failed(MacValidation::ContractAbort));
                     }
-                    step.outcome = ProbeStepOutcome::GuardRejected;
                     self.state
                         .record_request(step, "Estimated memory exceeded the limit");
                     self.note_guard(&rejection, prompt);
@@ -849,7 +871,7 @@ where
 
     async fn run(
         &mut self,
-        stepper: &Stepper<S>,
+        stepper: &mut Stepper<S>,
         cx: &mut MeasureContext<'_>,
     ) -> Result<ProbeResult, End> {
         let inputs = self.inputs;
@@ -1011,12 +1033,44 @@ where
             bytes_per_token,
             calibrated,
         });
-        if !self.comparing_ssd(cx)
+        // Keep automatic, fixed-row and dedicated checks on their existing
+        // budgets. A manual sizing run can narrow a real memory miss rather
+        // than settling for a calibration many hundreds of thousands below it.
+        let manual = cx.trigger == crate::capacity::probe::ProbeTrigger::Explicit
+            && self.engines.planned_rows().is_none();
+        if manual
+            && let Some((pass, miss)) = cx
+                .recorder
+                .mac_search_bounds(instances, self.state.budget_bytes)
+        {
+            search.refine();
+            search.seed(pass, Some(miss));
+            self.state.refining = true;
+            // Do not spend every run proving the same lower bound. Only
+            // reserve more time for a genuine recheck with a new midpoint.
+            if let Some(lower) = pass
+                && search.candidate() == Some(lower)
+                && !self.extended(cx)
+            {
+                let mut forecast = search.clone();
+                forecast.record(MacValidation::Passed { peak_bytes: None }, |_| false);
+                if let Some(next) = forecast.candidate() {
+                    self.state.resuming = true;
+                    stepper.budget.reserve_mac_refinement(
+                        self.validation_time(lower) + self.validation_time(next),
+                    );
+                }
+            }
+        } else if !manual
+            && !self.comparing_ssd(cx)
             && let Some(context) = cx.recorder.mac_recheck(instances)
         {
+            // The ordinary recheck deliberately stays below a previous
+            // miss. An explicit search with no applicable bounds (e.g.
+            // more free memory) must use today's prediction instead.
             search.recheck(context);
         }
-        if !self.extended(cx) {
+        if !self.extended(cx) && !self.state.refining {
             search.schedule(
                 timed_context(&self.state.steps, stepper.budget.soft_remaining()),
                 cx.recorder.mac_context_floor(instances),
@@ -1024,6 +1078,22 @@ where
         }
         let mut out_of_time = false;
         while let Some(context) = search.candidate() {
+            // An unexpectedly slow first pass can also leave the next
+            // trial short. Never extend for a third attempt.
+            if self.state.resuming && search.validations() == 1 && search.validated().is_some() {
+                stepper
+                    .budget
+                    .reserve_mac_refinement(self.validation_time(context));
+            }
+            // Leave time for shutdown once we have a usable result. The
+            // stepper also enforces the hard deadline during every attempt.
+            if self.state.refining
+                && search.validated().is_some()
+                && self.validation_time(context) > stepper.budget.remaining()
+            {
+                out_of_time = true;
+                break;
+            }
             let validation = match self
                 .ask(
                     stepper,
@@ -1038,7 +1108,17 @@ where
                 )
                 .await
             {
-                Ok(Asked::Passed { peak, .. }) => MacValidation::Passed { peak_bytes: peak },
+                Ok(Asked::Passed { answer, peak }) => {
+                    // Reusing calibrations skips the prefill measurement.
+                    // Price the next trial at the speed just observed at
+                    // depth before deciding if the ordinary deadline fits.
+                    if self.state.refining
+                        && let Some(rate) = prefill_rate(&answer)
+                    {
+                        self.state.prefill = rate;
+                    }
+                    MacValidation::Passed { peak_bytes: peak }
+                }
                 Ok(Asked::Failed(validation)) => validation,
                 Err(End::OutOfTime) => {
                     out_of_time = true;
@@ -1046,9 +1126,23 @@ where
                 }
                 Err(end) => return Err(end),
             };
-            let budget = &stepper.budget;
-            let this = &*self;
-            search.record(validation, |up| budget.allows(this.validation_time(up)));
+            // Use this attempt's load, including any reload after a miss.
+            let attempt = self.state.steps.last();
+            let peak = attempt.and_then(|step| step.peak_bytes);
+            if manual
+                && !self.state.refining
+                && (attempt.is_some_and(|step| step.outcome == ProbeStepOutcome::GuardRejected)
+                    || matches!(validation, MacValidation::ContractAbort)
+                        && peak.is_some_and(|bytes| bytes > self.state.budget_bytes))
+            {
+                // Keep the size we actually tried, plus earlier passes,
+                // misses and attempts against the same deadline.
+                search.refine_current();
+                self.state.refining = true;
+            }
+            search.record_with_footprint(validation, self.state.resident_bytes.zip(peak), |up| {
+                stepper.budget.allows(self.validation_time(up))
+            });
         }
         // A memory abort can coincide with the deadline. Handle the
         // abort first, but keep only a validated result on expiry.
@@ -1069,6 +1163,14 @@ where
         let mut alternatives = inputs
             .planned(measured(resident_bytes / u64::from(instances)))
             .alternatives;
+        // A fitted memory slope is not a measured context. Only report a
+        // window as measured at the count and depth that actually passed.
+        for row in &mut alternatives {
+            row.measured = row.instances == Some(instances) && result.validated && row.available;
+            if row.measured {
+                row.context_tokens = Some(result.context_tokens);
+            }
+        }
         if offload {
             // Pinned offload: the resident profile is the alternative, which
             // would load more than the pin set out to save.
@@ -1407,7 +1509,7 @@ where
         // An engine left by a run that was dropped mid-way stops first.
         self.stop_engine(cx).await;
         self.state = MacState::new();
-        let stepper = Stepper::new(
+        let mut stepper = Stepper::new(
             Arc::clone(&self.sampler),
             cx.cancel.clone(),
             if self.extended(cx) {
@@ -1416,7 +1518,7 @@ where
                 TimeBudget::mac(Arc::clone(&self.clock))
             },
         );
-        let result = self.run(&stepper, cx).await;
+        let result = self.run(&mut stepper, cx).await;
         self.stop_engine(cx).await;
         stepper.watch(super::Watched::default());
         match result {

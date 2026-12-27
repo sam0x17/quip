@@ -165,6 +165,18 @@ impl ReviewedCode {
         })
     }
 
+    /// Sparse test weights start with zero-filled files of the pinned
+    /// lengths. Keep that reference even if a test edits a file later.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn sparse_fixture(entry: &'static CatalogEntry) -> Result<Self, OmlxError> {
+        let mut reviewed = Self::of(entry)?;
+        for file in &mut reviewed.files {
+            assert!(file.size <= MAX_REVIEWED_FILE_BYTES);
+            file.sha256 = hex(&Sha256::digest(vec![0_u8; file.size as usize]));
+        }
+        Ok(reviewed)
+    }
+
     /// The code in `weights` as it is now, standing in for the catalog's
     /// pins, for tests whose weights are stand-ins.
     #[cfg(test)]

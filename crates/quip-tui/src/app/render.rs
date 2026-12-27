@@ -101,10 +101,31 @@ pub(super) struct HeaderCache {
     draws: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LogoFrame {
+    step: usize,
+    solid: bool,
+}
+
+impl App {
+    fn solid_glyphs(&self) -> bool {
+        self.detector
+            .as_ref()
+            .is_some_and(|detector| detector.solid_glyphs)
+    }
+
+    fn logo_at(&self, step: usize) -> LogoFrame {
+        LogoFrame {
+            step,
+            solid: self.solid_glyphs(),
+        }
+    }
+}
+
 struct HeaderLayout {
     width: u16,
     expanded: bool,
-    frame: usize,
+    frame: LogoFrame,
     quiet: quip_types::QuietStartup,
     hints: Hints,
     palette: u64,
@@ -115,7 +136,7 @@ impl HeaderCache {
         &mut self,
         width: u16,
         expanded: bool,
-        frame: usize,
+        frame: LogoFrame,
         quiet: quip_types::QuietStartup,
         hints: &Hints,
     ) -> Vec<Line<'static>> {
@@ -1094,7 +1115,7 @@ impl App {
                 &mut dock[first..],
                 editor_width,
                 border,
-                self.editor_logo_frame,
+                self.logo_at(self.editor_logo_frame),
             );
         }
         // Completions sit below the logo and can use the whole terminal.
@@ -1158,7 +1179,7 @@ impl App {
         let mut lines = self.header.rows(
             width,
             self.startup_expanded,
-            self.logo_frame,
+            self.logo_at(self.logo_frame),
             self.preferences.quiet_startup,
             &self.keymap.hints,
         );
@@ -1436,7 +1457,7 @@ impl App {
             let rows = header(
                 width,
                 self.startup_expanded,
-                0,
+                self.logo_at(0),
                 self.preferences.quiet_startup,
                 &self.keymap.hints,
             );
@@ -1929,7 +1950,7 @@ impl App {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
-        let meter = context_meter(used, context);
+        let meter = context_meter(used, context, self.solid_glyphs());
         let reading_model = !self.show_default_model && self.models.state().is_none();
         let context_stat = if reading_model {
             "…".to_owned()
@@ -1980,19 +2001,37 @@ impl App {
         } else {
             ""
         };
-        let idle = match &load {
-            Some(super::models::LoadLabel::Idle(time)) => Some(time.as_str()),
+        let mut idle = match &load {
+            Some(super::models::LoadLabel::Idle(time)) if width > 80 => Some(time.as_str()),
             _ => None,
         };
-        let reserved = prefix.width()
+        let mut reserved = prefix.width()
             + counters.width()
             + usize::from(!counters.is_empty())
             + meter.width()
-            + usize::from(!meter.is_empty())
+            + usize::from(!meter.spans.is_empty())
             + context_stat.width()
             + window.width()
             + 1
             + if window.is_empty() { 0 } else { 3 };
+        // Reserve speed alongside the ordinary counters before spending
+        // spare columns on the unload timer or the longer model name.
+        if let Some(rate) = self.totals.rate(self.models.profile()) {
+            let speed = format!(" {}tok/s", format_rate(rate));
+            let needed = reserved + safe_text(&model).width() + speed.width();
+            if needed <= width {
+                counters.push_str(&speed);
+                reserved += speed.width();
+                if let Some(time) = idle {
+                    let extra = " • ".width() + IDLE_COUNTDOWN.width() + time.width();
+                    if needed + extra <= width {
+                        reserved += extra;
+                    } else {
+                        idle = None;
+                    }
+                }
+            }
+        }
         let fits = |name: &str| reserved + safe_text(name).width() <= width;
         let expanded = current.as_ref().and_then(|row| {
             let full = row.expanded?;
@@ -2010,11 +2049,6 @@ impl App {
             .or_else(|| expanded.filter(|name| fits(name)))
             .unwrap_or(model);
         model.insert_str(0, prefix);
-        // Allocate the regular counters and model first. footer_stats
-        // drops whole counters from the end, so speed never clips a label.
-        if let Some(rate) = self.totals.rate() {
-            counters.push_str(&format!(" {}tok/s", format_rate(rate)));
-        }
         let stats = footer_stats(
             &counters,
             meter,
@@ -2772,10 +2806,10 @@ pub(super) fn spinner_at(elapsed: Duration, frame_ms: u128) -> char {
     FRAMES[(elapsed.as_millis() / frame_ms) as usize % FRAMES.len()]
 }
 
-// One closing border, one blank column, and the nine-column dotted Q.
+// One closing border, one blank column, and the nine-column Q.
 const EDITOR_LOGO_COLUMNS: u16 = 11;
 
-fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: usize) {
+fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: LogoFrame) {
     let last = lines.len() - 1;
     for (i, line) in lines.iter_mut().enumerate() {
         let spaces = usize::from(width).saturating_sub(line.width());
@@ -2792,10 +2826,12 @@ fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: u
         line.spans.push(Span::styled(edge, border));
     }
     let [violet, blue] = logo();
-    for (row, mark) in lines[last - 2..]
-        .iter_mut()
-        .zip(rotating_logo::render_footer_frame(frame, violet, blue))
-    {
+    let marks = if frame.solid {
+        rotating_logo::render_block_footer_frame(frame.step, violet, blue)
+    } else {
+        rotating_logo::render_footer_frame(frame.step, violet, blue)
+    };
+    for (row, mark) in lines[last - 2..].iter_mut().zip(marks) {
         row.spans.push(Span::raw(" "));
         row.spans.extend(mark.spans);
     }
@@ -2812,7 +2848,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
 fn header(
     width: u16,
     expanded: bool,
-    frame: usize,
+    frame: LogoFrame,
     quiet: quip_types::QuietStartup,
     keys: &Hints,
 ) -> Vec<Line<'static>> {
@@ -2931,13 +2967,22 @@ fn wide_logo(width: u16, expanded: bool) -> bool {
 
 /// Share rows with the Q where possible. Leave the last column free
 /// for the scrollbar when scrolling back to the expanded help.
-fn layout_header_help(lines: &mut Vec<Line<'static>>, width: u16, expanded: bool, frame: usize) {
+fn layout_header_help(
+    lines: &mut Vec<Line<'static>>,
+    width: u16,
+    expanded: bool,
+    frame: LogoFrame,
+) {
     let [violet, blue] = logo();
     let columns = usize::from(width.saturating_sub(1).max(1));
     let marks = if wide_logo(width, expanded) {
-        Vec::from(rotating_logo::render_frame(frame, violet, blue))
+        Vec::from(if frame.solid {
+            rotating_logo::render_block_frame(frame.step, violet, blue)
+        } else {
+            rotating_logo::render_frame(frame.step, violet, blue)
+        })
     } else {
-        let [top, bottom] = rotating_logo::render_compact_frame(frame, violet, blue);
+        let [top, bottom] = rotating_logo::render_compact_frame(frame.step, violet, blue);
         vec![Line::default(), top, bottom]
     };
     if !expanded {
@@ -2979,29 +3024,51 @@ fn layout_header_help(lines: &mut Vec<Line<'static>>, width: u16, expanded: bool
     }
 }
 
-/// Six cells between two rounded ends. Round to the nearest quarter
-/// cell, but reserve the final quarter for a completely full window.
-fn context_meter(used: u64, context: u64) -> String {
-    const CELLS: usize = 6;
-    const STEPS: usize = CELLS * 4;
+/// Keep the same eight columns on every terminal. Round to the nearest
+/// quarter cell, reserving the last quarter for a completely full window.
+fn context_meter(used: u64, context: u64, solid: bool) -> Line<'static> {
     if context == 0 {
-        return String::new();
+        return Line::default();
     }
+    let cells: usize = if solid { 8 } else { 6 };
+    let steps = cells * 4;
     let filled = if used >= context {
-        STEPS
+        steps
     } else {
         let quarters =
-            (u128::from(used) * STEPS as u128 + u128::from(context / 2)) / u128::from(context);
-        (quarters as usize).min(STEPS - 1)
+            (u128::from(used) * steps as u128 + u128::from(context / 2)) / u128::from(context);
+        (quarters as usize).min(steps - 1)
     };
-    let mut bar = String::with_capacity((CELLS + 2) * 3);
+    const BLOCKS: [char; 5] = ['░', '▎', '▌', '▊', '█'];
+    if solid {
+        // Paint whole cells with backgrounds so even a font with padding
+        // leaves no gaps. Only the moving edge needs a glyph.
+        use ratatui::style::Color;
+        let ink = Color::Indexed(183);
+        let track = Style::new().bg(Color::Indexed(60)).fg(ink);
+        let full = filled / 4;
+        let edge = filled % 4;
+        let mut bar = Line::default();
+        if full > 0 {
+            bar.push_span(Span::styled(" ".repeat(full), Style::new().bg(ink)));
+        }
+        if edge > 0 {
+            bar.push_span(Span::styled(BLOCKS[edge].to_string(), track));
+        }
+        let empty = cells - full - usize::from(edge > 0);
+        if empty > 0 {
+            bar.push_span(Span::styled(" ".repeat(empty), track));
+        }
+        return bar;
+    }
+    let mut bar = String::with_capacity((cells + 2) * 3);
     bar.push('◖');
-    for cell in 0..CELLS {
+    for cell in 0..cells {
         let quarters = filled.saturating_sub(cell * 4).min(4);
-        bar.push(['░', '▎', '▌', '▊', '█'][quarters]);
+        bar.push(BLOCKS[quarters]);
     }
     bar.push('◗');
-    bar
+    Line::from(Span::styled(bar, role("accent")))
 }
 
 #[test]
@@ -3017,13 +3084,39 @@ fn context_meter_tracks_usage_even_at_large_or_overfull_windows() {
         (100, "◖██████◗"),
         (101, "◖██████◗"),
     ] {
-        let meter = context_meter(used, 100);
+        let meter = context_meter(used, 100, false).to_string();
         assert_eq!(meter, expected);
         assert_eq!(meter.width(), 8);
     }
-    assert_eq!(context_meter(0, 0), "");
-    assert_eq!(context_meter(u64::MAX, u64::MAX), "◖██████◗");
-    assert_eq!(context_meter(u64::MAX / 2, u64::MAX), "◖███░░░◗");
+    assert_eq!(context_meter(0, 0, false).to_string(), "");
+    assert_eq!(
+        context_meter(u64::MAX, u64::MAX, false).to_string(),
+        "◖██████◗"
+    );
+    assert_eq!(
+        context_meter(u64::MAX / 2, u64::MAX, false).to_string(),
+        "◖███░░░◗"
+    );
+}
+
+#[test]
+fn solid_meter_paints_the_entire_track_and_reserves_the_last_quarter() {
+    assert_eq!(context_meter(0, 0, true).width(), 0);
+    let empty = context_meter(0, 100, true);
+    let full = context_meter(100, 100, true);
+    let bg = |line: &Line<'_>| line.spans[0].style.bg.unwrap();
+    assert_ne!(bg(&empty), bg(&full));
+    assert_eq!(full, context_meter(u64::MAX, 100, true));
+    assert_eq!(context_meter(99, 100, true).to_string(), "       ▊");
+    let half = context_meter(50, 100, true);
+    assert_eq!(half.spans[0].width(), 4);
+    assert_eq!(bg(&half), bg(&full));
+    assert_eq!(half.spans[1].style.bg, Some(bg(&empty)));
+    for used in 0..=101 {
+        let line = context_meter(used, 100, true);
+        assert_eq!(line.width(), 8);
+        assert!(line.spans.iter().all(|span| span.style.bg.is_some()));
+    }
 }
 
 /// Keep exact binary and decimal window sizes in their familiar units.
@@ -3089,9 +3182,11 @@ fn add_client_version(right: &mut Line<'static>, left_width: usize, controls: us
     left_width - reserved
 }
 
+const IDLE_COUNTDOWN: &str = "automatically unloading in ";
+
 fn footer_stats(
     counters: &str,
-    meter: String,
+    meter: Line<'static>,
     gauge: &str,
     model: &str,
     window: &str,
@@ -3107,7 +3202,7 @@ fn footer_stats(
     // optional and must fit beside the whole model and context meter.
     let timed = idle
         .filter(|_| width > 80)
-        .map(|time| format!("{window}{between}automatically unloading in {time}"))
+        .map(|time| format!("{window}{between}{IDLE_COUNTDOWN}{time}"))
         .filter(|label| {
             meter.width() + gauge.width() + 2 + model_width + BULLET.width() + label.width()
                 <= width
@@ -3115,7 +3210,8 @@ fn footer_stats(
     let window = timed.as_deref().unwrap_or(window);
     let separator = if window.is_empty() { "" } else { BULLET };
     let right_width = model_width + separator.width() + window.width();
-    let show_meter = !meter.is_empty() && meter.width() + 1 + gauge.width() + right_width < width;
+    let show_meter =
+        !meter.spans.is_empty() && meter.width() + 1 + gauge.width() + right_width < width;
     let meter_width = if show_meter { meter.width() + 1 } else { 0 };
     let gauge = if gauge.width() + window.width() + 2 > width {
         gauge.strip_suffix(" (auto)").unwrap_or(gauge)
@@ -3134,7 +3230,7 @@ fn footer_stats(
     // Keep the meter anchored to the left as counters appear or grow.
     let mut line = Line::default().style(role("dim"));
     if show_meter {
-        line.push_span(Span::styled(meter, role("accent")));
+        line.spans.extend(meter.spans);
         line.push_span(" ");
     }
     // A single gap can keep the full model name visible at 80 columns.
@@ -3265,7 +3361,7 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
         let stats = |width| {
             footer_stats(
                 counters,
-                context_meter(1, 2),
+                context_meter(1, 2, false),
                 "50.0% (auto)",
                 "Qwen4 • high",
                 "256K",
@@ -3288,7 +3384,7 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
 
 #[test]
 fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
-    let unknown = footer_stats("", String::new(), "?/0", "Q", "", Some("4:57"), 100);
+    let unknown = footer_stats("", Line::default(), "?/0", "Q", "", Some("4:57"), 100);
     assert!(
         unknown
             .to_string()
@@ -3304,7 +3400,7 @@ fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
             let stats = |idle| {
                 footer_stats(
                     "↑56 ↓10 R162M W12k CH80.0%",
-                    context_meter(1, 2),
+                    context_meter(1, 2, false),
                     "50.0% (auto)",
                     model,
                     "256K",
@@ -3360,7 +3456,7 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
     for width in 0..100 {
         let line = footer_stats(
             "↑56 ↓10",
-            context_meter(235, 1000),
+            context_meter(235, 1000, false),
             "23.5% (auto)",
             "長いモデル • high",
             "256K",
@@ -3902,7 +3998,13 @@ mod header_tests {
     }
 
     fn quiet_rows(quiet: QuietStartup, expanded: bool) -> Vec<String> {
-        rows(&header(100, expanded, 0, quiet, &Hints::default()))
+        rows(&header(
+            100,
+            expanded,
+            LogoFrame::default(),
+            quiet,
+            &Hints::default(),
+        ))
     }
 
     fn resources() -> ResourceInventory {
@@ -3929,7 +4031,7 @@ mod header_tests {
             let expected = header(
                 width,
                 app.startup_expanded,
-                app.logo_frame,
+                app.logo_at(app.logo_frame),
                 app.preferences.quiet_startup,
                 &app.keymap.hints,
             );
@@ -3955,6 +4057,42 @@ mod header_tests {
         check(&mut app, 72, 7);
         app.preferences.quiet_startup = QuietStartup::On;
         check(&mut app, 72, 8);
+    }
+
+    #[test]
+    fn the_client_chooses_both_logos_without_changing_their_layout() {
+        use crate::terminal_caps::{Detector, Environment};
+
+        let mut app = crate::app::tests::attached();
+        let draw = |app: &mut App, step| {
+            app.logo_frame = step;
+            app.editor_logo_frame = step;
+            rows(&app.inline_document(244, 63))
+        };
+        let normal = [draw(&mut app, 0), draw(&mut app, 7)];
+        let braille = |c: char| ('\u{2801}'..='\u{28ff}').contains(&c);
+        assert!(normal[0][0].contains(braille));
+        for program in ["Apple_Terminal", "iTerm.app", "ghostty"] {
+            app.detect_terminal(Detector::new(
+                Environment::of(&[("TERM_PROGRAM", program)]),
+                || None,
+            ));
+            let frames = [draw(&mut app, 0), draw(&mut app, 7)];
+            if program == "ghostty" {
+                assert_eq!(frames, normal);
+                continue;
+            }
+            assert!(frames.iter().flatten().all(|row| !row.contains(braille)));
+            let editor = |frame: &[String]| frame.iter().position(|row| row.contains('╯')).unwrap();
+            let end = editor(&normal[0]);
+            for frame in &frames {
+                assert_eq!(editor(frame), end);
+                assert_eq!(frame.len(), normal[0].len());
+                assert_eq!(frame[end].find('╯'), normal[0][end].find('╯'));
+            }
+            assert_ne!(frames[0][..5], frames[1][..5]);
+            assert_ne!(frames[0][end - 2..=end], frames[1][end - 2..=end]);
+        }
     }
 
     #[test]
@@ -3994,7 +4132,7 @@ mod header_tests {
             rows(&header(
                 width,
                 false,
-                0,
+                LogoFrame::default(),
                 QuietStartup::Off,
                 &Hints::default(),
             ))
@@ -4017,7 +4155,13 @@ mod header_tests {
             ]
         );
         for width in [20, 40, 60, 80, 100, 120] {
-            let lines = header(width, false, 0, QuietStartup::Off, &Hints::default());
+            let lines = header(
+                width,
+                false,
+                LogoFrame::default(),
+                QuietStartup::Off,
+                &Hints::default(),
+            );
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
             let text: String = rows(&lines).join("\n");
             for word in ["Quip", "features", "extend"] {
@@ -4040,7 +4184,13 @@ mod header_tests {
     fn narrow_startup_keeps_complete_shortcuts_and_descriptions() {
         for width in [20, 24, 32, 40, 48, 60, 64, 80, 96, 120] {
             for expanded in [false, true] {
-                let lines = header(width, expanded, 0, QuietStartup::Off, &Hints::default());
+                let lines = header(
+                    width,
+                    expanded,
+                    LogoFrame::default(),
+                    QuietStartup::Off,
+                    &Hints::default(),
+                );
                 let intro = lines
                     .iter()
                     .position(|row| row.to_string().contains("Quip can"))

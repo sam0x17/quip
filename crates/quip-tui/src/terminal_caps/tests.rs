@@ -18,6 +18,27 @@ fn detected(pairs: &[(&'static str, &str)]) -> TerminalCapabilities {
 }
 
 #[test]
+fn solid_glyphs_are_specific_to_apple_terminal_and_iterm() {
+    fn solid(pairs: &[(&'static str, &str)]) -> bool {
+        Detector::new(Environment::of(pairs), || None).solid_glyphs
+    }
+    for program in ["Apple_Terminal", "iTerm.app", "ITERM2"] {
+        assert!(solid(&[("TERM_PROGRAM", program)]));
+    }
+    assert!(solid(&[("ITERM_SESSION_ID", "session")]));
+    assert!(!solid(&[]));
+    assert!(!solid(&[("TERM", "xterm-256color")]));
+    for hint in [
+        ("TERM_PROGRAM", "ghostty"),
+        ("TERM", "xterm-ghostty"),
+        ("GHOSTTY_RESOURCES_DIR", "/example"),
+        ("TERM_PROGRAM", "WezTerm"),
+    ] {
+        assert!(!solid(&[hint, ("ITERM_SESSION_ID", "stale")]));
+    }
+}
+
+#[test]
 fn terminals_are_recognized_from_their_environment() {
     let cases: &[(&[(&'static str, &str)], TerminalCapabilities)] = &[
         // An unknown terminal gets neither images nor links; 24-bit color

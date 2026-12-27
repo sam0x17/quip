@@ -12,6 +12,40 @@ const OPUS: &str = "claude/claude-opus-5-5";
 const SNAPSHOT_TOKEN: &str = "quip-sentinel-snapshot-token-0001";
 const SETTINGS_TOKEN: &str = "quip-sentinel-settings-token-0002";
 
+async fn resume_until_blocked(client: &mut Client, blocked: &Run) -> Run {
+    // The blocked state can be visible before the executor has exited.
+    // Repeat only that transient refusal, keeping the command ID and epoch.
+    let request = CommandRequest::new(Command::ResumeRun {
+        run_id: blocked.id,
+        expected_epoch: blocked.epoch,
+    });
+    bounded(async {
+        loop {
+            match client
+                .request(ClientAction::ResumeTurn(Box::new(request.clone())))
+                .await
+            {
+                Ok(response) => {
+                    assert_eq!(receipt_run(&command(response)).id, blocked.id);
+                    break;
+                }
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING => {}
+                Err(error) => panic!("resume failed: {error}"),
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        loop {
+            let run = get_run(client, blocked.id).await;
+            if run.epoch > blocked.epoch && run.state == RunState::Blocked {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
 pub(super) async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
         ask(client, ClientAction::GetChatModels { session_id }).await
@@ -387,12 +421,12 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     let refused = turn(&mut client, &session, "still there?").await;
     let refused = finished_run(&mut client, refused.id).await;
     assert_eq!(refused.state, RunState::Blocked);
-    let reason = refused.reason.unwrap();
+    let reason = refused.reason.as_deref().unwrap();
     assert!(
         reason.starts_with("provider_unavailable: claude.disabled"),
         "{reason}"
     );
-    let typed = ProviderUnavailable::parse(&reason).expect("a typed reason");
+    let typed = ProviderUnavailable::parse(reason).expect("a typed reason");
     assert_eq!(typed.code, "claude.disabled");
     assert!(typed.guidance.contains("/model"), "{reason}");
 
@@ -402,26 +436,7 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
     store.update(&off.stamp, saved).unwrap();
     // Resuming the blocked run routes again.
-    let resumed = receipt_run(&command(
-        ask(
-            &mut client,
-            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
-                run_id: refused.id,
-                expected_epoch: refused.epoch,
-            }))),
-        )
-        .await,
-    ));
-    let unusable = bounded(async {
-        loop {
-            let run = get_run(&mut client, resumed.id).await;
-            if run.epoch > refused.epoch && run.state == RunState::Blocked {
-                break run;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let unusable = resume_until_blocked(&mut client, &refused).await;
     assert_eq!(unusable.state, RunState::Blocked);
     let reason = unusable.reason.unwrap();
     assert!(
@@ -1202,26 +1217,7 @@ async fn a_failing_helper_runs_three_times_per_message_on_the_first_party_endpoi
     assert!(reason.starts_with(expected_reason), "{reason}");
     assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 3);
     // Trying again runs the helper three more times.
-    let resumed = receipt_run(&command(
-        ask(
-            &mut client,
-            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
-                run_id: blocked.id,
-                expected_epoch: blocked.epoch,
-            }))),
-        )
-        .await,
-    ));
-    let again = bounded(async {
-        loop {
-            let run = get_run(&mut client, resumed.id).await;
-            if run.epoch > blocked.epoch && run.state == RunState::Blocked {
-                break run;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let again = resume_until_blocked(&mut client, &blocked).await;
     let reason = again.reason.unwrap_or_default();
     assert!(reason.starts_with(expected_reason), "{reason}");
     assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 6);
@@ -1435,30 +1431,6 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
         preview
     };
 
-    // Resuming the blocked turn routes the chat again.
-    let resume = async |client: &mut Client, run: &Run| {
-        let resumed = receipt_run(&command(
-            ask(
-                client,
-                ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
-                    run_id: run.id,
-                    expected_epoch: run.epoch,
-                }))),
-            )
-            .await,
-        ));
-        bounded(async {
-            loop {
-                let next = get_run(client, resumed.id).await;
-                if next.epoch > run.epoch && next.state == RunState::Blocked {
-                    break next;
-                }
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-    };
-
     let unread = turn(&mut client, &session, "hello").await;
     let unread = finished_run(&mut client, unread.id).await;
     assert_eq!(unread.state, RunState::Blocked, "{:?}", unread.reason);
@@ -1480,7 +1452,7 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
         .await,
         ServerResult::TurnPhase(Some(_))
     ));
-    let first = resume(&mut client, &unread).await;
+    let first = resume_until_blocked(&mut client, &unread).await;
     let shown = preview(&mut client, first.id)
         .await
         .expect("the turn's preview");
@@ -1500,7 +1472,7 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
 
     // A client has it: routing the chat again, as resuming the blocked turn
     // does, doesn't carry it again.
-    let second = resume(&mut client, &first).await;
+    let second = resume_until_blocked(&mut client, &first).await;
     let again = preview(&mut client, second.id)
         .await
         .expect("the resumed turn's preview");

@@ -86,6 +86,14 @@ const EDITIONS: &[&[&str]] = &[
         "On Mac, list measured options with quip capacity plans.",
         "Switch with quip capacity use. Running turns finish first.",
     ],
+    &[
+        "On Mac, review measured capacity plans in /settings.",
+        "Choose larger windows that fit in /model. Auto keeps its recommendation.",
+        "Mac probes test intermediate sizes after hitting the memory limit.",
+        "The footer restores tok/s from recent replies after you reconnect.",
+        "Apple Terminal and iTerm2 use solid Qs and a continuous context bar.",
+        "Compare chat and agent context sizes in /model or /effort.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

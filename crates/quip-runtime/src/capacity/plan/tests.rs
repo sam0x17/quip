@@ -598,7 +598,7 @@ fn a_probe_split_across_several_gpus_says_it_takes_longer() {
     );
     assert_eq!(
         probe_duration("omlx"),
-        "about 8 minutes, 15-minute measurement limit including retries"
+        "about 8 minutes, limit 15 minutes or 45 on a slow retry"
     );
     assert_eq!(probe_duration_on("omlx", 2), probe_duration("omlx"));
 }
@@ -1300,6 +1300,44 @@ fn mac_plan_reports_the_memory_limit_when_a_saved_pin_is_too_large() {
            The memory estimate limits the saved context to 315,392 tokens.",
         ],
     );
+}
+
+#[test]
+fn mac_plan_prices_a_possible_resume_only_for_recent_matching_bounds() {
+    use crate::capacity::{ProbeStep, ProbeStepKind, ProbeStepOutcome};
+    let directory = tempfile::tempdir().unwrap();
+    let host = mac_host(128);
+    let managed = ManagedOmlxSettings::new("/opt/python".into());
+    let target = CapacityTarget::omlx(&managed, &host).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    let receipt = CapacityReceipt::new(target.profile, 765_952, crate::now_ms(), "test");
+    let mut report = report_for(&receipt, &host);
+    report.conditions.os_reserve_percent = Some(25);
+    report.conditions.others_bytes = Some(0);
+    let mut pass = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+    pass.context_tokens = Some(765_952);
+    pass.prompt_tokens = Some(764_928);
+    pass.duration_ms = Some(546_000);
+    let mut miss = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::ReserveShort);
+    miss.context_tokens = Some(819_200);
+    miss.peak_bytes = Some(97 * GIB);
+    report.steps = vec![pass, miss];
+    let plan = |r: &CapacityProbeReport| {
+        write_report(directory.path(), r).unwrap();
+        build(&settings, &host, &FakeGpus::default(), directory.path())
+    };
+    let resumed = plan(&report);
+    assert_eq!(resumed.duration.expected_seconds, 2 * 546);
+    assert_eq!(resumed.duration.worst_seconds, 45 * 60);
+    assert!(resumed.render().contains("45 minutes total"));
+    report.measured_at_ms -= crate::capacity::RESUME_LIFETIME_MS;
+    assert_eq!(plan(&report).duration.worst_seconds, 15 * 60);
+    report.measured_at_ms = receipt.measured_at_ms;
+    report.steps.pop();
+    assert_eq!(plan(&report).duration.worst_seconds, 15 * 60);
 }
 
 #[test]
@@ -2187,7 +2225,10 @@ fn the_packing_estimate_uses_the_measured_limit_below_a_context_pin() {
     assert_eq!(plan.prediction.context_tokens, Some(262_144));
     let text = plan.render();
     assert_eq!(text.matches("Estimated fit:").count(), 1, "{text}");
-    assert!(text.contains("Estimated fit: 5 × 128K."), "{text}");
+    assert!(
+        text.contains("Estimated fit: 2 × 256K + 1 × 128K or 5 × 128K."),
+        "{text}"
+    );
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
@@ -2857,7 +2898,9 @@ fn a_plan_names_a_carried_over_or_restored_measurement_in_place_of_a_stale_recei
 
 #[test]
 fn the_mac_plan_uses_only_a_compatible_per_instance_cost() {
-    use crate::capacity::{InstancePolicy, MemoryModel};
+    use crate::capacity::{
+        InstancePolicy, MemoryModel, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    };
 
     let state = tempfile::tempdir().unwrap();
     let memory = 128 * GIB;
@@ -2900,14 +2943,40 @@ fn the_mac_plan_uses_only_a_compatible_per_instance_cost() {
         pinned: None,
     })
     .alternatives;
+    // A plan based on measured costs is still only a prediction.
+    assert!(report.alternatives.iter().all(|row| !row.measured));
+    report.alternatives[0].measured = true;
+    // The fit uses the target sizes, even when the counts differ slightly.
+    for (tokens, shortfall) in [(32_768_u64, 0), (131_072, 64)] {
+        let mut step = ProbeStep::new(ProbeStepKind::Calibrate, ProbeStepOutcome::Passed);
+        step.prompt_tokens = Some(tokens - shortfall);
+        step.peak_bytes = Some(64 * GIB + tokens * 64 * 1024);
+        report.steps.push(step);
+    }
+    // An older report could mark an untested prediction as measured.
+    assert!(!InstanceCost::for_mac(&target, target.instances, memory, Some(&report)).measured);
+    report.alternatives[0].context_tokens = Some(report.decision.context_tokens);
     write_report(state.path(), &report).unwrap();
     let measured = prediction();
     assert!(measured.context_tokens < unmeasured);
     assert!(measured.limited_by.unwrap().contains("measured cost"));
+    assert!(measured.upper_bound);
     let estimate = |candidate: &CapacityProbeReport, count| {
         InstanceCost::for_mac(&target, count, memory, Some(candidate))
     };
     assert!(estimate(&report, InstancePolicy::Pinned(1)).measured);
+    // A saved fallback or an unverifiable slope still supplies the numbers.
+    let mut fallback = report.clone();
+    fallback.memory_model.as_mut().unwrap().bytes_per_token =
+        QWEN4_MAC_INSTANCE_ESTIMATE.bytes_per_token;
+    assert!(!estimate(&fallback, target.instances).measured);
+    fallback.steps.clear();
+    assert!(!estimate(&fallback, target.instances).measured);
+    write_report(state.path(), &fallback).unwrap();
+    let fallback_plan = prediction();
+    assert!(!fallback_plan.upper_bound);
+    assert!(fallback_plan.estimate.is_some());
+    assert!(fallback_plan.limited_by.unwrap().contains("estimated cost"));
     let mut predicted = report.clone();
     predicted.alternatives[0].measured = false;
     write_report(state.path(), &predicted).unwrap();
@@ -2918,6 +2987,7 @@ fn the_mac_plan_uses_only_a_compatible_per_instance_cost() {
     let mut pair = report.clone();
     pair.profile.instances = 2;
     pair.decision.instances = 2;
+    pair.alternatives[0].instances = Some(2);
     let mut multi = target.clone();
     multi.instances = InstancePolicy::Automatic { max: 2 };
     assert!(InstanceCost::for_mac(&multi, multi.instances, memory, Some(&pair)).measured);

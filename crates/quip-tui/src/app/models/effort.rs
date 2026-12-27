@@ -197,6 +197,68 @@ fn side_agent_row(
     line
 }
 
+/// The slider belongs to the chat. Child grants use a separate prompt
+/// and can be smaller, especially while the chat uses a dedicated 1M pin.
+fn window_rows(
+    state: &ChatModelState,
+    model: &ChatModel,
+    width: usize,
+) -> Option<[Line<'static>; 2]> {
+    let chat = model.context.as_ref()?;
+    let limit = *chat.choices.last()?;
+    let child = model.local?.child_windows?;
+    if model.external.is_some()
+        || limit != model.context_tokens
+        || (model.id == state.display.model && state.context_limit != limit)
+        || chat.default == 0
+        || !chat.choices.contains(&chat.default)
+        || chat.default > limit
+        || child.minimum == 0
+        || child.minimum > child.maximum
+        || child
+            .automatic
+            .is_some_and(|n| !(child.minimum..=child.maximum).contains(&n))
+    {
+        return None;
+    }
+
+    let sizes = |default: u64, maximum: u64| {
+        let auto = context_window(default);
+        if default == maximum {
+            format!("Auto {auto}")
+        } else {
+            format!("Auto {auto} · up to {}", context_window(maximum))
+        }
+    };
+    let agents = match child.automatic {
+        Some(default) => sizes(default, child.maximum),
+        None if child.minimum == child.maximum => {
+            format!("{} only · Auto too small", context_window(child.maximum))
+        }
+        None => format!(
+            "{} to {} · Auto too small",
+            context_window(child.minimum),
+            context_window(child.maximum),
+        ),
+    };
+    let row = |title: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(title, role("accent")),
+            Span::styled(value, role("muted")),
+        ])
+    };
+    let chat = row("  Chat window   ", sizes(chat.default, limit));
+    let mut agents = row("  Agent window  ", agents);
+    if chat.width() > width || agents.width() > width {
+        return None;
+    }
+    let hint = " · /agents for capacity";
+    if agents.width() + hint.width() <= width {
+        agents.push_span(Span::styled(hint, role("muted")));
+    }
+    Some([chat, agents])
+}
+
 impl Modal {
     pub(super) fn effort_rows(
         &self,
@@ -425,6 +487,15 @@ impl Modal {
             }
         }
 
+        // Keep warnings and keys ahead of optional sizing information.
+        // Show both rows together so the two limits cannot be confused.
+        if !probing
+            && rows.len() + 2 <= budget
+            && let Some(model) = model
+            && let Some(windows) = window_rows(state, model, width.saturating_sub(2))
+        {
+            rows.extend(windows);
+        }
         rows.truncate(controls.max(budget));
         if rows.len() < budget {
             rows.push(Line::raw(""));

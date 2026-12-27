@@ -14,8 +14,11 @@ pub const MAC_CALIBRATION_TOKENS: [u64; 2] = [32_768, 131_072];
 pub const MAC_EXTRA_CALIBRATION_TOKENS: u64 = 65_536;
 /// A slope above this multiple of the planning estimate is implausible.
 pub const IMPLAUSIBLE_SLOPE_FACTOR: u64 = 4;
-/// The search stops after this many validations.
+/// The ordinary search stops after this many validations.
 pub const MAX_MAC_VALIDATIONS: u32 = 3;
+/// One prediction, up to two adaptive retries, then bisection. The
+/// current largest model window has only 256 steps of 4,096 tokens.
+pub const MAX_MAC_REFINED_VALIDATIONS: u32 = 12;
 /// After a guard refusal the next candidate is this share of the ceiling
 /// the guard's numbers allow.
 pub const GUARD_BACKOFF_PERCENT: u64 = 97;
@@ -128,6 +131,7 @@ pub enum MacValidation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
+    Earlier,
     Guard,
     Contract,
     Recall,
@@ -160,6 +164,7 @@ pub struct MacSearch {
     /// The smallest candidate that failed, and how.
     failed: Option<(u64, Failure)>,
     guard_limited: bool,
+    refining: bool,
 }
 
 impl MacSearch {
@@ -188,13 +193,85 @@ impl MacSearch {
             passed: None,
             failed: None,
             guard_limited: false,
+            refining: false,
         }
+    }
+
+    /// Opt into a bounded search for the largest passing aligned window.
+    /// The caller enforces the measurement deadline on every request.
+    pub fn refine(&mut self) {
+        if self.validations == 0 && !self.refining {
+            self.refine_current();
+            self.seed(None, None);
+        }
+    }
+
+    /// Switch an in-flight validation to refinement without changing
+    /// the candidate, even on the optional step above an earlier pass.
+    pub(crate) fn refine_current(&mut self) {
+        self.refining = true;
+        self.recheck = None;
+        self.timed = None;
+    }
+
+    /// Resume an explicit search with matching prior observations. An old
+    /// pass only chooses a first request. No result counts it as validated.
+    pub fn seed(&mut self, passed: Option<u64>, failed: Option<u64>) {
+        if !self.refining || self.validations != 0 {
+            return;
+        }
+        let limit = self.refinement_limit();
+        let suitable = |&n: &u64| n > self.inputs.calibrated && n <= limit && n == round_down(n);
+        let passed = passed.filter(suitable);
+        self.failed = failed
+            .filter(suitable)
+            .filter(|&n| passed.is_none_or(|p| p < n))
+            .map(|n| (n, Failure::Earlier));
+        self.candidate = self.untried().map(|(low, high)| {
+            passed.unwrap_or_else(|| {
+                // A recent miss alone gives a useful starting point close
+                // to its lower edge, with the same margin as a refusal.
+                let start = self.failed.map_or(self.predicted, |(miss, _)| {
+                    let backed_off = u128::from(miss) * u128::from(GUARD_BACKOFF_PERCENT) / 100;
+                    self.predicted.min(round_down(backed_off as u64))
+                });
+                start.clamp(low, high)
+            })
+        });
+    }
+
+    /// A single prompt cannot establish that all loaded copies can grow
+    /// past the memory prediction together.
+    fn refinement_limit(&self) -> u64 {
+        if self.inputs.instances > 1 {
+            self.predicted
+        } else {
+            round_down(self.inputs.model_limit)
+        }
+    }
+
+    /// The first and last aligned candidates still strictly between the
+    /// highest pass (or calibration) and the smallest failure.
+    fn untried(&self) -> Option<(u64, u64)> {
+        if self.inputs.resident_bytes >= self.inputs.budget_bytes {
+            return None;
+        }
+        let low =
+            round_down(self.passed.unwrap_or(self.inputs.calibrated)).checked_add(GRANULARITY)?;
+        // Even a refusal on a step above the prediction cannot raise
+        // the per-copy limit for a concurrent plan.
+        let limit = self.refinement_limit();
+        let high = self
+            .failed
+            .map_or(limit, |(n, _)| limit.min(n - GRANULARITY));
+        (low <= high).then_some((low, high))
     }
 
     /// Start at the earlier pass if the fresh prediction still permits it.
     /// Never speculate upward on this run. A miss follows the usual retries.
     pub(crate) fn recheck(&mut self, context: u64) {
-        if self.validations == 0
+        if !self.refining
+            && self.validations == 0
             && context > self.inputs.calibrated
             && context == round_down(context)
         {
@@ -207,7 +284,7 @@ impl MacSearch {
     /// as large as the current usable window, subject to the prediction.
     /// A smaller timed trial cannot be evidence for the predicted ceiling.
     pub(crate) fn schedule(&mut self, tokens: u64, floor: u64) {
-        if self.validations != 0 || self.recheck.is_some() {
+        if self.refining || self.validations != 0 || self.recheck.is_some() {
             return;
         }
         let minimum = floor.max(self.inputs.calibrated.saturating_add(1));
@@ -239,8 +316,20 @@ impl MacSearch {
 
     /// Record how the current candidate's validation ended. After a pass,
     /// `step_up_allowed` says whether the time budget allows a validation
-    /// at the given larger context.
+    /// at the given larger context in an ordinary search. The explicit
+    /// search continues until its caller stops or the interval is closed.
     pub fn record(&mut self, outcome: MacValidation, step_up_allowed: impl FnOnce(u64) -> bool) {
+        self.record_with_footprint(outcome, None, step_up_allowed);
+    }
+
+    /// Include the resident and peak bytes of this attempt when measured.
+    /// Forecasts have neither and price the ordinary seven-eighths retry.
+    pub(crate) fn record_with_footprint(
+        &mut self,
+        outcome: MacValidation,
+        footprint: Option<(u64, u64)>,
+        step_up_allowed: impl FnOnce(u64) -> bool,
+    ) {
         let Some(context) = self.candidate else {
             return;
         };
@@ -249,7 +338,7 @@ impl MacSearch {
         let next = match outcome {
             MacValidation::Passed { peak_bytes } => {
                 self.passed = Some(self.passed.map_or(context, |passed| passed.max(context)));
-                if stepping_up {
+                if self.refining || stepping_up {
                     None
                 } else {
                     self.step_up(context, peak_bytes, step_up_allowed)
@@ -268,7 +357,8 @@ impl MacSearch {
                 })
             }
             MacValidation::ContractAbort => {
-                self.step_down_after(context, Failure::Contract, stepping_up)
+                self.fail(context, Failure::Contract);
+                (!stepping_up).then(|| step_down(self.fit_after_abort(context, footprint)))
             }
             MacValidation::RecallFailed => {
                 self.step_down_after(context, Failure::Recall, stepping_up)
@@ -277,6 +367,24 @@ impl MacSearch {
                 self.step_down_after(context, Failure::Decode, stepping_up)
             }
         };
+        if self.refining {
+            self.candidate = self.untried().and_then(|(low, high)| {
+                if self.validations >= MAX_MAC_REFINED_VALIDATIONS {
+                    return None;
+                }
+                // Back off again if the first retry still misses. This
+                // keeps a second near miss from cutting the window in
+                // half on a slow machine. Then bisect the remaining gap.
+                if self.passed.is_none()
+                    && self.validations <= 2
+                    && let Some(retry) = next.filter(|n| (low..=high).contains(n))
+                {
+                    return Some(retry);
+                }
+                Some(low + round_down((high - low) / 2))
+            });
+            return;
+        }
         self.candidate = next.filter(|next| {
             *next > self.inputs.calibrated
                 && *next >= GRANULARITY
@@ -286,6 +394,28 @@ impl MacSearch {
         if self.candidate.is_none() {
             self.stepping_up = false;
         }
+    }
+
+    /// An interrupted prefill can underestimate the cost at depth. Scale
+    /// the requested prompt by the fraction of its growth that would fit,
+    /// then let the usual backoff leave room for the rest. The load includes
+    /// all copies but the observed growth comes from a single request.
+    fn fit_after_abort(&self, context: u64, footprint: Option<(u64, u64)>) -> u64 {
+        let Some((resident, peak)) = footprint else {
+            return context;
+        };
+        let budget = self.inputs.budget_bytes;
+        if peak <= budget {
+            return context;
+        }
+        if resident >= budget {
+            return 0;
+        }
+        let prompt = context.saturating_sub(super::VALIDATION_MARGIN_TOKENS);
+        let room = u128::from(budget - resident);
+        let growth = u128::from(peak - resident) * u128::from(self.inputs.instances.max(1));
+        // The budget was exceeded, so room / growth is strictly below one.
+        (u128::from(prompt) * room / growth) as u64
     }
 
     fn step_down_after(
@@ -344,7 +474,12 @@ impl MacSearch {
     /// `calibrated` tokens, such as a smaller one than the search started
     /// from when a run asked an earlier run's calibrations again.
     pub fn fallback(&self, calibrated: u64) -> MacResult {
-        let limited_by = if self.validations == 0 {
+        let mut limited_by = if self.refining && self.validations == 0 {
+            format!(
+                "no validation completed above the {}-token calibration",
+                grouped(calibrated)
+            )
+        } else if self.validations == 0 {
             let mut limited_by = format!(
                 "the memory budget: the prediction of {} tokens is not above the {}-token \
                  calibration",
@@ -365,6 +500,10 @@ impl MacSearch {
                 grouped(calibrated)
             )
         };
+        if let Some(range) = self.remaining_range() {
+            limited_by.push_str(", ");
+            limited_by.push_str(&range);
+        }
         MacResult {
             context_tokens: calibrated,
             validated: false,
@@ -381,16 +520,39 @@ impl MacSearch {
         })
     }
 
+    fn remaining_range(&self) -> Option<String> {
+        if !self.refining {
+            return None;
+        }
+        let (low, high) = self.untried()?;
+        Some(if low == high {
+            format!("{} tokens untested", grouped(low))
+        } else {
+            format!("{} to {} tokens untested", grouped(low), grouped(high))
+        })
+    }
+
     fn reason(&self, context: u64) -> String {
+        if let Some(range) = self.remaining_range() {
+            return range;
+        }
+        if self.refining && context == self.refinement_limit() {
+            return if self.inputs.instances > 1 && context < round_down(self.inputs.model_limit) {
+                "the memory prediction with all copies busy".into()
+            } else {
+                "the model limit at 4,096-token granularity".into()
+            };
+        }
         if context >= self.inputs.model_limit {
             return "the model limit".into();
         }
-        if self.guard_limited {
+        if !self.refining && self.guard_limited {
             return "guard admission at probe-time memory".into();
         }
         match self.failed {
             Some((failed, failure)) if failed > context => {
                 let what = match failure {
+                    Failure::Earlier => "an earlier validation failed at",
                     Failure::Guard => "the memory guard refused",
                     Failure::Contract => "the resource contract stopped",
                     Failure::Recall => "recall failed at",

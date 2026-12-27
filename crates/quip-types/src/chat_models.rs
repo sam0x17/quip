@@ -277,6 +277,21 @@ pub struct LocalModelInfo {
     /// model without a shared pool omits this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolStatus>,
+    /// Ordinary context sizes for a child using this model. Absent on
+    /// older daemons and when the worker cannot size a new request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_windows: Option<ChildWindows>,
+}
+
+/// Window sizes in tokens. A child has its own prompt and does not
+/// inherit the parent's context pin. Registration checks the sizes again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildWindows {
+    pub minimum: u64,
+    /// Absent when the default would be too small for the saved prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<u64>,
+    pub maximum: u64,
 }
 
 /// Managed model status. A deadline is the next idle check. Only the
@@ -1356,6 +1371,33 @@ mod tests {
     }
 
     #[test]
+    fn managed_child_windows_are_optional_and_auto_can_be_unavailable() {
+        let older = serde_json::json!({"receipt": "measured", "resident": true});
+        let info: LocalModelInfo = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(info.child_windows, None);
+        assert_eq!(serde_json::to_value(info).unwrap(), older);
+        for automatic in [Some(65_536), None] {
+            let windows = ChildWindows {
+                minimum: 32_768,
+                automatic,
+                maximum: 131_072,
+            };
+            let row = LocalModelInfo {
+                child_windows: Some(windows),
+                ..info
+            };
+            let wire = serde_json::to_value(row).unwrap();
+            assert_eq!(wire["child_windows"]["minimum"], 32_768);
+            assert_eq!(wire["child_windows"]["maximum"], 131_072);
+            assert_eq!(
+                wire["child_windows"].get("automatic").is_some(),
+                automatic.is_some()
+            );
+            assert_eq!(serde_json::from_value::<LocalModelInfo>(wire).unwrap(), row);
+        }
+    }
+
+    #[test]
     fn a_managed_model_says_where_its_ceiling_comes_from_and_whether_it_is_loaded() {
         let model = ChatModel {
             id: "qwen4-standard".into(),
@@ -1364,8 +1406,7 @@ mod tests {
             local: Some(LocalModelInfo {
                 receipt: LocalReceipt::Measured,
                 resident: true,
-                load: None,
-                pool: None,
+                ..LocalModelInfo::default()
             }),
             ..ChatModel::default()
         };

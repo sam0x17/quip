@@ -1283,8 +1283,7 @@ pub(in crate::app) fn installed_state(app: &App) -> ChatModelState {
     first.local = Some(quip_types::LocalModelInfo {
         resident: true,
         receipt: quip_types::LocalReceipt::Measured,
-        pool: None,
-        load: None,
+        ..Default::default()
     });
     first.context_tokens = state.context_limit;
     first.context = Some(quip_types::ModelContext {

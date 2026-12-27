@@ -157,10 +157,11 @@ impl ManagedLlamaPlan {
             reading: Some(reading.clone()),
         };
         let (mut capacity, _, check) = self.resolve_launch(&self.state_dir, self.tier, &gpu);
-        // Like a shared launch, an unmeasured automatic fallback can
-        // grow to a supported explicit window. Measurements and pins bind.
+        // Independent copies cannot borrow spare capacity from a
+        // shared cache. Preserve their measured per-copy bounds.
         if capacity.instances != 1
-            || (capacity.limit < window && !capacity.can_grow_shared())
+            || (capacity.limit < window
+                && (capacity.measured.is_some() || !capacity.can_grow_shared()))
             || window > capacity.configured
             || capacity.model_limit.is_some_and(|max| window > max)
         {

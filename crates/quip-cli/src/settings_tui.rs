@@ -5,6 +5,7 @@ mod live;
 #[cfg(test)]
 mod live_tests;
 mod machine;
+mod plans;
 
 use live::{Rest, Saved, Unapplied};
 use machine::Machine;
@@ -534,6 +535,10 @@ struct EditSession {
 impl Session for EditSession {
     fn model_setup_command(&self, model: &str) -> Option<String> {
         crate::model_cli::Host::current().setup_command(&self.paths, model)
+    }
+
+    fn measured_plans(self: Arc<Self>) -> Option<Arc<quip_tui::settings::ReadPlans>> {
+        plans::reader(self)
     }
 
     fn gpus(&self) -> Option<quip_tui::settings::GpuFuture> {
@@ -3777,7 +3782,7 @@ enabled = true
         assert_eq!(rows.fallback_tokens, 262_144);
         assert_eq!(
             rows.probe_duration,
-            "about 8 minutes, 15-minute measurement limit including retries"
+            "about 8 minutes, limit 15 minutes or 45 on a slow retry"
         );
 
         // The heuristic RAM limit is the hard upper bound.
@@ -3987,7 +3992,7 @@ enabled = true
         let choices = memory_choices(&resident, &paths).unwrap();
         assert_eq!(
             choices.probe_duration,
-            "about 8 minutes, 15-minute measurement limit including retries"
+            "about 8 minutes, limit 15 minutes or 45 on a slow retry"
         );
         assert_eq!(
             rows(choices),
@@ -4306,7 +4311,7 @@ enabled = true
         );
     }
 
-    fn probe_status() -> quip_types::CapacityStatus {
+    pub(super) fn probe_status() -> quip_types::CapacityStatus {
         quip_types::CapacityStatus {
             backend: quip_types::EngineBackend::Omlx,
             probe_model: None,

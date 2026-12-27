@@ -2,7 +2,8 @@
 
 use crate::network::totals::{add, counted};
 use quip_types::{
-    ConversationNode, DecodeSpeed, DisplayProfile, NodeId, NodePayload, Role, SessionId, TokenUsage,
+    ConversationNode, DecodeSpeed, DisplayProfile, GenerationHardware, NodeId, NodePayload, Role,
+    SessionId, TokenUsage,
 };
 
 /// The footer's `↑`, `↓`, `R` and `W`. The network worker reads the whole
@@ -18,11 +19,19 @@ pub(super) struct Totals {
     /// The nodes read since the chat or branch was shown, and the last.
     read: TokenUsage,
     tail: Option<NodeId>,
-    /// Only replies observed after attaching to this branch count for speed.
-    seen_window: bool,
+    /// The latest run of replies with the same generation settings. The
+    /// worker delivers the newest page before it knows the chat's profile.
+    speed: Option<Speed>,
+}
+
+#[derive(Debug)]
+struct Speed {
+    model: String,
+    effort: Option<String>,
+    context_tokens: u64,
     backend: String,
-    hardware: Option<quip_types::GenerationHardware>,
-    speed: DecodeSpeed,
+    hardware: Option<GenerationHardware>,
+    samples: DecodeSpeed,
 }
 
 impl Totals {
@@ -52,21 +61,32 @@ impl Totals {
     pub(super) fn restart(&mut self) {
         self.read = TokenUsage::default();
         self.tail = None;
-        self.seen_window = false;
         self.reset_speed();
     }
 
     pub(super) fn reset_speed(&mut self) {
-        self.speed = DecodeSpeed::default();
-        self.backend.clear();
-        self.hardware = None;
+        self.speed = None;
     }
 
-    pub(super) fn rate(&self) -> Option<f64> {
-        self.speed.average()
+    /// Wait for this chat's actual selection before showing a restored
+    /// sample. The launch default and the most recent reply can both differ.
+    pub(super) fn rate(&self, profile: Option<&DisplayProfile>) -> Option<f64> {
+        let profile = profile?;
+        let speed = self.speed.as_ref()?;
+        let same_effort = match speed.effort.as_deref() {
+            Some(effort) => effort == profile.thinking,
+            None => matches!(profile.thinking.as_str(), "off" | "auto"),
+        };
+        if speed.model != profile.model
+            || !same_effort
+            || speed.context_tokens != profile.context_tokens
+        {
+            return None;
+        }
+        speed.samples.average()
     }
 
-    fn measure(&mut self, node: &ConversationNode, usage: &TokenUsage, profile: &DisplayProfile) {
+    fn measure(&mut self, node: &ConversationNode, usage: &TokenUsage) {
         let (NodePayload::Message(message), Some(sample)) = (&node.payload, &usage.generation)
         else {
             return;
@@ -74,29 +94,35 @@ impl Totals {
         if message.role != Role::Assistant {
             return;
         }
-        let same_effort = match sample.effort.as_deref() {
-            Some(effort) => effort == profile.thinking,
-            None => matches!(profile.thinking.as_str(), "off" | "auto"),
-        };
-        if message.model.as_deref() != Some(profile.model.as_str())
-            || !same_effort
-            || sample.context_tokens != profile.context_tokens
-        {
-            // A previous setting can still finish after the selection changes.
+        let Some(model) = &message.model else {
             self.reset_speed();
             return;
+        };
+        if let Some(speed) = &mut self.speed
+            && speed.model == *model
+            && speed.effort == sample.effort
+            && speed.context_tokens == sample.context_tokens
+            && speed.backend == sample.backend
+            && speed.hardware == sample.hardware
+        {
+            speed.samples.record(usage);
+            return;
         }
-        if self.backend != sample.backend || self.hardware != sample.hardware {
-            self.hardware = sample.hardware;
-            self.speed = DecodeSpeed::default();
-            self.backend.clone_from(&sample.backend);
-        }
-        self.speed.record(usage);
+        let mut samples = DecodeSpeed::default();
+        samples.record(usage);
+        self.speed = Some(Speed {
+            model: model.clone(),
+            effort: sample.effort.clone(),
+            context_tokens: sample.context_tokens,
+            backend: sample.backend.clone(),
+            hardware: sample.hardware,
+            samples,
+        });
     }
 
     /// Counts the nodes of a new window of the active branch that follow the
     /// last node counted, or all of them when it is not in the window.
-    pub(super) fn read(&mut self, nodes: &[ConversationNode], profile: Option<&DisplayProfile>) {
+    pub(super) fn read(&mut self, nodes: &[ConversationNode]) {
         let start = self
             .tail
             .and_then(|tail| nodes.iter().position(|node| node.id == tail))
@@ -109,13 +135,11 @@ impl Totals {
         if gap {
             self.reset_speed();
         }
-        let live = self.seen_window && !gap;
-        self.seen_window = true;
         for node in &nodes[start..] {
             if let Some(usage) = counted(node) {
                 add(&mut self.read, &usage);
-                if live && let Some(profile) = profile {
-                    self.measure(node, &usage, profile);
+                if !gap {
+                    self.measure(node, &usage);
                 }
             }
         }
@@ -144,6 +168,7 @@ impl Totals {
 mod tests {
     use super::super::{
         App, Update,
+        models::tests::installed_state,
         tests::{attached, chat_model_update, drawn_screen, model_state},
     };
     use quip_types::{
@@ -173,24 +198,25 @@ mod tests {
 
     /// Shows a window of the active branch ending in `payloads`.
     fn read(app: &mut App, payloads: Vec<NodePayload>) {
-        let branch = app.branch.clone().unwrap();
-        let mut parent = app.nodes.last().map(|node| node.id);
-        let nodes = payloads
-            .into_iter()
-            .map(|payload| {
-                let node = ConversationNode {
-                    step_ms: None,
-                    id: NodeId::new(),
-                    parent,
-                    session_id: branch.session_id,
-                    branch_id: branch.id,
-                    created_at: 1,
-                    payload,
-                };
-                parent = Some(node.id);
-                node
-            })
-            .collect();
+        let mut branch = app.branch.clone().unwrap();
+        let mut nodes = app.nodes.clone();
+        let mut parent = nodes.last().map(|node| node.id);
+        nodes.extend(payloads.into_iter().map(|payload| {
+            let node = ConversationNode {
+                step_ms: None,
+                id: NodeId::new(),
+                parent,
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                created_at: 1,
+                payload,
+            };
+            parent = Some(node.id);
+            node
+        }));
+        nodes.drain(..nodes.len().saturating_sub(100));
+        branch.head = parent;
+        branch.context_revision += 1;
         app.update(Update::History {
             branch,
             nodes,
@@ -225,6 +251,111 @@ mod tests {
         })
     }
 
+    fn reattach(app: &mut App) {
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(app.session.clone().unwrap()),
+            branch: app.branch.clone().unwrap(),
+            nodes: app.nodes.clone(),
+            run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+    }
+
+    #[test]
+    fn restored_speed_waits_for_the_chat_profile_and_counts_new_replies_once() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        read(
+            &mut app,
+            vec![
+                timed("llama.cpp", 401, 1_000_000),
+                timed("oMLX", 101, 1_000_000),
+            ],
+        );
+        // Start the client with this page already saved.
+        app.totals.restart();
+        reattach(&mut app);
+        assert!(!drawn_screen(&mut app, 180, 24).contains("tok/s"));
+        read(&mut app, vec![timed("oMLX", 121, 3_000_000)]);
+        assert!(!drawn_screen(&mut app, 180, 24).contains("tok/s"));
+        chat_model_update(&mut app, &state, None);
+        assert!(drawn_screen(&mut app, 180, 24).contains("55.0tok/s"));
+
+        reattach(&mut app);
+        state.display.thinking = "low".into();
+        chat_model_update(&mut app, &state, None);
+        assert!(!drawn_screen(&mut app, 180, 24).contains("tok/s"));
+        state.display.thinking = "high".into();
+        state.preferences.revision += 1;
+        chat_model_update(&mut app, &state, None);
+        assert!(!drawn_screen(&mut app, 180, 24).contains("tok/s"));
+        reattach(&mut app);
+        chat_model_update(&mut app, &state, None);
+        assert!(!drawn_screen(&mut app, 180, 24).contains("tok/s"));
+    }
+
+    #[test]
+    fn connected_long_chat_keeps_speed_before_optional_model_and_idle_details() {
+        use quip_types::{GenerationHardware, ModelLoad, ReasoningLevel};
+        let mut app = attached();
+        let mut paths = quip_runtime::RuntimePaths::new("/state", "/config").unwrap();
+        paths.remote = true;
+        app.paths = Some(paths);
+        let mut state = installed_state(&app);
+        state.display.thinking = "xhigh".into();
+        state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+        let imported =
+            NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage(4_000, 100, 0, 0)));
+        read(&mut app, vec![imported; 100]);
+        reattach(&mut app);
+        chat_model_update(&mut app, &state, None);
+        for output in [81, 101, 81, 101, 91] {
+            let mut payload = timed("oMLX", output, 1_000_000);
+            let NodePayload::Message(message) = &mut payload else {
+                unreachable!()
+            };
+            message.model = Some(state.display.model.clone());
+            let usage = message.usage.as_mut().unwrap();
+            usage.input = 200_000;
+            usage.cache_read = 190_000;
+            let sample = usage.generation.as_mut().unwrap();
+            sample.hardware = GenerationHardware::apple("Apple M5 Max");
+            sample.context_tokens = 262_144;
+            sample.effort = Some("xhigh".into());
+            read(&mut app, vec![payload]);
+        }
+        assert_eq!(app.nodes.len(), 100);
+        app.update(Update::Totals {
+            session_id: state.session_id,
+            counting: false,
+            usage: Some(usage(172_000_000, 206_000, 163_000_000, 100_000)),
+        });
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            load: ModelLoad::Idle {
+                remaining_ms: 900_000,
+            },
+            observed: std::time::Instant::now(),
+        });
+        for width in [100, 120, 140, 180] {
+            let screen = drawn_screen(&mut app, width, 24);
+            let line = screen.lines().last().unwrap();
+            assert!(
+                line.contains("↑8.9M ↓206k R163M W100k CH95.0% 90.0tok/s"),
+                "{line}"
+            );
+            assert!(line.contains("xhigh • 256K"), "{line}");
+            if width == 180 {
+                assert!(line.contains("automatically unloading in"), "{line}");
+                assert!(line.contains(&state.models[0].name), "{line}");
+            }
+        }
+        assert!(!drawn_screen(&mut app, 80, 24).contains("tok/s"));
+    }
+
     #[test]
     fn footer_resets_when_only_the_assigned_hardware_changes() {
         let mut app = attached();
@@ -241,11 +372,11 @@ mod tests {
             payload
         };
         read(&mut app, vec![reply(1, 41), reply(1, 61)]);
-        assert_eq!(app.totals.rate(), Some(50.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(50.0));
         read(&mut app, vec![reply(2, 21)]);
-        assert_eq!(app.totals.rate(), Some(20.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(20.0));
         read(&mut app, vec![reply(0, 11)]);
-        assert_eq!(app.totals.rate(), Some(10.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(10.0));
     }
 
     #[test]
@@ -257,32 +388,30 @@ mod tests {
         let first = app.nodes.clone();
         app.observe_messages(&first);
         read(&mut app, vec![timed("llama.cpp", 121, 3_000_000)]);
-        assert_eq!(app.totals.rate(), Some(55.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(55.0));
         assert!(drawn_screen(&mut app, 120, 24).contains("55.0tok/s"));
         let narrow = drawn_screen(&mut app, 26, 24);
         assert!(!narrow.contains("55.0") && !narrow.contains("tok/"));
-        let before = app.totals.speed;
         for width in [32, 48, 60, 72, 80, 90, 105, 120] {
             let with = drawn_screen(&mut app, width, 24);
-            app.totals.reset_speed();
+            let before = app.totals.speed.take();
             let without = drawn_screen(&mut app, width, 24);
             if !with.contains("55.0tok/s") {
                 assert_eq!(with.lines().last(), without.lines().last(), "{width}");
             }
             app.totals.speed = before;
-            app.totals.backend = "llama.cpp".into();
         }
         chat_model_update(&mut app, &state, None);
-        assert_eq!(app.totals.rate(), Some(55.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(55.0));
         read(&mut app, vec![timed("oMLX", 21, 1_000_000)]);
-        assert_eq!(app.totals.rate(), Some(20.0));
+        assert_eq!(app.totals.rate(app.models.profile()), Some(20.0));
 
-        // A disjoint window or a new attachment is history, not a live sample.
+        // A gap clears the average. A new attachment starts from its own page.
         app.observe_messages(&first);
-        assert_eq!(app.totals.rate(), None);
+        assert_eq!(app.totals.rate(app.models.profile()), None);
         app.totals.restart();
         app.observe_messages(&first);
-        assert_eq!(app.totals.rate(), None);
+        assert_eq!(app.totals.rate(app.models.profile()), Some(100.0));
     }
 
     #[test]
@@ -292,7 +421,7 @@ mod tests {
         chat_model_update(&mut app, &state, None);
         for field in ["model", "effort", "context"] {
             read(&mut app, vec![timed("llama.cpp", 101, 1_000_000)]);
-            assert_eq!(app.totals.rate(), Some(100.0));
+            assert_eq!(app.totals.rate(app.models.profile()), Some(100.0));
             let mut changed = state.clone();
             match field {
                 "model" => changed.display.model = "qwen-standard".into(),
@@ -301,14 +430,14 @@ mod tests {
             }
             changed.preferences.revision += 1;
             chat_model_update(&mut app, &changed, None);
-            assert_eq!(app.totals.rate(), None);
+            assert_eq!(app.totals.rate(app.models.profile()), None);
             read(&mut app, vec![timed("llama.cpp", 21, 1_000_000)]);
-            assert_eq!(app.totals.rate(), None);
+            assert_eq!(app.totals.rate(app.models.profile()), None);
             state.preferences.revision += 2;
             chat_model_update(&mut app, &state, None);
             let replay = app.nodes.clone();
             app.observe_messages(&replay);
-            assert_eq!(app.totals.rate(), None);
+            assert_eq!(app.totals.rate(app.models.profile()), None);
         }
     }
 

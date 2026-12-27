@@ -11,6 +11,155 @@ fn fixture() -> (App, ChatModelState) {
     (app, state)
 }
 
+fn sizing_fixture() -> (App, ChatModelState) {
+    let (mut app, mut state) = fixture();
+    state.models[0].local.as_mut().unwrap().child_windows = Some(quip_types::ChildWindows {
+        minimum: 32_768,
+        automatic: Some(65_536),
+        maximum: 131_072,
+    });
+    state.preferences.context_tokens = Some(FULL_CONTEXT_TOKENS);
+    state.display.context_tokens = FULL_CONTEXT_TOKENS;
+    chat_model_update(&mut app, &state, None);
+    (app, state)
+}
+
+#[test]
+fn a_dedicated_chat_window_never_sets_the_agent_preview() {
+    let (mut app, mut state) = sizing_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    let text = panel_text(&app, 120);
+    assert!(
+        text.contains("Chat window   Auto 256K · up to 1M"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Agent window  Auto 64K · up to 128K"),
+        "{text}"
+    );
+    assert!(text.contains("/agents for capacity"), "{text}");
+    assert!(text.contains("(pinned)"), "{text}");
+
+    app.models.probing = true;
+    let pending = panel_text(&app, 120);
+    assert!(pending.contains("probing…"), "{pending}");
+    assert!(!pending.contains("Agent window"), "{pending}");
+    app.models.probing = false;
+    let child = state.models[0]
+        .local
+        .as_mut()
+        .unwrap()
+        .child_windows
+        .as_mut()
+        .unwrap();
+    child.automatic = None;
+    chat_model_update(&mut app, &state, None);
+    let text = panel_text(&app, 120);
+    assert!(
+        text.contains("Agent window  32K to 128K · Auto too small"),
+        "{text}"
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn remote_sizing_uses_the_highlighted_model_and_preserves_the_pin_warning() {
+    use crate::app::tests::drawn_screen;
+    let (mut app, mut state) = sizing_fixture();
+    let mut paths =
+        quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap();
+    paths.remote = true;
+    app.paths = Some(paths);
+    let next = state
+        .models
+        .iter_mut()
+        .find(|m| m.id == "qwen4-standard")
+        .unwrap();
+    next.local.as_mut().unwrap().child_windows = Some(quip_types::ChildWindows {
+        minimum: 16_384,
+        automatic: Some(32_768),
+        maximum: 65_536,
+    });
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    read_inventory(&mut app, &tx, &mut rx);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    choose_model(&mut app, &tx, "qwen4-standard");
+    for (width, height) in [(120, 40), (80, 24)] {
+        let text = drawn_screen(&mut app, width, height);
+        assert!(text.contains("Chat window   Auto 64K"), "{text}");
+        assert!(
+            text.contains("Agent window  Auto 32K · up to 64K"),
+            "{text}"
+        );
+        assert!(text.contains("replaces the 1M pin"), "{text}");
+    }
+    for (width, height) in [(48, 17), (32, 14)] {
+        let text = drawn_screen(&mut app, width, height);
+        assert!(!text.contains("Agent window"), "{text}");
+        assert!(!text.contains("Chat window"), "{text}");
+        assert!(
+            text.contains("1M →") || text.contains("replaces the 1M pin"),
+            "{text}"
+        );
+        assert!(text.contains("64K"), "{text}");
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn refreshing_child_sizes_preserves_a_pending_chat_window() {
+    let (mut app, mut state) = sizing_fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+    state.models[0].local.as_mut().unwrap().child_windows = Some(quip_types::ChildWindows {
+        minimum: 65_536,
+        automatic: Some(65_536),
+        maximum: 105_123,
+    });
+    chat_model_update(&mut app, &state, None);
+    let panel = panel_text(&app, 120);
+    assert!(
+        panel.contains("Agent window  Auto 64K · up to 105123"),
+        "{panel}"
+    );
+    assert!(panel.contains("●512K"), "{panel}");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Context(Some(524_288))
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn stale_and_older_managed_rows_do_not_guess_a_child_window() {
+    let (mut app, valid) = sizing_fixture();
+    let (tx, _rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    for change in 0..6 {
+        let mut state = valid.clone();
+        let row = &mut state.models[0];
+        let local = row.local.as_mut().unwrap();
+        match change {
+            0 => local.child_windows = None,
+            1 => local.child_windows.as_mut().unwrap().minimum = 0,
+            2 => local.child_windows.as_mut().unwrap().automatic = Some(16_384),
+            3 => row.context = None,
+            4 => state.context_limit = 262_144,
+            _ => row.local = None,
+        }
+        chat_model_update(&mut app, &state, None);
+        let text = panel_text(&app, 120);
+        assert!(!text.contains("Agent window"), "{change} {text}");
+        assert!(text.contains("Context"), "{change} {text}");
+    }
+}
+
 fn settings(app: &mut App) {
     app.paths =
         Some(quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());

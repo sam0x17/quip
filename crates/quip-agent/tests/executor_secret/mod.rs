@@ -478,9 +478,9 @@ async fn disabling_bash_removes_native_commands_and_rejects_invented_calls() {
 
 #[tokio::test]
 async fn secret_filter_hiding_bash_rejects_invented_native_commands() {
-    for value in ["bash", "1800"] {
-        rejects_invented_commands(Some(value)).await;
-    }
+    // The schema test covers numeric filters. Here a number could also
+    // match a generated call ID or reference and block the call early.
+    rejects_invented_commands(Some("bash")).await;
 }
 
 async fn rejects_invented_commands(hidden_by: Option<&str>) {

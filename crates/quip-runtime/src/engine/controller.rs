@@ -435,6 +435,7 @@ pub(crate) enum SwapEnd {
 /// An engine's gate that also tells the health monitor about capacity
 /// errors, with the run whose request met them.
 struct HealthGate {
+    /// The assignment uses a shared pool or an explicit window above Auto.
     shared_window: bool,
     window: u64,
     gate: Arc<dyn InferenceGate>,
@@ -1159,12 +1160,12 @@ impl EngineRoutes {
     /// The per-chat ceilings of `model`: the current generation's, or for a
     /// model only the next generation serves, the next one's.
     pub(crate) fn choices_of(&self, model: &str) -> crate::execution::ContextChoices {
-        let current = self.capacity();
+        let mut current = self.capacity();
         if (!current.serves(model) || self.removals.withdrawn(model))
             && let Some(next) = self.inventory().next.clone()
             && next.serves(model)
         {
-            return next.of(model).1.clone();
+            current = next;
         }
         let health = self.model_health(&current, model);
         current.of(model).1.with_engine_limits(
@@ -2099,7 +2100,10 @@ impl EngineRoutes {
         };
         let claim = Arc::new(claim);
         let gate = Arc::new(HealthGate {
-            shared_window: generation.inference.shared_window(model).is_some(),
+            // Recheck explicit growth even on single-request aliases.
+            // Another request can lower this model's cap while we wait.
+            shared_window: generation.inference.shared_window(model).is_some()
+                || window > choices.effective(None),
             window,
             #[cfg(test)]
             promised,
@@ -3355,6 +3359,8 @@ mod tests {
         };
 
         const MODEL_LIMIT: u64 = 1_048_576;
+        // Two copies share the 192 GiB process budget of this 256 GiB Mac.
+        const TWO_COPY_WINDOW: u64 = 872_448;
         // 2026-12-09T00:00:00Z
         const MEASURED_AT: TimestampMs = 1_796_774_400_000;
 
@@ -3677,8 +3683,8 @@ mod tests {
                 staged(&first),
                 (
                     aliases(&["local-qwen4", "local-qwen4-2"]),
-                    [fixture.fallback].into(),
-                    (fixture.fallback, output(fixture.fallback))
+                    [TWO_COPY_WINDOW].into(),
+                    (TWO_COPY_WINDOW, output(TWO_COPY_WINDOW))
                 )
             );
             assert_eq!(routes.capacity().capacity.limit, fixture.fallback);
@@ -3687,8 +3693,7 @@ mod tests {
                 aliases(&["local-qwen4", "local-qwen4-2"])
             );
 
-            // A measurement of two instances stages two aliases at its limit,
-            // each with its own slot.
+            // Both aliases still have room above the measured default.
             fixture.measure(2, 262_144);
             let ((), second) = fixture
                 .launch(async || restart(&mut controller, paths).await)
@@ -3697,8 +3702,8 @@ mod tests {
                 staged(&second),
                 (
                     aliases(&["local-qwen4", "local-qwen4-2"]),
-                    [262_144].into(),
-                    (262_144, 32_768)
+                    [TWO_COPY_WINDOW].into(),
+                    (TWO_COPY_WINDOW, 32_768)
                 )
             );
             let capacity = routes.capacity();
@@ -3707,6 +3712,7 @@ mod tests {
                 (262_144, 2)
             );
             assert_eq!(capacity.choices.effective(None), 262_144);
+            assert_eq!(capacity.choices.dispatch_limit(None), TWO_COPY_WINDOW);
             assert_eq!(capacity.display.context_tokens, 262_144);
             assert_eq!(
                 fixture.routed(&routes).await,
@@ -3722,11 +3728,14 @@ mod tests {
                 staged(&third),
                 (
                     aliases(&["local-qwen4"]),
-                    [131_072].into(),
-                    (131_072, 16_384)
+                    [MODEL_LIMIT].into(),
+                    (MODEL_LIMIT, 32_768)
                 )
             );
             assert_eq!(routes.capacity().capacity.instances, 1);
+            assert_eq!(routes.choices_of(fixture.model).effective(None), 131_072);
+            assert!(routes.serves_full_window(fixture.model));
+            assert!(!routes.offers_full_window(fixture.model));
             assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
 
             // The three previous generations stay for their logs.
@@ -3786,7 +3795,7 @@ mod tests {
                 })
                 .await;
             assert!(!status.inhibited);
-            assert_eq!(staged(&generation).1, [262_144].into());
+            assert_eq!(staged(&generation).1, [TWO_COPY_WINDOW].into());
             assert_eq!(
                 fixture.routed(&routes).await,
                 aliases(&["local-qwen4", "local-qwen4-2"])
@@ -3833,7 +3842,7 @@ mod tests {
                 })
                 .await;
             let routes = config.unwrap().engine_routes.clone().unwrap();
-            assert_eq!(staged(&first).1, [262_144].into());
+            assert_eq!(staged(&first).1, [MODEL_LIMIT].into());
             assert_eq!(routes.capacity().capacity.limit, 262_144);
 
             *wired.lock().unwrap() = 110_000;
@@ -3842,7 +3851,7 @@ mod tests {
                 .await;
             // The 256 GiB Mac's conservative fallback.
             assert_eq!(fixture.fallback, 262_144);
-            assert_eq!(staged(&second).1, [fixture.fallback].into());
+            assert_eq!(staged(&second).1, [TWO_COPY_WINDOW].into());
             let capacity = routes.capacity();
             assert_eq!(capacity.capacity.limit, fixture.fallback);
             assert!(capacity.capacity.ignored.is_some());
@@ -3852,7 +3861,7 @@ mod tests {
             let ((), third) = fixture
                 .launch(async || restart(&mut controller, paths).await)
                 .await;
-            assert_eq!(staged(&third).1, [196_608].into());
+            assert_eq!(staged(&third).1, [MODEL_LIMIT].into());
             assert_eq!(routes.capacity().capacity.limit, 196_608);
             controller
                 .command(paths, EngineCommand::Stop { force: false })
@@ -4288,8 +4297,8 @@ mod tests {
                 staged(&first),
                 (
                     aliases(&["local-qwen4", "local-qwen4-2"]),
-                    [fixture.fallback].into(),
-                    (fixture.fallback, output(fixture.fallback))
+                    [TWO_COPY_WINDOW].into(),
+                    (TWO_COPY_WINDOW, output(TWO_COPY_WINDOW))
                 )
             );
             assert!(config.capacity.ignored.is_some());
@@ -4303,7 +4312,7 @@ mod tests {
             let ((), second) = fixture
                 .launch(async || restart(&mut controller, paths).await)
                 .await;
-            assert_eq!(staged(&second).1, [262_144].into());
+            assert_eq!(staged(&second).1, [TWO_COPY_WINDOW].into());
             assert_eq!(routes.capacity().capacity.instances, 2);
             controller
                 .command(paths, EngineCommand::Stop { force: false })

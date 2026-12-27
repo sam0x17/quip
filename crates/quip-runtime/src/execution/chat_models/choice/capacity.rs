@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{engine::omlx::ChildLoad, execution::ContextChoices};
 use quip_store::{AgentPolicy, ContextGrantTable};
-use quip_types::AdditionalAgents;
+use quip_types::{AdditionalAgents, ChildWindows};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -188,6 +188,26 @@ impl ChatInference {
         match &self.managed {
             Some(routes) => Grants::Managed(routes.child_windows(self.child_context())),
             None => Grants::Endpoint(self.child_context().endpoint_grants()),
+        }
+    }
+
+    /// Only the picker needs child sizes on its rows. Recompute them from
+    /// the same saved prompt and ordinary grants as the agent model list.
+    pub(in crate::execution::chat_models) fn set_child_windows(&self, models: &mut [ChatModel]) {
+        let grants = self.managed.as_ref().map(|_| self.grants());
+        for row in models {
+            let Some(mut local) = row.local else {
+                continue;
+            };
+            local.child_windows = grants.as_ref().and_then(|grants| {
+                let windows = grants.windows(row);
+                Some(ChildWindows {
+                    minimum: windows.minimum_window_tokens?,
+                    automatic: windows.default_window_tokens,
+                    maximum: windows.full_window_tokens?,
+                })
+            });
+            row.local = Some(local);
         }
     }
 

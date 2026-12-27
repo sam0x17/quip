@@ -45,6 +45,8 @@ use tokio::{
 
 /// The automatic ceiling an unmeasured 256 GiB Mac launches with.
 const FALLBACK: u64 = 262_144;
+// Two aliases fit this much each on the 256 GiB fixture. One fits 1M.
+const TWO_COPY_WINDOW: u64 = 872_448;
 // 2026-12-09T00:00:00Z
 const MEASURED_AT: TimestampMs = 1_796_774_400_000;
 
@@ -434,7 +436,7 @@ async fn finished(client: &mut Client) -> CapacityRun {
     run_until(client, |run| run.phase.is_finished()).await
 }
 
-async fn chat_limit(client: &mut Client, session: &Session) -> u64 {
+async fn chat_window(client: &mut Client, session: &Session) -> u64 {
     let Ok(ServerResult::ChatModels(state)) = ask(
         client,
         ClientAction::GetChatModels {
@@ -445,7 +447,8 @@ async fn chat_limit(client: &mut Client, session: &Session) -> u64 {
     else {
         panic!("expected chat models");
     };
-    state.context_limit
+    assert_eq!(state.context_choices.last(), Some(&state.context_limit));
+    state.display.context_tokens
 }
 
 fn alive(pid: u32) -> bool {
@@ -625,9 +628,12 @@ async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
     harness.script.release();
     let mut client = harness.start().await;
     let session = harness.session(&mut client).await;
-    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
     let first = harness.newest_generation();
-    assert_eq!(staged(&first).1, [FALLBACK].into());
+    assert_eq!(staged(&first).1, [TWO_COPY_WINDOW].into());
+    let row = &chat_model_catalog(&mut client).await.models[0];
+    assert_eq!(row.context.as_ref().unwrap().default, FALLBACK);
+    assert_eq!(row.context_tokens, TWO_COPY_WINDOW);
 
     let started = capacity(&mut client, start(CapacityStart::Idle)).await;
     assert_eq!(started.current.as_ref().unwrap().context_tokens, FALLBACK);
@@ -644,12 +650,19 @@ async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
     assert_ne!(generation, first);
     assert_eq!(
         staged(&generation),
-        (1, [524_288].into(), (524_288, 32_768))
+        (
+            1,
+            [FULL_CONTEXT_TOKENS].into(),
+            (FULL_CONTEXT_TOKENS, 32_768)
+        )
     );
     let applied = read_applied(&harness.paths.state).unwrap().unwrap();
     assert_eq!(applied.receipt_digest, Some(receipt.digest()));
     assert_eq!((applied.context_tokens, applied.instances), (524_288, 1));
-    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert_eq!(chat_window(&mut client, &session).await, 524_288);
+    let row = &chat_model_catalog(&mut client).await.models[0];
+    assert_eq!(row.context.as_ref().unwrap().default, 524_288);
+    assert_eq!(row.context_tokens, FULL_CONTEXT_TOKENS);
     let status = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(status.current.unwrap().context_tokens, 524_288);
     assert!(
@@ -699,7 +712,7 @@ async fn a_dry_run_candidate_applies_later_without_measuring() {
     let dry = finished(&mut client).await;
     assert_eq!(dry.phase, CapacityPhase::Proposed, "{dry:?}");
     assert!(harness.receipt().is_none());
-    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
 
     let apply = |run_id: &str| {
         ClientAction::Capacity(Box::new(CapacityCommand::Apply(CapacityApplyRequest {
@@ -727,8 +740,8 @@ async fn a_dry_run_candidate_applies_later_without_measuring() {
     assert_eq!(harness.receipt().unwrap().context_tokens, 524_288);
     let generation = harness.newest_generation();
     assert_ne!(generation, first);
-    assert_eq!(staged(&generation).1, [524_288].into());
-    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert_eq!(staged(&generation).1, [FULL_CONTEXT_TOKENS].into());
+    assert_eq!(chat_window(&mut client, &session).await, 524_288);
     let applied = read_applied(&harness.paths.state).unwrap().unwrap();
     assert_eq!(applied.context_tokens, 524_288);
     let history = read_capacity_history(&harness.paths.state)
@@ -787,7 +800,7 @@ async fn a_measured_offload_alternative_applies_after_the_memory_mode_switch() {
         status.current.unwrap().memory_mode(),
         Some(MemoryMode::SsdPle)
     );
-    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
     let first = harness.newest_generation();
     let Ok(ServerResult::Capacity(_)) = ask(&mut client, apply).await else {
         panic!("expected the offload candidate to apply");
@@ -799,7 +812,7 @@ async fn a_measured_offload_alternative_applies_after_the_memory_mode_switch() {
     assert_eq!(after.memory, [MemoryMode::SsdPle]);
     assert_ne!(harness.newest_generation(), first);
     // The same connection answers: the daemon did not restart.
-    assert_eq!(chat_limit(&mut client, &session).await, 917_504);
+    assert_eq!(chat_window(&mut client, &session).await, 917_504);
     assert_eq!(
         crate::capacity::current_receipt(&harness.paths.state, &offloaded)
             .unwrap()
@@ -853,7 +866,7 @@ async fn a_probe_written_offload_candidate_applies_after_each_memory_mode_switch
         let mut client = harness.start().await;
         let session = harness.session(&mut client).await;
         // The receipt is the other mode's, so this one runs at the fallback.
-        assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+        assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
         let refused = ask(&mut client, apply(!offload)).await.unwrap_err();
         assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
         let Ok(ServerResult::Capacity(_)) = ask(&mut client, apply(offload)).await else {
@@ -866,7 +879,7 @@ async fn a_probe_written_offload_candidate_applies_after_each_memory_mode_switch
             (after.context_tokens, &after.memory[..]),
             (tokens, &[mode][..])
         );
-        assert_eq!(chat_limit(&mut client, &session).await, tokens);
+        assert_eq!(chat_window(&mut client, &session).await, tokens);
         harness.stop().await;
     }
 }
@@ -1061,9 +1074,11 @@ async fn a_turn_boundary_probe_holds_goal_continuations_without_charging_them() 
 /// result. A turn cancelled while it waits pauses.
 #[tokio::test]
 async fn a_request_boundary_probe_holds_the_next_request_until_production_is_back() {
+    // Three copies leave less than the old Auto size for each alias.
+    // A smaller recommendation alone would still allow the current chat.
     let mut harness = Harness::new(Some(ScriptedResult {
         context_tokens: 131_072,
-        instances: 1,
+        instances: 3,
     }));
     let upstream = Upstream::start(&harness).await;
     let mut client = harness.start().await;
@@ -1158,7 +1173,7 @@ async fn a_request_boundary_probe_holds_the_next_request_until_production_is_bac
     sse(&mut stream, &answer("Done.")).await;
     let run = settled(&mut client, running.id).await;
     assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
-    assert_eq!(chat_limit(&mut client, &session).await, 131_072);
+    assert_eq!(chat_window(&mut client, &session).await, 131_072);
     harness.stop().await;
 }
 
@@ -1329,7 +1344,7 @@ async fn a_saved_plan_cannot_change_while_waiting_or_measuring() {
     );
     assert_eq!(harness.receipt(), Some(previous));
     assert!(!alive(pid));
-    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert_eq!(chat_window(&mut client, &session).await, 524_288);
     harness.stop().await;
 }
 
@@ -1374,7 +1389,10 @@ async fn a_new_fixed_plan_during_automatic_relaunch_rolls_back_the_measurement()
             .contains("previous limits are restored")
     );
     assert_eq!(harness.receipt(), Some(previous));
-    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    assert_eq!(
+        staged(&harness.newest_generation()).1,
+        [FULL_CONTEXT_TOKENS].into()
+    );
     let error = ask(&mut client, ClientAction::Capacity(Box::new(command)))
         .await
         .unwrap_err();
@@ -1628,8 +1646,11 @@ async fn an_ended_probe_restores_the_old_receipt_and_production() {
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Failed);
 
     assert_eq!(harness.receipt(), Some(previous));
-    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
-    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert_eq!(
+        staged(&harness.newest_generation()).1,
+        [FULL_CONTEXT_TOKENS].into()
+    );
+    assert_eq!(chat_window(&mut client, &session).await, 524_288);
     assert!(
         engine(&mut client, EngineCommand::Status)
             .await
@@ -1676,7 +1697,7 @@ async fn a_daemon_without_the_historical_instances_pin_keeps_the_measured_count_
     assert_eq!((unpinned.context_tokens, unpinned.instances), (573_440, 1));
     assert!(unpinned.automatic);
     let (aliases, windows, _) = staged(&harness.newest_generation());
-    assert_eq!((aliases, windows), (1, [573_440].into()));
+    assert_eq!((aliases, windows), (1, [FULL_CONTEXT_TOKENS].into()));
 
     capacity(&mut client, start(CapacityStart::Idle)).await;
     let run = finished(&mut client).await;
@@ -1684,7 +1705,7 @@ async fn a_daemon_without_the_historical_instances_pin_keeps_the_measured_count_
     let after = run.after.unwrap();
     assert_eq!((after.context_tokens, after.instances), (557_056, 2));
     let (aliases, windows, _) = staged(&harness.newest_generation());
-    assert_eq!((aliases, windows), (2, [557_056].into()));
+    assert_eq!((aliases, windows), (2, [TWO_COPY_WINDOW].into()));
     harness.stop().await;
 }
 
@@ -1703,7 +1724,11 @@ async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     harness.measure(1, 262_144);
     let one = harness.receipt().unwrap();
     let mut client = harness.start().await;
-    let staged_one = (1, [262_144].into(), (262_144, 32_768));
+    let staged_one = (
+        1,
+        [FULL_CONTEXT_TOKENS].into(),
+        (FULL_CONTEXT_TOKENS, 32_768),
+    );
     assert_eq!(staged(&harness.newest_generation()), staged_one);
 
     // The launch with two instances fails once.
@@ -1736,7 +1761,7 @@ async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     assert_eq!(run.after.unwrap().instances, 2);
     assert_eq!(
         staged(&harness.newest_generation()),
-        (2, [262_144].into(), (262_144, 32_768))
+        (2, [TWO_COPY_WINDOW].into(), (TWO_COPY_WINDOW, 32_768))
     );
     let applied = read_applied(&harness.paths.state).unwrap().unwrap();
     assert_eq!(applied.instances, 2);
@@ -1761,7 +1786,7 @@ async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     assert_eq!(harness.receipt(), Some(two));
     assert_eq!(
         staged(&harness.newest_generation()),
-        (2, [262_144].into(), (262_144, 32_768))
+        (2, [TWO_COPY_WINDOW].into(), (TWO_COPY_WINDOW, 32_768))
     );
     assert!(
         engine(&mut client, EngineCommand::Status)
@@ -2066,7 +2091,10 @@ async fn a_daemon_that_died_during_a_probe_recovers_at_its_next_start() {
             .process_id
             .is_some()
     );
-    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    assert_eq!(
+        staged(&harness.newest_generation()).1,
+        [FULL_CONTEXT_TOKENS].into()
+    );
 
     // Applying, before production launched with the new receipt.
     harness.script.release();
@@ -2088,7 +2116,10 @@ async fn a_daemon_that_died_during_a_probe_recovers_at_its_next_start() {
         .run
         .unwrap();
     assert_eq!(run.phase, CapacityPhase::Interrupted);
-    assert_eq!(staged(&harness.newest_generation()).1, [524_288].into());
+    assert_eq!(
+        staged(&harness.newest_generation()).1,
+        [FULL_CONTEXT_TOKENS].into()
+    );
     assert!(harness.probe_directories().is_empty());
     harness.stop().await;
 }
@@ -2183,7 +2214,10 @@ async fn an_inhibited_engine_measures_and_applies_at_the_next_engine_start() {
     );
 
     engine(&mut client, EngineCommand::Start).await.unwrap();
-    assert_eq!(staged(&harness.newest_generation()).1, [262_144].into());
+    assert_eq!(
+        staged(&harness.newest_generation()).1,
+        [FULL_CONTEXT_TOKENS].into()
+    );
     let applied = read_applied(&harness.paths.state).unwrap().unwrap();
     assert_eq!(
         applied.receipt_digest,
@@ -2538,12 +2572,12 @@ async fn a_changed_host_count_or_backend_falls_back_until_an_idle_daemon_measure
     let session = harness.session(&mut client).await;
     capacity(&mut client, start(CapacityStart::Idle)).await;
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
-    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    assert_eq!(chat_window(&mut client, &session).await, 524_288);
     harness.stop().await;
 
     let falls_back = async |harness: &mut Harness| {
         let mut client = harness.start().await;
-        assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+        assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
         let current = capacity(&mut client, CapacityCommand::Status)
             .await
             .current
@@ -2602,10 +2636,10 @@ async fn a_changed_host_count_or_backend_falls_back_until_an_idle_daemon_measure
         instances: 1,
     }));
     let mut client = harness.start().await;
-    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    assert_eq!(chat_window(&mut client, &session).await, FALLBACK);
     let run = run_until(&mut client, |run| run.automatic && run.phase.is_finished()).await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
-    assert_eq!(chat_limit(&mut client, &session).await, 458_752);
+    assert_eq!(chat_window(&mut client, &session).await, 458_752);
     assert_eq!(harness.receipt().unwrap().context_tokens, 458_752);
     harness.stop().await;
 }
@@ -2950,11 +2984,13 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     else {
         panic!("expected the display profile");
     };
+    let automatic = row.context.as_ref().unwrap().default;
     assert_eq!(
         (profile.model.as_str(), profile.context_tokens),
-        ("qwen4-standard", row.context_tokens)
+        ("qwen4-standard", automatic)
     );
-    assert!(row.context_tokens > 131_072);
+    assert!(automatic > 131_072);
+    assert_eq!(row.context_tokens, FULL_CONTEXT_TOKENS);
     let policy = profile.context_policy.unwrap();
     assert!(policy.trigger_tokens > 131_072, "{policy:?}");
     // The daemon applied the change without a restart.
@@ -2984,7 +3020,7 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     );
     let now = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(now.probe_model.as_deref(), Some("qwen4-standard"));
-    assert_eq!(now.current.unwrap().context_tokens, row.context_tokens);
+    assert_eq!(now.current.unwrap().context_tokens, automatic);
     let started = capacity(
         &mut client,
         CapacityCommand::ProbeModel {
@@ -2994,7 +3030,7 @@ async fn a_saved_default_installed_while_the_engine_runs_joins_it_without_a_rest
     )
     .await;
     let running = started.run.unwrap();
-    assert_eq!(running.before.unwrap().context_tokens, row.context_tokens);
+    assert_eq!(running.before.unwrap().context_tokens, automatic);
     capacity(
         &mut client,
         CapacityCommand::CancelRun {

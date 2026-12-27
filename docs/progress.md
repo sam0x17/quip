@@ -4,6 +4,29 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The local Mac settings panel can show and switch measured plans. It
+rechecks settings and measurements before submitting a single change.
+Only the acknowledged operation can be cancelled from that panel.
+
+The Context picker separates Auto from ordinary manual choices that fit
+the managed Mac engine or a shared Linux cache. Matching measurements
+can raise the limit. Explicit Mac sizing retries a memory miss using
+the measured footprint, then tests intermediate sizes while time
+remains. Partial results identify the unchecked range. Retrying tests
+the lower bound again before adopting it. A slow resumed search can
+use up to 45 minutes to get past that first check.
+
+The client selects solid logo frames and a continuous context meter
+for Apple Terminal and iTerm2. Ghostty keeps its existing rendering.
+
+On reconnect the footer uses recent timings once the chat’s current
+model, effort and window are known. The compact model name leaves
+room for generation speed before optional details.
+
+Linux tests exercise worker startup, cancellation, memory margins and
+shutdown for an isolated overlap check. They use simulated workers
+and leave the live GPU layout unchanged.
+
 For one resident Mac model, the daemon can switch between automatic
 sizing and a measured concurrency plan. It uses the probe queue to
 drain work. The new selection stays in memory until the daemon checks

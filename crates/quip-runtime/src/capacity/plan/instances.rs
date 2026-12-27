@@ -6,8 +6,15 @@ use super::{
 };
 use crate::{
     capacity::{
-        CapacityProbeReport, CapacityTarget, InstancePolicy, ProbeAlternative, grouped,
-        probe::search::PROBE_VERSION,
+        CalibrationPoint, CapacityProbeReport, CapacityTarget, InstancePolicy, ProbeAlternative,
+        ProbeStepKind, ProbeStepOutcome, grouped,
+        probe::{
+            SIZING_WINDOW_TOKENS,
+            search::{
+                MAC_CALIBRATION_TOKENS, MAC_EXTRA_CALIBRATION_TOKENS, PROBE_VERSION,
+                plausible_bytes_per_token,
+            },
+        },
     },
     engine::omlx::maximum_instances_for_reserve,
     settings::ManagedOmlxSettings,
@@ -52,6 +59,37 @@ impl InstanceCost {
         } else {
             QWEN4_MAC_INSTANCE_ESTIMATE
         }
+    }
+
+    /// Replay the fit from the initial calibrations. A report with reused or
+    /// truncated steps can still guide planning, but cannot prove the slope.
+    fn mac_slope(report: &CapacityProbeReport) -> Option<u64> {
+        let mut sizes = MAC_CALIBRATION_TOKENS
+            .into_iter()
+            .chain([MAC_EXTRA_CALIBRATION_TOKENS]);
+        let mut points = Vec::new();
+        for step in report
+            .steps
+            .iter()
+            .take_while(|step| step.kind != ProbeStepKind::Validate)
+            .filter(|step| {
+                step.kind == ProbeStepKind::Calibrate && step.outcome == ProbeStepOutcome::Passed
+            })
+        {
+            // The fit uses the requested size. Steps store the backend count,
+            // which can be slightly smaller.
+            let prompt_tokens = sizes.next()?;
+            let range = prompt_tokens.saturating_sub(SIZING_WINDOW_TOKENS)..=prompt_tokens;
+            if !range.contains(&step.prompt_tokens?) {
+                return None;
+            }
+            points.push(CalibrationPoint {
+                prompt_tokens,
+                peak_bytes: step.peak_bytes?,
+            });
+        }
+        let estimate = Self::mac_estimate(&report.profile.model);
+        plausible_bytes_per_token(&points, estimate.bytes_per_token)
     }
 
     /// The plan and the daemon start from the same compatible per-instance
@@ -103,11 +141,16 @@ impl InstanceCost {
         Self {
             resident_bytes: cost.resident_bytes,
             bytes_per_token: cost.bytes_per_token,
-            // A report can also contain the estimate used after a bad fit.
-            // Only the ordinary count row records whether the slope was fitted.
-            measured: report.alternatives.iter().any(|row| {
-                row.instances == Some(count) && row.ple_ssd_offload.is_none() && row.measured
-            }),
+            // A validated window can come from a fallback cost. Require a
+            // matching fit as well as the verified window, since old reports
+            // could mark an untested prediction as measured.
+            measured: Self::mac_slope(report) == Some(cost.bytes_per_token)
+                && report.alternatives.iter().any(|row| {
+                    row.instances == Some(count)
+                        && row.ple_ssd_offload.is_none()
+                        && row.is_validated()
+                        && row.context_tokens == Some(decision.context_tokens)
+                }),
         }
     }
 }
@@ -227,7 +270,10 @@ pub(crate) fn plan_mac_with_reserve(
                 ple_ssd_offload: None,
                 quantization: None,
                 available: k <= maximum && tokens.is_some(),
-                measured: inputs.cost.measured,
+                // The slope can be measured while every context in
+                // this plan is still a forecast. A probe records the
+                // depth that passed once the actual run finishes.
+                measured: false,
                 context_tokens: tokens.filter(|_| k <= maximum),
                 reason,
                 resident_bytes: None,

@@ -29,6 +29,9 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 const MIB: u64 = 1 << 20;
 const MEMORY: u64 = 128 * GIB;
+/// Exceed this host's usable budget while keeping the reading physically
+/// possible. A peak many times larger than RAM predicts no retry at all.
+const OVERRUN: u64 = 96 * GIB;
 const UNLOADED: u64 = 256 * MIB;
 /// The engine's real cost per prompt token, which the calibrations
 /// measure.
@@ -143,7 +146,7 @@ impl Sampler for Footprints {
         let peak = admitted
             .iter()
             .map(|prompt| match self.runaway_above {
-                Some(above) if *prompt > above => 400 * GIB,
+                Some(above) if *prompt > above => OVERRUN,
                 _ if *prompt > 131_072 => resident + self.per_token_above_calibration * prompt,
                 _ => resident + BYTES_PER_TOKEN * prompt,
             })
@@ -229,6 +232,11 @@ struct Probed {
     validations: Vec<(Option<u64>, ProbeStepOutcome)>,
 }
 
+enum Check {
+    Sizing(ProbeTrigger),
+    Rows((u8, u64), Option<RowCase>),
+}
+
 /// Probe the fake server with 58 GiB resident and the guard's `limit`.
 async fn probe(
     state: &Path,
@@ -236,28 +244,12 @@ async fn probe(
     ceiling_bytes: u64,
     runaway_above: Option<u64>,
     per_token_above_calibration: u64,
+    check: Check,
 ) -> Probed {
-    probe_with_rows(
-        state,
-        guard_bytes_per_token,
-        ceiling_bytes,
-        runaway_above,
-        per_token_above_calibration,
-        None,
-        None,
-    )
-    .await
-}
-
-async fn probe_with_rows(
-    state: &Path,
-    guard_bytes_per_token: u64,
-    ceiling_bytes: u64,
-    runaway_above: Option<u64>,
-    per_token_above_calibration: u64,
-    rows: Option<(u8, u64)>,
-    row_case: Option<RowCase>,
-) -> Probed {
+    let (trigger, rows, row_case) = match check {
+        Check::Sizing(trigger) => (trigger, None, None),
+        Check::Rows(rows, case) => (ProbeTrigger::Explicit, Some(rows), case),
+    };
     let server = FakeOmlx::start(Script {
         resident_bytes: 58 * GIB,
         guard_bytes_per_token,
@@ -297,7 +289,7 @@ async fn probe_with_rows(
         .run(
             ProbeRequest {
                 run_id: quip_types::RunId::new().to_string(),
-                trigger: ProbeTrigger::Explicit,
+                trigger,
                 mode: ProbeMode::Apply,
                 wait: Duration::from_secs(5),
                 target: target(),
@@ -382,7 +374,15 @@ fn validated(admitted: &[u64]) -> Vec<u64> {
 async fn a_guard_refusal_moves_the_validation_to_the_guards_own_ceiling() {
     let (_root, state) = state();
     // The guard estimates 80 KiB per token below a 96 GiB limit.
-    let probed = probe(&state, 80 * 1024, 99 * GIB, None, BYTES_PER_TOKEN).await;
+    let probed = probe(
+        &state,
+        80 * 1024,
+        99 * GIB,
+        None,
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Automatic),
+    )
+    .await;
     assert_eq!(
         probed.outcome.phase,
         ProbePhase::Applied,
@@ -416,14 +416,25 @@ async fn a_contract_abort_steps_down_and_three_failures_keep_the_calibration() {
     let (_root, state) = state();
     // A guard that admits everything and a validation that runs away past
     // 550,000 tokens.
-    let probed = probe(&state, 1, 1_000 * GIB, Some(550_000), BYTES_PER_TOKEN).await;
+    let probed = probe(
+        &state,
+        1,
+        1_000 * GIB,
+        Some(550_000),
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Automatic),
+    )
+    .await;
     assert_eq!(
         probed.outcome.phase,
         ProbePhase::Applied,
         "{:?}",
         probed.outcome
     );
-    let lower = step_down(predicted());
+    let budget = mac_probe_budget(MEMORY, 85, UNLOADED).bytes;
+    let prompt = predicted() - quip_runtime::capacity::probe::search::VALIDATION_MARGIN_TOKENS;
+    let lower = step_down(prompt * (budget - 58 * GIB) / (OVERRUN - 58 * GIB));
+    assert!(lower < step_down(predicted()));
     assert_eq!(
         probed.validations,
         [
@@ -436,7 +447,15 @@ async fn a_contract_abort_steps_down_and_three_failures_keep_the_calibration() {
     // Everything above the calibrations runs away: three validations fail
     // and the 131,072-token calibration stands.
     let (_root, state) = self::state();
-    let probed = probe(&state, 1, 1_000 * GIB, Some(131_072), BYTES_PER_TOKEN).await;
+    let probed = probe(
+        &state,
+        1,
+        1_000 * GIB,
+        Some(131_072),
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Automatic),
+    )
+    .await;
     assert_eq!(
         probed.outcome.phase,
         ProbePhase::Applied,
@@ -454,10 +473,94 @@ async fn a_contract_abort_steps_down_and_three_failures_keep_the_calibration() {
 }
 
 #[tokio::test]
+async fn explicit_sizing_closes_the_guard_gap_without_admitting_refused_prompts() {
+    use ProbeStepOutcome::{GuardRejected, Passed};
+    let (_root, state) = state();
+    let probed = probe(
+        &state,
+        80 * 1024,
+        99 * GIB,
+        None,
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Explicit),
+    )
+    .await;
+    assert_eq!(probed.outcome.phase, ProbePhase::Applied);
+    // 38 GiB available at 80 KiB per token. The conservative retry
+    // fits, but the guard allows four more 4,096-token increments.
+    assert_eq!(
+        probed.validations,
+        [
+            (Some(predicted()), GuardRejected),
+            (Some(479_232), Passed),
+            (Some(528_384), GuardRejected),
+            (Some(503_808), GuardRejected),
+            (Some(491_520), Passed),
+            (Some(495_616), Passed),
+            (Some(499_712), GuardRejected),
+        ]
+    );
+    assert_eq!(validated(&probed.admitted), [479_232, 491_520, 495_616]);
+    assert_eq!(probed.receipt.unwrap().context_tokens, 495_616);
+}
+
+#[tokio::test]
+async fn explicit_sizing_keeps_the_largest_pass_below_a_real_reserve_miss() {
+    use ProbeStepOutcome::{Passed, ReserveShort};
+    let (_root, state) = state();
+    let probed = probe(
+        &state,
+        1,
+        1_000 * GIB,
+        Some(550_000),
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Explicit),
+    )
+    .await;
+    assert_eq!(probed.outcome.phase, ProbePhase::Applied);
+    assert_eq!(
+        probed.validations.first(),
+        Some(&(Some(predicted()), ReserveShort))
+    );
+    assert!(probed.validations.contains(&(Some(552_960), ReserveShort)));
+    assert!(probed.validations.contains(&(Some(548_864), Passed)));
+    assert_eq!(probed.receipt.unwrap().context_tokens, 548_864);
+
+    // If every real validation fails, the calibration is the only pass.
+    let (_root, state) = self::state();
+    let probed = probe(
+        &state,
+        1,
+        1_000 * GIB,
+        Some(131_072),
+        BYTES_PER_TOKEN,
+        Check::Sizing(ProbeTrigger::Explicit),
+    )
+    .await;
+    assert_eq!(probed.outcome.phase, ProbePhase::Applied);
+    assert!((4..=12).contains(&probed.validations.len()));
+    assert!(
+        probed
+            .validations
+            .iter()
+            .all(|(_, outcome)| *outcome == ReserveShort)
+    );
+    assert_eq!(probed.receipt.unwrap().context_tokens, 131_072);
+}
+
+#[tokio::test]
 async fn a_pass_well_inside_the_budget_steps_up_once() {
     let (_root, state) = state();
     // Deep requests cost half what the calibrations measured.
-    let probed = probe(&state, 1, 1_000 * GIB, None, BYTES_PER_TOKEN / 2).await;
+    let probed = probe(
+        &state,
+        1,
+        1_000 * GIB,
+        None,
+        BYTES_PER_TOKEN / 2,
+        Check::Sizing(ProbeTrigger::Explicit),
+    )
+    .await;
     assert_eq!(
         probed.outcome.phase,
         ProbePhase::Applied,
@@ -482,14 +585,13 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
         ExecutionSettings, ManagedOmlxSettings, Settings, capacity::elastic::CapacityPlanSettings,
     };
     let (_root, state) = state();
-    let probed = probe_with_rows(
+    let probed = probe(
         &state,
         1,
         1_000 * GIB,
         None,
         BYTES_PER_TOKEN,
-        Some((2, 32_768)),
-        None,
+        Check::Rows((2, 32_768), None),
     )
     .await;
     assert_eq!(
@@ -585,14 +687,13 @@ fn saved_rows(state: &Path) -> Vec<u8> {
 async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
     let (_root, state) = state();
     let probe = |case| {
-        probe_with_rows(
+        probe(
             &state,
             1,
             1_000 * GIB,
             None,
             BYTES_PER_TOKEN,
-            Some((2, 32_768)),
-            case,
+            Check::Rows((2, 32_768), case),
         )
     };
     let good = probe(None).await;
@@ -644,14 +745,13 @@ async fn rows_guard_follows_both_health_samples_through_the_last_inventory() {
     use GuardPoint::{LastInventory, Load, Reply};
     let (_root, state) = state();
     let probe = |point, nth, limit| {
-        probe_with_rows(
+        probe(
             &state,
             1,
             1_000 * GIB,
             None,
             BYTES_PER_TOKEN,
-            Some((2, 32_768)),
-            Some(RowCase::GuardOnce(point, nth, limit)),
+            Check::Rows((2, 32_768), Some(RowCase::GuardOnce(point, nth, limit))),
         )
     };
 
@@ -732,14 +832,13 @@ async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
     const SHORT: u64 = 65_536;
     let (_root, state) = state();
     let probe = |reply| {
-        probe_with_rows(
+        probe(
             &state,
             1,
             1_000 * GIB,
             None,
             BYTES_PER_TOKEN,
-            Some((3, LONG)),
-            reply,
+            Check::Rows((3, LONG), reply),
         )
     };
     let mut settings = Settings {
@@ -883,14 +982,13 @@ async fn one_combined_delta_cannot_prove_row_overlap() {
         (TextDeltas::One, ProbePhase::Failed),
     ] {
         let (_root, state) = state();
-        let probed = probe_with_rows(
+        let probed = probe(
             &state,
             1,
             1_000 * GIB,
             None,
             BYTES_PER_TOKEN,
-            Some((2, WINDOW)),
-            Some(RowCase::Reply(WINDOW, shape)),
+            Check::Rows((2, WINDOW), Some(RowCase::Reply(WINDOW, shape))),
         )
         .await;
         assert_eq!(

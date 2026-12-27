@@ -326,6 +326,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn unloading_after_the_listener_has_closed_reports_freed() {
+        // A closed Unix listener leaves its address in our private
+        // directory. No competing process can take an ephemeral port,
+        // and the outcome does not depend on TCP reset rate limits.
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("stopped.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let control = Control {
+            client: Client::builder()
+                .no_proxy()
+                .unix_socket(socket)
+                .build()
+                .unwrap(),
+            address: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            authorization: None,
+        };
+        assert_eq!(
+            control
+                .unload("qwen4-abliterated-instance-1")
+                .await
+                .unwrap(),
+            UnloadAnswer::Freed
+        );
+    }
+
     /// `/health` stays readable whatever shape `engine_pool` takes, and only
     /// a number of bytes is a guard ceiling.
     #[test]
