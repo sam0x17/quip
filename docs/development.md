@@ -1467,11 +1467,28 @@ run until it ends and prints the context and instances before and after:
   finishes the cancel. A run in a phase this quip does not know, from a
   newer daemon, may have ended, so it is not followed: the command says so
   and exits 1.
-- Exit status: 0 for an applied run, a dry run or a proposal left alone, 3
+- Exit status: 0 for an applied run, a dry run, a completed overlap
+  diagnostic or a proposal left alone, 3
   for a deferred run (busy, GPU busy, memory pressure) or a request another
   client's running probe would not honor, 4 for a cancelled run, 130 when a
   second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
   unknown phase, a missing daemon or a refused request.
+- `quip probe --overlap` checks simultaneous text recall on Linux x86-64
+  with managed Qwen4 Q3_K_M and two qualified RTX 4090s. Both GPUs must
+  support full offload with the saved memory limits. The diagnostic checks
+  the model, driver, GPU selection and allocation before stopping production.
+  Like an ordinary probe, it waits for running turns by default. Use
+  `--when-idle` to defer when busy. Cancel with Ctrl-C or `quip probe --cancel`.
+  The private worker uses two fixed 32,768-token slots with an F16 cache.
+  Both rounds must recall the markers correctly and show at least 256
+  tokens of simultaneous decoding per slot. Rates estimate combined
+  throughput during the shared decode interval. The result appears in the
+  run detail and in `quip probe --status` until the next probe. No report,
+  capacity receipt or candidate for `--apply` comes from this check. A
+  normal probe still uses a single slot. If you enable automatic idle
+  probes, a deferred diagnostic shares their 24-hour backoff until another
+  probe replaces its status. If shutdown cannot be confirmed,
+  check the GPU driver and retry `quip engine stop` before restarting.
 - `quip probe --full-context` checks one 1,048,576-token window without
   repeating the ordinary search. It uses one SSD-backed oMLX instance on
   the Mac and allows llama.cpp to place part of the model on the CPU on

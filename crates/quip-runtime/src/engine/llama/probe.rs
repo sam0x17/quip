@@ -103,6 +103,9 @@ pub struct ProbePreset {
     pub(super) claim: ProbeEngineClaim,
     /// The active probe can run independently of the production GPU watch.
     pub(in crate::engine) gpu_choice: Option<ChoiceCheck>,
+    /// Ordinary capacity probes always leave this unset.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) diagnostic: Option<super::DiagnosticPreset>,
 }
 
 impl ProbePreset {
@@ -120,11 +123,28 @@ impl ProbePreset {
             .to_owned();
         Ok(Self {
             gpu_choice: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            diagnostic: None,
             lease: probe.lease()?,
             directory,
             lease_directory,
             claim,
         })
+    }
+
+    pub(super) fn worker(&self) -> Result<super::LinuxLayout, LlamaError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(target) = &self.diagnostic {
+            let worker = target.worker;
+            if worker.sequences() != 2 || worker.kv_cache != super::KvCache::F16 {
+                return Err(LlamaError::Invalid("unsupported diagnostic worker"));
+            }
+            if self.gpu_choice.is_none() {
+                return Err(LlamaError::Invalid("missing diagnostic GPU choice check"));
+            }
+            return Ok(worker);
+        }
+        Ok(super::LinuxLayout::default())
     }
 }
 
@@ -200,16 +220,19 @@ impl ProbeRouter {
         Self::spawn_on(config, preset, Some(device)).await
     }
 
-    async fn spawn_on(
-        config: LlamaConfig,
+    async fn prepare_on(
+        config: &LlamaConfig,
         preset: ProbePreset,
-        device: Option<GpuSet>,
-    ) -> Result<Self, LlamaError> {
-        if let Some(device) = &device {
+        device: Option<&GpuSet>,
+    ) -> Result<(Prepared, Option<(GpuRead, ProbeNeed)>), LlamaError> {
+        if let Some(device) = device {
             check_listed(device).await?;
         }
-        let gpu = match &device {
-            Some(device) => {
+        let worker = preset.worker()?;
+        // A unified pool can move blocks between cards. Only ordinary
+        // searches use the one-slot split and forecast for admission.
+        let mut gpu = match device {
+            Some(device) if worker == super::LinuxLayout::default() => {
                 let split = config
                     .layout(Some(device))?
                     .split_load(config.compute(true), config.context_tokens);
@@ -218,9 +241,8 @@ impl ProbeRouter {
                     ProbeNeed::new(config.placement, split.as_ref()),
                 ))
             }
-            None => None,
+            _ => None,
         };
-        let mut gpu = gpu;
         if let Some((read, need)) = &mut gpu {
             let state = cold_state(read).await?;
             if state.limited() {
@@ -235,7 +257,7 @@ impl ProbeRouter {
                     overhead,
                 };
                 let split = config
-                    .layout(device.as_ref())?
+                    .layout(device)?
                     .split_load(config.compute(true), config.context_tokens);
                 need.gpu_mib = super::load::forecast_mib(
                     &estimate,
@@ -246,27 +268,38 @@ impl ProbeRouter {
             }
             admit(&state, need).map_err(LlamaError::GpuRefused)?;
         }
+        let mut prepared = config.prepare_models(device, Launch::Probe(preset), &[], worker)?;
+        if worker != super::LinuxLayout::default() {
+            let device = device.ok_or(LlamaError::Invalid("a probe slot pool needs a GPU"))?;
+            let pool = prepared
+                .pool
+                .take()
+                .filter(|pool| pool.worker == worker)
+                .ok_or(LlamaError::Invalid("missing diagnostic slot pool"))?;
+            let need = ProbeNeed::staged(pool);
+            let state = cold_state(&device.read).await?;
+            need.check_limits(&state).map_err(LlamaError::Admission)?;
+            admit(&state, &need).map_err(LlamaError::GpuRefused)?;
+            gpu = Some((device.read.clone(), need));
+        }
+        Ok((prepared, gpu))
+    }
+
+    async fn spawn_on(
+        config: LlamaConfig,
+        preset: ProbePreset,
+        device: Option<GpuSet>,
+    ) -> Result<Self, LlamaError> {
         let gpu_choice = preset.gpu_choice.clone();
+        let (prepared, gpu) = Self::prepare_on(&config, preset, device.as_ref()).await?;
         let Prepared {
             command,
             api_key,
             preset_digest,
             probe_claim,
             expected,
-            pool,
             ..
-        } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
-        // Ordinary probes have no pool. A staged pool must clear its
-        // own per-card and host limits before startup and again at load.
-        if let Some(pool) = pool {
-            let (read, need) = gpu
-                .as_mut()
-                .ok_or(LlamaError::Invalid("a probe slot pool needs a GPU"))?;
-            *need = ProbeNeed::staged(pool);
-            let state = cold_state(read).await?;
-            need.check_limits(&state).map_err(LlamaError::Admission)?;
-            admit(&state, need).map_err(LlamaError::GpuRefused)?;
-        }
+        } = prepared;
         if gpu_choice.as_ref().is_some_and(|current| !current()) {
             return Err(LlamaError::Admission(GPU_CHOICE_CHANGED.into()));
         }
@@ -1403,3 +1436,5 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use tests::{DedicatedFixture, PendingPair};

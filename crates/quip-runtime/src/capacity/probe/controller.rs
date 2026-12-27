@@ -101,6 +101,8 @@ pub enum ProbeMode {
     DryRun,
     /// Report only. No candidate or active receipt may be written.
     FullContext,
+    /// Explicit two-slot diagnostic. Its only output is run status.
+    Overlap,
     /// Measure nothing and apply this receipt, a dry run's candidate that
     /// still matches the profile (`quip probe --apply`), with the same
     /// drain, stop, relaunch and rollback as a measured one.
@@ -246,6 +248,8 @@ pub struct ProbeController<H> {
     state_dir: PathBuf,
     host: H,
     progress: watch::Sender<ProbeProgress>,
+    #[cfg(test)]
+    pub(super) overlap_save_failures: u8,
 }
 
 /// Writes `probe-run.json` and progress for a measurement.
@@ -359,6 +363,8 @@ impl<H: ProbeHost> ProbeController<H> {
             state_dir: state_dir.into(),
             host,
             progress: watch::channel(ProbeProgress::default()).0,
+            #[cfg(test)]
+            overlap_save_failures: 0,
         }
     }
 
@@ -475,7 +481,7 @@ impl<H: ProbeHost> ProbeController<H> {
         let profile = &request.target.profile;
         let cancel = &request.cancel;
         let mut outcome = Ended::new(&run.run_id);
-
+        let overlap = request.mode == ProbeMode::Overlap;
         // Pending: the drain barrier.
         let drained = tokio::select! {
             biased;
@@ -503,6 +509,16 @@ impl<H: ProbeHost> ProbeController<H> {
                     .await;
             }
             Some(true) => {}
+        }
+
+        if overlap && request.trigger != ProbeTrigger::Explicit {
+            return self
+                .finish(
+                    run,
+                    ProbePhase::Failed,
+                    outcome.detail("The overlap diagnostic requires an explicit request."),
+                )
+                .await;
         }
 
         if let ProbeMode::ApplyPlan(receipt) = &request.mode
@@ -601,7 +617,7 @@ impl<H: ProbeHost> ProbeController<H> {
                     crate::capacity::elastic::KvCache::F16
                 },
                 cancel: cancel.clone(),
-                reusable,
+                reusable: if overlap { None } else { reusable },
                 recorder: &mut recorder,
             };
             let measured = measurement.measure(&mut context).await;
@@ -620,7 +636,33 @@ impl<H: ProbeHost> ProbeController<H> {
         }
         run.engine = None;
         let result = match measured {
-            Measured::Result(result) => result,
+            Measured::Result(result) if !overlap => result,
+            Measured::Overlap(diagnostic) if overlap => {
+                if cancel.is_cancelled() {
+                    return self
+                        .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                        .await;
+                }
+                // Return before deciding, including writing reports, candidates
+                // and plan history. Restoration still owns the production lease.
+                outcome.overlap = true;
+                return self
+                    .finish(
+                        run,
+                        ProbePhase::Proposed,
+                        outcome.detail(diagnostic.summary()),
+                    )
+                    .await;
+            }
+            Measured::Result(_) | Measured::Overlap(_) => {
+                return self
+                    .finish(
+                        run,
+                        ProbePhase::Failed,
+                        outcome.detail("The measurement did not match the requested probe."),
+                    )
+                    .await;
+            }
             Measured::Cancelled => {
                 return self
                     .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
@@ -966,7 +1008,37 @@ impl<H: ProbeHost> ProbeController<H> {
                 }
             }
         }
+        if outcome.overlap && phase == ProbePhase::Proposed {
+            return self.record_overlap(run, outcome);
+        }
         self.record_end(run, phase, outcome)
+    }
+
+    /// The detail is the only copy of both rounds. Keep progress at
+    /// Restoring until the complete record has been saved.
+    fn record_overlap(&mut self, run: &mut ProbeRun, mut outcome: Ended) -> ProbeOutcome {
+        debug_assert_eq!(run.phase, ProbePhase::Restoring);
+        let complete = ProbeRun {
+            phase: ProbePhase::Proposed,
+            updated_at_ms: run.updated_at_ms.max(crate::now_ms()),
+            detail: outcome.text.take(),
+            ..run.clone()
+        };
+        let save = |controller: &mut Self| {
+            #[cfg(test)]
+            if controller.overlap_save_failures > 0 {
+                controller.overlap_save_failures -= 1;
+                return Err(io::Error::other("simulated result write failure"));
+            }
+            write_probe_run(&controller.state_dir, &complete)
+        };
+        if let Err(error) = save(self).or_else(|_| save(self)) {
+            let detail = format!("Could not save the overlap diagnostic result. {error}");
+            return self.record_end(run, ProbePhase::Failed, outcome.detail(detail));
+        }
+        self.progress
+            .send_modify(|progress| progress.phase = Some(complete.phase));
+        outcome.into_outcome(complete.phase, complete.detail)
     }
 
     /// Record that the run ended in `phase`. A detail the record refuses is
@@ -996,6 +1068,7 @@ impl<H: ProbeHost> ProbeController<H> {
 /// The parts of an outcome a run gathers before it ends.
 struct Ended {
     run_id: String,
+    overlap: bool,
     text: Option<String>,
     deferred: Option<DeferReason>,
     receipt: Option<CapacityReceipt>,
@@ -1008,6 +1081,7 @@ impl Ended {
     fn new(run_id: &str) -> Self {
         Self {
             run_id: run_id.into(),
+            overlap: false,
             text: None,
             deferred: None,
             receipt: None,
@@ -1022,6 +1096,7 @@ impl Ended {
     fn detail(&mut self, text: impl Into<String>) -> Self {
         Self {
             run_id: std::mem::take(&mut self.run_id),
+            overlap: self.overlap,
             text: Some(record_text(&text.into(), MAX_RUN_DETAIL_BYTES)),
             deferred: self.deferred.take(),
             receipt: self.receipt.take(),

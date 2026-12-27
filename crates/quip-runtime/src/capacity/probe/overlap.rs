@@ -62,7 +62,7 @@ impl Target<'_> {
 /// Two consecutive text recall trials on one dedicated worker. No new
 /// validation or mixed-workload memory estimate can be derived from this
 /// diagnostic. Missing measurements stay unknown.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub joint_decode_tokens: [Vec<u64>; 2],
     joint_decode_elapsed: [Option<Duration>; 2],
@@ -91,6 +91,37 @@ impl Diagnostic {
             joint_decode_elapsed: [first.joint_decode_elapsed, second.joint_decode_elapsed],
             joint_decode_tokens: [first.evidence.joint, second.evidence.joint],
         }
+    }
+
+    /// The journal and CLI receive only counters and client estimates.
+    /// An absent time interval must never look like zero throughput.
+    pub(super) fn summary(&self) -> String {
+        let burst = |index: usize| {
+            let tokens = self.joint_decode_tokens[index]
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let speed = self.joint_decode_rates(index).map_or_else(
+                || "timing unavailable".to_owned(),
+                |rates| {
+                    format!(
+                        "estimated {:.1} tok/s combined",
+                        rates.aggregate_tokens_per_second
+                    )
+                },
+            );
+            format!(
+                "round {} ({tokens} simultaneous decode tokens, {speed})",
+                index + 1
+            )
+        };
+        format!(
+            "{} · 2 × 32K · {} · {} · Capacity unchanged.",
+            quip_types::OVERLAP_DIAGNOSTIC_PREFIX,
+            burst(0),
+            burst(1)
+        )
     }
 
     /// Rates for burst 0 or 1, when all reads in the selected joint

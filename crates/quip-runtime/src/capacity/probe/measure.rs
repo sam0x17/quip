@@ -505,7 +505,12 @@ fn full_context_usage(answer: &Answer) -> Result<crate::capacity::FullContextUsa
 #[derive(Clone, Debug, PartialEq)]
 pub enum Measured {
     Result(Box<ProbeResult>),
-    Deferred { reason: DeferReason, detail: String },
+    /// Two checked recall bursts. This can never supply a capacity receipt.
+    Overlap(Box<super::overlap::Diagnostic>),
+    Deferred {
+        reason: DeferReason,
+        detail: String,
+    },
     Cancelled,
     Failed(String),
 }

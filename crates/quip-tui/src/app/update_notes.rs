@@ -105,6 +105,10 @@ const EDITIONS: &[&[&str]] = &[
         "Linux probes keep your previous limits if a worker fails to stop.",
         "After checking the GPU driver, retry shutdown with quip engine stop.",
     ],
+    &[
+        "On Linux with two RTX 4090s, try quip probe --overlap for Qwen4 Q3_K_M.",
+        "It checks simultaneous decoding in two 32K slots and leaves your limits alone.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

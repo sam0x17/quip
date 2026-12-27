@@ -41,6 +41,14 @@ fn a_measurement_without_a_daemon_explains_how_to_start_it() {
             "{output:?}"
         );
     }
+    // An unqualified retry can change capacity. Keep the original options.
+    for option in ["--overlap", "--dry-run", "--full-context"] {
+        let output = quip(root.path(), &["probe", option]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("then retry the same command"), "{message}");
+        assert!(!message.contains("run `quip probe`"), "{message}");
+    }
     // Conflicting flags are a usage error.
     let output = quip(root.path(), &["probe", "--plan", "--dry-run"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");

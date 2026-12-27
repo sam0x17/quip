@@ -5,6 +5,8 @@ mod decode;
 mod diagnostic;
 #[cfg(test)]
 mod forecast_tests;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod overlap;
 
 use super::{
     DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines,
@@ -358,11 +360,12 @@ struct LinuxState<Session> {
     costs: LoadCosts,
     loads: u32,
     progress: u32,
+    progress_steps: u32,
     notice: Option<String>,
 }
 
 impl<Session> LinuxState<Session> {
-    fn new() -> Self {
+    fn new(progress_steps: u32) -> Self {
         Self {
             session: None,
             processes: Watched::default(),
@@ -374,6 +377,7 @@ impl<Session> LinuxState<Session> {
             costs: LoadCosts::default(),
             loads: 0,
             progress: 0,
+            progress_steps,
             notice: None,
         }
     }
@@ -392,7 +396,7 @@ where
             limits_mib: vec![None; inputs.split.as_ref().map_or(1, |split| split.devices.len())],
             inputs,
             linux: LinuxRoot::system(),
-            state: LinuxState::new(),
+            state: LinuxState::new(Self::STEPS),
             shutdown_pending: false,
         }
     }
@@ -504,8 +508,7 @@ where
         eta: Option<Duration>,
         estimate: Option<ProbeEstimate>,
     ) {
-        let steps = if cx.full_context { 3 } else { self.steps() };
-        self.state.progress = (self.state.progress + 1).min(steps);
+        self.state.progress = (self.state.progress + 1).min(self.state.progress_steps);
         self.update_progress(cx, detail, eta, estimate);
     }
 
@@ -518,7 +521,7 @@ where
     ) {
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
-            steps: if cx.full_context { 3 } else { self.steps() },
+            steps: self.state.progress_steps,
             detail,
             eta,
             estimate,
@@ -534,11 +537,14 @@ where
         self.state.loaded_at = None;
         self.state.shallow = None;
         self.state.decode = decode::Rule::Ratio;
-        let had_session = self.state.session.take().is_some();
-        if had_session || self.engines.has_pending_engine() {
+        // Simultaneous recall consumes its session. The journaled router
+        // still belongs to this run until checked_stop confirms its exit.
+        let router = std::mem::take(&mut self.state.processes).engine;
+        let started = self.state.session.take().is_some() || router.is_some();
+        if started || self.engines.has_pending_engine() {
             // Startup can fail before handing back a session. Remember
             // any recording error, but always try to stop the router.
-            let recorded = if !had_session && let Some(identity) = self.engines.pending_identity() {
+            let recorded = if !started && let Some(identity) = self.engines.pending_identity() {
                 cx.recorder.engine(Some(identity))
             } else {
                 Ok(())
@@ -1223,19 +1229,17 @@ where
             .map_err(End::record)
     }
 
-    async fn run(
+    async fn start_gate(
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
-    ) -> Result<ProbeResult, End> {
-        let split = self.inputs.split.is_some();
-        let gpus = self.gpus();
-        if self.limits_mib.len() != gpus {
+    ) -> Result<Vec<LinuxSample>, End> {
+        if self.limits_mib.len() != self.gpus() {
             return Err(End::Failed(
                 "The GPU memory limits do not match the probe devices.".into(),
             ));
         }
-        let checking = if split {
+        let checking = if self.inputs.split.is_some() {
             "Checking that the GPUs are idle"
         } else {
             "Checking that the GPU is idle"
@@ -1247,6 +1251,17 @@ where
             .ok_or_else(|| End::interrupted(&cx.cancel))?;
         linux_start_gate(&gate, cx.trigger, &self.inputs.prediction)
             .map_err(|refusal| End::gate(&refusal))?;
+        Ok(gate)
+    }
+
+    async fn run(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+    ) -> Result<ProbeResult, End> {
+        let split = self.inputs.split.is_some();
+        let gpus = self.gpus();
+        let gate = self.start_gate(stepper, cx).await?;
         let mut free_idle = Vec::with_capacity(gpus);
         for index in 0..gpus {
             let Some(free_mib) = gate
@@ -1604,7 +1619,7 @@ fn foreign(cause: &dyn std::fmt::Display, gpus: usize) -> End {
         DeferReason::GpuBusy,
         format!(
             "Stopped the capacity probe: {cause}. Quip does not compete with other GPU jobs. The \
-             previous limits stay in place. Run `quip probe` again when {idle}."
+             previous limits stay in place. Retry this check when {idle}."
         ),
     )
 }
@@ -1661,7 +1676,7 @@ where
         if let Err(end) = self.stop_engine(cx).await {
             return end.measured();
         }
-        self.state = LinuxState::new();
+        self.state = LinuxState::new(if cx.full_context { 3 } else { self.steps() });
         let clock = Arc::clone(&self.clock);
         let budget = if cx.full_context {
             TimeBudget::linux_full_context(clock)

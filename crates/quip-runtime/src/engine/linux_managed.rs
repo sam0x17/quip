@@ -307,6 +307,10 @@ impl LaunchedGpus {
 mod budgets;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod copies;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod overlap;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) use overlap::OverlapBinding;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod paired;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1753,6 +1757,8 @@ impl LaunchedGpus {
 mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod fixed_pair;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod overlap;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod paired;
     use super::*;

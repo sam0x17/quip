@@ -70,19 +70,29 @@ fn properties(target: Target<'_>) -> Value {
 }
 
 async fn staged(target: Target<'_>, limits: [Option<u64>; 2], reported: Option<u64>) -> Harness {
-    let total = expected_total(target);
     let window = match target.shape.layout {
         Layout::Shared => target.backend_window / u64::from(target.shape.sequences()),
         Layout::Fixed => target.backend_window,
     };
     let prepared = crate::engine::llama::staging::split_fixture(window as u32, target.shape);
+    let need = ProbeNeed::staged(prepared.pool.unwrap());
+    with_budget(target, limits, reported, need).await
+}
+
+async fn with_budget(
+    target: Target<'_>,
+    limits: [Option<u64>; 2],
+    reported: Option<u64>,
+    need: ProbeNeed,
+) -> Harness {
+    let total = expected_total(target);
     let mut harness = Harness::split_with(total, |gpus| {
         for (gpu, limit) in gpus.iter_mut().zip(limits) {
             gpu.limit_mib = limit;
         }
     })
     .await;
-    harness.oracle.gpu.as_mut().unwrap().1 = ProbeNeed::staged(prepared.pool.unwrap());
+    harness.oracle.gpu.as_mut().unwrap().1 = need;
     // Five attention blocks on each card. The two recurrent states have
     // different sizes even though this split has equal attention counts.
     harness.fake.with(|state| {
@@ -193,7 +203,10 @@ pub(crate) struct DiagnosticRouter {
 impl LlamaOracle {
     pub(crate) fn diagnostic_target(shared_slots: Option<u8>) -> Target<'static> {
         match shared_slots {
-            Some(slots) => target(LinuxLayout::shared(slots, KvCache::F16, 163_840).unwrap()),
+            Some(slots) => {
+                let pool = 40_960 * u32::from(slots.max(4));
+                target(LinuxLayout::shared(slots, KvCache::F16, pool).unwrap())
+            }
             None => fixed(),
         }
     }
@@ -210,11 +223,44 @@ impl LlamaOracle {
         } else {
             context
         };
+        let harness = staged(target, limits, Some(reported)).await;
+        DiagnosticRouter::start(target, harness)
+    }
+}
+
+impl DiagnosticRouter {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) async fn admitted(
+        shape: LinuxLayout,
+        limits: [Option<u64>; 2],
+        need: ProbeNeed,
+        choice: ChoiceCheck,
+    ) -> (StartedEngine<RecallSession<LlamaOracle>>, Self) {
+        // Only the fake HTTP script uses the fixture's static IDs. The
+        // controller supplies its independently checked target to recall.
+        let mut script = target(shape);
+        if shape.layout == Layout::Fixed {
+            let physical = need.pool.as_ref().unwrap().physical_tokens;
+            script.backend_window = physical / u64::from(shape.sequences());
+        }
+        let mut harness = with_budget(script, limits, Some(expected_total(script)), need).await;
+        harness.fake.with(|state| {
+            state.gpu.uuid = FIXTURE_GPUS[0].into();
+            state.more_gpus[0].uuid = FIXTURE_GPUS[1].into();
+        });
+        harness.oracle.gpu_choice = Some(choice);
+        Self::start(script, harness)
+    }
+
+    fn start(
+        target: Target<'static>,
+        harness: Harness,
+    ) -> (StartedEngine<RecallSession<LlamaOracle>>, Self) {
         let Harness {
             fake,
             _proc,
             oracle,
-        } = staged(target, limits, Some(reported)).await;
+        } = harness;
         fake.with(|state| state.slots = rows(target, 0, 0, 0));
         let started = StartedEngine {
             session: RecallSession::new(oracle, spec()),
@@ -233,9 +279,12 @@ impl LlamaOracle {
             },
         )
     }
-}
 
-impl DiagnosticRouter {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn loads(&self) -> usize {
+        self.fake.load_requests()
+    }
+
     pub(crate) fn replay<'a>(
         &'a self,
         interrupt: Option<&'a ProbeCancel>,
@@ -253,6 +302,9 @@ impl DiagnosticRouter {
     }
 
     pub(crate) async fn stop(&self, ignore: bool) -> bool {
+        if self.fake.status() == "unloaded" {
+            return self.fake.model_pid().is_none();
+        }
         self.fake.with(|state| state.ignore_unload = ignore);
         self.fake.control().unload(MODEL).await.unwrap();
         if !ignore {
@@ -266,6 +318,7 @@ impl DiagnosticRouter {
 async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
     for (target, capped) in [
         (fixed(), true),
+        (fixed(), false),
         (
             target(LinuxLayout::shared(4, KvCache::F16, 163_840).unwrap()),
             false,
@@ -372,6 +425,25 @@ async fn overlap_diagnostic_checks_the_staged_cold_budget_before_requesting_a_lo
         assert!(harness.oracle.ready_to_count().await.is_err());
         assert_eq!(harness.fake.load_requests(), 0);
     }
+}
+
+#[tokio::test]
+async fn the_large_shared_pool_is_refused_before_loading_on_two_small_cards() {
+    // At 40,960 tokens per slot the eight-slot fixture fits. The
+    // sixteen-slot allocation needs more than either simulated card.
+    let target = LlamaOracle::diagnostic_target(Some(16));
+    let mut harness = staged(target, [None; 2], Some(expected_total(target))).await;
+    let need = &harness.oracle.gpu.as_ref().unwrap().1.gpu_mib;
+    assert_eq!(need.len(), 2);
+    assert!(need.iter().all(|mib| *mib > 24_564));
+    let first = need[0];
+    assert!(matches!(
+        harness.oracle.ready_to_count().await,
+        Err(OracleError::Gpu(GpuRefusal::InsufficientVram {
+            free_mib: 24_066, need_mib, ..
+        })) if need_mib == first
+    ));
+    assert_eq!(harness.fake.load_requests(), 0);
 }
 
 #[tokio::test]

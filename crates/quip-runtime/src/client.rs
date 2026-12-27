@@ -476,6 +476,7 @@ impl Client {
                 matches!(
                     **command,
                     CapacityCommand::ProbeModel { .. }
+                        | CapacityCommand::Overlap { .. }
                         | CapacityCommand::ProbePlan { .. }
                         | CapacityCommand::ApplyPlan { .. }
                         | CapacityCommand::ProbeAutomaticMac { .. }

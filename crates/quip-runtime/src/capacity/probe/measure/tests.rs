@@ -1,6 +1,7 @@
 //! Probe runs through the controller against simulated probe engines,
 //! samplers and production, on a manual clock.
 
+mod overlap;
 mod status;
 
 use super::*;
@@ -4116,7 +4117,7 @@ fn two_gpus(truth_per_mille: [u64; 2]) -> LinuxScript {
     }
 }
 
-fn split_speed_target() -> CapacityTarget {
+pub(super) fn split_speed_target() -> CapacityTarget {
     use crate::{
         capacity::{
             LlamaSet,
@@ -4789,7 +4790,7 @@ async fn another_job_on_either_gpu_of_a_split_stops_the_probe() {
         Some(
             "Stopped the capacity probe: process 48213 (python3) started using GPU 1 \
              (GPU-f3a81c52…) (9,216 MiB). Quip does not compete with other GPU jobs. The \
-             previous limits stay in place. Run `quip probe` again when the GPUs are idle."
+             previous limits stay in place. Retry this check when the GPUs are idle."
         )
     );
     assert_eq!(lock(&probe.world).running, None);
@@ -4896,7 +4897,7 @@ async fn a_split_router_start_refused_by_its_admission_defers_the_probe() {
             Some(DeferReason::GpuBusy),
             "Stopped the capacity probe: process 791733 is using GPU 1 (GPU-f3a81c52…) (386 \
              MiB). Quip does not compete with other GPU jobs. The previous limits stay in \
-             place. Run `quip probe` again when the GPUs are idle.",
+             place. Retry this check when the GPUs are idle.",
         ),
         // The refit's second router, after a load that measured.
         (

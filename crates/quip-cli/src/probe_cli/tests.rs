@@ -102,6 +102,48 @@ fn flags_parse_and_conflicting_ones_are_refused() {
 }
 
 #[test]
+fn overlap_is_an_explicit_diagnostic_with_the_usual_scheduling_options() {
+    let args = parse(&["--overlap"]).unwrap();
+    assert_eq!(specific_request(&args), Some("`--overlap`"));
+    assert!(inhibited_line(&args).contains("leaves production stopped"));
+    assert_eq!(
+        start_command(&args),
+        CapacityCommand::Overlap {
+            start: CapacityStart::TurnBoundary,
+            wait_seconds: None,
+        }
+    );
+    assert_eq!(
+        start_command(&parse(&["--overlap", "--at-request-boundary", "--wait", "2m"]).unwrap()),
+        CapacityCommand::Overlap {
+            start: CapacityStart::RequestBoundary,
+            wait_seconds: Some(120),
+        }
+    );
+    for flag in [
+        "--full-context",
+        "--dry-run",
+        "--include-offload",
+        "--allow-partial-offload",
+        "--plan",
+        "--context-only",
+        "--instances-only",
+        "--apply=r1",
+        "--resume",
+        "--unpin",
+        "--yes",
+        "--status",
+        "--cancel",
+    ] {
+        assert_eq!(
+            parse(&["--overlap", flag]).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{flag}"
+        );
+    }
+}
+
+#[test]
 fn the_request_follows_the_flags() {
     let CapacityCommand::Start(request) = start_command(&parse(&[]).unwrap()) else {
         panic!("a start");
@@ -757,7 +799,7 @@ async fn an_interrupt_cancels_and_a_deferred_run_says_why() {
     assert_eq!(
         followed.lines.last().unwrap(),
         "probe: The probe was deferred (gpu busy): GPU …6789 was in use by another process. \
-         Nothing changed; run `quip probe` again later."
+         Nothing changed. Retry the same check later."
     );
     assert_eq!(exit_code(followed.result.unwrap().run.unwrap().phase), 3);
 }
@@ -831,6 +873,147 @@ async fn the_trial_never_advertises_an_installable_candidate() {
     );
 }
 
+#[tokio::test]
+async fn overlap_shows_the_same_measurement_to_starters_followers_and_status() {
+    let detail = "Overlap diagnostic · 2 × 32K · round 1 (320 + 280 simultaneous decode tokens, \
+                  estimated 30.0 tok/s combined) · round 2 (310 + 300 simultaneous decode tokens, \
+                  estimated 30.5 tok/s combined) · Capacity unchanged.";
+    let mut result = ended(CapacityPhase::Proposed, detail);
+    result.backend = EngineBackend::LlamaCpp;
+    let mut measuring = status(Some(run(
+        CapacityPhase::Measuring,
+        Some((1, "Checking simultaneous recall", None)),
+    )));
+    measuring.backend = EngineBackend::LlamaCpp;
+    let mut idle = status(None);
+    idle.backend = EngineBackend::LlamaCpp;
+    let replies = vec![idle, measuring.clone(), result.clone()];
+    let followed = follow(&["--overlap"], replies.clone(), Mode::Lines, Presses(0)).await;
+    assert_eq!(followed.result.as_ref(), Some(&result));
+    assert_eq!(followed.lines.last().unwrap(), &format!("probe: {detail}"));
+    assert!(followed.lines.iter().all(|line| !line.contains("--apply")));
+    let joined = follow(
+        &[],
+        vec![measuring, result.clone()],
+        Mode::Terminal,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(joined.lines.last().unwrap(), detail);
+    let json = follow(
+        &["--overlap", "--when-idle", "--json"],
+        replies,
+        Mode::Json,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        json.sent,
+        [
+            CapacityCommand::Status,
+            CapacityCommand::Overlap {
+                start: CapacityStart::Idle,
+                wait_seconds: None,
+            },
+            CapacityCommand::Status
+        ]
+    );
+    assert_eq!(json.lines.len(), 3);
+    let final_line = json.lines.last().unwrap();
+    assert_eq!(
+        serde_json::from_str::<CapacityStatus>(final_line).unwrap(),
+        result
+    );
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Lines, Box::new(buffer.clone()));
+    output.status(&result).unwrap();
+    assert_eq!(
+        buffer.lines().last().unwrap(),
+        &format!("Last probe run r1: {detail}")
+    );
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Json, Box::new(buffer.clone()));
+    output.status(&result).unwrap();
+    assert_eq!(buffer.lines(), [final_line.as_str()]);
+}
+
+#[tokio::test]
+async fn overlap_rejects_an_ordinary_result_and_never_retries_as_a_regular_probe() {
+    let refused = attempt(
+        &["--overlap"],
+        vec![
+            Ok(status(None)),
+            Err(Refused {
+                code: ErrorCode::InvalidRequest,
+                message: "Run `quip restart`.".into(),
+            }),
+        ],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert_eq!(
+        refused.result.unwrap_err().to_string(),
+        "Run `quip restart`."
+    );
+    for phase in [CapacityPhase::Applied, CapacityPhase::Proposed] {
+        let followed = attempt(
+            &["--overlap", "--json"],
+            vec![
+                Ok(status(None)),
+                Ok(status(Some(run(CapacityPhase::Pending, None)))),
+                Ok(ended(phase, "ordinary result")),
+            ],
+            Mode::Json,
+            Presses(0),
+        )
+        .await;
+        assert!(
+            followed
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("no overlap diagnostic result")
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlap_cancels_only_the_observed_run_and_suggests_the_same_check_if_deferred() {
+    let pending = || status(Some(run(CapacityPhase::Pending, None)));
+    let cancelled = ended(CapacityPhase::Cancelled, "cancelled");
+    let followed = follow(
+        &["--overlap"],
+        vec![status(None), pending(), pending(), cancelled],
+        Mode::Lines,
+        Presses(1),
+    )
+    .await;
+    assert_eq!(
+        followed.sent[2],
+        CapacityCommand::CancelObserved {
+            run_id: "r1".into()
+        }
+    );
+    assert_eq!(exit_code(followed.result.unwrap().run.unwrap().phase), 4);
+    let deferred = ended(CapacityPhase::Deferred, "GPU busy");
+    let followed = follow(
+        &["--overlap"],
+        vec![status(None), pending(), deferred],
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert!(
+        followed
+            .lines
+            .last()
+            .unwrap()
+            .contains("`quip probe --overlap`")
+    );
+    assert_eq!(exit_code(followed.result.unwrap().run.unwrap().phase), 3);
+}
+
 /// An older daemon refuses the opening status. Even if the status works
 /// and only the trial is unknown, never retry it as an ordinary probe.
 #[tokio::test]
@@ -888,6 +1071,7 @@ async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
         &["--include-offload"],
         &["--allow-partial-offload"],
         &["--full-context"],
+        &["--overlap"],
     ] {
         let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
         assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");

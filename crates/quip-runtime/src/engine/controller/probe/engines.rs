@@ -6,6 +6,9 @@
 //! beside them. A confirmed stop releases the directory and lease. When
 //! a llama.cpp stop fails, both follow the router back to the controller.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod overlap;
+
 use super::{PendingProbe, process_identity};
 use crate::{
     RuntimePaths,
@@ -86,7 +89,13 @@ impl Measurement for DaemonMeasurement {
     async fn measure(&mut self, context: &mut MeasureContext<'_>) -> Measured {
         match self {
             Self::Mac(measurement) => measurement.measure(context).await,
-            Self::Linux(measurement) => measurement.measure(context).await,
+            Self::Linux(measurement) => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(pair) = measurement.engines_mut().overlap.clone() {
+                    return pair.measure(measurement, context).await;
+                }
+                measurement.measure(context).await
+            }
             Self::Installed => Measured::Failed("installing a candidate measures nothing".into()),
             #[cfg(test)]
             Self::Scripted(measurement) => measurement.measure(context).await,
@@ -95,6 +104,25 @@ impl Measurement for DaemonMeasurement {
 }
 
 impl DaemonMeasurement {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub(super) async fn overlap(
+        _: Arc<EnginePlan>,
+        _: &RuntimePaths,
+        _: &str,
+        _: &CapacityTarget,
+        _: Option<Arc<DetectedGpus>>,
+    ) -> Result<Self, String> {
+        Err("The overlap diagnostic requires Linux x86-64 with managed llama.cpp.".into())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn overlap_check(&self) -> Option<Arc<overlap::Overlap>> {
+        match self {
+            Self::Linux(linux) => linux.engines().overlap.clone(),
+            _ => None,
+        }
+    }
+
     /// A failed stop leaves both claims with the controller until a later
     /// engine command can confirm the router's entire group has exited.
     pub(super) fn take_pending(&mut self) -> Option<Box<PendingProbe>> {
@@ -293,6 +321,8 @@ impl DaemonMeasurement {
                     run_id: run_id.to_owned(),
                     spec,
                     gpus,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    overlap: None,
                     active: None,
                 };
                 Ok(Self::Linux(Box::new(
@@ -538,6 +568,8 @@ pub(in crate::engine) struct LlamaProbeEngines {
     /// which, in CUDA order, every router loads, and which the GPU reader
     /// and the probe's sampler read.
     gpus: Option<Arc<DetectedGpus>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    overlap: Option<Arc<overlap::Overlap>>,
     active: Option<Box<PendingProbe>>,
 }
 
@@ -594,19 +626,26 @@ impl ProbeEngines for LlamaProbeEngines {
             .begin_probe(&self.paths, &self.run_id)
             .await
             .map_err(backend)?;
-        let router = plan
-            .spawn_probe(
+        let ordinary = || {
+            plan.spawn_probe(
                 &probe,
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
                 spec.partial_offload,
                 spec.kv_cache,
                 self.gpus.clone(),
             )
-            .await
-            .map_err(|error| match error {
-                ProbeStartError::Refused(refusal) => OracleError::Gpu(refusal),
-                error => backend(error),
-            })?;
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let router = match &self.overlap {
+            Some(pair) => pair.start(plan, &probe, &self.paths, spec).await,
+            None => ordinary().await,
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let router = ordinary().await;
+        let router = router.map_err(|error| match error {
+            ProbeStartError::Refused(refusal) => OracleError::Gpu(refusal),
+            error => backend(error),
+        })?;
         let pid = router.pid();
         let active = self.active.insert(Box::new(PendingProbe {
             identity: router.recovery_identity(probe.directory()),

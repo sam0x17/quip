@@ -226,6 +226,24 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
 
     let status = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(status.probe_model.as_ref(), Some(&profile.model));
+    // An ordinary one-GPU fixture cannot run the two-slot diagnostic.
+    // Refuse before draining, starting the script or stopping the router.
+    let overlap = || {
+        ClientAction::Capacity(Box::new(CapacityCommand::Overlap {
+            start: CapacityStart::Idle,
+            wait_seconds: None,
+        }))
+    };
+    let refused = ask(&mut client, overlap()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        engine(&mut client, EngineCommand::Status).await.process_id,
+        first.process_id
+    );
+    assert_eq!(
+        capacity(&mut client, CapacityCommand::Status).await.run,
+        status.run
+    );
     let probe_model = |model: &str| CapacityCommand::ProbeModel {
         model: model.into(),
         request: CapacityProbeRequest {
@@ -257,6 +275,9 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     bounded(script.measuring()).await;
     // A delayed cancellation from an earlier run cannot stop this one.
     let active = &started.run.as_ref().unwrap().run_id;
+    let busy = ask(&mut client, overlap()).await.unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+    assert!(busy.message.contains(active));
     let stale = CapacityCommand::CancelObserved {
         run_id: "previous".into(),
     };
@@ -605,10 +626,13 @@ mod gpu_edits {
 
     #[tokio::test]
     async fn a_retained_process_cannot_stand_in_for_restored_routes() {
-        use super::super::{DEFAULT_PROBE_WAIT, DaemonHost, ProbeCancel, ProbeHost};
+        use super::super::{
+            DEFAULT_PROBE_WAIT, DaemonHost, ProbeCancel, ProbeHost, ProductionError,
+        };
 
         let root = tempfile::tempdir().unwrap();
-        let (plan, _store, paths) = two_gpu_plan(root.path());
+        let (plan, store, paths) = two_gpu_plan(root.path());
+        let observed = plan.clone().with_cold_pair();
         let runtime = Mutex::new(Some(private(root.path().join("router runtime"))));
         let launch: RouterLaunch = Arc::new(move |config, others, _| {
             assert!(others.is_empty());
@@ -624,11 +648,34 @@ mod gpu_edits {
         .unwrap();
         let routes = controller.routes().unwrap();
         let pid = controller.monitor().process_id.unwrap();
+        // A valid two-card cap saved after daemon startup takes effect
+        // without rebuilding the original plan. The diagnostic sees both
+        // devices before it waits for the running request to finish.
+        let initial = store.load().unwrap();
+        let mut saved = initial.settings;
+        saved.capacity.gpus = GpuChoice::AllCapped(94);
+        store.update(&initial.stamp, saved).unwrap();
+        let (target, inventory) = observed.probe_target().await.unwrap();
+        let check = Arc::new(
+            super::super::engines::overlap::Overlap::bind(
+                &observed,
+                &paths,
+                &target,
+                inventory.reading.as_deref().unwrap(),
+            )
+            .unwrap(),
+        );
+        check
+            .before_stop(&EnginePlan::Llama(observed.clone()), &paths)
+            .await
+            .unwrap();
+        check.check_settings(&paths).unwrap();
         let mut host = DaemonHost {
             controller,
             paths: paths.clone(),
             launch_gpus: None,
             saved_plan: None,
+            overlap: Some(check.clone()),
             previous_gpus: None,
             previous_models: None,
             policy: CapacityStart::TurnBoundary,
@@ -639,6 +686,33 @@ mod gpu_edits {
             left_stopped: false,
         };
         bounded(host.drained()).await;
+        // The host presented by the serving fixture no longer matches the
+        // preflight inventory. No settings have changed since preflight.
+        assert!(matches!(
+            host.stop_production().await,
+            Err(ProductionError::Busy(reason)) if reason.contains("overlap diagnostic")
+        ));
+        assert_eq!(host.controller.monitor().process_id, Some(pid));
+        assert!(routes.is_available());
+        check.check_settings(&paths).unwrap();
+
+        // A save also invalidates the last synchronous check, even if
+        // it happens after the driver refresh while acquiring the permit.
+        let previous = store.load().unwrap();
+        let mut edit = previous.settings;
+        edit.auto_update = !edit.auto_update;
+        store.update(&previous.stamp, edit).unwrap();
+        assert!(matches!(
+            check.check_settings(&paths),
+            Err(ProductionError::Busy(reason)) if reason.contains("overlap diagnostic")
+        ));
+        assert!(
+            check
+                .before_stop(&EnginePlan::Llama(observed), &paths)
+                .await
+                .is_err()
+        );
+        host.overlap = None;
         // A stop refused before revocation leaves the original routes intact.
         host.restore_production().await.unwrap();
         // Simulate the state after a rejected launch fails to stop. The

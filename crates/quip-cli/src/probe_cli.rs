@@ -5,8 +5,8 @@
 //! starts, follows, cancels or reports it over the capacity protocol and
 //! prints its progress: a spinner at a terminal, `probe:` lines otherwise,
 //! or JSON lines with `--json`. The exit status says how the run ended: 0
-//! applied, a dry run or a declined proposal, 3 deferred, 4 cancelled and 1
-//! failed.
+//! applied, a dry run, a declined proposal or a completed diagnostic, 3
+//! deferred, 4 cancelled and 1 failed.
 
 use crate::capacity_view::{CapacityView, clock, phase_label, step_text};
 use clap::Args;
@@ -106,6 +106,14 @@ pub(crate) struct ProbeArgs {
         "status", "cancel", "resume", "unpin",
     ])]
     full_context: bool,
+    /// Run two rounds of simultaneous recall in two fixed 32K slots.
+    /// Requires managed Qwen4 Q3_K_M on two qualified RTX 4090s on Linux
+    /// x86_64. Temporarily stops the serving engine. Leaves limits unchanged.
+    #[arg(long, conflicts_with_all = [
+        "plan", "apply", "context_only", "instances_only", "include_offload", "allow_partial_offload",
+        "full_context", "dry_run", "status", "cancel", "resume", "unpin", "yes",
+    ])]
+    overlap: bool,
     /// Start only once no turn runs and no inference is active.
     #[arg(long, conflicts_with_all = ["at_turn_boundary", "at_request_boundary"])]
     when_idle: bool,
@@ -303,6 +311,11 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         _ if args.cancel => 0,
         run => run.map_or(1, |run| exit_code(run.phase)),
     };
+    if args.overlap {
+        // The result lives in the run itself. Never read a capacity report
+        // or offer to remove a pin for a diagnostic.
+        return finish(code);
+    }
     if args.full_context && code == 0 {
         let report = run.and_then(|run| probe_report(paths, run, true))
             .ok_or("The 1M trial produced no matching report. Check the daemon version and run the trial again.")?;
@@ -421,7 +434,9 @@ fn partial_offload_text(report: &quip_runtime::capacity::CapacityProbeReport) ->
 
 /// What a run does while `quip engine stop` keeps production stopped.
 fn inhibited_line(args: &ProbeArgs) -> &'static str {
-    if args.full_context {
+    if args.overlap {
+        "The engine is stopped. The overlap diagnostic uses a private engine and leaves production stopped with the same settings."
+    } else if args.full_context {
         "The engine is stopped. The 1M trial uses a private engine and leaves production stopped with the same settings."
     } else if args.apply.is_some() {
         "The engine is stopped (quip engine stop). Installing the candidate starts no engine \
@@ -468,8 +483,7 @@ async fn connect(paths: &RuntimePaths) -> Result<Client> {
             ) =>
         {
             Err(
-                "the daemon is not running; start it with `quip start`, then run `quip probe` \
-                 again"
+                "the daemon is not running; start it with `quip start`, then retry the same command"
                     .into(),
             )
         }
@@ -765,6 +779,10 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             start,
             wait_seconds: args.wait,
         },
+        None if args.overlap => CapacityCommand::Overlap {
+            start,
+            wait_seconds: args.wait,
+        },
         None => CapacityCommand::Start(CapacityProbeRequest {
             scope: if args.context_only {
                 CapacityScope::ContextOnly
@@ -827,6 +845,7 @@ pub(crate) async fn follow_command(
 ) -> Result<Option<CapacityStatus>> {
     output.dry_run = args.dry_run;
     output.full_context = args.full_context;
+    output.overlap = args.overlap;
     let current = client.request(CapacityCommand::Status).await?;
     let running = current
         .run
@@ -970,6 +989,8 @@ fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
         Some("`--apply`")
     } else if args.full_context {
         Some("`--full-context`")
+    } else if args.overlap {
+        Some("`--overlap`")
     } else if args.dry_run {
         Some("`--dry-run`")
     } else if args.context_only {
@@ -983,7 +1004,6 @@ fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
     }
 }
 
-/// Where a follower writes: JSON lines, `probe:` lines, or a spinner.
 pub(crate) struct Output {
     mode: Mode,
     writer: Box<dyn Write + Send>,
@@ -997,6 +1017,8 @@ pub(crate) struct Output {
     draw_spinner: bool,
     /// The client verifies the trial report before announcing success.
     full_context: bool,
+    /// Only the overlap diagnostic can satisfy this request.
+    overlap: bool,
     /// The run keeps a candidate for `--apply`.
     dry_run: bool,
     /// `capacity use` shares the probe's progress protocol without measuring.
@@ -1064,6 +1086,7 @@ impl Output {
             draw_spinner: false,
             dry_run: false,
             full_context: false,
+            overlap: false,
             changing_plan: None,
         }
     }
@@ -1111,15 +1134,17 @@ impl Output {
                             crate::capacity_view::running(run)
                         ));
                     }
-                    Some(run) => text.push_str(&format!(
-                        "\nLast probe run {}: {}{}",
-                        run.run_id,
-                        phase_label(run.phase),
-                        run.detail
-                            .as_deref()
-                            .map(|detail| format!(", {detail}"))
-                            .unwrap_or_default()
-                    )),
+                    Some(run) => {
+                        text.push_str(&format!("\nLast probe run {}: ", run.run_id));
+                        if let Some(result) = run.overlap_result() {
+                            text.push_str(result);
+                        } else {
+                            text.push_str(phase_label(run.phase));
+                            if let Some(detail) = &run.detail {
+                                text.push_str(&format!(", {detail}"));
+                            }
+                        }
+                    }
                     None => text.push_str("\nNo probe has run."),
                 }
                 writeln!(self.writer, "{text}")
@@ -1131,6 +1156,13 @@ impl Output {
         let Some(run) = &status.run else {
             return Ok(());
         };
+        if self.overlap {
+            return self.line(&format!(
+                "Checking two simultaneous 32,768-token slots (run {}). The model stops during \
+                 the check. The diagnostic does not set new limits or create a capacity report.",
+                run.run_id
+            ));
+        }
         let keeps = status
             .current
             .as_ref()
@@ -1280,11 +1312,24 @@ impl Output {
             spinner.finish_and_clear();
         }
         if self.mode == Mode::Json {
-            return writeln!(self.writer, "{}", serde_json::to_string(status)?);
+            self.status(status)?;
         }
         let Some(run) = &status.run else {
             return Ok(());
         };
+        let overlap = run.overlap_result();
+        if self.overlap
+            && matches!(run.phase, CapacityPhase::Applied | CapacityPhase::Proposed)
+            && overlap.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The daemon returned no overlap diagnostic result. Check `quip probe --status`.",
+            ));
+        }
+        if self.mode == Mode::Json {
+            return Ok(());
+        }
         let detail = run.detail.as_deref().unwrap_or("no detail");
         if let Some(plan) = self.changing_plan {
             if run.phase != CapacityPhase::Applied {
@@ -1295,6 +1340,9 @@ impl Output {
             } else {
                 format!("Applied {plan}.")
             });
+        }
+        if let Some(result) = overlap {
+            return self.line(result);
         }
         let before = run.before.as_ref().or(before);
         match run.phase {
@@ -1340,10 +1388,15 @@ impl Output {
                     .as_deref()
                     .map(|reason| format!(" ({})", reason.replace('_', " ")))
                     .unwrap_or_default();
-                self.line(&format!(
-                    "The probe was deferred{why}: {detail}. Nothing changed; run `quip probe` \
-                     again later."
-                ))?;
+                if self.overlap {
+                    self.line(&format!(
+                        "The overlap diagnostic was deferred{why}. {detail}. Try `quip probe --overlap` again later."
+                    ))?;
+                } else {
+                    self.line(&format!(
+                        "The probe was deferred{why}: {detail}. Nothing changed. Retry the same check later."
+                    ))?;
+                }
             }
             CapacityPhase::Cancelled => {
                 self.line(&format!("The probe was cancelled: {detail}."))?;

@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 /// accepted, and the same command is accepted once the probe has ended.
 pub const PROBE_HOLD_PREFIX: &str = "a hardware probe ";
 
+/// Identifies a completed overlap check in a proposed run's detail. This
+/// result has no candidate receipt or separate report.
+pub const OVERLAP_DIAGNOSTIC_PREFIX: &str = "Overlap diagnostic";
+
 /// Whether `error` refuses new work only until a capacity probe ends.
 pub fn is_probe_hold(error: &ProtocolError) -> bool {
     error.code == ErrorCode::Busy && error.message.starts_with(PROBE_HOLD_PREFIX)
@@ -71,6 +75,15 @@ pub enum CapacityCommand {
     /// A separate full-window trial. Older daemons refuse an unknown
     /// command before they can run an ordinary probe or replace its report.
     FullContext {
+        #[serde(default)]
+        start: CapacityStart,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_seconds: Option<u64>,
+    },
+    /// Test two simultaneous 32,768-token slots on managed Linux llama.cpp.
+    /// A distinct command prevents an older daemon from measuring or applying
+    /// ordinary capacity in response to a diagnostic request.
+    Overlap {
         #[serde(default)]
         start: CapacityStart,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,7 +261,8 @@ pub enum CapacityPhase {
     /// Relaunching production with the previous limits.
     Restoring,
     Applied,
-    /// Production relaunched unchanged with a recommendation.
+    /// Production kept its limits. The run may have a recommendation or
+    /// report a diagnostic result in its detail.
     Proposed,
     Cancelled,
     /// Another workload or busy work stopped the run; nothing changed.
@@ -448,6 +462,21 @@ pub struct CapacityRun {
     /// The daemon started the run by itself under `auto_probe = "idle"`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
+}
+
+impl CapacityRun {
+    /// Recognize a completed diagnostic for display, including after reconnect.
+    /// This detail never authorizes applying a plan.
+    pub fn overlap_result(&self) -> Option<&str> {
+        let detail = self.detail.as_deref()?;
+        (self.phase == CapacityPhase::Proposed
+            && self.after.is_none()
+            && self.proposal.is_none()
+            && !self.automatic
+            && !self.applies_at_next_start
+            && detail.starts_with(OVERLAP_DIAGNOSTIC_PREFIX))
+        .then_some(detail)
+    }
 }
 
 /// What the daemon has seen of the engine's capacity since it launched

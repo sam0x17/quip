@@ -67,6 +67,25 @@ fn capacity_commands_have_stable_wire_forms() {
         json!({"type": "full_context", "data": {"start": "idle", "wait_seconds": 120}}),
     );
     round_trip(
+        &CapacityCommand::Overlap {
+            start: CapacityStart::Idle,
+            wait_seconds: Some(120),
+        },
+        json!({"type": "overlap", "data": {"start": "idle", "wait_seconds": 120}}),
+    );
+    let overlap = CapacityCommand::Overlap {
+        start: CapacityStart::TurnBoundary,
+        wait_seconds: None,
+    };
+    round_trip(
+        &overlap,
+        json!({"type": "overlap", "data": {"start": "turn_boundary"}}),
+    );
+    assert_eq!(
+        serde_json::from_value::<CapacityCommand>(json!({"type": "overlap", "data": {}})).unwrap(),
+        overlap
+    );
+    round_trip(
         &CapacityCommand::Start(CapacityProbeRequest {
             scope: CapacityScope::ContextOnly,
             start: CapacityStart::RequestBoundary,

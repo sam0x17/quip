@@ -783,7 +783,7 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Overlap { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::CancelObserved { run_id })
@@ -855,7 +855,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeModel { .. } | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::ProbePlan { .. } | CapacityCommand::ProbeAutomaticMac { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Overlap { .. } | CapacityCommand::ApplyPlan { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -881,6 +881,9 @@ async fn serve_inner(
                                 CapacityCommand::ProbeAutomaticMac { revision, digest, model } => {
                                     let saved = crate::SettingsStamp { revision, digest };
                                     controller.begin_plan_probe(&paths, saved, model, None).await
+                                }
+                                CapacityCommand::Overlap { start, wait_seconds } => {
+                                    controller.begin_overlap(&paths, start, wait_seconds).await
                                 }
                                 CapacityCommand::FullContext { start, wait_seconds } => {
                                     let request = CapacityProbeRequest {

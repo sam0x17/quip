@@ -683,6 +683,25 @@ async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
     assert_eq!(event.run_id, run.run_id);
     assert_eq!(event.before.as_ref().unwrap().context_tokens, FALLBACK);
     assert_eq!(event.after.context_tokens, 524_288);
+
+    // The Linux diagnostic must leave a running Mac engine and the last
+    // successful probe intact, even when the request arrives over the wire.
+    let journal = read_probe_run(&harness.paths.state).unwrap().unwrap();
+    let request = CapacityCommand::Overlap {
+        start: CapacityStart::Idle,
+        wait_seconds: None,
+    };
+    let refused = ask(&mut client, ClientAction::Capacity(Box::new(request)))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("Linux x86-64"));
+    assert_eq!(harness.newest_generation(), generation);
+    assert_eq!(read_probe_run(&harness.paths.state).unwrap(), Some(journal));
+    assert_eq!(
+        capacity(&mut client, CapacityCommand::Status).await.run,
+        status.run
+    );
     harness.stop().await;
 }
 

@@ -697,6 +697,16 @@ impl EngineController {
         self.begin_run(paths, RunKind::Install(request), None).await
     }
 
+    pub(crate) async fn begin_overlap(
+        self,
+        paths: &RuntimePaths,
+        start: CapacityStart,
+        wait_seconds: Option<u64>,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        self.begin_run(paths, RunKind::Overlap(start, wait_seconds), None)
+            .await
+    }
+
     pub(crate) async fn begin_model_probe(
         self,
         paths: &RuntimePaths,
@@ -769,7 +779,9 @@ impl EngineController {
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
         let trigger = match &kind {
             RunKind::Measure(request) => request.trigger,
-            RunKind::Install(_) | RunKind::Change(..) => CapacityTrigger::Explicit,
+            RunKind::Overlap(..) | RunKind::Install(_) | RunKind::Change(..) => {
+                CapacityTrigger::Explicit
+            }
         };
         let Some(managed) = self.managed.as_mut() else {
             return Err(Box::new((
@@ -936,6 +948,12 @@ impl EngineController {
                 };
                 (measurement, mode, request.start, request.wait_seconds)
             }
+            RunKind::Overlap(start, wait_seconds) => (
+                engines::DaemonMeasurement::overlap(plan, paths, &run_id, &target, gpus).await,
+                ProbeMode::Overlap,
+                start,
+                wait_seconds,
+            ),
             RunKind::Change(start, wait_seconds) => {
                 let receipt = saved_plan
                     .as_ref()
@@ -1006,6 +1024,8 @@ impl EngineController {
             controller: self,
             paths: paths.clone(),
             launch_gpus,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            overlap: measurement.overlap_check(),
             saved_plan,
             previous_gpus,
             previous_models,
@@ -1212,6 +1232,7 @@ impl SavedPlan {
 /// What a run does once production has stopped.
 enum RunKind {
     Measure(CapacityProbeRequest),
+    Overlap(CapacityStart, Option<u64>),
     /// Apply a dry run's candidate.
     Install(CapacityApplyRequest),
     Change(CapacityStart, Option<u64>),
@@ -1257,6 +1278,8 @@ struct DaemonHost {
     /// as a separate switch once this generation is published.
     launch_gpus: Option<LaunchedGpus>,
     saved_plan: Option<SavedPlan>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    overlap: Option<Arc<engines::overlap::Overlap>>,
     /// Revoking the routes when production stops clears this snapshot.
     previous_gpus: Option<LaunchedGpus>,
     previous_models: Option<Vec<String>>,
@@ -1536,6 +1559,14 @@ impl ProbeHost for DaemonHost {
         // An unsent assignment may return a priority ticket as it
         // releases the final lease. Revoking it would lose the chat.
         routes.check_probe_stop()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(check) = &self.overlap {
+            check.before_stop(&managed.plan, &self.paths).await?;
+            routes.check_probe_stop()?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+        }
         let process = managed.process.as_mut().expect("running production engine");
         let permit = match process.prepare_stop().await {
             Ok(permit) => permit,
@@ -1554,6 +1585,13 @@ impl ProbeHost for DaemonHost {
             .is_some_and(|saved| !saved.matches(&managed.plan))
         {
             return Err(ProductionError::Busy(PLAN_CHANGED.into()));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(check) = &self.overlap {
+            check.check_settings(&self.paths)?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
         }
         routes.revoke();
         if let Err(error) = process.stop_prepared(permit).await {

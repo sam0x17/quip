@@ -1201,6 +1201,9 @@ pub(super) fn compaction_trigger(window: u64) -> u64 {
 
 /// `Hardware probe applied` and the like.
 fn result_title(run: &CapacityRun) -> String {
+    if run.overlap_result().is_some() {
+        return "Overlap diagnostic complete".into();
+    }
     format!("{TITLE} {}", phase_label(run.phase))
 }
 

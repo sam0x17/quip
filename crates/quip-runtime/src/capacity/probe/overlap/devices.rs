@@ -9,7 +9,7 @@ use std::sync::{
 
 /// One GPU in launch order. All values are MiB. The minimum physical
 /// free memory includes the effects of unrelated graphics allocations.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuGrowth {
     pub previous_peak_mib: u64,
     pub current_peak_mib: u64,

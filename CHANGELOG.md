@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- On Linux with two RTX 4090s and managed Qwen4 Q3_K_M, run
+  `quip probe --overlap` to check whether two requests decode at the same
+  time and estimate their combined speed. Your capacity settings stay unchanged.
 - `/model` and `/effort` show the current request limit and how the
   engine shares context, including over SSH.
 - The `/model` and `/effort` panels show separate context sizes for the

@@ -1,12 +1,16 @@
 //! Exercise a dedicated fake router under the Linux probe contract. This
 //! path cannot publish a validation or alter an ordinary probe's launch.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod controller;
+
 use super::*;
 use crate::{
     capacity::{
         host::linux::{MemInfo, VmStat},
         probe::{
-            ManualClock, ProbeCancel, ProbeTrigger, Sampler, overlap::Diagnostic,
+            ManualClock, ProbeCancel, ProbeTrigger, RecallSession, Sampler, StartedEngine,
+            overlap::{Diagnostic, Target},
             sample::GpuProcess,
         },
     },
@@ -31,6 +35,8 @@ enum Case {
 struct Readings {
     clock: Arc<ManualClock>,
     case: Case,
+    limits: [Option<u64>; 2],
+    loaded: Option<tokio::sync::oneshot::Sender<()>>,
     watched: Watched,
     finished: bool,
 }
@@ -48,6 +54,9 @@ impl ProbeSampler for Readings {
         // The fake router writes this start time in the worker's stat file.
         assert_eq!(worker, Some((pid, u64::from(pid) * 100 + 77)));
         self.watched = processes;
+        if let Some(loaded) = self.loaded.take() {
+            loaded.send(()).unwrap();
+        }
     }
 }
 
@@ -73,7 +82,7 @@ impl Sampler for Readings {
             LIMITS.len()
         ];
         if let Some(pid) = self.watched.worker {
-            for (card, limit) in cards.iter_mut().zip(LIMITS) {
+            for (card, limit) in cards.iter_mut().zip(self.limits) {
                 card.free_mib = Some(1_088);
                 card.owned.push(GpuProcess {
                     pid,
@@ -86,7 +95,7 @@ impl Sampler for Readings {
                 Case::LowAfterWarmup => cards[0].free_mib = Some(1_087),
                 Case::FinalReserve if self.finished => cards[1].free_mib = Some(1_087),
                 Case::FinalLimit(index) if self.finished => {
-                    cards[index].owned[0].used_mib = Some(LIMITS[index].unwrap() + 1);
+                    cards[index].owned[0].used_mib = Some(self.limits[index].unwrap() + 1);
                 }
                 _ => {}
             }
@@ -110,6 +119,50 @@ impl Sampler for Readings {
     }
 }
 
+async fn measure_pair<F: Future<Output = ()>>(
+    mut started: StartedEngine<RecallSession<LlamaOracle>>,
+    target: Target<'_>,
+    stepper: &Stepper<Readings>,
+    watch: &mut LinuxWatch,
+    cancel: &ProbeCancel,
+    replay: impl FnOnce() -> F,
+) -> Option<Diagnostic> {
+    let Stepped::Done(Ok(loaded)) = stepper.step(watch, started.session.load()).await else {
+        return None;
+    };
+    let (pid, start) = started.session.loaded_worker()?;
+    if pid == 0
+        || start == 0
+        || loaded.worker_pid != Some(pid)
+        || !loaded.warmup.passed()
+        || loaded.placement?.verdict != PlacementVerdict::Full
+    {
+        return None;
+    }
+    let context = target.physical_tokens()?;
+    if loaded.effective_context_tokens != Some(context) {
+        return None;
+    }
+    started.processes.worker = Some(pid);
+    stepper.watch_loaded(started.processes, Some((pid, start)));
+    if watch.observe(stepper.sample().await).is_some() {
+        return None;
+    }
+    let pair = async {
+        let session = started.session;
+        let work = session
+            .oracle
+            .measure_overlap(target, &session.spec, cancel);
+        let (result, ()) = tokio::join!(work, replay());
+        stepper.sampler.lock().unwrap().finished = true;
+        result
+    };
+    let Stepped::Done(Ok(result)) = stepper.step(watch, pair).await else {
+        return None;
+    };
+    result
+}
+
 async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
     let target = LlamaOracle::diagnostic_target(shared_slots);
     let slots = target.shape.sequences();
@@ -119,13 +172,15 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
     let clock = Arc::new(ManualClock::default());
     let sampler = Arc::new(Mutex::new(Readings {
         clock: clock.clone(),
+        limits: LIMITS,
+        loaded: None,
         watched: Watched::default(),
         finished: false,
         case,
     }));
     let cancel = ProbeCancel::new();
     let stepper = Stepper::new(
-        sampler.clone(),
+        sampler,
         cancel.clone(),
         TimeBudget::linux_on(clock, LIMITS.len()),
     );
@@ -149,49 +204,16 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
         started
     };
     let started = stepper.step(&mut watch, launch).await;
-    let measured = async {
-        let Stepped::Done(mut started) = started else {
-            return None;
-        };
-        let Stepped::Done(Ok(loaded)) = stepper.step(&mut watch, started.session.load()).await
-        else {
-            return None;
-        };
-        let (pid, start) = started.session.loaded_worker()?;
-        if pid == 0
-            || start == 0
-            || loaded.worker_pid != Some(pid)
-            || !loaded.warmup.passed()
-            || loaded.placement?.verdict != PlacementVerdict::Full
-        {
-            return None;
-        }
-        let context = target.physical_tokens()?;
-        if loaded.effective_context_tokens != Some(context) {
-            return None;
-        }
-        started.processes.worker = Some(pid);
-        stepper.watch_loaded(started.processes, Some((pid, start)));
-        if watch.observe(stepper.sample().await).is_some() {
-            return None;
-        }
+    let measured = if let Stepped::Done(started) = started {
         let router = &owner.as_ref()?.0;
         let interrupt = (case == Case::CancelSecondBurst).then_some(&cancel);
-        let pair = async {
-            let session = started.session;
-            let work = session
-                .oracle
-                .measure_overlap(target, &session.spec, &cancel);
-            let (result, ()) = tokio::join!(work, router.replay(interrupt));
-            sampler.lock().unwrap().finished = true;
-            result
-        };
-        let Stepped::Done(Ok(result)) = stepper.step(&mut watch, pair).await else {
-            return None;
-        };
-        result
-    }
-    .await;
+        measure_pair(started, target, &stepper, &mut watch, &cancel, || {
+            router.replay(interrupt)
+        })
+        .await
+    } else {
+        None
+    };
 
     let Some((router, claim)) = owner else {
         assert_eq!(case, Case::LowBaseline);
@@ -242,7 +264,7 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
 
 #[tokio::test]
 async fn overlap_diagnostic_keeps_one_claim_from_launch_through_both_bursts_and_stop() {
-    for shared_slots in [None, Some(2), Some(4)] {
+    for shared_slots in [None, Some(2), Some(4), Some(8)] {
         let result = timeout(Duration::from_secs(20), exercise(Case::Pass, shared_slots))
             .await
             .unwrap()

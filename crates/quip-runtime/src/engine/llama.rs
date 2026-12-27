@@ -39,6 +39,8 @@ pub(super) use slots::group::{
 mod load;
 mod placement;
 mod probe;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use probe::{DedicatedFixture, PendingPair};
 #[cfg(test)]
 pub(super) mod tests;
 mod vram;
@@ -506,6 +508,42 @@ struct GpuSet {
     /// Lists the GPUs the driver lists now, which a probe router checks
     /// the set against before it starts.
     list: GpuList,
+}
+
+/// A private two-slot measurement. The owner supplies the expected
+/// production identity independently of the probe generation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DiagnosticPreset {
+    pub worker: LinuxLayout,
+    pub primary_digest: String,
+    pub budget_digest: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl DiagnosticPreset {
+    // The primary key covers the model, split, driver and CUDA order.
+    // It omits limits and accounting that do not affect the preset text.
+    fn budget_digest(device: &GpuSet, pool: &load::PoolBudget) -> String {
+        let cards: Vec<_> = device
+            .gpus
+            .iter()
+            .map(|gpu| (&gpu.uuid, gpu.memory_total_mib, gpu.limit_mib))
+            .collect();
+        let allocation = (
+            cards,
+            pool.physical_tokens,
+            &pool.context_bytes,
+            &pool.free_mib,
+            pool.reserve_mib,
+            pool.host_bytes,
+        );
+        crate::capacity::digest(&[
+            "llama-probe-budget-v1",
+            &pool.worker.load_digest(),
+            &serde_json::to_string(&allocation).expect("probe budget serializes"),
+        ])
+    }
 }
 
 /// Which router a staged generation runs.
@@ -1565,6 +1603,40 @@ impl LlamaConfig {
         if worker.shared_pool().is_none() {
             return Err(LlamaError::Invalid("missing unified KV capacity"));
         }
+        let (key, budget) = self.pool_fit_on(worker, device)?;
+        Ok((key, budget.free_mib, budget.host_bytes))
+    }
+
+    /// Rehearse the private generation without taking the engine lease
+    /// or inspecting free memory while the serving worker may be loaded.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn diagnostic_preset(
+        &self,
+        worker: LinuxLayout,
+    ) -> Result<DiagnosticPreset, LlamaError> {
+        let device = GpuSet::launched_on(self.gpu_reading.as_deref())?;
+        let (primary_digest, budget) = self.pool_fit_on(worker, &device)?;
+        if device
+            .gpus
+            .iter()
+            .zip(&budget.free_mib)
+            .any(|(gpu, need)| gpu.memory_total_mib.is_none_or(|total| *need > total))
+        {
+            return Err(LlamaError::Invalid("probe exceeds available GPU capacity"));
+        }
+        Ok(DiagnosticPreset {
+            worker,
+            primary_digest,
+            budget_digest: DiagnosticPreset::budget_digest(&device, &budget),
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn pool_fit_on(
+        &self,
+        worker: LinuxLayout,
+        device: &GpuSet,
+    ) -> Result<(String, load::PoolBudget), LlamaError> {
         let section = staging::Section::for_model(worker, true);
         let mut inventory = staging::Inventory::default();
         let staged = inventory.add_section(
@@ -1582,14 +1654,14 @@ impl LlamaConfig {
         );
         let budget = staged
             .pool
-            .ok_or(LlamaError::Invalid("missing shared worker budget"))?;
+            .ok_or(LlamaError::Invalid("missing worker budget"))?;
         if device.gpus.iter().zip(&budget.free_mib).any(|(gpu, need)| {
             gpu.limit_mib
                 .is_some_and(|cap| *need > cap.saturating_add(budget.reserve_mib))
         }) {
-            return Err(LlamaError::Invalid("shared worker exceeds a GPU budget"));
+            return Err(LlamaError::Invalid("worker exceeds a GPU budget"));
         }
-        Ok((key, budget.free_mib, budget.host_bytes))
+        Ok((key, budget))
     }
 
     /// Stage the production router's generation under the engine lease of
@@ -1801,8 +1873,10 @@ impl LlamaConfig {
         others: &[LlamaConfig],
         worker: LinuxLayout,
     ) -> Result<Prepared, LlamaError> {
-        if matches!(launch, Launch::Probe(_)) && worker != LinuxLayout::default() {
-            return Err(LlamaError::Invalid("a probe must use a single worker slot"));
+        if let Launch::Probe(preset) = &launch
+            && preset.worker()? != worker
+        {
+            return Err(LlamaError::Invalid("probe worker differs from its preset"));
         }
         // One layout governs both the command line and every alias in
         // this router. Global overrides would also affect the companions.
@@ -1842,7 +1916,21 @@ impl LlamaConfig {
         let generation_parent = root.parent().ok_or(LlamaError::Invalid(
             "llama.cpp needs a stable generation parent",
         ))?;
-        let (lease, lease_directory, router_arguments, probe_claim) = match launch {
+        let mut router_arguments = primary.arguments(&ROUTER_ARGUMENTS);
+        // Preserve the ordinary probe's identity. A dedicated worker
+        // must match production before adding the router-only margin.
+        if matches!(launch, Launch::Probe(_)) && worker == LinuxLayout::default() {
+            router_arguments.extend(probe::ROUTER_ARGUMENTS);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let primary_digest = primary_digest(
+            worker,
+            self.context_tokens,
+            &preset_digest,
+            &primary_text,
+            &router_arguments,
+        );
+        let (lease, lease_directory, probe_claim) = match launch {
             Launch::Production {
                 lease,
                 lease_directory,
@@ -1852,12 +1940,7 @@ impl LlamaConfig {
                         "a llama.cpp generation belongs in its engine lease directory",
                     ));
                 }
-                (
-                    lease,
-                    lease_directory,
-                    primary.arguments(&ROUTER_ARGUMENTS),
-                    None,
-                )
+                (lease, lease_directory, None)
             }
             Launch::Probe(preset) => {
                 if generation_parent != preset.directory {
@@ -1865,13 +1948,19 @@ impl LlamaConfig {
                         "a llama.cpp probe generation belongs in its probe directory",
                     ));
                 }
-                let arguments = [&ROUTER_ARGUMENTS[..], &probe::ROUTER_ARGUMENTS[..]].concat();
-                (
-                    preset.lease,
-                    preset.lease_directory,
-                    arguments,
-                    Some(preset.claim),
-                )
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(target) = preset.diagnostic {
+                    if primary_digest != target.primary_digest {
+                        return Err(LlamaError::Invalid("probe primary digest changed"));
+                    }
+                    if device.zip(pool.as_ref()).is_none_or(|(device, pool)| {
+                        DiagnosticPreset::budget_digest(device, pool) != target.budget_digest
+                    }) {
+                        return Err(LlamaError::Invalid("probe allocation changed"));
+                    }
+                    router_arguments.extend(probe::ROUTER_ARGUMENTS);
+                }
+                (preset.lease, preset.lease_directory, Some(preset.claim))
             }
         };
 
@@ -1879,14 +1968,6 @@ impl LlamaConfig {
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let primary_digest = primary_digest(
-            worker,
-            self.context_tokens,
-            &preset_digest,
-            &primary_text,
-            &router_arguments,
-        );
         inventory.write(&root, &key)?;
         let mut command = Command::new(executable);
         // The router strips API-key options from child presets. The private key
