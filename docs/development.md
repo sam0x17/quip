@@ -67,6 +67,17 @@ change might require a newer compiler, run the [manual compatibility
 check](#ci-and-packaging). Raising the MSRV requires an explicit change
 to the workspace metadata, CI and this document.
 
+## Terminal input
+
+Only the foreground reader consumes ordinary terminal input. A separate
+readiness notification wakes it for new bytes. Crossterm's Unix poll
+backend also handles terminal loss during a partial paste. It needs a
+positive timeout even to check keys it already decoded. Quip allows
+100 microseconds for this check and retries once after an unusually
+long empty check. On Linux an empty check can use that time on CPU.
+The reader waits for input between checks. On macOS the decoder uses
+`select`, so its resize pipe must fit in `FD_SETSIZE`.
+
 ## Development chats
 
 From the repository root, build the CLI with `cargo build -p quip-cli --locked`.
@@ -1794,6 +1805,18 @@ rejects that size. If two consecutive samples cannot establish Quip’s
 memory use on a capped GPU, the probe stops. A failed probe preserves
 the previous measurement.
 These checks can miss peaks between samples.
+
+The simultaneous recall tests use a separate simulated Linux worker.
+They apply the full staged estimate to each GPU and add the graph and
+checkpoint buffers to the host memory requirement before loading. Each
+card must retain 1,088 MiB free from token counting through both trials.
+An uncapped card still needs this reserve. The tests compare the cache
+bytes on each GPU and the host with the staged allocation before warmup.
+The router must report the total context for all fixed slots or the
+single shared pool. Before each burst the worker must also confirm the
+model alias, slot count, slot endpoint and window for each slot. Run the
+`overlap_diagnostic` tests in `quip-runtime` with the server feature.
+These checks do not enable a new layout or change ordinary `quip probe`.
 
 With two qualified cards, a small positive limit can leave one card
 unable to hold even the smallest supported share of the model. If the

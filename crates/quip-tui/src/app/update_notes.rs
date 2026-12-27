@@ -99,6 +99,10 @@ const EDITIONS: &[&[&str]] = &[
         "See how many requests a model can handle at once in /model or /effort.",
         "The engine plan shows how requests share context. Check /agents for room now.",
     ],
+    &[
+        "Quip checks the worker’s status fields before reusing a Linux model slot.",
+        "Closing a terminal during a paste no longer leaves the reader spinning.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

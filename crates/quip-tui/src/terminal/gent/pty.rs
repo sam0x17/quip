@@ -87,7 +87,8 @@ fn private_handoff_flushes_input_reaps_and_restores() {
         }
         let seen = String::from_utf8_lossy(&output);
         if !armed && seen.contains("<arm-reader>") {
-            rustix::io::write(&controller, b"\x1b[21~").unwrap();
+            // Both keys arrive before the child sees the resize signal.
+            assert_eq!(rustix::io::write(&controller, b"\x1b[21~k").unwrap(), 6);
             armed = true;
         }
         if !at_helper && seen.contains("<enter-in-helper>") {
@@ -327,6 +328,8 @@ test "${{10}} ${{11}}" = "--expect-node {}"
     let mut events = Events::new().unwrap();
     eprintln!("<arm-reader>");
     assert!(matches!(events.next().await,Some(Ok(Event::Key(k))) if k.code == KeyCode::F(10)));
+    // No further input should be necessary for the buffered key.
+    assert!(matches!(events.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('k')));
     eprintln!("<got-f10>");
     let mut winsize = termios::tcgetwinsize(&input).unwrap();
     winsize.ws_col = 95;
@@ -450,14 +453,26 @@ fn closing_the_terminal_mid_paste_ends_the_read() {
                     .is_err()
             );
             assert_eq!(ioctl_fionread(io::stdin()).unwrap(), 0);
-            fs::write("consumed", []).unwrap();
+            // Close the controller after the tty check and before the decoder reads.
+            use nix::poll::{PollFd, PollFlags, poll};
+            let result = crate::terminal::events::nonblocking(|| {
+                let input = io::stdin();
+                let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
+                fs::write("consumed", []).unwrap();
+                assert_eq!(poll(&mut fds, 2000u16).unwrap(), 1);
+                assert!(fds[0].revents().unwrap().contains(PollFlags::POLLHUP));
+                fs::write("hung-up", []).unwrap();
+                crate::terminal::events::poll_input()
+            });
+            assert!(!matches!(result, Ok(true)));
             assert!(matches!(events.next().await, Some(Err(_)) | None));
             fs::write("closed", []).unwrap();
         });
         return;
     }
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    fcntl_setfd(&controller, FdFlags::CLOEXEC).unwrap();
+    // A concurrent test may spawn between openpt and a separate fcntl.
+    let controller =
+        openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
     grantpt(&controller).unwrap();
     unlockpt(&controller).unwrap();
     let tty = open(
@@ -486,7 +501,11 @@ fn closing_the_terminal_mid_paste_ends_the_read() {
     let mut sent = false;
     while child.try_wait().unwrap().is_none() {
         if !sent && home.path().join("ready").exists() {
-            rustix::io::write(controller.as_ref().unwrap(), b"\x1b[200~partial").unwrap();
+            let partial = b"\x1b[200~partial";
+            assert_eq!(
+                rustix::io::write(controller.as_ref().unwrap(), partial).unwrap(),
+                partial.len()
+            );
             sent = true;
         }
         if home.path().join("consumed").exists() {
@@ -495,7 +514,12 @@ fn closing_the_terminal_mid_paste_ends_the_read() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             child.wait().unwrap();
-            panic!("Reader did not finish after PTY loss");
+            panic!(
+                "Reader did not finish after PTY loss. Sent {sent}, consumed {}, hangup {}, closed {}",
+                home.path().join("consumed").exists(),
+                home.path().join("hung-up").exists(),
+                home.path().join("closed").exists()
+            );
         }
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -149,7 +149,6 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
         started
     };
     let started = stepper.step(&mut watch, launch).await;
-    let mut rejected_multiplied_pool = false;
     let measured = async {
         let Stepped::Done(mut started) = started else {
             return None;
@@ -167,14 +166,8 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
         {
             return None;
         }
-        let context = target
-            .shape
-            .shared_pool()
-            .map(u64::from)
-            .or_else(|| target.backend_window.checked_mul(u64::from(slots)))?;
+        let context = target.physical_tokens()?;
         if loaded.effective_context_tokens != Some(context) {
-            rejected_multiplied_pool =
-                loaded.effective_context_tokens == Some(context * u64::from(slots));
             return None;
         }
         started.processes.worker = Some(pid);
@@ -215,19 +208,21 @@ async fn exercise(case: Case, shared_slots: Option<u8>) -> Option<Diagnostic> {
     drop(claim);
     assert!(probe.claim_engine().is_ok());
     stepper.watch(Watched::default());
-    assert_eq!(rejected_multiplied_pool, case == Case::WrongPool);
     // The replay checks every slot ID within each burst. Neighbours
     // can reach the router in any order.
     let count = usize::from(slots);
     let expected = match case {
         Case::LowBaseline => panic!("unsafe baseline launched a router"),
-        Case::LowAfterWarmup | Case::WrongPool => 1,
+        Case::LowAfterWarmup => 1,
+        Case::WrongPool => 0,
         Case::CancelSecondBurst => 1 + count + 1,
         _ => 1 + 2 * count,
     };
     let requests = router.slots();
     assert_eq!(requests.len(), expected);
-    assert_eq!(requests[0], None);
+    if expected != 0 {
+        assert_eq!(requests[0], None);
+    }
     assert_eq!(confirmed, case != Case::IgnoreStop);
     if case == Case::IgnoreStop {
         assert!(

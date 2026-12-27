@@ -611,13 +611,10 @@ async fn a_split_probe_router_checks_every_gpu_and_names_the_one_at_fault() {
     // The first GPU holds the projector, the second the output layer; the
     // two shares are the one-GPU need of 18,757 MiB with a second overhead
     // and reserve. The host floor is the production split load's.
-    assert_eq!(
-        need,
-        ProbeNeed {
-            gpu_mib: vec![10_516, 9_777],
-            ram_kib: 17_044_980,
-        }
-    );
+    assert!(need.pool.is_none());
+    assert_eq!(need.gpu_mib, [10_516, 9_777]);
+    assert_eq!(need.ram_kib, 17_044_980);
+    assert_eq!(need.reserve_mib(), 1_024);
     assert_eq!(10_516 + 9_777, 17_221 + 2 * (512 + 1_024));
     let cases: Vec<(GpuState, GpuRefusal, &str)> = vec![
         (
@@ -1713,6 +1710,28 @@ fn router_memory_reads_only_the_named_model_s_figures() {
         17_157_376_512 + 4_784_750_592 + 2
     );
     assert_eq!(figures.effective, None);
+    use serde_json::json;
+    let sample = measured(2, 3, 4);
+    let memory = json!({"effective": sample});
+    let model = json!({"id":"local-qwen4","memory":memory});
+    for malformed in [
+        json!({"data":[model,{"id":"local-qwen4"}]}),
+        json!([[model]]),
+        json!({"data":[["local-qwen4", memory]]}),
+        json!({"data":[{"id":"local-qwen4","memory":[null, null, sample]}]}),
+        json!({"effective":[184_320, sample["devices"]]}),
+        json!({"effective":{"n_ctx":184_320,"devices":[["device","CUDA0",1,2,3]]}}),
+    ] {
+        let bytes = if malformed.get("effective").is_some() {
+            models(malformed)
+        } else {
+            malformed.to_string()
+        };
+        assert_eq!(
+            router_memory(bytes.as_bytes(), "local-qwen4"),
+            RouterMemory::default()
+        );
+    }
     // A router without the margin flag reports no figures.
     assert_eq!(
         router_memory(

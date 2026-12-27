@@ -1352,6 +1352,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Closing the terminal during a paste can no longer leave the foreground
+  input reader stuck trying to finish that paste.
+- Quip keeps a Linux model slot reserved if the worker reports its
+  state as a list of values without field names. A later valid status
+  can release it once the request has finished.
 - A follow-up sent as the previous turn finishes now shows a wait
   while Quip retries the same prompt on the existing connection.
 - Apple Terminal and iTerm2 use solid blocks for both rotating logos

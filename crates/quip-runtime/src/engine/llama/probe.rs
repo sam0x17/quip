@@ -24,7 +24,7 @@ use super::{
     Control, GpuRead, GpuSet, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
     Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
     gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
-    load::{SplitLoad, lower_bound_mib},
+    load::{PoolBudget, SplitLoad, lower_bound_mib},
     placement::{
         self, Evidence, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict,
     },
@@ -197,14 +197,7 @@ impl ProbeRouter {
         };
         let mut gpu = gpu;
         if let Some((read, need)) = &mut gpu {
-            // No process of this router exists yet, so whatever computes on
-            // the GPUs is another's.
-            let mut state = read_gpu(read, std::process::id())
-                .await
-                .map_err(LlamaError::GpuRefused)?;
-            for gpu in &mut state.devices {
-                gpu.foreign.append(&mut gpu.owned);
-            }
+            let state = cold_state(read).await?;
             if state.limited() {
                 let overhead = config.overhead.ok_or_else(|| {
                     LlamaError::Admission(
@@ -235,8 +228,20 @@ impl ProbeRouter {
             preset_digest,
             probe_claim,
             expected,
+            pool,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
+        // Ordinary probes have no pool. A staged pool must clear its
+        // own per-card and host limits before startup and again at load.
+        if let Some(pool) = pool {
+            let (read, need) = gpu
+                .as_mut()
+                .ok_or(LlamaError::Invalid("a probe slot pool needs a GPU"))?;
+            *need = ProbeNeed::staged(pool);
+            let state = cold_state(read).await?;
+            need.check_limits(&state).map_err(LlamaError::Admission)?;
+            admit(&state, need).map_err(LlamaError::GpuRefused)?;
+        }
         if gpu_choice.as_ref().is_some_and(|current| !current()) {
             return Err(LlamaError::Admission(GPU_CHOICE_CHANGED.into()));
         }
@@ -447,13 +452,14 @@ pub(super) fn process_state(stat: &str) -> Option<(char, u32)> {
 }
 
 /// What a probe load needs before it starts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct ProbeNeed {
-    /// The free memory each GPU needs at least, in MiB and CUDA order: the
-    /// lower bound a production load without an estimate uses, which is
-    /// the weights, projector and output layer each GPU holds, a fixed
-    /// overhead and the reserve. The context is left out: its size is what
-    /// the probe measures, and a planning estimate never sets a limit.
+    /// The same model section supplies cold limits and the exact
+    /// per-device allocation to check before a simultaneous recall.
+    pool: Option<Arc<PoolBudget>>,
+    /// Free MiB in CUDA order. Ordinary uncapped searches start at the
+    /// weight and reserve floor. Dedicated pools include the full staged
+    /// allocation, since the exact target must fit on every card.
     pub gpu_mib: Vec<u64>,
     /// The available system memory it needs: 16 GiB, and for a split also
     /// its pinned graph inputs at the preset's context.
@@ -461,10 +467,33 @@ pub(super) struct ProbeNeed {
 }
 
 impl ProbeNeed {
+    fn reserve_mib(&self) -> u64 {
+        self.pool
+            .as_ref()
+            .map_or(super::load::RESERVE_MIB, |pool| pool.reserve_mib)
+    }
+
+    fn staged(pool: PoolBudget) -> Self {
+        Self {
+            gpu_mib: pool.free_mib.clone(),
+            ram_kib: MINIMUM_AVAILABLE_RAM_KIB + pool.host_bytes.div_ceil(1024),
+            pool: Some(Arc::new(pool)),
+        }
+    }
+
+    /// After load the graph and checkpoint buffers are already resident.
+    fn resident(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            gpu_mib: vec![self.reserve_mib(); self.gpu_mib.len()],
+            ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+        }
+    }
+
     /// A probe cannot start while a previous allocation still occupies
     /// the budget. Decline this attempt instead of delaying a measurement.
     fn check_limits(&self, state: &GpuState) -> Result<(), String> {
-        match state.load_limit_wait(&self.gpu_mib, super::load::RESERVE_MIB)? {
+        match state.load_limit_wait(&self.gpu_mib, self.reserve_mib())? {
             Some(wait) => Err(wait),
             None => Ok(()),
         }
@@ -474,6 +503,7 @@ impl ProbeNeed {
     /// `split`'s GPUs.
     pub(super) fn new(placement: WeightPlacement, split: Option<&SplitLoad>) -> Self {
         Self {
+            pool: None,
             gpu_mib: lower_bound_mib(placement, split),
             ram_kib: MINIMUM_AVAILABLE_RAM_KIB
                 + split.map_or(0, |split| split.host_bytes.div_ceil(1024)),
@@ -481,8 +511,17 @@ impl ProbeNeed {
     }
 }
 
-/// One reading of the host and GPU for router `router`, read off the async
-/// runtime because it runs `nvidia-smi`.
+/// No process of this router exists yet. Any compute is someone else's.
+async fn cold_state(read: &GpuRead) -> Result<GpuState, LlamaError> {
+    let mut state = read_gpu(read, std::process::id())
+        .await
+        .map_err(LlamaError::GpuRefused)?;
+    for gpu in &mut state.devices {
+        gpu.foreign.append(&mut gpu.owned);
+    }
+    Ok(state)
+}
+
 /// Whether the driver still lists every GPU of `device`: a listing that
 /// cannot be read refuses the start as an unreadable GPU does.
 async fn check_listed(device: &GpuSet) -> Result<(), LlamaError> {
@@ -621,8 +660,9 @@ pub struct LlamaOracle {
     /// Reads the GPU before each load, with what each load needs free;
     /// `None` without GPU offload.
     gpu: Option<(GpuRead, ProbeNeed)>,
-    /// Identity checked at the start of a load under a per-card limit.
-    capped_worker: Option<placement::Worker>,
+    /// Identity, cap state and resident floors checked before counting,
+    /// warmup and recall. Ordinary uncapped probes do not have this check.
+    checked_worker: Option<CheckedWorker>,
     /// The worker whose placement was checked before warmup.
     loaded_worker: Option<placement::Worker>,
     overlap_polls: devices::Polls,
@@ -634,6 +674,12 @@ pub struct LlamaOracle {
     /// The load [`Oracle::ready_to_count`] started, which the next
     /// [`Oracle::load`] continues instead of requesting another.
     started: Option<StartedLoad>,
+}
+
+struct CheckedWorker {
+    identity: placement::Worker,
+    limited: bool,
+    resident: Option<ProbeNeed>,
 }
 
 /// A load the router reported loaded, not yet checked or warmed up.
@@ -669,7 +715,7 @@ impl LlamaOracle {
             router_pid,
             placement,
             gpu: None,
-            capped_worker: None,
+            checked_worker: None,
             loaded_worker: None,
             overlap_polls: devices::Polls::default(),
             gpu_choice: None,
@@ -715,7 +761,7 @@ impl LlamaOracle {
     /// A load forecast cannot qualify a worker. Check the process and
     /// its actual footprint before token counting, warmup and each recall.
     async fn check_worker(&self) -> Result<Option<GpuState>, OracleError> {
-        let Some(worker) = self.capped_worker else {
+        let Some(checked) = &self.checked_worker else {
             return Ok(None);
         };
         let (read, need) = self
@@ -725,14 +771,22 @@ impl LlamaOracle {
         let state = read_gpu(read, self.router_pid)
             .await
             .map_err(OracleError::Gpu)?;
-        if !state.limited()
+        if state.limited() != checked.limited
             || state.devices.len() != need.gpu_mib.len()
-            || self.placement.worker(self.router_pid).await != Some(worker)
+            || self.placement.worker(self.router_pid).await != Some(checked.identity)
         {
             return Err(OracleError::Gpu(GpuRefusal::Unreadable));
         }
+        if let Some(budget) = &checked.resident {
+            admit(&state, budget).map_err(OracleError::Gpu)?;
+        }
+        // Uncapped measurements guard admission but cannot contribute to
+        // the comparison of busy peaks.
+        if !checked.limited {
+            return Ok(None);
+        }
         state
-            .check_resident_limits(worker.pid, super::load::RESERVE_MIB)
+            .check_resident_limits(checked.identity.pid, need.reserve_mib())
             .map_err(OracleError::Backend)?;
         Ok(Some(state))
     }
@@ -783,20 +837,12 @@ impl LlamaOracle {
     /// The caller retains the reservations until the streams drain.
     pub async fn poll_overlap<'a>(
         &self,
-        trial: Trial<'a>,
-    ) -> Result<(Trial<'a>, bool), OracleError> {
-        self.poll_with_budget(trial, None).await
-    }
-
-    async fn poll_with_budget<'a>(
-        &self,
         mut trial: Trial<'a>,
-        budget: Option<&ProbeNeed>,
     ) -> Result<(Trial<'a>, bool), OracleError> {
         let worker = self.loaded_worker.ok_or(OracleError::Evicted)?;
         let poll = self.overlap_polls.begin();
         timeout(super::CONTROL_TIMEOUT, async {
-            let before = self.check_overlap_worker(worker, budget).await?;
+            let before = self.check_overlap_worker(worker).await?;
             let path = format!("/slots?model={}&autoload=false", self.router.model_id);
             let slots = self.router.control.get(&path).await.map_err(|_| {
                 OracleError::Backend("Could not read the probe worker’s slots.".into())
@@ -804,7 +850,7 @@ impl LlamaOracle {
             // Timestamp the counters before the second resource check.
             // Only pass them on if the worker is still the same.
             let read_at = Instant::now();
-            let after = self.check_overlap_worker(worker, budget).await?;
+            let after = self.check_overlap_worker(worker).await?;
             let readings = self.overlap_readings(worker, before, after);
             let first = trial
                 .observe_local(
@@ -865,16 +911,25 @@ impl LlamaOracle {
     /// Request a load and wait until the router reports the model loaded.
     async fn start_load(&mut self) -> Result<StartedLoad, OracleError> {
         self.loaded_worker = None;
-        self.capped_worker = None;
+        self.checked_worker = None;
         let (mark, started, limited) = self.request_load().await?;
         self.wait_loaded(started).await?;
         let load_time = started.elapsed();
-        if limited {
+        let resident = self
+            .gpu
+            .as_ref()
+            .filter(|(_, need)| need.pool.is_some())
+            .map(|(_, need)| need.resident());
+        if limited || resident.is_some() {
             let Some(worker) = self.placement.worker(self.router_pid).await else {
                 self.unload().await;
                 return Err(OracleError::Gpu(GpuRefusal::Unreadable));
             };
-            self.capped_worker = Some(worker);
+            self.checked_worker = Some(CheckedWorker {
+                identity: worker,
+                limited,
+                resident,
+            });
             self.admit_prompt().await?;
         }
         Ok(StartedLoad { mark, load_time })
@@ -1057,6 +1112,19 @@ impl Oracle for LlamaOracle {
         let verdict = self.placement.classify(report.as_ref(), rss_file, &[]);
         let facts = self.facts(&verdict, report.as_ref(), rss_file);
         let memory = self.memory().await;
+        if let Some((_, need)) = &self.gpu
+            && let Some(pool) = &need.pool
+            && (worker.is_none()
+                || memory.effective.map(|row| row.context_tokens) != Some(pool.physical_tokens)
+                || report
+                    .as_ref()
+                    .is_none_or(|row| !row.matches_pool(&pool.context_bytes)))
+        {
+            self.unload().await;
+            return Err(OracleError::Backend(
+                "The probe worker did not confirm its context size and cache on every GPU.".into(),
+            ));
+        }
         // A load that fit only without pipeline parallelism did not fit.
         if verdict == Verdict::FellBack {
             self.unload().await;
@@ -1126,15 +1194,21 @@ impl Oracle for LlamaOracle {
 
 /// The memory figures of `model_id` in a `GET /v1/models` response.
 fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
+    // Accept new fields, but require objects at every level. A value's
+    // position in an array cannot establish its meaning.
     #[derive(Deserialize)]
     struct Models {
         data: Vec<Model>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Model {
         id: String,
         #[serde(default)]
         memory: Option<Memory>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Memory {
@@ -1144,11 +1218,15 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
         min: Option<Measured>,
         #[serde(default)]
         effective: Option<Measured>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Measured {
         n_ctx: u64,
         devices: Vec<Device>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Device {
@@ -1157,6 +1235,8 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
         model: u64,
         context: u64,
         compute: u64,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
 
     let device_memory = |measured: Measured| {
@@ -1183,12 +1263,11 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
     let Ok(models) = serde_json::from_slice::<Models>(bytes) else {
         return RouterMemory::default();
     };
-    let Some(memory) = models
-        .data
-        .into_iter()
-        .find(|model| model.id == model_id)
-        .and_then(|model| model.memory)
-    else {
+    let mut matching = models.data.into_iter().filter(|model| model.id == model_id);
+    let Some(memory) = matching.next().and_then(|model| model.memory) else {
+        return RouterMemory::default();
+    };
+    if matching.next().is_some() {
         return RouterMemory::default();
     };
     RouterMemory {

@@ -3048,6 +3048,7 @@ mod fixed_slots {
             ("total_slots", json!(1)),
             ("endpoint_slots", json!(false)),
             ("default_generation_settings", json!({"n_ctx":2*CONTEXT})),
+            ("default_generation_settings", json!([CONTEXT])),
         ] {
             harness.fake.with(|state| {
                 state.properties = properties();
@@ -3055,9 +3056,15 @@ mod fixed_slots {
             });
             assert!(checked.active().await.is_err());
         }
+        // The values agree by position but the server did not name them.
+        harness.fake.with(|state| {
+            state.properties = json!([MODEL, 2, true, false, {"n_ctx": CONTEXT}]);
+        });
+        assert!(checked.active().await.is_err());
         harness.fake.with(|state| state.properties = properties());
         for broken in [
             json!(null),
+            json!([[0, CONTEXT, false, null, null], idle()[1]]),
             json!([idle()[0]]),
             json!([idle()[0], idle()[0]]),
             json!([idle()[1], idle()[0]]),

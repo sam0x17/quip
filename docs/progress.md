@@ -4,6 +4,18 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The terminal reader handles a disconnect between checking the terminal
+and decoding a partial paste. An isolated terminal test forces this timing.
+The same reader still handles queued keys and resize signals without
+a background task reading the keyboard.
+
+Quip requires named worker properties, generation settings and slot
+fields before releasing a Linux slot. The simulated Linux overlap tests
+also check the staged per-card cache and reserve, the actual context
+size and the worker’s identity before a second burst. A changed alias
+stops the measurement. These tests cover fixed and shared F16 layouts.
+Hardware validation and a dedicated probe launch remain open.
+
 When a finished turn is still releasing its executor, an ordinary
 follow-up now shows the same waiting status as a replacement prompt.
 The client retains the command ID and the connection through the retry.
