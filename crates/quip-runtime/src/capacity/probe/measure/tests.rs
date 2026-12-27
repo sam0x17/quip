@@ -346,7 +346,9 @@ impl ProbeSession for MacSession {
             script.calibration_bytes_per_token
         };
         let peak = match script.abort_above {
-            Some(above) if prompt > above => 200 * GIB,
+            // A threshold crossing just over budget. Tests for larger
+            // overruns set the actual per-token cost at depth instead.
+            Some(above) if prompt > above => script.budget() + MIB,
             _ => resident + per_token * prompt,
         };
         if prompt > 131_072 && world.script.neighbor_loads > 0 {
@@ -1435,18 +1437,28 @@ async fn a_mac_guard_rejection_retries_at_the_guard_derived_ceiling() {
     let resident = 58 * GIB;
     let derived = (96 * GIB - resident) as f64 / (80.0 * 1024.0) * 0.97;
     let derived = derived as u64 / 4_096 * 4_096;
-    assert_eq!(validations(&probe.world), [581_632, derived]);
+    assert_eq!(
+        validations(&probe.world),
+        [
+            581_632, derived, 528_384, 503_808, 491_520, 495_616, 499_712
+        ]
+    );
     assert!(run.progress.iter().any(|p| {
         p.step.detail == format!("Validating {} tokens", crate::capacity::grouped(derived))
             && p.step.notice.as_deref()
                 == Some("Attempt 2 · Estimated memory exceeded the limit at 581,632 tokens")
     }));
-    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, derived);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 495_616);
     assert_eq!(
         steps(&run.outcome, &state, ProbeStepKind::Validate),
         [
             (Some(581_632), ProbeStepOutcome::GuardRejected),
-            (Some(derived), ProbeStepOutcome::Passed)
+            (Some(derived), ProbeStepOutcome::Passed),
+            (Some(528_384), ProbeStepOutcome::GuardRejected),
+            (Some(503_808), ProbeStepOutcome::GuardRejected),
+            (Some(491_520), ProbeStepOutcome::Passed),
+            (Some(495_616), ProbeStepOutcome::Passed),
+            (Some(499_712), ProbeStepOutcome::GuardRejected)
         ]
     );
     let report = read_report(&state, "omlx", "qwen4-abliterated")
@@ -1454,7 +1466,7 @@ async fn a_mac_guard_rejection_retries_at_the_guard_derived_ceiling() {
         .unwrap();
     assert_eq!(
         report.decision.limited_by,
-        "guard admission at probe-time memory"
+        "the memory guard refused 499,712 tokens"
     );
     assert_eq!(
         report.memory_model.unwrap().guard_bytes_per_token,
@@ -1482,22 +1494,97 @@ async fn a_mac_contract_abort_steps_down_to_seven_eighths() {
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
     let lower = step_down(581_632);
     assert_eq!(lower, 507_904);
-    assert_eq!(validations(&probe.world), [581_632, lower]);
+    assert_eq!(
+        validations(&probe.world),
+        [581_632, lower, 544_768, 561_152, 552_960, 548_864]
+    );
     assert_eq!(
         steps(&run.outcome, &state, ProbeStepKind::Validate),
         [
             (Some(581_632), ProbeStepOutcome::ReserveShort),
-            (Some(lower), ProbeStepOutcome::Passed)
+            (Some(lower), ProbeStepOutcome::Passed),
+            (Some(544_768), ProbeStepOutcome::Passed),
+            (Some(561_152), ProbeStepOutcome::ReserveShort),
+            (Some(552_960), ProbeStepOutcome::ReserveShort),
+            (Some(548_864), ProbeStepOutcome::Passed)
         ]
     );
-    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, lower);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 548_864);
     let report = read_report(&state, "omlx", "qwen4-abliterated")
         .unwrap()
         .unwrap();
     assert_eq!(
         report.decision.limited_by,
-        "the resource contract stopped 581,632 tokens"
+        "the resource contract stopped 552,960 tokens"
     );
+}
+
+#[tokio::test]
+async fn a_mac_footprint_miss_retries_at_depth_before_falling_back_to_calibration() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Pinned(1), None);
+    // On a 128 GiB Mac the calibration predicts the model limit. At
+    // depth even the old third attempt (802,816) would exceed 96 GiB.
+    let script = MacScript {
+        free_percent: 90,
+        resident: 60 * GIB - 256 * MIB,
+        calibration_bytes_per_token: 35 * 1024,
+        validation_bytes_per_token: 48 * 1024,
+        ..MacScript::default()
+    };
+    assert_eq!(script.budget(), 96 * GIB);
+    let mut probe = mac_probe(script, target.instances, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-growth", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    // 36 GiB at 48 KiB/token gives 786,432 before the usual backoff.
+    assert_eq!(
+        validations(&probe.world),
+        [MODEL_LIMIT, 688_128, 868_352, 778_240]
+    );
+    assert_eq!(
+        steps(&run.outcome, &state, ProbeStepKind::Validate),
+        [
+            (Some(MODEL_LIMIT), ProbeStepOutcome::ReserveShort),
+            (Some(688_128), ProbeStepOutcome::Passed),
+            (Some(868_352), ProbeStepOutcome::ReserveShort),
+            (Some(778_240), ProbeStepOutcome::Passed)
+        ]
+    );
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 778_240);
+    assert!(receipt.method.contains("validated 778240"));
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(report.decision.limited_by.contains("untested"));
+    assert!(
+        report
+            .alternatives
+            .iter()
+            .any(|a| a.instances == Some(1) && a.measured && a.context_tokens == Some(778_240))
+    );
+    assert!(
+        report
+            .alternatives
+            .iter()
+            .all(|a| !a.measured || a.context_tokens != Some(MODEL_LIMIT))
+    );
+}
+
+// Automatic checks retain their short retry policy, including when the
+// preceding report still has an untested gap above the current pass.
+fn automatic_request(id: &str, target: CapacityTarget) -> ProbeRequest {
+    ProbeRequest {
+        trigger: ProbeTrigger::Automatic,
+        ..request(id, target)
+    }
 }
 
 /// Two expensive misses before the first measured pass, as on a busy Mac.
@@ -1513,7 +1600,7 @@ async fn measured_after_reserve_failures(state: &Path, target: &CapacityTarget) 
     let first = probe_run(
         state,
         Production::default(),
-        request("first", target.clone()),
+        automatic_request("first", target.clone()),
         &mut probe.measurement,
         None,
     )
@@ -1553,6 +1640,89 @@ async fn measured_after_reserve_failures(state: &Path, target: &CapacityTarget) 
 }
 
 #[tokio::test]
+async fn an_explicit_mac_search_resumes_after_a_deadline_with_only_new_passes() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    measured_after_reserve_failures(&state, &target).await;
+    let mut probe = mac_probe(
+        MacScript {
+            prefill: 1_380.0,
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let partial = probe_run(
+        &state,
+        Production::default(),
+        request("partial", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(partial.outcome.phase, ProbePhase::Applied);
+    assert_eq!(validations(&probe.world), [442_368, 475_136]);
+    let lower = applied_receipt(&state, &target, 1);
+    assert_eq!(lower.context_tokens, 475_136);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(report.decision.limited_by.contains("untested"));
+    let mut probe = mac_probe(MacScript::default(), target.instances, false);
+    let resumed = probe_run(
+        &state,
+        Production::default(),
+        request("resumed", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(resumed.outcome.phase, ProbePhase::Applied);
+    assert_eq!(
+        validations(&probe.world),
+        [475_136, 491_520, 499_712, 503_808]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 503_808);
+}
+
+#[tokio::test]
+async fn a_calibration_only_mac_report_can_guide_search_but_never_supplies_a_pass() {
+    use crate::capacity::{RESUME_LIFETIME_MS, probe::controller::mac_search_bounds};
+
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 2 }, None);
+    let receipt = measured_after_reserve_failures(&state, &target).await;
+    let mut report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let now = receipt.measured_at_ms;
+    let budget = MacScript::default().budget();
+    let bounds = |r: &crate::capacity::CapacityProbeReport, count, budget, now| {
+        mac_search_bounds(&target, count, Some(budget), r, now, None)
+    };
+    assert_eq!(
+        bounds(&report, 1, budget, now),
+        Some((Some(442_368), 507_904))
+    );
+    report
+        .steps
+        .retain(|s| s.kind != ProbeStepKind::Validate || s.outcome != ProbeStepOutcome::Passed);
+    report.decision.context_tokens = 131_072;
+    assert_eq!(bounds(&report, 1, budget, now), Some((None, 507_904)));
+    assert_eq!(bounds(&report, 2, budget, now), None);
+    assert_eq!(bounds(&report, 1, budget + 1, now), None);
+    assert_eq!(bounds(&report, 1, budget, now - 1), None);
+    assert_eq!(bounds(&report, 1, budget, now + RESUME_LIFETIME_MS), None);
+    let mut other = report.clone();
+    other.profile.weights.push_str("-changed");
+    assert_eq!(bounds(&other, 1, budget, now), None);
+    for step in &mut report.steps {
+        step.peak_bytes = None;
+    }
+    assert_eq!(bounds(&report, 1, budget, now), None);
+}
+
+#[tokio::test]
 async fn an_ordinary_mac_repeat_rechecks_the_last_pass_without_a_speculative_increase() {
     let (_root, state) = state();
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
@@ -1569,7 +1739,7 @@ async fn an_ordinary_mac_repeat_rechecks_the_last_pass_without_a_speculative_inc
     let repeat = probe_run(
         &state,
         Production::default(),
-        request("repeat", target.clone()),
+        automatic_request("repeat", target.clone()),
         &mut probe.measurement,
         None,
     )
@@ -1607,7 +1777,7 @@ async fn repeated_mac_validation_tracks_the_original_miss_only_until_it_expires(
         let repeat = probe_run(
             &state,
             Production::default(),
-            request(id, target.clone()),
+            automatic_request(id, target.clone()),
             &mut probe.measurement,
             None,
         )
@@ -1654,7 +1824,7 @@ async fn repeated_mac_validation_tracks_the_original_miss_only_until_it_expires(
     let next = probe_run(
         &state,
         Production::default(),
-        request("fifth", target.clone()),
+        automatic_request("fifth", target.clone()),
         &mut probe.measurement,
         None,
     )
@@ -1681,7 +1851,7 @@ async fn a_mac_recheck_still_has_to_pass_the_current_guard() {
     let repeat = probe_run(
         &state,
         Production::default(),
-        request("guard", target.clone()),
+        automatic_request("guard", target.clone()),
         &mut probe.measurement,
         None,
     )
@@ -1717,7 +1887,7 @@ async fn including_ssd_on_an_already_pinned_profile_still_rechecks_the_previous_
         let first = probe_run(
             &state,
             Production::default(),
-            request("pinned-pass", target.clone()),
+            automatic_request("pinned-pass", target.clone()),
             &mut probe.measurement,
             None,
         )
@@ -1732,7 +1902,7 @@ async fn including_ssd_on_an_already_pinned_profile_still_rechecks_the_previous_
         let run = probe_run(
             &state,
             Production::default(),
-            request("pinned-repeat", target.clone()),
+            automatic_request("pinned-repeat", target.clone()),
             &mut repeat.measurement,
             None,
         )
@@ -1776,7 +1946,12 @@ async fn dedicated_mac_trials_and_offload_comparisons_skip_the_ordinary_recheck(
             );
             assert!(target.full_window(&state).is_some());
         } else {
-            assert_eq!(validations(&probe.world), [581_632, MODEL_LIMIT]);
+            // The resident search narrows the earlier gap. The separate
+            // SSD comparison has its own budget and tests the model limit.
+            assert_eq!(
+                validations(&probe.world),
+                [442_368, 475_136, 491_520, 499_712, 503_808, MODEL_LIMIT]
+            );
         }
     }
 }
@@ -1991,7 +2166,7 @@ async fn a_mac_pressure_pause_times_sampling_after_stop_and_shows_the_current_re
     assert_eq!(wait.step.eta, Some(mac::MAC_RETRY_WAIT));
     assert!(wait.step_started.unwrap() >= lock(&probe.world).first_stop.unwrap());
     let sizes = validations(&probe.world);
-    assert_eq!(sizes.len(), 3);
+    assert_eq!(sizes.len(), 8);
     assert!(sizes[1] < sizes[0]);
     assert_eq!(sizes[2], sizes[1]);
     let expected = format!(
@@ -2377,7 +2552,7 @@ async fn a_pinned_mac_instance_count_is_measured_and_its_recommendation_proposed
             .any(|reason| reason.contains("pinned to 1"))
     );
     assert!(report.alternatives.iter().any(|alternative| {
-        alternative.instances == Some(2) && alternative.available && alternative.measured
+        alternative.instances == Some(2) && alternative.available && !alternative.measured
     }));
 }
 
@@ -4651,10 +4826,10 @@ async fn optional_offload_expiry_preserves_a_prior_receipt_when_only_calibration
             MacScript {
                 abort_above: Some(131_072),
                 prefill: 8_000.0,
-                // Two calibrations and three resident validations precede
-                // the optional offload request.
+                // After two calibrations the resident search tests
+                // down to the first step above calibration.
                 ask_twists: vec![(
-                    5,
+                    11,
                     Twist {
                         cancel: false,
                         slow: Some(Duration::from_secs(50 * 60)),
@@ -4676,13 +4851,13 @@ async fn optional_offload_expiry_preserves_a_prior_receipt_when_only_calibration
         let world = lock(&probe.world);
         assert_eq!(world.running, None);
         if include_offload {
-            assert_eq!(world.asks.len(), 6);
+            assert_eq!(world.asks.len(), 12);
             assert!(world.starts.last().unwrap().ple_ssd_offload);
             assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
             assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
             assert_eq!(current_receipt(&state, &target.profile), Some(previous));
         } else {
-            assert_eq!(world.asks.len(), 5);
+            assert_eq!(world.asks.len(), 11);
             assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
             assert_eq!(run.outcome.receipt.unwrap().context_tokens, 131_072);
         }
@@ -5389,13 +5564,23 @@ async fn reused_calibrations_stand_after_failed_validations_only_once_asked_agai
         )
         .await;
         let asks = lock(&probe.world).asks.clone();
-        let failed = [581_632, step_down(581_632), step_down(step_down(581_632))]
-            .map(|context| context - VALIDATION_MARGIN_TOKENS);
-        assert_eq!(asks[..3], failed, "{asks:?}");
+        let failed = [
+            581_632,
+            step_down(581_632),
+            442_368,
+            286_720,
+            208_896,
+            167_936,
+            147_456,
+            139_264,
+            135_168,
+        ]
+        .map(|context| context - VALIDATION_MARGIN_TOKENS);
+        assert_eq!(asks[..failed.len()], failed, "{asks:?}");
         // The calibration sizes again, largest first, until one passes.
         match expected {
             Some(context) => {
-                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(asks[failed.len()..], [131_072, 32_768]);
                 assert_eq!(
                     second.outcome.phase,
                     ProbePhase::Applied,
@@ -5430,7 +5615,7 @@ async fn reused_calibrations_stand_after_failed_validations_only_once_asked_agai
                 );
             }
             None => {
-                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(asks[failed.len()..], [131_072, 32_768]);
                 assert_eq!(second.outcome.phase, ProbePhase::Failed);
                 let detail = second.outcome.detail.unwrap();
                 assert!(detail.contains("no validation passed"), "{detail}");

@@ -139,6 +139,29 @@ fn installed_others(
     (installed, skipped)
 }
 
+/// The plan picker and daemon must agree even if a second installed
+/// model was skipped because its reviewed files changed on disk.
+pub(crate) fn plan_has_peers(
+    settings: &Settings,
+    config_dir: &Path,
+    configured: &str,
+) -> Result<bool, String> {
+    plan_inventory(settings, config_dir, configured, catalog_review)
+}
+
+fn plan_inventory(
+    settings: &Settings,
+    config_dir: &Path,
+    configured: &str,
+    review: Review,
+) -> Result<bool, String> {
+    let (installed, skipped) = installed_others(settings, config_dir, configured, review);
+    if let Some(reason) = skipped.into_iter().next() {
+        return Err(reason);
+    }
+    Ok(!installed.is_empty())
+}
+
 /// The catalog models other than `configured` installed for this Mac, as
 /// the next managed oMLX launch serves them beside it.
 pub(crate) fn installed_models(
@@ -158,6 +181,7 @@ pub(crate) fn installed_models(
 struct OtherModel {
     installed: InstalledModel,
     capacity: ContextCapacity,
+    window: u64,
     /// What the launch applies to it, for `capacity/applied.json`.
     applied: Option<AppliedModel>,
 }
@@ -172,8 +196,41 @@ impl OtherModel {
         OmlxModel {
             model_id: self.id().into(),
             weights: self.installed.weights.clone(),
-            context_tokens: u32::try_from(self.capacity.limit).unwrap_or(u32::MAX),
+            context_tokens: u32::try_from(self.window).unwrap_or(u32::MAX),
         }
+    }
+}
+
+impl ManagedOmlxSettings {
+    /// Each active copy must fit at this size. The matching receipt may
+    /// prove a larger window, while a smaller one only sets Auto. Checked
+    /// rows already have their exact window as the configured limit.
+    pub(crate) fn staged_window(
+        &self,
+        model: &CatalogEntry,
+        memory: u64,
+        capacity: &ContextCapacity,
+    ) -> u64 {
+        let limit = u64::from(model.mac_profile.context_tokens);
+        let estimate = crate::capacity::plan::mac_fit(
+            model.id,
+            memory,
+            self.os_reserve_percent,
+            capacity.instances,
+            self.qwen4_ple_ssd_offload && model.family == QWEN4_FAMILY,
+            limit,
+        );
+        // A pin alone cannot authorize an unmeasured 1M launch.
+        let proven = capacity
+            .measured
+            .map_or(0, |measurement| measurement.tokens);
+        estimate
+            .unwrap_or_default()
+            .max(proven)
+            .max(crate::capacity::plan::MINIMUM_CONTEXT)
+            .min(capacity.configured)
+            .min(capacity.model_limit.unwrap_or(limit))
+            .min(limit)
     }
 }
 
@@ -334,9 +391,9 @@ impl ManagedOmlxPlan {
         {
             return None;
         }
-        let (others, skipped) =
-            installed_others(settings, &self.config_dir, self.probe_model(), self.review);
-        (others.is_empty() && skipped.is_empty()).then(|| (self.host)())
+        let peers =
+            plan_inventory(settings, &self.config_dir, self.probe_model(), self.review).ok()?;
+        (!peers).then(|| (self.host)())
     }
 
     /// Only a currently saved pin can authorize more than one ordinary row.
@@ -471,9 +528,13 @@ impl ManagedOmlxPlan {
                         None,
                     ),
                 };
+                let window =
+                    self.managed
+                        .staged_window(installed.entry, self.host_memory_bytes, &capacity);
                 OtherModel {
                     installed,
                     capacity,
+                    window,
                     applied,
                 }
             })
@@ -569,7 +630,10 @@ impl ManagedOmlxPlan {
             stores.insert(other.id(), lease);
         }
         let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
-        let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
+        let window = self
+            .managed
+            .staged_window(self.catalog, self.host_memory_bytes, &capacity);
+        let context_tokens = u32::try_from(window).unwrap_or(u32::MAX);
 
         // Recent generation logs and configuration stay under state. Cache
         // data is kept by model revision and the single engine lease excludes
@@ -647,6 +711,9 @@ impl ManagedOmlxPlan {
         let mut execution =
             self.execution_serving(first.endpoint_config().map_err(engine_error)?, &others)?;
         execution.capacity = capacity;
+        execution
+            .staged_windows
+            .insert(self.catalog.id.into(), window);
         execution.full_window = validated.is_some();
         execution.launched = launched.map(|applied| {
             applied.serving(
@@ -821,6 +888,12 @@ impl ManagedOmlxPlan {
         let others = self.others(state);
         let mut execution = self.execution_serving(endpoint, &others)?;
         let (capacity, applied, checked) = self.resolve_launch(state, !others.is_empty());
+        let window = self
+            .managed
+            .staged_window(self.catalog, self.host_memory_bytes, &capacity);
+        execution
+            .staged_windows
+            .insert(self.catalog.id.into(), window);
         execution.capacity = capacity;
         Ok((execution, applied, checked.map(|checked| checked.rows)))
     }
@@ -837,6 +910,10 @@ impl ManagedOmlxPlan {
         let mut execution =
             ExecutionConfig::for_backend(endpoint, backend, self.exec_helper.clone())?;
         execution.max_active_runs = self.managed.max_active_runs;
+        execution.staged_windows = others
+            .iter()
+            .map(|other| (other.id().to_owned(), other.window))
+            .collect();
         execution.other_capacity = others
             .iter()
             .map(|other| (other.id().to_owned(), other.capacity.clone()))
@@ -2623,8 +2700,8 @@ mod tests {
     }
 
     /// A launch serves every installed model: the configured one as the
-    /// default, and each other one with one instance under its own alias at
-    /// the ceiling its own receipt sets. Two chats on the two models never
+    /// default, and each other one with one instance under its own alias and
+    /// its own automatic size. Two chats on the two models never
     /// have both loaded: the residency gate unloads one model before the
     /// other's request is sent, and the chats alternate in bursts. A model
     /// whose reviewed code changed is left out of the next launch.
@@ -2688,13 +2765,19 @@ mod tests {
         let rows: Vec<_> = capacity
             .models
             .iter()
-            .map(|model| (model.context_tokens, model.local.unwrap().receipt))
+            .map(|model| {
+                (
+                    model.context_tokens,
+                    model.context.as_ref().unwrap().default,
+                    model.local.unwrap().receipt,
+                )
+            })
             .collect();
         assert_eq!(
             rows,
             [
-                (execution.capacity.limit, LocalReceipt::Fallback),
-                (131_072, LocalReceipt::Measured)
+                (872_448, execution.capacity.limit, LocalReceipt::Fallback),
+                (872_448, 131_072, LocalReceipt::Measured)
             ]
         );
 
@@ -2717,7 +2800,7 @@ mod tests {
         let standard = &models["models"]["qwen4-standard-instance-1"];
         assert_eq!(standard["model_alias"], "local-qwen4-standard");
         assert_eq!(standard["is_default"], false);
-        assert_eq!(standard["max_context_window"], 131_072);
+        assert_eq!(standard["max_context_window"], 872_448);
         assert_eq!(
             models["models"]["qwen4-abliterated-instance-1"]["is_default"],
             true
@@ -2833,6 +2916,9 @@ mod tests {
         file.write_all(b"import os").unwrap();
         file.set_modified(modified).unwrap();
         drop(file);
+        let reason = plan_inventory(&plan.settings, &config, plan.probe_model(), plan.review)
+            .expect_err("a plan change cannot ignore a model that needs repair");
+        assert!(reason.contains("qwen4-standard"), "{reason}");
         let (execution, mut engine) = plan.start(&paths, None).await.unwrap();
         assert_eq!(execution.chat_models.len(), 1);
         assert!(execution.other_capacity.is_empty());
@@ -2860,6 +2946,7 @@ mod tests {
     /// with the limits the next launch gives it, receipt included.
     #[test]
     fn the_settings_catalog_matches_the_managed_execution() {
+        use crate::capacity::host::{MacFacts, PlatformFacts};
         use crate::execution::GenerationCapacity;
         let state = tempfile::tempdir().unwrap();
         let managed = ManagedOmlxSettings::new("/opt/quip-fixture/bin/python3".into());
@@ -2879,11 +2966,18 @@ mod tests {
             exec_helper: std::env::current_exe().unwrap(),
             weights: state.path().into(),
             host_memory_bytes: 128 << 30,
-            host: Arc::new(HostFacts::detect),
+            host: Arc::new(|| HostFacts {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                platform: PlatformFacts::Mac(MacFacts {
+                    memory_bytes: Some(128 << 30),
+                    ..Default::default()
+                }),
+            }),
             review: catalog_review,
         };
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
-        for receipt in [None, Some(65_536)] {
+        for receipt in [None, Some(180_224), Some(917_504)] {
             if let Some(tokens) = receipt {
                 let target = plan.capacity_target().unwrap();
                 let receipt = crate::capacity::CapacityReceipt::new(
@@ -2897,7 +2991,9 @@ mod tests {
             let execution = plan.next_execution(endpoint.clone(), state.path()).unwrap();
             let generation = GenerationCapacity::new(&execution);
             let paths = RuntimePaths::new(state.path(), state.path()).unwrap();
-            let listed = settings.chat_model_catalog(&paths).unwrap();
+            let listed = settings
+                .chat_model_catalog_on(&paths, &(plan.host)())
+                .unwrap();
             assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");
@@ -2906,13 +3002,13 @@ mod tests {
                 (model.id.as_str(), model.provider.as_str()),
                 (quip_models::catalog::DEFAULT_MODEL_ID, "oMLX")
             );
-            // Without a measurement the launch uses the conservative
-            // fallback, below the model's 1,048,576 tokens.
-            assert_eq!(model.context_tokens, execution.capacity.limit);
-            match receipt {
-                Some(tokens) => assert_eq!(model.context_tokens, tokens),
-                None => assert!(model.context_tokens < 1_048_576),
-            }
+            let context = model.context.as_ref().unwrap();
+            assert_eq!(context.default, receipt.unwrap_or(262_144));
+            assert_eq!(context.default, execution.capacity.limit);
+            assert!(context.choices.contains(&context.default));
+            assert_eq!(model.context_tokens, context.default.max(872_448));
+            assert_eq!(context.choices.last(), Some(&model.context_tokens));
+            assert!(generation.requires_full_window_swap(&model.id));
         }
     }
 

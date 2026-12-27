@@ -298,6 +298,23 @@ impl MeasureRecorder for Recorder<'_> {
         fallback.max(measured)
     }
 
+    fn mac_search_bounds(&self, instances: u32, budget: u64) -> Option<(Option<u64>, u64)> {
+        let profile = &self.target.profile;
+        let report = crate::capacity::read_report(self.state_dir, &profile.backend, &profile.model)
+            .ok()??;
+        let (passed, miss) = mac_search_hint(
+            self.state_dir,
+            self.target,
+            instances,
+            Some(budget),
+            &report,
+            self.run.previous_receipt.as_ref(),
+        )?;
+        let bounds = (passed, miss.failed);
+        self.recheck.set(Some(miss));
+        Some(bounds)
+    }
+
     fn mac_recheck(&self, instances: u32) -> Option<u64> {
         let receipt = self.run.previous_receipt.as_ref()?;
         let profile = &self.target.profile;
@@ -743,8 +760,7 @@ impl<H: ProbeHost> ProbeController<H> {
             .apply(run, request, receipt, replaced_facts, outcome)
             .await;
         if applied.phase == ProbePhase::Applied
-            && let (Some(miss), Some(current)) = (recheck, applied.receipt.as_ref())
-            && miss.matches(current, target.model_limit.unwrap_or(0), crate::now_ms())
+            && let (Some(mut miss), Some(current)) = (recheck, applied.receipt.as_ref())
             && let Some(earlier) = verified_pass(
                 &target,
                 current.profile.instances,
@@ -752,11 +768,17 @@ impl<H: ProbeHost> ProbeController<H> {
                 &decision.report,
                 crate::now_ms(),
             )
-            && !earlier
-                .iter()
-                .any(|s| s.kind == crate::capacity::ProbeStepKind::Validate)
+            && earlier.iter().all(|s| {
+                s.kind != crate::capacity::ProbeStepKind::Validate
+                    || s.outcome == crate::capacity::ProbeStepOutcome::Passed
+            })
         {
-            miss.remember(&self.state_dir, current);
+            // A fresh pass can raise the lower bound. Never refresh the
+            // age of an earlier failure or carry it past a conflicting pass.
+            miss.passed = current.context_tokens;
+            if miss.matches(current, target.model_limit.unwrap_or(0), crate::now_ms()) {
+                miss.remember(&self.state_dir, current);
+            }
         }
         applied
     }
@@ -1040,6 +1062,115 @@ fn receipt_summary(run: &ProbeRun) -> String {
     }
 }
 
+/// The plan has no live memory sample yet. It can show the longer
+/// deadline as a possibility, but the run must check its actual budget.
+pub(in crate::capacity) fn mac_search_hint(
+    state: &Path,
+    target: &CapacityTarget,
+    instances: u32,
+    budget: Option<u64>,
+    report: &crate::capacity::CapacityProbeReport,
+    previous: Option<&CapacityReceipt>,
+) -> Option<(Option<u64>, ReserveMiss)> {
+    let now = crate::now_ms();
+    // A partial search may have recorded only passes. A carried miss
+    // stays tied to the applied receipt and its original deadline.
+    let carried = previous.and_then(|receipt| {
+        let miss = ReserveMiss::load(state, receipt)?;
+        verified_pass(target, instances, receipt, report, now)?;
+        miss.matches(receipt, target.model_limit?, now)
+            .then_some(miss)
+    });
+    let (passed, failed) =
+        mac_search_bounds(target, instances, budget, report, now, carried.as_ref())?;
+    let miss = carried
+        .filter(|m| m.failed == failed)
+        .unwrap_or_else(|| ReserveMiss::observed(report, failed));
+    Some((passed, miss))
+}
+
+/// The active receipt can be a calibration or absent altogether. A prior
+/// failure can still save a long doomed prefill. This is scheduling input
+/// only. An interrupted search cannot publish any old pass as a new one.
+pub(super) fn mac_search_bounds(
+    target: &CapacityTarget,
+    instances: u32,
+    budget: Option<u64>,
+    report: &crate::capacity::CapacityProbeReport,
+    now: quip_types::TimestampMs,
+    carried: Option<&ReserveMiss>,
+) -> Option<(Option<u64>, u64)> {
+    use crate::capacity::{
+        CapacityProfile, ProbeStepKind, ProbeStepOutcome, RESUME_LIFETIME_MS, plan::GRANULARITY,
+    };
+    let profile = CapacityProfile {
+        instances,
+        ..target.profile.clone()
+    };
+    if profile.backend != "omlx" || report.profile != profile
+        || !target.instances.accepts(instances) || !report.facts_match_profile()
+        || report.probe_version != super::search::PROBE_VERSION
+        || now.checked_sub(report.measured_at_ms)? >= RESUME_LIFETIME_MS
+        || report.decision.instances != instances || report.decision.parallel != 1
+        || report.decision.ple_ssd_offload != profile.ple_ssd_offload
+        || report.steps.iter().any(|s| s.full_context.is_some())
+        // Earlier reports do not label each validation with its backing.
+        || report.alternatives.iter().any(|a| a.ple_ssd_offload.is_some() && (a.measured || a.resident_bytes.is_some()))
+    {
+        return None;
+    }
+    let total = report
+        .host_facts
+        .iter()
+        .find(|f| f.name == "hw.memsize")?
+        .value
+        .parse()
+        .ok()?;
+    let old_budget = super::contract::budget_from_others(
+        total,
+        report.conditions.others_bytes?,
+        report.conditions.os_reserve_percent?,
+    );
+    if old_budget == 0 || budget.is_some_and(|b| b == 0 || b > old_budget) {
+        return None;
+    }
+    let aligned = |n: u64| {
+        n.is_multiple_of(GRANULARITY)
+            && n > 0
+            && n <= target.model_limit.unwrap_or(target.configured)
+    };
+    let validations = || {
+        report
+            .steps
+            .iter()
+            .filter(|s| s.kind == ProbeStepKind::Validate)
+    };
+    let passed = validations()
+        .filter(|s| s.outcome == ProbeStepOutcome::Passed)
+        .filter_map(|s| {
+            let context = s.context_tokens?;
+            let prompt = context.checked_sub(super::search::VALIDATION_MARGIN_TOKENS)?;
+            let range = prompt.saturating_sub(super::SIZING_WINDOW_TOKENS)..=prompt;
+            range.contains(&s.prompt_tokens?).then_some(context)
+        })
+        .filter(|&n| aligned(n) && n == report.decision.context_tokens)
+        .max();
+    let failed = validations()
+        .filter(|s| {
+            matches!(
+                s.outcome,
+                ProbeStepOutcome::ReserveShort | ProbeStepOutcome::GuardRejected
+            )
+        })
+        .filter(|s| crate::capacity::recheck::breached_limit(report, s))
+        .filter_map(|s| s.context_tokens)
+        .chain(carried.map(|m| m.failed))
+        .filter(|&n| aligned(n) && n > report.decision.context_tokens)
+        .min()?;
+    (failed > report.decision.context_tokens.saturating_add(GRANULARITY))
+        .then_some((passed, failed))
+}
+
 /// Look for a larger request that hit the reserve before the measured
 /// ceiling passed. The receipt alone may be stale or a calibration fallback,
 /// and the ordinary report can be replaced by a later dry run.
@@ -1064,7 +1195,7 @@ pub(super) fn mac_recheck(
             .filter_map(|s| s.context_tokens)
             .filter(|n| *n > receipt.context_tokens)
             .min()?;
-        ReserveMiss::new(receipt, &report.run_id, failed)
+        ReserveMiss::observed(report, failed)
     } else {
         ReserveMiss::load(state, receipt)?
     };

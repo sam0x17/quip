@@ -1340,10 +1340,16 @@ pub struct ContextCapacity {
 }
 
 impl ContextCapacity {
-    /// A matching measurement and an explicit pin both bound the
-    /// ordinary per-chat limit, regardless of the aggregate pool size.
+    /// A measured recommendation selects Auto. An explicit chat can
+    /// use more of a shared cache that fits the launch and live checks.
+    /// A configured backend ceiling still bounds each chat, even when
+    /// the measurement that sets Auto falls below that pin.
     pub(crate) fn can_grow_shared(&self) -> bool {
-        self.automatic && self.measured.is_none() && self.limit < self.configured
+        self.limit < self.configured
+            && (self.automatic
+                || self
+                    .measured
+                    .is_some_and(|value| value.tokens == self.limit))
     }
 
     pub fn configured(tokens: u64) -> Self {

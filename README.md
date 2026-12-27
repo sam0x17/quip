@@ -65,6 +65,8 @@ Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB
 
 If you have one installed model running entirely in memory, run `quip probe` to measure its limit. Then use `quip capacity plans` to see the saved choice and available measurements. If Quip has also verified the fixed plan `2x65536`, for example, `quip capacity use 2x65536` allows two concurrent requests with 65,536 tokens each. Return to automatic sizing with `quip capacity use automatic`.
 
+In a chat running locally on the Mac, open `/settings` and select **Review measured capacity plans** to make the same choice. Save or discard any other edits first. The change affects every chat on this Mac.
+
 The daemon waits for running turns to finish before switching plans. Add `--wait 2m` to limit the wait to two minutes, or `--at-request-boundary` to switch between model requests during a turn. A stopped engine stays stopped until you run `quip engine start`.
 
 ### Linux
@@ -305,7 +307,9 @@ The token counters add up across the chat. `↑` counts uncached input, `↓` ou
 
 Completed steps show how long they took and when they finished. For example, `Thinking... (4m 32s, finished 3 hours ago)` uses the end of the thinking step. For older replies Quip uses the time it saved the reply. After a week, Quip shows the local date instead. Older messages without a recorded duration keep their original labels.
 
-**Generation speed** appears in the footer as `tok/s` when Quip has measured a streamed reply. It averages replies for the current model, reasoning level, context window, backend and hardware. A change starts a fresh average. Quip hides the speed on narrow terminals. With `quip connect`, the remote daemon times the stream, so a slow terminal or SSH link won’t slow the reading.
+Apple Terminal and iTerm2 use solid blocks for the rotating logos and a continuous context bar. Ghostty keeps the dotted logos and rounded bar. With `quip connect`, Quip chooses the style on the computer displaying the chat.
+
+**Generation speed** appears in the footer as `tok/s` when Quip has measured a streamed reply. It averages replies for the current model, reasoning level, context window, backend and hardware. A change starts a fresh average. On reconnect, Quip can show the average from matching replies in the newest page of chat history. It makes room for speed before expanding the model name or adding the unload timer. Narrow terminals may still hide the speed. With `quip connect`, the remote daemon times the stream, so a slow terminal or SSH link won’t slow the reading.
 
 Use `/statistics` to compare configurations across the chat, including earlier branches and messages before compaction. Check the number of timed replies alongside the minimum, average and maximum. Compare the same model, level and window on each machine. Quip shows the backend and, when verified, the hardware assigned to the reply. A worker split across two cards shows `2× RTX 4090`. Two workers using one card each both show `RTX 4090`. On a Mac you might see `Apple M4 Max`. The label omits machine names and device IDs. Older replies and unverified hardware have no hardware label. Other active chats and prompt lengths can also affect speed.
 
@@ -323,7 +327,7 @@ For local Qwen, open **Context policy** in `/settings` to adjust how much of eac
 
 On managed llama.cpp, the **loop guard** also asks Qwen to finish thinking when it keeps repeating itself. It watches two successive windows of reasoning, each 8,192 bytes by default. If it steps in too soon, increase the window or turn the guard off. Save changes to apply them on the next model request.
 
-Automatic sizing follows the ordinary limit for the model, backend and host. Hardware probing is optional. Setup and updates skip it by default. You can measure a larger window with `quip probe` or `/probe`. `quip doctor` explains the limit and `quip status` shows it with any running probe.
+Automatic sizing follows the ordinary limit for the model, backend and host. Hardware probing is optional. Setup and updates skip it by default. To choose a larger window for one chat, open `/model` and select **Context**. A small probe result sets the automatic recommendation. You can still choose a larger size that fits the running engine’s memory estimate and settings. A successful `quip probe` or `/probe` can confirm more room. On Mac, if an explicit sizing run hits the memory reserve, Quip tests intermediate sizes and reports any range it did not finish checking. Repeating a slow search can take up to 45 minutes, including time to verify the previous result. `quip doctor` explains the limit and `quip status` shows it with any running probe.
 
 Run `quip status` in a terminal to watch GPU usage, chats and model downloads. When requests queue, the dashboard shows what the first one needs. A chat can wait for shared context even when a slot is free. The chat shows its own reason when available. Scroll down for paused installs and the commands to resume them. Press **q** to close the dashboard. Use `quip status --json` for one snapshot.
 
@@ -335,7 +339,7 @@ If `quip engine status` still shows the engine stopped after the driver recovers
 
 The Q beside the editor turns while the chat or one of its agents is active. The footer shows when a managed model is loading. When the model is idle and there’s room, the footer counts down to the next unload check. A request from another chat can reset the countdown. On macOS, **Idle timeout reached** means the engine's timer has elapsed and Quip has no confirmation that the weights have left memory. Change the idle period under **Unload after idle** in `/settings`.
 
-**For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
+**For a 1M local chat**, check **Context** in `/model`. If the running engine already offers 1M, press **End** then **Enter**. Otherwise, run `quip probe --full-context` on the host running the model. Allow time for a real recall test. Quip leaves the ordinary limit in place. After a successful check, select 1M in the same menu. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
 At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 

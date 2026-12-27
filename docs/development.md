@@ -861,11 +861,10 @@ the measurement ran with until a full probe measures the recommended one, so
 after a probe under the `instances = 1` that earlier releases saved, it reads
 `Automatic (1 until a probe; recommended 2)`. Choosing a count other than
 the measured one asks first: `Changing instances invalidates the capacity
-measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
-15-minute measurement limit including retries).` Choosing **Automatic** while it would run
+measurement. Quip uses 262,144 until it is measured again (about 8 minutes, limit 15 minutes or 45 on a slow retry).` Choosing **Automatic** while it would run
 another count than the recommended one asks too: `Automatic runs 1
 instance, the measured count, until a probe measures the recommended 2
-(about 8 minutes, 15-minute measurement limit including retries).` The duration is the one
+(about 8 minutes, limit 15 minutes or 45 on a slow retry).` The duration is the one
 `quip probe` plans for the backend. **Apply and
 probe** saves and applies the draft through the settings transaction and
 then asks the daemon that runs it for a probe that lets running turns finish
@@ -926,8 +925,7 @@ mode at the instance count that will run, saving applies that measurement
 as a receipt without probing again, and the rows keep reading that run's
 report. Otherwise choosing the mode asks first, as a count does:
 `SSD-backed embeddings has no measurement at this instance count. Quip uses
-262,144 until it is measured (about 8 minutes, 15-minute measurement limit
-including retries).` with **Apply** selected, **Apply and probe** and
+262,144 until it is measured (about 8 minutes, limit 15 minutes or 45 on a slow retry).` with **Apply** selected, **Apply and probe** and
 **Cancel**, and a save that
 leaves the new mode at the fallback says so: `SSD-backed embeddings has no
 measurement that applies, so Quip uses 262,144 tokens until a probe measures
@@ -1268,6 +1266,10 @@ quantization tier, context and instance count with the reasons. It also prints
 the fallback for an automatic profile without a matching receipt and the
 estimated measurement time. Probing is optional. An ordinary Mac probe aims
 for about 8 minutes with a 15-minute measurement limit including retries.
+On a slow Mac, the first two trials of a resumed context search can take
+longer. When a matching result leaves a range to check, Quip can allow
+up to 45 minutes total to recheck the previous pass and narrow the range.
+Only sizes confirmed during the new run count as measured.
 On Linux with one GPU, allow about 2 minutes per quantization and at most
 20. Allow extra time for running work to finish, model shutdown, probe
 teardown and model restart.
@@ -1483,7 +1485,14 @@ run until it ends and prints the context and instances before and after:
   report for each hardware and model profile under `capacity/full-profile-`.
   Switching between one and two GPUs preserves each result. The device order,
   fitted memory settings, backend and weights must match on the next launch.
-  A manual context pin alone cannot qualify a 1M request. With a manual
+  For ordinary use a matching measurement sets Auto. A larger manual
+  window can use the memory available to the running engine. Managed
+  Mac launches account for the installed model, copies, backing and OS
+  reserve. A shared Linux cache can offer the space its worker actually
+  staged. Configured limits, fixed layouts and temporary health limits
+  still apply. The normal Mac window can reach 1M without a separate
+  trial when that size fits. A manual pin alone cannot qualify it.
+  With a manual
   1M pin and no matching ordinary 1M measurement, automatic chats use
   524,288 tokens or a higher measured ordinary limit. The backend keeps
   the pin. A successful trial adds the full window as an explicit choice.
@@ -1574,6 +1583,15 @@ shares its scheduler across models. `quip doctor` reports the reason
 when Quip keeps the ordinary limits.
 
 #### Switching between measured Mac plans
+
+On the Mac running Quip, open `/settings` and choose **Review measured
+capacity plans**. Save or discard any other edits first. The panel shows
+the saved choice and any measured alternatives. Pick an alternative,
+then select **Apply measured plan** to change it for every chat.
+**Back** leaves the plan alone. A change waits up to ten minutes for
+running turns to finish. If the engine is stopped, the new plan takes
+effect the next time you start it. The panel is local to the Mac.
+For a remote server, run the following commands on that server.
 
 Run `quip capacity plans` to list the saved selection, the automatic
 limit and any verified fixed layout. Add `--json` for a machine-readable
@@ -2111,12 +2129,31 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   A recent verified pass after a larger attempt missed the memory reserve
   takes priority for a recheck. Quip still tests the selected depth.
   A validation sends `C - 1,024` tokens. A guard refusal retries at 97%
-  of the context the guard's own numbers allow. A contract abort, a recall miss after one
-  retry with new markers, or decode under 5 tokens a second steps down to
-  seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
+  of the context the guard's own numbers allow. When the probe engine
+  exceeds its memory budget, Quip uses the measured peak and loaded
+  model size to estimate how much context fits. It tries seven eighths
+  of that estimate, capped at seven eighths of the failed size. If
+  the estimate is unavailable, a recall check fails again with fresh
+  markers, or decoding falls below 5 tokens a second, it tries seven
+  eighths of the failed size. A pass whose peak stayed within 85% of `B` steps up 6.25%
   once if the soft budget allows, except on a recheck or after reducing
-  the first request for time. After three validations without a pass,
-  the largest successful calibration can serve as a fallback. If it came
+  the first request for time.
+
+  In an explicit sizing run, a first validation that exceeds the memory
+  budget or hits the guard starts a finer search. After up to two
+  adaptive retries, Quip halves the gap between the best pass and the
+  smallest miss. It stops at 4,096-token resolution, 12 validations or
+  the existing deadline. A single prompt cannot authorize a larger size
+  than the estimated concurrent budget for multiple copies. A recent
+  miss with the same profile and no increase in available memory can
+  guide the next run, even after a calibration-only result. Each passing
+  size must be tested again before it can become the new measurement.
+  The report names the remaining untested range when time runs out.
+  Automatic rechecks, fixed layouts and dedicated 1M trials retain
+  their separate schedules. Only tested windows count as measured.
+
+  When validation attempts fail, the largest successful calibration
+  can serve as a fallback. If it came
   from an earlier run or the probe changed the number of loaded instances,
   Quip tests the calibration sizes again, largest first. Only a pass at
   the final count in this run can set the fallback. If all fail, the
@@ -11317,8 +11354,8 @@ it (about 8 min).` above the editor, in one row at 120 columns and two at
 /probe now` in place of `/probe measures it`. Esc on an empty editor
 dismisses the offer for that daemon, also in terminals opened later.
 Before starting, `/probe` shows the ordinary Mac estimate and its 15-minute
-measurement limit, or a 45-minute limit when comparing SSD-backed
-embeddings. Waiting for running work and restarting the model can add time.
+measurement limit. A resumed context search or a comparison with
+SSD-backed embeddings can take up to 45 minutes. Waiting for running work and restarting the model can add time.
 
 When managed llama.cpp runs the model split across several GPUs, the
 capacity summaries in the dialog add the GPU count after the instances, as

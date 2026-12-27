@@ -117,6 +117,9 @@ pub struct ExecutionConfig {
     pub(crate) launched: Option<crate::capacity::AppliedCapacity>,
     /// The configured model passed the separate single-request trial.
     pub(crate) full_window: bool,
+    /// Ordinary windows staged by model. A chat can request these without
+    /// changing the automatic sizes recorded in the launch capacity.
+    pub(crate) staged_windows: std::collections::BTreeMap<String, u64>,
     /// The capacity of each other model a managed generation serves beside
     /// the configured one, whose capacity is `capacity`. Empty while the
     /// engine serves one model.
@@ -328,6 +331,7 @@ impl ExecutionConfig {
             capacity_target: None,
             launched: None,
             full_window: false,
+            staged_windows: Default::default(),
             other_capacity: Vec::new(),
             worker_health: Default::default(),
             system_tokens: SystemTokenCache::default(),

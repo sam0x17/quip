@@ -256,6 +256,54 @@ async fn a_failed_start_keeps_the_review_and_probe_available_for_recovery() {
 }
 
 #[tokio::test]
+async fn a_shared_launch_keeps_the_measured_default_and_exposes_the_larger_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let (plan, paths) = fixture(root.path());
+    let mut plan = plan.with_cold_pair();
+    plan.managed.context_tokens = Some(491_520);
+    let receipt = measure_on(&plan, 131_072);
+    let runtime = private(root.path().join("runtime"));
+    let (mut config, mut engine) = plan
+        .start_with(
+            &paths,
+            false,
+            None,
+            None,
+            |first, others, stores, worker| {
+                assert_eq!(first.context_tokens, 131_072);
+                assert_eq!(first.output_tokens, 32_768);
+                assert!(worker.usable_pool().unwrap() > 491_520);
+                launch_fixture_worker(first, others, stores, runtime, worker)
+            },
+        )
+        .await
+        .unwrap();
+    let capacity = Arc::new(GenerationCapacity::new(&config));
+    let routes = EngineRoutes::launched(config.managed_inference.take().unwrap(), capacity);
+    for requested in [None, Some(491_520)] {
+        let route = routes
+            .route_model(
+                quip_types::SessionId::new(),
+                None,
+                false,
+                PRIMARY,
+                requested,
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.context_limit, Some(491_520));
+        assert_eq!(route.context_tokens, requested.or(Some(131_072)));
+        assert!(route.gate.unwrap().pool().is_some());
+    }
+    drop(routes);
+    engine.stop(false).await.unwrap();
+    assert_eq!(
+        read_receipt(&paths.state, &receipt.profile),
+        ReceiptLookup::Matched(receipt)
+    );
+}
+
+#[tokio::test]
 async fn pinning_the_pool_to_one_window_prevents_a_pair_after_a_restart() {
     let root = tempfile::tempdir().unwrap();
     let (mut plan, paths) = fixture(root.path());

@@ -405,7 +405,7 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
     for expected in [
         " Hardware probe",
         " Checks the context size and, if automatic, how many instances fit.",
-        " About 8 minutes, with a 15-minute measurement limit including retries.",
+        " About 8 minutes. Allow up to 15 minutes, or up to 45 when resuming a slow context search.",
         " With capacity.plan, allow up to 45 minutes each for capacity and concurrency instead.",
         " Allow extra time for running work to finish and for model shutdown and restart.",
         " Running turns finish first; new turns and goal continuations wait for the probe,",

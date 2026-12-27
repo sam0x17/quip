@@ -7,11 +7,13 @@
 //! - [`MacSearch`]: from the resident footprint `R` and the per-token cost
 //!   `s` of two calibrations, predict the context the budget `B` holds and
 //!   validate it. A guard refusal moves to the ceiling the guard's own
-//!   numbers allow, less 3%; a resource contract abort, a recall failure or
-//!   slow decode steps down to 0.875 of the candidate; a pass well inside
-//!   `B` steps up once by 6.25% when the time budget allows. After three
+//!   numbers allow, less 3%. A resource contract abort, a recall failure or
+//!   slow decode steps down to seven eighths. When the engine exceeded
+//!   `B`, first scale the candidate to the memory its load left free.
+//!   A pass well inside `B` steps up once by 6.25% when time allows. After three
 //!   validations without a pass, the largest calibration that passed
-//!   stands.
+//!   stands. An explicit [refinement](MacSearch::refine) instead bisects
+//!   the remaining interval down to one 4,096-token step.
 //! - [`LinuxSearch`]: start at the VRAM model's predicted ceiling. A load
 //!   that fails or leaves less than the reserve free corrects the model,
 //!   from two measured points when a measurement missed the prediction by
@@ -34,9 +36,9 @@ pub use linux::{
 };
 pub use mac::{
     GUARD_BACKOFF_PERCENT, IMPLAUSIBLE_SLOPE_FACTOR, MAC_CALIBRATION_TOKENS, MAC_DECODE_FLOOR,
-    MAC_EXTRA_CALIBRATION_TOKENS, MAX_MAC_VALIDATIONS, MacResult, MacSearch, MacSearchInputs,
-    MacValidation, STEP_UP_PEAK_PERCENT, guard_ceiling, plausible_bytes_per_token, step_down,
-    step_up,
+    MAC_EXTRA_CALIBRATION_TOKENS, MAX_MAC_REFINED_VALIDATIONS, MAX_MAC_VALIDATIONS, MacResult,
+    MacSearch, MacSearchInputs, MacValidation, STEP_UP_PEAK_PERCENT, guard_ceiling,
+    plausible_bytes_per_token, step_down, step_up,
 };
 
 /// A validation prompt leaves this many tokens of its context for the

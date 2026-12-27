@@ -2,6 +2,8 @@
 
 mod decode;
 #[cfg(test)]
+mod diagnostic;
+#[cfg(test)]
 mod forecast_tests;
 
 use super::{

@@ -659,8 +659,8 @@ pub struct ManagedOmlxSettings {
         skip_serializing_if = "ManagedOmlxSettings::is_default_os_reserve"
     )]
     pub os_reserve_percent: u8,
-    /// Context pin in tokens, from 16,384 to the model's limit. `None` is
-    /// automatic: a capacity measurement for this host sets the ceiling.
+    /// Context pin in tokens, from 16,384 to the model's limit. With
+    /// `None`, a matching capacity measurement sets the automatic size.
     /// Builds from before this key refuse a file that sets it, so remove the
     /// line before rolling back to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1376,7 +1376,7 @@ impl Settings {
             }
         };
         backend
-            .catalog(state_dir)
+            .catalog(state_dir, self, host)
             .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))
     }
 

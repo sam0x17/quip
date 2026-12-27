@@ -10,6 +10,8 @@ use crate::capacity::{
 use quip_models::catalog::{MODEL_CATALOG, linux_ladder};
 use std::time::Duration;
 
+mod refine;
+
 const KIB: u64 = 1024;
 const LIMIT: u64 = 1_048_576;
 
@@ -252,6 +254,72 @@ fn a_mac_contract_abort_steps_down_to_seven_eighths() {
         let mut search = MacSearch::new(mac_inputs());
         search.record(failure, always);
         assert_eq!(search.candidate(), Some(573_440));
+    }
+}
+
+#[test]
+fn mac_footprint_retries_use_the_current_load_and_still_need_a_pass() {
+    let mut search = MacSearch::new(MacSearchInputs {
+        budget_bytes: 96 * GIB,
+        resident_bytes: 63_760_562_752,
+        bytes_per_token: 35_872,
+        ..mac_inputs()
+    });
+    assert_eq!(search.candidate(), Some(LIMIT));
+    search.record_with_footprint(
+        MacValidation::ContractAbort,
+        Some((63_760_562_752, 111_651_584_792)),
+        always,
+    );
+    assert_eq!(search.candidate(), Some(749_568));
+    assert_eq!(search.validated(), None);
+    // A reload changes the resident cost before the next miss.
+    search.record_with_footprint(
+        MacValidation::ContractAbort,
+        Some((64 * GIB, 104 * GIB)),
+        always,
+    );
+    assert_eq!(
+        search.candidate(),
+        Some(step_down((749_568 - VALIDATION_MARGIN_TOKENS) * 32 / 40))
+    );
+    search.record_with_footprint(
+        MacValidation::ContractAbort,
+        Some((64 * GIB, 100 * GIB)),
+        always,
+    );
+    assert_eq!(search.validations(), MAX_MAC_VALIDATIONS);
+    assert_eq!(search.candidate(), None);
+    assert_eq!(search.validated(), None);
+    assert_eq!(search.result().context_tokens, 131_072);
+}
+
+#[test]
+fn mac_footprint_retries_share_room_across_copies_and_stop_at_calibration() {
+    let inputs = MacSearchInputs {
+        instances: 2,
+        budget_bytes: 200 * GIB,
+        resident_bytes: 120 * GIB,
+        ..mac_inputs()
+    };
+    for (peak, expected) in [
+        // An abort without an overrun still uses seven eighths.
+        (200 * GIB, Some(573_440)),
+        // Only half the 80 GiB of room belongs to this request.
+        (
+            220 * GIB,
+            Some(step_down((655_360 - VALIDATION_MARGIN_TOKENS) * 40 / 100)),
+        ),
+        (320 * GIB, None),
+    ] {
+        let mut search = MacSearch::new(inputs);
+        search.record_with_footprint(
+            MacValidation::ContractAbort,
+            Some((inputs.resident_bytes, peak)),
+            always,
+        );
+        assert_eq!(search.candidate(), expected);
+        assert_eq!(search.validated(), None);
     }
 }
 

@@ -17,7 +17,12 @@ use crate::{
             DetectedGpus, Eligibility, EligibilityOptions, Exclusion, GpuChoice, GpuFacts,
             GpuInventory, HostFacts, SelectedGpu, gpu::GpuComputeApp,
         },
-        join_labels, read_report,
+        join_labels,
+        probe::{
+            controller::mac_search_hint,
+            cost::{MAC_EXTENDED_HARD_BUDGET, MAC_HARD_BUDGET, MAC_SOFT_BUDGET},
+        },
+        read_report,
         stale::{short, staleness_with_facts},
         utc_date,
         validations::{self, Earlier},
@@ -37,8 +42,8 @@ use std::{fmt::Write as _, path::Path};
 pub const PROBE_PLAN_SCHEMA: &str = "quip-probe-plan-v1";
 
 /// The ordinary Mac measurement. Retries share the same time limit.
-const MAC_EXPECTED_SECONDS: u64 = 8 * 60;
-const MAC_WORST_SECONDS: u64 = 15 * 60;
+const MAC_EXPECTED_SECONDS: u64 = MAC_SOFT_BUDGET.as_secs();
+const MAC_WORST_SECONDS: u64 = MAC_HARD_BUDGET.as_secs();
 /// Linux probe time per quantization with the weights in the page cache;
 /// a cold first load adds 70 to 80 seconds.
 const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
@@ -73,9 +78,10 @@ pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
             worst / 60
         ),
         _ => format!(
-            "about {} minutes, {}-minute measurement limit including retries",
+            "about {} minutes, limit {} minutes or {} on a slow retry",
             MAC_EXPECTED_SECONDS / 60,
-            MAC_WORST_SECONDS / 60
+            MAC_WORST_SECONDS / 60,
+            MAC_EXTENDED_HARD_BUDGET.as_secs() / 60
         ),
     }
 }
@@ -1014,6 +1020,47 @@ fn limit(predicted: u64, pin: Option<u64>, model_limit: u64, predicted_by: &str)
     }
 }
 
+/// Before sampling live memory, a matching report can indicate a possible
+/// resume. Estimate the recheck and the next trial from the latest pass.
+fn mac_resume_duration(
+    state: &Path,
+    target: &CapacityTarget,
+    report: &CapacityProbeReport,
+) -> Option<PlanDuration> {
+    let (Some(pass), _) = mac_search_hint(
+        state,
+        target,
+        report.profile.instances,
+        None,
+        report,
+        crate::capacity::current_receipt(state, &target.profile).as_ref(),
+    )?
+    else {
+        return None;
+    };
+    let worst_seconds = MAC_EXTENDED_HARD_BUDGET.as_secs();
+    let expected_seconds = report
+        .steps
+        .iter()
+        .rev()
+        .find(|s| {
+            s.kind == crate::capacity::ProbeStepKind::Validate
+                && s.outcome == crate::capacity::ProbeStepOutcome::Passed
+                && s.context_tokens == Some(pass)
+        })
+        .and_then(|s| s.duration_ms)
+        .map_or(MAC_EXPECTED_SECONDS, |ms| 2 * ms.div_ceil(1_000))
+        .clamp(MAC_EXPECTED_SECONDS, worst_seconds);
+    Some(PlanDuration {
+        expected_seconds,
+        worst_seconds,
+        disruption: format!(
+            "about {} minutes. If the previous search resumes and the recheck plus a new trial need more than 15 minutes, allow up to 45 minutes total. Allow extra time for running work to finish and for model shutdown and restart. --plan stops nothing.",
+            expected_seconds.div_ceil(60)
+        ),
+    })
+}
+
 fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option<ProbePlan> {
     let entry = catalog_entry(&managed.model)?;
     let memory = context.facts.mac().and_then(|mac| mac.memory_bytes);
@@ -1139,14 +1186,21 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
                 worst_seconds: 2 * 45 * 60,
                 disruption: "With capacity.plan, allow up to 45 minutes each for capacity and concurrent requests. Allow extra time to finish running work and restart the model. --plan stops nothing.".into(),
             }
+        } else if let Some(duration) = report
+            .as_ref()
+            .and_then(|report| mac_resume_duration(context.state_dir, &target, report))
+        {
+            duration
         } else {
             PlanDuration {
                 expected_seconds: MAC_EXPECTED_SECONDS,
                 worst_seconds: MAC_WORST_SECONDS,
                 disruption: format!(
-                    "{}. Allow extra time for running work to finish and for model shutdown \
+                    "about {} minutes, {}-minute measurement limit including retries. \
+                     Allow extra time for running work to finish and for model shutdown \
                      and restart. --plan stops nothing.",
-                    probe_duration("omlx")
+                    MAC_EXPECTED_SECONDS / 60,
+                    MAC_WORST_SECONDS / 60
                 ),
             }
         },

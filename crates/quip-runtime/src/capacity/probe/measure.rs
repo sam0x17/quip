@@ -516,6 +516,11 @@ pub trait MeasureRecorder: Send {
     fn mac_recheck(&self, _instances: u32) -> Option<u64> {
         None
     }
+    /// Use a compatible recent reserve miss to choose the next trial.
+    /// The lower estimate, if any, must pass again on this load.
+    fn mac_search_bounds(&self, _instances: u32, _budget: u64) -> Option<(Option<u64>, u64)> {
+        None
+    }
     /// Loads and calibrations a later run may reuse.
     fn measurements(&mut self, measurements: ProbeMeasurements) -> std::io::Result<()>;
     fn progress(&mut self, progress: StepProgress);

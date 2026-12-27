@@ -3,7 +3,7 @@ use crate::{
     capacity::{
         elastic::{KvCache, Layout},
         plan::LinuxLayout,
-        probe::{ProbeCancel, overlap::Target},
+        probe::{ProbeCancel, StartedEngine, Watched, overlap::Target},
     },
     engine::llama::fake_router::{FREE_AFTER_MIB, MODEL},
 };
@@ -59,6 +59,130 @@ async fn stop(fake: &FakeRouter) {
     fake.wait_for("unloaded").await;
 }
 
+fn bursts<'a>(
+    fake: &'a FakeRouter,
+    target: Target<'a>,
+    interrupt: Option<&'a ProbeCancel>,
+) -> impl Future<Output = ()> + 'a {
+    let (hold, mut calls) = mpsc::unbounded_channel();
+    let (observe, mut observations) = mpsc::unbounded_channel();
+    fake.with(|state| {
+        state.hold_chats = Some(hold);
+        state.observed_slots = Some(observe);
+    });
+    let count = target.shape.sequences();
+    async move {
+        for task in [10, 20] {
+            let first = calls.recv().await.unwrap();
+            assert_eq!(first.request["id_slot"], 0);
+            assert_eq!(first.request["max_tokens"], 768);
+            assert!(calls.is_empty());
+            if task == 20
+                && let Some(cancel) = interrupt
+            {
+                cancel.cancel();
+                return std::future::pending().await;
+            }
+            fake.with(|state| state.slots = rows(target, task, 1, 1));
+            let mut responses = vec![first.respond];
+            let mut neighbours = Vec::new();
+            for _ in 1..count {
+                let next = calls.recv().await.unwrap();
+                neighbours.push(next.request["id_slot"].as_u64().unwrap());
+                responses.push(next.respond);
+            }
+            neighbours.sort_unstable();
+            assert_eq!(neighbours, (1..u64::from(count)).collect::<Vec<_>>());
+            let end = rows(target, task, count, 300);
+            fake.with(|state| {
+                state.slots = rows(target, task, count, 3);
+                state.after_slots = Some((end.clone(), u64::from(count)));
+            });
+            while observations.recv().await.unwrap() != end {}
+            // A subsequent burst must use the same worker, after all
+            // previous streams have returned and all slots are idle.
+            fake.with(|state| {
+                state.slots = rows(target, task, 0, 0);
+                state.processing = 0;
+                state.gpu.worker_mib = Some(WORKER_MIB - 7);
+                state.more_gpus[0].worker_mib = Some(WORKER_MIB + 15);
+            });
+            for done in responses.into_iter().rev() {
+                done.send(None).unwrap();
+            }
+        }
+    }
+}
+
+// Keep the fake worker's control handle and process files alive after
+// its session has been consumed by the two bursts.
+pub(crate) struct DiagnosticRouter {
+    fake: FakeRouter,
+    _proc: tempfile::TempDir,
+}
+
+impl LlamaOracle {
+    pub(crate) fn diagnostic_target() -> Target<'static> {
+        fixed()
+    }
+
+    pub(crate) async fn start_fake_diagnostic(
+        limits: [Option<u64>; 2],
+    ) -> (StartedEngine<RecallSession<Self>>, DiagnosticRouter) {
+        let target = fixed();
+        let context = target.backend_window * u64::from(target.shape.sequences());
+        let Harness {
+            fake,
+            _proc,
+            oracle,
+        } = Harness::split_with(context, |gpus| {
+            for (gpu, limit) in gpus.iter_mut().zip(limits) {
+                gpu.limit_mib = limit;
+            }
+        })
+        .await;
+        fake.with(|state| {
+            state.slots = rows(target, 0, 0, 0);
+            state.margin.as_mut().unwrap().1["n_ctx"] = json!(context);
+        });
+        let started = StartedEngine {
+            session: RecallSession::new(oracle, spec()),
+            processes: Watched {
+                engine: Some(ROUTER_PID),
+                worker: None,
+            },
+            identity: None,
+        };
+        (started, DiagnosticRouter { fake, _proc })
+    }
+}
+
+impl DiagnosticRouter {
+    pub(crate) fn replay<'a>(
+        &'a self,
+        interrupt: Option<&'a ProbeCancel>,
+    ) -> impl Future<Output = ()> + 'a {
+        bursts(&self.fake, fixed(), interrupt)
+    }
+
+    pub(crate) fn slots(&self) -> Vec<Option<u64>> {
+        self.fake.with(|state| {
+            assert_eq!(state.load_requests, 1);
+            assert_eq!(state.workers.len(), 1);
+            state.chat_slots.clone()
+        })
+    }
+
+    pub(crate) async fn stop(&self, ignore: bool) -> bool {
+        self.fake.with(|state| state.ignore_unload = ignore);
+        self.fake.control().unload(MODEL).await.unwrap();
+        if !ignore {
+            self.fake.wait_for("unloaded").await;
+        }
+        self.fake.status() == "unloaded" && self.fake.model_pid().is_none()
+    }
+}
+
 #[tokio::test]
 async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
     for (target, capped) in [
@@ -69,49 +193,9 @@ async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
         ),
     ] {
         let harness = loaded(target, capped).await;
-        let (hold, mut calls) = mpsc::unbounded_channel();
-        let (observe, mut observations) = mpsc::unbounded_channel();
         let fake = &harness.fake;
-        fake.with(|state| {
-            state.hold_chats = Some(hold);
-            state.observed_slots = Some(observe);
-        });
         let count = target.shape.sequences();
-        let script = async {
-            for task in [10, 20] {
-                let first = calls.recv().await.unwrap();
-                assert_eq!(first.request["id_slot"], 0);
-                assert_eq!(first.request["max_tokens"], 768);
-                assert!(calls.is_empty());
-                fake.with(|state| state.slots = rows(target, task, 1, 1));
-                let mut responses = vec![first.respond];
-                let mut neighbours = Vec::new();
-                for _ in 1..count {
-                    let next = calls.recv().await.unwrap();
-                    neighbours.push(next.request["id_slot"].as_u64().unwrap());
-                    responses.push(next.respond);
-                }
-                neighbours.sort_unstable();
-                assert_eq!(neighbours, (1..u64::from(count)).collect::<Vec<_>>());
-                let end = rows(target, task, count, 300);
-                fake.with(|state| {
-                    state.slots = rows(target, task, count, 3);
-                    state.after_slots = Some((end.clone(), u64::from(count)));
-                });
-                while observations.recv().await.unwrap() != end {}
-                // A subsequent burst must use the same worker, after all
-                // previous streams have returned and all slots are idle.
-                fake.with(|state| {
-                    state.slots = rows(target, task, 0, 0);
-                    state.processing = 0;
-                    state.gpu.worker_mib = Some(WORKER_MIB - 7);
-                    state.more_gpus[0].worker_mib = Some(WORKER_MIB + 15);
-                });
-                for done in responses.into_iter().rev() {
-                    done.send(None).unwrap();
-                }
-            }
-        };
+        let script = bursts(fake, target, None);
         let spec = spec();
         let cancel = ProbeCancel::new();
         let (result, ()) = timeout(Duration::from_secs(20), async {

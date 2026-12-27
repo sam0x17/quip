@@ -479,8 +479,13 @@ async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused(
     assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 0);
     engine.stop(false).await.unwrap();
 
-    // Nothing listens on a port that was freed.
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, spare_port().get());
+    // Bind without listening so another test cannot reuse this port
+    // between selection and the request. The connection must be refused.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved
+        .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, reserved.local_addr().unwrap().port());
     let control = Control::new(address, FIXTURE_KEY).unwrap();
     assert_eq!(
         control

@@ -64,6 +64,11 @@ async fn a_verified_choice_and_automatic_share_the_same_base() {
             } else {
                 let applied = read_applied(&h.paths.state).unwrap().unwrap();
                 assert_eq!(applied.context_tokens, window);
+                let maximum = rows.map_or(FULL_CONTEXT_TOKENS, |(_, window)| window);
+                assert_eq!(staged(&h.newest_generation()).1, [maximum].into());
+                let row = &chat_model_catalog(&mut client).await.models[0];
+                assert_eq!(row.context_tokens, maximum);
+                assert_eq!(row.context.as_ref().unwrap().default, window);
             }
         }
         assert_eq!(
