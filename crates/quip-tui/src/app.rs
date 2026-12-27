@@ -2657,7 +2657,15 @@ impl App {
                 self.models = models::Controls::default();
                 self.login = login::Login::default();
                 self.usage = None;
-                self.totals.restart();
+                // A repeated attach at the same head must preserve a reset
+                // after a settings change, even if the user switched back.
+                if self
+                    .branch
+                    .as_ref()
+                    .is_none_or(|old| old.id != branch.id || old.head != branch.head)
+                {
+                    self.totals.restart();
+                }
                 if !self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
                     self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
                 }
@@ -3770,7 +3778,7 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        self.totals.read(nodes, self.models.profile());
+        self.totals.read(nodes);
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant
@@ -4912,6 +4920,21 @@ mod tests {
         conservative(&mut state);
         chat_model_update(&mut app, &state, None);
         assert_eq!(announced(&mut app), 2);
+    }
+
+    #[test]
+    fn fallback_notice_uses_the_chat_window_even_with_larger_manual_choices() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        conservative(&mut state);
+        state.context_limit = 872_448;
+        state.context_choices.push(state.context_limit);
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(
+            ceiling_notice(&mut app, 120),
+            [" Context ceiling: 262,144 tokens. Longer chats compact on the next turn."]
+        );
     }
 
     #[test]

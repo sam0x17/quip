@@ -32,6 +32,7 @@ pub const COLD_READ_PERCENT: u8 = 100 - WARM_RESIDENT_PERCENT;
 /// A regular Mac probe schedules one deep validation within eight minutes.
 pub const MAC_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const MAC_HARD_BUDGET: Duration = Duration::from_secs(15 * 60);
+pub(in crate::capacity) const MAC_EXTENDED_HARD_BUDGET: Duration = Duration::from_secs(45 * 60);
 /// Soft and hard time budgets of one quantization tier on Linux.
 pub const LINUX_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const LINUX_HARD_BUDGET: Duration = Duration::from_secs(20 * 60);
@@ -336,8 +337,20 @@ impl TimeBudget {
         Self::new(
             clock,
             Duration::from_secs(20 * 60),
-            Duration::from_secs(45 * 60),
+            MAC_EXTENDED_HARD_BUDGET,
         )
+    }
+
+    /// A resumed explicit search needs to revalidate its last pass and
+    /// still try a new size. Keep the original start and soft deadline.
+    pub(super) fn reserve_mac_refinement(&mut self, needed: Duration) {
+        if self.hard == MAC_HARD_BUDGET && !self.exhausted() && needed > self.remaining() {
+            self.hard = MAC_EXTENDED_HARD_BUDGET;
+        }
+    }
+
+    pub(super) fn mac_refinement_extended(&self) -> bool {
+        self.soft == MAC_SOFT_BUDGET && self.hard == MAC_EXTENDED_HARD_BUDGET
     }
 
     /// 8 minutes soft and 20 hard, for one quantization tier.

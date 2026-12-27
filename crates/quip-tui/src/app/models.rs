@@ -1349,7 +1349,8 @@ impl App {
             self.conservative_context = None;
             return;
         }
-        let limit = state.context_limit;
+        // The largest manual choice can exceed the active chat window.
+        let limit = active_context_window(state);
         let changed = self.conservative_context != Some(limit);
         self.conservative_context = Some(limit);
         let say = if attached {
@@ -3197,6 +3198,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+fn active_context_window(state: &ChatModelState) -> u64 {
+    match state.display.context_tokens {
+        0 => state.context_limit,
+        tokens => tokens.min(state.context_limit),
+    }
+}
+
 /// Whether a chat whose last request used `used` tokens of context compacts
 /// at its next turn, as the `/probe` result reckons it: past the compaction
 /// point the daemon reports for the chat's window, its own ceiling within
@@ -3207,13 +3215,7 @@ fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
         return false;
     }
     let trigger = state.display.context_policy.map_or_else(
-        || {
-            let window = match state.display.context_tokens {
-                0 => state.context_limit,
-                tokens => tokens.min(state.context_limit),
-            };
-            compaction_trigger(window)
-        },
+        || compaction_trigger(active_context_window(state)),
         |policy| policy.trigger_tokens,
     );
     used > trigger

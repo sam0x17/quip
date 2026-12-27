@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- In a local Mac chat, open `/settings` and choose **Review measured
+  capacity plans** to switch between measured limits for all chats.
 - On a Mac with one resident model, `quip capacity plans` lists measured
   choices. Switch with `quip capacity use` after running turns finish.
 - `/statistics` separates generation speed by verified GPU model and card
@@ -1346,6 +1348,15 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Apple Terminal and iTerm2 use solid blocks for both rotating logos
+  and a continuous context bar to avoid gaps between characters.
+- After a reconnect, the footer can show `tok/s` from recent matching
+  replies. Speed takes priority over the longer model name and idle timer.
+- A lower probe result sets Auto. The Context picker still offers larger
+  windows that fit the managed Mac engine or shared Linux cache.
+- On Mac, `quip probe` uses memory peaks to guide retries after a miss.
+  It narrows the gap in 4,096-token steps and reports untested sizes if
+  time runs out. Predicted windows no longer appear as measured.
 - When a message arrives as a chat starts waiting for a child or an
   answer, repeating the same wait now keeps the original deadline
   and lets the chat go idle again.

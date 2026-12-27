@@ -128,6 +128,20 @@ impl Environment {
         self.get(name).is_some_and(|value| !value.is_empty())
     }
 
+    /// Some fonts leave gaps between rows of Braille or draw half circles
+    /// shorter than the adjacent blocks. Choose glyphs on the client, even
+    /// when the chat is remote. An inherited iTerm session can outlive it.
+    fn solid_glyphs(&self) -> bool {
+        if self.lower("TERM").contains("ghostty") || self.present("GHOSTTY_RESOURCES_DIR") {
+            return false;
+        }
+        match self.lower("TERM_PROGRAM").as_str() {
+            "apple_terminal" | "iterm.app" | "iterm2" => true,
+            "" => self.present("ITERM_SESSION_ID"),
+            _ => false,
+        }
+    }
+
     /// OSC 22 names for a pointing hand on direct terminal connections.
     /// Multiplexers may inherit the outer terminal's environment.
     pub(crate) fn hand_cursor(&self) -> Option<&'static str> {
@@ -317,6 +331,7 @@ fn forwards_hyperlinks(features: Option<&str>) -> bool {
 /// frame, and at most once.
 pub(crate) struct Detector {
     environment: Environment,
+    pub(crate) solid_glyphs: bool,
     /// tmux's answer, once it has been asked.
     tmux_features: Option<Option<String>>,
     ask_tmux: fn() -> Option<String>,
@@ -325,6 +340,7 @@ pub(crate) struct Detector {
 impl Detector {
     pub(crate) fn new(environment: Environment, ask_tmux: fn() -> Option<String>) -> Self {
         Self {
+            solid_glyphs: environment.solid_glyphs(),
             environment,
             tmux_features: None,
             ask_tmux,
@@ -352,6 +368,7 @@ impl Detector {
             environment,
             tmux_features,
             ask_tmux,
+            ..
         } = self;
         resolve(environment, preferences, || {
             tmux_features.get_or_insert_with(*ask_tmux).clone()

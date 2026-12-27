@@ -21,7 +21,9 @@ pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::clean_cache;
 #[cfg(target_os = "macos")]
 pub use managed::exclude_existing_caches;
-pub(crate) use managed::{ChildLoad, ManagedInference, ManagedRoute, installed_models};
+pub(crate) use managed::{
+    ChildLoad, ManagedInference, ManagedRoute, installed_models, plan_has_peers,
+};
 pub use managed::{
     ManagedOmlxPlan, clean_offline_cache, has_cache, maximum_instances,
     maximum_instances_with_reserve,

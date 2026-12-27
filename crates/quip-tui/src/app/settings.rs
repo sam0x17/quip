@@ -4,6 +4,7 @@ mod gpus;
 pub(super) mod immediate;
 mod info;
 mod levels;
+mod plans;
 mod prompt;
 mod tabs;
 use tabs::Tab;
@@ -295,6 +296,7 @@ pub(super) struct Modal {
     inspection: tabs::Inspection,
     path: PathBuf,
     session: Arc<dyn Session>,
+    read_plans: Option<Arc<crate::settings::ReadPlans>>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
     instance_report: Option<InstanceReport>,
@@ -357,6 +359,7 @@ enum Mode {
     /// The proposed replacement lives only on this confirmation page.
     ReplaceRows(Box<Draft>),
     CheckRows,
+    Plans(plans::Panel),
     Gpus,
     Unavailable(&'static str, &'static str),
     /// A read-only explanation the host wrote.
@@ -489,6 +492,13 @@ impl Modal {
             instance_report,
             memory,
             hardware_probe,
+            read_plans: if paths.is_remote()
+                || overview.backend.mode != crate::settings::BackendMode::ManagedOmlx
+            {
+                None
+            } else {
+                Arc::clone(&session).measured_plans()
+            },
             session,
             overview,
             live: Live {
@@ -730,6 +740,7 @@ impl Modal {
     /// could keep the panel over the picker indefinitely.
     pub(super) fn polling(&self, attached: bool) -> bool {
         self.pending()
+            || matches!(&self.mode, Mode::Plans(panel) if panel.reading())
             || self.gpus.as_ref().is_some_and(gpus::Panel::reading)
             || attached && (self.refreshing() || self.inspection.pending())
     }
@@ -737,7 +748,7 @@ impl Modal {
     /// Did the save, inventory read or daemon profile change the panel?
     pub(super) fn progress_changed(&mut self) -> bool {
         let refreshed = self.poll_profile() | self.inspection.poll();
-        let inventory = self.poll_gpus();
+        let inventory = self.poll_gpus() | self.poll_plans();
         let progressed = self.result.as_mut().is_some_and(|save| {
             if save.progress.has_changed().unwrap_or(false) {
                 save.progress.borrow_and_update();
@@ -878,6 +889,7 @@ impl Modal {
             Mode::Instances => self.instance_options().len(),
             Mode::ReplaceRows(_) => PLAN_CHOICES.len(),
             Mode::CheckRows => CHECK_PLAN_CHOICES.len(),
+            Mode::Plans(ref panel) => panel.page().options.len(),
             Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
             Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
@@ -1151,6 +1163,7 @@ impl Modal {
                 });
             }
             Mode::Instances => self.select_instances(),
+            Mode::Plans(_) => self.select_plan(),
             Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::ReplaceRows(_) => self.confirm_replacement(),
             Mode::CheckRows => match self.selected {
@@ -1261,6 +1274,13 @@ impl Modal {
     }
 
     fn back(&mut self) {
+        if let Mode::Plans(panel) = &mut self.mode
+            && panel.go_back()
+        {
+            self.selected = 0;
+            self.hit_rows.clear();
+            return;
+        }
         let parent = match &self.mode {
             Mode::Agents(agents::Page::Files | agents::Page::Workspace) => {
                 Mode::Agents(agents::Page::Permissions)
@@ -1276,7 +1296,7 @@ impl Modal {
             {
                 Mode::Memory
             }
-            Mode::ReplaceRows(_) | Mode::InstanceChange(_) => Mode::Instances,
+            Mode::ReplaceRows(_) | Mode::InstanceChange(_) | Mode::Plans(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
             Mode::Gpus => return self.leave_gpus(),
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_) | Field::Reasoning(_)) => {
@@ -1368,6 +1388,9 @@ impl Modal {
             options.push("Automatic".into());
             options.extend((1..=self.max_instances.unwrap_or_default()).map(|n| n.to_string()));
         }
+        if self.read_plans.is_some() {
+            options.push("Review measured capacity plans…".into());
+        }
         options
     }
 
@@ -1410,6 +1433,11 @@ impl Modal {
     }
 
     fn select_instances(&mut self) {
+        if let Some(read) = self.read_plans.clone()
+            && self.selected + 1 == self.instance_options().len()
+        {
+            return self.open_plans(read);
+        }
         if self.draft.fixed_rows.is_some() {
             return self.select_replacement();
         }
@@ -1895,7 +1923,11 @@ impl Modal {
                         }
                         None => format!("{} (RAM limit {limit})", managed.instances),
                     };
-                    format!("Separate model instances: {instances}")
+                    if self.read_plans.is_some() {
+                        format!("Capacity plan and model copies: {instances}")
+                    } else {
+                        format!("Separate model instances: {instances}")
+                    }
                 }
                 None => format!("Separate model instances: {unmanaged}"),
             },
@@ -2046,7 +2078,9 @@ impl Modal {
                 options: self.instance_options(),
                 note: None,
             },
+            Mode::Instances if self.read_plans.is_some() => page("Capacity plan or separate model copies", self.instance_options()),
             Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
+            Mode::Plans(panel) => panel.page(),
             Mode::CheckRows => ListPage {
                 title: "Check the saved plan?".into(),
                 context: vec![
@@ -2305,6 +2339,7 @@ impl Modal {
                 | Mode::InstanceChange(_)
                 | Mode::ReplaceRows(_)
                 | Mode::CheckRows
+                | Mode::Plans(_)
                 | Mode::Memory
                 | Mode::MemoryChange(_)
                 | Mode::Gpus
@@ -2526,6 +2561,21 @@ impl Modal {
                 remove: false,
                 ..rows
             });
+        self.submit_operation(applies_saved, reviewed, move |control| {
+            if probe {
+                session.save_and_probe(draft, control)
+            } else {
+                session.save_with_progress(draft, control)
+            }
+        });
+    }
+
+    fn submit_operation(
+        &mut self,
+        reload: bool,
+        reviewed: Option<FixedRows>,
+        start: impl FnOnce(SaveControl) -> crate::settings::SaveFuture + Send + 'static,
+    ) {
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -2554,12 +2604,7 @@ impl Modal {
                     }
                 }
             }
-            let saved = if probe {
-                session.save_and_probe(draft, control)
-            } else {
-                session.save_with_progress(draft, control)
-            };
-            let mut outcome = match saved.await {
+            let mut outcome = match start(control).await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: applied.retry.is_none(),
@@ -2567,7 +2612,7 @@ impl Modal {
                     saved: applied.retry,
                     appearance: None,
                     theme: None,
-                    reload: applies_saved,
+                    reload,
                 },
                 Err(message) => Outcome {
                     message,
@@ -2769,6 +2814,10 @@ pub(super) fn progress_rows(
             width,
             accent,
         ),
+        SaveStatus::ChangingPlan(step) => {
+            push_text(&mut rows, "Changing capacity plan…", " ", width, accent);
+            push_words(&mut rows, step, " ", width, muted);
+        }
         SaveStatus::Cancelling => push_text(&mut rows, "Cancelling...", " ", width, muted),
         SaveStatus::Transfer {
             phase,
@@ -2811,7 +2860,10 @@ pub(super) fn progress_rows(
             rows.extend(progress);
         }
     }
-    if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+    if matches!(
+        state,
+        SaveStatus::Preparing | SaveStatus::Transfer { .. } | SaveStatus::ChangingPlan(_)
+    ) {
         rows.push(hint(&[(cancel, "cancel")], muted));
     }
 
@@ -3163,6 +3215,7 @@ pub(super) fn managed_source() -> Arc<dyn Source> {
 #[cfg(test)]
 mod tests {
     mod gpus;
+    mod plans;
 
     use super::*;
     use crate::settings::{
@@ -3172,7 +3225,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// How long the CLI says a Mac probe takes.
-    const MAC_PROBE: &str = "about 8 minutes, 15-minute measurement limit including retries";
+    const MAC_PROBE: &str = "about 8 minutes, limit 15 minutes or 45 on a slow retry";
 
     pub(super) struct Host {
         initial: Draft,
@@ -3187,6 +3240,7 @@ mod tests {
     }
 
     struct HostSession {
+        plans: Option<Arc<crate::settings::ReadPlans>>,
         inventory: Mutex<Option<crate::settings::GpuFuture>>,
         saved: Mutex<Vec<Option<Draft>>>,
         /// Saves that then started a context probe.
@@ -3223,6 +3277,10 @@ mod tests {
     }
 
     impl Session for HostSession {
+        fn measured_plans(self: Arc<Self>) -> Option<Arc<crate::settings::ReadPlans>> {
+            self.plans.clone()
+        }
+
         fn model_setup_command(&self, model: &str) -> Option<String> {
             Some(format!("quip setup --linux-candidate --model {model}"))
         }
@@ -3292,6 +3350,7 @@ mod tests {
             hardware_probe: None,
             overview: Overview::default(),
             session: Arc::new(HostSession {
+                plans: None,
                 inventory: Mutex::new(None),
                 saved: Mutex::new(Vec::new()),
                 probed: Mutex::new(Vec::new()),
@@ -4733,8 +4792,8 @@ mod tests {
             assert!(
                 text.contains(
                     "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
-                     until it is measured again (about 8 minutes, 15-minute measurement \
-                     limit including retries)."
+                     until it is measured again (about 8 minutes, limit 15 minutes or 45 \
+                     on a slow retry)."
                 ),
                 "{text}"
             );
@@ -4837,8 +4896,8 @@ mod tests {
             assert!(
                 text.contains(
                     "Automatic runs 1 instance, the measured count, until a probe measures the \
-                     recommended 2 (about 8 minutes, 15-minute measurement \
-                     limit including retries)."
+                     recommended 2 (about 8 minutes, limit 15 minutes or 45 \
+                     on a slow retry)."
                 ),
                 "{text}"
             );
@@ -5222,8 +5281,8 @@ mod tests {
             assert!(
                 shown.contains(
                     "SSD-backed embeddings has no measurement at this instance count. Quip uses \
-                     262,144 until it is measured (about 8 minutes, 15-minute measurement \
-                     limit including retries)."
+                     262,144 until it is measured (about 8 minutes, limit 15 minutes or 45 \
+                     on a slow retry)."
                 ),
                 "{shown}"
             );

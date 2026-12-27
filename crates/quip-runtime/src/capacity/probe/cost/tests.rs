@@ -331,6 +331,23 @@ fn load_costs_start_at_90_and_5_seconds_and_take_the_last_measured_load_of_each_
 }
 
 #[test]
+fn a_slow_mac_resume_keeps_one_deadline_from_the_start() {
+    let clock = Arc::new(ManualClock::at(Duration::from_secs(3_600)));
+    let mut budget = TimeBudget::mac(clock.clone());
+    clock.advance(Duration::from_secs(300));
+    budget.reserve_mac_refinement(Duration::from_secs(600));
+    assert_eq!(budget.remaining(), Duration::from_secs(600));
+    budget.reserve_mac_refinement(Duration::from_secs(601));
+    assert_eq!(budget.remaining(), Duration::from_secs(40 * 60));
+    assert_eq!(budget.soft_remaining(), Duration::from_secs(180));
+    clock.advance(Duration::from_secs(20 * 60));
+    budget.reserve_mac_refinement(Duration::from_secs(30 * 60));
+    assert_eq!(budget.remaining(), Duration::from_secs(20 * 60));
+    clock.advance(Duration::from_secs(20 * 60));
+    assert!(budget.exhausted());
+}
+
+#[test]
 fn a_time_budget_follows_its_clock() {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(3_600)));
     let budget = TimeBudget::linux(clock.clone());

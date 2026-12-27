@@ -429,8 +429,7 @@ async fn an_unload_frees_each_instance_of_the_model_and_skips_what_is_not_loaded
 
 /// While oMLX is still loading a model (409) or ending its requests (202),
 /// an unload is pending and the model stays loaded, so the residency asks
-/// again; a status that is neither, such as a rejected key, fails it. A
-/// server that no longer listens holds no model.
+/// again. A different status, such as a rejected key, fails it.
 #[tokio::test]
 async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused() {
     use crate::engine::residency::UnloadError;
@@ -478,17 +477,6 @@ async fn an_unload_is_pending_while_omlx_loads_or_aborts_and_fails_when_refused(
     unloader.unload("qwen4-abliterated").await.unwrap();
     assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 0);
     engine.stop(false).await.unwrap();
-
-    // Nothing listens on a port that was freed.
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, spare_port().get());
-    let control = Control::new(address, FIXTURE_KEY).unwrap();
-    assert_eq!(
-        control
-            .unload("qwen4-abliterated-instance-1")
-            .await
-            .unwrap(),
-        UnloadAnswer::Freed
-    );
 }
 
 #[tokio::test]

@@ -20,19 +20,26 @@ where
             .map_or(30, |ms| ms.div_ceil(1000))
     }
 
-    /// Price successive reserve misses with the search's actual rounding,
-    /// stopping rules and count. Budget decisions still use validation_time.
+    /// Price ordinary retries after reserve misses. A resumed search
+    /// instead expects the earlier pass to hold and tests larger midpoints.
     fn price_retries(&self, eta: &mut ProbeEstimate, search: &MacSearch, fallback: Option<u64>) {
         let mut scenario = search.clone();
-        let overhead = self.load_seconds() + 10;
+        let growing = self.state.resuming && search.validations() == 0
+            || self.state.refining && search.validated().is_some();
+        let (outcome, overhead) = if growing {
+            (MacValidation::Passed { peak_bytes: None }, 10)
+        } else {
+            (MacValidation::ContractAbort, self.load_seconds() + 10)
+        };
         while scenario.candidate().is_some() {
-            scenario.record(MacValidation::ContractAbort, |_| false);
+            scenario.record(outcome, |_| false);
             if let Some(next) = scenario.candidate() {
                 eta.retries
                     .push(next.saturating_sub(VALIDATION_MARGIN_TOKENS), overhead);
             }
         }
-        if search.validated().is_none()
+        if !growing
+            && search.validated().is_none()
             && let Some(tokens) = fallback
         {
             eta.retries.push(tokens, overhead);

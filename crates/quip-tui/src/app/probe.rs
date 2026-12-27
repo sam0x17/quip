@@ -871,8 +871,8 @@ impl Modal {
                                 "The SSD comparison has a 45-minute measurement limit \
                                  including retries."
                             } else {
-                                "About 8 minutes, with a 15-minute measurement limit \
-                                 including retries."
+                                "About 8 minutes. Allow up to 15 minutes, or up to 45 \
+                                 when resuming a slow context search."
                             },
                             "Allow extra time for running work to finish and for model shutdown \
                              and restart.",

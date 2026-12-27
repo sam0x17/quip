@@ -221,20 +221,77 @@ async fn streaming_status(reply: bool) {
     assert!(current_receipt(&state, &mac_target(instances, None).profile).is_none());
 }
 
-#[tokio::test]
-async fn two_reserve_misses_shorten_the_remaining_probe_forecast() {
-    let (_root, state) = state();
-    let instances = InstancePolicy::Pinned(1);
+fn slow_mac() -> MacScript {
     let mut script = MacScript {
         abort_above: Some(800_000),
         prefill: 1_400.0,
         ..MacScript::default()
     };
-    // An explicit SSD comparison retains the extended clock. After
-    // both misses there is too little time left to compare.
     script.resident =
         script.budget() - script.unloaded - 1_003_520 * script.calibration_bytes_per_token;
-    let mut probe = mac_probe(script, instances, true);
+    script
+}
+
+#[tokio::test]
+async fn a_slow_explicit_mac_resume_rechecks_and_still_advances() {
+    let (_root, state) = state();
+    let instances = InstancePolicy::Pinned(1);
+    let target = mac_target(instances, None);
+    for (id, compare, expected, best) in [
+        (
+            "initial",
+            true,
+            &[1_003_520, 876_544, 765_952, 819_200][..],
+            765_952,
+        ),
+        (
+            "resumed",
+            false,
+            &[765_952, 790_528, 802_816, 794_624][..],
+            794_624,
+        ),
+        ("final", false, &[794_624, 798_720][..], 798_720),
+    ] {
+        let mut probe = mac_probe(slow_mac(), instances, compare);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request(id, target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied);
+        assert_eq!(validations(&probe.world), expected);
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, best);
+        if !compare {
+            let first = run
+                .progress
+                .iter()
+                .find(|p| p.step.detail.starts_with("Validating "))
+                .unwrap();
+            assert!(
+                first
+                    .step
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("45-minute total limit")
+            );
+            let eta = first.probe_eta(first.step_started.unwrap()).unwrap();
+            assert!(eta.seconds < 15 * 60);
+            assert!((15 * 60..=45 * 60).contains(&eta.with_retries_seconds));
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_reserve_misses_shorten_the_remaining_probe_forecast() {
+    let (_root, state) = state();
+    let instances = InstancePolicy::Pinned(1);
+    // An explicit SSD comparison retains the extended clock. After
+    // both misses there is too little time left to compare.
+    let mut probe = mac_probe(slow_mac(), instances, true);
     let run = probe_run(
         &state,
         Production::default(),
@@ -244,25 +301,37 @@ async fn two_reserve_misses_shorten_the_remaining_probe_forecast() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied);
-    assert_eq!(validations(&probe.world), [1_003_520, 876_544, 765_952]);
+    let contexts = validations(&probe.world);
+    assert_eq!(contexts, [1_003_520, 876_544, 765_952, 819_200]);
+    // The next larger trial missed. Preserve the best pass and tell
+    // the next run how much uncertainty remains.
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.decision.context_tokens, 765_952);
+    assert!(
+        report
+            .decision
+            .limited_by
+            .contains("770,048 to 815,104 tokens untested")
+    );
     let forecasts: Vec<_> = run
         .progress
         .iter()
         .filter(|p| p.step.detail.starts_with("Validating "))
         .map(|p| p.probe_eta(p.step_started.unwrap()).unwrap())
         .collect();
-    assert_eq!(forecasts.len(), 3);
-    // With a 21s reload per miss, about 12 min on a first pass or
-    // 32 min with both retries. Earlier work drops out on each miss.
-    for (eta, ordinary, retry) in [
-        (forecasts[0], 730..=755, 1_930..=1_980),
-        (forecasts[1], 635..=663, 1_195..=1_235),
-        (forecasts[2], 555..=583, 555..=583),
-    ] {
-        assert!(ordinary.contains(&eta.seconds), "{eta:?}");
-        assert!(retry.contains(&eta.with_retries_seconds), "{eta:?}");
+    assert_eq!(forecasts.len(), contexts.len());
+    // Each forecast prices the actual upcoming depth. After two
+    // failures, a pass allows the search to move up again.
+    for (&context, eta) in contexts.iter().zip(&forecasts) {
+        let seconds = (context - VALIDATION_MARGIN_TOKENS).div_ceil(1_400);
+        assert!((seconds..=seconds + 60).contains(&eta.seconds), "{eta:?}");
+        assert!(eta.with_retries_seconds >= eta.seconds, "{eta:?}");
     }
-    assert_eq!(forecasts[2].seconds, forecasts[2].with_retries_seconds);
+    assert!(forecasts[0].with_retries_seconds > forecasts[1].with_retries_seconds);
+    assert!(forecasts[1].with_retries_seconds > forecasts[2].with_retries_seconds);
+    assert!(forecasts[2].seconds < forecasts[3].seconds);
 }
 
 #[tokio::test]
@@ -376,4 +445,62 @@ async fn live_speed_changes_ssd_cost_but_not_its_admission() {
     assert_eq!(forecast(450, 1_000), 30);
     assert!(forecast(600, 1_000) > forecast(600, 3_000) + 400);
     assert!(forecast(600, 3_000) > 230);
+}
+
+#[tokio::test]
+async fn explicit_resume_accounts_for_real_prefill_after_reusing_calibrations() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let prior = measured_after_reserve_failures(&state, &target).await;
+    let mut probe = mac_probe(
+        MacScript {
+            prefill: 950.0,
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("slower", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied);
+    let trials = validations(&probe.world);
+    assert_eq!(trials[0], prior.context_tokens);
+    assert_eq!(trials[1], 475_136);
+    assert!(
+        applied_receipt(&state, &target, 1).context_tokens >= trials[1],
+        "{trials:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_resume_drops_the_previous_miss_after_more_memory_becomes_available() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    measured_after_reserve_failures(&state, &target).await;
+    let mut probe = mac_probe(
+        MacScript {
+            free_percent: 90,
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("roomier", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied);
+    let trials = validations(&probe.world);
+    assert!(trials[0] > 507_904, "{trials:?}");
+    assert!(applied_receipt(&state, &target, 1).context_tokens > 507_904);
 }

@@ -1,7 +1,7 @@
 //! Whole-probe timing for the progress display. This never changes the
 //! search, the time budget, or how much work the engine accepts.
 
-use crate::capacity::probe::search::MAX_MAC_VALIDATIONS;
+use crate::capacity::probe::search::MAX_MAC_REFINED_VALIDATIONS;
 use quip_types::CapacityProbeEta;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ impl Work {
 
 // The first Mac validation is already priced. Allow the remaining
 // validations and one recheck of the largest calibration.
-const MAX_RETRIES: usize = MAX_MAC_VALIDATIONS as usize;
+const MAX_RETRIES: usize = MAX_MAC_REFINED_VALIDATIONS as usize;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Retries {

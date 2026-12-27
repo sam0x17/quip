@@ -554,7 +554,26 @@ pub type GpuOpen = dyn Fn() -> GpuSnapshotFuture + Send + Sync;
 pub type GpuSnapshotFuture = Pin<Box<dyn Future<Output = Result<Snapshot, String>> + Send>>;
 pub type GpuEstimate = Pin<Box<dyn Future<Output = GpuCapacity> + Send>>;
 
+/// A local editor opens this view only on request. The host retains the
+/// reviewed settings stamp in the one-shot callback, outside the draft.
+pub type ReadPlans = dyn Fn() -> PlansFuture + Send + Sync;
+pub type PlansFuture = Pin<Box<dyn Future<Output = Result<MeasuredPlans, String>> + Send>>;
+pub type SwitchPlan = dyn FnOnce(Option<(u8, u64)>, SaveControl) -> SaveFuture + Send + Sync;
+
+pub struct MeasuredPlans {
+    pub model: String,
+    pub saved: Option<(u8, u64)>,
+    pub automatic: u64,
+    pub fixed: Option<(u8, u64)>,
+    pub switch: Box<SwitchPlan>,
+}
+
 pub trait Session: Send + Sync {
+    /// Only a local editor with a managed Mac engine can change plans.
+    fn measured_plans(self: Arc<Self>) -> Option<Arc<ReadPlans>> {
+        None
+    }
+
     /// A local command for the selected catalog model and this settings profile.
     fn model_setup_command(&self, _model: &str) -> Option<String> {
         None
@@ -634,7 +653,7 @@ pub struct Applied {
     pub retry: Option<Draft>,
 }
 
-/// Progress of one settings save. Only preparation and model transfer can be cancelled.
+/// Progress of a save or a daemon-managed change of capacity plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveStatus {
     Preparing,
@@ -650,6 +669,7 @@ pub enum SaveStatus {
     },
     Cancelling,
     Applying,
+    ChangingPlan(&'static str),
 }
 
 #[derive(Clone)]
@@ -787,9 +807,26 @@ impl SaveControl {
         });
     }
 
+    /// Once the daemon acknowledges a plan change, cancellation targets
+    /// just that run. A pending cancellation wins over later updates.
+    pub fn plan_progress(&self, step: &'static str) {
+        self.status.send_if_modified(|state| {
+            if matches!(state, SaveStatus::Applying | SaveStatus::ChangingPlan(_))
+                && *state != SaveStatus::ChangingPlan(step)
+            {
+                *state = SaveStatus::ChangingPlan(step);
+                return true;
+            }
+            false
+        });
+    }
+
     pub(crate) fn cancel(&self) {
         self.status.send_if_modified(|state| {
-            if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+            if matches!(
+                state,
+                SaveStatus::Preparing | SaveStatus::Transfer { .. } | SaveStatus::ChangingPlan(_)
+            ) {
                 self.cancellation.cancel();
                 self.notice_shown
                     .lock()

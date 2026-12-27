@@ -16,7 +16,7 @@ pub(super) struct ReserveMiss {
     model: String,
     original_run: String,
     measured_at_ms: TimestampMs,
-    failed: u64,
+    pub(super) failed: u64,
     pub(super) passed: u64,
     profile: String,
     receipt: String,
@@ -78,11 +78,17 @@ pub(super) fn breached_limit(report: &super::CapacityProbeReport, step: &super::
 
 impl ReserveMiss {
     fn validate(&self) -> Result<(), &'static str> {
+        if !records::valid_receipt_digest(Some(&self.receipt)) {
+            return Err("invalid Mac validation receipt");
+        }
+        self.validate_observation()
+    }
+
+    fn validate_observation(&self) -> Result<(), &'static str> {
         records::check_run_id(&self.original_run)?;
         if self.schema_version != 1
             || self.probe_version != super::probe::search::PROBE_VERSION
             || !records::valid_receipt_digest(Some(&self.profile))
-            || !records::valid_receipt_digest(Some(&self.receipt))
             || self.passed == 0
             || self.failed <= self.passed
             || !self.passed.is_multiple_of(super::plan::GRANULARITY)
@@ -93,17 +99,18 @@ impl ReserveMiss {
         Ok(())
     }
 
-    pub(super) fn new(receipt: &CapacityReceipt, run_id: &str, failed: u64) -> Self {
+    pub(super) fn observed(report: &super::CapacityProbeReport, failed: u64) -> Self {
         Self {
             schema_version: 1,
-            probe_version: super::probe::search::PROBE_VERSION,
-            model: receipt.profile.model.clone(),
-            original_run: run_id.to_owned(),
-            measured_at_ms: receipt.measured_at_ms,
+            probe_version: report.probe_version,
+            model: report.profile.model.clone(),
+            original_run: report.run_id.clone(),
+            measured_at_ms: report.measured_at_ms,
             failed,
-            passed: receipt.context_tokens,
-            profile: receipt.profile.digest(),
-            receipt: receipt.digest(),
+            passed: report.decision.context_tokens,
+            profile: report.profile.digest(),
+            // Bind to the new receipt only after a fresh validation.
+            receipt: String::new(),
         }
     }
 
@@ -113,7 +120,7 @@ impl ReserveMiss {
     }
 
     pub(super) fn matches(&self, receipt: &CapacityReceipt, limit: u64, now: TimestampMs) -> bool {
-        self.validate().is_ok()
+        self.validate_observation().is_ok()
             && self.passed == receipt.context_tokens
             && self.failed <= limit
             && self.profile == receipt.profile.digest()

@@ -36,6 +36,7 @@ fn help_distinguishes_ordinary_mac_measurements_from_extended_checks() {
     for text in [
         "Probing is optional.",
         "about 8 minutes with a 15-minute limit including retries",
+        "Resuming a slow context search can take up to 45 minutes.",
         "SSD comparisons and full-context trials allow 45 minutes each",
         "Allow extra time for running work to finish and for model shutdown and restart.",
     ] {

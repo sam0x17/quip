@@ -32,13 +32,9 @@ pub fn mac_plans(paths: &RuntimePaths) -> crate::Result<MacPlans> {
         .and_then(|store| store.load())
         .map_err(state)?;
     let model = &managed(&snapshot.settings).map_err(state)?.model;
-    let others = crate::engine::omlx::installed_models(&snapshot.settings, &paths.config, model);
-    let (plans, _) = available(
-        &snapshot,
-        &paths.state,
-        &HostFacts::detect(),
-        !others.is_empty(),
-    )?;
+    let others = crate::engine::omlx::plan_has_peers(&snapshot.settings, &paths.config, model)
+        .map_err(state)?;
+    let (plans, _) = available(&snapshot, &paths.state, &HostFacts::detect(), others)?;
     Ok(plans)
 }
 

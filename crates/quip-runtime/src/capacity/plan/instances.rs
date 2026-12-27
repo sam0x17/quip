@@ -103,10 +103,14 @@ impl InstanceCost {
         Self {
             resident_bytes: cost.resident_bytes,
             bytes_per_token: cost.bytes_per_token,
-            // A report can also contain the estimate used after a bad fit.
-            // Only the ordinary count row records whether the slope was fitted.
+            // Only a verified ordinary row identifies a measured window.
+            // Old reports could flag the prediction before validation.
             measured: report.alternatives.iter().any(|row| {
-                row.instances == Some(count) && row.ple_ssd_offload.is_none() && row.measured
+                row.instances == Some(count)
+                    && row.ple_ssd_offload.is_none()
+                    && row.measured
+                    && row.available
+                    && row.context_tokens == Some(decision.context_tokens)
             }),
         }
     }
@@ -227,7 +231,10 @@ pub(crate) fn plan_mac_with_reserve(
                 ple_ssd_offload: None,
                 quantization: None,
                 available: k <= maximum && tokens.is_some(),
-                measured: inputs.cost.measured,
+                // The slope can be measured while every context in
+                // this plan is still a forecast. A probe records the
+                // depth that passed once the actual run finishes.
+                measured: false,
                 context_tokens: tokens.filter(|_| k <= maximum),
                 reason,
                 resident_bytes: None,
