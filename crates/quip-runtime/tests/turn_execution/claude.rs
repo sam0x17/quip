@@ -19,22 +19,9 @@ async fn resume_until_blocked(client: &mut Client, blocked: &Run) -> Run {
         run_id: blocked.id,
         expected_epoch: blocked.epoch,
     });
+    let receipt = accept_turn(client, ClientAction::ResumeTurn(Box::new(request))).await;
+    assert_eq!(receipt_run(&receipt).id, blocked.id);
     bounded(async {
-        loop {
-            match client
-                .request(ClientAction::ResumeTurn(Box::new(request.clone())))
-                .await
-            {
-                Ok(response) => {
-                    assert_eq!(receipt_run(&command(response)).id, blocked.id);
-                    break;
-                }
-                Err(RuntimeError::Remote(error))
-                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING => {}
-                Err(error) => panic!("resume failed: {error}"),
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
         loop {
             let run = get_run(client, blocked.id).await;
             if run.epoch > blocked.epoch && run.state == RunState::Blocked {

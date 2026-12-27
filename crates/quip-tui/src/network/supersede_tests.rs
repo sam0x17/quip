@@ -87,13 +87,22 @@ check_goal: None,
 /// again, such as the active-run limit, keeps the daemon's own text.
 #[tokio::test]
 async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are() {
+    submit_while_finishing(Some(RunLease {
+        run_id: RunId::new(),
+        epoch: 3,
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn an_ordinary_follow_up_waits_on_the_same_connection_for_a_finishing_executor() {
+    submit_while_finishing(None).await;
+}
+
+async fn submit_while_finishing(supersede: Option<RunLease>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
-        let lease = RunLease {
-            run_id: RunId::new(),
-            epoch: 3,
-        };
         let limit = "active-run limit reached; retry the same command ID";
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
@@ -102,6 +111,9 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
             let ClientAction::StartTurn(sent) = &first.action else {
                 panic!("expected a turn");
             };
+            assert!(matches!(
+                &sent.command, Command::BeginTurn { supersede: lease, .. } if *lease == supersede
+            ));
             let sent = sent.clone();
             reply_result(
                 &mut stream,
@@ -120,6 +132,14 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
                 Err(ProtocolError::new(ErrorCode::Busy, EXECUTOR_FINISHING)),
             )
             .await;
+            let third = read_request(&mut stream).await;
+            assert!(matches!(&third.action, ClientAction::StartTurn(command) if *command == sent));
+            reply_result(
+                &mut stream,
+                &third,
+                Err(ProtocolError::new(ErrorCode::Busy, limit)),
+            )
+            .await;
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
@@ -135,7 +155,7 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
                 branch,
                 text: "start over".into(),
                 attachments: Vec::new(),
-                supersede: Some(lease),
+                supersede,
             })
             .await
             .unwrap();
@@ -146,6 +166,9 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
         assert!(matches!(rx.recv().await, Some(Update::Status(status))
             if status == supersede::WAITING));
         assert!(worker.pending.is_some(), "the prompt was dropped");
+        worker.finish_pending().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status != supersede::WAITING && status.contains(limit)));
         server.await.unwrap();
     })
     .await

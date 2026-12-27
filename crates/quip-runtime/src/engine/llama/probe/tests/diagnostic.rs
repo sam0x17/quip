@@ -242,6 +242,19 @@ async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
             measurement.joint_decode_tokens,
             [vec![297; count as usize], vec![297; count as usize]]
         );
+        for burst in 0..2 {
+            let rates = measurement.joint_decode_rates(burst).unwrap();
+            let seconds = rates.elapsed.as_secs_f64();
+            assert!(seconds > 0.0);
+            assert_eq!(
+                rates.slot_tokens_per_second,
+                vec![297.0 / seconds; usize::from(count)]
+            );
+            assert_eq!(
+                rates.aggregate_tokens_per_second,
+                297.0 * f64::from(count) / seconds
+            );
+        }
         if capped {
             let cards = measurement.busy_gpu_growth.unwrap();
             assert_eq!(cards.len(), 2);

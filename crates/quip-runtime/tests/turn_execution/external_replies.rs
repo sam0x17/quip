@@ -510,21 +510,7 @@ async fn supersede(client: &mut Client, root: &Session, paused: &Run, text: &str
         from_queue: None,
         supersede: Some(paused.lease()),
     });
-    let accepted = bounded(async {
-        loop {
-            match client
-                .request(ClientAction::StartTurn(Box::new(replace.clone())))
-                .await
-            {
-                Ok(response) => break command(response),
-                Err(RuntimeError::Remote(error))
-                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING => {}
-                Err(error) => panic!("the replacing turn was refused: {error}"),
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let accepted = accept_turn(client, ClientAction::StartTurn(Box::new(replace))).await;
     let replacing = receipt_run(&accepted);
     assert_ne!(replacing.id, paused.id);
     replacing

@@ -281,6 +281,25 @@ pub struct LocalModelInfo {
     /// older daemons and when the worker cannot size a new request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_windows: Option<ChildWindows>,
+    /// Limit on simultaneous requests at the time of the model query.
+    /// Other chats can already occupy part or all of this capacity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_plan: Option<RequestPlan>,
+}
+
+/// How the serving engine divides context among requests. The selected
+/// chat window and the worker's total budget can differ substantially.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestPlan {
+    /// Context tokens come from one pool.
+    Shared { requests: u32, tokens: u64 },
+    /// Each request occupies a whole row, even with a smaller context.
+    Fixed { requests: u32, tokens: u64 },
+    /// Independent workers each have their own window.
+    Copies { requests: u32, tokens: u64 },
+    /// Only the maximum number of concurrent requests is known.
+    Limit { requests: u32 },
 }
 
 /// Window sizes in tokens. A child has its own prompt and does not
@@ -1368,6 +1387,33 @@ mod tests {
         assert_eq!(decoded.context_tokens, 1_000_000);
         assert!(decoded.images);
         assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), claude);
+    }
+
+    #[test]
+    fn request_plans_are_optional_and_distinguish_shared_and_per_request_limits() {
+        let old = serde_json::json!({"receipt":"measured","resident":true});
+        let info: LocalModelInfo = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(info.request_plan, None);
+        assert_eq!(serde_json::to_value(info).unwrap(), old);
+        let requests = 4;
+        let tokens = 131_072;
+        for (kind, plan) in [
+            ("shared", RequestPlan::Shared { requests, tokens }),
+            ("fixed", RequestPlan::Fixed { requests, tokens }),
+            ("copies", RequestPlan::Copies { requests, tokens }),
+            ("limit", RequestPlan::Limit { requests }),
+        ] {
+            let row = LocalModelInfo {
+                request_plan: Some(plan),
+                ..info
+            };
+            let wire = serde_json::to_value(row).unwrap();
+            let layout = &wire["request_plan"];
+            assert_eq!(layout["kind"], kind);
+            assert_eq!(layout["requests"], requests);
+            assert_eq!(layout.get("tokens").is_some(), kind != "limit");
+            assert_eq!(serde_json::from_value::<LocalModelInfo>(wire).unwrap(), row);
+        }
     }
 
     #[test]

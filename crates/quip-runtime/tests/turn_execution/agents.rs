@@ -3447,13 +3447,11 @@ async fn start_turn(client: &mut Client, session: &Session) -> Run {
     else {
         panic!("expected branch");
     };
-    let receipt = command(
-        ask(
-            client,
-            ClientAction::StartTurn(Box::new(prompt(session, branch.context_revision))),
-        )
-        .await,
-    );
+    let receipt = accept_turn(
+        client,
+        ClientAction::StartTurn(Box::new(prompt(session, branch.context_revision))),
+    )
+    .await;
     receipt_run(&receipt)
 }
 

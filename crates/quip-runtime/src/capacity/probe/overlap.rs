@@ -14,7 +14,11 @@ use crate::capacity::{
 };
 use quip_models::{LlamaSlot, ModelError, OpenAiProvider, ProviderProtocol};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(crate) mod devices;
 pub use devices::GpuGrowth;
@@ -45,8 +49,19 @@ pub struct Target<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub joint_decode_tokens: [Vec<u64>; 2],
+    joint_decode_elapsed: [Option<Duration>; 2],
     pub busy_rss_anon_peak_bytes: [Option<u64>; 2],
     pub busy_gpu_growth: Option<Vec<GpuGrowth>>,
+}
+
+/// Client estimates over the same two slot observations for every stream.
+/// These exclude prefill, queueing and any decoding outside that interval.
+#[derive(Debug, PartialEq)]
+pub struct DecodeRates {
+    pub elapsed: Duration,
+    pub aggregate_tokens_per_second: f64,
+    /// In slot order, starting at zero.
+    pub slot_tokens_per_second: Vec<f64>,
 }
 
 impl Diagnostic {
@@ -57,8 +72,23 @@ impl Diagnostic {
                 first.busy_rss_anon_peak_bytes(),
                 second.busy_rss_anon_peak_bytes(),
             ],
+            joint_decode_elapsed: [first.joint_decode_elapsed, second.joint_decode_elapsed],
             joint_decode_tokens: [first.evidence.joint, second.evidence.joint],
         }
+    }
+
+    /// Rates for burst 0 or 1, when all reads in the selected joint
+    /// interval were timed. Slow polls can affect these estimates.
+    /// They never contribute to plan selection or a saved measurement.
+    pub fn joint_decode_rates(&self, burst: usize) -> Option<DecodeRates> {
+        let elapsed = self.joint_decode_elapsed.get(burst).copied().flatten()?;
+        let tokens = &self.joint_decode_tokens[burst];
+        let seconds = elapsed.as_secs_f64();
+        Some(DecodeRates {
+            elapsed,
+            aggregate_tokens_per_second: tokens.iter().map(|&n| n as f64).sum::<f64>() / seconds,
+            slot_tokens_per_second: tokens.iter().map(|&n| n as f64 / seconds).collect(),
+        })
     }
 }
 
@@ -132,6 +162,7 @@ pub struct Proof {
     allocation_digest: String,
     primary_digest: String,
     evidence: Evidence,
+    joint_decode_elapsed: Option<Duration>,
     gpus: Option<devices::Observed>,
     busy_rss_anon_peak_bytes: Option<u64>,
 }
@@ -333,16 +364,17 @@ impl<'a> Trial<'a> {
     pub fn observe(&mut self, worker: (u32, u64), slots_json: &[u8]) -> Result<bool, OracleError> {
         self.pending_rss_anon = None;
         self.gpus = None;
-        self.observe_slots(worker, slots_json)
+        self.observe_slots(worker, slots_json, None)
     }
 
     fn observe_slots(
         &mut self,
         worker: (u32, u64),
         slots_json: &[u8],
+        read_at: Option<Instant>,
     ) -> Result<bool, OracleError> {
         self.monitor
-            .observe(worker, slots_json)
+            .observe(worker, slots_json, read_at)
             .map_err(|error| OracleError::Backend(error.into()))?;
         Ok(self.monitor.first_decoding())
     }
@@ -352,11 +384,12 @@ impl<'a> Trial<'a> {
         &mut self,
         worker: (u32, u64),
         slots_json: &[u8],
+        read_at: Instant,
         root: LinuxRoot,
         sample: Option<(devices::Poll, Vec<devices::Reading>)>,
     ) -> Result<bool, OracleError> {
         let previous = self.pending_rss_anon.take();
-        let first = self.observe_slots(worker, slots_json)?;
+        let first = self.observe_slots(worker, slots_json, Some(read_at))?;
         // A worker can finish a task between reading /slots and reading
         // its memory. Count a sample only after another poll confirms the
         // same tasks are still active. Never count an unconfirmed tail.
@@ -417,6 +450,7 @@ impl<'a> Trial<'a> {
             allocation_digest: self.target.allocation_digest.into(),
             primary_digest: self.target.primary_digest.into(),
             evidence,
+            joint_decode_elapsed: self.monitor.elapsed(),
             gpus: self.gpus.and_then(devices::Track::finish),
             busy_rss_anon_peak_bytes: self.busy_rss_anon_peak_bytes,
         }))

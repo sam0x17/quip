@@ -2,6 +2,7 @@
 //! enough to route the chat or invent a context ceiling.
 
 use super::*;
+use quip_types::RequestPlan;
 
 fn fixture() -> (App, ChatModelState) {
     let mut app = attached();
@@ -13,11 +14,22 @@ fn fixture() -> (App, ChatModelState) {
 
 fn sizing_fixture() -> (App, ChatModelState) {
     let (mut app, mut state) = fixture();
-    state.models[0].local.as_mut().unwrap().child_windows = Some(quip_types::ChildWindows {
+    let local = state.models[0].local.as_mut().unwrap();
+    local.child_windows = Some(quip_types::ChildWindows {
         minimum: 32_768,
         automatic: Some(65_536),
         maximum: 131_072,
     });
+    local.request_plan = Some(RequestPlan::Fixed {
+        requests: 4,
+        tokens: 524_288,
+    });
+    chat_model_update(&mut app, &state, None);
+    (app, state)
+}
+
+fn pinned_sizing_fixture() -> (App, ChatModelState) {
+    let (mut app, mut state) = sizing_fixture();
     state.preferences.context_tokens = Some(FULL_CONTEXT_TOKENS);
     state.display.context_tokens = FULL_CONTEXT_TOKENS;
     chat_model_update(&mut app, &state, None);
@@ -26,7 +38,7 @@ fn sizing_fixture() -> (App, ChatModelState) {
 
 #[test]
 fn a_dedicated_chat_window_never_sets_the_agent_preview() {
-    let (mut app, mut state) = sizing_fixture();
+    let (mut app, mut state) = pinned_sizing_fixture();
     let (tx, mut rx) = mpsc::channel(4);
     app.command("/effort", &tx);
     let text = panel_text(&app, 120);
@@ -40,6 +52,7 @@ fn a_dedicated_chat_window_never_sets_the_agent_preview() {
     );
     assert!(text.contains("/agents for capacity"), "{text}");
     assert!(text.contains("(pinned)"), "{text}");
+    assert!(!text.contains("Engine plan"), "{text}");
 
     app.models.probing = true;
     let pending = panel_text(&app, 120);
@@ -66,7 +79,7 @@ fn a_dedicated_chat_window_never_sets_the_agent_preview() {
 #[test]
 fn remote_sizing_uses_the_highlighted_model_and_preserves_the_pin_warning() {
     use crate::app::tests::drawn_screen;
-    let (mut app, mut state) = sizing_fixture();
+    let (mut app, mut state) = pinned_sizing_fixture();
     let mut paths =
         quip_runtime::RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap();
     paths.remote = true;
@@ -76,10 +89,15 @@ fn remote_sizing_uses_the_highlighted_model_and_preserves_the_pin_warning() {
         .iter_mut()
         .find(|m| m.id == "qwen4-standard")
         .unwrap();
-    next.local.as_mut().unwrap().child_windows = Some(quip_types::ChildWindows {
+    let local = next.local.as_mut().unwrap();
+    local.child_windows = Some(quip_types::ChildWindows {
         minimum: 16_384,
         automatic: Some(32_768),
         maximum: 65_536,
+    });
+    local.request_plan = Some(RequestPlan::Fixed {
+        requests: 2,
+        tokens: 65_536,
     });
     chat_model_update(&mut app, &state, None);
     let (tx, mut rx) = mpsc::channel(4);
@@ -94,12 +112,17 @@ fn remote_sizing_uses_the_highlighted_model_and_preserves_the_pin_warning() {
             text.contains("Agent window  Auto 32K · up to 64K"),
             "{text}"
         );
+        assert!(
+            text.contains("Engine plan   Up to 2 requests at once · 64K fixed per request"),
+            "{text}"
+        );
         assert!(text.contains("replaces the 1M pin"), "{text}");
     }
     for (width, height) in [(48, 17), (32, 14)] {
         let text = drawn_screen(&mut app, width, height);
         assert!(!text.contains("Agent window"), "{text}");
         assert!(!text.contains("Chat window"), "{text}");
+        assert!(!text.contains("Engine plan"), "{text}");
         assert!(
             text.contains("1M →") || text.contains("replaces the 1M pin"),
             "{text}"
@@ -110,8 +133,88 @@ fn remote_sizing_uses_the_highlighted_model_and_preserves_the_pin_warning() {
 }
 
 #[test]
-fn refreshing_child_sizes_preserves_a_pending_chat_window() {
+fn effort_shows_the_shared_plan_only_after_both_windows_fit() {
+    use crate::app::tests::drawn_screen;
     let (mut app, mut state) = sizing_fixture();
+    state.models[0].provider = "llama.cpp".into();
+    state.models[0].local.as_mut().unwrap().request_plan = Some(RequestPlan::Shared {
+        requests: 4,
+        tokens: 524_288,
+    });
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    let text = drawn_screen(&mut app, 80, 24);
+    assert!(
+        text.contains("Engine plan   Up to 4 requests at once · 512K shared"),
+        "{text}"
+    );
+    for (width, height) in [(80, 20), (48, 40)] {
+        let text = drawn_screen(&mut app, width, height);
+        assert!(text.contains("Chat window   Auto 256K"), "{text}");
+        assert!(text.contains("Agent window  Auto 64K"), "{text}");
+        assert!(text.contains("enter apply"), "{text}");
+        assert!(!text.contains("Engine plan"), "{text}");
+    }
+    app.models.probing = true;
+    assert!(!panel_text(&app, 120).contains("Engine plan"));
+    app.models.probing = false;
+    state.models[0].local.as_mut().unwrap().request_plan = Some(RequestPlan::Copies {
+        requests: 2,
+        tokens: 131_072,
+    });
+    chat_model_update(&mut app, &state, None);
+    let copies = panel_text(&app, 120);
+    assert!(
+        copies.contains("Engine plan   Up to 2 requests at once · 128K per copy"),
+        "{copies}"
+    );
+    for _ in 0..2 {
+        app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    }
+    let draft = panel_text(&app, 120);
+    assert!(draft.contains("(pinned)"), "{draft}");
+    assert!(!draft.contains("Engine plan"), "{draft}");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn missing_or_invalid_plans_leave_both_windows_intact() {
+    let (mut app, mut state) = sizing_fixture();
+    let local = state.models[0].local.as_mut().unwrap();
+    local.pool = Some(quip_types::PoolStatus {
+        max_requests: Some(1),
+        ..Default::default()
+    });
+    local.request_plan = Some(RequestPlan::Limit { requests: 1 });
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    let text = panel_text(&app, 120);
+    let plan = text.lines().find(|line| line.contains("Engine plan"));
+    assert_eq!(plan, Some("  Engine plan   1 request at a time"), "{text}");
+    for plan in [
+        None,
+        Some(RequestPlan::Limit { requests: 0 }),
+        Some(RequestPlan::Limit { requests: 2 }),
+        Some(RequestPlan::Fixed {
+            requests: 1,
+            tokens: 0,
+        }),
+    ] {
+        state.models[0].local.as_mut().unwrap().request_plan = plan;
+        chat_model_update(&mut app, &state, None);
+        let text = panel_text(&app, 120);
+        assert!(text.contains("Chat window   Auto 256K"), "{text}");
+        assert!(text.contains("Agent window  Auto 64K"), "{text}");
+        assert!(!text.contains("Engine plan"), "{text}");
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn refreshing_child_sizes_preserves_a_pending_chat_window() {
+    let (mut app, mut state) = pinned_sizing_fixture();
     let (tx, mut rx) = mpsc::channel(4);
     app.command("/effort", &tx);
     app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
@@ -156,6 +259,7 @@ fn stale_and_older_managed_rows_do_not_guess_a_child_window() {
         chat_model_update(&mut app, &state, None);
         let text = panel_text(&app, 120);
         assert!(!text.contains("Agent window"), "{change} {text}");
+        assert!(!text.contains("Engine plan"), "{change} {text}");
         assert!(text.contains("Context"), "{change} {text}");
     }
 }

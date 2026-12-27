@@ -26,21 +26,80 @@ fn active(counts: &[u64]) -> Value {
 
 fn sample(monitor: &mut Monitor, rows: &Value) {
     monitor
-        .observe(WORKER, rows.to_string().as_bytes())
+        .observe(WORKER, rows.to_string().as_bytes(), None)
+        .unwrap();
+}
+
+fn timed(monitor: &mut Monitor, rows: &Value, at: Instant) {
+    monitor
+        .observe(WORKER, rows.to_string().as_bytes(), Some(at))
         .unwrap();
 }
 
 fn reject(monitor: &mut Monitor, worker: (u32, u64), bytes: &[u8]) {
-    let error = monitor.observe(worker, bytes).unwrap_err();
+    let error = monitor.observe(worker, bytes, None).unwrap_err();
     assert_eq!(monitor.joint(), None);
+    assert_eq!(monitor.elapsed(), None);
     assert!(!monitor.first_decoding());
     let valid = active(&[501, 502]);
     assert_eq!(
-        monitor.observe(WORKER, valid.to_string().as_bytes()),
+        monitor.observe(WORKER, valid.to_string().as_bytes(), None),
         Err(error)
     );
     assert_eq!(monitor.joint(), None);
     assert!(!monitor.first_decoding());
+}
+
+#[test]
+fn joint_decode_timing_follows_the_strongest_unbroken_counter_interval() {
+    let origin = Instant::now();
+    let at = |s| origin + Duration::from_secs(s);
+    for missing in [false, true] {
+        let mut m = burst();
+        timed(&mut m, &active(&[2, 0]), at(0));
+        timed(&mut m, &active(&[10, 5]), at(10));
+        timed(&mut m, &active(&[270, 273]), at(13));
+        assert_eq!(m.elapsed(), Some(Duration::from_secs(3)));
+        timed(&mut m, &active(&[290, 275]), at(14));
+        // Either a stalled counter or a missing one breaks the interval.
+        let mut split = active(&[300, 275]);
+        if missing {
+            split[1]["next_token"] = json!([]);
+        }
+        timed(&mut m, &split, at(23));
+        let base = if missing { 280 } else { 275 };
+        timed(&mut m, &active(&[320, base]), at(24));
+        timed(&mut m, &active(&[580, 550]), at(25));
+        // The new overlap has fewer tokens, so its faster clock must
+        // not change the rate for the first interval.
+        assert_eq!(m.joint(), Some(vec![280, 270]));
+        assert_eq!(m.elapsed(), Some(Duration::from_secs(4)));
+        timed(&mut m, &active(&[620, base + 290]), at(32));
+        assert_eq!(m.joint(), Some(vec![300, 290]));
+        assert_eq!(m.elapsed(), Some(Duration::from_secs(8)));
+        reject(
+            &mut m,
+            (41, 124),
+            active(&[700, 700]).to_string().as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn missing_or_nonmonotonic_times_preserve_counts_without_reporting_a_rate() {
+    let origin = Instant::now();
+    let at = |s| origin + Duration::from_secs(s);
+    for time in [None, Some(at(0)), Some(at(2))] {
+        let mut m = burst();
+        timed(&mut m, &active(&[1, 1]), at(1));
+        timed(&mut m, &active(&[270, 270]), at(2));
+        assert_eq!(m.elapsed(), Some(Duration::from_secs(1)));
+        m.observe(WORKER, active(&[300, 300]).to_string().as_bytes(), time)
+            .unwrap();
+        timed(&mut m, &active(&[500, 500]), at(4));
+        assert_eq!(m.joint(), Some(vec![499, 499]));
+        assert_eq!(m.elapsed(), None);
+    }
 }
 
 #[test]

@@ -94,6 +94,11 @@ const EDITIONS: &[&[&str]] = &[
         "Apple Terminal and iTerm2 use solid Qs and a continuous context bar.",
         "Compare chat and agent context sizes in /model or /effort.",
     ],
+    &[
+        "A follow-up now says when it’s waiting for the previous turn to finish.",
+        "See how many requests a model can handle at once in /model or /effort.",
+        "The engine plan shows how requests share context. Check /agents for room now.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

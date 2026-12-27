@@ -72,6 +72,7 @@ pub(crate) fn local_model_info(
         load: None,
         pool: None,
         child_windows: None,
+        request_plan: None,
     }
 }
 
@@ -1998,6 +1999,12 @@ impl ChatInference {
         preferences: ChatModelPreferences,
         observed: Option<&(String, u64)>,
     ) -> ChatModelState {
+        // A model change can publish a replacement during selection. Only
+        // describe the plan if the same worker still accepts requests.
+        let worker = self
+            .managed
+            .as_ref()
+            .and_then(|routes| routes.child_load_snapshot());
         let view = self.view();
         let (model, reasoning) = self.selection(&view, &preferences);
         let default_thinking = self.default_level(model);
@@ -2072,6 +2079,15 @@ impl ChatInference {
         }
         let mut models = view.models;
         self.set_child_windows(&mut models);
+        for row in &mut models {
+            if let Some(local) = &mut row.local {
+                local.request_plan = worker
+                    .as_ref()
+                    .filter(|_| row.external.is_none() && local.child_windows.is_some())
+                    .and_then(|worker| worker.current(&row.id, None))
+                    .and_then(|(load, _)| load.request_plan());
+            }
+        }
         if self.managed.is_some()
             && target.is_some_and(|requested| requested > context_tokens)
             && let Some(row) = models
@@ -4874,6 +4890,35 @@ mod tests {
             let current = rows[0].local.unwrap().child_windows.unwrap();
             assert_eq!(current.automatic, Some(65_536));
             assert_eq!(current.minimum, 16_384);
+        }
+
+        #[test]
+        fn the_picker_reports_only_the_current_workers_request_plan() {
+            let (backend, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(backend, capacity));
+            let mut chat = inference(vec![]);
+            chat.managed = Some(routes.clone());
+            let session = SessionId::new();
+            let rows = || chat.state(session, ChatModelPreferences::default()).models;
+            let plan = || rows()[0].local.unwrap().request_plan;
+            let limit = Some(quip_types::RequestPlan::Limit { requests: 1 });
+            assert_eq!(plan(), limit);
+            let endpoint = inference(rows()).state(session, ChatModelPreferences::default());
+            assert_eq!(endpoint.models[0].local.unwrap().request_plan, None);
+            let before = routes.child_load_snapshot().unwrap();
+            {
+                let _hold = routes.hold_transition();
+                assert_eq!(plan(), None);
+            }
+            assert_eq!(plan(), limit);
+            let (replacement, capacity) = generation(Some(131_072));
+            routes.relaunch(replacement, capacity);
+            assert!(before.current("qwen4-abliterated", None).is_none());
+            assert_eq!(plan(), limit);
+            routes.drain_worker();
+            assert_eq!(plan(), None);
+            routes.stopped();
+            assert_eq!(plan(), None);
         }
 
         #[test]

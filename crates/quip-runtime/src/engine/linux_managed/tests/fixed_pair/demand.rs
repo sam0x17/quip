@@ -992,6 +992,13 @@ async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() 
         let load = routes.child_load(PRIMARY).unwrap();
         assert_eq!(load.current_copy_window_tokens, Some(LARGE));
         assert_eq!(load.chats_at_once, 4);
+        assert_eq!(
+            load.request_plan(),
+            Some(quip_types::RequestPlan::Copies {
+                requests: 4,
+                tokens: LARGE
+            })
+        );
         let parent = held[0].permit.clone().try_acquire_owned().unwrap();
         assert_eq!(routes.independent_child_room(PRIMARY, LARGE), Some((0, 0)));
         assert_eq!(routes.independent_child_room(PRIMARY, LARGE + 1), None);

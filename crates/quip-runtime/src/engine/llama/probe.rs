@@ -801,12 +801,16 @@ impl LlamaOracle {
             let slots = self.router.control.get(&path).await.map_err(|_| {
                 OracleError::Backend("Could not read the probe worker’s slots.".into())
             })?;
+            // Timestamp the counters before the second resource check.
+            // Only pass them on if the worker is still the same.
+            let read_at = Instant::now();
             let after = self.check_overlap_worker(worker, budget).await?;
             let readings = self.overlap_readings(worker, before, after);
             let first = trial
                 .observe_local(
                     (worker.pid, worker.start),
                     &slots,
+                    read_at,
                     self.placement.process_files(),
                     readings.map(|rows| (poll, rows)),
                 )

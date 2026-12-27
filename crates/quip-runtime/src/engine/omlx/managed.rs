@@ -1275,6 +1275,35 @@ pub(crate) struct ChildLoad {
     pub waiting: u64,
 }
 
+impl ChildLoad {
+    /// Preserve the pressure-adjusted request limit without subtracting
+    /// current occupancy. The available agent count belongs to /agents.
+    pub(crate) fn request_plan(&self) -> Option<quip_types::RequestPlan> {
+        use quip_types::RequestPlan;
+        let requests = self.chats_at_once;
+        if requests == 0 {
+            return None;
+        }
+        match (
+            self.pool_tokens,
+            self.fixed_row_window,
+            self.current_copy_window_tokens,
+        ) {
+            (Some(tokens), None, None) if tokens > 0 => {
+                Some(RequestPlan::Shared { requests, tokens })
+            }
+            (None, Some(tokens), None) if tokens > 0 => {
+                Some(RequestPlan::Fixed { requests, tokens })
+            }
+            (None, None, Some(tokens)) if tokens > 0 => {
+                Some(RequestPlan::Copies { requests, tokens })
+            }
+            (None, None, None) => Some(RequestPlan::Limit { requests }),
+            _ => None,
+        }
+    }
+}
+
 /// One generation's routes: a slot for each alias it serves, and the
 /// residency that keeps one of its models loaded at a time.
 #[derive(Clone)]

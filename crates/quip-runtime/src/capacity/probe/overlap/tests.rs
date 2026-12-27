@@ -28,21 +28,25 @@ async fn observe(trial: &mut Trial<'_>, count: u64, all_busy: bool, root: LinuxR
     let rows = readings(trial, count, all_busy);
     assert!(
         trial
-            .observe_local(WORKER, &rows, root, None)
+            .observe_local(WORKER, &rows, Instant::now(), root, None)
             .await
             .unwrap()
     );
 }
 
-fn readings(trial: &Trial<'_>, count: u64, all_busy: bool) -> Vec<u8> {
-    let mut rows: Vec<_> = (0..trial.target.shape.sequences())
+fn busy_rows(trial: &Trial<'_>, count: u64) -> Vec<serde_json::Value> {
+    (0..trial.target.shape.sequences())
         .map(|id| {
             serde_json::json!({
                 "id": id, "n_ctx":trial.target.backend_window, "is_processing":true, "id_task":id+1,
                 "next_token":[{"n_decoded": count}]
             })
         })
-        .collect();
+        .collect()
+}
+
+fn readings(trial: &Trial<'_>, count: u64, all_busy: bool) -> Vec<u8> {
+    let mut rows = busy_rows(trial, count);
     if !all_busy {
         rows[1]["is_processing"] = serde_json::json!(false);
     }
@@ -70,6 +74,68 @@ fn pair() -> (Trial<'static>, Vec<u64>) {
         WORKER,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn both_bursts_report_each_slot_and_the_total_over_the_same_counter_reads() {
+    // Use the production pool shape and slot observations without allocating
+    // a long recall prompt for every slot.
+    let origin = Instant::now();
+    let proc = FakeProc::new();
+    proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+    for slots in [8, 16] {
+        let pool = u32::from(slots) * 40_960;
+        let target = Target {
+            shape: LinuxLayout::shared(slots, KvCache::F16, pool).unwrap(),
+            backend_window: u64::from(pool),
+            ..pair().0.target
+        };
+        let burst = async |start: u64, seconds: u64| {
+            let (mut trial, depths) = Trial::start(target, WORKER).unwrap();
+            let answers = replies(&trial, depths);
+            for (offset, count) in [(0, 3), (seconds, 303)] {
+                let mut rows = busy_rows(&trial, count);
+                if offset != 0 {
+                    // Only the last slot is slower.
+                    rows.last_mut().unwrap()["next_token"][0]["n_decoded"] = 259.into();
+                }
+                let at = origin + Duration::from_secs(start + offset);
+                let bytes = serde_json::to_vec(&rows).unwrap();
+                trial
+                    .observe_local(WORKER, &bytes, at, proc.root(), None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(trial.active_slots().count_ones(), u32::from(slots));
+            trial.finish(answers).unwrap().unwrap()
+        };
+        let first = burst(0, 4).await;
+        let second = burst(10, 8).await;
+        let diagnostic = Diagnostic::from_trials(first, second);
+        for (index, seconds) in [(0, 4), (1, 8)] {
+            let rates = diagnostic.joint_decode_rates(index).unwrap();
+            assert_eq!(rates.elapsed, Duration::from_secs(seconds));
+            let mut expected = vec![300.0 / seconds as f64; usize::from(slots)];
+            *expected.last_mut().unwrap() = 256.0 / seconds as f64;
+            assert_eq!(
+                rates.aggregate_tokens_per_second,
+                expected.iter().sum::<f64>()
+            );
+            assert_eq!(rates.slot_tokens_per_second, expected);
+        }
+        assert!(diagnostic.joint_decode_rates(2).is_none());
+    }
+}
+
+#[test]
+fn untimed_recall_evidence_never_claims_decode_rates() {
+    let target = pair().0.target;
+    let first = scripted(target).unwrap();
+    let second = scripted(target).unwrap();
+    let diagnostic = Diagnostic::from_trials(first, second);
+    assert!(diagnostic.joint_decode_rates(0).is_none());
+    assert!(diagnostic.joint_decode_rates(1).is_none());
+    assert_eq!(diagnostic.joint_decode_tokens, [vec![256; 2], vec![256; 2]]);
 }
 
 #[test]
@@ -202,14 +268,14 @@ async fn losing_the_worker_during_a_memory_read_revokes_a_completed_overlap() {
         let rows = readings(&trial, 310, true);
         assert!(
             trial
-                .observe_local(WORKER, &rows, proc.root(), None)
+                .observe_local(WORKER, &rows, Instant::now(), proc.root(), None)
                 .await
                 .is_err()
         );
         proc.process(WORKER.0, 1, WORKER.1, "llama-server");
         assert!(
             trial
-                .observe_local(WORKER, &rows, proc.root(), None)
+                .observe_local(WORKER, &rows, Instant::now(), proc.root(), None)
                 .await
                 .is_err()
         );
@@ -230,7 +296,7 @@ async fn an_idle_poll_must_still_verify_the_worker_that_completed_the_overlap() 
     let idle = readings(&trial, 310, false);
     assert!(
         trial
-            .observe_local(WORKER, &idle, proc.root(), None)
+            .observe_local(WORKER, &idle, Instant::now(), proc.root(), None)
             .await
             .is_err()
     );
@@ -249,6 +315,7 @@ async fn an_unmeasured_poll_breaks_the_memory_interval() {
     observe(&mut trial, 300, true, proc.root()).await;
     let proof = trial.finish(answers).unwrap().unwrap();
     assert_eq!(proof.busy_rss_anon_peak_bytes(), None);
+    assert_eq!(proof.joint_decode_elapsed, None);
 }
 
 async fn measured_burst(
@@ -282,7 +349,13 @@ async fn measured_burst(
         edit(count, &mut cards);
         let rows = readings(&trial, count, busy);
         trial
-            .observe_local(WORKER, &rows, proc.root(), Some((polls.begin(), cards)))
+            .observe_local(
+                WORKER,
+                &rows,
+                Instant::now(),
+                proc.root(),
+                Some((polls.begin(), cards)),
+            )
             .await
             .unwrap();
     }
