@@ -1812,6 +1812,23 @@ newly added cards and clear per-card limits, run
 `quip settings set capacity.gpus all`. To clear a Linux reserve too, run
 `quip settings set execution.os_reserve_percent --unset`.
 
+#### Reading the engine plan
+
+Open `/effort` or select a model in `/model`. When the daemon can report
+a plan and the panel has room, **Engine plan** appears below the chat
+and agent windows. The same information is available over SSH.
+
+- **512K shared** means all requests draw from 512K tokens in total.
+  A 256K request leaves at most 256K for the others.
+- **128K fixed per request** means each request takes one 128K slot,
+  even if it uses a smaller window.
+- **128K per copy** means each model copy has its own 128K window.
+  A larger request can require a different layout.
+
+The request count is an upper limit. Other chats and agents may already
+be using it. Check `/agents` for room to start another agent. The panel
+omits the ordinary plan during a probe or for a dedicated 1M window.
+
 #### When a chat's context no longer fits
 
 A busy GPU or a full queue does not change the chat's context size. If the

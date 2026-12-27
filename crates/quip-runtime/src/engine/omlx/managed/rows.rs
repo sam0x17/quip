@@ -151,15 +151,14 @@ impl StoreGate {
         (accepting && self.admission.0.open.load(Ordering::Acquire)).then_some(status)
     }
 
-    /// Use the checked limit even when all slots are occupied. A pressure
-    /// cap bounds new work, and a lost stream suspends the extra fan-out
-    /// until the engine confirms it has stopped.
-    pub(super) fn agent_sequences(&self, model: &str) -> u32 {
-        let Some(status) = self.pool_status().filter(|status| !status.waiting_for_idle) else {
-            return 1;
-        };
-        let checked = self.index(model).map_or(1, |index| self.limit(index));
-        status.max_requests.unwrap_or(checked).min(checked) as u32
+    /// Include occupied slots, but only report a limit while the ledger
+    /// accepts work and no lost stream is waiting for idle confirmation.
+    pub(super) fn live_sequences(&self, model: &str) -> Option<u32> {
+        let status = self
+            .pool_status()
+            .filter(|status| !status.waiting_for_idle)?;
+        let checked = self.limit(self.index(model)?);
+        Some(status.max_requests.unwrap_or(checked).min(checked) as u32)
     }
 
     pub(super) fn load(&self, model: &str) -> (u64, u64) {

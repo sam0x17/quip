@@ -2,10 +2,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The daemon's `Busy` answer to `ResumeRun`, or to a `BeginTurn` whose
-/// `supersede` names a later epoch than the run's executor, while that
-/// executor is still finishing. Nothing was accepted, and the same command
-/// is accepted once the executor has finished.
+/// A previous executor still owns this chat while a turn is starting,
+/// replacing another turn or resuming. No command was accepted. Retry
+/// with the same command ID after that executor finishes.
 pub const EXECUTOR_FINISHING: &str =
     "previous executor is still finishing; retry the same command ID";
 

@@ -4,6 +4,23 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When a finished turn is still releasing its executor, an ordinary
+follow-up now shows the same waiting status as a replacement prompt.
+The client retains the command ID and the connection through the retry.
+
+The managed model picker reports the active engine’s request limit
+and any shared, fixed or per-copy window. This optional information
+comes with the existing model response. It yields to warnings and
+controls on short displays. A stopped or transitioning worker cannot
+supply a plan from its last measurement.
+
+The Linux overlap diagnostic now estimates aggregate and per-slot
+decode rates over the same interval of confirmed counter growth.
+Missing or out-of-order times suppress the estimate. The diagnostic
+does not change saved measurements or worker selection. Simulated
+8- and 16-slot readings exercise the calculation without qualifying
+either layout on a device.
+
 The local Mac settings panel can show and switch measured plans. It
 rechecks settings and measurements before submitting a single change.
 Only the acknowledged operation can be cancelled from that panel.

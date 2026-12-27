@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- `/model` and `/effort` show the current request limit and how the
+  engine shares context, including over SSH.
 - The `/model` and `/effort` panels show separate context sizes for the
   chat and its agents when the managed engine can report them.
 - In a local Mac chat, open `/settings` and choose **Review measured
@@ -1350,6 +1352,8 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A follow-up sent as the previous turn finishes now shows a wait
+  while Quip retries the same prompt on the existing connection.
 - Apple Terminal and iTerm2 use solid blocks for both rotating logos
   and a continuous context bar to avoid gaps between characters.
 - After a reconnect, the footer can show `tok/s` from recent matching

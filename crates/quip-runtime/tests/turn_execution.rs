@@ -352,6 +352,26 @@ async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
     bounded(client.request(action)).await.unwrap()
 }
 
+/// A journal transition can be visible before its executor exits. For
+/// successful test setup only, repeat the same turn command on that
+/// precise refusal. Tests of admission errors use the raw client.
+async fn accept_turn(client: &mut Client, action: ClientAction) -> CommandOutcome {
+    bounded(async {
+        let mut delay = Duration::from_millis(5);
+        loop {
+            match client.request(action.clone()).await {
+                Ok(response) => return command(response),
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING => {}
+                Err(error) => panic!("turn command failed: {error}"),
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+    })
+    .await
+}
+
 fn command(response: ServerResult) -> CommandOutcome {
     let ServerResult::Command(outcome) = response else {
         panic!("expected command receipt, got {response:?}");

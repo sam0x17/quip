@@ -811,7 +811,7 @@ pub(crate) struct ChildLoadSnapshot<'a> {
 impl ChildLoadSnapshot<'_> {
     /// Read load only after the caller has resolved the model and grants.
     pub(crate) fn current(
-        self,
+        &self,
         model: &str,
         child: Option<(SessionId, u64)>,
     ) -> Option<(ChildLoad, Option<u16>)> {

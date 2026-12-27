@@ -197,6 +197,13 @@ fn side_agent_row(
     line
 }
 
+fn window_row(title: &'static str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(title, role("accent")),
+        Span::styled(value, role("muted")),
+    ])
+}
+
 /// The slider belongs to the chat. Child grants use a separate prompt
 /// and can be smaller, especially while the chat uses a dedicated 1M pin.
 fn window_rows(
@@ -241,14 +248,8 @@ fn window_rows(
             context_window(child.maximum),
         ),
     };
-    let row = |title: &'static str, value: String| {
-        Line::from(vec![
-            Span::styled(title, role("accent")),
-            Span::styled(value, role("muted")),
-        ])
-    };
-    let chat = row("  Chat window   ", sizes(chat.default, limit));
-    let mut agents = row("  Agent window  ", agents);
+    let chat = window_row("  Chat window   ", sizes(chat.default, limit));
+    let mut agents = window_row("  Agent window  ", agents);
     if chat.width() > width || agents.width() > width {
         return None;
     }
@@ -257,6 +258,41 @@ fn window_rows(
         agents.push_span(Span::styled(hint, role("muted")));
     }
     Some([chat, agents])
+}
+
+/// The ordinary engine's limit includes busy requests. A dedicated
+/// window can replace that engine, so omit the plan for a pin.
+fn engine_plan_row(model: &ChatModel, selected: u64) -> Option<Line<'static>> {
+    use quip_types::RequestPlan;
+
+    let local = model.local?;
+    let (requests, capacity) = match local.request_plan? {
+        RequestPlan::Shared { requests, tokens } => (requests, Some((tokens, "shared"))),
+        RequestPlan::Fixed { requests, tokens } => (requests, Some((tokens, "fixed per request"))),
+        RequestPlan::Copies { requests, tokens } => (requests, Some((tokens, "per copy"))),
+        RequestPlan::Limit { requests } => (requests, None),
+    };
+    if requests == 0
+        || selected == 0
+        || selected == FULL_CONTEXT_TOKENS
+        || local.pool.is_some_and(|pool| {
+            pool.waiting_for_idle || pool.max_requests.is_some_and(|n| requests as usize > n)
+        })
+    {
+        return None;
+    }
+    let mut value = if requests == 1 {
+        "1 request at a time".to_owned()
+    } else {
+        format!("Up to {requests} requests at once")
+    };
+    if let Some((tokens, kind)) = capacity {
+        if tokens == 0 {
+            return None;
+        }
+        value.push_str(&format!(" · {} {kind}", context_window(tokens)));
+    }
+    Some(window_row("  Engine plan   ", value))
 }
 
 impl Modal {
@@ -495,6 +531,13 @@ impl Modal {
             && let Some(windows) = window_rows(state, model, width.saturating_sub(2))
         {
             rows.extend(windows);
+            if rows.len() < budget
+                && let Some(view) = &context
+                && let Some(plan) = engine_plan_row(model, panel.context_tokens(view, Some(model)))
+                && plan.width() <= width.saturating_sub(2)
+            {
+                rows.push(plan);
+            }
         }
         rows.truncate(controls.max(budget));
         if rows.len() < budget {

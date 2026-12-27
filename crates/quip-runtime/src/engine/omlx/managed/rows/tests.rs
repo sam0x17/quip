@@ -217,8 +217,15 @@ async fn invalid_sizes_and_generation_closure_cannot_dispatch() {
     }
     pool.settle(31_744, 1_024).unwrap().await.unwrap();
     pool.begin(31_744, 1_024).unwrap();
+    assert_eq!(
+        routes.child_load(MODEL).unwrap().request_plan(),
+        Some(quip_types::RequestPlan::Limit { requests: 2 })
+    );
     gate.ledger.close();
     assert_eq!(routes.checked_sequences(MODEL), Some(1));
+    let load = routes.child_load(MODEL).unwrap();
+    assert_eq!(load.chats_at_once, 1);
+    assert_eq!(load.request_plan(), None);
     assert!(pool.dispatched().is_err());
     drop(lease);
     assert_eq!(gate.ledger.activity(), Activity::default());

@@ -62,9 +62,11 @@ async fn idle_unload_hides_capacity_until_the_next_checked_worker() {
     let harness = loaded().await;
     let gate = Arc::new(harness.gate);
     let routes = controller(&gate, &harness.fake);
+    let plan = || routes.child_load(MODEL).unwrap().request_plan();
     let old = FixedSlots::bind(gate.clone()).await.unwrap();
     assert_eq!(routes.agent_sequences(), 2);
     assert!(routes.pool_status(MODEL).is_some());
+    assert!(plan().is_some());
 
     let idle = IdleRelease(tokio::spawn(run(
         gate.activity.clone(),
@@ -81,14 +83,17 @@ async fn idle_unload_hides_capacity_until_the_next_checked_worker() {
     gate.activity.settled().await;
     drop(idle);
     assert!(routes.pool_status(MODEL).is_none());
+    assert_eq!(plan(), None);
     assert!(!old.ledger().admission_status().0);
     assert!(old.reserve(request()).await.is_err());
 
     let fresh = route(&routes).await;
     assert_eq!(routes.agent_sequences(), 1);
+    assert_eq!(plan(), None);
     let _held = admit(&fresh).await;
     assert_eq!(routes.agent_sequences(), 2);
     assert!(routes.pool_status(MODEL).is_some());
+    assert!(plan().is_some());
     assert_eq!(harness.fake.load_requests(), 2);
     assert!(!old.ledger().admission_status().0);
     assert!(old.reserve(request()).await.is_err());
@@ -125,10 +130,14 @@ async fn closing_the_ledger_alone_withdraws_the_worker_count_and_status() {
     let routes = controller(&gate, &harness.fake);
     let old = FixedSlots::bind(gate.clone()).await.unwrap();
     assert_eq!(routes.agent_sequences(), 2);
+    assert!(routes.child_load(MODEL).unwrap().request_plan().is_some());
     // A placement identity change closes only the previous ledger.
     old.ledger().close();
     assert_eq!(routes.agent_sequences(), 1);
     assert!(routes.pool_status(MODEL).is_none());
+    let load = routes.child_load(MODEL).unwrap();
+    assert_eq!(load.chats_at_once, 1);
+    assert_eq!(load.request_plan(), None);
     assert!(gate.accepting.load(Ordering::Acquire));
     assert_eq!(harness.fake.unload_requests(), 0);
 }

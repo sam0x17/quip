@@ -726,6 +726,13 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
             assert_eq!(room(), None);
             assert_eq!(load.chats_at_once, 4);
             assert_eq!(load.pool_tokens, Some(u64::from(TOTAL) - layout.margin()));
+            assert_eq!(
+                load.request_plan(),
+                Some(quip_types::RequestPlan::Shared {
+                    requests: 4,
+                    tokens: u64::from(TOTAL) - layout.margin(),
+                })
+            );
             assert!(routes.child_load("other").is_none());
             assert_eq!(worker.ledger().activity().queued, 1);
             if cancel {

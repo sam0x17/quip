@@ -1270,9 +1270,41 @@ pub(crate) struct ChildLoad {
     pub current_copy_window_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_tokens: Option<u64>,
+    /// A missing ledger permits a conservative scheduling estimate only.
+    #[serde(skip)]
+    pub limit_confirmed: bool,
     pub chats_at_once: u32,
     pub running: u64,
     pub waiting: u64,
+}
+
+impl ChildLoad {
+    /// Preserve the pressure-adjusted request limit without subtracting
+    /// current occupancy. The available agent count belongs to /agents.
+    pub(crate) fn request_plan(&self) -> Option<quip_types::RequestPlan> {
+        use quip_types::RequestPlan;
+        let requests = self.chats_at_once;
+        if !self.limit_confirmed || requests == 0 {
+            return None;
+        }
+        match (
+            self.pool_tokens,
+            self.fixed_row_window,
+            self.current_copy_window_tokens,
+        ) {
+            (Some(tokens), None, None) if tokens > 0 => {
+                Some(RequestPlan::Shared { requests, tokens })
+            }
+            (None, Some(tokens), None) if tokens > 0 => {
+                Some(RequestPlan::Fixed { requests, tokens })
+            }
+            (None, None, Some(tokens)) if tokens > 0 => {
+                Some(RequestPlan::Copies { requests, tokens })
+            }
+            (None, None, None) => Some(RequestPlan::Limit { requests }),
+            _ => None,
+        }
+    }
 }
 
 /// One generation's routes: a slot for each alias it serves, and the
@@ -1636,7 +1668,7 @@ impl ManagedInference {
         if let Some(pool) = self.fixed_pool(model) {
             return Some(pool.sequences());
         }
-        Some(self.checked_pool(model)?.agent_sequences(model))
+        Some(self.checked_pool(model)?.live_sequences(model).unwrap_or(1))
     }
 
     pub(crate) fn has_orphaned_rows(&self) -> bool {
@@ -1702,12 +1734,18 @@ impl ManagedInference {
         }
         // Charge, pressure limit and shared budget must refer to the
         // same binding, even if the router unloads between observations.
-        let chats_at_once = match snapshot.pool {
-            Some(_) if fixed_row_window.is_some() && snapshot.orphaned => 1,
-            Some(pool) => pool.limit as u32,
-            None if self.fixed_pool(model).is_some() => 1,
-            None => self.checked_sequences(model).unwrap_or(count as u32),
+        let limit = match snapshot.pool {
+            Some(_) if fixed_row_window.is_some() && snapshot.orphaned => None,
+            Some(pool) => Some(pool.limit as u32),
+            None if self.fixed_pool(model).is_some() => None,
+            // Variable Mac layouts count activity per alias. Their limit
+            // comes from the accepting ledger for that model.
+            None => match self.checked_pool(model) {
+                Some(gate) => gate.live_sequences(model),
+                None => Some(self.checked_sequences(model).unwrap_or(count as u32)),
+            },
         };
+        let chats_at_once = limit.unwrap_or(1);
         let parallel = if child.is_none()
             || waiting > 0
             || self
@@ -1730,6 +1768,7 @@ impl ManagedInference {
                 fixed_row_window,
                 current_copy_window_tokens: None,
                 pool_tokens: snapshot.pool.and_then(|pool| pool.shared_tokens),
+                limit_confirmed: limit.is_some(),
                 chats_at_once,
                 running,
                 waiting,

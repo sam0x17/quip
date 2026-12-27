@@ -3,6 +3,7 @@
 
 use super::{MIN_JOINT, OUTPUT};
 use serde::{Deserialize, de::IgnoredAny};
+use std::time::{Duration, Instant};
 
 const INVALID: &str = "invalid llama.cpp slot observation";
 const CHANGED: &str = "the worker or a task changed during the overlap check";
@@ -61,13 +62,25 @@ struct Slot {
     ended: bool,
 }
 
+struct Interval {
+    counters: Vec<u64>,
+    // First and most recent reads. Missing or non-increasing timestamps
+    // disable rates for this interval without changing the recall check.
+    times: Option<(Instant, Instant)>,
+}
+
+struct Joint {
+    tokens: Vec<u64>,
+    elapsed: Option<Duration>,
+}
+
 pub(super) struct Monitor {
     worker: (u32, u64),
     window: u64,
     slots: Vec<Slot>,
     first: bool,
-    start: Option<Vec<u64>>,
-    proof: Option<Vec<u64>>,
+    start: Option<Interval>,
+    proof: Option<Joint>,
     failure: Option<&'static str>,
 }
 
@@ -120,18 +133,23 @@ impl Monitor {
     /// Only progress within a single interval common to every task counts.
     /// Normal completion preserves that proof. Invalid observations revoke it.
     pub(super) fn joint(&self) -> Option<Vec<u64>> {
-        self.proof.clone()
+        Some(self.proof.as_ref()?.tokens.clone())
+    }
+
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.proof.as_ref()?.elapsed
     }
 
     pub(super) fn observe(
         &mut self,
         worker: (u32, u64),
         slots_json: &[u8],
+        read_at: Option<Instant>,
     ) -> Result<(), &'static str> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        self.record(worker, slots_json)
+        self.record(worker, slots_json, read_at)
             .map_err(|error| self.revoke(error))
     }
 
@@ -146,7 +164,12 @@ impl Monitor {
         self.revoke(CHANGED)
     }
 
-    fn record(&mut self, worker: (u32, u64), bytes: &[u8]) -> Result<(), &'static str> {
+    fn record(
+        &mut self,
+        worker: (u32, u64),
+        bytes: &[u8],
+        read_at: Option<Instant>,
+    ) -> Result<(), &'static str> {
         if self.worker != worker {
             return Err(CHANGED);
         }
@@ -204,18 +227,32 @@ impl Monitor {
         }
         if counts.len() != self.slots.len() {
             self.start = None;
-        } else if let Some(start) = &self.start {
-            for (count, base) in counts.iter_mut().zip(start) {
+        } else if let Some(start) = &mut self.start {
+            start.times = start.times.and_then(|(first, last)| {
+                let at = read_at?;
+                (at > last).then_some((first, at))
+            });
+            for (count, base) in counts.iter_mut().zip(&start.counters) {
                 *count -= *base;
             }
             let minimum = counts.iter().min();
             if minimum >= Some(&MIN_JOINT)
-                && minimum > self.proof.as_ref().and_then(|proof| proof.iter().min())
+                && minimum
+                    > self
+                        .proof
+                        .as_ref()
+                        .and_then(|proof| proof.tokens.iter().min())
             {
-                self.proof = Some(counts);
+                self.proof = Some(Joint {
+                    tokens: counts,
+                    elapsed: start.times.map(|(first, last)| last - first),
+                });
             }
         } else {
-            self.start = Some(counts);
+            self.start = Some(Interval {
+                counters: counts,
+                times: read_at.map(|at| (at, at)),
+            });
         }
         Ok(())
     }

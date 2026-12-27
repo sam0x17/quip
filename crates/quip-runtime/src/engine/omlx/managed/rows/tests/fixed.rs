@@ -25,6 +25,22 @@ async fn drained(gate: &StoreGate) {
 }
 
 #[tokio::test]
+async fn a_busy_mac_plan_shows_the_fixed_row_size_without_counting_free_slots() {
+    let routes = fixed();
+    let route = routes.route_model(SessionId::new(), MODEL).unwrap();
+    let _lease = enter(&route).await;
+    let load = routes.child_load(MODEL).unwrap();
+    assert_eq!(load.running, 1);
+    assert_eq!(
+        load.request_plan(),
+        Some(quip_types::RequestPlan::Fixed {
+            requests: 2,
+            tokens: 65_536
+        })
+    );
+}
+
+#[tokio::test]
 async fn cancellation_before_or_during_the_fixed_hold_keeps_the_last_store() {
     for stage in 0..3 {
         let routes = fixed();
