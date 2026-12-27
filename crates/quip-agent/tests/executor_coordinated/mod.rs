@@ -10,6 +10,8 @@ use quip_store::AgentActor;
 use quip_tools::{ToolError, ToolResult};
 use std::collections::VecDeque;
 
+mod inspection;
+
 struct RecordingWait {
     lease: RunLease,
     expected: AgentWait,

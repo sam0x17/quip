@@ -337,6 +337,34 @@ fn agent_list_follows_model_changes_without_rewriting_the_spawn_receipt() {
 }
 
 #[test]
+fn active_window_uses_only_the_selected_provider_ceiling() {
+    let mut f = Fixture::new();
+    let child = start(&mut f);
+    let window = |f: &Fixture| {
+        f.store
+            .mailbox_summary(f.root, f.policy.mail_view(), 6)
+            .unwrap()
+            .active_agents[0]
+            .context_tokens
+    };
+    assert_eq!(window(&f), Some(1_000_000));
+    let mut prefs = f.store.chat_model_preferences(child.id).unwrap();
+    prefs.context_tokens = Some(32_768);
+    prefs.context_by_model.insert("codex/other".into(), 100_000);
+    prefs.context_by_model.insert(FABLE.into(), 400_000);
+    let mut prefs = f
+        .store
+        .set_chat_model_preferences(child.id, prefs, 3)
+        .unwrap();
+    assert_eq!(window(&f), Some(400_000));
+    prefs.context_by_model.remove(FABLE);
+    f.store
+        .set_chat_model_preferences(child.id, prefs, 4)
+        .unwrap();
+    assert_eq!(window(&f), None);
+}
+
+#[test]
 fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     use quip_store::AgentClaim;
     let mut f = Fixture::new();
@@ -372,6 +400,7 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     assert!(f.store.active_run(child.id).unwrap().is_none());
     let summary = f.store.mailbox_summary(f.root, view, 4).unwrap();
     assert_eq!(summary.active_agents[0].effort.as_deref(), Some("low"));
+    assert_eq!(summary.active_agents[0].context_tokens, None);
 
     preferences.model = Some("codex/fixture".into());
     preferences.effort = Some("high".into());
@@ -396,6 +425,7 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     };
     assert_eq!(row.agent_id, child.id);
     assert_eq!(row.model.as_deref(), Some("codex/fixture"));
+    assert_eq!(row.context_tokens, None);
     assert_eq!(row.effort.as_deref(), Some("high"));
     let (card, _) = f.store.picker_card(child.id, view, 6).unwrap();
     assert_eq!(Some(card.agent.unwrap().model), row.model);

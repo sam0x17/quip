@@ -788,18 +788,25 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         .unwrap()
         .revision;
 
+    let expected_usage = TokenUsage {
+        input: 50,
+        output: 6,
+        cache_read: 8,
+        cache_write: 3,
+        generation: None,
+    };
     let expected = SessionStats {
         total_messages: 4,
         user_messages: 1,
         assistant_messages: 1,
         tool_results: 1,
         tool_calls: 1,
-        usage: TokenUsage {
-            input: 50,
-            output: 6,
-            cache_read: 8,
-            cache_write: 3,
-        },
+        by_model: vec![ModelUsage {
+            requests: 5,
+            usage: expected_usage.clone(),
+            ..Default::default()
+        }],
+        usage: expected_usage,
         cost_usd: 0.875,
     };
     assert_eq!(
@@ -825,6 +832,7 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         output: 8,
         cache_read: 32,
         cache_write: 0,
+        generation: None,
     });
     store
         .execute(
@@ -845,18 +853,25 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         (full.total_messages, full.usage.input, full.usage.cache_read),
         (5, 114, 40)
     );
+    let copy_usage = TokenUsage {
+        input: 81,
+        output: 11,
+        cache_read: 36,
+        cache_write: 1,
+        generation: None,
+    };
     let copy_expected = SessionStats {
         total_messages: 4,
         user_messages: 1,
         assistant_messages: 2,
         tool_results: 1,
         tool_calls: 1,
-        usage: TokenUsage {
-            input: 81,
-            output: 11,
-            cache_read: 36,
-            cache_write: 1,
-        },
+        by_model: vec![ModelUsage {
+            requests: 3,
+            usage: copy_usage.clone(),
+            ..Default::default()
+        }],
+        usage: copy_usage,
         cost_usd: 0.375,
     };
     for _ in 0..2 {

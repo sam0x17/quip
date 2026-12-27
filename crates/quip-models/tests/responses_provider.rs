@@ -486,6 +486,7 @@ async fn a_streamed_answer_maps_to_events_parts_and_usage() {
         output: 58,
         cache_read: 4_096,
         cache_write: 0,
+        generation: None,
     };
     assert!(events.contains(&ModelEvent::Usage(usage.clone())));
     assert_eq!(

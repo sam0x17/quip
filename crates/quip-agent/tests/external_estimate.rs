@@ -38,6 +38,7 @@ fn reply(model: &str, text: &str, input: u64, output: u64) -> Message {
             output,
             cache_read: 1_000,
             cache_write: 500,
+            generation: None,
         }),
         ..Message::text(Role::Assistant, text)
     }

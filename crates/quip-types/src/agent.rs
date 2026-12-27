@@ -1190,6 +1190,9 @@ pub struct ActiveAgent {
     /// Selected local thinking level or provider effort, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// This child's context window in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     pub run_id: Option<RunId>,
     pub started_at_ms: TimestampMs,
     /// Start of the current uninterrupted model wait, independent of

@@ -307,7 +307,7 @@ fn apply_with_waiting(
                         [session_id.to_string()],
                     )?;
                     if advanced != 0 {
-                        agents::turns::retire_read_child(c, *session_id)?;
+                        agents::turns::retire_read_wait(c, *session_id, Some(*lease))?;
                     }
                 }
                 agents::count_answer_request(c, *lease)?;

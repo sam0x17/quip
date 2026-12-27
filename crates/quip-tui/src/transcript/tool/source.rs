@@ -10,7 +10,8 @@ use unicode_segmentation::UnicodeSegmentation;
 // below the transcript's larger preview limits. Larger bodies still wrap.
 const MAX_BYTES: usize = 4096;
 const MAX_MARKS: usize = 256;
-type Mark = (Range<usize>, Style);
+// Store the token until we know whether we're drawing a tool preview or a message.
+type Mark = (Range<usize>, &'static str);
 
 fn marks(path: &str, text: &str) -> Option<Vec<Mark>> {
     source_marks(Path::new(path).extension()?.to_str()?, text)
@@ -27,7 +28,7 @@ fn source_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
         while let Some(table) = tables.pop() {
             for (name, item) in table.iter() {
                 let (key, _) = table.get_key_value(name)?;
-                marks.push((key.span()?, role("syntaxVariable")));
+                marks.push((key.span()?, "syntaxVariable"));
                 if let Some(child) = item.as_table() {
                     tables.push(child);
                 } else if let Some(value) = item.as_value() {
@@ -40,7 +41,7 @@ fn source_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
                         Value::Array(_) | Value::InlineTable(_) => None,
                     };
                     if let Some(token) = token {
-                        marks.push((value.span()?, role(token)));
+                        marks.push((value.span()?, token));
                     }
                 }
                 if marks.len() > MAX_MARKS {
@@ -57,14 +58,14 @@ fn source_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
             if range.start < end {
                 continue;
             }
-            let style = match event {
-                Event::Start(Tag::Heading { .. }) => role("syntaxType"),
-                Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => role("syntaxString"),
-                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => role("syntaxVariable"),
+            let name = match event {
+                Event::Start(Tag::Heading { .. }) => "syntaxType",
+                Event::Start(Tag::CodeBlock(_)) | Event::Code(_) => "syntaxString",
+                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => "syntaxVariable",
                 _ => continue,
             };
             end = range.end;
-            marks.push((range, style));
+            marks.push((range, name));
             if marks.len() > MAX_MARKS {
                 return None;
             }
@@ -173,7 +174,7 @@ fn code_marks(extension: &str, text: &str) -> Option<Vec<Mark>> {
         if marks.len() == MAX_MARKS {
             return None;
         }
-        marks.push((token.range(), role(kind)));
+        marks.push((token.range(), kind));
     }
     (!marks.is_empty()).then_some(marks)
 }
@@ -200,11 +201,21 @@ fn fence_marks(info: &str, text: &str) -> Option<Vec<Mark>> {
 /// Highlight the sanitized body in one pass so multi-line tokens keep
 /// their style. The Markdown renderer still owns wrapping and indentation.
 pub(crate) fn fenced_lines<'a>(info: &str, text: &'a str) -> impl Iterator<Item = Vec<Span<'a>>> {
-    styled_lines(
-        text,
-        fence_marks(info, text).unwrap_or_default(),
-        role("mdCodeBlock"),
-    )
+    let mut marks = fence_marks(info, text).unwrap_or_default();
+    if !marks.is_empty() && crate::palette::uses_system_theme() {
+        // Use the same violet and magenta as headings and inline code.
+        // Numbers otherwise share ANSI slot 5 with keywords. Give them
+        // the cool accent freed up by moving names to magenta.
+        for (_, name) in &mut marks {
+            *name = match *name {
+                "syntaxKeyword" | "syntaxType" => "mdHeading",
+                "syntaxFunction" | "syntaxVariable" => "mdCode",
+                "syntaxNumber" => "syntaxVariable",
+                other => other,
+            };
+        }
+    }
+    styled_lines(text, marks, role("mdCodeBlock"))
 }
 
 pub(super) fn draw(
@@ -228,7 +239,10 @@ pub(super) fn draw(
 }
 
 fn styled_lines(text: &str, marks: Vec<Mark>, plain: Style) -> impl Iterator<Item = Vec<Span<'_>>> {
-    let mut rest = marks.into_iter().peekable();
+    let mut rest = marks
+        .into_iter()
+        .map(|(range, name)| (range, role(name)))
+        .peekable();
     let mut offset = 0;
     text.split('\n').map(move |line| {
         if rest.peek().is_none() {
@@ -309,18 +323,49 @@ mod tests {
     }
 
     #[test]
+    fn fence_accents_leave_tool_previews_and_theme_files_alone() {
+        use crate::palette::{ActiveStyles, fixtures, with_styles};
+        let check = |expected: [&str; 3]| {
+            let text = "fn show() { log(42); }";
+            let code = fenced_lines("rust", text).next().unwrap();
+            let file = styled_lines(text, marks("main.rs", text).unwrap(), role("toolOutput"))
+                .next()
+                .unwrap();
+            let syntax = ["syntaxKeyword", "syntaxFunction", "syntaxNumber"];
+            for (spans, names) in [(code, expected), (file, syntax)] {
+                assert_eq!(
+                    spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                    text
+                );
+                for (word, name) in ["fn", "show", "42"].into_iter().zip(names) {
+                    let span = spans.iter().find(|s| s.content == word).unwrap();
+                    assert_eq!(span.style, role(name), "{word}");
+                }
+            }
+        };
+        let system = ["mdHeading", "mdCode", "syntaxVariable"];
+        assert_eq!(
+            system.map(|name| role(name).fg),
+            [5, 13, 6].map(|slot| Some(ratatui::style::Color::Indexed(slot)))
+        );
+        check(system);
+        for reports in [fixtures::dark(), fixtures::light()] {
+            with_styles(ActiveStyles::system(&reports, true), || check(system));
+        }
+        with_styles(fixtures::distinct(), || {
+            check(["syntaxKeyword", "syntaxFunction", "syntaxNumber"])
+        });
+    }
+
+    #[test]
     fn source_tokens_keep_comments_and_strings_whole() {
         let check = |path, text: &str, expected: &[(&str, &str)]| {
             let found = marks(path, text)
                 .unwrap()
                 .into_iter()
-                .map(|(range, style)| (&text[range], style))
+                .map(|(range, name)| (&text[range], name))
                 .collect::<Vec<_>>();
-            let wanted = expected
-                .iter()
-                .map(|&(word, token)| (word, role(token)))
-                .collect::<Vec<_>>();
-            assert_eq!(found, wanted, "{path}");
+            assert_eq!(found, expected, "{path}");
         };
         check(
             "main.RS",

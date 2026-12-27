@@ -322,6 +322,7 @@ impl Harness {
     ) -> Self {
         let clock = ManualClock::new();
         let gate = LlamaGate {
+            hardware: None,
             slots: Default::default(),
             transition: Arc::new(RwLock::new(())),
             accepting: Arc::new(AtomicBool::new(true)),

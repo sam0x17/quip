@@ -2653,10 +2653,12 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         usage: None,
         failure: None,
     });
+    let markdown = "    example()\n\n| **Step** | Cost |\n| :--- | ---: |\n| Setup | 10 |  \n";
     let completed = node(NodePayload::Message(Message::text(
         Role::Assistant,
-        "  complete  ",
+        markdown,
     )));
+    let blank = node(NodePayload::Message(Message::text(Role::Assistant, "  \n")));
     let no_text = node(NodePayload::Message(Message {
         content: vec![ContentBlock::thinking("private reasoning")],
         ..Message::text(Role::Assistant, "")
@@ -2667,6 +2669,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         let mut stream = BufReader::new(stream);
         for nodes in [
             vec![interrupted, completed.clone()],
+            vec![blank, completed.clone()],
             vec![no_text, completed],
         ] {
             let frame = read_request(&mut stream).await;
@@ -2683,7 +2686,14 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
             .await
             .unwrap()
             .as_deref(),
-        Some("complete")
+        Some(markdown)
+    );
+    assert!(
+        worker
+            .last_assistant_text(branch_id)
+            .await
+            .unwrap()
+            .is_none()
     );
     assert!(
         worker
@@ -8079,7 +8089,7 @@ async fn check_agent_pages(command: &str, next: &str, filtered: bool) {
                 active_agents: vec![ActiveAgent {
                     agent_id: active, name: "Turing".into(), state: AgentState::Running, model: Some("fixture".into()),
                     assignment_event: Some(1),
-                    effort: Some("max".into()), started_at_ms: 3, model_wait_started_at_ms: None, phase: None, run_id: None
+                    effort: Some("max".into()), context_tokens: Some(262_144), started_at_ms: 3, model_wait_started_at_ms: None, phase: None, run_id: None
                 }],
                 ..Default::default()
             }))).await;
@@ -8100,7 +8110,7 @@ async fn check_agent_pages(command: &str, next: &str, filtered: bool) {
         agents_command(&mut worker, chat, command).await;
         let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
         assert!(notice.starts_with(&format!(
-            "Additional agents · 2 can run now · 7 total including queued\nTuring · {active} · running · fixture · max\nAgent history\n"
+            "Additional agents · 2 can run now · 7 total including queued\nTuring · {active} · running · fixture · max · 256K\nAgent history\n"
         )));
         assert_eq!(notice.matches("Additional agents").count(), 1);
         assert!(notice.contains("/agents cancel NAME"));
@@ -8123,6 +8133,7 @@ async fn agents_list_separates_history_from_open_assignments() {
         finished.assignment_event = 12;
         let working = child_record(chat.id, AgentState::Running);
         let (closed, active) = (finished.id, working.id);
+        let assignment = working.assignment_event;
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -8165,6 +8176,14 @@ async fn agents_list_separates_history_from_open_assignments() {
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(chat.clone());
+        worker.mailbox = Some(Box::new(MailboxSummary {
+            active_agents: vec![ActiveAgent {
+                agent_id: active, name: "Hume".into(), state: AgentState::Running, model: Some("fixture".into()),
+                assignment_event: Some(assignment), effort: Some("high".into()), context_tokens: Some(65_536),
+                started_at_ms: 3, model_wait_started_at_ms: None, phase: None, run_id: None
+            }],
+            ..Default::default()
+        }));
         worker.agent_card = Some(AgentCard {
             objective: "Check results.".into(),
             state: AgentState::Complete,
@@ -8179,7 +8198,7 @@ async fn agents_list_separates_history_from_open_assignments() {
             notice,
             format!(
                 "Previous assignment · complete\nCheck results.\n\
-                 Hume · {active} · running\nBuild the parser.\n\
+                 Hume · {active} · running · fixture · high · 64K\nBuild the parser.\n\
                  Agent history\nKant · {closed} · complete · unread: 3 to it, 0 from it · 1 open question\nBuild the parser.\n{CANCEL_HINT}"
             )
         );

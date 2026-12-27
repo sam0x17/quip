@@ -10,6 +10,23 @@ journal format or the library APIs.
 
 ### Added
 
+- `/statistics` separates generation speed by verified GPU model and card
+  count or Apple chip. The footer resets its average when the hardware changes.
+- The system theme highlights keywords in violet and functions in magenta
+  inside Markdown code blocks.
+- The system theme uses violet and magenta for Markdown accents.
+- Tables in messages now use bold headers, light row dividers and Markdown
+  column alignment. Copying the last reply preserves indentation and trailing spaces.
+- Completed thinking, tool calls and compactions with a duration show
+  when they finished. After a week, Quip shows the date.
+- The footer shows average generation speed for the current model,
+  reasoning level and context window. Use `/statistics` for token totals,
+  speed ranges and time to first output across the chat.
+- The activity line and expanded list group working agents by model,
+  effort and context size.
+- Ask a parent chat to check a direct child’s progress or search its
+  messages, even after the child finishes. Quip shows tool names and
+  outcomes and leaves the child undisturbed.
 - Quip keeps a chat’s working `MEMORY.md` path across turns and uses
   filesystem notifications on Linux and macOS to detect edits.
 - Use `/agents clear` to hide finished agents in this chat. `/agents history`
@@ -1327,6 +1344,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When a message arrives as a chat starts waiting for a child or an
+  answer, repeating the same wait now keeps the original deadline
+  and lets the chat go idle again.
 - Quip tells you when a full client queue prevented a send and leaves
   the draft in the editor for you to retry.
 - Double Ctrl+C keeps its five-second exit deadline even when the

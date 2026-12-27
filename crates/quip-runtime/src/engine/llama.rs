@@ -790,6 +790,7 @@ pub struct LlamaShutdownPermit {
 }
 
 struct LlamaGate {
+    hardware: Option<quip_types::GenerationHardware>,
     slots: slots::Bindings,
     transition: Arc<RwLock<()>>,
     accepting: Arc<AtomicBool>,
@@ -801,6 +802,10 @@ struct LlamaGate {
 }
 
 impl InferenceGate for LlamaGate {
+    fn hardware(&self) -> Option<quip_types::GenerationHardware> {
+        self.hardware
+    }
+
     fn model_load(&self) -> Option<quip_types::ModelLoad> {
         Some(self.activity.model_load())
     }
@@ -1113,6 +1118,7 @@ impl LlamaEngine {
             .with_health(worker.health.clone(), worker.allow_partial_offload)
             .with_host_floor(host_floor);
             let gate = Arc::new(LlamaGate {
+                hardware: worker.hardware(device.as_ref()),
                 slots: Default::default(),
                 transition: transition.clone(),
                 accepting: accepting.clone(),
@@ -1672,6 +1678,29 @@ impl LlamaConfig {
                 None
             },
         )
+    }
+
+    /// Only a full-offload worker with a matching launch snapshot has a
+    /// known device class. Each independent copy has its own GPU set.
+    fn hardware(&self, device: Option<&GpuSet>) -> Option<quip_types::GenerationHardware> {
+        let actual = &device?.gpus;
+        let selected = self.gpu_reading.as_ref()?.selection.launched();
+        if self.allow_partial_offload || actual.len() != selected.len() {
+            return None;
+        }
+        let hardware = quip_types::GenerationHardware::rtx_4090(actual.len())?;
+        for (index, (card, gpu)) in actual.iter().zip(selected).enumerate() {
+            if !card.qualified
+                || gpu.unqualified
+                || gpu.device.name != "NVIDIA GeForce RTX 4090"
+                || card.uuid != gpu.device.uuid
+                || card.uuid.is_empty()
+                || actual[..index].iter().any(|other| other.uuid == card.uuid)
+            {
+                return None;
+            }
+        }
+        Some(hardware)
     }
 
     /// Where the router's worker puts the model, with or without a GPU.

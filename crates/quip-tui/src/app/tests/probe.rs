@@ -964,6 +964,7 @@ fn the_probe_result_shows_before_after_and_the_chats_that_compact() {
         output: 1_000,
         cache_read: 0,
         cache_write: 0,
+        generation: None,
     });
     capacity(&mut app, status(Some(applied)));
     let screen = drawn_screen(&mut app, 120, 40);
@@ -1016,6 +1017,7 @@ fn the_chats_that_compact_follow_the_compaction_trigger_and_the_chat_ceiling() {
             output: 0,
             cache_read: 0,
             cache_write: 0,
+            generation: None,
         });
         capacity(&mut app, status(Some(applied)));
         drawn_screen(&mut app, 140, 40)
@@ -1446,6 +1448,7 @@ fn attach_with_context(app: &mut App, used: u64) {
         output: 0,
         cache_read: 0,
         cache_write: 0,
+        generation: None,
     });
     let node = ConversationNode {
         step_ms: None,

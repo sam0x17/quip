@@ -115,7 +115,8 @@ impl SessionStatsScan {
                      OR (record ->> '$.payload.type' = 'interrupted_assistant'
                          AND record ->> '$.payload.data.partial_response.kind' IS NOT 'tool_uncertainty')
                      OR (record ->> '$.payload.type' = 'imported_metadata'
-                         AND record ->> '$.payload.data.type' = 'usage'))",
+                         AND record ->> '$.payload.data.type' = 'usage'))
+               ORDER BY ordinal",
         )?;
         let mut rows = stmt.query(params![id, self.after, end])?;
         while let Some(row) = rows.next()? {
@@ -141,9 +142,17 @@ impl SessionStatsScan {
                 if let Some(usage) = usage {
                     // Imported entries and Claude and Codex replies keep the
                     // cache apart from their input.
+                    let model = row.get::<_, Option<String>>(6)?;
                     let cache_apart = kind == "imported_metadata"
-                        || TokenUsage::cache_apart_for(row.get::<_, Option<String>>(6)?.as_deref());
-                    add_usage(&mut stats.usage, usage, cache_apart);
+                        || TokenUsage::cache_apart_for(model.as_deref());
+                    let completed_reply = kind == "message" && role.as_deref() == Some("assistant");
+                    add_usage(
+                        stats,
+                        model.as_deref(),
+                        &usage,
+                        cache_apart,
+                        completed_reply,
+                    );
                 }
             }
         }
@@ -292,15 +301,86 @@ fn count_message(stats: &mut SessionStats, role: Option<&str>, calls: u64) -> bo
     false
 }
 
-/// Adds `usage` to `totals`, whose input counts the whole prompt. Session
-/// files, imported entries and Claude and Codex replies store disjoint prompt
-/// buckets (`cache_apart`); Quip's native OpenAI prompt_tokens already
-/// includes the cache and must be added exactly once.
-fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, cache_apart: bool) {
-    totals.input = totals.input.saturating_add(usage.prompt(cache_apart));
-    totals.output = totals.output.saturating_add(usage.output);
-    totals.cache_read = totals.cache_read.saturating_add(usage.cache_read);
-    totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);
+/// Keep each scan and its reply bounded even for imported chats. Match
+/// existing rows after reaching the limit and combine only new keys.
+const MAX_MODELS: usize = 64;
+
+fn model_row<'a>(
+    rows: &'a mut Vec<ModelUsage>,
+    model: Option<&str>,
+    sample: Option<&GenerationSample>,
+) -> &'a mut ModelUsage {
+    // Never identify a model by a truncated prefix. Old records and unsafe
+    // imported labels contribute to the totals with unknown dimensions.
+    let label = |value: &str, max: usize| {
+        !value.is_empty()
+            && value.len() <= max
+            && !value.contains("://")
+            && !value.starts_with('/')
+            && !value.contains(['@', '\\'])
+            && !value.chars().any(char::is_control)
+    };
+    let model = model.filter(|name| label(name, 128));
+    let backend = sample
+        .map(|s| s.backend.as_str())
+        .filter(|name| label(name, 32));
+    let effort = sample
+        .and_then(|s| s.effort.as_deref())
+        .filter(|name| label(name, 32));
+    let hardware = sample.and_then(|s| s.hardware);
+    let context_tokens = sample.map(|s| s.context_tokens).filter(|&n| n > 0);
+    // Typically one or two rows. Allocate the labels just once per key.
+    if let Some(i) = rows.iter().position(|row| {
+        !row.other
+            && row.model.as_deref() == model
+            && row.backend.as_deref() == backend
+            && row.hardware == hardware
+            && row.effort.as_deref() == effort
+            && row.context_tokens == context_tokens
+    }) {
+        return &mut rows[i];
+    }
+    if rows.len() < MAX_MODELS {
+        rows.push(ModelUsage {
+            model: model.map(str::to_owned),
+            backend: backend.map(str::to_owned),
+            hardware,
+            effort: effort.map(str::to_owned),
+            context_tokens,
+            ..Default::default()
+        });
+    } else if rows.len() == MAX_MODELS {
+        rows.push(ModelUsage {
+            other: true,
+            ..Default::default()
+        });
+    }
+    rows.last_mut().expect("model or overflow row")
+}
+
+/// Every recorded usage contributes exactly once to each total. Normalize
+/// cache accounting before adding it and keep per-reply samples out of sums.
+fn add_usage(
+    stats: &mut SessionStats,
+    model: Option<&str>,
+    usage: &TokenUsage,
+    cache_apart: bool,
+    completed_reply: bool,
+) {
+    let input = usage.prompt(cache_apart);
+    let add = |totals: &mut TokenUsage| {
+        totals.input = totals.input.saturating_add(input);
+        totals.output = totals.output.saturating_add(usage.output);
+        totals.cache_read = totals.cache_read.saturating_add(usage.cache_read);
+        totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);
+    };
+    add(&mut stats.usage);
+    let row = model_row(&mut stats.by_model, model, usage.generation.as_deref());
+    row.requests = row.requests.saturating_add(1);
+    add(&mut row.usage);
+    if completed_reply {
+        row.speed.record(usage);
+    }
 }
 
 fn read_legacy_stats(
@@ -357,7 +437,7 @@ fn read_legacy_stats(
 }
 
 fn add_legacy_entry(stats: &mut SessionStats, entry: &Value) {
-    let usage = match entry["type"].as_str() {
+    let source = match entry["type"].as_str() {
         Some("message") => {
             let message = &entry["message"];
             let role = message["role"].as_str();
@@ -370,27 +450,40 @@ fn add_legacy_entry(stats: &mut SessionStats, entry: &Value) {
             if !count_message(stats, role, calls) {
                 return;
             }
-            &message["usage"]
+            message
         }
-        Some("usage" | "compaction" | "branch_summary") => &entry["usage"],
+        Some("usage" | "compaction" | "branch_summary") => entry,
         _ => return,
     };
+    let usage = &source["usage"];
     if let Some(cost) = usage["cost"]["total"]
         .as_f64()
         .filter(|c| c.is_finite() && *c >= 0.0)
     {
         stats.cost_usd = (stats.cost_usd + cost).min(f64::MAX);
     }
+    // A message or a charge without token counters is not a usage record.
+    if !["input", "output", "cacheRead", "cacheWrite"]
+        .iter()
+        .any(|&key| usage[key].is_u64())
+    {
+        return;
+    }
     let tokens = |name: &str| usage[name].as_u64().unwrap_or(0);
     add_usage(
-        &mut stats.usage,
-        TokenUsage {
+        stats,
+        source["model"]
+            .as_str()
+            .or_else(|| source["modelId"].as_str()),
+        &TokenUsage {
             input: tokens("input"),
             output: tokens("output"),
             cache_read: tokens("cacheRead"),
             cache_write: tokens("cacheWrite"),
+            generation: None,
         },
         true,
+        false,
     );
 }
 
@@ -401,6 +494,94 @@ mod tests {
 
     fn interrupted<T>(result: Result<T>) {
         assert!(matches!(result, Err(StoreError::Io(e)) if e.kind() == ErrorKind::Interrupted));
+    }
+
+    #[test]
+    fn speed_rows_distinguish_split_and_single_workers_and_older_history() {
+        let mut stats = SessionStats::default();
+        let one = quip_types::GenerationHardware::rtx_4090(1);
+        let two = quip_types::GenerationHardware::rtx_4090(2);
+        for (hardware, output) in [(one, 41), (two, 21), (None, 11), (one, 61)] {
+            let usage = TokenUsage {
+                generation: Some(Box::new(GenerationSample {
+                    backend: "llama.cpp".into(),
+                    hardware,
+                    decode_us: Some(1_000_000),
+                    ..Default::default()
+                })),
+                output,
+                ..Default::default()
+            };
+            add_usage(&mut stats, Some("same"), &usage, false, true);
+        }
+        let rows: Vec<_> = stats
+            .by_model
+            .iter()
+            .map(|r| (r.hardware, r.speed.average()))
+            .collect();
+        assert_eq!(
+            rows,
+            [(one, Some(50.0)), (two, Some(20.0)), (None, Some(10.0))]
+        );
+        assert_eq!(stats.usage.output, 134);
+    }
+
+    #[test]
+    fn overflow_preserves_old_keys_and_all_usage() {
+        let mut stats = SessionStats::default();
+        let usage = TokenUsage {
+            output: 3,
+            ..Default::default()
+        };
+        for i in 0..MAX_MODELS + 2 {
+            add_usage(&mut stats, Some(&format!("model-{i}")), &usage, false, true);
+        }
+        add_usage(&mut stats, Some("model-0"), &usage, false, true);
+        assert_eq!(stats.by_model.len(), MAX_MODELS + 1);
+        assert_eq!(stats.by_model[0].requests, 2);
+        let last = stats.by_model.last().unwrap();
+        assert!(last.other && last.model.is_none());
+        assert_eq!((last.requests, last.usage.output), (2, 6));
+        assert_eq!(
+            stats.usage.output,
+            stats
+                .by_model
+                .iter()
+                .map(|row| row.usage.output)
+                .sum::<u64>()
+        );
+    }
+
+    #[test]
+    fn original_entries_use_only_the_model_on_the_usage_record() {
+        let mut stats = SessionStats::default();
+        for entry in [
+            serde_json::json!({"type":"message","message":{"role":"assistant","model":"original","usage":{"input":4,"cacheRead":2}}}),
+            serde_json::json!({"type":"compaction","model":"original","usage":{"output":5}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","model":"unused"}}),
+            serde_json::json!({"type":"usage","model":"x".repeat(256),"usage":{"output":9}}),
+            serde_json::json!({"type":"branch_summary","model":"hidden\nlabel","usage":{"input":2}}),
+        ] {
+            add_legacy_entry(&mut stats, &entry);
+        }
+        let [original, unknown] = stats.by_model.as_slice() else {
+            panic!("expected two groups")
+        };
+        assert_eq!(original.model.as_deref(), Some("original"));
+        assert_eq!(
+            (
+                original.requests,
+                original.usage.input,
+                original.usage.output
+            ),
+            (2, 6, 5)
+        );
+        assert_eq!(original.speed.samples, 0);
+        assert_eq!(unknown.model, None);
+        assert_eq!(
+            (unknown.requests, unknown.usage.input, unknown.usage.output),
+            (2, 2, 9)
+        );
     }
 
     #[test]

@@ -816,6 +816,7 @@ impl Segment {
             output: node_tokens(&payload),
             cache_read: 0,
             cache_write: 0,
+            generation: None,
         }
     }
 

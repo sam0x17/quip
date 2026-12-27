@@ -451,6 +451,10 @@ async fn switches(case: Demand) {
         for ticket in ready {
             let route = ticket.await.unwrap();
             assert_eq!(route.context_tokens, Some(SMALL));
+            assert_eq!(
+                route.gate.as_ref().unwrap().hardware(),
+                quip_types::GenerationHardware::rtx_4090(1)
+            );
             assigned.push(route);
         }
         // Dispatch through the actual loader. A split that simply
@@ -489,6 +493,10 @@ async fn switches(case: Demand) {
             SwapEnd::WindowChanged
         ));
         let full = full.await.unwrap();
+        assert_eq!(
+            full.gate.as_ref().unwrap().hardware(),
+            quip_types::GenerationHardware::rtx_4090(2)
+        );
         assert_eq!(full.context_tokens, Some(LARGE));
         assert_eq!(launches.load(Ordering::SeqCst), 3);
     } else if case == Demand::Simultaneous {
@@ -974,6 +982,10 @@ async fn five_chats_fill_four_copies_and_the_next_free_worker_serves_overflow() 
             let route = pending.await.unwrap();
             assert_eq!(route.context_tokens, Some(LARGE));
             assert!(held.iter().all(|r| !Arc::ptr_eq(&r.permit, &route.permit)));
+            assert_eq!(
+                route.gate.as_ref().unwrap().hardware(),
+                quip_types::GenerationHardware::rtx_4090(1)
+            );
             held.push(route);
         }
         assert_eq!(routes.agent_sequences(), 4);

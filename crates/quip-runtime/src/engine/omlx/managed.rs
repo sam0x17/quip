@@ -36,7 +36,7 @@ use quip_models::{
     EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits,
     catalog::{CatalogEntry, MODEL_CATALOG, QWEN4_FAMILY, catalog_entry},
 };
-use quip_types::{CommandId, SessionId};
+use quip_types::{CommandId, GenerationHardware, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
     fs::{self, DirBuilder, File},
@@ -498,10 +498,18 @@ impl ManagedOmlxPlan {
         let cache = root.join(cache::name(self.catalog));
         owned_directory(&cache).map_err(engine_error)?;
         crate::capacity::host::mac::exclude_cache_from_backup(&cache);
-        // A pinned count ignores the receipt's; an automatic one adopts it.
-        let validated = self
-            .capacity_target()
-            .and_then(|target| target.full_window(&paths.state));
+        // Reuse the launch reading, including for aliases sharing this Mac.
+        let (validated, hardware) = self
+            .probe_target()
+            .map(|(target, facts)| {
+                let hardware = facts
+                    .mac()
+                    .filter(|mac| !mac.translated && facts.os == "macos" && facts.arch == "aarch64")
+                    .and_then(|mac| mac.chip.as_deref())
+                    .and_then(GenerationHardware::apple);
+                (target.full_window(&paths.state), hardware)
+            })
+            .unwrap_or_default();
         let mut others = if full {
             Vec::new()
         } else {
@@ -626,12 +634,14 @@ impl ManagedOmlxPlan {
         // One slot per staged alias, and one model loaded at a time.
         let idle = NonZeroU32::new(self.managed.idle_timeout_seconds)
             .map(|seconds| Duration::from_secs(u64::from(seconds.get())));
-        execution.managed_inference = Some(ManagedInference::new(
+        execution.managed_inference = Some(ManagedInference::bind_omlx(
             admission.clone(),
             execution.provider.clone(),
             idle,
             rows.as_ref()
                 .map(|checked| (checked.rows, checked.hold, engine.pid())),
+            None,
+            hardware,
         )?);
         Ok((execution, engine))
     }
@@ -981,11 +991,16 @@ pub(crate) fn engine_error(error: impl std::fmt::Display) -> RuntimeError {
 }
 
 struct SlotGate {
+    hardware: Option<GenerationHardware>,
     admission: OmlxAdmission,
     slot: usize,
 }
 
 impl InferenceGate for SlotGate {
+    fn hardware(&self) -> Option<GenerationHardware> {
+        self.hardware
+    }
+
     fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
         self.admission
             .try_acquire(self.slot)
@@ -1046,6 +1061,10 @@ impl Drop for AdmissionLease {
 }
 
 impl InferenceGate for ResidencyGate {
+    fn hardware(&self) -> Option<GenerationHardware> {
+        self.gate.hardware()
+    }
+
     fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
         // A fixed rows launch has exactly one alias. Wait for a row
         // without holding an engine or residency lease. Single-sequence
@@ -1210,6 +1229,7 @@ impl ManagedInference {
     /// Each slot serves the catalog model its alias was staged for, with
     /// that model's output limit. With `idle`, the engine unloads a model
     /// idle that long by itself.
+    #[cfg(test)]
     pub(crate) fn new(
         admission: OmlxAdmission,
         first: OpenAiProvider,
@@ -1219,12 +1239,24 @@ impl ManagedInference {
         Self::with_layout(admission, first, idle, rows, None)
     }
 
+    #[cfg(test)]
     fn with_layout(
         admission: OmlxAdmission,
         first: OpenAiProvider,
         idle: Option<Duration>,
         rows: Option<(Rows, Duration, u32)>,
         variable: Option<switching::VariablePlan>,
+    ) -> RuntimeResult<Self> {
+        Self::bind_omlx(admission, first, idle, rows, variable, None)
+    }
+
+    fn bind_omlx(
+        admission: OmlxAdmission,
+        first: OpenAiProvider,
+        idle: Option<Duration>,
+        rows: Option<(Rows, Duration, u32)>,
+        variable: Option<switching::VariablePlan>,
+        hardware: Option<GenerationHardware>,
     ) -> RuntimeResult<Self> {
         if admission.aliases().first() != Some(&first.profile().model) {
             return Err(engine_error(
@@ -1266,6 +1298,7 @@ impl ManagedInference {
                 )),
                 stores: stores.clone(),
                 gate: Arc::new(SlotGate {
+                    hardware,
                     admission: admission.clone(),
                     slot,
                 }),

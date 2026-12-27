@@ -26,6 +26,21 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 pub trait TurnObserver: Send + Sync {
     fn observe(&self, preview: &TurnPreview);
 
+    /// Include the current request's model and context window with the
+    /// same revision as its phase. These facts are local to the observer.
+    fn observe_request(
+        &self,
+        preview: &TurnPreview,
+        inspection: Option<PreviewInspection>,
+        _context: Option<(Arc<str>, u64)>,
+    ) {
+        if let Some(inspection) = inspection {
+            self.observe_truncated(preview, inspection);
+        } else {
+            self.observe(preview);
+        }
+    }
+
     /// A truncated generation also carries a cheap handle to a wider
     /// snapshot. Only expand it on request, outside the observer.
     fn observe_truncated(&self, preview: &TurnPreview, _inspection: PreviewInspection) {
@@ -37,6 +52,7 @@ pub trait TurnObserver: Send + Sync {
 struct ThinkingTime {
     start: Option<Instant>,
     elapsed: Option<Duration>,
+    finished_at: Option<u64>,
     multiple: bool,
 }
 
@@ -44,6 +60,10 @@ impl ThinkingTime {
     fn finish(&mut self) {
         if let Some(start) = self.start.take() {
             self.elapsed = Some(start.elapsed());
+            self.finished_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|time| time.as_millis().try_into().ok());
         }
     }
 
@@ -73,6 +93,7 @@ pub(super) struct Progress {
 struct Live {
     observer: Arc<dyn TurnObserver>,
     preview: TurnPreview,
+    context: Option<(Arc<str>, u64)>,
     capture: Option<Capture>,
     published: Option<Instant>,
     dirty: bool,
@@ -131,6 +152,7 @@ impl Progress {
                     prefill: None,
                     wait: None,
                 },
+                context: None,
                 published: None,
                 capture: None,
                 dirty: false,
@@ -166,6 +188,29 @@ impl Progress {
         self.state
             .as_ref()
             .map(|state| state.preview.stream_id.clone())
+    }
+
+    /// Keep the request's window through its tools. Routing the next
+    /// request discards it, including on resize and retry.
+    pub(super) fn routed_context(&mut self, route: Option<&InferenceRoute>) {
+        if let Some(state) = &mut self.state {
+            state.context = route.and_then(|route| {
+                let model = route.model.as_deref()?;
+                let tokens = route
+                    .policy
+                    .map(|p| p.context_window)
+                    .or(route.context_tokens)?;
+                // Match the model label bound in the mailbox query.
+                let label: String = model.chars().take(128).collect();
+                Some((Arc::from(label), tokens))
+            });
+        }
+    }
+
+    pub(super) fn effective_window(&mut self, tokens: u64) {
+        if let Some((_, window)) = self.state.as_mut().and_then(|state| state.context.as_mut()) {
+            *window = tokens;
+        }
     }
 
     pub(super) fn generation(&mut self, model: &str) {
@@ -320,6 +365,12 @@ impl Progress {
     /// before retry scheduling and journal writes.
     pub(super) fn end_generation(&mut self) {
         self.thinking.finish();
+    }
+
+    pub(super) fn thinking_finished_at(&self) -> Option<u64> {
+        self.thinking
+            .finished_at
+            .filter(|_| !self.thinking.multiple)
     }
 
     pub(super) fn thinking_ms(&self) -> Option<u64> {
@@ -528,16 +579,14 @@ impl Progress {
         state.dirty = false;
         // A failed preview consumer must not interrupt model/tool ownership.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if state.preview.truncated
-                && let Some(capture) = &state.capture
-            {
-                state.observer.observe_truncated(
-                    &state.preview,
-                    capture.snapshot(&state.preview, self.protection.as_ref()),
-                );
-            } else {
-                state.observer.observe(&state.preview);
-            }
+            let inspection = state
+                .capture
+                .as_ref()
+                .filter(|_| state.preview.truncated)
+                .map(|capture| capture.snapshot(&state.preview, self.protection.as_ref()));
+            state
+                .observer
+                .observe_request(&state.preview, inspection, state.context.clone());
         }))
         .is_err()
         {
@@ -652,9 +701,12 @@ mod tests {
         progress.event(&ModelEvent::Text("done".into()));
         let duration = progress.thinking_ms().unwrap();
         assert!(duration >= 2000);
+        let finished_at = progress.thinking_finished_at().unwrap();
         progress.event(&ModelEvent::Text("!".into()));
         assert_eq!(progress.thinking_ms(), Some(duration));
+        assert_eq!(progress.thinking_finished_at(), Some(finished_at));
         progress.event(&ModelEvent::Thinking("again".into()));
+        assert_eq!(progress.thinking_finished_at(), None);
         assert_eq!(progress.thinking_ms(), None);
         progress.generation("local-qwen4");
         assert_eq!(progress.thinking_ms(), None);

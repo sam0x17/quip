@@ -1,5 +1,17 @@
 use super::*;
 
+// A completed stream can still be rejected or retried as an empty reply.
+// Keep its counters and route, but only accepted replies contribute timing.
+fn interrupted_usage(usage: &TokenUsage) -> TokenUsage {
+    let mut usage = usage.clone();
+    if let Some(sample) = &mut usage.generation {
+        sample.first_output_ms = None;
+        sample.decode_us = None;
+        sample.thinking_finished_at = None;
+    }
+    usage
+}
+
 impl Executor {
     pub(super) fn bound_content(
         &self,
@@ -92,7 +104,7 @@ impl Executor {
                     run_id: lease.run_id,
                     content,
                     model: message.model.clone(),
-                    usage: message.usage.clone(),
+                    usage: message.usage.as_ref().map(interrupted_usage),
                     reason: reason.into(),
                     partial_response: serde_json::json!({"tool_calls":calls}),
                     failure: None,
@@ -139,7 +151,7 @@ impl Executor {
             run_id: lease.run_id,
             content: self.bound_content(content)?,
             model: Some(model.to_owned()),
-            usage: Some(partial.usage.clone()),
+            usage: Some(interrupted_usage(&partial.usage)),
             reason: reason.to_owned(),
             partial_response: details,
             failure,
@@ -305,6 +317,25 @@ fn text_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_attempt_keeps_usage_but_never_a_rate() {
+        let usage = TokenUsage {
+            output: 100,
+            generation: Some(Box::new(GenerationSample {
+                backend: "oMLX".into(),
+                first_output_ms: Some(25),
+                decode_us: Some(2_000_000),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let interrupted = interrupted_usage(&usage);
+        assert_eq!(interrupted.output, 100);
+        let sample = interrupted.generation.unwrap();
+        assert_eq!(sample.backend, "oMLX");
+        assert_eq!((sample.first_output_ms, sample.decode_us), (None, None));
+    }
 
     fn seal(payload: String) -> Box<ReasoningSeal> {
         Box::new(ReasoningSeal {

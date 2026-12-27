@@ -28,6 +28,7 @@ struct Slot {
     session_id: SessionId,
     lease: RunLease,
     preview: Option<TurnPreview>,
+    context: Option<(Arc<str>, u64)>,
     model_wait_started_at_ms: Option<TimestampMs>,
     inspection: Option<PreviewInspection>,
     steering: Option<mpsc::Sender<SteeringRequest>>,
@@ -95,6 +96,7 @@ impl LivePreviews {
                     session_id,
                     lease,
                     preview: None,
+                    context: None,
                     model_wait_started_at_ms: None,
                     inspection: None,
                     steering: None,
@@ -252,6 +254,30 @@ impl LivePreviews {
         Some((slot.preview.as_ref()?.phase, slot.model_wait_started_at_ms))
     }
 
+    /// Keep the model, window and phase from the same live revision. The
+    /// next request's saved preferences can change while the old one runs.
+    pub fn update_agent(&self, child: &mut ActiveAgent) {
+        let Some(run) = child.run_id else { return };
+        let Ok(state) = self.0.lock() else { return };
+        let Some(slot) = state
+            .slots
+            .get(&run)
+            .filter(|slot| slot.session_id == child.agent_id && slot.completed_at.is_none())
+        else {
+            return;
+        };
+        let Some(preview) = &slot.preview else { return };
+        child.phase = Some(preview.phase);
+        child.model_wait_started_at_ms = slot.model_wait_started_at_ms;
+        if let Some((model, tokens)) = &slot.context {
+            if child.model.as_deref() != Some(model.as_ref()) {
+                child.model = Some(model.to_string());
+                child.effort = None;
+            }
+            child.context_tokens = Some(*tokens);
+        }
+    }
+
     /// A status poll needs only the phase and queue state. Skip a contended
     /// or finished slot without reading text or acknowledging any notices.
     pub fn activity(&self, run: RunId) -> Option<&'static str> {
@@ -293,16 +319,19 @@ struct Observer {
 
 impl TurnObserver for Observer {
     fn observe(&self, preview: &TurnPreview) {
-        self.store(preview, None);
+        self.observe_request(preview, None, None);
     }
 
     fn observe_truncated(&self, preview: &TurnPreview, inspection: PreviewInspection) {
-        self.store(preview, Some(inspection));
+        self.observe_request(preview, Some(inspection), None);
     }
-}
 
-impl Observer {
-    fn store(&self, preview: &TurnPreview, inspection: Option<PreviewInspection>) {
+    fn observe_request(
+        &self,
+        preview: &TurnPreview,
+        inspection: Option<PreviewInspection>,
+        context: Option<(Arc<str>, u64)>,
+    ) {
         // A preview consumer must never delay inference. Dropped snapshots are
         // harmless because the next update contains complete bounded tails.
         if preview.lease != self.lease || !bounded(preview) {
@@ -331,6 +360,7 @@ impl Observer {
         } else {
             slot.model_wait_started_at_ms = None;
         }
+        slot.context = context;
         slot.preview = Some(preview.clone());
         slot.inspection = inspection;
         // Only `borrow` contends for a watch's own short lock, so this never
@@ -382,6 +412,54 @@ mod tests {
             prefill: None,
             wait: None,
         }
+    }
+
+    #[test]
+    fn agent_context_follows_the_active_child_and_request_only() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let id = SessionId::new();
+        let observer = previews.begin_for(id, lease, None);
+        let read = |agent_id| {
+            let mut child = ActiveAgent {
+                agent_id,
+                assignment_event: None,
+                name: "Scout".into(),
+                model: Some("saved".into()),
+                effort: Some("low".into()),
+                context_tokens: Some(8192),
+                run_id: Some(lease.run_id),
+                started_at_ms: 0,
+                model_wait_started_at_ms: None,
+                phase: None,
+                state: AgentState::Running,
+            };
+            previews.update_agent(&mut child);
+            child
+        };
+        observer.observe_request(&preview(lease, 1), None, Some(("saved".into(), 32_768)));
+        assert_eq!(read(id).context_tokens, Some(32_768));
+        assert_eq!(read(id).effort.as_deref(), Some("low"));
+        assert_eq!(read(SessionId::new()).context_tokens, Some(8192));
+        observer.observe_request(&preview(lease, 2), None, Some(("routed".into(), 16_384)));
+        observer.observe_request(&preview(lease, 1), None, Some(("old".into(), 1024)));
+        let changed = read(id);
+        assert_eq!(changed.context_tokens, Some(16_384));
+        assert_eq!(changed.model.as_deref(), Some("routed"));
+        assert_eq!(changed.effort, None);
+        observer.observe(&preview(lease, 3));
+        assert_eq!(read(id).context_tokens, Some(8192));
+        let resumed = RunLease { epoch: 2, ..lease };
+        let new = previews.begin_for(id, resumed, None);
+        observer.observe_request(&preview(lease, 4), None, Some(("old".into(), 1024)));
+        assert_eq!(read(id).context_tokens, Some(8192));
+        new.observe_request(&preview(resumed, 1), None, Some(("saved".into(), 65_536)));
+        assert_eq!(read(id).context_tokens, Some(65_536));
+        previews.finish(resumed);
+        assert_eq!(read(id).context_tokens, Some(8192));
     }
 
     #[test]

@@ -141,6 +141,7 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
         output: 58,
         cache_read: 4_096,
         cache_write: 0,
+        generation: None,
     };
     assert_eq!(
         events,
@@ -792,7 +793,8 @@ fn usage_without_cached_tokens_and_with_an_odd_cache_count() {
             input: 12,
             output: 3,
             cache_read: 0,
-            cache_write: 0
+            cache_write: 0,
+            generation: None,
         }
     );
     let mut odd = mapper();

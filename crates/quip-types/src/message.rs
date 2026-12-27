@@ -406,6 +406,9 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Only the originating reply carries its settings and generation timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<Box<crate::GenerationSample>>,
 }
 
 impl TokenUsage {

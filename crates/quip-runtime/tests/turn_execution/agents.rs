@@ -2673,6 +2673,63 @@ async fn refused_result_mail_keeps_the_child_running_for_a_correction() {
     daemon.stop().await;
 }
 
+/// Mail can continue a run at the first wait. The second must leave
+/// the parent idle until the child reports.
+#[tokio::test]
+async fn repeating_a_child_wait_after_an_update_yields_without_another_model_request() {
+    const UPDATE: &str = "Checking the second fixture file.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Read both files.").await;
+    let (mut child_call, _) = request(&listener).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let ServerResult::MailboxSummary(summary) = ask(
+        &mut client,
+        ClientAction::GetMailboxSummary {
+            gent_secrets: false,
+            session_id: root.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the parent's activity summary");
+    };
+    assert_eq!(summary.active_agents[0].agent_id, child.id);
+    assert_eq!(summary.active_agents[0].context_tokens, Some(65_536));
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, UPDATE).await;
+    wait_for_child(&mut call, child.id, "first").await;
+    let (mut call, body) = request(&listener).await;
+    assert_model_mail(&body, UPDATE, AgentMailOrigin::User);
+    assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+    wait_for_child(&mut call, child.id, "second").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    root_is_idle(&mut client, &listener, root.id).await;
+    say(&mut child_call, RESULT).await;
+    let (call, body) = request(&listener).await;
+    assert!(body["messages"].to_string().contains(RESULT));
+    let woken = active_run(&mut client, root.id).await;
+    assert_eq!(
+        run_origin(&mut client, woken.id).await.unwrap().trigger,
+        AgentTurnTrigger::WaitResolved {
+            wait: AgentWait::Child {
+                agent_id: child.id,
+                timeout_seconds: None
+            },
+        }
+    );
+    acknowledge(&mut client, call, &woken).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
 /// The answer to a registered answer wait can reach the run that registered
 /// it: the wait boundary continues the run for other mail, and the answer
 /// arrives during that continuation. The run reads it and reports, and the
@@ -3690,6 +3747,9 @@ mod clear_goal;
 
 #[path = "external_replies.rs"]
 mod external_replies;
+
+#[path = "inspection.rs"]
+mod inspection;
 
 #[path = "jobs.rs"]
 mod jobs;

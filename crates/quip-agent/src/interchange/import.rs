@@ -470,6 +470,7 @@ pub fn prepare_codex(
                     output: usage.output_tokens,
                     cache_read: usage.cached_input_tokens,
                     cache_write: 0,
+                    generation: None,
                 })),
                 &origin,
             ),

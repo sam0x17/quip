@@ -725,6 +725,7 @@ async fn run_client(
                 dirty |= app.watch_permissions();
                 // Count down on the existing idle tick. A stale sample can
                 // also change its label once without an incoming message.
+                dirty |= app.transcript.finish_labels_due(app.clock.now_ms());
                 dirty |= app.models.refresh_load_label(&mut model_label, Instant::now());
             }
             _ = sleep_until(gent_at), if gent_at.is_some() => {
@@ -3769,7 +3770,7 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        self.totals.read(nodes);
+        self.totals.read(nodes, self.models.profile());
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant
@@ -4554,7 +4555,7 @@ impl App {
                 }
                 self.confirm_import(path);
             }
-            "/session" => {
+            "/session" | "/statistics" => {
                 if let Some(id) = self.session.as_ref().map(|session| session.id) {
                     if !self.send(actions, Action::SessionStats(id)) {
                         return false;
@@ -7325,8 +7326,10 @@ mod tests {
                     cache_read: 42,
                     cache_write: 10,
                     output: 64,
+                    generation: None,
                 },
                 cost_usd: 1.234,
+                by_model: Vec::new(),
             };
             app.update(Update::SessionStats {
                 session_id: SessionId::new(),
@@ -7352,6 +7355,7 @@ mod tests {
                 "/sessions/journal.sqlite3"
             };
             assert!(screen.contains(&format!("File: {file}")));
+            assert!(!screen.contains("tok/s"));
             for field in [
                 "Name: test chat",
                 "Directory: /project/new line",
@@ -7387,6 +7391,89 @@ mod tests {
             }
             assert!(app.transcript.rows(20).iter().all(|row| row.width() <= 20));
         }
+    }
+
+    #[test]
+    fn statistics_shows_recorded_tokens_and_weighted_speed_by_configuration() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(1);
+        app.editor.set_text("/statistics").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::SessionStats(session_id)) if session_id == id));
+        assert!(!app.pending);
+
+        let group = |backend: &str, output, decode_us, first| {
+            let mut speed = DecodeSpeed::default();
+            speed.record(&TokenUsage {
+                output,
+                generation: Some(Box::new(GenerationSample {
+                    first_output_ms: Some(first),
+                    decode_us: Some(decode_us),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            ModelUsage {
+                model: Some("model\nA\x1b]52;c;secret\x07".into()),
+                backend: Some(backend.into()),
+                hardware: if backend == "llama.cpp" {
+                    quip_types::GenerationHardware::rtx_4090(2)
+                } else {
+                    None
+                },
+                effort: Some("high".into()),
+                context_tokens: Some(262_144),
+                requests: 1,
+                usage: TokenUsage {
+                    input: 75,
+                    cache_read: 25,
+                    output,
+                    ..Default::default()
+                },
+                speed,
+                ..Default::default()
+            }
+        };
+        let stats = SessionStats {
+            usage: TokenUsage {
+                input: 150,
+                cache_read: 50,
+                output: 222,
+                ..Default::default()
+            },
+            by_model: vec![
+                group("llama.cpp", 101, 1_000_000, 200),
+                group("oMLX", 121, 3_000_000, 400),
+            ],
+            ..Default::default()
+        };
+        app.update(Update::SessionStats {
+            session_id: id,
+            stats,
+        });
+        let report = app
+            .transcript
+            .rows(120)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for field in [
+            "Total: 372",
+            "min 40.0 · avg 55.0 · max 100.0 · 2 measured",
+            "300 ms avg · 2 measured",
+            "model A · llama.cpp · 2× RTX 4090 · high · 262,144 context",
+            "75 in · 101 out · 176 total",
+            "min 100.0 · avg 100.0 · max 100.0 · 1 measured",
+            "model A · oMLX · high · 262,144 context",
+            "75 in · 121 out · 196 total",
+            "min 40.0 · avg 40.0 · max 40.0 · 1 measured",
+        ] {
+            assert!(report.contains(field), "missing {field} in {report}");
+        }
+        assert!(!report.contains("secret"));
+        assert!(app.transcript.rows(20).iter().all(|row| row.width() <= 20));
     }
 
     #[test]
@@ -8581,6 +8668,29 @@ mod tests {
         let cursor = app.editor.cursor();
         app.key(key(KeyCode::Down, KeyModifiers::CONTROL), &tx);
         assert_eq!((app.scroll.top(), app.editor.cursor()), (top, cursor));
+    }
+
+    #[test]
+    fn slash_help_below_the_logo_uses_the_full_terminal_width() {
+        let (mut app, mut terminal) = fullscreen_chat(2, 80, 24);
+        let (tx, _rx) = mpsc::channel(4);
+        // A long command widens the first column for every item in the list.
+        let template = quip_types::PromptTemplateInfo {
+            name: "summarize-the-current-chat".into(),
+            description: String::new(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+            scope: None,
+        };
+        app.input.menu.set_templates(&[template]);
+        app.key(key(KeyCode::Char('/'), KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        let rows = screen(&terminal);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Select provider/model, install ID or remove ID")),
+            "{rows:#?}"
+        );
     }
 
     #[test]

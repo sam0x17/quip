@@ -357,6 +357,9 @@ pub fn tool_source(tool: &str, arguments: &Value) -> DataSource {
         "grep" | "find" => DataSource::new(tool, string("pattern").or_else(|| string("path"))),
         "bash" => DataSource::new("bash", string("command")),
         "git_worktree" | "git_integrate" => DataSource::new("git", None),
+        "read_history" if arguments.get("agent_id").is_some() => {
+            DataSource::new("child-history", string("agent_id"))
+        }
         "agent_result" | "agent_mail_read" => {
             let agent = string("agent_id")
                 .or_else(|| string("agent"))

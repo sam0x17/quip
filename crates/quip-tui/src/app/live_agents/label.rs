@@ -1,34 +1,58 @@
-use super::one_line;
+use super::{agent_context, one_line};
+use crate::app::render::footer_context_window;
 use quip_types::ChatModel;
 
 /// Include the canonical ID when the catalog gives distinct destinations
 /// identical names. A name alone would hide the difference in the panel.
 pub(super) fn headings(groups: &[Vec<&super::ActiveAgent>], catalog: &[ChatModel]) -> Vec<String> {
-    let names: Vec<_> = groups
+    let labels: Vec<_> = groups
         .iter()
         .map(|group| {
             let child = group[0];
             let id = child.model.as_deref().unwrap_or_default();
             let name = model_label(id, child.effort.as_deref(), catalog);
-            if name.is_empty() {
+            let name = if name.is_empty() {
                 "Unknown model".to_owned()
             } else {
                 name
-            }
+            };
+            (name, agent_context(child).map(footer_context_window))
         })
         .collect();
-    names
+    labels
         .iter()
         .zip(groups)
-        .map(|(name, group)| {
+        .map(|((name, window), group)| {
+            let child = group[0];
             let mut heading = String::new();
             if groups.len() > 1 && group.len() > 1 {
                 heading.push_str(&format!("{}x ", group.len()));
             }
             heading.push_str(name);
-            if names.iter().filter(|n| *n == name).nth(1).is_some()
-                && let Some(id) = &group[0].model
-            {
+            // A different child window alone never needs a repeated route ID.
+            // Binary and decimal units or rounding can hide a real distinction.
+            let tokens = agent_context(child);
+            let mut show_id = false;
+            let mut exact = false;
+            for ((other_name, other_window), other) in labels.iter().zip(groups) {
+                if name != other_name {
+                    continue;
+                }
+                if child.model != other[0].model {
+                    show_id = true;
+                } else if window == other_window && tokens != agent_context(other[0]) {
+                    exact = true;
+                }
+            }
+            if let (Some(tokens), Some(window)) = (tokens, window) {
+                heading.push(' ');
+                if exact {
+                    heading.push_str(&tokens.to_string());
+                } else {
+                    heading.push_str(window);
+                }
+            }
+            if show_id && let Some(id) = &child.model {
                 heading.push_str(&format!(" [{}]", one_line(id)));
             }
             heading

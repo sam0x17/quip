@@ -1,25 +1,27 @@
 cursor hidden
 0 1..4 fg=#e45be2
-0 4..8 fg=#e45be2 bold
-0 8..19 bold
-0 44..46 fg=#e45be2
-0 52..64 fg=#e45be2
-0 74..75 fg=#e45be2
-1 15..18 fg=#e45be2
+0 4..8 fg=#f07bed bold
+0 8..19 fg=#b4a3e8 bold
+0 44..46 fg=#f07bed
+0 52..64 fg=#f07bed
+0 74..75 fg=#f07bed
+1 15..18 fg=#f07bed
 2 1..4 fg=#e45be2
-2 4..15 fg=#e45be2 bold
-2 15..34 bold
-2 35..53 fg=#e45be2
-2 68..73 fg=#e45be2
-3 12..16 fg=#e45be2
-5 1..15 fg=#a4a400 bold
-7 1..7 fg=#e45be2
-7 42..52 fg=#e45be2
-8 1..14 fg=#e45be2
-8 28..43 fg=#e45be2
-8 49..62 fg=#e45be2
+2 4..15 fg=#f07bed bold
+2 15..34 fg=#b4a3e8 bold
+2 35..53 fg=#f07bed
+2 68..73 fg=#f07bed
+3 12..16 fg=#f07bed
+5 1..15 fg=#b4a3e8 bold
+7 1..3 fg=#e45be2
+7 3..7 fg=#f07bed
+7 42..52 fg=#f07bed
+8 1..3 fg=#e45be2
+8 3..14 fg=#f07bed
+8 28..43 fg=#f07bed
+8 49..62 fg=#f07bed
 10 1..3 fg=#e45be2
-10 7..25 fg=#e45be2
+10 7..25 fg=#f07bed
 13 0..80 bg=#19294c
 14 0..80 bg=#19294c
 15 0..80 bg=#19294c

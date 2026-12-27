@@ -499,6 +499,7 @@ mod tests {
             output: 41,
             cache_read: 4096,
             cache_write: 322,
+            generation: None,
         };
         preview.cache_apart = Some(true);
         app.update(Update::Preview(preview.clone()));

@@ -1,6 +1,6 @@
 cursor hidden
 0 0..120 dim italic
-2 47..55 bold
+2 47..55 fg=i5 bold
 4 1..23 dim
 6 0..120 fg=i2
 7 1..11 fg=i2 bold

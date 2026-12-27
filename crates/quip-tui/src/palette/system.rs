@@ -92,8 +92,8 @@ enum Family {
     ThinkingSlate,
     ThinkingBlue,
     ThinkingPeriwinkle,
-    ThinkingViolet,
-    ThinkingMagenta,
+    VividViolet,
+    Magenta,
     ThinkingRed,
 }
 
@@ -129,8 +129,8 @@ const FAMILIES: [ColorFamily; 14] = [
     ColorFamily::new(231.49, 0.08, 0.2, 4),  // thinkingSlate
     ColorFamily::new(231.49, 0.2, 0.45, 4),  // thinkingBlue
     ColorFamily::new(263.25, 0.3, 0.6, 6),   // thinkingPeriwinkle
-    ColorFamily::new(295.0, 0.4, 0.75, 5),   // thinkingViolet
-    ColorFamily::new(337.5, 0.5, 0.85, 13),  // thinkingMagenta
+    ColorFamily::new(295.0, 0.4, 0.75, 5),   // vivid violet
+    ColorFamily::new(337.5, 0.5, 0.85, 13),  // magenta
     ColorFamily::new(20.0, 0.95, 1.0, 1),    // thinkingRed
 ];
 
@@ -300,17 +300,17 @@ system_roles! {
     CustomMessageLabel "customMessageLabel" =>
         Family::Violet, None, Effect::Foreground, &[(Level::Readable, MUTED_SURFACES)],
     ToolOutput "toolOutput" => Family::Neutral, None, Effect::Foreground, &[(Level::Readable, TOOL_SURFACES)],
-    MdHeading "mdHeading" => Family::Yellow, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
-    MdLink "mdLink" => Family::Blue, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
+    MdHeading "mdHeading" => Family::VividViolet, None, Effect::Foreground, &[(Level::Emphasis, MESSAGE_SURFACES)],
+    MdLink "mdLink" => Family::Magenta, None, Effect::Foreground, &[(Level::Emphasis, MESSAGE_SURFACES)],
     MdLinkUrl "mdLinkUrl" => Family::Neutral, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
-    MdCode "mdCode" => Family::Violet, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
+    MdCode "mdCode" => Family::Magenta, None, Effect::Foreground, &[(Level::Emphasis, MESSAGE_SURFACES)],
     MdQuote "mdQuote" => Family::Neutral, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
     MdCodeBlockBorder "mdCodeBlockBorder" =>
         Family::Neutral, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
     MdListBullet "mdListBullet" =>
         Family::Violet, None, Effect::Foreground, &[(Level::Readable, MESSAGE_SURFACES)],
     MdCodeBlock "mdCodeBlock" =>
-        Family::Green, None, Effect::Foreground, &[(Level::Readable, MESSAGE_AND_TOOL_SURFACES)],
+        Family::Neutral, None, Effect::Body, &[(Level::Emphasis, MESSAGE_SURFACES)],
     ToolDiffAdded "toolDiffAdded" => Family::Green, None, Effect::Foreground, &[(Level::Readable, TOOL_SURFACES)],
     ToolDiffRemoved "toolDiffRemoved" =>
         Family::Red, None, Effect::Foreground, &[(Level::Readable, TOOL_SURFACES)],
@@ -353,9 +353,9 @@ system_roles! {
     ThinkingMedium "thinkingMedium" =>
         Family::ThinkingPeriwinkle, None, Effect::Foreground, &[(Level::Thinking3, BACKGROUND)],
     ThinkingHigh "thinkingHigh" =>
-        Family::ThinkingViolet, None, Effect::Foreground, &[(Level::Thinking4, BACKGROUND)],
+        Family::VividViolet, None, Effect::Foreground, &[(Level::Thinking4, BACKGROUND)],
     ThinkingXhigh "thinkingXhigh" =>
-        Family::ThinkingMagenta, None, Effect::Foreground, &[(Level::Thinking5, BACKGROUND)],
+        Family::Magenta, None, Effect::Foreground, &[(Level::Thinking5, BACKGROUND)],
     ThinkingMax "thinkingMax" => Family::ThinkingRed, None, Effect::Foreground, &[(Level::Thinking6, BACKGROUND)],
 }
 
@@ -497,7 +497,11 @@ impl TerminalTheme {
             let color = |lightness: f64| {
                 let lightness = oklab::hsl_lightness(lightness);
                 let family = FAMILIES[role.family as usize];
-                if let Some(palette) = &self.palette {
+                // Many terminals report the same magenta hue for both ANSI
+                // slots. Keep headings violet against magenta inline text.
+                if let Some(palette) = &self.palette
+                    && index + 1 != Token::MdHeading as usize
+                {
                     palette[usize::from(role.slot)].paint(family, lightness)
                 } else {
                     let saturation =
@@ -676,4 +680,37 @@ pub(super) fn contrast(a: Rgb, b: Rgb) -> f64 {
     let first = luminance(a);
     let second = luminance(b);
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+#[test]
+fn system_markdown_contrasts_with_both_sides_of_the_conversation() {
+    use super::fixtures;
+    let rgb = |color| {
+        let Some(Color::Rgb(r, g, b)) = color else {
+            panic!("expected true color")
+        };
+        [r, g, b]
+    };
+    for reports in [fixtures::dark(), fixtures::light()] {
+        let styles = solve(&reports, true).unwrap();
+        for background in [
+            reports.background.unwrap(),
+            rgb(styles[Token::UserMessageBg as usize].bg),
+        ] {
+            let plain = match styles[Token::MdCodeBlock as usize].fg {
+                Some(Color::Rgb(r, g, b)) => [r, g, b],
+                None => reports.foreground.unwrap(),
+                _ => panic!("expected true color"),
+            };
+            assert!(contrast(plain, background) >= MIN_CONTRAST);
+            for name in ["mdHeading", "mdLink", "mdCode"] {
+                let foreground = rgb(styles[index(name).unwrap()].fg);
+                let ratio = contrast(foreground, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name} {foreground:?} on {background:?} has contrast {ratio}"
+                );
+            }
+        }
+    }
 }

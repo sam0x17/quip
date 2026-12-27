@@ -98,6 +98,7 @@ fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
         output: 50,
         cache_read: 600,
         cache_write: 100,
+        generation: None,
     };
     assert_eq!(
         usage(&tokens, false),
@@ -113,6 +114,7 @@ fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
         output: 41,
         cache_read: 4096,
         cache_write: 322,
+        generation: None,
     };
     let reply = usage(&external, true);
     assert_eq!(reply["input"], 14);
@@ -140,6 +142,7 @@ fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
         output: 0,
         cache_read: 40,
         cache_write: 0,
+        generation: None,
     };
     assert_eq!(usage(&early, false)["input"], 0);
     assert_eq!(usage(&early, false)["totalTokens"], 40);
@@ -268,6 +271,7 @@ fn assistant_messages_name_the_models_provider_and_their_stop_reason() {
             output: 2,
             cache_read: 0,
             cache_write: 0,
+            generation: None,
         }),
     };
     assert_eq!(

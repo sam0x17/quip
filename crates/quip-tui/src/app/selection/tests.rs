@@ -750,6 +750,53 @@ fn copied_text(rx: &mut mpsc::Receiver<Action>) -> Option<String> {
     }
 }
 
+#[test]
+fn fullscreen_drag_and_ctrl_x_copy_a_wrapped_table_as_markdown() {
+    let table = "| Item | Notes |\n| :--- | ---: |\n| One | **ready** |\n| Two | Start a long note that wraps over several lines to the finish |";
+    for copy_on_select in [true, false] {
+        let (mut app, mut terminal) = fullscreen_chat(1, 42, 26);
+        app.apply_ui(UiPreferences {
+            copy_on_select,
+            ..UiPreferences::default()
+        });
+        let mut nodes = app.nodes.clone();
+        let reply = nodes.last_mut().unwrap();
+        reply.id = NodeId::new();
+        reply.payload = NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("Before.\n\n{table}\n\nAfter."),
+        ));
+        app.update(Update::History {
+            branch: app.branch.clone().unwrap(),
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        redraw(&mut app, &mut terminal);
+
+        let rows = screen(&terminal);
+        let first = find_row(&terminal, "Item");
+        let last = find_row(&terminal, "finish");
+        assert!(rows[usize::from(first) + 1].contains('━'));
+        assert!(last > find_row(&terminal, "Two"));
+        let start = rows[usize::from(first)].find("Item").unwrap() as u16;
+        let end = (rows[usize::from(last)].find("finish").unwrap() + "finish".len() - 1) as u16;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.event(mouse(DOWN, start, first), &tx);
+        app.event(mouse(DRAG, end, last), &tx);
+        assert!(rx.try_recv().is_err());
+        app.event(mouse(UP, end, last), &tx);
+        if !copy_on_select {
+            assert!(rx.try_recv().is_err());
+            redraw(&mut app, &mut terminal);
+            app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        }
+        assert_eq!(copied_text(&mut rx).as_deref(), Some(table));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 fn flash_rows(terminal: &Terminal<TestBackend>, rows: u16) -> Vec<String> {
     (0..rows).map(|row| reversed(terminal, row)).collect()
 }

@@ -131,6 +131,7 @@ fn the_synthetic_stream_maps_to_its_events_and_journaled_parts() {
         output: 1,
         cache_read: 4096,
         cache_write: 322,
+        generation: None,
     };
     let end_usage = TokenUsage {
         output: 41,

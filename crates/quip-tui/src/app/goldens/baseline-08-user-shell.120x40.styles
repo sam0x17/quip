@@ -4,7 +4,7 @@ cursor hidden
 0 32..120 bg=#3f1a3e
 1 0..120 bg=#3f1a3e
 3 0..120 fg=#969696 italic
-5 47..55 bold
+5 47..55 fg=#b4a3e8 bold
 7 1..23 fg=#7f7f7f
 9 0..120 fg=#00b600
 10 1..11 fg=#00b600 bold

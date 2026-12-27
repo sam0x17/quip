@@ -498,6 +498,24 @@ impl Store {
         commands::has_unsettled(&self.connection, run_id)
     }
 
+    /// A small progress preview. Seek the unsettled states in the run index
+    /// without reading arguments, outcomes or the run's settled calls.
+    pub fn unsettled_tool_names(
+        &self,
+        run_id: RunId,
+        limit: u32,
+    ) -> Result<Vec<(String, ToolState)>> {
+        query_limit(limit)?;
+        records(
+            &self.connection,
+            "SELECT json_array(json_extract(record, '$.name'), state)
+               FROM tools INDEXED BY tools_run_state
+              WHERE run_id = ?1 AND state IN ('prepared', 'started', 'outcome_unknown')
+              ORDER BY state, rowid LIMIT ?2",
+            params![run_id.to_string(), limit],
+        )
+    }
+
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)
     }

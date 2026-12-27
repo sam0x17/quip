@@ -2640,7 +2640,132 @@ fn answer_wakes_an_idle_asker() {
 }
 
 #[test]
+fn repeated_child_wait_yields_with_the_original_deadline_and_recovers_once() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let child = f.spawn(root);
+    let other = f.spawn(root);
+    let lease = f.run(root, f.branch);
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: Some(2),
+    };
+    let start = |f: &mut Fixture, target: AgentWait| {
+        tool_call(
+            f,
+            lease,
+            "agent_wait",
+            serde_json::json!(target),
+            EffectKind::ReadOnly,
+        )
+    };
+    let first = start(&mut f, wait);
+    assert!(f.store.register_agent_wait(lease, first, &wait, 9).unwrap());
+    let retry = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
+    let second = start(&mut f, retry);
+    assert!(matches!(
+        f.store.register_agent_wait(lease, second, &retry, 10),
+        Err(StoreError::Conflict(_))
+    ));
+    settle_wait_call(&mut f, lease, first);
+    let different = AgentWait::Child {
+        agent_id: other.id,
+        timeout_seconds: Some(2),
+    };
+    let unrelated = start(&mut f, different);
+    let error = f
+        .store
+        .register_agent_wait(lease, unrelated, &different, 11)
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Conflict(text) if text.contains(&child.id.to_string())));
+    settle_wait_call(&mut f, lease, unrelated);
+    assert_eq!(
+        f.store
+            .register_agent_wait_receipt(lease, second, &retry, 1009)
+            .unwrap(),
+        Some(wait)
+    );
+    assert_eq!(
+        f.store.registered_agent_wait(lease, second).unwrap(),
+        Some(true)
+    );
+    run_state(&mut f, lease, RunState::Interrupted);
+    f.reopen();
+    let recovered = f.store.get_tool(second).unwrap().outcome.unwrap();
+    assert_eq!(recovered.structured_content["agent_wait_registered"], true);
+    assert_eq!(
+        recovered.structured_content["dependency"],
+        serde_json::json!(wait)
+    );
+    assert_eq!(f.store.agent_wait(root).unwrap(), Some(wait));
+    assert_eq!(f.store.send_due_agent_notices(2008).unwrap(), Some(2009));
+    f.store.send_due_agent_notices(2009).unwrap();
+    f.store.send_due_agent_notices(3009).unwrap();
+    let mail = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(
+        mail[0].context.as_ref().unwrap().event,
+        Some(MailEvent::WaitTimedOut { wait })
+    );
+}
+
+#[test]
+fn only_an_acknowledged_timeout_allows_a_fresh_deadline_in_the_same_run() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let branch = f.branch;
+    let child = f.spawn(root);
+    let lease = f.run(root, branch);
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: Some(1),
+    };
+    let start = |f: &mut Fixture| {
+        tool_call(
+            f,
+            lease,
+            "agent_wait",
+            serde_json::json!(wait),
+            EffectKind::ReadOnly,
+        )
+    };
+    let first = start(&mut f);
+    assert!(f.store.register_agent_wait(lease, first, &wait, 9).unwrap());
+    settle_wait_call(&mut f, lease, first);
+    f.store.send_due_agent_notices(1009).unwrap();
+    let unread = start(&mut f);
+    assert!(matches!(
+        f.store.register_agent_wait(lease, unread, &wait, 1010),
+        Err(StoreError::Conflict(_))
+    ));
+    settle_wait_call(&mut f, lease, unread);
+    f.store.send_due_agent_notices(1011).unwrap();
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 1);
+    consume(&mut f, root, branch, lease, 1);
+    assert_eq!(f.store.agent_wait(root).unwrap(), None);
+    let next = start(&mut f);
+    assert!(
+        f.store
+            .register_agent_wait(lease, next, &wait, 1100)
+            .unwrap()
+    );
+    settle_wait_call(&mut f, lease, next);
+    assert_eq!(f.store.send_due_agent_notices(2099).unwrap(), Some(2100));
+    f.store.send_due_agent_notices(2100).unwrap();
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 2);
+}
+
+#[test]
 fn child_wait_is_admitted_while_the_question_is_unread() {
+    for same_run in [true, false] {
+        check_read_question_blocks_wait(same_run);
+    }
+}
+
+fn check_read_question_blocks_wait(same_run: bool) {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
@@ -2684,8 +2809,13 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
     assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(wait));
 
     // Once the parent has read it, waiting on the child would never end.
-    settle_wait(&mut fixture, root_lease, unread);
-    let root_lease = fixture.run(root, fixture.branch);
+    let root_lease = if same_run {
+        settle_wait_call(&mut fixture, root_lease, unread);
+        root_lease
+    } else {
+        settle_wait(&mut fixture, root_lease, unread);
+        fixture.run(root, fixture.branch)
+    };
     consume_question(&mut fixture, root_lease, question.item.sequence);
     let read = tool_call(
         &mut fixture,
@@ -3643,6 +3773,20 @@ fn read_answer_in_waiting_run() -> (Fixture, SessionId, RunLease, ToolInvocation
         fixture
             .store
             .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait_call(&mut fixture, lease, invocation);
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::json!(wait),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 10)
             .unwrap()
     );
     settle_wait_call(&mut fixture, lease, invocation);

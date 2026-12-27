@@ -567,6 +567,10 @@ impl HealthGate {
 }
 
 impl InferenceGate for HealthGate {
+    fn hardware(&self) -> Option<GenerationHardware> {
+        self.gate.hardware()
+    }
+
     fn needs_fresh_assignment(&self) -> bool {
         self.gate.needs_fresh_assignment()
     }
@@ -3447,6 +3451,12 @@ mod tests {
                     .route_model(session, None, false, self.model, None)
                     .await
                     .unwrap();
+                for route in [&first, &second] {
+                    assert_eq!(
+                        route.gate.as_ref().unwrap().hardware(),
+                        GenerationHardware::apple("Apple M5 Max")
+                    );
+                }
                 [first, second]
                     .iter()
                     .map(|route| route.provider.model().to_owned())

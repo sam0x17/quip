@@ -96,6 +96,22 @@ impl Drawn {
         selection.text(&rows).unwrap_or_default()
     }
 
+    /// Include the alignment rule even for a header with no body.
+    fn copy_table(&self) -> String {
+        let first = self.sources.iter().position(|s| s.cells.is_some()).unwrap();
+        let last = self
+            .sources
+            .iter()
+            .rposition(|s| s.cells.is_some())
+            .unwrap();
+        let rule = self.find("━").row;
+        assert!(rule > first);
+        self.copy(
+            DocPoint::at(first, 0),
+            DocPoint::at(last.max(rule), self.width - 1),
+        )
+    }
+
     /// What a drag over every row copies.
     fn copy_all(&self) -> String {
         let last = self.lines.len() - 1;
@@ -317,7 +333,8 @@ fn tables_copy_their_markdown_without_terminal_borders_or_padding() {
     let source = "| name | value |\n| --- | --- |\n| alpha | one two three four |\n| beta | 2 |";
     for width in [60, 24] {
         let drawn = Drawn::new(&[text(Role::Assistant, source)], width);
-        assert!(drawn.screen().iter().any(|row| row.contains('│')));
+        assert!(drawn.screen().iter().any(|row| row.contains('━')));
+        assert!(drawn.screen().iter().all(|row| !row.contains(['│', '|'])));
         assert_eq!(
             drawn.copy_all(),
             source,
@@ -704,7 +721,7 @@ fn raw_markdown_header_only_table_keeps_its_separator_before_prose() {
     let source = format!("{table}\n\nDone.");
     for role in [Role::User, Role::Assistant] {
         let drawn = Drawn::new(&[text(role, &source)], 48);
-        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        assert_eq!(drawn.copy_table(), table);
         assert_eq!(
             drawn.copy(drawn.find("Key"), drawn.find_end("Count")),
             header
@@ -719,7 +736,7 @@ fn raw_markdown_distinguishes_literal_and_display_replacement_characters() {
     let source = format!("**before** �<!-- hidden -->\n\n{table}");
     let drawn = Drawn::new(&[text(Role::User, &source)], 48);
     assert_eq!(drawn.copy_all(), format!("**before** �\n\n{table}"));
-    assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+    assert_eq!(drawn.copy_table(), table);
 
     // A wide grapheme cannot fit in one column. Keep the fallback safe.
     let narrow = Drawn::new(&[text(Role::User, "**界**<!-- hidden -->x")], 1);
@@ -753,7 +770,7 @@ fn raw_markdown_keeps_empty_rows_at_the_end_of_a_table() {
         let table = format!("| A | B |\n|---|---|\n{suffix}");
         let source = format!("Before.\n\n{table}\n\nAfter.");
         let drawn = Drawn::new(&[text(Role::Assistant, &source)], 48);
-        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        assert_eq!(drawn.copy_table(), table);
         assert_eq!(drawn.copy_all(), source);
     }
 }
@@ -799,7 +816,7 @@ fn raw_markdown_table_edges_survive_hidden_comments() {
                 let expected = table.replace("<!--a-hint-->", "");
                 assert_eq!(drawn.copy_all(), expected, "{width} {role:?}");
                 if width == 60 {
-                    assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), expected);
+                    assert_eq!(drawn.copy_table(), expected);
                 }
             }
         }
@@ -820,7 +837,7 @@ fn raw_markdown_preserves_complete_blocks_before_the_row_limit() {
             drawn.copy(drawn.find("Start"), drawn.find_end("Start")),
             "**Start**"
         );
-        assert_eq!(drawn.copy(drawn.find("┌"), drawn.find("┘")), table);
+        assert_eq!(drawn.copy_table(), table);
         let copy = drawn.copy_all();
         assert!(copy.contains(table));
         assert!(!copy.contains("omitted") && !copy.contains("hidden.example"));
@@ -901,5 +918,36 @@ fn raw_markdown_live_drag_distinguishes_empty_rows_spaces_and_tabs() {
         let end = drawn.find_end("D");
         assert_eq!(drawn.copy(start, end), expected, "width {width}");
         assert_eq!(drawn.copy(end, start), expected, "width {width}");
+    }
+}
+
+#[test]
+fn aligned_tables_keep_raw_markdown_in_previews_and_saved_messages() {
+    let table = "| City | Stage | Total |\n|:---|:---:|---:|\n| New York | **done** | 123 |\n| Québec | a\\|b | 78 |";
+    let source = format!("**Report**\n\n{table}\n\nFinished.");
+    for width in [24, 72] {
+        let (lines, sources, clipped) =
+            Transcript::new().assistant_preview_rows(&source, "", false, None, width);
+        assert!(!clipped);
+        let preview = Drawn {
+            lines,
+            sources,
+            width: width.into(),
+        };
+        for drawn in [
+            preview,
+            Drawn::new(&[text(Role::Assistant, &source)], width),
+            Drawn::new(&[text(Role::User, &source)], width),
+        ] {
+            assert_eq!(drawn.copy_all(), source, "{:?}", drawn.screen());
+            assert_eq!(drawn.copy_table(), table);
+            if width == 72 {
+                assert_eq!(drawn.copy(drawn.find("78"), drawn.find_end("78")), "78");
+                assert_eq!(
+                    drawn.copy(drawn.find("done"), drawn.find_end("done")),
+                    "**done**"
+                );
+            }
+        }
     }
 }

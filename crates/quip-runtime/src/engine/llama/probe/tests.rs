@@ -1079,6 +1079,10 @@ async fn only_the_loaded_worker_can_report_memory_during_simultaneous_recall() {
         probe::overlap::Target,
     };
     let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.fake.with(|state| {
+        state.gpu.limit_mib = Some(WORKER_MIB + 15);
+        state.gpu.idle_free_mib = WORKER_MIB + 15 + super::super::load::RESERVE_MIB;
+    });
     harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
     harness.oracle.load(&warmup).await.unwrap();
@@ -1098,60 +1102,117 @@ async fn only_the_loaded_worker_can_report_memory_during_simultaneous_recall() {
             Ok(())
         })
     };
-    let (trial, mut requests) = prepare().await.unwrap();
-    let (hold, mut calls) = tokio::sync::mpsc::unbounded_channel();
-    harness.fake.with(|state| state.hold_chats = Some(hold));
-    let second = requests.pop().unwrap();
-    let first = requests.pop().unwrap();
-    let (start, ready) = tokio::sync::oneshot::channel();
-    let poll = async {
-        let a = calls.recv().await.unwrap();
-        assert_eq!(a.request["id_slot"], 0);
-        let rows = |count, busy| {
-            harness.fake.with(|state| {
-                state.slots = serde_json::json!([
-                    {"id":0,"n_ctx":40960,"is_processing":true,"id_task":7,
-                     "next_token":[{"n_decoded":count}]},
-                    {"id":1,"n_ctx":40960,"is_processing":busy,"id_task":8,
-                     "next_token":[{"n_decoded":count}]}
-                ]);
-            });
+    let mut proofs = Vec::new();
+    for task in [7, 9] {
+        let (trial, mut requests) = prepare().await.unwrap();
+        let (hold, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        harness.fake.with(|state| state.hold_chats = Some(hold));
+        let second = requests.pop().unwrap();
+        let first = requests.pop().unwrap();
+        let (start, ready) = tokio::sync::oneshot::channel();
+        let poll = async {
+            let a = calls.recv().await.unwrap();
+            assert_eq!(a.request["id_slot"], 0);
+            let rows = |count, busy| {
+                harness.fake.with(|state| {
+                    state.slots = serde_json::json!([
+                        {"id":0,"n_ctx":40960,"is_processing":true,"id_task":task,
+                         "next_token":[{"n_decoded":count}]},
+                        {"id":1,"n_ctx":40960,"is_processing":busy,"id_task":task + 1,
+                         "next_token":[{"n_decoded":count}]}
+                    ]);
+                });
+            };
+            rows(1, false);
+            let (trial, decoding) = oracle.poll_overlap(trial).await.unwrap();
+            assert!(decoding);
+            start.send(()).unwrap();
+            let b = calls.recv().await.unwrap();
+            assert_eq!(b.request["id_slot"], 1);
+            rows(3, true);
+            let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
+            rows(300, true);
+            let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
+            a.respond.send(None).unwrap();
+            b.respond.send(None).unwrap();
+            trial
         };
-        rows(1, false);
-        let (trial, decoding) = oracle.poll_overlap(trial).await.unwrap();
-        assert!(decoding);
-        start.send(()).unwrap();
-        let b = calls.recv().await.unwrap();
-        assert_eq!(b.request["id_slot"], 1);
-        rows(3, true);
-        let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
-        rows(300, true);
-        let (trial, _) = oracle.poll_overlap(trial).await.unwrap();
-        a.respond.send(None).unwrap();
-        b.respond.send(None).unwrap();
-        trial
-    };
-    let (a, b, trial) = timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            first.send(|_| Ok(())),
-            async {
-                ready.await.unwrap();
-                second.send(|_| Ok(())).await
-            },
-            poll
-        )
-    })
-    .await
-    .unwrap();
-    let proof = trial.finish(vec![a.unwrap(), b.unwrap()]).unwrap().unwrap();
-    assert_eq!(proof.busy_rss_anon_peak_bytes(), Some(390_484 * 1024));
+        let (a, b, trial) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                first.send(|_| Ok(())),
+                async {
+                    ready.await.unwrap();
+                    second.send(|_| Ok(())).await
+                },
+                poll
+            )
+        })
+        .await
+        .unwrap();
+        let proof = trial.finish(vec![a.unwrap(), b.unwrap()]).unwrap().unwrap();
+        assert_eq!(proof.busy_rss_anon_peak_bytes(), Some(390_484 * 1024));
+
+        proofs.push(proof);
+        harness.fake.with(|state| {
+            state.hold_chats = None;
+            state.gpu.worker_mib = Some(WORKER_MIB + 15);
+        });
+    }
+    let change = proofs[1].busy_gpu_growth_since(&proofs[0]).unwrap();
+    assert_eq!(change[0].growth_mib(), 15);
+    assert_eq!(change[0].previous_peak_mib, WORKER_MIB);
+    assert_eq!(change[0].current_peak_mib, WORKER_MIB + 15);
 
     let (next, _) = prepare().await.unwrap();
     let stat = harness._proc.path().join(worker.0.to_string()).join("stat");
     let original = fs::read_to_string(&stat).unwrap();
     fs::write(&stat, original.replace(&worker.1.to_string(), "123")).unwrap();
     assert!(oracle.poll_overlap(next).await.is_err());
-    harness.fake.with(|state| assert_eq!(state.slot_reads, 3));
+    harness.fake.with(|state| assert_eq!(state.slot_reads, 6));
+    oracle.unload().await;
+}
+
+#[tokio::test]
+async fn only_the_sole_verified_worker_can_supply_gpu_growth_readings() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
+    harness.oracle.load(&warmup).await.unwrap();
+    let oracle = &harness.oracle;
+    let worker = oracle.loaded_worker.unwrap();
+    let state = read_gpu(&oracle.gpu.as_ref().unwrap().0, ROUTER_PID)
+        .await
+        .unwrap();
+    let before = harness.fake.with(|state| state.gpu_reads);
+    let reading = oracle
+        .overlap_readings(worker, Some(state.clone()), Some(state.clone()))
+        .unwrap();
+    assert_eq!(reading[0].worker_mib, WORKER_MIB);
+    assert_eq!(harness.fake.with(|state| state.gpu_reads), before);
+    for issue in 0..10 {
+        let mut changed = state.clone();
+        let gpu = &mut changed.devices[0];
+        let owner = gpu.owned[0].clone();
+        match issue {
+            0 => gpu.owned.push(owner),
+            1 => gpu.owned.clear(),
+            2 => gpu.owned[0].pid += 1,
+            3 => gpu.foreign.push(owner),
+            4 => gpu.unlisted = true,
+            5 => gpu.owned[0].used_mib = None,
+            6 => gpu.total_mib = None,
+            7 => gpu.limit_mib = Some(WORKER_MIB),
+            8 => gpu.uuid = FakeGpu::at(1).uuid,
+            _ => gpu.free_mib = u64::MAX,
+        }
+        for (a, b) in [(&changed, &state), (&state, &changed)] {
+            let sample = oracle.overlap_readings(worker, Some(a.clone()), Some(b.clone()));
+            assert!(sample.is_none());
+        }
+    }
+    harness.fake.with(|state| state.gpu.unreadable = true);
+    assert!(oracle.overlap_readings(worker, None, None).is_none());
+    assert_eq!(harness.fake.with(|state| state.gpu_reads), before);
     oracle.unload().await;
 }
 

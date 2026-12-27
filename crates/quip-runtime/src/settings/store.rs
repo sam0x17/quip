@@ -18,6 +18,9 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, TableLike};
 
+#[cfg(test)]
+mod plan;
+
 pub(super) const SETTINGS_FILE: &str = "settings.toml";
 pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";

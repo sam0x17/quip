@@ -112,6 +112,21 @@ fn read_session_nodes_and_its_page_keep_their_wire_shapes() {
 }
 
 #[test]
+fn active_agent_window_is_optional_for_older_peers() {
+    let legacy = json!({"agent_id": SESSION, "name": "Ada", "model": "fixture",
+                        "run_id": null, "started_at_ms": 42, "phase": null, "state": "running"});
+    let mut agent: ActiveAgent = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(agent.context_tokens, None);
+    assert_eq!(json!(agent), legacy);
+    agent.context_tokens = Some(262_144);
+    assert_eq!(json!(agent)["context_tokens"], 262_144);
+    assert_eq!(
+        serde_json::from_value::<ActiveAgent>(json!(agent)).unwrap(),
+        agent
+    );
+}
+
+#[test]
 fn agent_capacity_is_an_opt_in_on_the_existing_list_request() {
     // A previous daemon ignores the additional field and keeps its cursor.
     #[derive(serde::Deserialize)]

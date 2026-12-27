@@ -477,6 +477,7 @@ mod tests {
             name: "Worker".into(),
             model: None,
             effort: None,
+            context_tokens: None,
             run_id: Some(child.lease.run_id),
             started_at_ms: 1,
             model_wait_started_at_ms: None,

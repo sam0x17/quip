@@ -179,6 +179,7 @@ pub(super) enum ToolKind {
     Skill,
     AgentList,
     AgentResult,
+    AgentHistory,
     /// `agent_mail_read`, which reads whole messages by ID.
     MailRead,
     Shell,
@@ -238,6 +239,7 @@ impl ToolKind {
             | Self::WebFetch
             | Self::Skill
             | Self::AgentList
+            | Self::AgentHistory
             | Self::AgentResult
             | Self::MailRead => Some(collapse.reads),
             Self::Shell => Some(collapse.shell),
@@ -271,7 +273,11 @@ pub(super) struct CallView<'a> {
 
 impl CallView<'_> {
     pub(super) fn kind(&self) -> ToolKind {
-        ToolKind::of(self.name)
+        if matches!(self.agent(), Some(agent::AgentCall::History(_))) {
+            ToolKind::AgentHistory
+        } else {
+            ToolKind::of(self.name)
+        }
     }
 
     pub(super) fn failed(&self) -> bool {

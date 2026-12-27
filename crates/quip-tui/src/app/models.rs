@@ -1160,6 +1160,13 @@ impl App {
         // The first state since the chat was attached, as at startup.
         let attached = self.models.state.is_none();
         let previous = state.and_then(|state| self.models.state.replace(state));
+        if let (Some(old), Some(new)) = (&previous, self.models.profile())
+            && (old.display.model != new.model
+                || old.display.thinking != new.thinking
+                || old.display.context_tokens != new.context_tokens)
+        {
+            self.totals.reset_speed();
+        }
         self.models.read_failed = self.models.state.is_none();
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
             modal.update(

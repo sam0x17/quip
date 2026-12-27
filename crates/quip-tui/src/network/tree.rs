@@ -326,11 +326,11 @@ impl Worker {
                     .content
                     .iter()
                     .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
-                if let Some(text) = self.tree_text(message.content).await? {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        return Ok(Some(text.to_owned()));
-                    }
+                if let Some(text) = self.tree_text(message.content).await?
+                    && !text.trim().is_empty()
+                {
+                    // Indentation and trailing spaces can be Markdown syntax.
+                    return Ok(Some(text));
                 }
                 if !calls_tools {
                     return Ok(None);

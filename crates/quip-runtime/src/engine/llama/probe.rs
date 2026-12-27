@@ -35,7 +35,7 @@ use crate::{
         PlacementFacts, PlacementSignal, PlacementVerdict, ProbeDeviceMemory,
         probe::{
             Answer, GPU_CHOICE_CHANGED, GpuRefusal, Oracle, OracleError, RecallPrompt, collect,
-            overlap::Trial,
+            overlap::{Trial, devices},
         },
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
@@ -623,6 +623,7 @@ pub struct LlamaOracle {
     capped_worker: Option<placement::Worker>,
     /// The worker whose placement was checked before warmup.
     loaded_worker: Option<placement::Worker>,
+    overlap_polls: devices::Polls,
     gpu_choice: Option<ChoiceCheck>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
@@ -668,6 +669,7 @@ impl LlamaOracle {
             gpu: None,
             capped_worker: None,
             loaded_worker: None,
+            overlap_polls: devices::Polls::default(),
             gpu_choice: None,
             provider,
             timing,
@@ -710,9 +712,9 @@ impl LlamaOracle {
 
     /// A load forecast cannot qualify a worker. Check the process and
     /// its actual footprint before token counting, warmup and each recall.
-    async fn check_worker(&self) -> Result<(), OracleError> {
+    async fn check_worker(&self) -> Result<Option<GpuState>, OracleError> {
         let Some(worker) = self.capped_worker else {
-            return Ok(());
+            return Ok(None);
         };
         let (read, need) = self
             .gpu
@@ -729,7 +731,49 @@ impl LlamaOracle {
         }
         state
             .check_resident_limits(worker.pid, super::load::RESERVE_MIB)
-            .map_err(OracleError::Backend)
+            .map_err(OracleError::Backend)?;
+        Ok(Some(state))
+    }
+
+    /// Both mandatory samples must identify the same cards, limits
+    /// and owner. Only the second lies after the slot observation.
+    /// Missing measurements never change slot or memory admission.
+    fn overlap_readings(
+        &self,
+        worker: placement::Worker,
+        before: Option<GpuState>,
+        after: Option<GpuState>,
+    ) -> Option<Vec<devices::Reading>> {
+        let (_, need) = self.gpu.as_ref()?;
+        let before = before?.devices;
+        let after = after?.devices;
+        if before.len() != need.gpu_mib.len() || after.len() != before.len() {
+            return None;
+        }
+        let reading = |gpu: super::gpu::DeviceState| {
+            let [owner] = gpu.owned.as_slice() else {
+                return None;
+            };
+            if gpu.unlisted || !gpu.foreign.is_empty() || owner.pid != worker.pid {
+                return None;
+            }
+            Some(devices::Reading {
+                uuid: gpu.uuid,
+                total_mib: gpu.total_mib?,
+                limit_mib: gpu.limit_mib,
+                worker_mib: owner.used_mib?,
+                free_mib: gpu.free_mib,
+            })
+        };
+        before
+            .into_iter()
+            .zip(after)
+            .map(|(left, right)| {
+                let a = reading(left)?;
+                let b = reading(right)?;
+                (a.valid() && b.valid() && a.same_device(&b)).then_some(b)
+            })
+            .collect()
     }
 
     /// Poll a dedicated simultaneous recall trial. Consuming the trial
@@ -741,26 +785,30 @@ impl LlamaOracle {
     ) -> Result<(Trial<'a>, bool), OracleError> {
         let changed = || OracleError::Backend("The probe worker changed during recall.".into());
         let worker = self.loaded_worker.ok_or_else(changed)?;
+        let poll = self.overlap_polls.begin();
         let check = || async {
             self.check_gpu_choice()?;
-            self.check_worker().await?;
+            let state = self.check_worker().await?;
             if self.placement.worker(self.router_pid).await != Some(worker) {
                 return Err(changed());
             }
-            self.verify()
+            self.verify()?;
+            Ok(state)
         };
         timeout(super::CONTROL_TIMEOUT, async {
-            check().await?;
+            let before = check().await?;
             let path = format!("/slots?model={}&autoload=false", self.router.model_id);
             let slots = self.router.control.get(&path).await.map_err(|_| {
                 OracleError::Backend("Could not read the probe worker’s slots.".into())
             })?;
-            check().await?;
+            let after = check().await?;
+            let readings = self.overlap_readings(worker, before, after);
             let first = trial
                 .observe_local(
                     (worker.pid, worker.start),
                     &slots,
                     self.placement.process_files(),
+                    readings.map(|rows| (poll, rows)),
                 )
                 .await?;
             Ok((trial, first))
@@ -773,7 +821,7 @@ impl LlamaOracle {
         if let Err(error) = self
             .check_worker()
             .await
-            .and_then(|()| self.check_gpu_choice())
+            .and_then(|_| self.check_gpu_choice())
         {
             self.unload().await;
             return Err(error);
@@ -1025,6 +1073,7 @@ impl Oracle for LlamaOracle {
             ));
         }
         self.loaded_worker = worker;
+        self.overlap_polls = devices::Polls::default();
         Ok(LlamaLoad {
             load_time,
             worker_pid: worker.map(|worker| worker.pid),
@@ -1056,6 +1105,9 @@ impl Oracle for LlamaOracle {
     /// end-of-sequence token. A worker that exits during the request reports
     /// its exit code.
     async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
+        // Even an interrupted prompt makes a subsequent worker peak
+        // incomparable with the previous overlap trial.
+        self.overlap_polls = devices::Polls::default();
         self.admit_prompt().await?;
         match collect(&self.provider, prompt).await {
             Ok(answer) => Ok(answer),

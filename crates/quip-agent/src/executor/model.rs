@@ -1,5 +1,78 @@
 use super::*;
-use quip_models::ModelEvent;
+use quip_models::{
+    ModelEvent, ProviderProtocol,
+    wire::anthropic::model::{Thinking, budget_tokens},
+};
+
+/// Use only fixed labels and the actual request settings. A provider's
+/// endpoint, command, environment and free-form configuration stay private.
+pub(super) fn generation_sample(
+    provider: &ModelProvider,
+    request: &CompletionRequest,
+    context_tokens: u64,
+) -> GenerationSample {
+    let (backend, effort) = match provider {
+        ModelProvider::OpenAiChat(local) => {
+            let profile = local.profile();
+            let backend = match profile.protocol {
+                ProviderProtocol::LlamaCpp => "llama.cpp",
+                ProviderProtocol::OpenAi if local.supports_prompt_progress() => "oMLX",
+                ProviderProtocol::OpenAi if profile.qwen_reasoning => "Qwen",
+                ProviderProtocol::OpenAi => "OpenAI",
+            };
+            let effort = profile
+                .supports_reasoning()
+                .then(|| request.reasoning.unwrap_or_default().as_str().to_owned());
+            (backend, effort)
+        }
+        ModelProvider::Anthropic(p) => {
+            let settings = p.settings();
+            (
+                "Claude",
+                claude_effort(
+                    settings
+                        .traits
+                        .thinking(settings.effort.as_deref(), settings.effort_knob.as_ref()),
+                ),
+            )
+        }
+        ModelProvider::ClaudeSession(p) => {
+            let settings = p.settings();
+            (
+                "Claude",
+                claude_effort(
+                    settings
+                        .traits
+                        .thinking(settings.effort.as_deref(), settings.effort_knob.as_ref()),
+                ),
+            )
+        }
+        ModelProvider::Responses(p) => ("Codex", p.settings().effort.clone()),
+        ModelProvider::CodexPipe(p) => ("Codex", p.settings().effort.clone()),
+    };
+    let effort = effort.filter(|name| {
+        matches!(name.as_str(), "none" | "auto") || ThinkingLevel::parse(name).is_some()
+    });
+    GenerationSample {
+        backend: backend.into(),
+        effort,
+        context_tokens,
+        ..Default::default()
+    }
+}
+
+fn claude_effort(thinking: Thinking) -> Option<String> {
+    match thinking {
+        Thinking::Off => Some("off".into()),
+        Thinking::Adaptive { effort } => Some(effort.unwrap_or_else(|| "auto".into())),
+        Thinking::Budget {
+            budget_tokens: budget,
+        } => ["low", "medium", "high"]
+            .into_iter()
+            .find(|level| budget_tokens(level) == Some(budget))
+            .map(str::to_owned),
+    }
+}
 
 /// Wait only while a managed engine can still send prompt counters.
 /// Closing the observer cannot close the model stream.
@@ -87,7 +160,7 @@ impl Executor {
     pub(super) async fn generate(
         &self,
         provider: &ModelProvider,
-        request: CompletionRequest,
+        (request, sample): (CompletionRequest, Option<&mut GenerationSample>),
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
@@ -167,6 +240,9 @@ impl Executor {
         }
         let partial = stream.partial().clone();
         span.preview(|| progress.flush());
+        if let Some(sample) = sample {
+            (sample.first_output_ms, sample.decode_us) = stream.generation_times();
+        }
         match stream.into_result() {
             Ok(response) => {
                 span.finish();
@@ -547,5 +623,41 @@ pub(super) fn interrupted_cancel(partial: PartialResponse) -> Generation {
     Generation::Interrupted {
         partial,
         error: ModelError::new(ErrorKind::Cancelled, "model response cancelled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile};
+
+    #[test]
+    fn sample_uses_the_request_effort_and_a_fixed_backend_label() {
+        let request = CompletionRequest {
+            reasoning: Some(ReasoningLevel::Low),
+            ..Default::default()
+        };
+        for (profile, managed, expected) in [
+            (ProviderProfile::qwen_llama_cpp("worker"), true, "llama.cpp"),
+            (ProviderProfile::qwen_omlx("worker"), true, "oMLX"),
+            (ProviderProfile::qwen_omlx("worker"), false, "Qwen"),
+        ] {
+            let provider = OpenAiProvider::new(
+                EndpointConfig::new("http://127.0.0.1:1/fixture").unwrap(),
+                profile,
+                Default::default(),
+            )
+            .unwrap();
+            let provider = if managed {
+                provider.with_prompt_progress()
+            } else {
+                provider
+            };
+            let sample = generation_sample(&provider.into(), &request, 262_144);
+            assert_eq!(sample.backend, expected);
+            assert_eq!(sample.effort.as_deref(), Some("low"));
+            assert_eq!(sample.context_tokens, 262_144);
+            assert_eq!(sample.decode_us, None);
+        }
     }
 }

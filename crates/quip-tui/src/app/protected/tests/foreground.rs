@@ -349,6 +349,7 @@ async fn harmless_child_activity_survives_review_but_a_new_assignment_interrupts
         name: "Worker".into(),
         model: None,
         effort: None,
+        context_tokens: None,
         run_id: Some(RunId::new()),
         started_at_ms: 1,
         model_wait_started_at_ms: None,

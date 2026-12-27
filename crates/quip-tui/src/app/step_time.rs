@@ -419,11 +419,90 @@ mod tests {
         at(&mut app, 600);
         let final_screen = screen(&mut app);
         assert_eq!(
-            final_screen.matches("Thinking (2m 32s)...").count(),
+            final_screen
+                .matches("Thinking... (2m 32s, finished just now)")
+                .count(),
             1,
             "{final_screen}"
         );
         assert!(!final_screen.contains("First step."));
+    }
+
+    #[test]
+    fn completed_thinking_refreshes_only_when_the_displayed_age_changes() {
+        let (mut app, _) = start();
+        let mut reply = Message::text(Role::Assistant, "Done");
+        reply.content.insert(0, ContentBlock::thinking("Checking."));
+        append(
+            &mut app,
+            NodeId::new(),
+            NodePayload::Message(reply),
+            Some(272_000),
+        );
+        let mut render = |age| {
+            app.clock = Clock::Fixed {
+                since_start: Duration::from_secs(1),
+                now_ms: 1 + age,
+            };
+            (screen(&mut app), app.transcript.renders())
+        };
+        let (fresh, draws) = render(0_u64);
+        assert!(
+            fresh.contains("Thinking... (4m 32s, finished just now)"),
+            "{fresh}"
+        );
+        assert_eq!(render(59_999).1, draws);
+        let (older, aged) = render(3 * 3_600_000);
+        assert!(
+            older.contains("Thinking... (4m 32s, finished 3 hours ago)"),
+            "{older}"
+        );
+        assert!(aged > draws);
+        assert_eq!(render(3 * 3_600_000 + 1).1, aged);
+        let (old, _) = render(8 * 86_400_000);
+        assert!(old.contains("Thinking... (4m 32s, finished on "), "{old}");
+        assert!(render(60_000).0.contains("finished 1 minute ago"));
+    }
+
+    #[test]
+    fn a_slow_answer_keeps_the_thinking_end_time_when_the_row_returns() {
+        let (mut app, _) = start();
+        let mut reply = Message::text(Role::Assistant, "Done");
+        reply.content.insert(0, ContentBlock::thinking("Checking."));
+        reply.usage = Some(quip_types::TokenUsage {
+            generation: Some(Box::new(quip_types::GenerationSample {
+                thinking_finished_at: Some(1),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let transcript = &mut app.transcript;
+        transcript.append(&ConversationNode {
+            id: NodeId::new(),
+            session_id: app.session.as_ref().unwrap().id,
+            branch_id: app.branch.as_ref().unwrap().id,
+            parent: None,
+            created_at: 180_001,
+            payload: NodePayload::Message(reply),
+            step_ms: Some(272_000),
+        });
+        let label = |t: &mut crate::transcript::Transcript| {
+            t.rows(100)
+                .iter()
+                .map(ToString::to_string)
+                .find(|s| s.contains("Thinking"))
+                .unwrap()
+        };
+        transcript.refresh_finish_labels(180_001, 0, 100);
+        assert!(label(transcript).contains("finished 3 minutes ago"));
+        assert!(transcript.finish_labels_due(240_001));
+        transcript.begin_frame();
+        assert!(!transcript.finish_labels_due(240_001));
+        transcript.refresh_finish_labels(240_001, 100, 100);
+        assert!(label(transcript).contains("finished 3 minutes ago"));
+        assert!(!transcript.finish_labels_due(300_001));
+        transcript.refresh_finish_labels(300_001, 0, 100);
+        assert!(label(transcript).contains("finished 5 minutes ago"));
     }
 
     #[test]
@@ -503,8 +582,14 @@ mod tests {
         append(&mut app, NodeId::new(), NodePayload::Message(result), None);
         at(&mut app, 41);
         let done = screen(&mut app);
-        assert!(done.contains("Thinking (14s)..."), "{done}");
-        assert!(done.contains("Read README.md (7s)"), "{done}");
+        assert!(
+            done.contains("Thinking... (14s, finished just now)"),
+            "{done}"
+        );
+        assert!(
+            done.contains("Read README.md (7s, finished just now)"),
+            "{done}"
+        );
     }
 
     fn checkpoint() -> NodePayload {
@@ -575,7 +660,7 @@ mod tests {
         assert!(after.iter().any(|row| row.to_string().contains(plain)));
         append(&mut app, NodeId::new(), checkpoint(), Some(23_456));
         app.update(Update::Run(None));
-        assert!(screen(&mut app).contains("[compaction] (23s)"));
+        assert!(screen(&mut app).contains("[compaction] (23s, finished just now)"));
 
         let (tx, mut rx) = mpsc::channel(4);
         assert!(app.start_compaction("", &tx));
@@ -588,7 +673,13 @@ mod tests {
         app.update_compaction(request.id, SummaryUpdate::Finished("Context compacted"));
         at(&mut app, 400);
         let done = screen(&mut app);
-        assert!(done.contains("[compaction] (1m 13s)"), "{done}");
-        assert!(done.contains("[compaction] (23s)"), "{done}");
+        assert!(
+            done.contains("[compaction] (1m 13s, finished just now)"),
+            "{done}"
+        );
+        assert!(
+            done.contains("[compaction] (23s, finished just now)"),
+            "{done}"
+        );
     }
 }

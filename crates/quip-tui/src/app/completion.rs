@@ -118,6 +118,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "permissions",
         "<full|no-shell|read-only> — Set agent permissions (opens selector UI)",
     ),
+    (
+        "statistics",
+        "Show token totals and generation speed by model",
+    ),
 ];
 
 /// Commands of the reference agent's built-in extensions, which its menu lists
@@ -1684,6 +1688,7 @@ mod tests {
                 "share",
                 "session",
                 "stop",
+                "statistics",
                 "skill:security-review",
                 "skill:simplify",
                 "skill:fix-slop",
@@ -1777,15 +1782,17 @@ mod tests {
                 "mcp",
             ]
         );
+        assert_eq!(offered("/statistics"), ["statistics"]);
         let rows = offered("/s");
         assert_eq!(
-            rows[..8],
+            rows[..9],
             [
                 "settings",
                 "scoped-models",
                 "share",
                 "session",
                 "stop",
+                "statistics",
                 "skill:security-review",
                 "skill:simplify",
                 "skillful",

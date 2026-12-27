@@ -26,7 +26,12 @@ fn sample(trial: &mut Trial<'_>, count: u64) {
 
 async fn observe(trial: &mut Trial<'_>, count: u64, all_busy: bool, root: LinuxRoot) {
     let rows = readings(trial, count, all_busy);
-    assert!(trial.observe_local(WORKER, &rows, root).await.unwrap());
+    assert!(
+        trial
+            .observe_local(WORKER, &rows, root, None)
+            .await
+            .unwrap()
+    );
 }
 
 fn readings(trial: &Trial<'_>, count: u64, all_busy: bool) -> Vec<u8> {
@@ -197,14 +202,14 @@ async fn losing_the_worker_during_a_memory_read_revokes_a_completed_overlap() {
         let rows = readings(&trial, 310, true);
         assert!(
             trial
-                .observe_local(WORKER, &rows, proc.root())
+                .observe_local(WORKER, &rows, proc.root(), None)
                 .await
                 .is_err()
         );
         proc.process(WORKER.0, 1, WORKER.1, "llama-server");
         assert!(
             trial
-                .observe_local(WORKER, &rows, proc.root())
+                .observe_local(WORKER, &rows, proc.root(), None)
                 .await
                 .is_err()
         );
@@ -225,7 +230,7 @@ async fn an_idle_poll_must_still_verify_the_worker_that_completed_the_overlap() 
     let idle = readings(&trial, 310, false);
     assert!(
         trial
-            .observe_local(WORKER, &idle, proc.root())
+            .observe_local(WORKER, &idle, proc.root(), None)
             .await
             .is_err()
     );
@@ -244,4 +249,110 @@ async fn an_unmeasured_poll_breaks_the_memory_interval() {
     observe(&mut trial, 300, true, proc.root()).await;
     let proof = trial.finish(answers).unwrap().unwrap();
     assert_eq!(proof.busy_rss_anon_peak_bytes(), None);
+}
+
+async fn measured_burst(
+    polls: &devices::Polls,
+    used: [u64; 2],
+    mut edit: impl FnMut(u64, &mut Vec<devices::Reading>),
+) -> Proof {
+    use crate::capacity::probe::sample::tests::{OTHER_GPU, SELECTED};
+    let (mut trial, depths) = pair();
+    let answers = replies(&trial, depths);
+    let proc = FakeProc::new();
+    proc.process(WORKER.0, 1, WORKER.1, "llama-server");
+    for (count, busy, sizes) in [
+        (1, false, [9_999, 9_999]),
+        (2, true, [used[0], 20]),
+        (30, true, [10, used[1]]),
+        (300, true, [9_999, 9_999]),
+        (310, false, [9_999, 9_999]),
+    ] {
+        let mut cards = [SELECTED, OTHER_GPU]
+            .into_iter()
+            .zip(sizes)
+            .map(|(id, size)| devices::Reading {
+                uuid: id.into(),
+                total_mib: 10_000,
+                limit_mib: None,
+                worker_mib: size,
+                free_mib: 10_000 - size,
+            })
+            .collect();
+        edit(count, &mut cards);
+        let rows = readings(&trial, count, busy);
+        trial
+            .observe_local(WORKER, &rows, proc.root(), Some((polls.begin(), cards)))
+            .await
+            .unwrap();
+    }
+    trial.finish(answers).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn only_confirmed_device_peaks_in_adjacent_busy_trials_show_growth() {
+    let polls = devices::Polls::default();
+    let before = measured_burst(&polls, [40, 90], |_, _| {}).await;
+    let after = measured_burst(&polls, [30, 100], |_, _| {}).await;
+    let cards = after.busy_gpu_growth_since(&before).unwrap();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].growth_mib(), 0);
+    assert_eq!(cards[1].growth_mib(), 10);
+    assert_eq!(cards[0].minimum_free_mib, 9_960);
+    assert_eq!(cards[1].minimum_free_mib, 9_900);
+    assert!(before.busy_gpu_growth_since(&after).is_none());
+    assert!(before.busy_gpu_growth_since(&before).is_none());
+    let mut latest = measured_burst(&polls, [40, 90], |_, _| {}).await;
+    assert!(latest.busy_gpu_growth_since(&before).is_none());
+    assert!(latest.busy_gpu_growth_since(&after).is_some());
+    latest.allocation_digest = digest(&["new plan"]);
+    assert!(latest.busy_gpu_growth_since(&after).is_none());
+    let saved = serde_json::to_string(&latest.evidence).unwrap();
+    assert!(!saved.contains("GPU-"));
+    assert!(!saved.contains("worker"));
+}
+
+#[tokio::test]
+async fn uncertain_gpu_readings_never_become_a_zero_growth_measurement() {
+    for issue in 0..10 {
+        let polls = devices::Polls::default();
+        let before = measured_burst(&polls, [100, 200], |_, _| {}).await;
+        let after = measured_burst(&polls, [105, 202], |count, cards| {
+            if count != 30 && issue != 9 {
+                return;
+            }
+            match issue {
+                0 => cards.clear(),
+                1 => cards.truncate(1),
+                2 => cards[1].uuid = cards[0].uuid.to_ascii_uppercase(),
+                3 => cards.swap(0, 1),
+                4 => cards[0].worker_mib = 0,
+                5 => cards[1].free_mib = u64::MAX,
+                6 => cards[0].limit_mib = Some(1),
+                7 => cards[1].total_mib += 1,
+                8 => {
+                    let _ = polls.begin();
+                }
+                _ => cards.swap(0, 1),
+            }
+        })
+        .await;
+        assert!(
+            after.busy_gpu_growth_since(&before).is_none(),
+            "case {issue}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disjoint_or_interrupted_poll_sequences_cannot_show_gpu_growth() {
+    let polls = devices::Polls::default();
+    let first = measured_burst(&polls, [100, 120], |_, _| {}).await;
+    // A failed or cancelled poll issues an ordinal but supplies no reading.
+    let _ = polls.begin();
+    let next = measured_burst(&polls, [101, 121], |_, _| {}).await;
+    assert!(next.busy_gpu_growth_since(&first).is_none());
+    let separate = devices::Polls::default();
+    let other = measured_burst(&separate, [99, 123], |_, _| {}).await;
+    assert!(other.busy_gpu_growth_since(&first).is_none());
 }

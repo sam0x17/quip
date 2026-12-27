@@ -90,6 +90,7 @@ fn message(role: Role, content: Vec<ContentBlock>) -> NodePayload {
             output: 3,
             cache_read: 0,
             cache_write: 0,
+            generation: None,
         }),
     })
 }

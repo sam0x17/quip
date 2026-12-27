@@ -143,7 +143,10 @@ pub(super) fn live(rows: &mut Rows, width: u16, call: &CallView<'_>, elapsed: Op
     if kind.agent_row()
         || matches!(
             kind,
-            ToolKind::AgentList | ToolKind::AgentResult | ToolKind::MailRead
+            ToolKind::AgentList
+                | ToolKind::AgentResult
+                | ToolKind::AgentHistory
+                | ToolKind::MailRead
         )
     {
         let (verb, name) = agent::live_words(call);
@@ -168,6 +171,7 @@ pub(super) fn live(rows: &mut Rows, width: u16, call: &CallView<'_>, elapsed: Op
         ToolKind::Edit => ("Editing", "Editing a file"),
         ToolKind::Write => ("Writing", "Writing a file"),
         ToolKind::AgentList
+        | ToolKind::AgentHistory
         | ToolKind::AgentResult
         | ToolKind::MailRead
         | ToolKind::Spawn
@@ -211,7 +215,7 @@ fn single(call: &CallView<'_>) -> Row {
         ToolKind::WebSearch => Row::target("Searched the web for", target),
         ToolKind::WebFetch => Row::target("Fetched", target),
         ToolKind::Skill => Row::target("Loaded skill", target),
-        ToolKind::AgentResult => Row::new(vec![Phrase::text(&format!(
+        ToolKind::AgentHistory | ToolKind::AgentResult => Row::new(vec![Phrase::text(&format!(
             "Read {}",
             agent::result_words(call)
         ))]),
@@ -243,12 +247,12 @@ fn single(call: &CallView<'_>) -> Row {
 }
 
 /// Name each child once across the whole row, in order of appearance.
-/// The verb phrase already names a single result. This optional detail
+/// The phrase names each single history or result read. This detail
 /// gives way to counts on narrow screens.
 fn agent_names(calls: &[CallView<'_>]) -> Option<String> {
     let mut ids = Vec::new();
-    let mut results = 0;
-    let mut named = None;
+    let mut results = Vec::new();
+    let mut histories = Vec::new();
     for call in calls {
         match call.agent() {
             Some(agent::AgentCall::List) => {
@@ -264,10 +268,13 @@ fn agent_names(calls: &[CallView<'_>]) -> Option<String> {
                     }
                 }
             }
-            Some(agent::AgentCall::Result(id)) => {
-                results += 1;
+            Some(agent::AgentCall::Result(id) | agent::AgentCall::History(id)) => {
                 let id = (*id)?;
-                named = Some(id);
+                if call.kind() == ToolKind::AgentHistory {
+                    histories.push(id);
+                } else {
+                    results.push(id);
+                }
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -279,23 +286,35 @@ fn agent_names(calls: &[CallView<'_>]) -> Option<String> {
         }
     }
     let names = calls.first()?.names;
-    let shown = named.filter(|_| results == 1);
-    let shown_label = shown.and_then(|id| names.get(&id)).map(|s| s.trim());
+    let shown = [results.as_slice(), histories.as_slice()].map(|calls| match calls {
+        [id] => Some(*id),
+        _ => None,
+    });
     let mut labels = Vec::new();
     let mut missing = 0;
     for id in ids {
-        if shown == Some(id) {
+        if shown.contains(&Some(id)) {
             continue;
         }
         let label = names.get(&id).map_or("", |s| s.trim());
-        if label.is_empty() || Some(label) == shown_label || labels.contains(&label) {
+        if label.is_empty()
+            || shown
+                .iter()
+                .flatten()
+                .any(|id| names.get(id).is_some_and(|name| name.trim() == label))
+            || labels.contains(&label)
+        {
             missing += 1;
         } else {
             labels.push(label);
         }
     }
     (!labels.is_empty()).then(|| {
-        let prefix = if shown.is_some() { "also " } else { "" };
+        let prefix = if shown.iter().any(Option::is_some) {
+            "also "
+        } else {
+            ""
+        };
         let mut text = format!("{prefix}{}", labels.join(", "));
         if missing > 0 {
             text.push_str(&format!(", +{missing}"));
@@ -319,6 +338,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
         Skill,
         AgentList,
         AgentResult,
+        AgentHistory,
         Mail,
         Other,
     }
@@ -327,6 +347,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
     let mut mail = HashSet::new();
     // One result read names whose it was.
     let mut result = None;
+    let mut history = None;
     let mut listed = None;
     for call in calls {
         let verb = match call.kind() {
@@ -341,6 +362,10 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             ToolKind::AgentList => {
                 listed = call.listed_agents().map(|(count, _)| count as u64);
                 Verb::AgentList
+            }
+            ToolKind::AgentHistory => {
+                history.get_or_insert(call);
+                Verb::AgentHistory
             }
             ToolKind::AgentResult => {
                 result.get_or_insert(call);
@@ -387,6 +412,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             Verb::WebSearch => ("made", "web search", "web searches"),
             Verb::Skill => ("loaded", "skill", "skills"),
             Verb::AgentList => ("checked", "agent", "agents"),
+            Verb::AgentHistory => ("read", "history page", "history pages"),
             Verb::AgentResult => ("read", "agent result", "agent results"),
             Verb::Mail => ("read", "message", "messages"),
             Verb::Other => ("called", "tool", "tools"),
@@ -407,7 +433,12 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
         } else {
             count
         };
-        if let (Verb::AgentResult, 1, Some(call)) = (verb, count, result) {
+        let named = match verb {
+            Verb::AgentResult => result,
+            Verb::AgentHistory => history,
+            _ => None,
+        };
+        if let (1, Some(call)) = (count, named) {
             phrase.push(Phrase::text(&format!(
                 "{word} {}",
                 agent::result_words(call)
@@ -568,6 +599,13 @@ impl Row {
         let theme = rows.theme;
         let (phrase, target, after) =
             (self.phrase.clone(), self.target.clone(), self.after.clone());
+        // Preserve the target and duration ahead of the optional age.
+        if let Some(end) = self.time.as_deref().and_then(|t| t.find(", finished "))
+            && self.width(theme) > columns
+            && let Some(time) = &mut self.time
+        {
+            time.truncate(end);
+        }
         for stage in 0..6 {
             if stage >= 1 {
                 self.time = None;
@@ -833,11 +871,12 @@ impl CallView<'_> {
         if self.detached().is_some() || self.unknown() {
             return None;
         }
-        if let Some(ms) = self.summary.and_then(|summary| summary.wall_ms) {
-            elapsed(ms).or_else(|| result.step_time.map(finished))
-        } else {
-            result.step_time.map(finished)
-        }
+        let time = self
+            .summary
+            .and_then(|s| s.wall_ms)
+            .and_then(elapsed)
+            .or_else(|| result.step_time.map(finished))?;
+        Some(result.completion_time(time))
     }
 }
 

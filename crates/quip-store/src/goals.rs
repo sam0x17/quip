@@ -789,7 +789,7 @@ impl GoalTransaction<'_> {
         if previous.slot == GoalSlot::Active && slot == GoalSlot::History {
             // An older daemon may have handled the report while the
             // ordinary wait was hidden. Remove it from scheduler polling.
-            agents::turns::retire_read_child(self.connection, previous.session_id)?;
+            agents::turns::retire_read_wait(self.connection, previous.session_id, None)?;
         }
         self.publish(goal, kind, Some(detail), Some(&previous))
     }

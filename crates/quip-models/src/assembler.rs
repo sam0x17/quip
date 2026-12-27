@@ -575,6 +575,7 @@ mod tests {
             output: 3,
             cache_read: 4,
             cache_write: 2,
+            generation: None,
         };
         assert_eq!(
             assembler

@@ -74,6 +74,14 @@ const EDITIONS: &[&[&str]] = &[
         "Quip shows when a draft was never sent and keeps pending sends visible during refresh errors.",
         "Slow redraws no longer turn queued terminal colors into editor shortcuts.",
     ],
+    &[
+        "Violet and magenta Markdown, aligned tables and highlighted code. /copy keeps the source.",
+        "Check a child’s progress and history. Working agents show their model, effort and context size.",
+        "Repeated waits for the same child now keep the original deadline.",
+        "Timed steps show when they finished. After a week, Quip shows the date.",
+        "The footer shows tokens per second. Use /statistics for speed and token totals by configuration.",
+        "Compare speeds by verified GPU or Apple chip. Machine names stay private.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

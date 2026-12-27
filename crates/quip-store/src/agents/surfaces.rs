@@ -229,7 +229,28 @@ impl Store {
                     "SELECT json_object(
                     'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80), ",
                     chat_models::model_fields!(128),
+                    // Prefer an observed automatic window for the selected local model.
+                    // At registration the assigned window is authoritative, even when
+                    // Full saved the model limit or the engine deferred sizing.
+                    // Later ceilings can narrow that grant, never prove a larger one.
                     ",
+                    'context_tokens', nullif(CASE
+                        WHEN json_extract(p.record, '$.agent_route.kind') IS NOT 'external'
+                         AND json_extract(p.record, '$.context_tokens') IS NULL
+                         AND json_extract(p.record, '$.managed_window[0]') =
+                             coalesce(json_extract(p.record, '$.model'), json_extract(a.record, '$.model'))
+                        THEN json_extract(p.record, '$.managed_window[1]')
+                        WHEN coalesce(json_extract(p.record, '$.revision'), 0) = 0
+                        THEN json_extract(a.record, '$.context.window_tokens')
+                        WHEN json_extract(p.record, '$.model') IS NOT json_extract(a.record, '$.model')
+                        THEN NULL
+                        WHEN json_extract(p.record, '$.agent_route.kind') = 'external'
+                        THEN (SELECT min(w.value, json_extract(a.record, '$.context.window_tokens'))
+                              FROM json_each(p.record, '$.context_by_model') w
+                              WHERE w.key = json_extract(p.record, '$.model'))
+                        ELSE min(json_extract(p.record, '$.context_tokens'),
+                                 json_extract(a.record, '$.context.window_tokens'))
+                    END, 0),
                     'assignment_event', coalesce(json_extract(a.record, '$.assignment_event'), 0),
                     'state', coalesce(r.state, a.state), 'run_id', r.id,
                     'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),

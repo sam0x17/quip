@@ -463,7 +463,7 @@ cursor hidden
 186 32..120 bg=#3f1a3e
 187 0..120 bg=#3f1a3e
 189 1..12 fg=#969696 italic
-191 47..55 bold
+191 47..55 fg=#b4a3e8 bold
 193 1..24 fg=#7f7f7f
 195 0..112 fg=#a178ff
 195 112..118 fg=#a178ff bold

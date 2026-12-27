@@ -156,15 +156,21 @@ fn summary_names(groups: &[Vec<&ActiveAgent>], columns: usize) -> String {
     names.join(", ")
 }
 
+fn agent_context(child: &ActiveAgent) -> Option<u64> {
+    child.context_tokens.filter(|&tokens| tokens > 0)
+}
+
 /// Summary, rows and keyboard navigation use one order. Preserve first
 /// appearance across groups and mailbox order within each group.
 fn grouped(children: &[ActiveAgent]) -> Vec<Vec<&ActiveAgent>> {
     let mut groups: Vec<Vec<&ActiveAgent>> = Vec::new();
     for child in children {
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|group| group[0].model == child.model && group[0].effort == child.effort)
-        {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            let first = group[0];
+            first.model == child.model
+                && first.effort == child.effort
+                && agent_context(first) == agent_context(child)
+        }) {
             group.push(child);
         } else {
             groups.push(vec![child]);
@@ -183,7 +189,7 @@ impl Panel {
         groups: &[String],
         hint: &str,
     ) {
-        // Keep model/effort pairs together. Leave room for the editor and
+        // Keep each group label together. Leave room for the editor and
         // the selected child, even when every child has a different model.
         let mut extra = available.saturating_sub(dock.len() + 8).min(3);
         let columns = width.saturating_sub(3);

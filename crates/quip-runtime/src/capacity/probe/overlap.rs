@@ -16,6 +16,8 @@ use quip_models::{LlamaSlot, ModelError, OpenAiProvider, ProviderProtocol};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 
+pub(crate) mod devices;
+pub use devices::GpuGrowth;
 mod slots;
 #[cfg(test)]
 pub(in crate::capacity) mod tests;
@@ -106,6 +108,7 @@ pub struct Proof {
     allocation_digest: String,
     primary_digest: String,
     evidence: Evidence,
+    gpus: Option<devices::Observed>,
     busy_rss_anon_peak_bytes: Option<u64>,
 }
 
@@ -118,6 +121,28 @@ impl Proof {
     /// It is separate from the validation saved for a plan.
     pub fn busy_rss_anon_peak_bytes(&self) -> Option<u64> {
         self.busy_rss_anon_peak_bytes
+    }
+
+    /// Compare consecutive local trials of the same plan and worker in a
+    /// single probe where the worker has a GPU budget. Only the two
+    /// required cap checks per poll supply GPU readings. An uncapped
+    /// worker returns no measurement. The caller must dedicate the
+    /// worker to the trials, including any direct provider requests.
+    /// Only readings bracketed by two fully occupied polls count. A text
+    /// recall comparison cannot replace the separate mixed workload or
+    /// establish a safe pool size.
+    pub fn busy_gpu_growth_since(&self, previous: &Self) -> Option<Vec<GpuGrowth>> {
+        if self.run_id != previous.run_id
+            || self.primary_digest != previous.primary_digest
+            || self.allocation_digest != previous.allocation_digest
+            || self.evidence.layout != previous.evidence.layout
+            || self.evidence.kv_cache != previous.evidence.kv_cache
+            || self.evidence.backend_window != previous.evidence.backend_window
+            || self.evidence.input.len() != previous.evidence.input.len()
+        {
+            return None;
+        }
+        self.gpus.as_ref()?.since(previous.gpus.as_ref()?)
     }
 
     pub(in crate::capacity) fn checked(
@@ -136,6 +161,7 @@ impl Proof {
 pub struct Trial<'a> {
     target: Target<'a>,
     monitor: slots::Monitor,
+    gpus: Option<devices::Track>,
     pending_rss_anon: Option<u64>,
     busy_rss_anon_peak_bytes: Option<u64>,
     id: Arc<()>,
@@ -206,6 +232,7 @@ impl<'a> Trial<'a> {
             Self {
                 target,
                 monitor,
+                gpus: Some(devices::Track::default()),
                 pending_rss_anon: None,
                 busy_rss_anon_peak_bytes: None,
                 id: Arc::new(()),
@@ -268,6 +295,15 @@ impl<'a> Trial<'a> {
     /// Returns whether slot zero is decoding, the signal to start its neighbours.
     pub fn observe(&mut self, worker: (u32, u64), slots_json: &[u8]) -> Result<bool, OracleError> {
         self.pending_rss_anon = None;
+        self.gpus = None;
+        self.observe_slots(worker, slots_json)
+    }
+
+    fn observe_slots(
+        &mut self,
+        worker: (u32, u64),
+        slots_json: &[u8],
+    ) -> Result<bool, OracleError> {
         self.monitor
             .observe(worker, slots_json)
             .map_err(|error| OracleError::Backend(error.into()))?;
@@ -280,9 +316,10 @@ impl<'a> Trial<'a> {
         worker: (u32, u64),
         slots_json: &[u8],
         root: LinuxRoot,
+        sample: Option<(devices::Poll, Vec<devices::Reading>)>,
     ) -> Result<bool, OracleError> {
         let previous = self.pending_rss_anon.take();
-        let first = self.observe(worker, slots_json)?;
+        let first = self.observe_slots(worker, slots_json)?;
         // A worker can finish a task between reading /slots and reading
         // its memory. Count a sample only after another poll confirms the
         // same tasks are still active. Never count an unconfirmed tail.
@@ -301,6 +338,11 @@ impl<'a> Trial<'a> {
         .ok()
         .flatten()
         .ok_or_else(|| OracleError::Backend(self.monitor.worker_changed().into()))?;
+        self.gpus = self.gpus.take().and_then(|mut track| {
+            let (poll, readings) = sample?;
+            track.observe(worker, busy, poll, readings)?;
+            Some(track)
+        });
         if busy {
             self.busy_rss_anon_peak_bytes = self.busy_rss_anon_peak_bytes.max(previous);
         }
@@ -338,6 +380,7 @@ impl<'a> Trial<'a> {
             allocation_digest: self.target.allocation_digest.into(),
             primary_digest: self.target.primary_digest.into(),
             evidence,
+            gpus: self.gpus.and_then(devices::Track::finish),
             busy_rss_anon_peak_bytes: self.busy_rss_anon_peak_bytes,
         }))
     }

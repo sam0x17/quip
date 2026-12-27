@@ -780,6 +780,41 @@ fn a_launch_uses_every_gpu_the_reading_lists_in_cuda_order() {
     ));
 }
 
+#[test]
+fn hardware_requires_an_exact_full_offload_launch() {
+    use crate::capacity::host::{GpuChoice, LLAMA_GPU, gpu::tests::device as gpu};
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    let devices =
+        FIXTURE_GPUS.map(|id| gpu(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "580.95.05"));
+    let mut reading = DetectedGpus {
+        selection: LLAMA_GPU.select_all(&devices, None, Default::default(), &GpuChoice::All),
+        choice: GpuChoice::All,
+        devices: devices.to_vec(),
+        details: None,
+    };
+    let set = two_gpus(unreadable_gpu());
+    assert_eq!(config.hardware(Some(&set)), None);
+    config.gpu_reading = Some(Arc::new(reading.clone()));
+    assert_eq!(config.hardware(None), None);
+    assert_eq!(
+        config.hardware(Some(&set)),
+        quip_types::GenerationHardware::rtx_4090(2)
+    );
+    config.allow_partial_offload = true;
+    assert_eq!(config.hardware(Some(&set)), None);
+    config.allow_partial_offload = false;
+    let mut wrong = set.clone();
+    wrong.gpus.reverse();
+    assert_eq!(config.hardware(Some(&wrong)), None);
+    let mut unqualified = set.clone();
+    unqualified.gpus[0].qualified = false;
+    assert_eq!(config.hardware(Some(&unqualified)), None);
+    reading.selection.used[1].device.name.push_str(" Custom");
+    config.gpu_reading = Some(Arc::new(reading));
+    assert_eq!(config.hardware(Some(&set)), None);
+}
+
 /// A split needs each GPU's total memory: a launch without one fails
 /// before anything is staged, naming the GPU.
 #[test]

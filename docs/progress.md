@@ -4,6 +4,36 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The system theme carries violet and magenta into Markdown code blocks.
+File previews and explicit theme files retain their own syntax colors.
+
+For managed replies with a known hardware class, the daemon records
+the device model from the assigned worker’s launch information. The
+footer starts a new average when that class changes. The chat report
+keeps those groups separate, including an unknown group for older data.
+These labels describe the assignment. They do not measure GPU utilization.
+
+Chat tables use the same column widths and alignment in streaming
+previews and saved messages. Link targets and selection ranges follow
+the text as it moves. The last-reply clipboard action preserves leading
+and trailing whitespace, including indented Markdown code.
+
+Parent chats can inspect a direct child with `read_history`. The daemon
+checks the relationship and captures the active branch and run state.
+Paging follows that branch and honors edits and deletions. Tool rows
+show activity from local receipts so a history lookup cannot replay
+another agent’s mailbox or nested history results.
+
+Working children are grouped by model, effort and context window.
+The summary, panel and keyboard selection share that order. If mail
+continues a turn while its parent is waiting for a child, repeating
+the same wait yields again and keeps the original deadline.
+
+A Linux probe with GPU limits can reuse the readings around each slot
+check to record per-device peaks during concurrent recall. An ambiguous
+sample leaves the measurement unavailable. Admission still uses the
+existing memory checks.
+
 When the local command queue fills before a send, Quip keeps the draft
 in the editor and tells you it was not sent. Once the client accepts
 a send, wait for its receipt before trying again.
@@ -399,7 +429,7 @@ in the agent's instructions, including during a running turn. Restricted
 cross-model follow-ups need their own approval.
 
 Agents can delegate across configured model providers and ask for a
-specific effort. The terminal groups active agents by model and effort,
+specific effort. The terminal groups active agents by model, effort and context size,
 shows names and elapsed times and can open each child’s timeline. Quip
 draws names at random without replacement across a chat’s descendants,
 then numbers each new round. Parents can page through a long report and

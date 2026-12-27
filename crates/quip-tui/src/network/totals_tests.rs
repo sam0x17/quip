@@ -14,6 +14,7 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsa
         output,
         cache_read,
         cache_write,
+        generation: None,
     }
 }
 

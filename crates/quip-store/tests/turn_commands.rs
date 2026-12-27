@@ -887,6 +887,17 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
             output: 3,
             cache_read: 7,
             cache_write: 2,
+            generation: Some(Box::new(GenerationSample {
+                backend: "oMLX".into(),
+                effort: Some("high".into()),
+                context_tokens: 65_536,
+                // Even a transferred partial response with a timing cannot
+                // contribute to the completed-reply speed.
+                decode_us: Some(10_000),
+                first_output_ms: None,
+                thinking_finished_at: None,
+                hardware: None,
+            })),
         }),
         reason: "provider stream ended unexpectedly".into(),
         partial_response: json!({
@@ -1052,6 +1063,14 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
         ),
         (12, 7, 2)
     );
+    let [row] = stats.by_model.as_slice() else {
+        panic!("expected only the interrupted reply")
+    };
+    assert_eq!(row.model.as_deref(), Some("synthetic-model"));
+    assert_eq!(row.backend.as_deref(), Some("oMLX"));
+    assert_eq!(row.context_tokens, Some(65_536));
+    assert_eq!(row.usage, stats.usage);
+    assert_eq!((row.requests, row.speed.samples), (1, 0));
     let paused = state(&mut store, &run, RunState::Paused);
     for lease in [run.lease(), paused.lease()] {
         let mut late = make_request();

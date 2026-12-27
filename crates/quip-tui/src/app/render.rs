@@ -264,6 +264,7 @@ impl App {
     }
 
     pub(super) fn draw(&mut self, frame: &mut Frame) {
+        self.transcript.begin_frame();
         let area = frame.area();
         #[cfg(any(test, feature = "native-secrets"))]
         self.protected.reset_notice();
@@ -1096,10 +1097,12 @@ impl App {
                 self.editor_logo_frame,
             );
         }
+        // Completions sit below the logo and can use the whole terminal.
+        let menu = self.editor_columns(width);
         dock.extend(
-            self.completion_rows(columns.content, role("accent"), role("muted"))
+            self.completion_rows(menu.content, role("accent"), role("muted"))
                 .into_iter()
-                .map(|line| columns.indent(line)),
+                .map(|line| menu.indent(line)),
         );
 
         // Keys go to the focused item, not the editor, and so do clicks.
@@ -1178,6 +1181,13 @@ impl App {
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
         self.transcript.set_live(self.is_working() && !self.older);
+        let scrollback = if self.fullscreen {
+            0
+        } else {
+            self.view.shown.start.saturating_sub(offset)
+        };
+        self.transcript
+            .refresh_finish_labels(self.clock.now_ms(), scrollback, width);
         let cached = self.transcript.rows(width).len();
         let at = self.transcript.live_row().unwrap_or(cached).min(cached);
         let now = self.clock.since(self.started);
@@ -1398,6 +1408,7 @@ impl App {
     /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
     /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        self.transcript.begin_frame();
         #[cfg(any(test, feature = "native-secrets"))]
         if self.protected.review().is_some() {
             return Vec::new();
@@ -1962,7 +1973,7 @@ impl App {
             })
             .unwrap_or_else(|| "no-model".into());
 
-        let counters = parts.join(" ");
+        let mut counters = parts.join(" ");
         // Keep the running model distinct from the draft above the levels.
         let prefix = if self.choosing_effort() && !self.allocation_open() {
             "Active: "
@@ -1999,6 +2010,11 @@ impl App {
             .or_else(|| expanded.filter(|name| fits(name)))
             .unwrap_or(model);
         model.insert_str(0, prefix);
+        // Allocate the regular counters and model first. footer_stats
+        // drops whole counters from the end, so speed never clips a label.
+        if let Some(rate) = self.totals.rate() {
+            counters.push_str(&format!(" {}tok/s", format_rate(rate)));
+        }
         let stats = footer_stats(
             &counters,
             meter,
@@ -3028,7 +3044,7 @@ pub(super) fn context_window(tokens: u64) -> String {
     exact_window_label(tokens).unwrap_or_else(|| tokens.to_string())
 }
 
-fn footer_context_window(tokens: u64) -> String {
+pub(crate) fn footer_context_window(tokens: u64) -> String {
     if let Some(label) = exact_window_label(tokens) {
         return label;
     }
@@ -3461,6 +3477,13 @@ pub(super) fn short_path(path: &str) -> String {
     } else {
         format!("~/{}", relative.display())
     }
+}
+
+pub(crate) fn format_rate(rate: f64) -> String {
+    if rate < 0.1 {
+        return "<0.1".into();
+    }
+    format!("{rate:.1}")
 }
 
 pub(super) fn format_tokens(count: u64) -> String {

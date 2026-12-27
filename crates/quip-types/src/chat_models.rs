@@ -968,6 +968,7 @@ mod tests {
             output: 41,
             cache_read,
             cache_write,
+            generation: None,
         };
         assert_eq!(usage(14, 4_096, 322).prompt(true), 4_432);
         assert_eq!(usage(5_200, 4_096, 0).prompt(false), 5_200);

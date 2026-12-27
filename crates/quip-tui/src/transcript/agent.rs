@@ -88,6 +88,7 @@ pub(super) enum AgentCall {
     },
     List,
     Result(Option<SessionId>),
+    History(Option<SessionId>),
     /// `agent_mail_read`: the messages it names.
     MailRead(Vec<MailId>),
     /// child-models' `propose_plan` (CM6).
@@ -168,6 +169,7 @@ impl AgentCall {
             },
             "agent_list" => Self::List,
             "agent_result" => Self::Result(id("agent_id")),
+            "read_history" if args.get("agent_id").is_some() => Self::History(id("agent_id")),
             "agent_mail_read" => Self::MailRead(
                 args.get("mail")
                     .and_then(Value::as_array)
@@ -261,7 +263,8 @@ impl AgentCall {
             | Self::WaitAnswer(_)
             | Self::Interrupt(_, _)
             | Self::List
-            | Self::Result(_) => 16,
+            | Self::Result(_)
+            | Self::History(_) => 16,
         }
     }
 }
@@ -918,7 +921,8 @@ pub(crate) fn names_in(
                             AgentCall::Send { recipient: id, .. }
                             | AgentCall::Interrupt(id, _)
                             | AgentCall::FollowUp { agent: id, .. }
-                            | AgentCall::Result(id),
+                            | AgentCall::Result(id)
+                            | AgentCall::History(id),
                         ) => refer(id),
                         _ => {}
                     }
@@ -1460,6 +1464,7 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
         }
         Some(AgentCall::FollowUp { agent, .. }) => named("Reopening", agent),
         Some(AgentCall::List) => ("Checking agents".into(), None),
+        Some(AgentCall::History(id)) => (format!("Reading {}'s history", name(names, *id)), None),
         Some(AgentCall::Result(id)) => (format!("Reading {}'s result", name(names, *id)), None),
         Some(AgentCall::MailRead(mail)) => match mail.as_slice() {
             [one] => ("Reading mail".into(), Some(short(one))),
@@ -1471,10 +1476,10 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
     }
 }
 
-/// `Tester's result`, what one `agent_result` call read, for its row and
-/// a group row with no other.
+/// Name a single result or history read, including in a mixed group.
 pub(super) fn result_words(call: &CallView<'_>) -> String {
     match call.agent() {
+        Some(AgentCall::History(id)) => format!("{}'s history", name(call.names, *id)),
         Some(AgentCall::Result(id)) => format!("{}'s result", name(call.names, *id)),
         _ => "an agent's result".into(),
     }
@@ -1497,7 +1502,8 @@ pub(super) fn title(call: &CallView<'_>) -> (String, String) {
             AgentCall::WaitChild(id)
             | AgentCall::Interrupt(id, _)
             | AgentCall::FollowUp { agent: id, .. }
-            | AgentCall::Result(id),
+            | AgentCall::Result(id)
+            | AgentCall::History(id),
         ) => (name(names, *id), String::new()),
         Some(AgentCall::WaitAnswer(question)) => (
             "answer".into(),
@@ -1735,7 +1741,7 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
             }
         }
         // The messages it read are its stored text, below.
-        Some(AgentCall::MailRead(_)) => {}
+        Some(AgentCall::History(_) | AgentCall::MailRead(_)) => {}
         Some(AgentCall::Plan {
             summary,
             steps,
@@ -2086,7 +2092,8 @@ impl CallView<'_> {
                 | AgentCall::WaitChild(id)
                 | AgentCall::Interrupt(id, _)
                 | AgentCall::FollowUp { agent: id, .. }
-                | AgentCall::Result(id),
+                | AgentCall::Result(id)
+                | AgentCall::History(id),
             ) => *id,
             _ => None,
         };

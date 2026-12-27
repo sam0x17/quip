@@ -333,6 +333,21 @@ impl Executor {
                 Value::Null,
             ));
         }
+        // A targeted history read also reveals assignment status. Recheck
+        // both channel tools even if the call used an older schema.
+        if name == "read_history" && arguments.get("agent_id").is_some() {
+            if self.private || self.coordinated.is_none() || self.memory_migration() {
+                return Dispatch::Refuse(not_started(
+                    "Child history is unavailable in this chat.".into(),
+                    Value::Null,
+                ));
+            }
+            for channel in ["agent_list", "agent_result"] {
+                if let Some(refusal) = tool_selection_refusal(channel, filter) {
+                    return Dispatch::Refuse(refusal);
+                }
+            }
+        }
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {
             return tool_selection_refusal(name, filter).map_or(Dispatch::Run, Dispatch::Refuse);

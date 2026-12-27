@@ -2,9 +2,10 @@
 //! snapshots stay in this client's transcript.
 
 use super::{Modifier, Rows, Span, Style, Transcript, safe_text};
-use crate::network::SnapshotState;
+use crate::{app::render::format_rate, network::SnapshotState};
 use quip_types::{
-    ChatModelState, EnvironmentProblem, EnvironmentSource, Session, SessionId, SessionStats,
+    ChatModelState, DecodeSpeed, EnvironmentProblem, EnvironmentSource, ModelUsage, Session,
+    SessionId, SessionStats,
 };
 
 /// A report drawn as /session draws it: bold headings over dim labels.
@@ -100,6 +101,105 @@ fn field(rows: &mut Rows, width: u16, label: &str, value: &str, word_wrap: bool)
     );
 }
 
+fn generation(rows: &mut Rows, width: u16, speed: &DecodeSpeed) {
+    if let (Some(min), Some(avg), Some(max)) = (speed.minimum(), speed.average(), speed.maximum()) {
+        field(
+            rows,
+            width,
+            "Speed (tok/s) ",
+            &format!(
+                "min {} · avg {} · max {} · {} measured",
+                format_rate(min),
+                format_rate(avg),
+                format_rate(max),
+                number(speed.samples)
+            ),
+            true,
+        );
+    } else {
+        field(rows, width, "Speed ", "unmeasured", true);
+    }
+    if let Some(ms) = speed.first_ms() {
+        field(
+            rows,
+            width,
+            "First output ",
+            &format!("{ms:.0} ms avg · {} measured", number(speed.first_samples)),
+            true,
+        );
+    }
+}
+
+fn configuration(group: &ModelUsage) -> String {
+    if group.other {
+        return "Other configurations".into();
+    }
+    let label =
+        |value: Option<&str>, unknown: &str| safe_text(value.unwrap_or(unknown)).replace('\n', " ");
+    let mut backend = label(group.backend.as_deref(), "unknown backend");
+    if let Some(device) = group.hardware {
+        backend.push_str(" · ");
+        backend.push_str(device.label());
+    }
+    format!(
+        "{} · {} · {} · {}",
+        label(group.model.as_deref(), "unknown model"),
+        backend,
+        label(group.effort.as_deref(), "unknown effort"),
+        group.context_tokens.map_or_else(
+            || "unknown context".into(),
+            |n| format!("{} context", number(n))
+        )
+    )
+}
+
+fn breakdown(rows: &mut Rows, width: u16, groups: &[ModelUsage]) {
+    // A daemon without a breakdown still supplies the original session report.
+    if groups.is_empty() {
+        return;
+    }
+    let mut overall = DecodeSpeed::default();
+    for group in groups {
+        overall.merge(&group.speed);
+    }
+    rows.spacer();
+    heading(rows, width, "Generation");
+    generation(rows, width, &overall);
+    if overall.samples > 0 {
+        field(
+            rows,
+            width,
+            "",
+            "Speed starts at first output. The average is weighted by decoding time.",
+            true,
+        );
+    }
+    for group in groups {
+        rows.spacer();
+        heading(rows, width, &configuration(group));
+        let usage = &group.usage;
+        field(
+            rows,
+            width,
+            "Tokens ",
+            &format!(
+                "{} in · {} out · {} total · {} {}",
+                number(usage.input),
+                number(usage.output),
+                number(usage.input.saturating_add(usage.output)),
+                number(group.requests),
+                if group.requests == 1 {
+                    "usage record"
+                } else {
+                    "usage records"
+                }
+            ),
+            true,
+        );
+        generation(rows, width, &group.speed);
+    }
+}
+
 impl StatsReport {
     fn render(&self, rows: &mut Rows, width: u16) {
         let heading = |rows: &mut Rows, name| heading(rows, width, name);
@@ -155,6 +255,7 @@ impl StatsReport {
             "Total: ",
             &number(usage.input.saturating_add(usage.output)),
         );
+        breakdown(rows, width, &self.stats.by_model);
         rows.spacer();
         heading(rows, "Cache Warming");
         field(rows, "Mode: ", "off");
@@ -316,7 +417,7 @@ fn revision(session: &Session, time: impl Fn(u64) -> Option<String>) -> String {
 
 /// `timestamp`, in milliseconds since the epoch, as `YYYY-MM-DD HH:MM` in
 /// this machine's time zone, or in UTC when that is unknown.
-fn local_minute(timestamp: u64) -> Option<String> {
+pub(super) fn local_minute(timestamp: u64) -> Option<String> {
     minute_in(timestamp, |date| {
         time::UtcOffset::local_offset_at(date).ok()
     })

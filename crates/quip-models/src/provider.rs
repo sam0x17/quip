@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 mod reasoning;
 mod repetition;
+pub(crate) mod timing;
 
 /// Local inference bypasses ambient proxies unless the caller opts in.
 #[derive(Clone, Default)]
@@ -786,6 +787,7 @@ impl OpenAiProvider {
         } else {
             self.check_dispatch()?;
         }
+        let dispatched = std::time::Instant::now();
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {
@@ -843,6 +845,7 @@ impl OpenAiProvider {
             ));
         }
         Ok(ChatStream {
+            timing: timing::StreamTiming::new(dispatched),
             row,
             progress,
             reasoning,
@@ -988,6 +991,23 @@ impl CompletionStream {
             StreamInner::CodexPipe(stream) => stream.partial(),
             StreamInner::ClaudeSession(stream) => stream.partial(),
         }
+    }
+
+    /// Dispatch to first output in ms, and first output to finish in µs.
+    /// A completed HTTP stream must provide usage and distinct bursts for
+    /// the second measurement. CLI frames may batch whole messages or
+    /// combine multiple requests, so neither measurement is reliable there.
+    pub fn generation_times(&self) -> (Option<u64>, Option<u64>) {
+        let Some(response) = self.result() else {
+            return (None, None);
+        };
+        let timing = match &self.inner {
+            StreamInner::Chat(stream) => &stream.timing,
+            StreamInner::Anthropic(stream) => &stream.timing,
+            StreamInner::Responses(stream) => &stream.timing,
+            StreamInner::CodexPipe(_) | StreamInner::ClaudeSession(_) => return (None, None),
+        };
+        timing.times(response.usage.output)
     }
 
     /// Highest explicit cache-read count seen on a chat-completions stream.
@@ -1156,6 +1176,7 @@ impl ProgressObserver {
 
 /// A Chat Completions stream.
 pub(crate) struct ChatStream {
+    timing: timing::StreamTiming,
     row: Option<OwnedMutexGuard<bool>>,
     progress: Option<ProgressObserver>,
     reasoning: Option<reasoning::Control>,
@@ -1288,6 +1309,7 @@ impl ChatStream {
                 return Ok(None);
             }
             if let Some(event) = self.events.pop_front() {
+                self.timing.observe(&event);
                 return Ok(Some(event));
             }
             if self.result.is_some() {
@@ -1364,8 +1386,10 @@ impl ChatStream {
                 continue;
             };
             let next = {
-                let mut read =
-                    std::pin::pin!(tokio::time::timeout(self.read_timeout, response.chunk()));
+                let mut read = std::pin::pin!(
+                    self.timing
+                        .read(tokio::time::timeout(self.read_timeout, response.chunk()))
+                );
                 if let Some(send) = self.reasoning.as_mut().and_then(|c| c.pending()) {
                     // The control belongs to this live stream. Never detach it,
                     // delay cancellation or extend the generation's read timeout.

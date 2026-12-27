@@ -168,6 +168,15 @@ pub(crate) fn role(name: &str) -> Style {
         .unwrap_or_else(|| system::fallback(index))
 }
 
+/// A theme file supplies its own syntax colors, even before terminal replies arrive.
+pub(crate) fn uses_system_theme() -> bool {
+    read_slot(|slot| {
+        slot.styles
+            .as_ref()
+            .is_none_or(|styles| styles.table.is_none())
+    })
+}
+
 /// The slot of a theme token in a [`StyleTable`].
 pub(crate) fn role_index(name: &str) -> Option<usize> {
     system::index(name)

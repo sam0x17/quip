@@ -207,7 +207,9 @@ The **Working** line shows elapsed time and the number of background terminals. 
 
 Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 
-Sent messages and replies render Markdown. Add a language such as `rust`, `python` or `json` after the opening code fence for syntax highlighting. Drag across a whole table or code block in fullscreen to copy the Markdown source, including the table pipes or fences. Your terminal's own selection copies what it sees on screen.
+Sent messages and replies render Markdown. Add a language such as `rust`, `python` or `json` after the opening code fence for syntax highlighting. The system theme uses violet for headings, bold text and code keywords. Links, inline code and function names use magenta. Tables follow the Markdown column alignment and wrap long cells to fit the terminal.
+
+In fullscreen, drag across the table or code block to copy its Markdown, including the pipes, alignment markers and fences. Use `/copy` in either layout to copy the last reply with its original indentation and line breaks. Your terminal’s own selection copies what it sees on screen.
 
 Select draft text with **Shift** and **Left**, **Right**, **Home** or **End**, or drag in fullscreen. The footer shows the Cut shortcut during a drag when there’s room. Cut with **Ctrl+X** or, if your terminal forwards it, **Cmd+X**. Undo with **Ctrl+Minus** (**Alt+Z** on WSL).
 
@@ -257,15 +259,17 @@ Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `
 
 Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
+Ask the parent “What is Turing working on?” It can check a direct child’s state, search its messages and see recent tool activity without sending a question or waking it. The parent can also look back after the assignment ends. Tool activity shows names and outcomes. Arguments, raw tool output, private reasoning and mail stay out of the history view.
+
 The first page of `/agents` can also show how many more agents can work in parallel and how many you can add in total. For example, **2 can run now · 7 total including queued** means five may have to wait. These estimates use the default window for new agents and refresh when you open the list.
 
 Finished agents move to **Agent history** and disappear from the working count. Ask the parent to stop an agent or use `/agents kill NAME` to close its assignment and unfinished descendants. Their history stays available. For a temporary stop, ask to pause or use `/agents pause NAME`. Once stopped, paused agents count only while answering a question. Resuming work needs a free slot.
 
 `quip resume` lists top-level chats only. Inside a chat, use `/agents` or press **Right** on a folded group in `/resume` to see its agents. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
 
-The activity line names up to three working agents. With four or more it shows a count. It also shows what they're doing, elapsed time, model and effort. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
+The activity line names up to three working agents. With four or more it shows a count. It also shows what they're doing, elapsed time, model, effort and context size when known. When an agent waits for a model, **wait** measures the current wait and **total** measures the whole run. For multiple agents, **oldest** gives the age of the longest-running one. A label like `2x 6.3 Astra High 256K` means two agents share the same model, effort and context size. A third agent using 64K appears separately. `Default` means the child has no explicit effort selected.
 
-Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model and effort. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
+Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model, effort and context size. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
 
 **Esc** closes a newly opened agent list. Move with **↑** or **↓** to select a child. When the row says **esc cancel**, press **Esc** to cancel that agent and its descendants, or **Left** to close the list. You can also use `/agents cancel NAME` or `/agents kill NAME`, including for a paused agent.
 
@@ -293,7 +297,15 @@ A single model can split its layers across two GPUs. In that layout, the parent 
 
 The eight-character bar at the left of the status line shows how much of the selected context window the latest prompt and reply used. The percentage sits beside the bar, followed by the chat’s token counters. `(auto)` means automatic compaction is on. On narrow screens, Quip hides the bar and keeps the percentage when space allows.
 
-The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/session` for details.
+The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/statistics` or `/session` for details.
+
+Completed steps show how long they took and when they finished. For example, `Thinking... (4m 32s, finished 3 hours ago)` uses the end of the thinking step. For older replies Quip uses the time it saved the reply. After a week, Quip shows the local date instead. Older messages without a recorded duration keep their original labels.
+
+**Generation speed** appears in the footer as `tok/s` when Quip has measured a streamed reply. It averages replies for the current model, reasoning level, context window, backend and hardware. A change starts a fresh average. Quip hides the speed on narrow terminals. With `quip connect`, the remote daemon times the stream, so a slow terminal or SSH link won’t slow the reading.
+
+Use `/statistics` to compare configurations across the chat, including earlier branches and messages before compaction. Check the number of timed replies alongside the minimum, average and maximum. Compare the same model, level and window on each machine. Quip shows the backend and, when verified, the hardware assigned to the reply. A worker split across two cards shows `2× RTX 4090`. Two workers using one card each both show `RTX 4090`. On a Mac you might see `Apple M4 Max`. The label omits machine names and device IDs. Older replies and unverified hardware have no hardware label. Other active chats and prompt lengths can also affect speed.
+
+Quip divides the generated tokens after the first token by the time from first output to completion, summed over timed replies. Time to first output is separate. The estimate uses the provider’s token counts and includes streamed reasoning and tool calls. Providers can buffer output. Earlier messages, interrupted replies and single bursts can contribute to token totals without a speed reading.
 
 Open `/model`, `/effort` or `/permissions` during a response. Model and effort changes apply to the next model request. Saved permissions apply at the next permission check. An operation already in progress keeps its current settings.
 

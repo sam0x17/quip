@@ -857,6 +857,7 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
         output: 8,
         cache_read: 50,
         cache_write: 20,
+        generation: None,
     });
     append(&mut store, &session, NodePayload::Message(assistant));
     append(&mut store, &session, message(Role::Tool, "file"));
@@ -892,6 +893,13 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
         },
     );
     let stats = store.session_stats(session.id, &blobs).unwrap();
+    let usage = TokenUsage {
+        input: 100,
+        output: 8,
+        cache_read: 50,
+        cache_write: 20,
+        generation: None,
+    };
     assert_eq!(
         stats,
         SessionStats {
@@ -900,12 +908,12 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
             assistant_messages: 1,
             tool_calls: 2,
             tool_results: 1,
-            usage: TokenUsage {
-                input: 100,
-                output: 8,
-                cache_read: 50,
-                cache_write: 20
-            },
+            by_model: vec![ModelUsage {
+                requests: 1,
+                usage: usage.clone(),
+                ..Default::default()
+            }],
+            usage,
             cost_usd: 0.0,
         }
     );
@@ -934,17 +942,98 @@ fn stats_add_the_cache_to_the_input_of_claude_and_codex_replies() {
             output,
             cache_read,
             cache_write,
+            generation: None,
         });
         append(&mut store, &session, NodePayload::Message(reply));
     }
+    let stats = store.session_stats(session.id, &blobs).unwrap();
+    let inputs: Vec<_> = stats.by_model.iter().map(|row| row.usage.input).collect();
+    assert_eq!(inputs, [1_000, 4_432, 5_200, 600]);
+    assert!(
+        stats
+            .by_model
+            .iter()
+            .all(|row| row.backend.is_none() && row.speed.samples == 0)
+    );
     assert_eq!(
-        store.session_stats(session.id, &blobs).unwrap().usage,
+        stats.usage,
         TokenUsage {
             input: 1_000 + 4_432 + 5_200 + 600,
             output: 159,
             cache_read: 9_392,
             cache_write: 322,
+            generation: None,
         }
+    );
+}
+
+#[test]
+fn stats_separate_effective_configurations_and_weight_measured_replies() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let blobs = quip_store::BlobStore::in_memory();
+    for (model, backend, effort, context_tokens, micros) in [
+        ("local", "llama.cpp", "high", 262_144, Some(1_000_000)),
+        ("local", "oMLX", "high", 262_144, Some(500_000)),
+        ("local", "llama.cpp", "low", 262_144, Some(500_000)),
+        ("local", "llama.cpp", "high", 131_072, None),
+        ("other", "llama.cpp", "high", 262_144, None),
+        ("local", "llama.cpp", "high", 262_144, Some(3_000_000)),
+    ] {
+        let mut reply = Message::text(Role::Assistant, "answer");
+        reply.model = Some(model.into());
+        reply.usage = Some(TokenUsage {
+            input: 100,
+            cache_read: 60,
+            output: 31,
+            generation: Some(Box::new(GenerationSample {
+                backend: backend.into(),
+                effort: Some(effort.into()),
+                context_tokens,
+                first_output_ms: Some(28),
+                decode_us: micros,
+                thinking_finished_at: None,
+                hardware: None,
+            })),
+            ..Default::default()
+        });
+        append(&mut store, &session, NodePayload::Message(reply));
+    }
+    // A standalone usage event has no reliable link to the preceding model.
+    append(
+        &mut store,
+        &session,
+        NodePayload::ImportedMetadata(ImportedMetadata::Usage(TokenUsage {
+            input: 20,
+            output: 3,
+            cache_read: 4,
+            cache_write: 2,
+            generation: None,
+        })),
+    );
+    let stats = store.session_stats(session.id, &blobs).unwrap();
+    assert_eq!(stats.by_model.len(), 6);
+    let row = &stats.by_model[0];
+    assert_eq!(row.requests, 2);
+    assert_eq!(
+        (row.usage.input, row.usage.cache_read, row.usage.output),
+        (200, 120, 62)
+    );
+    assert_eq!(row.speed.minimum(), Some(10.0));
+    assert_eq!(row.speed.average(), Some(15.0));
+    assert_eq!(row.speed.maximum(), Some(30.0));
+    assert_eq!(row.speed.first_ms(), Some(28.0));
+    assert_eq!(stats.by_model[3].speed.samples, 0);
+    let anonymous = &stats.by_model[5];
+    assert_eq!(anonymous.model, None);
+    assert_eq!((anonymous.requests, anonymous.usage.input), (1, 26));
+    assert_eq!((stats.usage.input, stats.usage.output), (626, 189));
+    assert!(stats.usage.generation.is_none());
+    assert!(
+        stats
+            .by_model
+            .iter()
+            .all(|row| row.usage.generation.is_none())
     );
 }
 

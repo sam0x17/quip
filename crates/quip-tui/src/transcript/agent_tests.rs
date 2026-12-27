@@ -743,6 +743,35 @@ fn timer_requests_need_a_positive_receipt_to_claim_registration() {
     }
 }
 
+#[test]
+fn child_history_reads_name_the_agent_without_showing_search_terms() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let read = |id| {
+        call(
+            id,
+            "read_history",
+            json!({
+                "agent_id": family.tester,
+                "keyword": "fixture search",
+            }),
+        )
+    };
+    chat.user("Check progress")
+        .assistant(vec![read("h1")])
+        .result("h1", "child page", false)
+        .assistant(vec![ContentBlock::text("One more page.")])
+        .assistant(vec![read("h2"), read("h3")])
+        .result("h2", "older page", false)
+        .result("h3", "oldest page", false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 120).join("\n");
+    assert!(rows.contains("Read Tester's history"), "{rows}");
+    assert!(rows.contains("Read 2 history pages (Tester)"), "{rows}");
+    assert!(!rows.contains("fixture search") && !rows.contains("child page"));
+    assert!(super::AgentCall::parse("read_history", &json!({})).is_none());
+}
+
 /// `agent_list` and `agent_result` fold into activity rows with `reads`,
 /// and are readable full boxes without it.
 #[test]

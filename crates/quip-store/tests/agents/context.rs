@@ -34,6 +34,15 @@ fn start(fixture: &mut Fixture, request: &AgentRequest) -> AgentRecord {
     *agent
 }
 
+fn active_window(fixture: &Fixture) -> Option<u64> {
+    fixture
+        .store
+        .mailbox_summary(fixture.root, fixture.policy.mail_view(), 10)
+        .unwrap()
+        .active_agents[0]
+        .context_tokens
+}
+
 fn parent_pin(fixture: &mut Fixture, model: Option<&str>) {
     fixture
         .store
@@ -82,6 +91,7 @@ fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
         assert_eq!(preferences.revision, 0);
         assert_eq!(preferences.model.as_deref(), Some("another-local"));
         assert_eq!(preferences.context_tokens, stored);
+        assert_eq!(active_window(&fixture), Some(window));
         assert_eq!(
             fixture
                 .store
@@ -207,9 +217,57 @@ fn old_spawn_commands_and_records_omit_context() {
     let child = start(&mut fixture, &request);
     let wire = serde_json::to_value(&child).unwrap();
     assert!(wire.get("context").is_none());
+    assert_eq!(active_window(&fixture), None);
     assert_eq!(serde_json::from_value::<AgentRecord>(wire).unwrap(), child);
     fixture.policy.context_grants = Some(windows());
     assert_eq!(start(&mut fixture, &request), child);
+}
+
+#[test]
+fn active_window_uses_the_grant_then_a_matching_automatic_observation() {
+    let mut f = Fixture::new();
+    f.policy.context_grants = Some(ContextGrantTable::Ready {
+        fallback: false,
+        offered: vec![32_768, 65_536],
+        default: 65_536,
+        full: 65_536,
+        minimum: 32_768,
+        model_limit: 131_072,
+    });
+    let spec = request(f.root, Some(Full));
+    let child = start(&mut f, &spec);
+    let mut prefs = f.store.chat_model_preferences(child.id).unwrap();
+    assert_eq!(prefs.context_tokens, Some(131_072));
+    assert_eq!(active_window(&f), Some(65_536));
+
+    prefs.model = Some(child.model.clone());
+    prefs.context_tokens = Some(32_768);
+    let mut prefs = f
+        .store
+        .set_chat_model_preferences(child.id, prefs, 3)
+        .unwrap();
+    assert_eq!(active_window(&f), Some(32_768));
+
+    prefs.context_tokens = None;
+    let mut prefs = f
+        .store
+        .set_chat_model_preferences(child.id, prefs, 4)
+        .unwrap();
+    assert_eq!(active_window(&f), None);
+    assert_eq!(
+        f.store
+            .observe_chat_window(child.id, prefs.revision, &child.model, 84_992)
+            .unwrap(),
+        None
+    );
+    f.reopen();
+    assert_eq!(active_window(&f), Some(84_992));
+
+    prefs.model = Some("another-local".into());
+    f.store
+        .set_chat_model_preferences(child.id, prefs, 5)
+        .unwrap();
+    assert_eq!(active_window(&f), None);
 }
 
 #[test]
@@ -221,6 +279,7 @@ fn stopped_engine_defers_full_and_automatic_to_first_use() {
         });
         let request = request(fixture.root, Some(context));
         let child = start(&mut fixture, &request);
+        assert_eq!(active_window(&fixture), None);
         assert_eq!(
             child.context,
             Some(ContextGrant {

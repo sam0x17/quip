@@ -1301,6 +1301,7 @@ fn a_stream_keeps_its_prompt_convention_when_the_next_model_changes() {
         output: 41,
         cache_read: 4096,
         cache_write: 322,
+        generation: None,
     };
     let first = chat.preview_with_usage(text("s1", "Hel", 0), usage.clone(), None);
     assert_eq!(first.last().unwrap()["usage"]["input"], 14);

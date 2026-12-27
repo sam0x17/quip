@@ -361,6 +361,12 @@ pub fn wait_for_reroute(gate: Option<&dyn InferenceGate>) -> Reroute<'_> {
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
 
+    /// Coarse product class of the worker assigned to this route, if known.
+    /// This must use an existing observation without waiting or probing.
+    fn hardware(&self) -> Option<quip_types::GenerationHardware> {
+        None
+    }
+
     /// Return a cached worker observation without queuing an inference.
     /// Controllers without individual worker readings use shared residency.
     fn model_load(&self) -> Option<quip_types::ModelLoad> {
@@ -1271,6 +1277,7 @@ impl Executor {
             };
             preparing_epoch = Some(prepared_privacy.revocations);
             let privacy_changed = || privacy() != Some(prepared_privacy);
+            progress.routed_context(None);
             progress.phase(TurnPhase::WaitingForModel);
             let admission_span = perf::span(perf::Kind::Admission);
             // A boundary pause that arrives while the request waits for the
@@ -1303,6 +1310,7 @@ impl Executor {
                 None => None,
             };
             drop(priority.take());
+            progress.routed_context(route.as_deref());
             if let Some(route) = &route {
                 if let Some(secrets) = self.secrets.as_deref().filter(|f| f.has_active()) {
                     let mut notices = route.notices.clone();
@@ -1317,6 +1325,12 @@ impl Executor {
             let provider = route
                 .as_ref()
                 .map_or(&self.provider, |route| &route.provider);
+            // A worker can have its own wire alias. The selected model stays
+            // the same when the next request goes to a different worker.
+            let model = route
+                .as_ref()
+                .and_then(|route| route.model.as_deref())
+                .unwrap_or(provider.model());
             let local_estimator = LocalEstimator::new(self.request_options.replay_thinking);
             let estimator = route
                 .as_ref()
@@ -1569,6 +1583,7 @@ impl Executor {
                     },
                 };
                 policy.replay_thinking = self.request_options.replay_thinking;
+                progress.effective_window(policy.context_window);
                 let full_context = route.as_ref().is_some_and(|route| route.full_context);
                 if full_context && policy.context_window < quip_types::FULL_CONTEXT_TOKENS {
                     drop(permit);
@@ -1686,10 +1701,6 @@ impl Executor {
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 self.mark_options(&mut options, &security, provider);
                 neutralised = options.control_tokens;
-                let model = route
-                    .as_ref()
-                    .and_then(|route| route.model.as_deref())
-                    .unwrap_or(provider.model());
                 let fixed = match FixedPrompt::new(
                     provider,
                     model,
@@ -2091,6 +2102,7 @@ impl Executor {
                                     return self.block(lease, error.to_string()).await;
                                 }
                             };
+                            progress.effective_window(policy.context_window);
                         }
                         Err(error) if !hint.is_empty() && is_capacity(&error) => {
                             omit_hint = true;
@@ -2373,10 +2385,7 @@ impl Executor {
                 }
                 self.journal.observe_prompt(
                     &loaded.branch,
-                    route
-                        .as_ref()
-                        .and_then(|route| route.model.as_deref())
-                        .unwrap_or(provider.model()),
+                    model,
                     provider,
                     &request,
                     skills.as_deref(),
@@ -2406,8 +2415,21 @@ impl Executor {
                         || privacy_changed();
                     !stale
                 };
-                let generated =
-                    Box::pin(self.generate(provider, request, &stop, revoked, progress, current));
+                let mut sample = (!self.private).then(|| {
+                    Box::new(model::generation_sample(
+                        provider,
+                        &request,
+                        policy.context_window,
+                    ))
+                });
+                let generated = Box::pin(self.generate(
+                    provider,
+                    (request, sample.as_deref_mut()),
+                    &stop,
+                    revoked,
+                    progress,
+                    current,
+                ));
                 let generated = self
                     .generate_until_steered(generated, &mut steering, stream, lease, policy)
                     .await?;
@@ -2440,6 +2462,16 @@ impl Executor {
                     continue 'request;
                 };
                 progress.end_generation();
+                match &mut generation {
+                    Generation::Complete(response) => {
+                        if let Some(sample) = &mut sample {
+                            sample.hardware = gate.and_then(InferenceGate::hardware);
+                            sample.thinking_finished_at = progress.thinking_finished_at();
+                        }
+                        response.usage.generation = sample;
+                    }
+                    Generation::Interrupted { partial, .. } => partial.usage.generation = sample,
+                }
                 if let Some(pool) = pool {
                     match &mut generation {
                         Generation::Complete(_) => pool.end(None),
@@ -2498,7 +2530,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (partial, provider.model(), progress.thinking_ms()),
+                            (partial, model, progress.thinking_ms()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
                             false,
@@ -2605,7 +2637,7 @@ impl Executor {
                             self.persist_partial(
                                 lease,
                                 &mut loaded.branch,
-                                (&partial, provider.model(), progress.thinking_ms()),
+                                (&partial, model, progress.thinking_ms()),
                                 &reason,
                                 None,
                                 recover,
@@ -2624,11 +2656,10 @@ impl Executor {
                         continue 'request;
                     }
                     let has_tools = !response.tool_calls.is_empty();
-                    let mut message =
-                        match bridge::assistant_message(response, provider.model().to_owned()) {
-                            Ok(message) => message,
-                            Err(error) => return self.block(lease, error.to_string()).await,
-                        };
+                    let mut message = match bridge::assistant_message(response, model.to_owned()) {
+                        Ok(message) => message,
+                        Err(error) => return self.block(lease, error.to_string()).await,
+                    };
                     // Backend call IDs can repeat in later generations. Give
                     // every accepted call a durable identity before execution.
                     for block in &mut message.content {
@@ -2707,7 +2738,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (&partial, provider.model(), progress.thinking_ms()),
+                            (&partial, model, progress.thinking_ms()),
                             &reason,
                             None,
                             false,
@@ -2732,7 +2763,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (&partial, provider.model(), progress.thinking_ms()),
+                            (&partial, model, progress.thinking_ms()),
                             &reason,
                             Some(attempt_failure(&error, None)),
                             true,
@@ -2793,7 +2824,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (partial, provider.model(), progress.thinking_ms()),
+                            (partial, model, progress.thinking_ms()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
                             false,
@@ -2820,7 +2851,7 @@ impl Executor {
                 self.persist_partial(
                     lease,
                     &mut loaded.branch,
-                    (partial, provider.model(), progress.thinking_ms()),
+                    (partial, model, progress.thinking_ms()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
                     false,

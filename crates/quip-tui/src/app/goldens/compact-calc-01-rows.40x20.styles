@@ -1,7 +1,7 @@
 cursor hidden
 0 1..25 fg=#f07060
-2 11..15 fg=#e45be2
-3 1..12 fg=#e45be2
+2 11..15 fg=#f07bed
+3 1..12 fg=#f07bed
 5 1..25 fg=#9d9d9d
 5 25..27 fg=#00be00 bold
 5 27..28 fg=#9d9d9d

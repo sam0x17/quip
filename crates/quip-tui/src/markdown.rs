@@ -8,7 +8,9 @@ use crate::{
     row_source::{RowSource, TableCell},
     transcript::safe_text,
 };
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -27,6 +29,8 @@ const MAX_TABLE_CELLS: usize = 256 * 1024;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MarkdownOptions {
     preserve_source_markers: bool,
+    /// Chat uses open tables and colored emphasis. Command help keeps its boxed grid.
+    chat: bool,
     text: Style,
     /// The terminal draws OSC 8 links, so a link's text carries its target instead of the
     /// target following it in parentheses.
@@ -34,10 +38,17 @@ pub(crate) struct MarkdownOptions {
 }
 
 impl MarkdownOptions {
+    pub(crate) fn chat() -> Self {
+        Self {
+            chat: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn user() -> Self {
         Self {
             preserve_source_markers: true,
-            ..Self::default()
+            ..Self::chat()
         }
     }
 
@@ -548,7 +559,7 @@ impl Renderer<'_> {
                 lines
             }
             Event::Start(Tag::List(_)) => self.list(node, width, style, 0, 0),
-            Event::Start(Tag::Table(columns)) => self.table(node, columns.len(), width, style),
+            Event::Start(Tag::Table(columns)) => self.table(node, columns, width, style),
             Event::Start(Tag::HtmlBlock) => {
                 let raw = &self.source[node.range.clone()];
                 let mut cells = Cells::default();
@@ -639,6 +650,9 @@ impl Renderer<'_> {
                 Event::Start(tag) => {
                     let nested = match tag {
                         Tag::Emphasis => style.add_modifier(Modifier::ITALIC),
+                        Tag::Strong if self.options.chat && matches!(within, Within::Text) => {
+                            style.patch(role("mdHeading")).add_modifier(Modifier::BOLD)
+                        }
                         Tag::Strong => style.add_modifier(Modifier::BOLD),
                         Tag::Strikethrough if raw.starts_with("~~") => {
                             style.add_modifier(Modifier::CROSSED_OUT)
@@ -1246,8 +1260,24 @@ fn task_marker(nodes: &[Node<'_>]) -> Option<bool> {
 }
 
 impl Renderer<'_> {
-    fn table(&self, node: &Node<'_>, columns: usize, width: usize, style: Style) -> Rows {
-        if width < columns * 4 + 1 {
+    fn table(&self, node: &Node<'_>, alignments: &[Alignment], width: usize, style: Style) -> Rows {
+        let columns = alignments.len();
+        if columns == 0 {
+            return self.raw_table(node, width, style);
+        }
+        let chat = self.options.chat;
+        // Each rule extends one cell beyond the text. Leave two cells
+        // between rules, reducing the gap first on narrow terminals.
+        let (left, gap, right) = if !chat {
+            ("│ ", " │ ", " │")
+        } else if width >= columns * 5 - 2 {
+            (" ", "    ", " ")
+        } else {
+            (" ", "   ", " ")
+        };
+        let gap_width = gap.width();
+        let frame = left.width() + gap_width * (columns - 1) + right.width();
+        if width < frame + columns {
             return self.raw_table(node, width, style);
         }
         let mut natural = vec![1; columns];
@@ -1258,7 +1288,12 @@ impl Renderer<'_> {
             .iter()
             .map(|row| {
                 let cell_style = if matches!(row.event, Event::Start(Tag::TableHead)) {
-                    style.add_modifier(Modifier::BOLD)
+                    let header = if chat {
+                        style.patch(role("mdHeading"))
+                    } else {
+                        style
+                    };
+                    header.add_modifier(Modifier::BOLD)
                 } else {
                     style
                 };
@@ -1294,11 +1329,11 @@ impl Renderer<'_> {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let available = width - (3 * columns + 1);
+        let available = width - frame;
         let Some(widths) = table_widths(natural, minimum, &floors, available) else {
             return self.raw_table(node, width, style);
         };
-        let table_width = widths.iter().sum::<usize>() + 3 * columns + 1;
+        let table_width = widths.iter().sum::<usize>() + frame;
         // Delimiters can be the only source on a row. Record their
         // position so a selection ending here stops before the next block.
         let layout = |start: usize, line: &str| {
@@ -1309,14 +1344,39 @@ impl Renderer<'_> {
                 })
         };
         let mut rows = Rows::default();
-        rows.push_with(
-            table_border(&widths, ['┌', '┬', '┐'], style),
-            RowSource::SYNTHETIC,
-        );
-        let separator = table_border(&widths, ['├', '┼', '┤'], style);
+        if !chat {
+            rows.push_with(
+                table_border(&widths, ['┌', '┬', '┐'], style),
+                RowSource::SYNTHETIC,
+            );
+        }
+        let separator = |heading| {
+            if !chat {
+                return table_border(&widths, ['├', '┼', '┤'], style);
+            }
+            let mut rule = String::new();
+            for (i, &width) in widths.iter().enumerate() {
+                if i > 0 {
+                    rule.extend(std::iter::repeat_n(' ', gap_width - 2));
+                }
+                rule.extend(std::iter::repeat_n(
+                    if heading { '━' } else { '─' },
+                    width + 2,
+                ));
+            }
+            Line::styled(rule, style.patch(role("mdHr")).add_modifier(Modifier::DIM))
+        };
+        let body_rule = separator(false);
         for (row_index, row) in cells.into_iter().enumerate() {
             if row_index != 0 {
-                rows.push_with(separator.clone(), RowSource::SYNTHETIC);
+                rows.push_with(
+                    if row_index == 1 {
+                        separator(true)
+                    } else {
+                        body_rule.clone()
+                    },
+                    RowSource::SYNTHETIC,
+                );
             }
             let mut wrapped: Vec<_> = row
                 .into_iter()
@@ -1338,47 +1398,54 @@ impl Renderer<'_> {
                 return self.raw_table(node, width, style);
             }
             for line_index in 0..height {
-                let mut output = vec![Span::styled("│ ", style)];
+                let mut output = vec![Span::styled(left, style)];
                 // Each cell's columns, which a copy takes without the borders.
                 let mut sourced = Vec::with_capacity(widths.len());
                 let mut links = Vec::new();
                 let mut pieces = Vec::new();
-                let mut column = 2;
+                let mut column = left.width();
                 for (index, &width) in widths.iter().enumerate() {
                     let mut padding = width;
                     let mut wraps = None;
                     if let Some((line, source)) = wrapped.get_mut(index).and_then(Iterator::next) {
                         padding -= line.width();
+                        let indent = match alignments[index] {
+                            Alignment::Right if chat => padding,
+                            Alignment::Center if chat => padding / 2,
+                            _ => 0,
+                        };
+                        let start = (column + indent) as u16;
+                        padding -= indent;
+                        push(&mut output, &" ".repeat(indent), style);
                         output.extend(line.spans);
                         wraps = source.wraps;
                         if let Some(parts) = source.pieces {
-                            pieces.extend(parts.iter().map(|piece| piece.shifted(column as u16)));
+                            pieces.extend(parts.iter().map(|piece| piece.shifted(start)));
                         }
                         links.extend(
                             source
                                 .links
                                 .iter()
                                 .flat_map(|cell| cell.iter())
-                                .map(|link| link.shifted(column as u16)),
+                                .map(|link| link.shifted(start)),
                         );
                     }
                     sourced.push(TableCell {
                         columns: (column as u16, (column + width) as u16),
                         wraps,
                     });
-                    column += width + 3;
+                    column += width + gap_width;
                     let pad_style = if row_index == 0 {
                         style.add_modifier(Modifier::BOLD)
                     } else {
                         style
                     };
                     push(&mut output, &" ".repeat(padding), pad_style);
-                    let separator = if index + 1 == columns {
-                        " │"
-                    } else {
-                        " │ "
-                    };
-                    push(&mut output, separator, style);
+                    push(
+                        &mut output,
+                        if index + 1 == columns { right } else { gap },
+                        style,
+                    );
                 }
                 if pieces.is_empty() && height == 1 {
                     let range = node.children[row_index].range.clone();
@@ -1409,17 +1476,19 @@ impl Renderer<'_> {
             {
                 rule.pieces = Some(Arc::from([piece]));
             }
-            rows.push_with(separator, rule);
+            rows.push_with(separator(true), rule);
         }
-        rows.push_with(
-            table_border(&widths, ['└', '┴', '┘'], style),
-            RowSource::SYNTHETIC,
-        );
+        if !chat {
+            rows.push_with(
+                table_border(&widths, ['└', '┴', '┘'], style),
+                RowSource::SYNTHETIC,
+            );
+        }
         rows
     }
 
     fn raw_table(&self, node: &Node<'_>, width: usize, style: Style) -> Rows {
-        // Unboxed tables keep their source spelling. Skip only parsed
+        // Fallback rows keep their source spelling. Skip only parsed
         // comments so examples inside inline code stay visible.
         let mut cells = Cells::default();
         let mut start = node.range.start;
@@ -1675,7 +1744,7 @@ mod tests {
             ```rust\nfn main() {}\n```\n\n[id]: https://example.com/one\n";
         let mut cache = BlockCache::default();
         for links in [false, true] {
-            let options = MarkdownOptions::default().hyperlinks(links);
+            let options = MarkdownOptions::chat().hyperlinks(links);
             for width in [4, 20, 80] {
                 for end in source
                     .char_indices()
@@ -1746,6 +1815,91 @@ mod tests {
             render(&mut cache, &reference.replace("/a", "/b"), 20, true),
             1
         );
+    }
+
+    #[test]
+    fn chat_tables_use_natural_columns_and_respect_markdown_alignment() {
+        let source = "| Step | Owner | Count |\n| :--- | :---: | ---: |\n| **Build** | Kai | 3 |\n| Test | 界 | 42 |";
+        for options in [MarkdownOptions::chat(), MarkdownOptions::user()] {
+            assert_eq!(
+                plain(source, 180, options),
+                [
+                    " Step     Owner    Count",
+                    "━━━━━━━  ━━━━━━━  ━━━━━━━",
+                    " Build     Kai         3",
+                    "───────  ───────  ───────",
+                    " Test      界         42",
+                ]
+            );
+            let rows = render_markdown(source, 80, Style::default(), options);
+            let header = rows[0].spans.iter().find(|s| s.content == "Step").unwrap();
+            assert!(header.style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(header.style.fg, role("mdHeading").fg);
+            assert!(rows[1].style.add_modifier.contains(Modifier::DIM));
+            for width in 1..40 {
+                let rows = render_markdown(source, width, Style::default(), options);
+                assert!(rows.iter().all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_table_links_cover_the_label_after_padding() {
+        let options = MarkdownOptions::chat().hyperlinks(true);
+        let source = "| Step | Count |\n|---|---:|\n| 界 | [go](https://example.org) |";
+        assert_eq!(
+            linked(source, 80, options)[2],
+            (
+                " 界         go".to_owned(),
+                vec![link("go", "https://example.org")]
+            )
+        );
+    }
+
+    #[test]
+    fn chat_markdown_uses_violet_and_magenta_and_respects_theme_files() {
+        use crate::palette::{ActiveStyles, fixtures, with_styles};
+        use ratatui::style::Color;
+        let verify = || {
+            for options in [MarkdownOptions::chat(), MarkdownOptions::user()] {
+                let source = "## Title\n\n**Important** and [**web**](https://example.org) with `code`\n\n| Stage | Cost |\n|---|---|\n| Test | 4 |";
+                let rows = render_markdown(source, 80, Style::default(), options.hyperlinks(true));
+                let style = |text: &str| {
+                    rows.iter()
+                        .flat_map(|r| &r.spans)
+                        .find(|s| s.content.trim() == text)
+                        .unwrap()
+                        .style
+                };
+                for word in ["Title", "Stage", "Important"] {
+                    assert_eq!(style(word).fg, role("mdHeading").fg);
+                    assert!(style(word).add_modifier.contains(Modifier::BOLD));
+                }
+                assert_eq!(style("web").fg, role("mdLink").fg);
+                assert!(
+                    style("web")
+                        .add_modifier
+                        .contains(Modifier::BOLD | Modifier::UNDERLINED)
+                );
+                assert_eq!(style("code").fg, role("mdCode").fg);
+                assert_eq!(style("Test").fg, None);
+            }
+        };
+        assert_eq!(role("mdHeading").fg, Some(Color::Indexed(5)));
+        assert_eq!(role("mdLink").fg, Some(Color::Indexed(13)));
+        verify();
+        for reports in [fixtures::dark(), fixtures::light()] {
+            with_styles(ActiveStyles::system(&reports, true), || {
+                for name in ["mdHeading", "mdLink", "mdCode"] {
+                    let Some(Color::Rgb(r, g, b)) = role(name).fg else {
+                        panic!("expected RGB")
+                    };
+                    assert!(r > g && b > g, "{name} {r} {g} {b}");
+                }
+                verify();
+            });
+        }
+        with_styles(fixtures::distinct(), verify);
     }
 
     fn plain(text: &str, width: u16, options: MarkdownOptions) -> Vec<String> {

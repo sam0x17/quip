@@ -702,6 +702,7 @@ impl EventMapper {
                 output: count(usage.get("output_tokens")),
                 cache_read: cached.min(input),
                 cache_write: 0,
+                generation: None,
             };
             events.push(ModelEvent::Usage(self.partial.usage.clone()));
         }

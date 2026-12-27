@@ -3,6 +3,7 @@
 mod agent;
 mod compact;
 mod diff;
+mod finish;
 mod follow;
 mod goal_report;
 mod group;
@@ -443,6 +444,7 @@ enum EntryKind {
 
 struct Entry {
     id: NodeId,
+    finish: finish::Finish,
     /// One thinking run, a tool result, or a compaction. Prefer the
     /// recorded duration to this terminal's partial observation.
     step_time: Option<Duration>,
@@ -687,6 +689,7 @@ pub(crate) struct Transcript {
     hints: crate::keymap::Hints,
     /// What the rows link.
     links: Links,
+    finish_clock: finish::Clock,
     cached_width: Option<u16>,
     cached_rows: Arc<Vec<Line<'static>>>,
     preview_blocks: std::cell::RefCell<PreviewBlocks>,
@@ -764,6 +767,7 @@ impl Default for Transcript {
             theme: TranscriptTheme::default(),
             hints: crate::keymap::Hints::default(),
             links: Links::default(),
+            finish_clock: Default::default(),
             cached_width: None,
             cached_rows: Arc::default(),
             preview_blocks: Default::default(),
@@ -2139,9 +2143,7 @@ impl Entry {
                             let elapsed = self.step_time.filter(|_| run == 1);
                             if !open || elapsed.is_some() {
                                 let label = match elapsed {
-                                    Some(time) => {
-                                        format!("Thinking ({})...", compact::finished(time))
-                                    }
+                                    Some(time) => self.thinking_label(compact::finished(time)),
                                     None => "Thinking...".to_owned(),
                                 };
                                 rows.padded(&label, width, rows.theme.thinking, base, false);
@@ -2152,7 +2154,7 @@ impl Entry {
                                     &paragraphs.join("\n\n"),
                                     width,
                                     rows.theme.thinking,
-                                    MarkdownOptions::default(),
+                                    MarkdownOptions::chat(),
                                     preview.as_deref_mut().map(|cache| &mut cache.thinking),
                                 );
                             }
@@ -2212,7 +2214,7 @@ impl Entry {
                                     &section.body,
                                     width,
                                     base,
-                                    MarkdownOptions::default(),
+                                    MarkdownOptions::chat(),
                                     preview.as_deref_mut().map(|cache| &mut cache.answer),
                                 );
                             } else if !section.body.is_empty() {
@@ -2263,7 +2265,8 @@ impl Entry {
                 for section in &self.sections {
                     if !section.title.is_empty() {
                         if let Some(time) = self.step_time.map(compact::finished) {
-                            let title = format!("{} ({time})", section.title);
+                            let title =
+                                format!("{} ({})", section.title, self.completion_time(time));
                             rows.padded(&title, width, rows.theme.custom_label, card, true);
                         } else {
                             rows.padded(&section.title, width, rows.theme.custom_label, card, true);
@@ -2330,6 +2333,7 @@ fn failed_result(message: &str) -> Entry {
     let body = if message.is_empty() { "Error" } else { message };
     Entry {
         id: NodeId::new(),
+        finish: Default::default(),
         step_time: None,
         kind: EntryKind::Tool {
             id: None,
@@ -3180,6 +3184,7 @@ impl Builder {
         }
         Entry {
             id,
+            finish: Default::default(),
             step_time: None,
             kind,
             sections: self.sections,
@@ -3196,6 +3201,21 @@ fn preview(node: &ConversationNode) -> Entry {
     let mut entry = entry(node);
     entry.turn = turn_mark(node);
     entry.step_time = node.step_ms.map(Duration::from_millis);
+    // Older replies only have a journal timestamp. An interrupted
+    // response can have a duration but never a completion label.
+    entry.finish.at = match &node.payload {
+        NodePayload::Message(message) if message.role == Role::Assistant => message
+            .usage
+            .as_ref()
+            .and_then(|u| u.generation.as_deref())
+            .and_then(|sample| sample.thinking_finished_at)
+            .filter(|&at| at > 0 && at <= node.created_at)
+            .unwrap_or(node.created_at),
+        NodePayload::Message(_)
+        | NodePayload::Compaction { .. }
+        | NodePayload::BranchSummary { .. } => node.created_at,
+        _ => 0,
+    };
     entry
 }
 
@@ -6146,8 +6166,8 @@ mod tests {
             };
             assert!(style("Example").add_modifier.contains(Modifier::BOLD));
             for (token, name) in [
-                ("fn", "syntaxKeyword"),
-                ("run", "syntaxFunction"),
+                ("fn", "mdHeading"),
+                ("run", "mdCode"),
                 ("end", "syntaxComment"),
                 ("界", "syntaxString"),
             ] {

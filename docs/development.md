@@ -234,6 +234,21 @@ be read, or `attachments_omitted` for an image or resource. A null
 `next_offset` means the end of the visible text, even when more output
 was saved separately.
 
+In a saved parent chat, include a direct child's `agent_id` from
+`agent_list` on **every** `read_history` request for that child, including
+cursor and message lookups. The `child` object describes the assignment,
+wait, background work, active run, retries and pending tools at the time
+of the read. Messages come from the child's active branch at that point.
+Tool rows summarize the child's own receipts by name and outcome. They
+exclude arguments and raw results, which may contain mail or another
+chat's history. The read leaves the child and its inbox unchanged.
+Use `agent_wait` to wait for completion.
+
+This option requires `read_history`, `agent_list` and `agent_result`.
+It is unavailable to private chats and memory reviewers. The daemon
+checks direct ownership, root and environment on each request.
+A cursor or message ID never selects a different chat.
+
 The `[context]` settings also control automatic compaction, the reserve
 and the recent tail. A configured reserve stays
 between the output limit and a quarter of the window, so compaction never
@@ -8609,6 +8624,9 @@ group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
 The model's `agent_list` also includes ended assignments, labelled with their
 state. The list and the live panel show each child's current model and effort.
+The activity line and expanded panel group by model, effort and exact
+context window. Both use the footer’s compact units. An older daemon
+can omit the size. Unknown windows form their own group.
 The activity line names up to three active children in panel order.
 For larger groups it shows the count. Open a child chat to see its name
 before the working directory in the footer.
@@ -8867,6 +8885,12 @@ Prefer the actual completion event when one is available. Start a
 long command with `background=true` and end the turn. Its exit
 notification wakes the chat. A child result or a reply to a question
 also arrives automatically. Avoid repeatedly checking from a shell.
+
+If a message continues the same turn, repeating a wait for the same
+child or question yields again. Changing or omitting the timeout on
+that repeat leaves the original deadline in effect. Once a response
+acknowledges the timeout notice, a new wait can set a fresh deadline.
+A wait for a different dependency cannot replace the current one.
 
 For a child or answer, `agent_wait` takes an optional `timeout_seconds`,
 from 1 to 86,400. When it

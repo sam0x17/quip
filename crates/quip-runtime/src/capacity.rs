@@ -1655,6 +1655,12 @@ pub(crate) struct ReceiptGuard {
 }
 
 impl ReceiptGuard {
+    /// Keep the intent in the very directory that owns the receipt lock.
+    #[cfg(test)]
+    pub(crate) fn plan_directory(&self) -> &Directory {
+        &self.directory
+    }
+
     pub(crate) fn acquire(state_dir: &Path) -> io::Result<Self> {
         let directory =
             Directory::create(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?;

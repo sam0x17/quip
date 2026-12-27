@@ -216,6 +216,7 @@ pub(super) fn token_usage(value: &Value) -> Result<Option<TokenUsage>, ContentEr
         output: count("output")?,
         cache_read: count("cacheRead")?,
         cache_write: count("cacheWrite")?,
+        generation: None,
     }))
 }
 

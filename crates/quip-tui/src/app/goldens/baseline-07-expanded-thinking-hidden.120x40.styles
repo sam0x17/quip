@@ -51,7 +51,7 @@ cursor hidden
 26 32..120 bg=#3f1a3e
 27 0..120 bg=#3f1a3e
 29 1..12 fg=#969696 italic
-31 47..55 bold
+31 47..55 fg=#b4a3e8 bold
 33 1..24 fg=#7f7f7f
 35 0..112 fg=#a178ff
 35 112..118 fg=#a178ff bold

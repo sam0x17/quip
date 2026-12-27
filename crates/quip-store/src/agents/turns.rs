@@ -10,7 +10,7 @@ pub(super) use waits::{
     already_resolved, recover_registered_wait, resolved_by as wait_resolved_by, retire_read_answer,
     standalone_timer, time_out_waits,
 };
-pub(crate) use waits::{condition as wait_condition, retire_read_child, retire_timer};
+pub(crate) use waits::{condition as wait_condition, retire_read_wait, retire_timer};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AgentTurnClaim {

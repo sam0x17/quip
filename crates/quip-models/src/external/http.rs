@@ -1067,6 +1067,7 @@ impl HttpResponse {
 /// A response body read one chunk at a time, each read bounded by the idle
 /// timeout. Dropping it closes the connection.
 pub struct HttpBody {
+    pub(crate) dispatched: std::time::Instant,
     response: Response,
     idle_timeout: Duration,
     read: usize,
@@ -1258,13 +1259,14 @@ impl HttpClient {
             let fetched = plan.fetch().await?;
             plan.check_guards(&fetched)?;
             let attempt = async {
+                let dispatched = std::time::Instant::now();
                 let response = self.send_once(&request, body.clone(), &fetched).await?;
                 if rerun && plan.reject(response.status(), &fetched) {
                     // The rejected value's response is dropped unread, which
                     // closes its connection.
                     return Ok(None);
                 }
-                let sent = self.finish(response, request.timeout).await?;
+                let sent = self.finish(response, request.timeout, dispatched).await?;
                 let read = read.take().expect("an exchange reads one response");
                 read(sent).await.map(Some)
             };
@@ -1361,6 +1363,7 @@ impl HttpClient {
         &self,
         response: Response,
         timeout: Option<Duration>,
+        dispatched: std::time::Instant,
     ) -> Result<Sent, ModelError> {
         let plan = &self.inner.plan;
         let wait = timeout.unwrap_or(plan.idle_timeout);
@@ -1384,6 +1387,7 @@ impl HttpClient {
                 signals,
                 content_type,
                 body: HttpBody {
+                    dispatched,
                     response,
                     idle_timeout: plan.idle_timeout,
                     read: 0,
@@ -1391,6 +1395,7 @@ impl HttpClient {
             }));
         }
         let mut body = HttpBody {
+            dispatched,
             response,
             idle_timeout: plan.idle_timeout.min(wait.max(Duration::from_secs(1))),
             read: 0,

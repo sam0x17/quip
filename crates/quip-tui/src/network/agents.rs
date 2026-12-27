@@ -62,6 +62,14 @@ fn named_job<'a>(
     }
 }
 
+fn append_active_model(columns: &mut Vec<String>, child: &ActiveAgent) {
+    columns.extend(child.model.iter().cloned());
+    columns.extend(child.effort.iter().cloned());
+    if let Some(tokens) = child.context_tokens.filter(|n| *n > 0) {
+        columns.push(crate::app::render::footer_context_window(tokens));
+    }
+}
+
 impl Worker {
     pub(super) async fn own_agent(
         &mut self,
@@ -1187,12 +1195,11 @@ impl Worker {
             for child in summary.active_agents {
                 if !child.state.is_terminal() && !records.iter().any(|r| r.id == child.agent_id) {
                     let mut columns = vec![
-                        child.name,
+                        child.name.clone(),
                         child.agent_id.to_string(),
                         agents::state_label(child.state).into(),
                     ];
-                    columns.extend(child.model);
-                    columns.extend(child.effort);
+                    append_active_model(&mut columns, &child);
                     rows.push(columns.join(" · "));
                 }
             }
@@ -1226,6 +1233,17 @@ impl Worker {
                 record.id.to_string(),
                 agent_lines::agent_state(record),
             ];
+            // Reuse the live panel snapshot without another remote request.
+            if !record.state.is_terminal()
+                && let Some(current) = self.mailbox.as_ref().and_then(|summary| {
+                    summary.active_agents.iter().find(|child| {
+                        child.agent_id == record.id
+                            && child.assignment_event == Some(record.assignment_event)
+                    })
+                })
+            {
+                append_active_model(&mut columns, current);
+            }
             columns.extend(agents::permissions_label(record.permissions, ceiling));
             if answering {
                 columns.push("answering mail".into());

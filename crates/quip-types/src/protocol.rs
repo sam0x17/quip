@@ -489,6 +489,9 @@ pub struct SessionStats {
     pub usage: TokenUsage,
     /// Sum of recorded provider charges, when present in imported history.
     pub cost_usd: f64,
+    /// Whole-chat counts by recorded model, backend, effort and context window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<crate::ModelUsage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

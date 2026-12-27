@@ -236,6 +236,10 @@ impl Route {
 }
 
 impl InferenceGate for Route {
+    fn hardware(&self) -> Option<quip_types::GenerationHardware> {
+        self.worker.0.hardware()
+    }
+
     fn acquire(&self) -> Result<Box<dyn Send>, String> {
         let mut state = self.state.lock().expect("fixed slot lease");
         if state.withdrawn {

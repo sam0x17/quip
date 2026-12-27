@@ -95,6 +95,7 @@ fn a_saved_picture_click_keeps_the_focused_agent_across_a_redraw() {
                 name: "Ada".into(),
                 model: None,
                 effort: None,
+                context_tokens: None,
                 run_id: None,
                 started_at_ms: 1000,
                 model_wait_started_at_ms: None,

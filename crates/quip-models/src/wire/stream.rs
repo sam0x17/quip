@@ -5,7 +5,7 @@ use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
     external::http::{HttpBody, HttpClient, provider_code},
-    provider::sse_error,
+    provider::{sse_error, timing::StreamTiming},
     sse::{SseDecoder, SseEvent},
 };
 use bytes::Bytes;
@@ -34,6 +34,7 @@ pub trait StreamMapper: fmt::Debug + Send {
 /// Partial output stays readable after a failure; only
 /// [`SseStream::result`] is executable.
 pub struct SseStream<M> {
+    pub(crate) timing: StreamTiming,
     body: Option<HttpBody>,
     decoder: SseDecoder,
     mapper: M,
@@ -72,6 +73,7 @@ impl<M: StreamMapper> SseStream<M> {
         seals_stripped: bool,
     ) -> Self {
         Self {
+            timing: StreamTiming::new(body.dispatched),
             body: Some(body),
             decoder: SseDecoder::new(limits.sse_line_bytes, limits.sse_event_bytes),
             mapper,
@@ -173,6 +175,7 @@ impl<M: StreamMapper> SseStream<M> {
                 return Ok(None);
             }
             if let Some(event) = self.events.pop_front() {
+                self.timing.observe(&event);
                 return Ok(Some(event));
             }
             if self.result.is_some() {
@@ -234,7 +237,7 @@ impl<M: StreamMapper> SseStream<M> {
                 ));
                 continue;
             };
-            match body.chunk().await {
+            match self.timing.read(body.chunk()).await {
                 Ok(Some(chunk)) => {
                     let remaining = self.limits.aggregate_bytes.saturating_sub(self.wire_bytes);
                     self.wire_bytes = self.wire_bytes.saturating_add(chunk.len());

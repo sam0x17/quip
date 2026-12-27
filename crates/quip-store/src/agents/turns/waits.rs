@@ -25,6 +25,20 @@ impl Store {
         wait: &AgentWait,
         now: TimestampMs,
     ) -> Result<bool> {
+        Ok(self
+            .register_agent_wait_receipt(lease, invocation, wait, now)?
+            .is_some())
+    }
+
+    /// The effective dependency, including the original timeout if the
+    /// turn is yielding again after handling another message.
+    pub fn register_agent_wait_receipt(
+        &mut self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+        wait: &AgentWait,
+        now: TimestampMs,
+    ) -> Result<Option<AgentWait>> {
         sql_integer(now)?;
         let tx = self
             .connection
@@ -89,6 +103,21 @@ impl Store {
     }
 }
 
+fn same_dependency(first: &AgentWait, next: &AgentWait) -> bool {
+    match (first, next) {
+        (AgentWait::Child { agent_id: a, .. }, AgentWait::Child { agent_id: b, .. }) => a == b,
+        (
+            AgentWait::Answer {
+                correlation_id: a, ..
+            },
+            AgentWait::Answer {
+                correlation_id: b, ..
+            },
+        ) => a == b,
+        _ => false,
+    }
+}
+
 fn register(
     c: &rusqlite::Transaction<'_>,
     path: Option<&Path>,
@@ -96,7 +125,7 @@ fn register(
     invocation: ToolInvocationId,
     condition: &AgentWait,
     now: TimestampMs,
-) -> Result<bool> {
+) -> Result<Option<AgentWait>> {
     let run = commands::executing_run(c, lease, false)?;
     require_admission(c, run.session_id)?;
     let call = tool(c, invocation)?;
@@ -125,16 +154,54 @@ fn register(
     if let Some(previous) = last_registration(c, run.session_id)?
         && previous.lease == lease
     {
-        if previous.invocation == invocation && &previous.condition == condition {
-            return Ok(!previous.retired && !resolved(c, &previous)?);
+        if previous.invocation == invocation
+            && (&previous.condition == condition || same_dependency(&previous.condition, condition))
+        {
+            return Ok(
+                (!previous.retired && !resolved(c, &previous)?).then_some(previous.condition)
+            );
         }
         // A run can consume the reply or report it was waiting for, or
         // receive input during a timer, then continue on this same lease.
         // Keep the registration while its call can still need recovery.
-        if !previous.retired || tool(c, previous.invocation)?.state != ToolState::Settled {
+        if tool(c, previous.invocation)?.state != ToolState::Settled {
             return Err(StoreError::Conflict(
-                "executor already registered a different wait".into(),
+                "the earlier wait call has not settled".into(),
             ));
+        }
+        if !previous.retired {
+            // Mail or input can continue this run at the wait boundary.
+            // Yield again for the same dependency. Only the new call can
+            // still need recovery. Keep the original deadline and never
+            // change the key of a delivered timeout.
+            if same_dependency(&previous.condition, condition)
+                && stored(c, run.session_id)?.is_some()
+            {
+                if resolved_on(c, previous.dependency, condition)? {
+                    return Ok(None);
+                }
+                if timed_out(c, &previous)? {
+                    return Err(StoreError::Conflict(
+                        "Not waiting again until the pending timeout notice is read. End this turn.".into(),
+                    ));
+                }
+                admit_wait(c, run.session_id, condition, previous.dependency)?;
+                c.execute(
+                    "UPDATE agent_waits SET invocation_id = ?1 WHERE session_id = ?2",
+                    params![invocation.to_string(), run.session_id.to_string()],
+                )?;
+                return Ok(Some(previous.condition));
+            }
+            let pending = match previous.condition {
+                AgentWait::Child { agent_id, .. } => format!("child {agent_id}"),
+                AgentWait::Answer { correlation_id, .. } => {
+                    format!("answer to question {correlation_id}")
+                }
+                AgentWait::Timer { .. } => "timer".into(),
+            };
+            return Err(StoreError::Conflict(format!(
+                "Not replacing the existing wait ({pending}). End this turn. Quip will wake you automatically. Do not retry or poll."
+            )));
         }
     }
     // A scheduled check can run alongside a pending child or answer.
@@ -197,7 +264,7 @@ fn register(
     };
     if resolved(c, &next)? {
         retire(c, run.session_id)?;
-        return Ok(false);
+        return Ok(None);
     }
     admit_wait(c, run.session_id, condition, dependency)?;
     let timeout_at = timeout_at.map(sql_integer).transpose()?;
@@ -231,7 +298,7 @@ fn register(
             timeout_at,
         ],
     )?;
-    Ok(true)
+    Ok(Some(*condition))
 }
 
 /// An agent's question by its own mail ID. A question that replies to earlier
@@ -351,8 +418,10 @@ pub(in crate::agents) fn recover_registered_wait(
     // before recovery. Resuming must honor its original turn boundary.
     Ok((wait.lease == run.lease()
         && wait.invocation == tool.id
-        && serde_json::to_value(wait.condition)? == tool.arguments)
-        .then_some(wait.condition))
+        && (serde_json::to_value(wait.condition)? == tool.arguments
+            || serde_json::from_value::<AgentWait>(tool.arguments.clone())
+                .is_ok_and(|args| same_dependency(&wait.condition, &args))))
+    .then_some(wait.condition))
 }
 
 /// The session's live wait. A retired wait, one left behind by a goal or
@@ -454,10 +523,14 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
 
 /// Retire the registration in the transaction that records a full response.
 /// Staging mail or interrupting the request does not acknowledge the report.
-pub(crate) fn retire_read_child(c: &Connection, id: SessionId) -> Result<()> {
+pub(crate) fn retire_read_wait(
+    c: &Connection,
+    id: SessionId,
+    lease: Option<RunLease>,
+) -> Result<()> {
     if let Some(wait) = last_registration(c, id)?
         && !wait.retired
-        && child_report_read(c, &wait)?
+        && (child_report_read(c, &wait)? || (lease == Some(wait.lease) && timeout_read(c, &wait)?))
     {
         retire(c, id)?;
     }
@@ -604,15 +677,27 @@ fn timeout_key(wait: &StoredWait) -> String {
 }
 
 fn timed_out(c: &Connection, wait: &StoredWait) -> Result<bool> {
-    if wait.timeout_at.is_none() {
+    Ok(timeout_notice(c, wait)?.is_some())
+}
+
+fn timeout_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    let Some(sequence) = timeout_notice(c, wait)? else {
         return Ok(false);
+    };
+    Ok(sequence <= mailbox(c, wait.session)?.read)
+}
+
+fn timeout_notice(c: &Connection, wait: &StoredWait) -> Result<Option<MailSequence>> {
+    if wait.timeout_at.is_none() || matches!(wait.condition, AgentWait::Timer { .. }) {
+        return Ok(None);
     }
     let notice = notices::derived_id(wait.session, wait.session, &timeout_key(wait));
     Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
+        "SELECT sequence FROM mail WHERE id = ?1",
         [notice.to_string()],
-        |row| row.get(0),
-    )?)
+        |row| read_u64(row, 0),
+    )
+    .optional()?)
 }
 
 /// Publish the reminder only when the work turn claims the timer. A

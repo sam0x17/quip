@@ -1,7 +1,9 @@
 //! The footer's token totals.
 
 use crate::network::totals::{add, counted};
-use quip_types::{ConversationNode, NodeId, SessionId, TokenUsage};
+use quip_types::{
+    ConversationNode, DecodeSpeed, DisplayProfile, NodeId, NodePayload, Role, SessionId, TokenUsage,
+};
 
 /// The footer's `↑`, `↓`, `R` and `W`. The network worker reads the whole
 /// chat's totals from the daemon in the background, every branch and
@@ -16,6 +18,11 @@ pub(super) struct Totals {
     /// The nodes read since the chat or branch was shown, and the last.
     read: TokenUsage,
     tail: Option<NodeId>,
+    /// Only replies observed after attaching to this branch count for speed.
+    seen_window: bool,
+    backend: String,
+    hardware: Option<quip_types::GenerationHardware>,
+    speed: DecodeSpeed,
 }
 
 impl Totals {
@@ -45,18 +52,71 @@ impl Totals {
     pub(super) fn restart(&mut self) {
         self.read = TokenUsage::default();
         self.tail = None;
+        self.seen_window = false;
+        self.reset_speed();
+    }
+
+    pub(super) fn reset_speed(&mut self) {
+        self.speed = DecodeSpeed::default();
+        self.backend.clear();
+        self.hardware = None;
+    }
+
+    pub(super) fn rate(&self) -> Option<f64> {
+        self.speed.average()
+    }
+
+    fn measure(&mut self, node: &ConversationNode, usage: &TokenUsage, profile: &DisplayProfile) {
+        let (NodePayload::Message(message), Some(sample)) = (&node.payload, &usage.generation)
+        else {
+            return;
+        };
+        if message.role != Role::Assistant {
+            return;
+        }
+        let same_effort = match sample.effort.as_deref() {
+            Some(effort) => effort == profile.thinking,
+            None => matches!(profile.thinking.as_str(), "off" | "auto"),
+        };
+        if message.model.as_deref() != Some(profile.model.as_str())
+            || !same_effort
+            || sample.context_tokens != profile.context_tokens
+        {
+            // A previous setting can still finish after the selection changes.
+            self.reset_speed();
+            return;
+        }
+        if self.backend != sample.backend || self.hardware != sample.hardware {
+            self.hardware = sample.hardware;
+            self.speed = DecodeSpeed::default();
+            self.backend.clone_from(&sample.backend);
+        }
+        self.speed.record(usage);
     }
 
     /// Counts the nodes of a new window of the active branch that follow the
     /// last node counted, or all of them when it is not in the window.
-    pub(super) fn read(&mut self, nodes: &[ConversationNode]) {
+    pub(super) fn read(&mut self, nodes: &[ConversationNode], profile: Option<&DisplayProfile>) {
         let start = self
             .tail
             .and_then(|tail| nodes.iter().position(|node| node.id == tail))
             .map_or(0, |index| index + 1);
+        // A disjoint window may include old replies. Establish a new
+        // baseline instead of replaying those into a fresh selection.
+        let gap = start == 0
+            && self.tail.is_some()
+            && nodes.first().is_some_and(|first| first.parent != self.tail);
+        if gap {
+            self.reset_speed();
+        }
+        let live = self.seen_window && !gap;
+        self.seen_window = true;
         for node in &nodes[start..] {
             if let Some(usage) = counted(node) {
                 add(&mut self.read, &usage);
+                if live && let Some(profile) = profile {
+                    self.measure(node, &usage, profile);
+                }
             }
         }
         self.tail = nodes.last().map(|node| node.id).or(self.tail);
@@ -84,11 +144,11 @@ impl Totals {
 mod tests {
     use super::super::{
         App, Update,
-        tests::{attached, drawn_screen},
+        tests::{attached, chat_model_update, drawn_screen, model_state},
     };
     use quip_types::{
-        ConversationNode, ImportedMetadata, Message, NodeId, NodePayload, Role, SessionId,
-        TokenUsage,
+        ConversationNode, GenerationSample, ImportedMetadata, Message, NodeId, NodePayload, Role,
+        SessionId, TokenUsage,
     };
 
     fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
@@ -97,6 +157,7 @@ mod tests {
             output,
             cache_read,
             cache_write,
+            generation: None,
         }
     }
 
@@ -113,7 +174,7 @@ mod tests {
     /// Shows a window of the active branch ending in `payloads`.
     fn read(app: &mut App, payloads: Vec<NodePayload>) {
         let branch = app.branch.clone().unwrap();
-        let mut parent = None;
+        let mut parent = app.nodes.last().map(|node| node.id);
         let nodes = payloads
             .into_iter()
             .map(|payload| {
@@ -144,6 +205,111 @@ mod tests {
             usage: Some(usage),
             ..Message::text(Role::Assistant, "reply")
         })
+    }
+
+    fn timed(backend: &str, output: u64, decode_us: u64) -> NodePayload {
+        let mut usage = usage(40, output, 0, 0);
+        usage.generation = Some(Box::new(GenerationSample {
+            backend: backend.into(),
+            effort: Some("high".into()),
+            context_tokens: 1_048_576,
+            first_output_ms: Some(500),
+            decode_us: Some(decode_us),
+            thinking_finished_at: None,
+            hardware: None,
+        }));
+        NodePayload::Message(Message {
+            model: Some("qwen-abliterated".into()),
+            usage: Some(usage),
+            ..Message::text(Role::Assistant, "reply")
+        })
+    }
+
+    #[test]
+    fn footer_resets_when_only_the_assigned_hardware_changes() {
+        let mut app = attached();
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let reply = |cards, output| {
+            let mut payload = timed("llama.cpp", output, 1_000_000);
+            let NodePayload::Message(message) = &mut payload else {
+                unreachable!()
+            };
+            let usage = message.usage.as_mut().unwrap();
+            usage.generation.as_mut().unwrap().hardware =
+                quip_types::GenerationHardware::rtx_4090(cards);
+            payload
+        };
+        read(&mut app, vec![reply(1, 41), reply(1, 61)]);
+        assert_eq!(app.totals.rate(), Some(50.0));
+        read(&mut app, vec![reply(2, 21)]);
+        assert_eq!(app.totals.rate(), Some(20.0));
+        read(&mut app, vec![reply(0, 11)]);
+        assert_eq!(app.totals.rate(), Some(10.0));
+    }
+
+    #[test]
+    fn footer_weights_new_replies_once_and_keeps_backends_separate() {
+        let mut app = attached();
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        read(&mut app, vec![timed("llama.cpp", 101, 1_000_000)]);
+        let first = app.nodes.clone();
+        app.observe_messages(&first);
+        read(&mut app, vec![timed("llama.cpp", 121, 3_000_000)]);
+        assert_eq!(app.totals.rate(), Some(55.0));
+        assert!(drawn_screen(&mut app, 120, 24).contains("55.0tok/s"));
+        let narrow = drawn_screen(&mut app, 26, 24);
+        assert!(!narrow.contains("55.0") && !narrow.contains("tok/"));
+        let before = app.totals.speed;
+        for width in [32, 48, 60, 72, 80, 90, 105, 120] {
+            let with = drawn_screen(&mut app, width, 24);
+            app.totals.reset_speed();
+            let without = drawn_screen(&mut app, width, 24);
+            if !with.contains("55.0tok/s") {
+                assert_eq!(with.lines().last(), without.lines().last(), "{width}");
+            }
+            app.totals.speed = before;
+            app.totals.backend = "llama.cpp".into();
+        }
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(app.totals.rate(), Some(55.0));
+        read(&mut app, vec![timed("oMLX", 21, 1_000_000)]);
+        assert_eq!(app.totals.rate(), Some(20.0));
+
+        // A disjoint window or a new attachment is history, not a live sample.
+        app.observe_messages(&first);
+        assert_eq!(app.totals.rate(), None);
+        app.totals.restart();
+        app.observe_messages(&first);
+        assert_eq!(app.totals.rate(), None);
+    }
+
+    #[test]
+    fn selecting_the_previous_model_effort_or_context_does_not_replay_samples() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        for field in ["model", "effort", "context"] {
+            read(&mut app, vec![timed("llama.cpp", 101, 1_000_000)]);
+            assert_eq!(app.totals.rate(), Some(100.0));
+            let mut changed = state.clone();
+            match field {
+                "model" => changed.display.model = "qwen-standard".into(),
+                "effort" => changed.display.thinking = "low".into(),
+                _ => changed.display.context_tokens /= 2,
+            }
+            changed.preferences.revision += 1;
+            chat_model_update(&mut app, &changed, None);
+            assert_eq!(app.totals.rate(), None);
+            read(&mut app, vec![timed("llama.cpp", 21, 1_000_000)]);
+            assert_eq!(app.totals.rate(), None);
+            state.preferences.revision += 2;
+            chat_model_update(&mut app, &state, None);
+            let replay = app.nodes.clone();
+            app.observe_messages(&replay);
+            assert_eq!(app.totals.rate(), None);
+        }
     }
 
     /// The whole chat's totals: input leaves out the cached part of the

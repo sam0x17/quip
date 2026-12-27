@@ -15,6 +15,7 @@ fn child(name: &str) -> ActiveAgent {
         name: name.into(),
         model: Some("local-qwen4".into()),
         effort: Some("high".into()),
+        context_tokens: None,
         run_id: Some(RunId::new()),
         started_at_ms: 1_000,
         model_wait_started_at_ms: None,
@@ -688,6 +689,106 @@ fn live_summary_counts_distinct_model_effort_pairs_and_follows_completion() {
         "{rows}"
     );
     assert!(!rows.contains("Astra"));
+}
+
+#[test]
+fn child_windows_group_with_model_and_effort_without_inventing_missing_sizes() {
+    let mut agents = [
+        Some(262_144),
+        Some(726_400),
+        Some(262_144),
+        None,
+        Some(262_144),
+        Some(262_144),
+        Some(0),
+    ]
+    .map(|context_tokens| ActiveAgent {
+        model: Some("codex/gpt-6.3-astra".into()),
+        context_tokens,
+        ..child("Scan")
+    });
+    agents[4].effort = Some("low".into());
+    agents[5].model = Some("local-qwen4".into());
+    assert_eq!(
+        label::headings(&grouped(&agents), &[]),
+        [
+            "2x 6.3 Astra High 256K",
+            "6.3 Astra High 726.4k",
+            "2x 6.3 Astra High",
+            "6.3 Astra Low 256K",
+            "local-qwen4 High 256K"
+        ]
+    );
+}
+
+#[test]
+fn child_windows_with_the_same_short_label_show_exact_sizes() {
+    let agents = [726_400, 726_449, 262_144, 256_000].map(|tokens| ActiveAgent {
+        context_tokens: Some(tokens),
+        ..child("Review")
+    });
+    assert_eq!(
+        label::headings(&grouped(&agents), &[]),
+        [
+            "local-qwen4 High 726400",
+            "local-qwen4 High 726449",
+            // Exact multiples of 1024 already have distinct labels.
+            "local-qwen4 High 256K",
+            "local-qwen4 High 250K"
+        ]
+    );
+}
+
+#[test]
+fn changing_a_child_window_regroups_the_panel_without_changing_the_target() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 128, 24);
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut agents = vec![child("Plato"), child("Kant"), child("Hume")];
+    agents[0].context_tokens = Some(262_144);
+    agents[1].context_tokens = Some(726_400);
+    agents[2].context_tokens = Some(262_144);
+    let target = agents[2].agent_id;
+    children(&mut app, agents.clone());
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(rows.contains("[+] Plato, Hume, Kant · thinking"), "{rows}");
+    assert!(
+        rows.contains("2x local-qwen4 High 256K, local-qwen4 High 726.4k)"),
+        "{rows}"
+    );
+
+    press(&mut app, &tx, KeyCode::Down);
+    press(&mut app, &tx, KeyCode::Down);
+    assert_eq!(app.agent_panel.focus, Some(target));
+    agents[2].context_tokens = Some(726_400);
+    children(&mut app, agents);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal);
+    assert!(
+        rows.iter()
+            .any(|line| line.contains("[-] Plato, Kant, Hume · thinking"))
+    );
+    let selected = rows
+        .iter()
+        .position(|line| line.contains("› Hume"))
+        .unwrap();
+    assert_eq!(rows[selected - 2].trim(), "2x local-qwen4 High 726.4k");
+    assert!(rows[selected - 1].contains("Kant ·"));
+    assert!(
+        matches!(app.agent_target_at(4, selected as u16), Some(Target::Chat(id)) if id == target)
+    );
+
+    let mut dock = Vec::new();
+    app.push_agents(&mut dock, 36, 10, 1);
+    assert!(dock.iter().all(|line| line.width() <= 36));
+    assert!(
+        dock.last()
+            .unwrap()
+            .to_string()
+            .contains("› Hume · esc cancel · left close")
+    );
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(id)) if id == target));
 }
 
 #[test]

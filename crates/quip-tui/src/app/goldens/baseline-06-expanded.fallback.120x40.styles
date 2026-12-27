@@ -15,7 +15,7 @@ cursor hidden
 24 1..38 fg=i5 bold
 26 1..32 dim
 29 0..120 dim italic
-31 47..55 bold
+31 47..55 fg=i5 bold
 33 1..22 dim
 35 0..112 fg=i99
 35 112..118 fg=i99 bold

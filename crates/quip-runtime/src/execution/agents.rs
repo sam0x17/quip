@@ -2,6 +2,7 @@
 
 mod approval;
 mod external;
+mod inspection;
 mod memory;
 use crate::chat_memory::{Memory, Working};
 mod schedule;
@@ -855,6 +856,27 @@ impl CoordinatedTools for ModelCoordination {
     fn migration_branch(&self) -> Option<&Branch> {
         self.review.as_ref()
     }
+    fn child_history(
+        &self,
+        agent_id: AgentId,
+        secrets: Option<Arc<quip_agent::redact::SecretRedactor>>,
+    ) -> quip_agent::executor::JournalFuture<'_, Option<(Branch, serde_json::Value)>> {
+        Box::pin(async move {
+            if self.review.is_some() {
+                return Ok(None);
+            }
+            let parent = self.session;
+            let mut snapshot = self
+                .coordination
+                .journal
+                .call(move |store| inspection::snapshot(store, parent, agent_id))
+                .await?;
+            if let Some((_, summary)) = &mut snapshot {
+                inspection::preview(summary, secrets.as_deref());
+            }
+            Ok(snapshot)
+        })
+    }
     fn memory_path(&self) -> Option<&Path> {
         self.working.as_ref().map(|w| w.path())
     }
@@ -1221,17 +1243,28 @@ impl CoordinatedTools for ModelCoordination {
                     let registered = coordination
                         .journal
                         .call(move |store| {
-                            store.register_agent_wait(lease, invocation, &wait, crate::now_ms())
+                            store.register_agent_wait_receipt(
+                                lease,
+                                invocation,
+                                &wait,
+                                crate::now_ms(),
+                            )
                         })
                         .await;
-                    let waiting = match registered {
+                    let dependency = match registered {
                         Ok(waiting) => waiting,
                         Err(error) if refusable(&error) => {
                             return Err(ToolError::Refused(refusal(Act::Wait, &error)));
                         }
                         Err(error) => match coordination
                             .journal
-                            .call(move |store| store.registered_agent_wait(lease, invocation))
+                            .call(move |store| {
+                                match store.registered_agent_wait(lease, invocation)? {
+                                    Some(true) => Ok(Some(store.agent_wait(session)?)),
+                                    Some(false) => Ok(Some(None)),
+                                    None => Ok(None),
+                                }
+                            })
                             .await
                         {
                             Ok(Some(waiting)) => waiting,
@@ -1246,9 +1279,10 @@ impl CoordinatedTools for ModelCoordination {
                         },
                     };
                     coordination.signal();
+                    let waiting = dependency.is_some();
                     return Ok(CoordinatedResult {
                         result: output(
-                            &serde_json::json!({ "waiting": waiting, "dependency": wait }),
+                            &serde_json::json!({ "waiting": waiting, "dependency": dependency.unwrap_or(wait) }),
                         )?,
                         waiting,
                     });
