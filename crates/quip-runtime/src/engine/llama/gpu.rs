@@ -10,7 +10,7 @@ use crate::capacity::{
         linux::MemInfo,
     },
 };
-use rustix::process::{Pid, getpgid};
+use rustix::process::Pid;
 use std::{collections::BTreeSet, fs, sync::Arc};
 
 pub(super) const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
@@ -353,7 +353,7 @@ impl NvidiaGpu {
             i32::try_from(pid)
                 .ok()
                 .and_then(Pid::from_raw)
-                .is_some_and(|pid| getpgid(Some(pid)).ok() == Some(group))
+                .is_some_and(|pid| super::probe::process_group(pid).ok().flatten() == Some(group))
         };
         let devices = devices(&self.gpus, &free, applications, ours).ok_or_else(query_failed)?;
         Ok(GpuState {

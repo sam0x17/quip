@@ -47,7 +47,7 @@ use crate::{
         },
         read_applied, read_candidate, read_probe_run,
     },
-    engine::linux_managed::LaunchedGpus,
+    engine::{ProbeGenerations, linux_managed::LaunchedGpus, llama::ProbeRouter, state_error},
     execution::{GenerationCapacity, protocol},
 };
 use quip_types::*;
@@ -69,6 +69,106 @@ pub(crate) const PROBE_CANCEL_BOUND: Duration = Duration::from_secs(30);
 const MAX_PROBE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How long an orphan probe engine gets to exit after SIGTERM.
 const ORPHAN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A failed probe handed back to the daemon. Keep the group leader
+/// unreaped, its weight lease, and the probe's directory and engine lease
+/// together. The ordinary process monitor must never reap this leader.
+pub(super) struct PendingProbe {
+    // Drop the directory owner while an unconfirmed router still holds
+    // its claim. Recovery needs this directory after a daemon shutdown.
+    probe: ProbeGenerations,
+    router: ProbeRouter,
+    identity: Option<ProbeEngine>,
+    run_id: String,
+}
+
+impl PendingProbe {
+    /// Release both leases only after the router confirmed group exit.
+    fn finish(self) {
+        drop(self.router);
+        if let Err(error) = self.probe.finish() {
+            eprintln!("quip: could not remove the llama.cpp probe directory: {error}");
+        }
+    }
+}
+
+fn probe_still_stopping() -> ProtocolError {
+    protocol(
+        ErrorCode::Busy,
+        "Quip cannot confirm that the llama.cpp probe stopped. Check the GPU driver and retry `quip engine stop`.",
+    )
+}
+
+impl Managed {
+    fn retain_probe(&mut self, pending: Box<PendingProbe>) {
+        self.pending_probe = Some(pending);
+        self.relaunch_pending = None;
+        if let Err(error) = self.record_intent(true) {
+            eprintln!("quip: could not record inhibition after a failed probe stop: {error}");
+        }
+    }
+
+    pub(super) fn ensure_probe_stopped(&self) -> Result<(), ProtocolError> {
+        if self.pending_probe.is_some() {
+            return Err(probe_still_stopping());
+        }
+        Ok(())
+    }
+
+    /// Only an explicit lifecycle command retries the bounded stop. Keep
+    /// the owner even on a recording error so the next retry can finish it.
+    pub(super) async fn retry_probe_stop(
+        &mut self,
+        paths: &RuntimePaths,
+        last_probe: &mut Option<CapacityRun>,
+    ) -> crate::Result<()> {
+        let Some(pending) = self.pending_probe.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = pending.router.stop().await {
+            eprintln!("quip: could not stop the llama.cpp probe router: {error}");
+            return Err(probe_still_stopping().into());
+        }
+        let run = record_probe_exit(&paths.state, pending)?;
+        if let Some(last) = last_probe
+            && last.run_id == run.run_id
+        {
+            last.detail = run.detail;
+            last.updated_at = run.updated_at_ms;
+        }
+        self.pending_probe
+            .take()
+            .expect("confirmed probe exit")
+            .finish();
+        Ok(())
+    }
+}
+
+/// The retained router confirmed exit itself. Never send another signal
+/// using a recorded PID, or roll back a receipt this run never published.
+fn record_probe_exit(state: &Path, pending: &PendingProbe) -> crate::Result<ProbeRun> {
+    let mut run = read_probe_run(state)
+        .map_err(state_error)?
+        .filter(|run| run.run_id == pending.run_id)
+        .ok_or_else(|| state_error("the stopped probe's recovery record is missing or changed"))?;
+    // A failed directory sync after rename may have left the final record.
+    if run.phase == ProbePhase::Failed && run.engine.is_none() {
+        return Ok(run);
+    }
+    if run.phase != ProbePhase::Measuring
+        || (run.engine.is_some() && run.engine != pending.identity)
+    {
+        return Err(state_error("the stopped probe's recovery record changed"));
+    }
+    run.phase = ProbePhase::Failed;
+    run.engine = None;
+    run.detail = Some(
+        "The probe failed during shutdown. It has now stopped. No new limits were saved.".into(),
+    );
+    run.updated_at_ms = run.updated_at_ms.max(crate::now_ms());
+    crate::capacity::write_probe_run(state, &run).map_err(state_error)?;
+    Ok(run)
+}
 
 /// Why a probe is stopped before it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,7 +602,7 @@ impl EngineController {
         if mode != AutoProbe::Idle {
             return Err(AutoProbeSkip::NotIdleMode);
         }
-        if managed.inhibited {
+        if managed.inhibited || managed.pending_probe.is_some() {
             return Err(AutoProbeSkip::Inhibited);
         }
         let Some(ProbeTarget { target, .. }) = managed.plan.probe_target().await else {
@@ -932,7 +1032,11 @@ impl EngineController {
         };
         let transition = Box::pin(async move {
             let outcome = controller.run(probe_request, &mut measurement).await;
-            controller.into_host().finish(&run_id, outcome, before)
+            let mut host = controller.into_host();
+            if let Some(pending) = measurement.take_pending() {
+                host.managed().retain_probe(pending);
+            }
+            host.finish(&run_id, outcome, before)
         });
         Ok((handle, transition))
     }
@@ -1609,7 +1713,7 @@ pub(super) async fn recover(paths: &RuntimePaths) -> crate::Result<Option<Capaci
         return Ok(Some(recorded_run(&run)));
     };
     if let Some(engine) = &plan.stop_engine {
-        stop_orphan(engine).await;
+        stop_orphan(engine).await.map_err(state_error)?;
     }
     if let Err(error) = wait_for_writer(|| recover_run(&paths.state, &mut run, &plan)).await {
         if plan.restore_receipt.is_some() {
@@ -1657,36 +1761,125 @@ fn still_runs(engine: &ProbeEngine) -> bool {
     })
 }
 
-/// Stop an orphan probe engine, and every process of its group when it
-/// leads one: SIGTERM, then SIGKILL after ten seconds. A PID now used by
-/// another process is never signalled. Its directory goes afterwards.
-async fn stop_orphan(engine: &ProbeEngine) {
-    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+/// The old daemon can no longer keep the leader unreaped. On Linux a
+/// worker can still own the group after its leader has gone. Only a new
+/// start time proves that the numeric ID has since been reassigned.
+fn orphan_active(engine: &ProbeEngine) -> std::io::Result<bool> {
+    if let Some((start, executable)) = process_identity(engine.pid) {
+        if start != engine.start_time {
+            return Ok(false);
+        }
+        if executable == engine.executable {
+            return Ok(true);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::engine::llama::group_running(engine.pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(false)
+    }
+}
+
+/// Pin the signal recipients before rechecking the leader. A group signal
+/// by number could otherwise race a reap and hit a newly created group.
+#[cfg(target_os = "linux")]
+fn signal_orphan(
+    engine: &ProbeEngine,
+    pid: rustix::process::Pid,
+    signal: rustix::process::Signal,
+) -> std::io::Result<()> {
+    use crate::engine::llama::process_group;
+    use rustix::{
+        io::Errno,
+        process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal},
+    };
+    let mut targets = match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(leader) => vec![leader],
+        Err(Errno::SRCH) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if process_group(pid)? == Some(pid) {
+        for entry in std::fs::read_dir("/proc")? {
+            let Some(member) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+                .and_then(Pid::from_raw)
+            else {
+                continue;
+            };
+            if member == pid || process_group(member)? != Some(pid) {
+                continue;
+            }
+            let fd = match pidfd_open(member, PidfdFlags::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::SRCH) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if process_group(member)? == Some(pid) {
+                targets.push(fd);
+            }
+        }
+    }
+    if still_runs(engine) {
+        for target in targets {
+            match pidfd_send_signal(target, signal) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_orphan(
+    engine: &ProbeEngine,
+    pid: rustix::process::Pid,
+    signal: rustix::process::Signal,
+) -> std::io::Result<()> {
+    use rustix::process::{getpgid, kill_process, kill_process_group};
+    let leads_group = getpgid(Some(pid)).is_ok_and(|group| group == pid);
+    if still_runs(engine) {
+        let _ = if leads_group {
+            kill_process_group(pid, signal)
+        } else {
+            kill_process(pid, signal)
+        };
+    }
+    Ok(())
+}
+
+/// Only signal an identified process. Once the leader has exited, wait
+/// for its workers without ever signalling the unverified group again.
+async fn stop_orphan(engine: &ProbeEngine) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal};
     if still_runs(engine)
         && let Some(pid) = i32::try_from(engine.pid).ok().and_then(Pid::from_raw)
     {
-        let leads_group = getpgid(Some(pid)).is_ok_and(|group| group == pid);
-        let signal = |signal| {
-            let _ = if leads_group {
-                kill_process_group(pid, signal)
-            } else {
-                kill_process(pid, signal)
-            };
-        };
-        signal(Signal::TERM);
+        signal_orphan(engine, pid, Signal::TERM)?;
         let deadline = tokio::time::Instant::now() + ORPHAN_STOP_TIMEOUT;
         while still_runs(engine) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(IDLE_POLL).await;
         }
         if still_runs(engine) {
-            signal(Signal::KILL);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while still_runs(engine) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(IDLE_POLL).await;
-            }
+            signal_orphan(engine, pid, Signal::KILL)?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while orphan_active(engine)? && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(IDLE_POLL).await;
         }
     }
+    if orphan_active(engine)? {
+        return Err(std::io::Error::other(
+            "Quip could not confirm that the interrupted probe stopped. Check the GPU driver and retry starting the daemon.",
+        ));
+    }
     remove_generation(&engine.generation);
+    Ok(())
 }
 
 /// Remove a probe engine's directory, which lies under an engine lease

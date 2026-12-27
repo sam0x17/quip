@@ -350,8 +350,9 @@ pub(super) struct SplitLoad {
 /// one staged model section. The ordinary single-slot path has no pool.
 #[derive(Clone, Debug)]
 pub(super) struct PoolBudget {
-    pub slots: u8,
-    pub shared_pool: Option<u32>,
+    /// Exact worker and total allocation used to derive these limits.
+    pub worker: crate::capacity::plan::LinuxLayout,
+    pub physical_tokens: u64,
     /// Extra host memory for a multi-slot load, including graph inputs.
     pub host_bytes: u64,
     pub context_bytes: Vec<u64>,
@@ -716,16 +717,11 @@ impl Loader {
     /// Capacity of one chat when all other slots are free. Keep the same
     /// metadata and alignment allowance as the reservation ledger.
     pub(super) fn shared_window(&self) -> Option<u64> {
-        let pool = self.pool.as_ref()?;
-        let total = pool.shared_pool?;
-        let layout =
-            crate::capacity::plan::LinuxLayout::shared(pool.slots, Default::default(), total)
-                .ok()?;
-        layout.usable_pool()
+        self.pool.as_ref()?.worker.usable_pool()
     }
 
     pub(super) fn shared_pool(&self) -> Option<u64> {
-        self.pool.as_ref()?.shared_pool.map(u64::from)
+        self.pool.as_ref()?.worker.shared_pool().map(u64::from)
     }
 
     pub(super) fn fixed_count(&self) -> Option<u8> {
@@ -736,7 +732,7 @@ impl Loader {
                 .pool
                 .as_ref()
                 .filter(|pool| pool.context_bytes.len() == 1 && pool.free_mib.len() == 1)
-                .map(|pool| pool.slots),
+                .map(|pool| pool.worker.sequences()),
         }
     }
 
@@ -1198,7 +1194,7 @@ impl Loader {
         let Some((pool, need)) = self.pool.as_ref().zip(need) else {
             return false;
         };
-        if pool.slots < 2
+        if pool.worker.sequences() < 2
             || need.mib.len() != gpu.devices.len()
             || gpu.busy()
             || gpu.devices.iter().any(|card| card.unlisted)

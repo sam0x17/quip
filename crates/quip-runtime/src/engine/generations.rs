@@ -203,7 +203,10 @@ impl ProbeGenerations {
 
 impl Drop for ProbeGenerations {
     fn drop(&mut self) {
+        // An interrupted stop can drop this owner before its engine.
+        // Recovery, under the next lease, must clean up in that case.
         if self.lease.is_some()
+            && !self.engine.load(Ordering::Acquire)
             && let Err(error) = self.remove()
         {
             eprintln!(
@@ -626,6 +629,22 @@ mod tests {
         drop(probe);
         assert!(!directory.exists());
         drop(retake_lease(&parent));
+    }
+
+    #[test]
+    fn an_interrupted_probe_keeps_its_directory_until_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = private(&root.path().join("managed-llama"));
+        let probe =
+            ProbeGenerations::create(&parent, take_lease(&parent).unwrap(), "first").unwrap();
+        let claim = probe.claim_engine().unwrap();
+        let directory = probe.directory().to_owned();
+        drop(probe);
+        assert!(directory.is_dir());
+        drop(claim);
+        let next = ProbeGenerations::create(&parent, retake_lease(&parent), "second").unwrap();
+        assert!(!directory.exists());
+        next.finish().unwrap();
     }
 
     /// A probe runs one engine at a time: a second claim is refused until the

@@ -261,6 +261,14 @@ fn the_probe_router_s_process_group_runs_at_nice_19() {
     router.wait().unwrap();
 }
 
+async fn wait_for_exit(pid: Pid) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !exited(pid).unwrap() {
+        assert!(Instant::now() < deadline, "the child did not exit");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A child that has exited stays unreaped while the stop checks it, so its
 /// process ID, and its group's, stay reserved.
 #[tokio::test]
@@ -272,11 +280,7 @@ async fn an_exited_router_stays_unreaped_until_the_stop_reaps_it() {
         .spawn()
         .unwrap();
     let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !exited(pid).unwrap() {
-        assert!(Instant::now() < deadline, "the child did not exit");
-        sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_exit(pid).await;
     assert!(exited(pid).unwrap(), "checking does not reap");
     assert!(child.id().is_some());
     assert_eq!(child.wait().await.unwrap().code(), Some(3));
@@ -287,14 +291,84 @@ async fn an_exited_router_stays_unreaped_until_the_stop_reaps_it() {
 fn process_state_reads_the_state_and_group_after_the_command_name() {
     assert_eq!(
         process_state("4242 (llama (server) x) S 1 4200 4200 0 -1 4194560 0 0"),
-        Some(('S', 4200))
+        Some((true, 4200))
     );
     assert_eq!(
-        process_state("17 (sleep) Z 4242 4200 4200 0"),
-        Some(('Z', 4200))
+        process_state("17 (sleep) Z 4242 4200 4200 0 -1 0 0 0 0 0 0 0 0 0 20 0 1"),
+        Some((false, 4200))
     );
     assert_eq!(process_state("17 (sleep"), None);
     assert_eq!(process_state("17 (sleep) R 1 x"), None);
+}
+
+#[test]
+fn a_reaped_group_member_is_confirmed_after_a_failed_status_read() {
+    use rustix::io::Errno;
+    let group = Pid::from_raw(4200).unwrap();
+    assert_eq!(observed_group(Ok(0)).unwrap(), None);
+    assert!(observed_group(Ok(-1)).is_err());
+    assert_eq!(observed_group(Ok(4200)).unwrap(), Some(group));
+    let present = || observed_group(Ok(4200));
+    let gone = || observed_group(Err(Errno::SRCH.into()));
+    let denied = || observed_group(Err(Errno::PERM.into()));
+    for line in ["17 (worker) X 1 -1", "17 (worker) Z 1 -1", ""] {
+        let stat = || Ok(line.as_bytes().to_vec());
+        assert!(!member_running(group, stat(), gone).unwrap());
+        assert!(!member_running(group, stat(), || observed_group(Ok(4201))).unwrap());
+        assert!(member_running(group, stat(), present).is_err());
+        assert!(member_running(group, stat(), denied).is_err());
+    }
+    let missing = || Err(io::Error::from(Errno::SRCH));
+    assert!(!member_running(group, missing(), gone).unwrap());
+    assert!(member_running(group, missing(), present).is_err());
+    // Field 20 includes the leader. Its zombie state alone says
+    // nothing about other threads still holding resources.
+    let stat = |state, threads| {
+        Ok(
+            format!("17 (worker) {state} 1 4200 4200 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads}")
+                .into_bytes(),
+        )
+    };
+    assert!(member_running(group, stat('S', "1"), || unreachable!()).unwrap());
+    for state in ['Z', 'X'] {
+        assert!(member_running(group, stat(state, "2"), || unreachable!()).unwrap());
+        assert!(!member_running(group, stat(state, "1"), || unreachable!()).unwrap());
+        for invalid in ["", "0", "?"] {
+            assert!(member_running(group, stat(state, invalid), present).is_err());
+            assert!(!member_running(group, stat(state, invalid), gone).unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_probe_readiness_keeps_the_engine_claim_until_checked_stop() {
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    crate::test_support::write_executable(&config.executable, "#!/bin/sh\nexit 3\n");
+    let probe = probe_generations(config.working_directory.parent().unwrap(), "startup");
+    config.working_directory = generation(&probe);
+    let mut router = ProbeRouter::spawn_on(config, ProbePreset::new(&probe).unwrap(), None)
+        .await
+        .unwrap();
+    // Wait without reaping so the exit cannot race listener inspection.
+    wait_for_exit(router.process_id().unwrap()).await;
+    assert!(matches!(
+        router.wait_ready().await,
+        Err(LlamaError::StartupExit)
+    ));
+    assert!(router.child.id().is_some());
+    let identity = router.recovery_identity(probe.directory());
+    assert_eq!(identity.is_some(), cfg!(target_os = "linux"));
+    if let Some(identity) = identity {
+        assert_eq!(identity.pid, router.pid());
+        assert_eq!(identity.generation, probe.directory());
+        assert!(identity.executable.is_absolute());
+    }
+    assert!(ProbePreset::new(&probe).is_err());
+    router.stop().await.unwrap();
+    assert!(router.child.id().is_none());
+    drop(ProbePreset::new(&probe).unwrap());
+    probe.finish().unwrap();
 }
 
 /// A probe router that crashed leaves its worker running in its process
@@ -305,12 +379,12 @@ fn process_state_reads_the_state_and_group_after_the_command_name() {
 async fn stopping_or_dropping_a_crashed_probe_router_kills_the_worker_it_left() {
     use crate::engine::llama::tests::{directory, linux::launch_fixture_probe_router};
 
-    /// Whether `pid` runs: it has a `/proc` entry and is not a zombie.
+    /// Whether the worker still has any live threads.
     fn running(pid: u32) -> bool {
         fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| process_state(&stat))
-            .is_some_and(|(state, _)| !matches!(state, 'Z' | 'X'))
+            .is_some_and(|(running, _)| running)
     }
 
     for (case, stop) in [("stopped", true), ("dropped", false)] {
@@ -611,13 +685,10 @@ async fn a_split_probe_router_checks_every_gpu_and_names_the_one_at_fault() {
     // The first GPU holds the projector, the second the output layer; the
     // two shares are the one-GPU need of 18,757 MiB with a second overhead
     // and reserve. The host floor is the production split load's.
-    assert_eq!(
-        need,
-        ProbeNeed {
-            gpu_mib: vec![10_516, 9_777],
-            ram_kib: 17_044_980,
-        }
-    );
+    assert!(need.pool.is_none());
+    assert_eq!(need.gpu_mib, [10_516, 9_777]);
+    assert_eq!(need.ram_kib, 17_044_980);
+    assert_eq!(need.reserve_mib(), 1_024);
     assert_eq!(10_516 + 9_777, 17_221 + 2 * (512 + 1_024));
     let cases: Vec<(GpuState, GpuRefusal, &str)> = vec![
         (
@@ -1713,6 +1784,28 @@ fn router_memory_reads_only_the_named_model_s_figures() {
         17_157_376_512 + 4_784_750_592 + 2
     );
     assert_eq!(figures.effective, None);
+    use serde_json::json;
+    let sample = measured(2, 3, 4);
+    let memory = json!({"effective": sample});
+    let model = json!({"id":"local-qwen4","memory":memory});
+    for malformed in [
+        json!({"data":[model,{"id":"local-qwen4"}]}),
+        json!([[model]]),
+        json!({"data":[["local-qwen4", memory]]}),
+        json!({"data":[{"id":"local-qwen4","memory":[null, null, sample]}]}),
+        json!({"effective":[184_320, sample["devices"]]}),
+        json!({"effective":{"n_ctx":184_320,"devices":[["device","CUDA0",1,2,3]]}}),
+    ] {
+        let bytes = if malformed.get("effective").is_some() {
+            models(malformed)
+        } else {
+            malformed.to_string()
+        };
+        assert_eq!(
+            router_memory(bytes.as_bytes(), "local-qwen4"),
+            RouterMemory::default()
+        );
+    }
     // A router without the margin flag reports no figures.
     assert_eq!(
         router_memory(

@@ -1450,6 +1450,25 @@ impl ManagedLlamaPlan {
         kv_cache: KvCache,
         gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<ProbeRouter, ProbeStartError> {
+        let mut router = self
+            .spawn_probe(probe, context_tokens, partial_offload, kv_cache, gpus)
+            .await?;
+        if let Err(error) = router.wait_ready().await {
+            router.stop().await.map_err(super::state_error)?;
+            return Err(super::state_error(error).into());
+        }
+        Ok(router)
+    }
+
+    /// The controller journals the process before waiting for readiness.
+    pub(super) async fn spawn_probe(
+        &self,
+        probe: &ProbeGenerations,
+        context_tokens: u32,
+        partial_offload: bool,
+        kv_cache: KvCache,
+        gpus: Option<Arc<DetectedGpus>>,
+    ) -> Result<ProbeRouter, ProbeStartError> {
         let current = self.probe_choice_check(gpus.as_deref());
         self.start_probe_with(
             probe,
@@ -1459,7 +1478,7 @@ impl ManagedLlamaPlan {
             |mut config, mut preset| {
                 preset.gpu_choice = Some(current);
                 config.kv_cache = kv_cache;
-                ProbeRouter::start(config, preset)
+                ProbeRouter::spawn(config, preset)
             },
         )
         .await
@@ -1477,7 +1496,7 @@ impl ManagedLlamaPlan {
     }
 
     /// [`Self::start_probe`], with `launch` starting the router.
-    async fn start_probe_with<Started>(
+    pub(super) async fn start_probe_with<Started>(
         &self,
         probe: &ProbeGenerations,
         context_tokens: u32,

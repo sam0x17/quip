@@ -335,6 +335,8 @@ pub struct LinuxMeasurement<E: ProbeEngines, S> {
     limits_mib: Vec<Option<u64>>,
     pub(super) linux: LinuxRoot,
     state: LinuxState<E::Session>,
+    // Outlives the run. The controller owns recovery once a stop fails.
+    shutdown_pending: bool,
 }
 
 /// What one run has measured so far. Every run starts from a new one, so a
@@ -391,6 +393,7 @@ where
             inputs,
             linux: LinuxRoot::system(),
             state: LinuxState::new(),
+            shutdown_pending: false,
         }
     }
 
@@ -401,6 +404,10 @@ where
 
     pub fn engines(&self) -> &E {
         &self.engines
+    }
+
+    pub(crate) fn engines_mut(&mut self) -> &mut E {
+        &mut self.engines
     }
 
     /// The GPUs the probe measures on.
@@ -519,17 +526,39 @@ where
         });
     }
 
-    async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
+    async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) -> Result<(), End> {
+        let unconfirmed = || End::Failed("Quip could not confirm that the probe stopped.".into());
+        if self.shutdown_pending {
+            return Err(unconfirmed());
+        }
         self.state.loaded_at = None;
         self.state.shallow = None;
         self.state.decode = decode::Rule::Ratio;
-        if self.state.session.take().is_some() {
+        let had_session = self.state.session.take().is_some();
+        if had_session || self.engines.has_pending_engine() {
+            // Startup can fail before handing back a session. Remember
+            // any recording error, but always try to stop the router.
+            let recorded = if !had_session && let Some(identity) = self.engines.pending_identity() {
+                cx.recorder.engine(Some(identity))
+            } else {
+                Ok(())
+            };
             let notice = self.state.notice.take();
             self.update_progress(cx, "Stopping the probe engine".into(), None, None);
             self.state.notice = notice;
-            self.engines.stop().await;
-            let _ = cx.recorder.engine(None);
+            // A cancellation during stop also needs explicit recovery. Never
+            // retry implicitly or discard the last known process identity.
+            self.shutdown_pending = true;
+            if !self.engines.checked_stop().await {
+                return Err(unconfirmed());
+            }
+            self.shutdown_pending = false;
+            // A later launch must never inherit this router's identity
+            // on disk, even if the next measurement is optional.
+            let cleared = cx.recorder.engine(None);
+            recorded.and(cleared).map_err(End::record)?;
         }
+        Ok(())
     }
 
     /// What the load at `context` costs: the first as `fincore` predicts,
@@ -557,7 +586,7 @@ where
         step.outcome = abort.outcome();
         step.detail = Some(abort.to_string());
         self.state.steps.push(step);
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
         match abort {
             Abort::GpuReserve { .. } | Abort::GpuLimit { .. } => Ok(LinuxLoad::Failed),
             abort => Err(deferral(&abort, self.gpus())),
@@ -579,7 +608,10 @@ where
         expected_vram: u64,
         trial: Trial,
     ) -> Result<LinuxLoad, End> {
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
+        if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
+            return Err(End::interrupted(&cx.cancel));
+        }
         let prediction = self.prediction();
         let eta = self.state.costs.estimate(prediction.kind());
         // A refit point doesn't predict the next ceiling. A fitted
@@ -607,23 +639,36 @@ where
             estimate,
         );
         let partial = purpose == LoadPurpose::PartialOffload;
-        let started = self
-            .engines
-            .start(EngineSpec {
-                mac_rows: None,
-                context_tokens: context,
-                instances: 1,
-                ple_ssd_offload: false,
-                partial_offload: partial,
-                kv_cache: cx.kv_cache,
-            })
-            .await
-            .map_err(|error| refused_start(error, self.gpus()))?;
+        let spec = EngineSpec {
+            mac_rows: None,
+            context_tokens: context,
+            instances: 1,
+            ple_ssd_offload: false,
+            partial_offload: partial,
+            kv_cache: cx.kv_cache,
+        };
+        // The Linux launcher can wait for leases and GPU admission. After
+        // spawning it hands ownership back without another suspension.
+        let started = tokio::select! {
+            biased;
+            _ = cx.cancel.cancelled() => return Err(End::Cancelled),
+            result = self.engines.start(spec) => result,
+        };
+        let started = started.map_err(|error| refused_start(error, self.gpus()))?;
         let recorded = cx.recorder.engine(started.identity.clone());
         stepper.watch(started.processes);
         self.state.processes = started.processes;
         self.state.session = Some(started.session);
         recorded.map_err(End::record)?;
+        let ready = tokio::select! {
+            biased;
+            _ = cx.cancel.cancelled() => return Err(End::Cancelled),
+            result = self.engines.wait_ready() => result,
+        };
+        ready.map_err(|error| refused_start(error, self.gpus()))?;
+        if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
+            return Err(End::interrupted(&cx.cancel));
+        }
 
         let baseline = stepper.sample().await;
         let meter = LoadMeter::start(prediction, baseline.clone());
@@ -725,7 +770,7 @@ where
                     step.detail =
                         Some("The 1M trial could not confirm 1,024 MiB of free GPU memory.".into());
                     self.state.steps.push(step);
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                     return Ok(LinuxLoad::Failed);
                 }
                 if partial {
@@ -759,7 +804,7 @@ where
                         )
                     });
                     self.state.steps.push(step);
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                     return Ok(LinuxLoad::Failed);
                 }
                 let measured: Option<Vec<DeviceReading>> = readings
@@ -863,7 +908,7 @@ where
                     step.outcome = ProbeStepOutcome::Error;
                 }
                 self.state.steps.push(step);
-                self.stop_engine(cx).await;
+                self.stop_engine(cx).await?;
                 end.map_or(Ok(LinuxLoad::Failed), Err)
             }
             Stepped::Aborted { abort, .. } => self.abort_load(cx, step, watch, abort).await,
@@ -1039,7 +1084,7 @@ where
                     | OracleError::WorkerExited { .. }
                     | OracleError::Evicted
                     | OracleError::Disconnected => {
-                        self.stop_engine(cx).await;
+                        self.stop_engine(cx).await?;
                         Ok(None)
                     }
                     error => Err(End::Failed(format!(
@@ -1053,7 +1098,7 @@ where
                 step.detail = Some(abort.to_string());
                 self.state.steps.push(step);
                 if stop_engine {
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                 }
                 match abort {
                     Abort::GpuReserve { .. } | Abort::GpuLimit { .. } => Ok(None),
@@ -1141,10 +1186,10 @@ where
             Ok(text)
         }
         .await;
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
         let text = match measured {
             Ok(text) => text,
-            Err(End::Cancelled) => return Err(End::Cancelled),
+            Err(end @ (End::Cancelled | End::Record(_))) => return Err(end),
             Err(End::OutOfTime) => "not measured: the probe's time budget ran out".into(),
             Err(End::Deferred(_, detail) | End::Failed(detail)) => {
                 format!("not measured: {detail}")
@@ -1343,7 +1388,7 @@ where
                     && search.validation() == Some(context)
                     && self.state.loaded_at == Some(context);
                 if !keep {
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                 }
             }
             let ceiling = search.validation();
@@ -1366,14 +1411,14 @@ where
                         )
                         .await?;
                     if !search.record_validation_load(context, load) {
-                        self.stop_engine(cx).await;
+                        self.stop_engine(cx).await?;
                         continue;
                     }
                 }
                 let passed = self.validate(stepper, cx, context, trial).await?;
                 search.record_validation(context, passed);
                 if !passed {
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                 }
             }
             Ok(())
@@ -1607,9 +1652,15 @@ where
     E: ProbeEngines,
     S: ProbeSampler<Sample = LinuxSample> + 'static,
 {
+    fn shutdown_pending(&self) -> bool {
+        self.shutdown_pending
+    }
+
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
         // An engine left by a run that was dropped mid-way stops first.
-        self.stop_engine(cx).await;
+        if let Err(end) = self.stop_engine(cx).await {
+            return end.measured();
+        }
         self.state = LinuxState::new();
         let clock = Arc::clone(&self.clock);
         let budget = if cx.full_context {
@@ -1619,7 +1670,9 @@ where
         };
         let stepper = Stepper::new(Arc::clone(&self.sampler), cx.cancel.clone(), budget);
         let result = self.run(&stepper, cx).await;
-        self.stop_engine(cx).await;
+        if let Err(end) = self.stop_engine(cx).await {
+            return end.measured();
+        }
         stepper.watch(Watched::default());
         match result {
             Ok(_) if !self.engines.gpu_choice_current() => {

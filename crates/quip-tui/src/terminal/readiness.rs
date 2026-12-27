@@ -20,6 +20,29 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+// Verify again after a signal. Bound retries so a signal storm cannot
+// trap the owner inside a synchronous read loop.
+pub(super) fn retry_interrupted<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..8 {
+        match attempt() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::Interrupted.into())
+}
+
+pub(super) fn connected(input: BorrowedFd<'_>) -> io::Result<()> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut fds = [PollFd::new(input, PollFlags::POLLIN)];
+    poll(&mut fds, PollTimeout::ZERO)?;
+    let lost = PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
+    if fds[0].revents().is_none_or(|flags| flags.intersects(lost)) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
 pub(super) struct Readiness {
     receiver: mpsc::Receiver<io::Result<()>>,
     control: Option<UnixStream>,

@@ -72,7 +72,7 @@ async fn an_orphan_probe_engine_and_its_group_are_stopped_by_identity() {
     let engine = recorded(leader, generation(root.path(), "probe-run 1"));
     assert!(process_identity(child).is_some());
 
-    stop_orphan(&engine).await;
+    stop_orphan(&engine).await.unwrap();
     assert!(gone(leader).await, "the recorded engine still runs");
     assert!(gone(child).await, "a process of its group still runs");
     assert!(!engine.generation.exists());
@@ -84,10 +84,10 @@ async fn a_process_that_only_shares_the_pid_is_left_alone() {
     let (leader, child) = group();
     let mut engine = recorded(leader, generation(root.path(), "probe-run 2"));
     engine.start_time += 1;
-    stop_orphan(&engine).await;
+    stop_orphan(&engine).await.unwrap();
     let mut other = recorded(child, generation(root.path(), "probe-run 3"));
     other.executable = PathBuf::from("/not/the/recorded/engine");
-    stop_orphan(&other).await;
+    stop_orphan(&other).await.unwrap();
 
     assert!(process_identity(leader).is_some());
     assert!(process_identity(child).is_some());
@@ -108,6 +108,75 @@ async fn only_a_directory_inside_a_probe_directory_is_removed() {
         executable: PathBuf::from("/bin/sh"),
         generation: production.clone(),
     };
-    stop_orphan(&engine).await;
+    stop_orphan(&engine).await.unwrap();
     assert!(production.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_worker_that_outlives_its_leader_keeps_the_recovery_record_and_directory() {
+    use crate::{
+        RuntimePaths,
+        capacity::{
+            CAPACITY_RECORD_SCHEMA_VERSION, ProbePhase, ProbeRun, read_probe_run, write_probe_run,
+        },
+    };
+
+    // Both processes are our children. Each blocks on its own input pipe
+    // until we close it, including if the test unwinds before recovery.
+    struct Reader(std::process::Child);
+    impl Reader {
+        fn start(group: i32) -> Self {
+            Self(quip_types::spawning::exclusive(|| {
+                Command::new("/bin/cat")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .process_group(group)
+                    .spawn()
+                    .unwrap()
+            }))
+        }
+    }
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            // Child::wait closes stdin first.
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
+    let leader = Reader::start(0);
+    let directory = paths.state.join("managed-llama/probe-orphan");
+    std::fs::create_dir_all(&directory).unwrap();
+    let engine = recorded(leader.0.id(), directory.clone());
+    let mut worker = Reader::start(i32::try_from(engine.pid).unwrap());
+    let run = ProbeRun {
+        schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+        run_id: "orphan".into(),
+        phase: ProbePhase::Measuring,
+        backend: "llama".into(),
+        model: "fixture".into(),
+        started_at_ms: 1,
+        updated_at_ms: 2,
+        engine: Some(engine),
+        previous_receipt: None,
+        candidate: None,
+        measurements: None,
+        detail: None,
+    };
+    write_probe_run(&paths.state, &run).unwrap();
+    drop(leader);
+
+    assert!(super::recover(&paths).await.is_err());
+    assert!(worker.0.try_wait().unwrap().is_none());
+    assert!(directory.is_dir());
+    assert_eq!(read_probe_run(&paths.state).unwrap(), Some(run));
+
+    drop(worker);
+    super::recover(&paths).await.unwrap();
+    let recovered = read_probe_run(&paths.state).unwrap().unwrap();
+    assert_eq!(recovered.phase, ProbePhase::Interrupted);
+    assert!(recovered.engine.is_none());
+    assert!(!directory.exists());
 }

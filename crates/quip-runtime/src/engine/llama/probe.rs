@@ -24,7 +24,7 @@ use super::{
     Control, GpuRead, GpuSet, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
     Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
     gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
-    load::{SplitLoad, lower_bound_mib},
+    load::{PoolBudget, SplitLoad, lower_bound_mib},
     placement::{
         self, Evidence, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict,
     },
@@ -133,6 +133,8 @@ pub struct ProbeRouter {
     pub(crate) store_lease: Option<crate::engine::weight_removal::Serving>,
     child: Child,
     pid: u32,
+    #[cfg(target_os = "linux")]
+    executable: PathBuf,
     control: Arc<Control>,
     owned: ListenerCheck,
     endpoint: EndpointConfig,
@@ -180,6 +182,29 @@ impl ProbeRouter {
         preset: ProbePreset,
         device: Option<GpuSet>,
     ) -> Result<Self, LlamaError> {
+        let mut router = Self::spawn_on(config, preset, device).await?;
+        if let Err(error) = router.wait_ready().await {
+            router.stop().await?;
+            return Err(error);
+        }
+        Ok(router)
+    }
+
+    /// The daemon must record the process and own its leases before
+    /// awaiting the listener. There is no suspension after spawning.
+    pub(in crate::engine) async fn spawn(
+        config: LlamaConfig,
+        preset: ProbePreset,
+    ) -> Result<Self, LlamaError> {
+        let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
+        Self::spawn_on(config, preset, Some(device)).await
+    }
+
+    async fn spawn_on(
+        config: LlamaConfig,
+        preset: ProbePreset,
+        device: Option<GpuSet>,
+    ) -> Result<Self, LlamaError> {
         if let Some(device) = &device {
             check_listed(device).await?;
         }
@@ -197,14 +222,7 @@ impl ProbeRouter {
         };
         let mut gpu = gpu;
         if let Some((read, need)) = &mut gpu {
-            // No process of this router exists yet, so whatever computes on
-            // the GPUs is another's.
-            let mut state = read_gpu(read, std::process::id())
-                .await
-                .map_err(LlamaError::GpuRefused)?;
-            for gpu in &mut state.devices {
-                gpu.foreign.append(&mut gpu.owned);
-            }
+            let state = cold_state(read).await?;
             if state.limited() {
                 let overhead = config.overhead.ok_or_else(|| {
                     LlamaError::Admission(
@@ -235,8 +253,20 @@ impl ProbeRouter {
             preset_digest,
             probe_claim,
             expected,
+            pool,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
+        // Ordinary probes have no pool. A staged pool must clear its
+        // own per-card and host limits before startup and again at load.
+        if let Some(pool) = pool {
+            let (read, need) = gpu
+                .as_mut()
+                .ok_or(LlamaError::Invalid("a probe slot pool needs a GPU"))?;
+            *need = ProbeNeed::staged(pool);
+            let state = cold_state(read).await?;
+            need.check_limits(&state).map_err(LlamaError::Admission)?;
+            admit(&state, need).map_err(LlamaError::GpuRefused)?;
+        }
         if gpu_choice.as_ref().is_some_and(|current| !current()) {
             return Err(LlamaError::Admission(GPU_CHOICE_CHANGED.into()));
         }
@@ -247,9 +277,11 @@ impl ProbeRouter {
             endpoint,
             owned,
         } = Spawned::start(command, api_key, &config.weights)?;
-        let mut router = Self {
+        Ok(Self {
             child,
             pid,
+            #[cfg(target_os = "linux")]
+            executable: config.executable,
             control,
             owned,
             endpoint,
@@ -262,27 +294,53 @@ impl ProbeRouter {
             store_lease: None,
             claim: probe_claim,
             gpu_choice,
-        };
-        // The router leads its own process group, which its measure child
-        // and worker join. Lowering the group now reaches a child the router
-        // has already started, and every later one inherits the priority.
-        // A router that exits while starting stays unreaped, so the stop
-        // below still reaches the children it started.
-        let started = match (router.process_id(), lower_priority(pid)) {
-            (Ok(leader), Ok(())) => timeout(
-                STARTUP_TIMEOUT,
-                wait_for_router(|| exited(leader), &router.control, pid, &router.model_id),
-            )
-            .await
-            .unwrap_or(Err(LlamaError::StartupTimeout)),
-            (Err(error), _) => Err(error),
-            (_, Err(error)) => Err(error.into()),
-        };
-        if let Err(error) = started {
-            router.stop().await?;
-            return Err(error);
+        })
+    }
+
+    pub(in crate::engine) async fn wait_ready(&mut self) -> Result<(), LlamaError> {
+        // The router leads its own process group. Its early children
+        // receive the same priority and later children inherit it.
+        let leader = self.process_id()?;
+        // An exited group may no longer accept priority changes.
+        if exited(leader)? {
+            return Err(LlamaError::StartupExit);
         }
-        Ok(router)
+        lower_priority(self.pid)?;
+        timeout(
+            STARTUP_TIMEOUT,
+            wait_for_router(|| exited(leader), &self.control, self.pid, &self.model_id),
+        )
+        .await
+        .unwrap_or(Err(LlamaError::StartupTimeout))
+    }
+
+    /// A router can exit immediately after spawn and leave a worker.
+    /// Its unreaped leader still has a start time and a reserved group
+    /// even though its executable link disappeared.
+    pub(in crate::engine) fn recovery_identity(
+        &self,
+        directory: &std::path::Path,
+    ) -> Option<crate::capacity::ProbeEngine> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self.child.id()?;
+            let stat = crate::capacity::host::linux::LinuxRoot::system()
+                .process_stat(pid)
+                .ok()?;
+            let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .unwrap_or_else(|_| self.executable.clone());
+            Some(crate::capacity::ProbeEngine {
+                pid,
+                start_time: stat.start_time,
+                executable,
+                generation: directory.to_owned(),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = directory;
+            None
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -352,6 +410,8 @@ impl ProbeRouter {
         }
         match kill_process_group(pid, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            #[cfg(target_os = "macos")]
+            Err(rustix::io::Errno::PERM) if exited_alone(pid)? => {}
             Err(error) => return Err(io::Error::from(error).into()),
         }
         // The group's ID stays pinned until the router is reaped below.
@@ -403,28 +463,67 @@ fn exited(pid: Pid) -> io::Result<bool> {
     Ok(waitid(WaitId::Pid(pid), options)?.is_some())
 }
 
-/// Whether a process of group `group` is still running. A zombie has
-/// released its memory and counts as exited. Only Linux is checked: it is
-/// the one platform a probe router runs on.
+/// Darwin rejects even signal zero with EPERM when only the unreaped
+/// leader remains. Never dismiss a denial for a live or unverified group.
+#[cfg(target_os = "macos")]
+fn exited_alone(pid: Pid) -> io::Result<bool> {
+    use libproc::processes::{ProcFilter, pids_by_type};
+    if !exited(pid)? {
+        return Ok(false);
+    }
+    let pgrpid = pid.as_raw_nonzero().get() as u32;
+    Ok(pids_by_type(ProcFilter::ByProgramGroup { pgrpid })? == [pgrpid])
+}
+
+/// Linux kernel threads can have group zero. Use a signed return type
+/// while scanning arbitrary processes, before constructing a nonzero ID.
 #[cfg(target_os = "linux")]
-pub(super) fn group_running(group: u32) -> io::Result<bool> {
+pub(in crate::engine) fn process_group(pid: Pid) -> io::Result<Option<Pid>> {
+    use nix::unistd::{Pid as RawPid, getpgid};
+    let result = getpgid(Some(RawPid::from_raw(pid.as_raw_nonzero().get())));
+    observed_group(result.map(RawPid::as_raw).map_err(io::Error::from))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn process_group(pid: Pid) -> io::Result<Option<Pid>> {
+    Ok(Some(rustix::process::getpgid(Some(pid))?))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observed_group(result: io::Result<i32>) -> io::Result<Option<Pid>> {
+    match result {
+        Ok(group) if group < 0 => Err(io::Error::other("Invalid process group.")),
+        Ok(group) => Ok(Pid::from_raw(group)),
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a process of group `group` is still running. Linux lists only
+/// thread group leaders at the top of /proc. A zombie leader can still
+/// have live threads holding the worker's resources.
+#[cfg(target_os = "linux")]
+pub(in crate::engine) fn group_running(group: u32) -> io::Result<bool> {
+    let Some(group) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
+        return Ok(false);
+    };
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
-        if entry
+        let Some(pid) = entry
             .file_name()
             .to_str()
-            .is_none_or(|name| name.parse::<u32>().is_err())
-        {
-            continue;
-        }
-        // A process that exits during the scan takes its entry with it.
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            .and_then(|name| name.parse().ok())
+            .and_then(Pid::from_raw)
+        else {
             continue;
         };
-        if let Some((state, process_group)) = process_state(&stat)
-            && process_group == group
-            && !matches!(state, 'Z' | 'X')
-        {
+        if process_group(pid)? != Some(group) {
+            continue;
+        }
+        let stat = std::fs::read(entry.path().join("stat"));
+        if member_running(group, stat, || process_group(pid))? {
             return Ok(true);
         }
     }
@@ -436,24 +535,55 @@ pub(super) fn group_running(_group: u32) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The state and process group of a `/proc/<pid>/stat` line, whose command
-/// name may hold spaces and parentheses.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn process_state(stat: &str) -> Option<(char, u32)> {
+/// A member can be reaped after getpgid succeeds. A racing Linux stat
+/// read can fail with ESRCH or return a dying task with group -1. Only
+/// dismiss a failed read if the kernel confirms the member has left.
+#[cfg(any(target_os = "linux", test))]
+fn member_running(
+    group: Pid,
+    stat: io::Result<Vec<u8>>,
+    recheck: impl FnOnce() -> io::Result<Option<Pid>>,
+) -> io::Result<bool> {
+    let reading = stat.and_then(|bytes| {
+        // The command name need not be UTF-8.
+        process_state(&String::from_utf8_lossy(&bytes))
+            .ok_or_else(|| io::Error::other("Could not verify the probe process group."))
+    });
+    match reading {
+        Ok((running, id)) => Ok(id == group.as_raw_nonzero().get() as u32 && running),
+        Err(error) => match recheck() {
+            Ok(id) if id != Some(group) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Whether the process can still be running and its process group.
+/// The command in field 2 can contain spaces and parentheses.
+#[cfg(any(target_os = "linux", test))]
+fn process_state(stat: &str) -> Option<(bool, u32)> {
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-    let state = fields.next()?.chars().next()?;
+    let state = fields.next()?;
     let _parent = fields.next()?;
-    Some((state, fields.next()?.parse().ok()?))
+    let group = fields.next()?.parse().ok()?;
+    // Field 20 includes the leader until it is reaped. Only a lone
+    // zombie or dead leader proves there are no remaining threads.
+    let running = match state {
+        "Z" | "X" => fields.nth(14)?.parse::<std::num::NonZeroU32>().ok()?.get() > 1,
+        _ => true,
+    };
+    Some((running, group))
 }
 
 /// What a probe load needs before it starts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct ProbeNeed {
-    /// The free memory each GPU needs at least, in MiB and CUDA order: the
-    /// lower bound a production load without an estimate uses, which is
-    /// the weights, projector and output layer each GPU holds, a fixed
-    /// overhead and the reserve. The context is left out: its size is what
-    /// the probe measures, and a planning estimate never sets a limit.
+    /// The same model section supplies cold limits and the exact
+    /// per-device allocation to check before a simultaneous recall.
+    pool: Option<Arc<PoolBudget>>,
+    /// Free MiB in CUDA order. Ordinary uncapped searches start at the
+    /// weight and reserve floor. Dedicated pools include the full staged
+    /// allocation, since the exact target must fit on every card.
     pub gpu_mib: Vec<u64>,
     /// The available system memory it needs: 16 GiB, and for a split also
     /// its pinned graph inputs at the preset's context.
@@ -461,10 +591,33 @@ pub(super) struct ProbeNeed {
 }
 
 impl ProbeNeed {
+    fn reserve_mib(&self) -> u64 {
+        self.pool
+            .as_ref()
+            .map_or(super::load::RESERVE_MIB, |pool| pool.reserve_mib)
+    }
+
+    fn staged(pool: PoolBudget) -> Self {
+        Self {
+            gpu_mib: pool.free_mib.clone(),
+            ram_kib: MINIMUM_AVAILABLE_RAM_KIB + pool.host_bytes.div_ceil(1024),
+            pool: Some(Arc::new(pool)),
+        }
+    }
+
+    /// After load the graph and checkpoint buffers are already resident.
+    fn resident(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            gpu_mib: vec![self.reserve_mib(); self.gpu_mib.len()],
+            ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+        }
+    }
+
     /// A probe cannot start while a previous allocation still occupies
     /// the budget. Decline this attempt instead of delaying a measurement.
     fn check_limits(&self, state: &GpuState) -> Result<(), String> {
-        match state.load_limit_wait(&self.gpu_mib, super::load::RESERVE_MIB)? {
+        match state.load_limit_wait(&self.gpu_mib, self.reserve_mib())? {
             Some(wait) => Err(wait),
             None => Ok(()),
         }
@@ -474,6 +627,7 @@ impl ProbeNeed {
     /// `split`'s GPUs.
     pub(super) fn new(placement: WeightPlacement, split: Option<&SplitLoad>) -> Self {
         Self {
+            pool: None,
             gpu_mib: lower_bound_mib(placement, split),
             ram_kib: MINIMUM_AVAILABLE_RAM_KIB
                 + split.map_or(0, |split| split.host_bytes.div_ceil(1024)),
@@ -481,8 +635,17 @@ impl ProbeNeed {
     }
 }
 
-/// One reading of the host and GPU for router `router`, read off the async
-/// runtime because it runs `nvidia-smi`.
+/// No process of this router exists yet. Any compute is someone else's.
+async fn cold_state(read: &GpuRead) -> Result<GpuState, LlamaError> {
+    let mut state = read_gpu(read, std::process::id())
+        .await
+        .map_err(LlamaError::GpuRefused)?;
+    for gpu in &mut state.devices {
+        gpu.foreign.append(&mut gpu.owned);
+    }
+    Ok(state)
+}
+
 /// Whether the driver still lists every GPU of `device`: a listing that
 /// cannot be read refuses the start as an unreadable GPU does.
 async fn check_listed(device: &GpuSet) -> Result<(), LlamaError> {
@@ -621,8 +784,9 @@ pub struct LlamaOracle {
     /// Reads the GPU before each load, with what each load needs free;
     /// `None` without GPU offload.
     gpu: Option<(GpuRead, ProbeNeed)>,
-    /// Identity checked at the start of a load under a per-card limit.
-    capped_worker: Option<placement::Worker>,
+    /// Identity, cap state and resident floors checked before counting,
+    /// warmup and recall. Ordinary uncapped probes do not have this check.
+    checked_worker: Option<CheckedWorker>,
     /// The worker whose placement was checked before warmup.
     loaded_worker: Option<placement::Worker>,
     overlap_polls: devices::Polls,
@@ -634,6 +798,12 @@ pub struct LlamaOracle {
     /// The load [`Oracle::ready_to_count`] started, which the next
     /// [`Oracle::load`] continues instead of requesting another.
     started: Option<StartedLoad>,
+}
+
+struct CheckedWorker {
+    identity: placement::Worker,
+    limited: bool,
+    resident: Option<ProbeNeed>,
 }
 
 /// A load the router reported loaded, not yet checked or warmed up.
@@ -669,7 +839,7 @@ impl LlamaOracle {
             router_pid,
             placement,
             gpu: None,
-            capped_worker: None,
+            checked_worker: None,
             loaded_worker: None,
             overlap_polls: devices::Polls::default(),
             gpu_choice: None,
@@ -715,7 +885,7 @@ impl LlamaOracle {
     /// A load forecast cannot qualify a worker. Check the process and
     /// its actual footprint before token counting, warmup and each recall.
     async fn check_worker(&self) -> Result<Option<GpuState>, OracleError> {
-        let Some(worker) = self.capped_worker else {
+        let Some(checked) = &self.checked_worker else {
             return Ok(None);
         };
         let (read, need) = self
@@ -725,14 +895,22 @@ impl LlamaOracle {
         let state = read_gpu(read, self.router_pid)
             .await
             .map_err(OracleError::Gpu)?;
-        if !state.limited()
+        if state.limited() != checked.limited
             || state.devices.len() != need.gpu_mib.len()
-            || self.placement.worker(self.router_pid).await != Some(worker)
+            || self.placement.worker(self.router_pid).await != Some(checked.identity)
         {
             return Err(OracleError::Gpu(GpuRefusal::Unreadable));
         }
+        if let Some(budget) = &checked.resident {
+            admit(&state, budget).map_err(OracleError::Gpu)?;
+        }
+        // Uncapped measurements guard admission but cannot contribute to
+        // the comparison of busy peaks.
+        if !checked.limited {
+            return Ok(None);
+        }
         state
-            .check_resident_limits(worker.pid, super::load::RESERVE_MIB)
+            .check_resident_limits(checked.identity.pid, need.reserve_mib())
             .map_err(OracleError::Backend)?;
         Ok(Some(state))
     }
@@ -783,20 +961,12 @@ impl LlamaOracle {
     /// The caller retains the reservations until the streams drain.
     pub async fn poll_overlap<'a>(
         &self,
-        trial: Trial<'a>,
-    ) -> Result<(Trial<'a>, bool), OracleError> {
-        self.poll_with_budget(trial, None).await
-    }
-
-    async fn poll_with_budget<'a>(
-        &self,
         mut trial: Trial<'a>,
-        budget: Option<&ProbeNeed>,
     ) -> Result<(Trial<'a>, bool), OracleError> {
         let worker = self.loaded_worker.ok_or(OracleError::Evicted)?;
         let poll = self.overlap_polls.begin();
         timeout(super::CONTROL_TIMEOUT, async {
-            let before = self.check_overlap_worker(worker, budget).await?;
+            let before = self.check_overlap_worker(worker).await?;
             let path = format!("/slots?model={}&autoload=false", self.router.model_id);
             let slots = self.router.control.get(&path).await.map_err(|_| {
                 OracleError::Backend("Could not read the probe worker’s slots.".into())
@@ -804,7 +974,7 @@ impl LlamaOracle {
             // Timestamp the counters before the second resource check.
             // Only pass them on if the worker is still the same.
             let read_at = Instant::now();
-            let after = self.check_overlap_worker(worker, budget).await?;
+            let after = self.check_overlap_worker(worker).await?;
             let readings = self.overlap_readings(worker, before, after);
             let first = trial
                 .observe_local(
@@ -865,16 +1035,25 @@ impl LlamaOracle {
     /// Request a load and wait until the router reports the model loaded.
     async fn start_load(&mut self) -> Result<StartedLoad, OracleError> {
         self.loaded_worker = None;
-        self.capped_worker = None;
+        self.checked_worker = None;
         let (mark, started, limited) = self.request_load().await?;
         self.wait_loaded(started).await?;
         let load_time = started.elapsed();
-        if limited {
+        let resident = self
+            .gpu
+            .as_ref()
+            .filter(|(_, need)| need.pool.is_some())
+            .map(|(_, need)| need.resident());
+        if limited || resident.is_some() {
             let Some(worker) = self.placement.worker(self.router_pid).await else {
                 self.unload().await;
                 return Err(OracleError::Gpu(GpuRefusal::Unreadable));
             };
-            self.capped_worker = Some(worker);
+            self.checked_worker = Some(CheckedWorker {
+                identity: worker,
+                limited,
+                resident,
+            });
             self.admit_prompt().await?;
         }
         Ok(StartedLoad { mark, load_time })
@@ -1057,6 +1236,19 @@ impl Oracle for LlamaOracle {
         let verdict = self.placement.classify(report.as_ref(), rss_file, &[]);
         let facts = self.facts(&verdict, report.as_ref(), rss_file);
         let memory = self.memory().await;
+        if let Some((_, need)) = &self.gpu
+            && let Some(pool) = &need.pool
+            && (worker.is_none()
+                || memory.effective.map(|row| row.context_tokens) != Some(pool.physical_tokens)
+                || report
+                    .as_ref()
+                    .is_none_or(|row| !row.matches_pool(&pool.context_bytes)))
+        {
+            self.unload().await;
+            return Err(OracleError::Backend(
+                "The probe worker did not confirm its context size and cache on every GPU.".into(),
+            ));
+        }
         // A load that fit only without pipeline parallelism did not fit.
         if verdict == Verdict::FellBack {
             self.unload().await;
@@ -1126,15 +1318,21 @@ impl Oracle for LlamaOracle {
 
 /// The memory figures of `model_id` in a `GET /v1/models` response.
 fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
+    // Accept new fields, but require objects at every level. A value's
+    // position in an array cannot establish its meaning.
     #[derive(Deserialize)]
     struct Models {
         data: Vec<Model>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Model {
         id: String,
         #[serde(default)]
         memory: Option<Memory>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Memory {
@@ -1144,11 +1342,15 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
         min: Option<Measured>,
         #[serde(default)]
         effective: Option<Measured>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Measured {
         n_ctx: u64,
         devices: Vec<Device>,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Device {
@@ -1157,6 +1359,8 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
         model: u64,
         context: u64,
         compute: u64,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
     }
 
     let device_memory = |measured: Measured| {
@@ -1183,12 +1387,11 @@ fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
     let Ok(models) = serde_json::from_slice::<Models>(bytes) else {
         return RouterMemory::default();
     };
-    let Some(memory) = models
-        .data
-        .into_iter()
-        .find(|model| model.id == model_id)
-        .and_then(|model| model.memory)
-    else {
+    let mut matching = models.data.into_iter().filter(|model| model.id == model_id);
+    let Some(memory) = matching.next().and_then(|model| model.memory) else {
+        return RouterMemory::default();
+    };
+    if matching.next().is_some() {
         return RouterMemory::default();
     };
     RouterMemory {

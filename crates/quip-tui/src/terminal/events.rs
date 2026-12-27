@@ -1,6 +1,6 @@
 //! Only the foreground loop reads terminal events. A cancelled wait leaves
 //! no reader running when a helper or the external editor owns the tty.
-use super::readiness::Readiness;
+use super::readiness::{Readiness, connected, retry_interrupted};
 use crossterm::event::{self, Event};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{io, os::fd::AsFd, sync::Arc, time::Duration};
@@ -24,9 +24,12 @@ fn readiness() -> io::Result<Readiness> {
 pub(super) fn nonblocking<T>(read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let input = io::stdin();
     let saved = fcntl_getfl(&input)?;
-    // A hung-up terminal may keep reporting readable EOF. Never enter
-    // the decoder's partial-input loop after the tty has gone away.
-    rustix::termios::tcgetattr(&input)?;
+    // A hung-up terminal can remain readable and retain its old mode.
+    retry_interrupted(|| {
+        connected(input.as_fd())?;
+        rustix::termios::tcgetattr(&input)?;
+        Ok(())
+    })?;
     if saved.contains(OFlags::NONBLOCK) {
         return read();
     }
@@ -36,15 +39,30 @@ pub(super) fn nonblocking<T>(read: impl FnOnce() -> io::Result<T>) -> io::Result
     result
 }
 
+// Crossterm's poll backend bounds reads even when the terminal closes
+// inside the decoder. A zero timeout skips its buffered events entirely.
+// Keep this short. Readiness handles the actual wait for new input.
+pub(super) fn poll_input() -> io::Result<bool> {
+    const BUDGET: Duration = Duration::from_micros(100);
+    let start = std::time::Instant::now();
+    let ready = event::poll(BUDGET)?;
+    // If preempted before the decoder could check its own queue, there
+    // may be no more kernel input to wake us. Give it one more chance.
+    if !ready && start.elapsed() >= BUDGET * 2 {
+        return event::poll(BUDGET);
+    }
+    Ok(ready)
+}
+
 pub(crate) fn input_ready() -> io::Result<bool> {
-    nonblocking(|| event::poll(Duration::ZERO))
+    nonblocking(poll_input)
 }
 
 impl Events {
     pub(crate) fn new() -> io::Result<Self> {
         // Register the decoder's SIGWINCH pipe before the Tokio wake.
         // Otherwise a thread can wake, find the pipe empty and park until
-        // another key press. A zero-time poll keeps any queued keys intact.
+        // another key press. A bounded poll keeps any queued keys intact.
         input_ready()?;
         Ok(Self {
             ready: readiness().ok(),
@@ -62,8 +80,8 @@ impl Events {
                 Ok(false) => (),
             }
             let Some(ready) = &mut self.ready else {
-                // File descriptors above the platform select limit still
-                // use the same decoder and single owner.
+                // If the readiness helper cannot watch its extra descriptors,
+                // keep using the foreground decoder on its own.
                 tokio::time::sleep(Duration::from_millis(16)).await;
                 continue;
             };

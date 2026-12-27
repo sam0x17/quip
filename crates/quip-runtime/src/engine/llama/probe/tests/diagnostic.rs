@@ -39,12 +39,8 @@ fn rows(target: Target<'_>, task: u64, busy: u8, count: u64) -> Value {
 }
 
 async fn loaded(target: Target<'_>, capped: bool) -> Harness {
-    let mut harness = Harness::split_with(262_144, |gpus| {
-        if capped {
-            gpus[1].limit_mib = Some(WORKER_MIB + 16);
-        }
-    })
-    .await;
+    let limits = [None, capped.then_some(WORKER_MIB + 16)];
+    let mut harness = staged(target, limits, Some(expected_total(target))).await;
     harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
     harness.oracle.load(&warmup).await.unwrap();
@@ -54,15 +50,68 @@ async fn loaded(target: Target<'_>, capped: bool) -> Harness {
     harness
 }
 
+// Derive the simulated worker's numbers independently of the code that
+// checks them. Fixed slots split the allocation, shared slots see it all.
+fn expected_total(target: Target<'_>) -> u64 {
+    match target.shape.layout {
+        Layout::Fixed => target.backend_window * u64::from(target.shape.sequences()),
+        Layout::Shared => target.backend_window,
+    }
+}
+
+fn properties(target: Target<'_>) -> Value {
+    json!({
+        "model_alias": MODEL,
+        "total_slots": target.shape.sequences(),
+        "endpoint_slots": true,
+        "is_sleeping": false,
+        "default_generation_settings": {"n_ctx": target.backend_window},
+    })
+}
+
+async fn staged(target: Target<'_>, limits: [Option<u64>; 2], reported: Option<u64>) -> Harness {
+    let total = expected_total(target);
+    let window = match target.shape.layout {
+        Layout::Shared => target.backend_window / u64::from(target.shape.sequences()),
+        Layout::Fixed => target.backend_window,
+    };
+    let prepared = crate::engine::llama::staging::split_fixture(window as u32, target.shape);
+    let mut harness = Harness::split_with(total, |gpus| {
+        for (gpu, limit) in gpus.iter_mut().zip(limits) {
+            gpu.limit_mib = limit;
+        }
+    })
+    .await;
+    harness.oracle.gpu.as_mut().unwrap().1 = ProbeNeed::staged(prepared.pool.unwrap());
+    // Five attention blocks on each card. The two recurrent states have
+    // different sizes even though this split has equal attention counts.
+    harness.fake.with(|state| {
+        state.properties = properties(target);
+        state.margin.as_mut().unwrap().1["n_ctx"] = json!(reported);
+        let devices = &mut state.memory.as_mut().unwrap()["devices"];
+        for (gpu, bytes) in [33_226_752u64, 32_931_840].into_iter().enumerate() {
+            let recurrent = bytes * u64::from(target.shape.sequences());
+            devices[gpu]["context"] = json!(recurrent + total * 12_800);
+        }
+    });
+    harness
+}
+
 async fn stop(fake: &FakeRouter) {
     fake.control().unload(MODEL).await.unwrap();
     fake.wait_for("unloaded").await;
 }
 
+enum SecondBurst<'a> {
+    Run,
+    Cancel(&'a ProbeCancel),
+    ChangeAlias,
+}
+
 fn bursts<'a>(
     fake: &'a FakeRouter,
     target: Target<'a>,
-    interrupt: Option<&'a ProbeCancel>,
+    second: SecondBurst<'a>,
 ) -> impl Future<Output = ()> + 'a {
     let (hold, mut calls) = mpsc::unbounded_channel();
     let (observe, mut observations) = mpsc::unbounded_channel();
@@ -78,7 +127,7 @@ fn bursts<'a>(
             assert_eq!(first.request["max_tokens"], 768);
             assert!(calls.is_empty());
             if task == 20
-                && let Some(cancel) = interrupt
+                && let SecondBurst::Cancel(cancel) = second
             {
                 cancel.cancel();
                 return std::future::pending().await;
@@ -113,8 +162,21 @@ fn bursts<'a>(
                 state.gpu.worker_mib = Some(WORKER_MIB - 7);
                 state.more_gpus[0].worker_mib = Some(WORKER_MIB + 15);
             });
+            // Change only the advertised model after observing joint
+            // decoding. Finish the replies before checking the next burst.
+            let changed = task == 10 && matches!(second, SecondBurst::ChangeAlias);
+            if changed {
+                fake.with(|state| {
+                    state.properties["model_alias"] = json!("other");
+                    state.hold_chats = None;
+                    state.observed_slots = None;
+                });
+            }
             for done in responses.into_iter().rev() {
                 done.send(None).unwrap();
+            }
+            if changed {
+                return;
             }
         }
     }
@@ -142,10 +204,7 @@ impl LlamaOracle {
         limits: [Option<u64>; 2],
     ) -> (StartedEngine<RecallSession<Self>>, DiagnosticRouter) {
         // Each shared slot reports the whole physical pool.
-        let context = match target.shape.layout {
-            Layout::Fixed => target.backend_window * u64::from(target.shape.sequences()),
-            Layout::Shared => target.backend_window,
-        };
+        let context = expected_total(target);
         let reported = if wrong_pool {
             context * u64::from(target.shape.sequences())
         } else {
@@ -155,16 +214,8 @@ impl LlamaOracle {
             fake,
             _proc,
             oracle,
-        } = Harness::split_with(context, |gpus| {
-            for (gpu, limit) in gpus.iter_mut().zip(limits) {
-                gpu.limit_mib = limit;
-            }
-        })
-        .await;
-        fake.with(|state| {
-            state.slots = rows(target, 0, 0, 0);
-            state.margin.as_mut().unwrap().1["n_ctx"] = json!(reported);
-        });
+        } = staged(target, limits, Some(reported)).await;
+        fake.with(|state| state.slots = rows(target, 0, 0, 0));
         let started = StartedEngine {
             session: RecallSession::new(oracle, spec()),
             processes: Watched {
@@ -189,7 +240,8 @@ impl DiagnosticRouter {
         &'a self,
         interrupt: Option<&'a ProbeCancel>,
     ) -> impl Future<Output = ()> + 'a {
-        bursts(&self.fake, self.target, interrupt)
+        let second = interrupt.map_or(SecondBurst::Run, SecondBurst::Cancel);
+        bursts(&self.fake, self.target, second)
     }
 
     pub(crate) fn slots(&self) -> Vec<Option<u64>> {
@@ -222,7 +274,7 @@ async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
         let harness = loaded(target, capped).await;
         let fake = &harness.fake;
         let count = target.shape.sequences();
-        let script = bursts(fake, target, None);
+        let script = bursts(fake, target, SecondBurst::Run);
         let spec = spec();
         let cancel = ProbeCancel::new();
         let (result, ()) = timeout(Duration::from_secs(20), async {
@@ -273,6 +325,139 @@ async fn overlap_diagnostic_compares_consecutive_busy_peaks_in_launch_order() {
             assert_eq!(state.load_requests, 1);
         });
         stop(fake).await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_rechecks_the_worker_alias_before_the_second_burst() {
+    let harness = loaded(fixed(), true).await;
+    let script = bursts(&harness.fake, fixed(), SecondBurst::ChangeAlias);
+    let spec = spec();
+    let cancel = ProbeCancel::new();
+    let (result, ()) = timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            harness.oracle.measure_overlap(fixed(), &spec, &cancel),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(OracleError::Backend(_))));
+    assert_eq!(
+        harness.fake.with(|state| state.chat_slots.clone()),
+        [None, Some(0), Some(1)]
+    );
+    stop(&harness.fake).await;
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_checks_the_staged_cold_budget_before_requesting_a_load() {
+    let target = fixed();
+    for issue in 0..4 {
+        let mut harness = staged(target, [None; 2], Some(expected_total(target))).await;
+        let need = &harness.oracle.gpu.as_ref().unwrap().1;
+        let pool = need.pool.as_ref().unwrap();
+        assert_eq!(need.gpu_mib, pool.free_mib);
+        assert_eq!(need.reserve_mib(), 1_088);
+        assert_eq!(
+            need.ram_kib,
+            MINIMUM_AVAILABLE_RAM_KIB + pool.host_bytes.div_ceil(1024)
+        );
+        harness.fake.with(|state| match issue {
+            0 => state.gpu.available_ram_kib = need.ram_kib - 1,
+            1 => state.gpu.idle_free_mib = need.gpu_mib[0] - 1,
+            2 => state.more_gpus[0].idle_free_mib = need.gpu_mib[1] - 1,
+            _ => state.more_gpus[0].limit_mib = Some(need.gpu_mib[1] - 1_089),
+        });
+        assert!(harness.oracle.ready_to_count().await.is_err());
+        assert_eq!(harness.fake.load_requests(), 0);
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_preserves_each_cards_reserve_before_counting() {
+    let target = fixed();
+    for capped in [false, true] {
+        let limits = [None, capped.then_some(WORKER_MIB + 16)];
+        let mut harness = staged(target, limits, Some(expected_total(target))).await;
+        harness.fake.with(|state| {
+            state.gpu.non_compute_mib = FREE_AFTER_MIB - 1_087;
+        });
+        assert!(harness.oracle.ready_to_count().await.is_err());
+        assert_eq!(harness.fake.load_requests(), 1);
+        harness.fake.wait_for("unloaded").await;
+        assert!(harness.fake.with(|state| state.chats.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_checks_the_split_and_host_before_warmup() {
+    for issue in 0..3 {
+        let target = fixed();
+        let mut harness = staged(target, [None; 2], Some(expected_total(target))).await;
+        harness.fake.with(|state| {
+            let devices = &mut state.memory.as_mut().unwrap()["devices"];
+            match issue {
+                0 => {
+                    // Preserve the total but exchange the GPU allocations.
+                    let first = devices[0]["context"].take();
+                    devices[0]["context"] = devices[1]["context"].take();
+                    devices[1]["context"] = first;
+                }
+                1 => devices[2]["context"] = json!(1),
+                _ => devices[1]["context"] = Value::Null,
+            }
+        });
+        harness.oracle.ready_to_count().await.unwrap();
+        let warmup = harness.prompt(4_096).await;
+        let result = harness.oracle.load(&warmup).await;
+        assert!(
+            matches!(result, Err(OracleError::Backend(_))),
+            "case {issue}"
+        );
+        assert!(harness.fake.with(|state| state.chats.is_empty()));
+        assert!(harness.oracle.loaded_worker().is_none());
+        harness.fake.wait_for("unloaded").await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_requires_the_actual_allocation_before_either_burst() {
+    let shared = target(LinuxLayout::shared(4, KvCache::F16, 163_840).unwrap());
+    for (layout, reported) in [
+        (fixed(), None),
+        (fixed(), Some(40_960)),
+        (shared, Some(163_840 * 4)),
+    ] {
+        let mut harness = staged(layout, [None, Some(WORKER_MIB + 16)], reported).await;
+        harness.oracle.ready_to_count().await.unwrap();
+        let warmup = harness.prompt(4_096).await;
+        let result = harness.oracle.load(&warmup).await;
+        assert!(matches!(result, Err(OracleError::Backend(_))));
+        assert!(harness.fake.with(|state| state.chats.is_empty()));
+        assert!(harness.oracle.loaded_worker().is_none());
+        harness.fake.wait_for("unloaded").await;
+    }
+}
+
+#[tokio::test]
+async fn overlap_diagnostic_rejects_a_different_alias_or_layout_even_when_totals_match() {
+    for issue in 0..5 {
+        let harness = loaded(fixed(), true).await;
+        harness.fake.with(|state| match issue {
+            0 => state.properties["model_alias"] = json!("other"),
+            1 => state.properties["total_slots"] = json!(1),
+            2 => state.properties["default_generation_settings"]["n_ctx"] = json!(81_920),
+            3 => state.properties["endpoint_slots"] = json!(false),
+            _ => state.properties["is_sleeping"] = json!(true),
+        });
+        let result = harness
+            .oracle
+            .measure_overlap(fixed(), &spec(), &ProbeCancel::new())
+            .await;
+        assert!(matches!(result, Err(OracleError::Backend(_))));
+        assert_eq!(harness.fake.with(|state| state.chats.len()), 1);
+        stop(&harness.fake).await;
     }
 }
 

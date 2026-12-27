@@ -43,6 +43,22 @@ pub struct Target<'a> {
     pub primary_digest: &'a str,
 }
 
+impl Target<'_> {
+    /// The router reports the whole allocation. Each slot reports its
+    /// own window for fixed layouts and the full pool for a shared cache.
+    pub(crate) fn physical_tokens(self) -> Option<u64> {
+        match (self.shape.layout, self.shape.shared_pool()) {
+            (Layout::Fixed, None) => self
+                .backend_window
+                .checked_mul(u64::from(self.shape.sequences())),
+            (Layout::Shared, Some(pool)) if u64::from(pool) == self.backend_window => {
+                Some(self.backend_window)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Two consecutive text recall trials on one dedicated worker. No new
 /// validation or mixed-workload memory estimate can be derived from this
 /// diagnostic. Missing measurements stay unknown.
@@ -288,8 +304,7 @@ impl<'a> Trial<'a> {
         if check_run_id(target.run_id).is_err()
             || !valid_receipt_digest(Some(target.primary_digest))
             || !valid_receipt_digest(Some(target.allocation_digest))
-            || target.shape.shared_pool().map(u64::from)
-                != (target.shape.layout == Layout::Shared).then_some(window)
+            || target.physical_tokens().is_none()
         {
             return Err(invalid());
         }

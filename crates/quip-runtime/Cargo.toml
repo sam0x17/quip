@@ -71,7 +71,7 @@ ruzstd = { version = "0.9.1", optional = true }
 [features]
 default = ["client"]
 client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "dep:quip-secrets", "dep:globset"]
-server = ["client", "dep:tempfile", "quip-external-config/credentials", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
+server = ["client", "dep:tempfile", "quip-external-config/credentials", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:nix", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
 # The hidden `bench` module the performance harness opens journals through.
 bench = ["server"]
 # Sparse stand-ins for verified model weights, with their receipts, for
@@ -83,6 +83,10 @@ review-fixtures = ["client"]
 # The client carries the local transport. Only a verified installation
 # running a native-secrets server accepts private input.
 native-secrets = ["server"]
+
+# Linux kernel threads can report process group zero.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30.1", default-features = false, features = ["process"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", optional = true }

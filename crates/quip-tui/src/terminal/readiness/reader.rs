@@ -186,7 +186,7 @@ impl Reader {
         mut read_once: impl FnMut(&OwnedFd, &mut [u8]) -> rustix::io::Result<usize>,
     ) -> io::Result<bool> {
         let source = self.source.as_ref().ok_or_else(inactive)?;
-        retry_interrupted(|| {
+        super::retry_interrupted(|| {
             if source.ready.receiver.is_closed() {
                 return Err(super::stopped());
             }
@@ -197,13 +197,7 @@ impl Reader {
             // and process group. Do not deliver a buffered suffix after
             // hangup, even if the next read would be the first to see EOF.
             if self.start != self.end {
-                use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-                let mut fds = [PollFd::new(source.terminal.as_fd(), PollFlags::POLLIN)];
-                poll(&mut fds, PollTimeout::ZERO)?;
-                let lost = PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
-                if fds[0].revents().is_none_or(|flags| flags.intersects(lost)) {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
+                super::connected(source.terminal.as_fd())?;
                 return Ok(true);
             }
             match read_once(&source.terminal, &mut self.data) {
@@ -219,18 +213,6 @@ impl Reader {
         })
         .inspect_err(|_| self.invalidate())
     }
-}
-
-// Verify again after a signal. Bound retries so a signal storm cannot
-// trap the owner inside a synchronous read loop.
-fn retry_interrupted(mut attempt: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
-    for _ in 0..8 {
-        match attempt() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-    Err(io::ErrorKind::Interrupted.into())
 }
 
 fn inactive() -> io::Error {

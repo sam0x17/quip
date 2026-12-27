@@ -611,6 +611,11 @@ enum WorkerFault {
 struct LinuxWorld {
     identified: bool,
     first_worker_fault: Option<WorkerFault>,
+    /// Refuse the first stop of this router (one-based start number).
+    refuse_stop_at: Option<usize>,
+    cancel_before_spawn: bool,
+    fail_after_optional_spawn: bool,
+    cancel_on_stop: bool,
     check_stopping: Option<tokio::sync::watch::Receiver<ProbeProgress>>,
     script: LinuxScript,
     caches: Vec<crate::capacity::elastic::KvCache>,
@@ -777,6 +782,14 @@ struct Routers(Shared<LinuxWorld>);
 impl ProbeEngines for Routers {
     type Session = Router;
 
+    fn has_pending_engine(&self) -> bool {
+        lock(&self.0).running.is_some()
+    }
+
+    fn pending_identity(&self) -> Option<ProbeEngine> {
+        self.has_pending_engine().then(|| identity(ROUTER_PID))
+    }
+
     fn gpu_choice_current(&self) -> bool {
         let world = lock(&self.0);
         match world.script.change_after_recall {
@@ -787,6 +800,11 @@ impl ProbeEngines for Routers {
     }
 
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
+        if lock(&self.0).cancel_before_spawn {
+            // GPU admission is still pending. The next poll would spawn.
+            lock(&self.0).cancel.cancel();
+            tokio::task::yield_now().await;
+        }
         let mut world = lock(&self.0);
         world.caches.push(spec.kv_cache);
         world.starts += 1;
@@ -804,6 +822,9 @@ impl ProbeEngines for Routers {
         world.spilled = false;
         world.worker_vram = None;
         world.shares = None;
+        if world.partial && world.fail_after_optional_spawn {
+            return Err(OracleError::Backend("no session after spawn".into()));
+        }
         Ok(StartedEngine {
             session: Router(Arc::clone(&self.0)),
             identity: Some(identity(ROUTER_PID)),
@@ -824,9 +845,25 @@ impl ProbeEngines for Routers {
             assert!(status.step.eta.is_none() && status.step.estimate.is_none());
             assert!(status.prefill.is_none());
         }
+        if world.cancel_on_stop {
+            world.cancel.cancel();
+        }
         world.running = None;
         world.worker_vram = None;
         world.shares = None;
+    }
+
+    async fn checked_stop(&mut self) -> bool {
+        {
+            let mut world = lock(&self.0);
+            if world.running.is_some() && world.refuse_stop_at == Some(world.starts) {
+                // A second attempt would succeed, making a premature retry observable.
+                world.refuse_stop_at = None;
+                return false;
+            }
+        }
+        self.stop().await;
+        true
     }
 }
 
@@ -1024,6 +1061,10 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let world = Arc::new(Mutex::new(LinuxWorld {
         identified: false,
         first_worker_fault: None,
+        refuse_stop_at: None,
+        cancel_before_spawn: false,
+        fail_after_optional_spawn: false,
+        cancel_on_stop: false,
         check_stopping: None,
         script: script.clone(),
         caches: Vec::new(),
@@ -2952,6 +2993,300 @@ async fn a_gpu_edit_during_a_probe_discards_the_trial_and_stops_its_router() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_probe_admission_prevents_spawn() {
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript::default());
+    let attempt = request("linux-cancel-before-spawn", linux_target());
+    {
+        let mut world = lock(&probe.world);
+        world.cancel = attempt.cancel.clone();
+        world.cancel_before_spawn = true;
+    }
+    let run = probe_run(
+        &state,
+        Production::default(),
+        attempt,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(lock(&probe.world).starts, 0);
+    assert!(read_probe_run(&state).unwrap().unwrap().engine.is_none());
+}
+
+/// Refuse a single write while measuring. Later writes would succeed.
+struct FailingJournal {
+    starts: usize,
+    fail_at: usize,
+    clearing: bool,
+    failed: bool,
+}
+
+impl MeasureRecorder for FailingJournal {
+    fn engine(&mut self, engine: Option<ProbeEngine>) -> std::io::Result<()> {
+        if engine.is_some() {
+            self.starts += 1;
+        }
+        if !self.failed && self.starts == self.fail_at && engine.is_none() == self.clearing {
+            self.failed = true;
+            return Err(std::io::Error::other("cannot update the probe journal"));
+        }
+        Ok(())
+    }
+
+    fn measurements(&mut self, _: ProbeMeasurements) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn progress(&mut self, _: StepProgress) {}
+}
+
+async fn fail_journal(
+    measurement: &mut impl Measurement,
+    target: CapacityTarget,
+    fail_at: usize,
+    clearing: bool,
+) {
+    let mut journal = FailingJournal {
+        starts: 0,
+        fail_at,
+        clearing,
+        failed: false,
+    };
+    let result = measurement
+        .measure(&mut MeasureContext {
+            kv_cache: crate::capacity::elastic::KvCache::F16,
+            run_id: "failed-write",
+            trigger: ProbeTrigger::Explicit,
+            profile: &target.profile,
+            full_context: false,
+            cancel: ProbeCancel::new(),
+            reusable: None,
+            recorder: &mut journal,
+        })
+        .await;
+    assert!(journal.failed);
+    assert_eq!(journal.starts, fail_at);
+    assert!(!measurement.shutdown_pending());
+    assert!(matches!(
+        result,
+        Measured::Failed(detail) if detail.contains("cannot update the probe journal")
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_probe_journal_clear_blocks_the_next_launch_and_result() {
+    // A search step, the transition to optional offload, and both writes
+    // for the optional router itself.
+    for (optional, fail_at, clearing) in [
+        (false, 1, true),
+        (true, 1, true),
+        (true, 2, false),
+        (true, 2, true),
+    ] {
+        let mut probe = linux_probe(LinuxScript {
+            truth_percent: if optional { 100 } else { 95 },
+            partial_offload: optional,
+            ..LinuxScript::default()
+        });
+        fail_journal(&mut probe.measurement, linux_target(), fail_at, clearing).await;
+        let world = lock(&probe.world);
+        assert_eq!(world.starts, fail_at);
+        assert!(world.running.is_none());
+    }
+
+    // Spawn succeeded but the optional session could not be built. Its
+    // identity write must not be lost behind a successful cleanup.
+    let mut probe = linux_probe(LinuxScript {
+        partial_offload: true,
+        ..LinuxScript::default()
+    });
+    lock(&probe.world).fail_after_optional_spawn = true;
+    fail_journal(&mut probe.measurement, linux_target(), 2, false).await;
+    let world = lock(&probe.world);
+    assert_eq!(world.starts, 2);
+    assert!(world.running.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_probe_journal_write_during_mac_offload_fails_the_run() {
+    let instances = InstancePolicy::Automatic { max: 1 };
+    for (fail_at, clearing) in [(1, true), (2, false), (2, true)] {
+        let mut probe = mac_probe(MacScript::default(), instances, true);
+        fail_journal(
+            &mut probe.measurement,
+            mac_target(instances, None),
+            fail_at,
+            clearing,
+        )
+        .await;
+        let world = lock(&probe.world);
+        assert_eq!(world.starts.len(), fail_at);
+        if fail_at == 2 {
+            assert!(world.starts[1].ple_ssd_offload);
+        }
+        assert!(world.running.is_none());
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_router_stop_prevents_a_second_launch() {
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        truth_percent: 95,
+        ..LinuxScript::default()
+    });
+    let attempt = request("linux-cancel-on-stop", linux_target());
+    {
+        let mut world = lock(&probe.world);
+        world.cancel = attempt.cancel.clone();
+        world.cancel_on_stop = true;
+    }
+    let run = probe_run(
+        &state,
+        Production::default(),
+        attempt,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(lock(&probe.world).starts, 1);
+    assert!(read_probe_run(&state).unwrap().unwrap().engine.is_none());
+}
+
+async fn refuse_router_stop(
+    state: &Path,
+    script: LinuxScript,
+    mode: ProbeMode,
+    router: usize,
+) -> LinuxProbe {
+    let target = linux_target();
+    let receipt = current_receipt(state, &target.profile);
+    let report = read_report(state, "llama", "qwen4-abliterated").unwrap();
+    let mut probe = linux_probe(script);
+    lock(&probe.world).refuse_stop_at = Some(router);
+    let mut attempt = request("linux-stop", target.clone());
+    attempt.mode = mode;
+    let run = probe_run(
+        state,
+        Production::default(),
+        attempt,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(run.outcome.detail.is_some_and(|text| !text.is_empty()));
+    assert!(run.outcome.receipt.is_none());
+    assert!(run.outcome.report.is_none());
+    assert!(run.outcome.candidate.is_none());
+    assert_eq!(run.production.events, ["drained", "stop", "reopen"]);
+    assert_eq!(current_receipt(state, &target.profile), receipt);
+    assert_eq!(
+        read_report(state, "llama", "qwen4-abliterated").unwrap(),
+        report
+    );
+    assert!(
+        crate::capacity::read_candidate(state, "linux-stop")
+            .unwrap()
+            .is_none()
+    );
+    let record = read_probe_run(state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Measuring);
+    assert_eq!(record.engine, Some(identity(ROUTER_PID)));
+    assert_eq!(record.previous_receipt, receipt);
+    assert!(record.candidate.is_none());
+    {
+        let world = lock(&probe.world);
+        assert_eq!(world.starts, router);
+        assert_eq!(world.refuse_stop_at, None);
+        assert_eq!(world.running, Some(world.loads.last().unwrap().0));
+    }
+    probe
+}
+
+#[tokio::test]
+async fn an_unconfirmed_router_stop_preserves_the_last_report_until_recovery() {
+    let (_root, state) = state();
+    let mut prior = linux_probe(LinuxScript::default());
+    let applied = probe_run(
+        &state,
+        Production::default(),
+        request("linux-before-stop", linux_target()),
+        &mut prior.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(applied.outcome.phase, ProbePhase::Applied);
+    let path = applied.outcome.report.unwrap();
+    let previous = std::fs::read(&path).unwrap();
+    let mut probe = refuse_router_stop(&state, LinuxScript::default(), ProbeMode::Apply, 1).await;
+    assert_eq!(loads(&probe.world), [(184_320, true)]);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [184_320 - VALIDATION_MARGIN_TOKENS]
+    );
+
+    let mut controller = ProbeController::new(&state, Production::default());
+    let error = controller
+        .run(request("next", linux_target()), &mut probe.measurement)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::capacity::probe::ProbeStartError::AlreadyRunning(id) if id == "linux-stop"
+    ));
+    assert!(controller.host().events.is_empty());
+
+    let mut record = read_probe_run(&state).unwrap().unwrap();
+    let plan = recovery_plan(&record, None).unwrap();
+    assert_eq!(plan.stop_engine, Some(identity(ROUTER_PID)));
+    assert!(Routers(Arc::clone(&probe.world)).checked_stop().await);
+    assert_eq!(lock(&probe.world).running, None);
+    recover(&state, &mut record, &plan).unwrap();
+    let recovered = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(recovered.phase, ProbePhase::Interrupted);
+    assert_eq!(recovered.engine, None);
+    assert_eq!(std::fs::read(path).unwrap(), previous);
+    assert_eq!(
+        current_receipt(&state, &linux_target().profile),
+        applied.outcome.receipt
+    );
+}
+
+#[tokio::test]
+async fn an_unconfirmed_router_stop_blocks_the_next_load() {
+    let (_root, state) = state();
+    // Normally the search steps up to 229,376 before recall.
+    let script = LinuxScript {
+        truth_percent: 95,
+        ..LinuxScript::default()
+    };
+    let probe = refuse_router_stop(&state, script, ProbeMode::Apply, 1).await;
+    assert_eq!(loads(&probe.world), [(184_320, true)]);
+    assert!(lock(&probe.world).asks.is_empty());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_router_stop_is_fatal_even_for_optional_offload() {
+    // Fail either at the transition to the optional trial or at its own stop.
+    for router in [1, 2] {
+        let (_root, state) = state();
+        previous_receipt(&state, &linux_target());
+        let script = LinuxScript {
+            partial_offload: true,
+            ..LinuxScript::default()
+        };
+        let probe = refuse_router_stop(&state, script, ProbeMode::DryRun, router).await;
+        let expected = [(184_320, true), (262_144, false)];
+        assert_eq!(loads(&probe.world), expected[..router]);
+        assert_eq!(lock(&probe.world).asks.len(), router);
     }
 }
 

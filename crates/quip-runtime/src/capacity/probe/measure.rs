@@ -244,7 +244,7 @@ pub struct Watched {
     pub worker: Option<u32>,
 }
 
-/// A probe engine that runs, ready to load.
+/// A spawned probe engine. Wait for readiness before loading.
 pub struct StartedEngine<S> {
     pub session: S,
     /// What crash recovery needs to stop it.
@@ -266,6 +266,11 @@ pub trait ProbeEngines: Send {
         spec: EngineSpec,
     ) -> impl Future<Output = Result<StartedEngine<Self::Session>, OracleError>> + Send;
 
+    /// Linux records the engine identity before waiting for its listener.
+    fn wait_ready(&mut self) -> impl Future<Output = Result<(), OracleError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// The owner's explicit row check, after single-request validation.
     /// Ordinary, automatic, dry and full-window probes leave this unset.
     fn planned_rows(&self) -> Option<(u8, u64)> {
@@ -280,6 +285,25 @@ pub trait ProbeEngines: Send {
     /// Stop the running probe engine, if any: SIGTERM, then SIGKILL of its
     /// process group after 10 seconds.
     fn stop(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Startup can fail between spawning a process and returning a session.
+    fn has_pending_engine(&self) -> bool {
+        false
+    }
+
+    /// The process to recover if startup did not return a session.
+    fn pending_identity(&self) -> Option<ProbeEngine> {
+        None
+    }
+
+    /// Return false if the engine may still be running. Keep the owner
+    /// and its leases until a later stop can confirm shutdown.
+    fn checked_stop(&mut self) -> impl Future<Output = bool> + Send {
+        async move {
+            self.stop().await;
+            true
+        }
+    }
 }
 
 /// A [`Sampler`] a measurement can point at its probe engine.
@@ -546,6 +570,11 @@ pub struct MeasureContext<'a> {
 
 /// A backend's measurement.
 pub trait Measurement: Send {
+    /// The recorded probe process still needs shutdown and recovery.
+    fn shutdown_pending(&self) -> bool {
+        false
+    }
+
     /// The count loaded for calibration can differ from the configured
     /// count on a Mac with automatic sizing or a context-only request.
     fn calibration_instances(&self, configured: u32) -> u32 {
@@ -824,6 +853,8 @@ pub(crate) enum End {
     Cancelled,
     OutOfTime,
     Deferred(DeferReason, String),
+    /// A journal failure must abort even an optional measurement.
+    Record(String),
     Failed(String),
 }
 
@@ -834,7 +865,7 @@ pub const OUT_OF_TIME: &str =
 
 impl End {
     pub(crate) fn record(error: std::io::Error) -> Self {
-        Self::Failed(format!("could not record the probe run: {error}"))
+        Self::Record(format!("could not record the probe run: {error}"))
     }
 
     /// Why a wait stopped early.
@@ -851,7 +882,7 @@ impl End {
             Self::Cancelled => Measured::Cancelled,
             Self::OutOfTime => Measured::Failed(OUT_OF_TIME.into()),
             Self::Deferred(reason, detail) => Measured::Deferred { reason, detail },
-            Self::Failed(detail) => Measured::Failed(detail),
+            Self::Record(detail) | Self::Failed(detail) => Measured::Failed(detail),
         }
     }
 

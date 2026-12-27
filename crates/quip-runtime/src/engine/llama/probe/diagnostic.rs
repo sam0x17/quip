@@ -1,10 +1,7 @@
 //! Bounded simultaneous text recall on a dedicated, already loaded worker.
 //! Never start, replace or qualify an engine here.
 
-use super::{
-    GpuRefusal, GpuState, LlamaOracle, MINIMUM_AVAILABLE_RAM_KIB, Oracle, OracleError, ProbeNeed,
-    Trial, admit, placement::Worker, read_gpu,
-};
+use super::{GpuState, LlamaOracle, Oracle, OracleError, Trial, placement::Worker};
 use crate::{
     capacity::{
         elastic::KvCache,
@@ -58,20 +55,19 @@ impl LlamaOracle {
         let pair = async {
             let worker = self.loaded_worker.ok_or_else(unavailable)?;
             let (_, need) = self.gpu.as_ref().ok_or_else(unavailable)?;
-            if self.partial_offload
+            let physical = target.physical_tokens().ok_or_else(unavailable)?;
+            let pool = need.pool.as_ref().ok_or_else(unavailable)?;
+            if pool.worker != target.shape
+                || pool.physical_tokens != physical
+                || pool.reserve_mib != target.shape.reserve() / MIB
+                || self.partial_offload
                 || target.shape.kv_cache != KvCache::F16
                 || need.gpu_mib.len() != self.placement.expectation().gpus()
             {
                 return Err(unavailable());
             }
-            // The load already allocated the weights and split input buffers.
-            // Keep the resident host floor and the reserve on every GPU.
-            let budget = ProbeNeed {
-                gpu_mib: vec![target.shape.reserve() / MIB; need.gpu_mib.len()],
-                ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
-            };
             let oracle = Arc::new(self);
-            let run = || oracle.burst(target, worker, spec, &budget, cancel);
+            let run = || oracle.burst(target, worker, spec, cancel);
             let Some(first) = run().await? else {
                 return Ok(None);
             };
@@ -92,29 +88,9 @@ impl LlamaOracle {
     pub(super) async fn check_overlap_worker(
         &self,
         worker: Worker,
-        budget: Option<&ProbeNeed>,
     ) -> Result<Option<GpuState>, OracleError> {
         self.check_gpu_choice()?;
         let state = self.check_worker().await?;
-        if let Some(budget) = budget {
-            // An uncapped worker still needs free space. Its readings are
-            // for admission only and cannot contribute to a peak comparison.
-            let uncapped;
-            let observed = match &state {
-                Some(state) => state,
-                None => {
-                    let (read, _) = self.gpu.as_ref().ok_or_else(unavailable)?;
-                    uncapped = read_gpu(read, self.router_pid)
-                        .await
-                        .map_err(OracleError::Gpu)?;
-                    if uncapped.limited() {
-                        return Err(OracleError::Gpu(GpuRefusal::Unreadable));
-                    }
-                    &uncapped
-                }
-            };
-            admit(observed, budget).map_err(OracleError::Gpu)?;
-        }
         if self.placement.worker(self.router_pid).await != Some(worker) {
             return Err(unavailable());
         }
@@ -123,7 +99,7 @@ impl LlamaOracle {
         Ok(state)
     }
 
-    async fn check_idle(&self, worker: Worker, budget: &ProbeNeed) -> Result<(), OracleError> {
+    async fn check_idle(&self, worker: Worker) -> Result<(), OracleError> {
         self.verify()?;
         let pending = self
             .router
@@ -134,7 +110,7 @@ impl LlamaOracle {
         if pending != (0, 0) {
             return Err(unavailable());
         }
-        self.check_overlap_worker(worker, Some(budget)).await?;
+        self.check_overlap_worker(worker).await?;
         Ok(())
     }
 
@@ -143,10 +119,26 @@ impl LlamaOracle {
         target: Target<'_>,
         worker: Worker,
         spec: &RecallSpec,
-        budget: &ProbeNeed,
         cancel: &ProbeCancel,
     ) -> Result<Option<Proof>, OracleError> {
-        self.check_idle(worker, budget).await?;
+        // Check the alias and the advertised window before sizing each
+        // burst. A matching total can describe a different slot layout.
+        self.check_overlap_worker(worker).await?;
+        let id = &self.router.model_id;
+        let props = self
+            .router
+            .control
+            .get(&format!("/props?model={id}&autoload=false"))
+            .await
+            .map_err(|_| unavailable())?;
+        super::super::slots::check_properties(
+            &props,
+            id,
+            usize::from(target.shape.sequences()),
+            target.backend_window,
+        )
+        .map_err(|_| unavailable())?;
+        self.check_idle(worker).await?;
         let guard = self.clone();
         let stop = cancel.clone();
         let provider = self.provider().clone().with_llama_dispatch_guard(
@@ -166,19 +158,15 @@ impl LlamaOracle {
             (worker.pid, worker.start),
             &provider,
             spec,
-            || async {
-                self.check_overlap_worker(worker, Some(budget))
-                    .await
-                    .map(drop)
-            },
+            || async { self.check_overlap_worker(worker).await.map(drop) },
         )
         .await?;
-        let (mut trial, _) = self.poll_with_budget(trial, Some(budget)).await?;
+        let (mut trial, _) = self.poll_overlap(trial).await?;
         if trial.active_slots() != 0 {
             return Err(unavailable());
         }
         let sequences = requests.len();
-        let devices = budget.gpu_mib.len();
+        let devices = self.placement.expectation().gpus();
         let plan = match target.shape.shared_pool() {
             Some(pool) => {
                 Plan::shared_llama(devices, sequences, pool.into()).map_err(|_| unavailable())?
@@ -210,7 +198,6 @@ impl LlamaOracle {
                 return Err(unavailable());
             }
             let oracle = self.clone();
-            let limits = budget.clone();
             let first = grant.slot() == 0;
             let prepared = grant
                 .prepare_fixed(tokens - OUTPUT, OUTPUT)?
@@ -219,12 +206,9 @@ impl LlamaOracle {
                     // the idle slot observation. Check again after encoding
                     // slot zero. Its neighbours start during decoding.
                     if first {
-                        oracle.check_idle(worker, &limits).await
+                        oracle.check_idle(worker).await
                     } else {
-                        oracle
-                            .check_overlap_worker(worker, Some(&limits))
-                            .await
-                            .map(drop)
+                        oracle.check_overlap_worker(worker).await.map(drop)
                     }
                     .map_err(|_| refused())
                 });
@@ -250,7 +234,7 @@ impl LlamaOracle {
             let drained = streams.is_empty();
             let mut poll = std::pin::pin!(async {
                 ticker.tick().await;
-                self.poll_with_budget(trial, Some(budget)).await
+                self.poll_overlap(trial).await
             });
             let (next, decoding) = loop {
                 tokio::select! {
@@ -277,7 +261,7 @@ impl LlamaOracle {
             }
             neighbours |= decoding;
             if drained && active == 0 {
-                self.check_idle(worker, budget).await?;
+                self.check_idle(worker).await?;
                 for grant in grants {
                     grant.finish(0);
                 }

@@ -209,9 +209,9 @@ impl Section {
             let reserve = self.worker.reserve();
             let free = estimate.predict(window) + GROWTH + reserve;
             return Ok(Some(load::PoolBudget {
-                slots: 1,
+                worker: self.worker,
+                physical_tokens: window,
                 ordinary: None,
-                shared_pool: None,
                 host_bytes: 0,
                 context_bytes: vec![
                     66_158_592 + 10 * estimate.overhead.kv_bytes_per_attention_block * window,
@@ -276,9 +276,9 @@ impl Section {
             let extra = (u64::from(slots) - 1) * (EXTRA_STATE + EXTRA_COMPUTE * pool);
             let free = vram.predict(pool) + extra + GROWTH + reserve;
             return Ok(load::PoolBudget {
-                slots,
+                worker: self.worker,
+                physical_tokens: pool,
                 ordinary: None,
-                shared_pool: self.worker.shared_pool(),
                 host_bytes,
                 context_bytes: vec![
                     recurrent_bytes(0..40, 10)? * u64::from(slots)
@@ -331,9 +331,9 @@ impl Section {
             context_bytes.push(state * u64::from(slots) + pool * per_block * attention + rotations);
         }
         Ok(load::PoolBudget {
-            slots,
+            worker: self.worker,
+            physical_tokens: pool,
             ordinary: None,
-            shared_pool: self.worker.shared_pool(),
             host_bytes,
             context_bytes,
             free_mib,
@@ -635,14 +635,20 @@ pub(super) fn independent_fixture() -> PreparedModel {
 /// Exercise the actual staged split and budget in the fake router.
 #[cfg(test)]
 pub(super) fn fixed_pair_fixture(window: u32, cache: KvCache) -> PreparedModel {
+    split_fixture(window, LinuxLayout::new(2, Layout::Fixed, cache).unwrap())
+}
+
+#[cfg(test)]
+pub(super) fn split_fixture(window: u32, worker: LinuxLayout) -> PreparedModel {
     use super::tests::{fixture, private_temp, two_gpus, unreadable_gpu};
 
     let root = private_temp();
     let mut model = fixture(root.path());
     model.context_tokens = window;
     let devices = two_gpus(unreadable_gpu());
-    let layout = model.validated_layout(Some(&devices)).unwrap();
-    let worker = LinuxLayout::new(2, Layout::Fixed, cache).unwrap();
+    let layout = model
+        .validated_worker_layout(Some(&devices), worker)
+        .unwrap();
     Inventory::default()
         .add_section(
             &model,
@@ -691,7 +697,8 @@ mod tests {
             .unwrap();
         assert!(staged.split.is_none());
         let pool = staged.pool.unwrap();
-        assert_eq!(pool.slots, 4);
+        assert_eq!(pool.worker, worker);
+        assert_eq!(pool.physical_tokens, 528_384);
         assert_eq!(pool.context_bytes, [66_158_592 * 4 + 25_600u64 * 528_384]);
         assert_eq!(pool.free_mib.len(), 1);
         assert!(pool.free_mib[0] > 24_564 && pool.free_mib[0] < 48 * 1024);
@@ -954,7 +961,8 @@ mod tests {
             let budget = staged.pool.unwrap();
             let split = staged.split.unwrap();
             assert_eq!(split.fixed_slots, Some(4));
-            assert_eq!(budget.shared_pool, Some(tokens));
+            assert_eq!(budget.worker, worker);
+            assert_eq!(budget.physical_tokens, u64::from(tokens));
             assert_eq!(budget.reserve_mib, 1088);
             let physical = u64::from(tokens);
             let bytes = physical * 12_800;
@@ -1116,7 +1124,7 @@ mod tests {
             .prepare_inventory(Some(&devices), from_ref(&other), worker)
             .await
             .unwrap();
-        assert_eq!(staged.pool.unwrap().slots, 2);
+        assert_eq!(staged.pool.unwrap().worker.sequences(), 2);
         assert!(staged.others[0].pool.is_none());
         let ini = fs::read_to_string(model.working_directory.join("models.ini")).unwrap();
         let (primary, companion) = ini.split_once("[qwen4-standard]").unwrap();
