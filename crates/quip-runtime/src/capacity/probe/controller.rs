@@ -401,8 +401,8 @@ impl<H: ProbeHost> ProbeController<H> {
     /// Run one probe with `measurement`, cancelled by the request's
     /// `cancel`. The run is refused while another run's record is
     /// unfinished. Once recorded as pending it always ends with an outcome:
-    /// production is relaunched whenever it was stopped, with the previous
-    /// receipt unless the new one applied, and then dispatch reopens.
+    /// production can relaunch once probe shutdown is confirmed, with the
+    /// previous receipt unless the new one applied. Dispatch then reopens.
     pub async fn run<M: Measurement>(
         &mut self,
         request: ProbeRequest,
@@ -607,6 +607,17 @@ impl<H: ProbeHost> ProbeController<H> {
             let measured = measurement.measure(&mut context).await;
             (measured, recorder.recheck.into_inner())
         };
+        if measurement.shutdown_pending() {
+            // Keep Measuring and the engine identity durable. Production
+            // must not restart or accept results until recovery confirms exit.
+            let detail = "Quip could not confirm that the probe stopped. No new limits were saved. Check the GPU driver and retry quip engine stop.";
+            run.detail = Some(detail.into());
+            run.updated_at_ms = run.updated_at_ms.max(crate::now_ms());
+            if let Err(error) = write_probe_run(&self.state_dir, run) {
+                eprintln!("quip: could not record the pending probe shutdown: {error}");
+            }
+            return outcome.into_outcome(ProbePhase::Failed, run.detail.clone());
+        }
         run.engine = None;
         let result = match measured {
             Measured::Result(result) => result,

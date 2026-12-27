@@ -44,6 +44,8 @@ pub(super) mod tests;
 mod vram;
 
 pub use placement::WeightPlacement;
+#[cfg(target_os = "linux")]
+pub(super) use probe::group_running;
 pub use probe::{
     DeviceMemory, LlamaLoad, LlamaOracle, PROBE_MEMORY_MARGIN_MIB, PROBE_NICE, ProbePreset,
     ProbeRouter, RouterMemory,

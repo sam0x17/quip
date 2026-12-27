@@ -1352,6 +1352,17 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A Linux capacity probe waits for its router and workers to exit before
+  saving limits or launching another model. If shutdown fails, Quip keeps
+  the previous limits and explains how to retry.
+- Mac and Linux probes stop if they cannot save a change to the active
+  engine in the recovery file. Cancelling a Linux probe while it waits
+  for GPU admission also prevents the pending launch.
+- Closing the terminal during a paste can no longer leave the foreground
+  input reader stuck trying to finish that paste.
+- Quip keeps a Linux model slot reserved if the worker reports its
+  state as a list of values without field names. A later valid status
+  can release it once the request has finished.
 - A follow-up sent as the previous turn finishes now shows a wait
   while Quip retries the same prompt on the existing connection.
 - Apple Terminal and iTerm2 use solid blocks for both rotating logos

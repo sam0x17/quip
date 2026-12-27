@@ -90,7 +90,7 @@ fn isolated_report() -> io::Result<bool> {
             && current.special_codes[Code::VEOL] == b'R'
             && cursor_report()?
             && rustix::io::ioctl_fionread(&input)? == 0
-            && !crossterm::event::poll(Duration::ZERO)?)
+            && !super::events::poll_input()?)
     };
     let clean = check();
     termios::tcsetattr(&input, OptionalActions::Now, &saved)?;

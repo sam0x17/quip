@@ -328,7 +328,7 @@ where
         Duration::from_secs(60) + self.validation_time(context)
     }
 
-    async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
+    async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) -> Result<(), End> {
         self.state.loaded = false;
         if self.state.session.take().is_some() {
             // A stop can wait for the process to exit. Clear the previous
@@ -337,10 +337,9 @@ where
             self.update_progress(cx, "Stopping the probe engine".into(), None, None);
             self.state.notice = notice;
             self.engines.stop().await;
-            // The engine is gone: crash recovery has nothing to stop, and a
-            // record still naming it only costs a start-time check.
-            let _ = cx.recorder.engine(None);
+            cx.recorder.engine(None).map_err(End::record)?;
         }
+        Ok(())
     }
 
     async fn launch(
@@ -350,7 +349,7 @@ where
         instances: u32,
         offload: bool,
     ) -> Result<(), End> {
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
         // A memory abort takes priority over the deadline. Cleanup can
         // also spend the remaining time. Check before starting a retry.
         if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
@@ -391,7 +390,7 @@ where
         // A validation's notice explains the previous attempt. While paused,
         // show what interrupted this one and time only the sampling window.
         let notice = self.state.notice.take();
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
         self.update_progress(
             cx,
             format!(
@@ -539,7 +538,7 @@ where
                         self.wait_for_quiet(stepper, cx, &abort).await?;
                         continue;
                     }
-                    self.stop_engine(cx).await;
+                    self.stop_engine(cx).await?;
                     match kind {
                         AbortKind::Foreign => return Err(Self::memory_pressure(&abort)),
                         AbortKind::Contract => {
@@ -706,7 +705,7 @@ where
                             );
                             // The engine may be gone or holding the
                             // failed request's memory.
-                            self.stop_engine(cx).await;
+                            self.stop_engine(cx).await?;
                             return Ok(Asked::Failed(MacValidation::ContractAbort));
                         }
                         error => {
@@ -730,7 +729,7 @@ where
                         continue;
                     }
                     if stop_engine {
-                        self.stop_engine(cx).await;
+                        self.stop_engine(cx).await?;
                     }
                     match kind {
                         AbortKind::Foreign => return Err(Self::memory_pressure(&abort)),
@@ -1342,7 +1341,7 @@ where
             }
         }
         .await;
-        self.stop_engine(cx).await;
+        self.stop_engine(cx).await?;
         match measured {
             Ok(Ok(context)) => {
                 alternative.measured = true;
@@ -1353,7 +1352,7 @@ where
                 alternative.available = false;
                 alternative.reason = Some(reason);
             }
-            Err(End::Cancelled) => return Err(End::Cancelled),
+            Err(end @ (End::Cancelled | End::Record(_))) => return Err(end),
             Err(End::OutOfTime) => {
                 alternative.reason = Some("not measured: the time budget ran out".into());
             }
@@ -1507,7 +1506,9 @@ where
 
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
         // An engine left by a run that was dropped mid-way stops first.
-        self.stop_engine(cx).await;
+        if let Err(end) = self.stop_engine(cx).await {
+            return end.measured();
+        }
         self.state = MacState::new();
         let mut stepper = Stepper::new(
             Arc::clone(&self.sampler),
@@ -1519,7 +1520,9 @@ where
             },
         );
         let result = self.run(&mut stepper, cx).await;
-        self.stop_engine(cx).await;
+        if let Err(end) = self.stop_engine(cx).await {
+            return end.measured();
+        }
         stepper.watch(super::Watched::default());
         match result {
             Ok(result) => Measured::Result(Box::new(result)),

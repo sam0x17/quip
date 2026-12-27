@@ -455,6 +455,154 @@ mod gpu_edits {
         (plan, store, paths)
     }
 
+    /// Hand a live CPU fixture back to the controller as a timed-out stop
+    /// would. Only an explicit command may touch the router, and even a
+    /// successful reap cannot give up the leases before recovery is saved.
+    #[tokio::test]
+    async fn a_retained_probe_blocks_launch_and_holds_both_leases_until_recovery() {
+        use super::super::{
+            PendingProbe, engines::engine_identity, process_identity, recorded_run,
+        };
+        use crate::{
+            capacity::{
+                CAPACITY_RECORD_SCHEMA_VERSION, ProbePhase, ProbeRun, read_probe_run,
+                write_probe_run,
+            },
+            engine::{
+                controller::{INHIBITED, INTENT_FILE, read_engine_intent},
+                llama::tests::linux::launch_fixture_probe_router,
+                weight_removal,
+            },
+            settings::filesystem::Directory,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store, paths) = two_gpu_plan(root.path());
+        let profile = plan.probe_target().await.unwrap().0.profile;
+        let weights = store
+            .load()
+            .unwrap()
+            .settings
+            .model_storage
+            .destination(&paths.config, &profile.model)
+            .unwrap();
+        let weights = Directory::open(&weights).unwrap().unwrap();
+        let lease = paths.state.join("managed-llama");
+        Directory::open(&paths.state)
+            .unwrap()
+            .unwrap()
+            .write(INTENT_FILE, INHIBITED, || Ok(()))
+            .unwrap();
+        let plan = plan.with_launch(Arc::new(|_, _, _| panic!("unexpected production launch")));
+        let (mut controller, _) =
+            EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+                .await
+                .unwrap();
+        let managed = controller.managed.as_mut().unwrap();
+        managed.record_intent(false).unwrap();
+        let EnginePlan::Llama(plan) = managed.plan.as_ref() else {
+            unreachable!();
+        };
+        let run_id = "retained";
+        let probe = plan.begin_probe(&paths, run_id).await.unwrap();
+        let runtime = private(root.path().join("probe runtime"));
+        let router = plan
+            .start_probe_with(&probe, 65_536, false, None, |config, preset| {
+                launch_fixture_probe_router(config, preset, runtime)
+            })
+            .await
+            .unwrap();
+        let pid = router.pid();
+        let directory = probe.directory().to_owned();
+        let run = ProbeRun {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: run_id.into(),
+            phase: ProbePhase::Measuring,
+            backend: profile.backend,
+            model: profile.model,
+            started_at_ms: 1,
+            updated_at_ms: 2,
+            engine: Some(engine_identity(pid, &directory).unwrap()),
+            previous_receipt: None,
+            candidate: None,
+            detail: Some("shutdown pending".into()),
+            measurements: None,
+        };
+        write_probe_run(&paths.state, &run).unwrap();
+        managed.retain_probe(Box::new(PendingProbe {
+            router,
+            probe,
+            identity: run.engine.clone(),
+            run_id: run_id.into(),
+        }));
+        assert!(read_engine_intent(&paths.state).unwrap().is_inhibited());
+        assert!(managed.confirm_retired().await.is_err());
+        let mut shown = recorded_run(&run);
+        shown.phase = CapacityPhase::Failed;
+        controller.last_probe = Some(shown);
+        let status = controller
+            .command(&paths, EngineCommand::Status)
+            .await
+            .unwrap();
+        assert!(status.inhibited && status.process_id.is_none());
+        let Err(refused) = controller.begin_probe(&paths, Default::default()).await else {
+            panic!("unexpected second probe");
+        };
+        let (mut controller, refusal) = *refused;
+        assert_eq!(refusal.code, ErrorCode::Busy);
+        assert!(!controller.needs_relaunch());
+        assert!(process_identity(pid).is_some());
+        assert!(engine_lease(&lease).is_err());
+        assert!(weight_removal::exclusive(&weights, None).is_err());
+        assert!(directory.is_dir());
+
+        // A conflicting record cannot be overwritten, even after exit.
+        let mut other = run.clone();
+        other.run_id = "different".into();
+        write_probe_run(&paths.state, &other).unwrap();
+        assert!(
+            controller
+                .command(&paths, EngineCommand::Start)
+                .await
+                .is_err()
+        );
+        assert!(process_identity(pid).is_none());
+        assert_eq!(read_probe_run(&paths.state).unwrap(), Some(other));
+        assert!(directory.is_dir());
+        assert!(engine_lease(&lease).is_err());
+        assert!(weight_removal::exclusive(&weights, None).is_err());
+
+        let mut reused = run.clone();
+        reused.engine.as_mut().unwrap().start_time += 1;
+        write_probe_run(&paths.state, &reused).unwrap();
+        assert!(
+            controller
+                .command(&paths, EngineCommand::Start)
+                .await
+                .is_err()
+        );
+        assert_eq!(read_probe_run(&paths.state).unwrap(), Some(reused));
+        assert!(directory.is_dir());
+
+        write_probe_run(&paths.state, &run).unwrap();
+        let stopped = controller
+            .command(&paths, EngineCommand::Stop { force: false })
+            .await
+            .unwrap();
+        assert!(stopped.inhibited && stopped.process_id.is_none());
+        let ended = read_probe_run(&paths.state).unwrap().unwrap();
+        assert_eq!(ended.phase, ProbePhase::Failed);
+        assert!(ended.engine.is_none());
+        assert_ne!(ended.detail, run.detail);
+        assert_eq!(
+            controller.capacity_status(&paths).run.unwrap().detail,
+            ended.detail
+        );
+        assert!(!directory.exists());
+        drop(engine_lease(&lease).unwrap());
+        drop(weight_removal::exclusive(&weights, None).unwrap());
+    }
+
     #[tokio::test]
     async fn a_retained_process_cannot_stand_in_for_restored_routes() {
         use super::super::{DEFAULT_PROBE_WAIT, DaemonHost, ProbeCancel, ProbeHost};

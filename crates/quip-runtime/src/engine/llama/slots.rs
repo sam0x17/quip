@@ -10,7 +10,7 @@ use crate::engine::pool::{Layout, Ledger, Plan, Position, Refusal, Request, Rese
 use quip_agent::executor::{InferenceGate, name_route_wait};
 use quip_tools::native::Cancellation;
 use quip_types::TurnWait;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
@@ -601,7 +601,7 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError>
                 .control
                 .get(&format!("/props?model={id}&autoload=false"))
                 .await?;
-            check_properties(&props, id, identity)?;
+            check_properties(&props, id, identity.count, identity.backend_window())?;
             check()?;
             let slots = router
                 .control
@@ -631,7 +631,14 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError>
     .map_err(|_| LlamaError::Unreachable)?
 }
 
-fn check_properties(bytes: &[u8], model: &str, identity: Identity) -> Result<(), LlamaError> {
+pub(super) fn check_properties(
+    bytes: &[u8],
+    model: &str,
+    count: usize,
+    backend_window: u64,
+) -> Result<(), LlamaError> {
+    // Require named fields for the worker, its settings and each slot.
+    // Flattening keeps extra fields compatible but rules out positional arrays.
     #[derive(Deserialize)]
     struct Properties {
         model_alias: String,
@@ -639,17 +646,21 @@ fn check_properties(bytes: &[u8], model: &str, identity: Identity) -> Result<(),
         endpoint_slots: bool,
         is_sleeping: bool,
         default_generation_settings: Generation,
+        #[serde(flatten)]
+        _other: IgnoredAny,
     }
     #[derive(Deserialize)]
     struct Generation {
         n_ctx: u64,
+        #[serde(flatten)]
+        _other: IgnoredAny,
     }
     let p: Properties = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     if p.model_alias != model
         || !p.endpoint_slots
         || p.is_sleeping
-        || p.total_slots != identity.count
-        || p.default_generation_settings.n_ctx != identity.backend_window()
+        || p.total_slots != count
+        || p.default_generation_settings.n_ctx != backend_window
     {
         return Err(LlamaError::InvalidStatus);
     }
@@ -669,6 +680,8 @@ fn active_slots(bytes: &[u8], identity: Identity) -> Result<SlotStatus, LlamaErr
         is_processing: bool,
         id_task: Option<u64>,
         n_prompt_tokens: Option<u64>,
+        #[serde(flatten)]
+        _other: IgnoredAny,
     }
     let rows: Vec<Slot> = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     if rows.len() != identity.count {

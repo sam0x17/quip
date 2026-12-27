@@ -2181,6 +2181,8 @@ struct Managed {
     /// A reaped router with unconfirmed workers. Keep its exit checks
     /// separate from the live process whose exit the server monitors.
     retired: Option<Box<super::llama::LlamaEngine>>,
+    /// A probe whose router group still owns this engine's lease.
+    pending_probe: Option<Box<probe::PendingProbe>>,
     inhibited: bool,
     /// A probe or an inventory swap ended without relaunching production
     /// because the daemon was stopping, or `quip engine stop` came. If the
@@ -2340,6 +2342,7 @@ impl EngineController {
             routes,
             process,
             retired: None,
+            pending_probe: None,
             inhibited,
             relaunch_pending: None,
         };
@@ -2382,7 +2385,10 @@ impl EngineController {
     /// stop` did not inhibit the engine since.
     pub fn needs_relaunch(&self) -> bool {
         self.managed.as_ref().is_some_and(|managed| {
-            managed.relaunch_pending.is_some() && !managed.inhibited && managed.process.is_none()
+            managed.relaunch_pending.is_some()
+                && !managed.inhibited
+                && managed.process.is_none()
+                && managed.pending_probe.is_none()
         })
     }
 
@@ -2715,6 +2721,14 @@ impl EngineController {
         let routes = managed.routes.clone();
         let _transition = routes.transition.lock().await;
         let result = async {
+            if matches!(
+                command,
+                EngineCommand::Start | EngineCommand::Stop { .. } | EngineCommand::Restart { .. }
+            ) {
+                managed
+                    .retry_probe_stop(paths, &mut self.last_probe)
+                    .await?;
+            }
             let affected_runs = match command {
                 EngineCommand::Status => Vec::new(),
                 EngineCommand::CleanCache => {
@@ -2793,6 +2807,7 @@ impl Managed {
     }
 
     async fn confirm_retired(&mut self) -> Result<()> {
+        self.ensure_probe_stopped()?;
         if let Some(engine) = &self.retired {
             engine.confirm_worker_exit().await.map_err(state_error)?;
             self.retired = None;
@@ -2810,6 +2825,7 @@ impl Managed {
     }
 
     fn release_retired(&mut self) -> std::result::Result<(), ProtocolError> {
+        self.ensure_probe_stopped()?;
         if let Some(engine) = &self.retired
             && !engine.workers_exited()
         {
