@@ -270,6 +270,7 @@ impl Executor {
                 &[Spawn, FileRead]
             }
             "write" | "edit" => &[FileWrite],
+            "media_setup" => &[FullAccess],
             "bash" | "background_jobs" | "git_integrate" | "git_worktree" => &[Shell, FileWrite],
             "agent_spawn" | "agent_follow_up" => &[Spawn],
             "agent_send" if arguments.is_some_and(|arguments| arguments["kind"] == "redirect") => {

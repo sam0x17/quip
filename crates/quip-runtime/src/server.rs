@@ -263,6 +263,7 @@ pub struct ServeOptions {
     /// The foreground daemon's helper implements `__shell-guard` as
     /// well as `__exec-gate`, including for model commands.
     pub guard_model_shells: bool,
+    pub media_installer: Option<crate::MediaInstaller>,
     pub execution: Option<ExecutionConfig>,
     pub managed_omlx: Option<ManagedOmlxPlan>,
     pub managed_llama: Option<ManagedLlamaPlan>,
@@ -547,6 +548,7 @@ async fn serve_inner(
         // A managed engine resolved its receipt when it launched, and does
         // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
+            config.media_installer = options.media_installer;
             config.apply_capacity_receipt(&paths.state);
         }
         // `auto_probe = "idle"` is read from the settings the daemon
@@ -1414,6 +1416,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let pid = peer.pid();
     let tool_connection = quip_tools::is_tool_process(pid);
     let mut offered = None;
+    let mut media_offer = None;
     if peer.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
@@ -1667,6 +1670,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
             _ => None,
         };
+        let media_decision = match &request.action {
+            ClientAction::AgentCommand(command) => match command.command {
+                AgentUserCommand::DecideMedia { review, allow } => {
+                    Some((command.session_id, review, allow))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let decision = match &request.action {
             ClientAction::AgentCommand(command) => match command.command {
                 AgentUserCommand::DecideModel { review, allow } => {
@@ -1752,7 +1764,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 Err(secret_review::denied())
             }
         } else if (matches!(&request.action, ClientAction::AgentCommand(command)
-                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
+                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. } | AgentUserCommand::DecideMedia { .. }))
             || matches!(
                 &request.action,
                 ClientAction::SetChatModels(_) | ClientAction::DecideMemoryMigration { .. }
@@ -1796,6 +1808,21 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     "This terminal has no current Gent request for that chat.",
                 )
             })
+        } else if let Some((session, id, allow)) = media_decision {
+            if bound.is_none()
+                && media_offer == Some((session, id))
+                && mail_views
+                    .as_ref()
+                    .is_some_and(|views| views.decide_media(session, id, allow))
+            {
+                media_offer = None;
+                Ok(ServerResult::MediaDecisionRecorded)
+            } else {
+                Err(protocol(
+                    ErrorCode::Conflict,
+                    "This terminal has no matching media install request.",
+                ))
+            }
         } else if let Some((session, id, allow)) = decision {
             if bound.is_none()
                 && offered == Some((session, id))
@@ -2788,6 +2815,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 summary.gent_secret = gent.poll(session).await;
             }
             summary.child_model_review = views.poll_review(session);
+            (summary.media_review, summary.media_progress) = views.poll_media(session);
+            media_offer = summary.media_review.map(|r| (session, r.id));
             offered = summary.child_model_review.as_ref().map(|r| (session, r.id));
         }
         let result = match (result, &settings_hold) {

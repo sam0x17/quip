@@ -64,6 +64,8 @@ mod mcp;
 mod mcp_host;
 #[path = "turn_execution/measured.rs"]
 mod measured;
+#[path = "turn_execution/media.rs"]
+mod media;
 #[path = "turn_execution/memory.rs"]
 mod memory;
 #[path = "failure_matrix/memory.rs"]

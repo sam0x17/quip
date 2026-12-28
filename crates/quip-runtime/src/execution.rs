@@ -56,6 +56,14 @@ use tokio::{
     task::{Id, JoinError, JoinSet},
 };
 
+/// The daemon host supplies the installer. The model can choose only the
+/// kind. The daemon creates the private directory after terminal approval.
+pub type MediaInstaller = fn(
+    PathBuf,
+    MediaKind,
+    tokio::sync::watch::Sender<MediaProgress>,
+) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// Explicit endpoint configuration for development and externally managed engines.
 /// Managed settings and service ownership are added above this layer.
 #[derive(Clone)]
@@ -64,6 +72,7 @@ pub struct ExecutionConfig {
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
     pub exec_helper: PathBuf,
+    pub media_installer: Option<MediaInstaller>,
     pub base_system_prompt: String,
     /// Shared with each run, so a long prompt is not copied per turn.
     pub custom_system_prompt: Arc<str>,
@@ -303,6 +312,7 @@ impl ExecutionConfig {
                 ..RequestOptions::default()
             },
             exec_helper,
+            media_installer: None,
             base_system_prompt: quip_agent::context::DEFAULT_SYSTEM_PROMPT.into(),
             custom_system_prompt: Arc::default(),
             security: quip_types::SecurityPreferences::default(),

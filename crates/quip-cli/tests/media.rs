@@ -1,16 +1,18 @@
-//! Real stdio discovery and attachment handling, with local HTTP fixtures in
-//! place of model services. No daemon, model weights or credentials required.
+//! Real stdio discovery and attachment handling, with local HTTP fixtures and
+//! stub executables. No daemon, model weights or credentials required.
 use image::{ImageFormat, RgbImage};
 use quip_tools::{
     ArtifactSink, Cancellation, ObserverFuture, ProcessObserver, ToolContext, ToolError,
     ToolLimits,
     mcp::{McpEndpoint, McpSession},
 };
-use quip_types::{BlobRef, ContentBlock, ProcessIdentity, SessionId};
+use quip_types::{BlobRef, ContentBlock, JobId, ProcessIdentity, SessionId};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    fs,
     io::{Cursor, Read},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -57,7 +59,7 @@ impl ProcessObserver for Sink {
     }
 }
 
-fn client(root: &Path, session: SessionId, flag: &str, port: u16) -> McpSession {
+fn client(root: &Path, session: SessionId, flag: &str, value: impl ToString) -> McpSession {
     McpSession::new(
         "media".into(),
         McpEndpoint::Stdio {
@@ -66,12 +68,15 @@ fn client(root: &Path, session: SessionId, flag: &str, port: u16) -> McpSession 
                 "mcp".into(),
                 "media".into(),
                 flag.into(),
-                port.to_string().into(),
+                value.to_string().into(),
                 "--output-dir".into(),
                 root.join("output").into(),
             ],
             cwd: root.to_owned(),
-            environment: vec![("QUIP_SESSION_ID".into(), session.to_string().into())],
+            environment: vec![
+                ("HOME".into(), root.into()),
+                ("QUIP_SESSION_ID".into(), session.to_string().into()),
+            ],
             verify: Vec::new(),
         },
     )
@@ -201,9 +206,87 @@ async fn exercise(
             .join(session.to_string())
             .join(format!("{id}.{ext}"));
         assert!(text.contains(file.to_str().unwrap()));
-        assert_eq!(std::fs::read(file).unwrap(), expected);
+        assert_eq!(fs::read(file).unwrap(), expected);
     }
     resumed.close();
+}
+
+async fn managed_launch(kind: &str, program: &str, field: &str, command: &str) {
+    let home = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = home.path();
+    let executable = root.join(program);
+    let calls = executable.with_extension("calls");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut server = client(root, SessionId::new(), "--managed", kind);
+    let context = context(root);
+    let cancel = Cancellation::new();
+    let generate = format!("mcp__media__generate_{kind}");
+    let result = "mcp__media__media_result";
+    let tools = server.definitions(&cancel).await.unwrap();
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [generate.as_str(), result]);
+    assert!(!calls.try_exists().unwrap());
+
+    for (name, args) in [
+        (result, json!({"job_id": JobId::new()})),
+        (generate.as_str(), json!({(field): "   "})),
+    ] {
+        let rejected = server
+            .call_advertised_if(name, &args, &context, &cancel, || true)
+            .await
+            .unwrap();
+        assert!(rejected.is_error, "{rejected:?}");
+        assert!(!calls.try_exists().unwrap(), "{name} started the service");
+    }
+
+    // The stub exits before readiness, so a valid request reports startup failure.
+    let args = json!({(field): "summer rain"});
+    let reply = server
+        .call_advertised_if(&generate, &args, &context, &cancel, || true)
+        .await
+        .unwrap();
+    assert!(reply.is_error, "{reply:?}");
+    let [ContentBlock::Text { text, .. }] = reply.content.as_slice() else {
+        panic!("expected a startup error")
+    };
+    assert!(text.contains("could not start"), "{text}");
+    let recorded = fs::read_to_string(calls).unwrap();
+    assert_eq!(recorded.lines().count(), 1);
+    assert!(recorded.starts_with(command), "{recorded}");
+    assert!(server.close());
+}
+
+#[tokio::test]
+async fn media_managed_image_starts_only_for_a_valid_request() {
+    managed_launch(
+        "image",
+        "runtime/venv/bin/python",
+        "prompt",
+        "-s ComfyUI/main.py --listen 127.0.0.1 --port ",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn media_managed_music_starts_only_for_a_valid_request() {
+    managed_launch(
+        "music",
+        "acemusic",
+        "caption",
+        "serve --model flash --port ",
+    )
+    .await;
 }
 
 #[tokio::test]

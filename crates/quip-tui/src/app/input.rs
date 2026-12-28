@@ -317,7 +317,8 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
-        if self.migration_key(key, actions)
+        if self.media_key(key, actions)
+            || self.migration_key(key, actions)
             || self.wake_picker_key(key, actions)
             || self.queue_picker_key(key, actions)
         {
@@ -679,6 +680,7 @@ impl App {
         self.trust_open()
             || self.input.queue_picker.is_some()
             || self.input.wake_picker.is_some()
+            || self.media.open()
             || self.migration.review.is_some()
             || self.anonymous.prompt.is_some()
             || self.directory_prompt.is_some()

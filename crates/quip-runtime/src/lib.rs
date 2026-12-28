@@ -140,7 +140,7 @@ pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
 #[cfg(feature = "server")]
-pub use execution::{ExecutionConfig, JobConfig};
+pub use execution::{ExecutionConfig, JobConfig, MediaInstaller};
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};

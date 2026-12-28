@@ -1032,10 +1032,9 @@ pub fn tool_effect(name: &str) -> EffectKind {
         | "agent_mail_read"
         | "read_history"
         | super::memory::FINISH_REVIEW => EffectKind::ReadOnly,
-        "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "wake_timer"
-        | "agent_interrupt" | "agent_follow_up" | "git_integrate" | "git_worktree" => {
-            EffectKind::Mutating
-        }
+        "write" | "edit" | "media_setup" | "agent_spawn" | "agent_send" | "agent_wait"
+        | "wake_timer" | "agent_interrupt" | "agent_follow_up" | "git_integrate"
+        | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
     }
 }

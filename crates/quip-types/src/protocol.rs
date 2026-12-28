@@ -1252,6 +1252,7 @@ pub struct ServerResponse {
 pub enum ServerResult {
     SecretReview(Box<crate::secret_use::Reply>),
     ChildModelDecisionRecorded,
+    MediaDecisionRecorded,
     LaunchResourcesSet,
     PreviewUpdate,
     /// Whether the current generation was notified. The journal records delivery.

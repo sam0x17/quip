@@ -1011,6 +1011,14 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some(dock) = self.media_panel(width, height) {
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(review) = &mut self.migration.review {
             return Surface {
                 document,
@@ -1372,6 +1380,9 @@ impl App {
                         usize::from(width),
                     )
                 }));
+            }
+            if let Some(progress) = &summary.media_progress {
+                lines.extend(super::media::progress(progress, width));
             }
             // Put the decision after routine notices so the commands stay
             // next to the editor. Never clip the destination or billing.

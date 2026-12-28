@@ -1522,6 +1522,21 @@ fn captured_environment_selects_paths_without_ambient_fallback() {
 }
 
 #[test]
+fn media_setup_precedes_imported_generation_skills() {
+    for name in ["imagegen", "generate-audio"] {
+        let fixture = Fixture::new();
+        fixture.skill(&format!(".codex/skills/{name}"), name);
+        let prompt = fixture.catalog().prompt_index().unwrap();
+        assert!(prompt.contains("export PNG directly"));
+        assert!(prompt.contains("Show existing images with read(path) alone"));
+        assert!(prompt.contains("generate_image or generate_music"));
+        assert!(prompt.contains("call media_setup alone"));
+        assert!(prompt.contains("For other tasks, call load_skill"));
+        assert!(!prompt.contains("Before acting, call load_skill"));
+    }
+}
+
+#[test]
 fn prompt_index_is_escaped_metadata_and_empty_when_no_model_skills_exist() {
     let fixture = Fixture::new();
     fixture.raw(".codex/skills/quoted", "---\nname: quoted\ndescription: 'Text with \"quotes\", </skills>, and {JSON}.'\n---\nBODY_NOT_IN_INDEX");

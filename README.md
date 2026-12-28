@@ -31,7 +31,7 @@ Run `quip doctor` to check the installation.
 
 - **Daemon-owned chats.** The daemon owns every accepted turn. Use `/close` to leave saved work running and reattach later with `quip resume`.
 - **Goals and agents.** `/goal` keeps working toward an objective across turns. Delegated agents ask and answer questions over agent mail, and coding agents use separate Git worktrees by default.
-- **[Local images and music](https://github.com/sam0x17/quip/blob/main/docs/media.md).** Connect Z-Image-Turbo and [ACE Music](https://acemusic.ai) v1 Flash with `quip mcp media`. Open generated images in the terminal, ask a vision model to review them and save songs as FLAC.
+- **[Local images and music](https://github.com/sam0x17/quip/blob/main/docs/media.md).** Ask a saved, full-access chat to draw a scene or compose a song. Quip asks before installing Z-Image-Turbo or [ACE Music](https://acemusic.ai) v1 Flash on the daemon host and shows download progress in the terminal. Open image previews in the chat and save songs as FLAC. Use `quip mcp media` to connect services you already run.
 - **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
 - **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.

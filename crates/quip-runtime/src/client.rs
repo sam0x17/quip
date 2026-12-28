@@ -429,7 +429,7 @@ impl Client {
 
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
         if matches!(&request.action, ClientAction::AgentCommand(command)
-                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
+                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. } | AgentUserCommand::DecideMedia { .. }))
             && std::env::var_os(TOOL_PROCESS_VARIABLE).is_some()
         {
             return Ok(ServerResponse {

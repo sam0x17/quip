@@ -169,6 +169,11 @@ pub(crate) enum Action {
         review: CommandId,
         decision: GentSecretDecision,
     },
+    DecideMedia {
+        session_id: SessionId,
+        review: MediaReview,
+        allow: bool,
+    },
     DecideMemoryMigration {
         session_id: SessionId,
         prompt: String,
@@ -2224,6 +2229,14 @@ impl Worker {
                 .await;
                 Ok(())
             }
+            Action::DecideMedia {
+                session_id,
+                review,
+                allow,
+            } => {
+                Box::pin(self.decide_media(session_id, review, allow)).await;
+                Ok(())
+            }
             Action::DecideMemoryMigration {
                 session_id,
                 prompt,
@@ -2352,6 +2365,36 @@ impl Worker {
             return Ok(());
         }
         unreachable!("only inspection actions reach this reader")
+    }
+
+    async fn decide_media(&mut self, session_id: SessionId, review: MediaReview, allow: bool) {
+        let current = self
+            .attached
+            .as_ref()
+            .is_some_and(|s| s.id == session_id && s.parent_id.is_none())
+            && self.private_scope.is_none()
+            && self.anonymous.is_none()
+            && self.mailbox.as_ref().and_then(|m| m.media_review) == Some(review);
+        let message = if !current {
+            "This media setup request is no longer current."
+        } else {
+            let answer = ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                id: CommandId::new(),
+                session_id,
+                command: AgentUserCommand::DecideMedia {
+                    review: review.id,
+                    allow,
+                },
+            }));
+            let receipt = self.ask(answer).await;
+            self.refresh_mailbox(session_id).await;
+            match receipt {
+                Ok(ServerResult::MediaDecisionRecorded) if allow => "Starting local media setup…",
+                Ok(ServerResult::MediaDecisionRecorded) => "Media installation declined.",
+                _ => "Media decision unconfirmed. Check this chat before trying again.",
+            }
+        };
+        self.emit(Update::AgentNotice(message.into())).await;
     }
 
     // Only send the displayed prompt to its original chat. Like inspection,
@@ -2890,6 +2933,7 @@ impl Worker {
             | Action::InspectPrompt { .. }
             | Action::AgentActivity { .. }
             | Action::GentDecision { .. }
+            | Action::DecideMedia { .. }
             | Action::DecideMemoryMigration { .. }
             | Action::ReadResources(_)
             | Action::Reload(_)

@@ -36,6 +36,7 @@ pub(crate) mod listing;
 mod live_agents;
 mod login;
 mod mcp;
+mod media;
 mod memory_migration;
 mod models;
 mod patches;
@@ -1423,6 +1424,7 @@ struct App {
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
     migration: memory_migration::Migration,
+    media: media::Panel,
     update_notes: Option<update_notes::Notes>,
     /// This chat's extension commands, without names reserved by built-ins.
     extension_commands: Vec<ExtensionCommandInfo>,
@@ -1640,6 +1642,7 @@ impl Default for App {
             profile: None,
             resources: ResourceInventory::default(),
             migration: Default::default(),
+            media: Default::default(),
             update_notes: None,
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
@@ -2207,6 +2210,7 @@ impl App {
                 if self.restoring_inputs
                     || self.input.queue_picker.is_some()
                     || self.input.wake_picker.is_some()
+                    || self.media.open()
                     || self.migration.review.is_some()
                     || self.restart.open()
                 {
@@ -2298,6 +2302,7 @@ impl App {
                 (false, redraw)
             }
             Event::Resize(width, height) => {
+                self.media.disarm();
                 self.hide_terminal_notice();
                 self.removal_visible(false);
                 self.restart.visible(false);
@@ -2307,6 +2312,7 @@ impl App {
                 (false, true)
             }
             Event::FocusLost => {
+                self.media.disarm();
                 self.terminal_unfocused = true;
                 self.hide_terminal_notice();
                 self.removal_visible(false);
@@ -2325,6 +2331,7 @@ impl App {
                             || self.gent.busy()
                             || self.models.removal.is_some()
                             || self.restart.open()
+                            || self.media.open()
                             || self.reduction_open()
                             || self.terminal_notice().is_some()));
                 (false, redraw)
@@ -2337,6 +2344,7 @@ impl App {
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
+        self.media.disarm();
         self.gent.lost_terminal();
         self.close_image_viewer();
         self.cancel_early_enter();
@@ -2362,6 +2370,9 @@ impl App {
         use crossterm::event::MouseButton;
         if self.restart.open() {
             return false;
+        }
+        if self.media.open() {
+            return self.media_mouse(mouse);
         }
         if let Some(review) = &mut self.migration.review {
             return match mouse.kind {
@@ -2682,6 +2693,7 @@ impl App {
                 self.input_queue = None;
                 self.input.queue_picker = None;
                 self.input.wake_picker = None;
+                self.media = Default::default();
                 self.migration.review = None;
                 self.goal = None;
                 self.goal_loaded = false;
@@ -3409,6 +3421,8 @@ impl App {
                     }
                     let readings_changed = self.mailbox.as_ref().map(|m| &m.monitor_readings)
                         != summary.as_ref().map(|m| &m.monitor_readings);
+                    self.media
+                        .refresh(summary.as_deref().and_then(|m| m.media_review));
                     self.mailbox = summary;
                     if readings_changed {
                         self.sync_monitor_readings();
@@ -3676,6 +3690,7 @@ impl App {
             self.input_queue = None;
             self.input.queue_picker = None;
             self.input.wake_picker = None;
+            self.media = Default::default();
             self.migration.review = None;
             self.restoring_inputs = false;
             self.shells.clear();

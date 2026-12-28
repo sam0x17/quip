@@ -52,7 +52,7 @@ fn default_duration() -> u16 {
     30
 }
 
-fn request(arguments: Value) -> Result<Value> {
+pub(super) fn request(arguments: Value) -> Result<Value> {
     if !arguments.is_object() || arguments.get("seed").is_some_and(Value::is_null) {
         return Err("Invalid music arguments");
     }
@@ -144,8 +144,7 @@ fn submitted(session: &Value) -> Result<String> {
     Ok(id.to_owned())
 }
 
-pub(super) async fn start(service: &Service, arguments: Value) -> Result<String> {
-    let body = request(arguments)?;
+pub(super) async fn start(service: &Service, body: Value) -> Result<String> {
     let identity = service.get("/api/identity").await?;
     if identity["service"] != "acemusic" || identity["version"] != "0.4.2" || !local(&identity) {
         return Err(LOCAL_FLASH);

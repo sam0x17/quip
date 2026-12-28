@@ -3,6 +3,7 @@
 mod approval;
 mod external;
 mod inspection;
+mod media;
 mod memory;
 use crate::chat_memory::{Memory, Working};
 mod schedule;
@@ -61,6 +62,7 @@ pub(super) struct Coordination {
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
     approvals: approval::Pending,
+    media: media::Setup,
     pub(super) gent_reviews: crate::mcp::Reviews,
     reviews: secrets::Registry,
     spawn_lock: Mutex<()>,
@@ -98,6 +100,7 @@ impl Coordination {
             blobs,
             signal: Arc::new(Notify::new()),
             approvals: approval::Pending::default(),
+            media: media::Setup::new(paths, config),
             gent_reviews: crate::mcp::Reviews::default(),
             reviews: secrets::Registry::default(),
             spawn_lock: Mutex::new(()),
@@ -943,6 +946,12 @@ impl CoordinatedTools for ModelCoordination {
         service.available().then_some(service)
     }
 
+    fn supports_media_setup(&self) -> bool {
+        self.coordination.media.installer.is_some()
+            && self.coordination.saved_settings.is_some()
+            && self.coordination.approvals.attached(self.session)
+    }
+
     fn supports_wake_timers(&self) -> bool {
         self.wake_timers
     }
@@ -1114,6 +1123,11 @@ impl CoordinatedTools for ModelCoordination {
                             child.id
                         )),
                     }
+                }
+                CoordinatedCall::MediaSetup(kind) => {
+                    coordination
+                        .install_media(session, kind, &cancellation)
+                        .await?
                 }
                 CoordinatedCall::BackgroundJobs => {
                     let Some(host) = self.tool_context.jobs.as_ref() else {
@@ -1591,7 +1605,7 @@ impl Supervisor {
         let parent = request.session_id;
         let actor = AgentActor::User;
         let result = match request.command {
-            User::DecideModel { .. } => {
+            User::DecideModel { .. } | User::DecideMedia { .. } => {
                 return Err(protocol(
                     ErrorCode::InvalidRequest,
                     "Expected an attached terminal for this decision",

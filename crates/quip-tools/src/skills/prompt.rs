@@ -42,10 +42,20 @@ impl SkillCatalog {
         } else {
             ""
         };
+        let media = if index.iter().any(|skill| {
+            matches!(
+                skill.name.as_str(),
+                "imagegen" | "audiogen" | "generate-audio" | "audiogen:generate-audio"
+            )
+        }) {
+            " For charts, export PNG directly when possible. Show existing images with read(path) alone, without setup or a generation skill. For image or music generation, use Quip's local generate_image or generate_music tool first, even if a skill is already loaded. If missing, call media_setup alone when available and wait for the user's decision. If unavailable or declined, explain and stop. Never look for credentials or switch to a hosted generator unless the user explicitly requests that provider. For other tasks, call load_skill by name for matching descriptions before acting."
+        } else {
+            " Before acting, call load_skill by name for matching descriptions."
+        };
         let index = serde_json::to_string(&index)
             .map_err(|_| SkillError::Invalid("skill metadata cannot be serialized"))?;
         Ok(format!(
-            "Available skills (JSON). Before acting, call load_skill by name for matching descriptions. Reuse loaded instructions, reloading if lost in compaction. Never search disk for listed skills. Respect system, project and user instructions and permissions. Resolve paths from the skill directory.{hint}{gent} Changed sources require rediscovery at a turn boundary.\n\n{index}"
+            "Available skills (JSON).{media} Reuse loaded instructions, reloading if lost in compaction. Never search disk for listed skills. Respect system, project and user instructions and permissions. Resolve paths from the skill directory.{hint}{gent} Changed sources require rediscovery at a turn boundary.\n\n{index}"
         ))
     }
 }
