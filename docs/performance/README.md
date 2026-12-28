@@ -39,7 +39,7 @@ records that binary's hash and its feature digest.
 | --- | --- | --- | --- |
 | B1 | `attach.resume_direct` p95 | < 500 ms | Daemon running and idle; the fixture was attached once before (page cache and dynamic loader warm). t0 = the harness spawns `quip resume <ID>` (fullscreen, 120x40 PTY). t1 = arrival of the PTY chunk after which the emulated screen shows the target session's tail marker and the editor's top border. 3 warm-ups, then 30 samples. Tracing off |
 | B1a | `attach.resume_regular` p95 | < 500 ms | The same with `--tui-mode=regular` |
-| B1-xl | `attach.resume_direct_xl` p95 | < 500 ms | B1 on `xl` (10M tokens), the largest history whose token totals the footer counts before the chat is shown |
+| B1-xl | `attach.resume_direct_xl` p95 | < 500 ms | B1 on `xl` (10M tokens). The timer stops when the tail marker and editor border appear. Footer totals can finish later. |
 | B1b | `attach.continue` p95 | < 500 ms | `quip continue` in the fixture's project directory on a 20-session host. The predicate is the target's own marker, so attaching any other chat, or a new one, times out and fails |
 | B1b-deep | `attach.continue_deep` p95 | < 500 ms | The same on `host-heavy`, where 4,000 newer sessions in other directories precede the target |
 | B1c | `attach.picker_open` p95 | < 500 ms | `quip resume` with no chat: t1 = arrival of the chunk after which the picker shows its title and its first row, selected, is a fixture chat (the newest in the picker's order) |
@@ -416,7 +416,7 @@ built with `cargo build -p quip-cli --locked`:
 
 | Fixture | Cases |
 | --- | --- |
-| `tail` | `rss.idle_fresh` (5 s), `attach.resume_direct` (5), `attach.resume_regular` (2), `keystroke.idle_full_window` (50), `keystroke.streaming_text` (20), `mail.wake_claim` (3, informational) |
+| `tail` | `rss.idle_fresh` (5 s), `attach.resume_direct` (5), `attach.resume_regular` (2), `keystroke.idle_full_window` (50), `keystroke.streaming_text` (20), `mail.wake_claim` (3), `stream.delta_to_screen` (20) |
 | `host@20`, daemon without `HOME` | `attach.continue` (3) |
 | `host@200` | `attach.picker_open` (3) |
 
@@ -424,10 +424,27 @@ built with `cargo build -p quip-cli --locked`:
 
 | Fixture | Cases |
 | --- | --- |
-| `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s); `mail.wake_claim` (30, informational) |
+| `long` | `rss.idle_fresh` (30 s); `attach.resume_direct`, `attach.resume_regular` (30 each); `keystroke.idle_full_window`, `keystroke.idle_burst` (500 each); `keystroke.large_draft` (200, after a 1 MiB paste); `keystroke.transcript_search` (100); `keystroke.regular_mode_idle_full_window` (300); `narrow.attach.resume_direct` (30) and `narrow.keystroke.idle_full_window` (100) at 40x12, informational; `keystroke.streaming_text`, `keystroke.streaming_tools`, `keystroke.regular_mode_streaming_tools` (300 each); `rss.idle_after_activity` (30 s); `mail.wake_claim` (30), `stream.delta_to_screen` (100), `load.resume_direct` (30) |
 | `host@20` | `attach.continue`, `attach.in_tui_switch` (30 each) |
 | `host-heavy` | `attach.continue_deep`, `attach.picker_open`, `attach.picker_select` (30 each); `keystroke.picker_search` (100) |
 | `xl` | `attach.resume_direct_xl` (30) |
+
+Two additional cases report latency without a time budget. Errors, missing
+observations and timeouts still count against their `check.*` results.
+
+- `--only stream` measures a separate turn. Every seventh delta carries a
+  distinct glyph. The harness pairs each write with the first terminal
+  chunk that makes the glyph visible, even when several appear together.
+  The report includes `stream.glyphs_before_end`, the number visible before
+  the fake backend finished. The raw samples give both timestamps.
+- `--only load` in full mode runs the direct attach with three warm-ups and
+  30 timed samples. Sixteen connections refresh the chat every 250 ms.
+  Each requests session activity, branch, active run and mail summary.
+  A separate connection reads the session at the same cadence. After
+  priming all connections, the harness records every metadata read during
+  both warm-ups and timed cycles. `load.get_session_activity` pools the
+  sixteen clients and `load.get_session` measures the separate probe.
+  Both report per-request p95. Late ticks are skipped.
 
 Full mode then runs the allocation pass: every `__alloc-probe` scenario
 once on `medium`, `long` and `xl`, and `export_html` on `long`, each against
@@ -450,7 +467,7 @@ Both then run the traced pass (see Tracing under Methodology): smoke on
 Full-mode attach and mail cases start with three untimed warm-ups; the
 narrow case and smoke's attach and mail cases start with one. Cases run in
 the order listed. A case that runs turns (the streaming keystroke cases,
-`rss.idle_after_activity` and `mail.wake_claim`) is the last on its copy of
+`rss.idle_after_activity`, `mail.wake_claim` and `stream.delta_to_screen`) is the last on its copy of
 the fixture: the next case gets a new copy and daemon. Each `rss.*` case also reports `cpu.idle`. Every run also reports
 `pty.exec_calibration`, informational: the time from spawning
 `quip-perf __pty-exec /usr/bin/true` on a pseudo-terminal to its exit (5
@@ -501,8 +518,10 @@ and every failure and exits 0; the measuring commands are the gate.
   judging a past run by today's baseline.
 - `--publish <RUN> <DESTINATION>` also writes
   `<DESTINATION>/<YYYY-MM-DD>-<profile-id>-<git short>.md` and its `.json`
-  sidecar and regenerates the index at the end of this file. A different report
-  under the same name needs `--replace`.
+  sidecar and regenerates the index at the end of this file. Live runs add
+  `-live` before both extensions so you can publish full and live results
+  from one build on the same day. Replacing a report with the same name
+  requires `--replace`.
 - `--check <PATH>...` checks published reports and baselines, and this file's
   index when given `docs/performance`, and exits 1 on any problem. A
   publication must be named after its sidecar, at most 256 KiB (a full run
@@ -635,7 +654,7 @@ default cache. Case IDs are the same at both scales.
 | `projection` | `load_context/{medium,long-active}` through the daemon's journal worker (`quip_runtime::bench::journal`); `load_context_repeat/10_steps`; `project_native/long-active` from memory; `context_costs/images_12` with cold image sizes; `request_body/long-active` (`quip_models::bench`); `read_branch_walk/long`, every page to the root | `medium`, `long-active`, `long` |
 | `stream` | `sse_decode/{text,reasoning,tool_args_1mib}/{1,64,1024,16384}` (64 KiB of text or reasoning, one delta per token; 1 MiB of tool arguments in 64-byte fragments; fed in chunks of that many bytes); `assemble/tool_fragments`; `provider_e2e` (8 KiB of text from the fake backend at its maximum rate, through `OpenAiProvider::stream`) | none |
 | `mail` | `store_send/1kib` (`Command::SendMail`); `store_read_consume` (1,000 messages, pages of 100); `daemon_send_rtt` (`SendMail` over the socket) | `long` |
-| `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (historical ID for the newest 100 nodes of `long`, about 74 KB), `read_branch_near_page_limit` (16 nodes within 16 KiB of 2 MiB), `poll_load/{1,4,16}_tuis` (one 250 ms tick of each idle TUI, as `quip-tui`'s `Worker::refresh` sends it: the chat, its branch, its active run and its mail summary); `poll_load/{1,4,16}_tuis_working` (the same tick while a turn runs, which adds the queued input and the turn preview); `attach_sequence` (`Worker::attach` on a new connection: bind, the branch, one 100-node page, the active run, chat models, resources and queued input, with the extension commands listed on a second connection); `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
+| `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (historical ID for the newest 100 nodes of `long`, about 74 KB), `read_branch_near_page_limit` (16 nodes within 16 KiB of 2 MiB), `poll_load/{1,4,16}_tuis` (one 250 ms tick of each idle TUI, as `quip-tui`'s `Worker::refresh` sends it: the chat, its branch, its active run and its mail summary); `poll_load/{1,4,16}_tuis_working` (the same tick while a turn runs, which adds the queued input and the turn preview); `attach_sequence` and `attach_sequence_compact` (new connection and one history page), `frame_limit` (one 8 MiB frame over a socket pair), `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
 | `store` | `session_card/{small,long}`, `picker_card/small` (one idle saved chat with goal and mail checks); `session_stats/long`; `read_session_tree/long_deep_page` (the last page); `append_node` (one user message committed) | `small`, `long` |
 | `search` | `transcript_index/{build,search}/{80,120,200}` (Ctrl+Shift+F over a saturated window's rendered transcript at that width: a new index and its first match, then a changed query against the built index); `picker_filter/4096` (the picker's query over 4,096 chats); `tree_filter/20k` (a `/tree` query key over 20,000 entries); `native_grep/synthetic_repo_20k_files` (the model's `grep` tool over 20,000 files of about 2 KiB) | `tail` |
 | `tui` | `frame/idle_key` (a key typed or deleted in an idle chat, and its frame); `frame/append_commit` (the worker's history window after a commit, and its frame); `frame/preview_stream` (a streamed preview and its frame); `frame/resize` (between 120 and 100 columns); `attach_replace/100_nodes` (another chat's 100 nodes replace the window); `editor/type_at_end_1mib` (a key at the end of a 1 MiB draft); `inline_document/compare` (regular mode's document built and compared with the previous one) | `tail` |
@@ -656,6 +675,19 @@ TUI's. `poll_load_daemon_cpu/{1,4,16}_tuis` sends the idle rounds to
 `quip-perf __daemon` in a process of its own and reports that process's CPU
 time in place of wall time, so its "time" per iteration is daemon CPU per
 round.
+
+The two attach cases bind a chat, fetch the branch, the newest 100 nodes,
+the active run, chat models, resources and queued input, and list extension
+commands on a second connection. They exclude trust checks, tool summaries
+and background totals. The historical `attach_sequence` keeps the original
+newest-first response. `attach_sequence_compact` requests a compact page
+and puts either response format in chronological order, as the TUI does.
+
+`frame_limit` times encoding, writing, reading and decoding one JSON string
+across a Unix socket pair. Each transfer fills the 8 MiB frame limit,
+including both quotes and the newline. The harness prepares the string
+and sockets before timing. The separate `read_branch_near_page_limit`
+case measures a real daemon request near the 2 MiB history page limit.
 
 On Linux, a short sample can start and finish between CPU clock ticks.
 Quip uses Criterion's flat sampling for these three CPU cases so every
@@ -682,12 +714,9 @@ bounds as new nodes arrive, so one page is the most it ever holds; the
 transcript's own limits of 200 nodes and 2 MiB are not reached. At test scale the picker has 256 chats, the tree 1,000 entries,
 the draft 64 KiB and the repository 500 files.
 
-Not yet measured: `GetSession` p95 under `poll_load`, which is a latency
-percentile inside a run rather than a criterion time and comes with the
-scenario runner; `poll_load` while a turn streams, which needs a daemon with
-an executor and the fake backend; `preview_append_tail`, whose code is
-private to the executor; and `check_record` counter overhead, which comes
-with the counter. The `AgentCommand` send of a coordinated agent wakes its
+The `load` scenario measures request latency while idle clients poll.
+Open measurements include polling during a streaming turn, the executor's
+`preview_append_tail` and `check_record` counter overhead. The `AgentCommand` send of a coordinated agent wakes its
 recipient into a model turn, so it is measured with the turn it starts, in
 the `mail.wake_claim` scenario (see Mail wake under Methodology), which
 reports its round trip as `send_ms`.
@@ -735,7 +764,7 @@ cpuset.
 A raw run lives in `.local/perf/<UTC timestamp>-<profile-id>-<git short>/`
 with `report.json`, `report.md`, its samples and traces. A published report is
 `reports/<YYYY-MM-DD>-<profile-id>-<git short>.md` plus a `.json` sidecar with
-summary statistics only.
+summary statistics only. Live publications end in `-live.md` and `-live.json`.
 
 The JSON format is `quip-perf-report/1`. Its sections are: `mode`,
 `qualified` and `unqualified_reasons`; the `command`; `build`; `hardware`;
@@ -839,9 +868,9 @@ nothing.
 | Frame throttle 16 ms, work tick 33 ms (a fixed 33 ms draw interval before PF10) | `crates/quip-tui/src/app/schedule.rs` | B2, B2f, B3c |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md) with the fixed interval: idle keys p95 1.3 ms, keys during a stream p95 32.6 to 41.0 ms, `frame.build` p95 28.2 ms, idle CPU 0.92%. [2026-12-12 after PF10](reports/2026-12-12-mac-m5max-128g-8b7eea8.md): keys during a stream p95 1.4 to 3.4 ms, `frame.build` p95 1.1 ms, `frame.build.update` p95 18.0 ms, idle CPU 0.5% ([before](reports/2026-12-12-mac-m5max-128g-89c5fb1.md): 32.1 to 48.6 ms, 29.4 ms, 33.0 ms, 0.5%) |
 | Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): idle CPU 0.92% (daemon 0.80%, TUI 0.12%), `poll_load` rounds 0.58 ms for 1 TUI and 4.6 ms for 16; B2s not measured yet |
 | Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): `tick` p95 0.78 ms; B2s not measured yet |
-| Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load |  | Not measured: the microbenchmarks report medians, and no attach runs beside polling TUIs |
+| Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `load.get_session_activity`, `load.get_session`, `load.resume_direct` |  | The scenario measures request and attach p95 during idle polling. No qualified timing yet. |
 | `SESSION_LIMIT` 4096, `MAX_SESSION_CARDS` 100 per card request, 30 s for one | `crates/quip-tui/src/network/picker.rs`; `crates/quip-types/src/protocol.rs` | B1c, B1d |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): B1c p95 2,914 ms on `host-heavy`, over its budget; B1d p95 34.7 ms. [2026-12-13 after PF14](reports/2026-12-13-mac-m5max-128g-54d3564.md): B1c p50 1,313 ms and p95 1,479 ms, still over it, B1d p95 36.8 ms ([before](reports/2026-12-13-mac-m5max-128g-0fc46e9.md): 1,656 and 1,963 ms, 38.6 ms); the cards' mail badges take about 1 s of it. [Linux after badge changes](reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md) measured 326.1 ms p95 for B1c and 23.4 ms for B1d |
-| `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.read_branch_near_page_limit` |  | The case checks the size of the serialized node array near the 2 MiB page limit. Native framing tests cover the 8 MiB limit including the newline. No 8 MiB timing yet. |
+| `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.frame_limit` |  | The case includes the newline in the 8 MiB limit. No qualified timing yet. |
 | `RequestOptions` text, message and image bounds | `crates/quip-agent/src/bridge.rs` | harness time on `long-active` |  | [2026-12-11](reports/2026-12-11-mac-m5max-128g-63e3211.md): 220 ms loading context, 15 ms preparing and 28 ms sending requests in a 16.8 s turn |
 
 ## Hardware requirements

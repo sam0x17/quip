@@ -488,6 +488,11 @@ There are four kinds of case:
   turns and opens and closes the picker, `/tree` and `/session`. The
   terminal's output during the window (`output_chunks`, `output_bytes`) is
   the redraw measure until the client marks its frames, and must be none.
+- `stream` pairs each marker in a separate fake response with the first
+  terminal output chunk that displays it. It records 20 samples in smoke
+  and 100 in full mode.
+- `load` times direct attaches while 16 clients refresh the same chat. It
+  records individual metadata request latencies and runs in full mode only.
 - `mail` (`mail.wake_claim`) uses no terminal. It creates a root chat over
   the socket and spawns a coordinated child of it, which the fake backend's
   short answers finish. Each cycle asks the child a question as the parent

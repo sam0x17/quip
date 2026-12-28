@@ -70,8 +70,8 @@ Usage: quip-perf smoke --quip-bin <PATH> [OPTIONS]
 Runs CI's smoke scenarios (performance design 4.13) against <PATH>, a quip
 binary built on its own (cargo build -p quip-cli --locked): attach on tail
 (direct and regular mode), 50 idle and 20 streaming keystrokes, a 5 s idle
-footprint sample and 3 wakes of a coordinated child by user mail, quip
-continue on a 20-session host whose daemon has no HOME, and 3 picker opens
+footprint sample, 3 wakes of a coordinated child by user mail, 20 streamed
+glyphs, quip continue on a 20-session host without HOME and 3 picker opens
 on a 200-session host. Every scenario runs the real daemon on a copy of a
 synthetic fixture, against a fake model backend, and all but the mail wakes
 under a 120x40 pseudo-terminal. Then a traced pass runs the daemon and a
@@ -110,8 +110,8 @@ Usage: quip-perf run --mode <MODE> --quip-bin <PATH> [OPTIONS]
 Runs the terminal scenarios of <MODE> against <PATH>. full measures every
 attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
 and host-heavy, and the direct attach again on xl (B1-xl), with 40x12
-variants and 30 wakes of a coordinated child by user mail on long that are
-only reported, then an allocation pass that
+variants, 30 mail wakes, 100 streamed glyphs and 30 attaches under polling
+load on long. Those timings are informational. The allocation pass then
 probes what a client allocates to attach and render on medium, long and xl
 (B4, B4a, B4t), then a traced pass on medium, long and xl for frame times
 (B2f), idle frames and attach requests (B4i), and on
@@ -219,7 +219,8 @@ compares it with its hardware profile's baseline and redacts it. By default
 it rewrites the input and its .md page. With --publish it only rewrites a
 raw report.json. Sidecars and file symlinks serve as inputs only.
 Publication writes <DESTINATION>/<date>-<profile-id>-<git short>.md and
-its .json sidecar and refreshes the index in the README beside <DESTINATION>.
+its .json sidecar. Live runs add -live before both extensions. Publishing
+refreshes the index in the README beside <DESTINATION>.
 
 Options:
       --ingest-criterion <DIR>  Replace the microbenchmark results with
@@ -231,8 +232,8 @@ Options:
                                 rewrite a published report as this build
                                 writes it
       --publish                 Publish the run into <DESTINATION>
-      --replace                 Overwrite a different publication with the
-                                same date, profile and commit
+      --replace                 Overwrite a different report with the same
+                                publication filename
       --check                   Check published reports and baselines (files,
                                 or directories searched for .json files) and
                                 the README index; exit 1 on any problem

@@ -1,15 +1,15 @@
 //! The terminal scenarios of `quip-perf smoke` and `quip-perf run`
 //! (performance design 4.6.3, 4.6.4, 4.9 and 4.13): attach (B1), keystrokes
-//! (B2), the idle footprint and CPU (B3, B3a, B3c) and agent mail's wake
-//! (`mail.wake_claim`).
+//! (B2), streamed glyphs (B2s), idle footprint and CPU (B3, B3a, B3c)
+//! and agent mail's wake (`mail.wake_claim`).
 //!
 //! A [`Plan`] lists [`Case`]s by fixture. Cases run on a [`Bench`]: a copy of
 //! the fixture's state, the fake backend and the real `quip` daemon. A case
 //! that runs turns changes its copy, so the next case gets a new one
 //! ([`Group::benches`]). Every terminal case starts `quip` on a new
 //! pseudo-terminal and waits for screen predicates ([`crate::screen`]).
-//! Latencies run from just before the harness acts (a spawn or a write) to
-//! the arrival of the output after which the predicate held. The mail case
+//! Latencies run from a spawn, key write or completed delta write to the
+//! arrival of the output after which the predicate held. The mail case
 //! talks to the daemon's socket instead (`mail.rs`). `quip-perf live`
 //! ([`live`]) runs its turns over the socket on a bench whose daemon talks to
 //! a real engine through the recording proxy.
@@ -30,6 +30,8 @@ mod idle;
 mod keys;
 pub mod live;
 mod mail;
+mod polling;
+mod stream;
 mod timing;
 mod traced;
 
@@ -79,6 +81,8 @@ pub const IDLE_BUDGET_MIB: f64 = 150.0;
 pub enum Kind {
     /// `quip resume <target>` until the tail marker and the editor show.
     ResumeDirect,
+    /// Direct attach alongside idle refreshes on sixteen other connections.
+    ResumeUnderLoad,
     /// `quip continue` in the project directory, until the target's marker
     /// shows.
     Continue,
@@ -93,6 +97,8 @@ pub enum Kind {
     InTuiSwitch,
     /// Keys typed into an input, each until it is drawn.
     Keys(Keys),
+    /// From a fake backend delta's last byte to its glyph on the screen.
+    DeltaToScreen,
     /// The idle footprint and CPU of the daemon and terminal (B3, B3c).
     IdleFresh,
     /// The same after turns, the picker, the tree and `/session` (B3a).
@@ -109,6 +115,7 @@ impl Kind {
         matches!(
             self,
             Kind::Keys(Keys::StreamingText | Keys::StreamingTools)
+                | Kind::DeltaToScreen
                 | Kind::IdleAfterActivity
                 | Kind::WakeClaim
         )
@@ -144,7 +151,7 @@ pub struct Case {
     pub size: Size,
     /// Untimed cycles before the samples (attach scenarios).
     pub warmups: usize,
-    /// Samples: attaches, keys, or seconds of idle sampling.
+    /// Attaches, keys, streamed glyphs, mail wakes or seconds of idle sampling.
     pub samples: usize,
 }
 
@@ -224,9 +231,9 @@ pub struct Plan {
 
 impl Plan {
     /// CI's smoke run (design 4.13): `tail` with 5 attaches, 50 idle and 20
-    /// streaming keystrokes, a 5 s idle sample and 3 mail wakes; `quip
-    /// continue` on a 20-session host whose daemon has no `HOME`; 3 picker
-    /// opens on a 200-session host.
+    /// streaming keystrokes, a 5 s idle sample, 3 mail wakes and 20 streamed
+    /// glyphs. `quip continue` on a 20-session host whose daemon has no
+    /// `HOME` and 3 picker opens on a 200-session host.
     pub fn smoke() -> Self {
         Self {
             groups: vec![
@@ -245,6 +252,7 @@ impl Plan {
                             20,
                         ),
                         Case::new("mail.wake_claim", Kind::WakeClaim, 1, 3),
+                        Case::new("stream.delta_to_screen", Kind::DeltaToScreen, 0, 20),
                     ],
                 },
                 Group {
@@ -265,8 +273,8 @@ impl Plan {
 
     /// The full local run (design 3 and 4.6): every budget scenario on
     /// `long`, a 20-session host and `host-heavy`, the direct attach again on
-    /// `xl`, whose whole history the footer's totals count, plus 40x12
-    /// variants and mail wakes on `long` that are only reported.
+    /// `xl`, plus the informational narrow-terminal, mail, polling and
+    /// streaming cases on `long`.
     pub fn full() -> Self {
         let keys = |id: &str, keys: Keys, samples| Case::new(id, Kind::Keys(keys), 0, samples);
         Self {
@@ -296,6 +304,8 @@ impl Plan {
                         .regular(),
                         Case::new("rss.idle_after_activity", Kind::IdleAfterActivity, 0, 30),
                         Case::new("mail.wake_claim", Kind::WakeClaim, 3, 30),
+                        Case::new("stream.delta_to_screen", Kind::DeltaToScreen, 0, 100),
+                        Case::new("load.resume_direct", Kind::ResumeUnderLoad, 3, 30),
                     ],
                 },
                 Group {
@@ -914,17 +924,22 @@ fn qualify(report: &mut Report, options: &RunOptions) {
 }
 
 fn run_case(bench: &Bench, case: &Case, recorder: &Recorder, report: &mut Report) -> Collected {
-    let sampler = (case.id.split('.').next() != Some("narrow"))
-        .then(|| bench.daemon_pid())
-        .flatten()
-        .map(|daemon| hostinfo::ScenarioSampler::start(&[daemon]));
+    let sampler = (!matches!(
+        case.id.split('.').next(),
+        Some("narrow" | "stream" | "load")
+    ))
+    .then(|| bench.daemon_pid())
+    .flatten()
+    .map(|daemon| hostinfo::ScenarioSampler::start(&[daemon]));
     let collected = match case.kind {
         Kind::ResumeDirect
         | Kind::Continue
         | Kind::PickerOpen
         | Kind::PickerSelect
         | Kind::InTuiSwitch => attach::run(bench, case, recorder),
+        Kind::ResumeUnderLoad => polling::run(bench, case, recorder),
         Kind::Keys(keys) => keys::run(bench, case, keys, recorder),
+        Kind::DeltaToScreen => stream::run(bench, case, recorder),
         Kind::IdleFresh | Kind::IdleAfterActivity => idle::run(bench, case, recorder, report),
         Kind::WakeClaim => mail::run(bench, case, recorder),
     };
@@ -1035,6 +1050,7 @@ mod tests {
                 "keystroke.idle_full_window",
                 "keystroke.streaming_text",
                 "mail.wake_claim",
+                "stream.delta_to_screen",
                 "attach.continue",
                 "attach.picker_open",
             ]
@@ -1044,7 +1060,9 @@ mod tests {
         for case in full.cases() {
             let class = MetricClass::of(&case.id);
             match case.id.split('.').next() {
-                Some("narrow") => assert_eq!(class, MetricClass::Informational, "{}", case.id),
+                Some("narrow" | "stream" | "load") => {
+                    assert_eq!(class, MetricClass::Informational, "{}", case.id)
+                }
                 // Reported beside agent-comms' bound, not gated.
                 Some("mail") => {
                     assert_eq!(class, MetricClass::Informational, "{}", case.id);
@@ -1068,6 +1086,8 @@ mod tests {
             "keystroke.regular_mode_streaming_tools",
             "rss.idle_after_activity",
             "mail.wake_claim",
+            "stream.delta_to_screen",
+            "load.resume_direct",
         ] {
             assert!(full.cases().any(|case| case.id == id), "{id}");
         }
@@ -1092,6 +1112,27 @@ mod tests {
                 .all(|case| case.samples <= 2 && case.warmups <= 1)
         );
         assert_eq!(few.traced.map(|traced| traced.keys), Some(2));
+    }
+
+    #[test]
+    fn selecting_stream_runs_only_the_informational_glyph_case() {
+        for (plan, profile, samples) in [
+            (Plan::smoke(), Profile::Tail, 20),
+            (Plan::full(), Profile::Long, 100),
+        ] {
+            let selected = plan.only(&["stream".into()]).unwrap();
+            assert_eq!(selected.groups.len(), 1);
+            assert_eq!(selected.groups[0].profile, profile);
+            let [case] = selected.groups[0].cases.as_slice() else {
+                panic!("expected just the glyph case");
+            };
+            assert_eq!(case.id, "stream.delta_to_screen");
+            assert_eq!(case.samples, samples);
+            assert_eq!(case.budget(), None);
+            assert!(selected.allocation.is_none() && selected.traced.is_none());
+            let capped = selected.at_most(1);
+            assert_eq!(capped.groups[0].cases[0].samples, 1);
+        }
     }
 
     #[test]
@@ -1179,20 +1220,22 @@ mod tests {
         }
         let full = Plan::full();
         let long: Vec<Vec<&str>> = full.groups[0].benches().into_iter().map(ids).collect();
-        assert_eq!(long.len(), 5, "{long:?}");
+        assert_eq!(long.len(), 7, "{long:?}");
         assert_eq!(long[0].first(), Some(&"rss.idle_fresh"));
         assert_eq!(long[0].last(), Some(&"keystroke.streaming_text"));
         assert_eq!(long[1], ["keystroke.streaming_tools"]);
         assert_eq!(long[2], ["keystroke.regular_mode_streaming_tools"]);
         assert_eq!(long[3], ["rss.idle_after_activity"]);
         assert_eq!(long[4], ["mail.wake_claim"]);
-        // Smoke's streaming case ends its fixture's terminal cases; the mail
-        // case gets a bench of its own after it.
+        assert_eq!(long[5], ["stream.delta_to_screen"]);
+        assert_eq!(long[6], ["load.resume_direct"]);
+        // The mail and glyph cases each get a fresh fixture after the keys.
         let smoke = Plan::smoke();
         let tail: Vec<Vec<&str>> = smoke.groups[0].benches().into_iter().map(ids).collect();
-        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert_eq!(tail.len(), 3, "{tail:?}");
         assert_eq!(tail[0].last(), Some(&"keystroke.streaming_text"));
         assert_eq!(tail[1], ["mail.wake_claim"]);
+        assert_eq!(tail[2], ["stream.delta_to_screen"]);
         assert!(
             smoke.groups[1..]
                 .iter()
@@ -1210,6 +1253,7 @@ mod tests {
         for (kind, turns) in [
             (Kind::Keys(Keys::StreamingText), true),
             (Kind::Keys(Keys::StreamingTools), true),
+            (Kind::DeltaToScreen, true),
             (Kind::IdleAfterActivity, true),
             (Kind::WakeClaim, true),
             (Kind::IdleFresh, false),

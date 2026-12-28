@@ -436,7 +436,7 @@ fn definitions() -> Vec<ToolDefinition> {
     let definitions = [
         (
             "read",
-            "Read a file or full-output blob. For charts prefer direct PNG export. Show PNG, JPEG, GIF or WebP inline with path alone, even on text-only models. Use offset/limit for lines (1-based) or byte_offset/byte_limit for bytes, never both.",
+            "Read a file or blob. Export charts as PNG. Show PNG, JPEG, GIF or WebP inline with path alone. If image reading is disabled, Quip still saves the preview in chat. Use offset/limit for lines (1-based) or byte_offset/byte_limit for bytes.",
             json!({"path":{"type":"string"},"blob":blob,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"byte_limit":{"type":"integer","minimum":1}}),
             vec![],
         ),

@@ -344,6 +344,11 @@ pub(super) fn start_turn(
     // turn outlasts the keys.
     let seconds = samples as f64 * 0.1 + 5.0;
     bench.script(responses(keys, seconds));
+    prompt(bench, terminal)
+}
+
+/// Sends the prompt after the caller has queued the streaming reply.
+pub(super) fn prompt(bench: &Bench, terminal: &Terminal) -> Result<Option<RunId>, Failure> {
     terminal.write(PROMPT.as_bytes())?;
     terminal.wait_for(screen::editor_text(PROMPT), PREDICATE_TIMEOUT)?;
     let working = terminal.expect(screen::working());

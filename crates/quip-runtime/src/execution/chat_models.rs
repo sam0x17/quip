@@ -2146,12 +2146,22 @@ impl ChatInference {
     /// ceiling under it. An external model's route carries its own policy
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
+        let (limit, ceiling, _) = self.context_ceilings_and_images(id).await?;
+        Ok((limit, ceiling))
+    }
+
+    /// A memory checkpoint has no inference route. Use the same selected
+    /// model for its context window and its ability to read retained images.
+    pub(super) async fn context_ceilings_and_images(
+        &self,
+        id: SessionId,
+    ) -> quip_store::Result<(u64, u64, bool)> {
         let (preferences, observed) = self.preferences_with_window(id).await?;
         let view = self.view();
         let (model, _) = self.selection(&view, &preferences);
         let context = self.context_of(&model.id);
         let target = context.target(&model.id, &preferences, observed.as_ref());
-        Ok((context.limit, context.effective(target)))
+        Ok((context.limit, context.effective(target), model.images))
     }
 
     /// These preferences were already accepted in the draft. Recheck the
@@ -3486,6 +3496,46 @@ mod tests {
         // A default the daemon does not list leaves the first model.
         inference.default_model = Some("qwen4-other".into());
         assert_eq!(inference.selection(&view, &unset).0.id, "qwen4-abliterated");
+    }
+
+    #[tokio::test]
+    async fn memory_review_uses_the_parent_models_image_support_and_context() {
+        let (journal, parent) = journal_with_chat().await;
+        let mut chat = inference(vec![
+            ChatModel {
+                images: true,
+                ..chat_model("vision", "fixture", true)
+            },
+            ChatModel {
+                images: false,
+                ..chat_model("text", "fixture", true)
+            },
+        ]);
+        chat.journal = journal;
+        let (limit, ceiling) = chat.context_ceilings(parent).await.unwrap();
+        assert_eq!(
+            chat.context_ceilings_and_images(parent).await.unwrap(),
+            (limit, ceiling, true)
+        );
+        chat.default_model = Some("text".into());
+        assert_eq!(
+            chat.context_ceilings_and_images(parent).await.unwrap(),
+            (limit, ceiling, false)
+        );
+        chat.default_model = Some("vision".into());
+        let preferences = ChatModelPreferences {
+            model: Some("text".into()),
+            context_tokens: Some(65_536),
+            ..ChatModelPreferences::default()
+        };
+        chat.journal
+            .call(move |store| store.set_chat_model_preferences(parent, preferences, 2))
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.context_ceilings_and_images(parent).await.unwrap(),
+            (limit, 65_536, false)
+        );
     }
 
     #[test]

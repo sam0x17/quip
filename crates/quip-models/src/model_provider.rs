@@ -107,6 +107,18 @@ impl ModelProvider {
         }
     }
 
+    /// Whether this route accepts image input. A text-only route can still
+    /// produce previews for the user through tools.
+    pub fn supports_images(&self) -> bool {
+        match self {
+            Self::OpenAiChat(provider) => provider.profile().supports_images,
+            Self::Anthropic(provider) => provider.settings().traits.images,
+            Self::Responses(provider) => provider.settings().images,
+            Self::CodexPipe(provider) => provider.settings().images,
+            Self::ClaudeSession(provider) => provider.settings().traits.images,
+        }
+    }
+
     /// How the provider's model turns an image into prompt tokens.
     pub fn image_tokens(&self) -> ImageTokenProfile {
         match self {
@@ -349,6 +361,7 @@ mod tests {
     fn chat_completions_keep_their_profile_and_reserve() {
         let qwen = provider(ProviderProfile::qwen_omlx("local-qwen4"));
         assert!(qwen.preserves_tool_argument_json());
+        assert!(qwen.supports_images());
         assert_eq!(qwen.model(), "local-qwen4");
         assert_eq!(qwen.image_tokens(), ImageTokenProfile::Qwen4Omlx);
         assert!(!qwen.supports_token_counting());
@@ -383,8 +396,10 @@ mod tests {
             .write(&path.join("catalog"))
             .unwrap();
         let pipe = CodexPipe::new(path.join("home"), path.join("state"), "0.1.0-test");
-        let codex =
-            CodexPipeProvider::new(Arc::new(pipe), CodexPipeSettings::new("m", "gw", catalog));
+        let mut pipe_settings = CodexPipeSettings::new("m", "gw", catalog);
+        pipe_settings.images = false;
+        let codex = ModelProvider::from(CodexPipeProvider::new(Arc::new(pipe), pipe_settings));
+        assert!(!codex.supports_images());
         let (host, _) =
             ClaudeSessionHost::open_with_scratch(path.join("session"), path.join("scratch"))
                 .unwrap();
@@ -401,8 +416,9 @@ mod tests {
             EndpointKey::claude_session(&path.join("config"), "isolated", None),
             Arc::default(),
         );
-        let claude = ClaudeSessionProvider::new(host, settings);
-        for route in [ModelProvider::from(codex), ModelProvider::from(claude)] {
+        let claude = ModelProvider::from(ClaudeSessionProvider::new(host, settings));
+        assert!(claude.supports_images());
+        for route in [codex, claude] {
             assert!(!route.preserves_tool_argument_json());
         }
     }

@@ -140,6 +140,10 @@ const EDITIONS: &[&[&str]] = &[
         "Search for image to find preview settings and model image access.",
         "Enter on a submenu result takes you there without changing it.",
     ],
+    &[
+        "Text-only models can show you PNGs and continue the conversation.",
+        "Performance reports now show how soon streamed text appears.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

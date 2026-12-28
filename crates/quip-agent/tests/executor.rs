@@ -3091,6 +3091,10 @@ const CODEX: &str = "gpt-5.5";
 /// A Codex route on the loopback fake, with the runtime's estimator and
 /// gpt-5.5's policy at its effective window (EP §5.7).
 fn codex_router(fake: &FakeResponses) -> PolicyRouter {
+    codex_router_with_settings(fake, ResponsesSettings::new(CODEX))
+}
+
+fn codex_router_with_settings(fake: &FakeResponses, settings: ResponsesSettings) -> PolicyRouter {
     let endpoint = ResponsesEndpoint {
         provider_id: "gateway".into(),
         base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
@@ -3104,7 +3108,7 @@ fn codex_router(fake: &FakeResponses) -> PolicyRouter {
         transport: TransportEnv::default(),
         chatgpt_host: None,
     };
-    let provider = ResponsesProvider::new(endpoint, ResponsesSettings::new(CODEX)).unwrap();
+    let provider = ResponsesProvider::new(endpoint, settings).unwrap();
     PolicyRouter {
         provider: provider.into(),
         estimator: Some(Arc::new(ExternalEstimator::new(

@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- Performance reports measure how soon streamed text appears and how long
+  it takes to open a chat while other clients refresh. Full and live
+  reports from the same day now have separate filenames.
 - In `/settings`, type part of a setting name to filter the current tab.
   Open a matching submenu control to review it before making changes.
   Returning from a submenu keeps the search and the selected setting.
@@ -1374,6 +1377,8 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Text-only models can keep chatting after showing an image. Quip keeps
+  the preview in the chat and tells the model it was saved.
 - After compaction, the footer waits for a new context count before
   displaying a percentage. Reconnecting keeps the old reading hidden.
 

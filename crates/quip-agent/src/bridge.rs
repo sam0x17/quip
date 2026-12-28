@@ -44,6 +44,8 @@ pub enum BridgeError {
 /// The text a blocked image is sent as, the upstream `blockImages` placeholder.
 pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
 
+const FULL_OUTPUT: &str = "Full tool output";
+
 /// The line Quip puts before a failed tool's outcome.
 pub const TOOL_ERROR_LABEL: &str = "Tool reported an error:";
 
@@ -381,7 +383,20 @@ pub(crate) fn prepare_turn_request(
                     source,
                     description,
                 } => {
-                    let reference = resource_text(source, description, &mut budget)?;
+                    // A native image read stores the same blob twice, as its
+                    // preview and as its full output. Asking a text-only model
+                    // to retrieve the latter just repeats the same read.
+                    let reference = if message.role == Role::Tool
+                        && position == 1
+                        && description == FULL_OUTPUT
+                        && matches!(&message.content[0], ContentBlock::Image { source: image } if image == source)
+                    {
+                        let note = "Image preview saved in chat.";
+                        budget.text(note.len())?;
+                        note.to_owned()
+                    } else {
+                        resource_text(source, description, &mut budget)?
+                    };
                     match message.role {
                         Role::User => user_content.push(UserContent::Text(reference)),
                         Role::Assistant => parts.push(AssistantPart::text(reference)),
@@ -883,7 +898,7 @@ pub fn tool_outcome(mut result: ToolResult) -> ToolOutcome {
     {
         result.content.push(ContentBlock::Resource {
             source: reference,
-            description: "Full tool output".into(),
+            description: FULL_OUTPUT.into(),
         });
     }
     ToolOutcome {

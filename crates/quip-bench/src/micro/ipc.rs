@@ -7,8 +7,9 @@
 //! reports the CPU time that process spent on them in place of wall time, so
 //! criterion's "time" there is daemon CPU per round.
 //!
-//! `poll_load` and `attach_sequence` send the requests `quip-tui`'s network
-//! worker sends (`Worker::refresh` and `Worker::attach`), in its order. With
+//! `poll_load` and `attach_sequence_compact` model selected requests from
+//! `quip-tui`'s `Worker::refresh` and `Worker::attach`. The historical
+//! `attach_sequence` still requests ordinary nodes in wire order. With
 //! no inference endpoint this daemon refuses `GetChatModels`, answers
 //! `ListExtensionCommands` with an empty list without an executor, and has
 //! no turn preview, so those round trips cost less than on a daemon with an
@@ -136,7 +137,7 @@ fn near_limit(runtime: &Runtime) -> Result<(Daemon, BranchId, u64), Error> {
                 }))
                 .await?;
         }
-        Ok::<_, Error>(read_page(&mut client, branch_id, None).await)
+        Ok::<_, Error>(read_page(&mut client, branch_id, History::Raw).await)
     })?;
     let bytes = serde_json::to_vec(&page)?.len();
     if page.len() != NODES || !(MAX_PAGE_BYTES - NODES * MARGIN..=MAX_PAGE_BYTES).contains(&bytes) {
@@ -188,7 +189,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
 
     // The newest page of history, as an attach reads it first.
     let mut client = daemon.connect(&runtime)?;
-    let page = runtime.block_on(read_page(&mut client, branch, None));
+    let page = runtime.block_on(read_page(&mut client, branch, History::Raw));
     let bytes = serde_json::to_vec(&page)?.len() as u64;
     let (page_runtime, page_daemon) = (runtime.clone(), daemon.clone());
     cases.push(Case::new(
@@ -197,7 +198,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
         move |iterations| {
             let mut client = page_daemon.clients(&page_runtime, 1).remove(0);
             super::timed_async(&page_runtime, iterations, async || {
-                black_box(read_page(&mut client, branch, None).await);
+                black_box(read_page(&mut client, branch, History::Raw).await);
             })
         },
     ));
@@ -213,7 +214,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                 .connect(&large_runtime)
                 .expect("connect to the large page daemon");
             super::timed_async(&large_runtime, iterations, async || {
-                black_box(read_page(&mut client, large_branch, None).await);
+                black_box(read_page(&mut client, large_branch, History::Raw).await);
             })
         },
     ));
@@ -270,17 +271,24 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
         ));
     }
 
-    // A TUI attaching to the chat on a new connection.
-    let (attach_runtime, attach_daemon) = (runtime.clone(), daemon.clone());
-    cases.push(Case::new(
-        "attach_sequence",
-        Some(Throughput::Elements(1)),
-        move |iterations| {
-            super::timed_async(&attach_runtime, iterations, async || {
-                attach(&attach_daemon.paths, session).await;
-            })
-        },
-    ));
+    // Preserve the original request and decoding work under its old ID.
+    for (name, history) in [
+        ("attach_sequence", History::Raw),
+        ("attach_sequence_compact", History::Tui),
+    ] {
+        let (runtime, daemon) = (runtime.clone(), daemon.clone());
+        cases.push(Case::new(
+            name,
+            Some(Throughput::Elements(1)),
+            move |iterations| {
+                super::timed_async(&runtime, iterations, async || {
+                    attach(&daemon.paths, session, history).await;
+                })
+            },
+        ));
+    }
+
+    cases.push(frame_limit(runtime.clone()));
 
     // An export staged on the run's connection and read back in the largest
     // chunks a transfer allows.
@@ -309,6 +317,32 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
     Ok(cases)
 }
 
+/// One transfer at the protocol limit. The string uses only unescaped
+/// ASCII, leaving exactly two quotes and one newline on the wire.
+fn frame_limit(runtime: Rc<Runtime>) -> Case {
+    use quip_types::MAX_FRAME_BYTES;
+    use tokio::{io::BufReader, net::UnixStream};
+
+    Case::new(
+        "frame_limit",
+        Some(Throughput::Bytes(MAX_FRAME_BYTES as u64)),
+        move |iterations| {
+            let payload = "a".repeat(MAX_FRAME_BYTES - 3);
+            let (mut writer, peer) = runtime
+                .block_on(async { UnixStream::pair() })
+                .expect("benchmark socket pair");
+            let mut reader = BufReader::new(peer);
+            super::timed_async(&runtime, iterations, async || {
+                let value = quip_runtime::bench::transfer_frame(&mut writer, &mut reader, &payload)
+                    .await
+                    .expect("transfer one full frame");
+                assert_eq!(value.len(), payload.len());
+                black_box(value);
+            })
+        },
+    )
+}
+
 /// Stages `session` for export on `client`'s connection and returns its
 /// length.
 async fn export(client: &mut Client, session_id: SessionId) -> u64 {
@@ -329,34 +363,53 @@ async fn export(client: &mut Client, session_id: SessionId) -> u64 {
     }
 }
 
-/// The `PAGE` nodes before `before`, newest first.
-async fn read_page(
-    client: &mut Client,
-    branch_id: BranchId,
-    before: Option<quip_types::NodeId>,
-) -> Vec<ConversationNode> {
-    match ask(
-        client,
-        ClientAction::ReadBranch {
-            branch_id,
-            before,
-            limit: PAGE,
-            compact: false,
-        },
-    )
-    .await
-    {
-        ServerResult::Nodes(nodes) => nodes,
-        other => panic!("ReadBranch answered {other:?}"),
+#[derive(Clone, Copy)]
+enum History {
+    /// The original page and attach benchmarks keep nodes newest first.
+    Raw,
+    /// The TUI opts into compact replies and displays either shape oldest first.
+    Tui,
+}
+
+impl History {
+    fn decode(self, reply: ServerResult) -> Vec<ConversationNode> {
+        match (self, reply) {
+            (Self::Raw, ServerResult::Nodes(nodes)) => nodes,
+            (Self::Tui, ServerResult::Nodes(mut nodes)) => {
+                nodes.reverse();
+                nodes
+            }
+            (Self::Tui, ServerResult::BranchPage(page)) => {
+                page.into_chronological().expect("invalid history page")
+            }
+            (_, other) => panic!("ReadBranch answered {other:?}"),
+        }
     }
 }
 
-/// What `quip-tui`'s `Worker::attach` asks, in its order, on a new
-/// connection: the bound chat's branch and newest page of history, its
-/// active run, chat models and resources, then its queued input while the
-/// extension commands are listed on a second connection, and a child chat's
-/// own agent.
-pub(super) async fn attach(paths: &RuntimePaths, session_id: SessionId) {
+/// The newest page, as requested and decoded by the selected client.
+async fn read_page(
+    client: &mut Client,
+    branch_id: BranchId,
+    history: History,
+) -> Vec<ConversationNode> {
+    let reply = ask(
+        client,
+        ClientAction::ReadBranch {
+            branch_id,
+            before: None,
+            limit: PAGE,
+            compact: matches!(history, History::Tui),
+        },
+    )
+    .await;
+    history.decode(reply)
+}
+
+/// Both cases time the same subset of `Worker::attach` on a new connection.
+/// They omit project trust, tool summaries and background totals so only
+/// the history request and its decoding differ.
+async fn attach(paths: &RuntimePaths, session_id: SessionId, history: History) {
     let mut client = Client::connect(paths).await.expect("connect");
     let session = match ask(&mut client, ClientAction::BindSession { session_id }).await {
         ServerResult::BoundSession { session, .. } => session,
@@ -364,7 +417,7 @@ pub(super) async fn attach(paths: &RuntimePaths, session_id: SessionId) {
     };
     let branch_id = session.active_branch;
     black_box(ask(&mut client, ClientAction::GetBranch { branch_id }).await);
-    black_box(read_page(&mut client, branch_id, None).await);
+    black_box(read_page(&mut client, branch_id, history).await);
     black_box(ask(&mut client, ClientAction::GetActiveRun { session_id }).await);
     chat_models(&mut client, session_id).await;
     let resources = ClientAction::GetSessionResources { session_id };

@@ -12,6 +12,22 @@ use quip_store::Store;
 use std::{path::Path, sync::Arc, thread::JoinHandle};
 use tokio::sync::mpsc;
 
+/// Send one JSON string across a connected socket pair using the daemon's
+/// frame writer and reader. Drive both ends together so a frame larger
+/// than the socket buffer can make progress.
+pub async fn transfer_frame(
+    writer: &mut tokio::net::UnixStream,
+    reader: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    payload: &str,
+) -> Result<String> {
+    let ((), frame) = tokio::try_join!(
+        crate::framing::write_frame(writer, &payload),
+        crate::framing::read_frame(reader),
+    )?;
+    let frame = frame.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+    Ok(serde_json::from_slice(&frame)?)
+}
+
 /// Prepare a synthetic goal using the fixture clock without starting a scheduler.
 pub fn goal_command(
     store: &mut Store,
@@ -83,6 +99,30 @@ pub fn journal(database: &Path) -> Result<(Arc<dyn Journal>, JournalThread)> {
 mod tests {
     use super::*;
     use quip_types::{BranchId, Command, CommandRequest, SessionId};
+
+    #[tokio::test]
+    async fn frame_benchmark_reuses_the_socket_at_the_wire_limit() {
+        let (mut writer, peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut reader = tokio::io::BufReader::new(peer);
+        let mut payload = "a".repeat(quip_types::MAX_FRAME_BYTES - 3);
+        assert_eq!(
+            transfer_frame(&mut writer, &mut reader, &payload)
+                .await
+                .unwrap(),
+            payload
+        );
+        payload.push('b');
+        assert!(matches!(
+            transfer_frame(&mut writer, &mut reader, &payload).await,
+            Err(RuntimeError::FrameTooLarge)
+        ));
+        assert_eq!(
+            transfer_frame(&mut writer, &mut reader, "next")
+                .await
+                .unwrap(),
+            "next"
+        );
+    }
 
     #[test]
     fn a_benchmark_journal_round_trips_through_its_own_thread() {

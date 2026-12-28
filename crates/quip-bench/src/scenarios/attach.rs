@@ -159,7 +159,9 @@ fn open(
 ) -> Result<(Terminal, Instant, Instant, f64), Failure> {
     let target = chats.target.to_string();
     let (args, predicate): (Vec<&str>, Predicate) = match case.kind {
-        Kind::ResumeDirect => (vec!["resume", &target], screen::attached(&chats.marker)),
+        Kind::ResumeDirect | Kind::ResumeUnderLoad => {
+            (vec!["resume", &target], screen::attached(&chats.marker))
+        }
         Kind::Continue => (vec!["continue"], screen::attached(&chats.marker)),
         Kind::PickerOpen => (vec!["resume"], screen::picker_open()),
         Kind::PickerSelect => (vec!["resume"], screen::picker_open()),

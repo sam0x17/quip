@@ -1688,8 +1688,7 @@ impl Executor {
                 let block_images = self.images_blocked();
                 // Keep images in chat history for the client, including new tool
                 // previews requested by a text-only model.
-                let text_only = block_images
-                    || matches!(provider, ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
+                let text_only = block_images || !provider.supports_images();
                 let mut costs = selected.read(&mut loaded.projection, |projection| {
                     perf::time(perf::Kind::ContextCosts, || {
                         if text_only {

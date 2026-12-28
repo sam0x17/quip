@@ -1,17 +1,18 @@
-//! The requests `attach` and `polls` put on the wire, against the lists
-//! `quip-tui`'s `Worker::attach` and `Worker::refresh` send.
+//! The requests `attach` and `polls` put on the wire and the history each
+//! attach benchmark receives.
 
 use super::*;
-use crate::micro::Scale;
+use crate::micro::{Scale, tui::ChatWindow};
+use serde_json::{Value, json};
 use std::sync::Mutex;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
 
-/// Each request's action type with the connection it arrived on, numbered
+/// Each request's action with the connection it arrived on, numbered
 /// in the order the connections were accepted.
-type Log = Arc<Mutex<Vec<(usize, String)>>>;
+type Log = Arc<Mutex<Vec<(usize, Value)>>>;
 
 /// A socket that forwards every connection to the daemon, line by line, and
 /// logs the action of each request.
@@ -41,8 +42,8 @@ impl Relay {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(client_read).lines();
                     while let Some(line) = lines.next_line().await.unwrap() {
-                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                        let action = request["action"]["type"].as_str().unwrap().to_owned();
+                        let mut request: Value = serde_json::from_str(&line).unwrap();
+                        let action = request["action"].take();
                         recorded.lock().unwrap().push((connection, action));
                         daemon_write.write_all(line.as_bytes()).await.unwrap();
                         daemon_write.write_all(b"\n").await.unwrap();
@@ -63,15 +64,14 @@ impl Relay {
     }
 
     /// The actions logged since the last call, by connection.
-    fn take(&self) -> Vec<(usize, String)> {
+    fn take(&self) -> Vec<(usize, Value)> {
         std::mem::take(&mut *self.log.lock().unwrap())
     }
 }
 
-fn actions(connection: usize, names: &[&str]) -> Vec<(usize, String)> {
-    names
-        .iter()
-        .map(|name| (connection, (*name).to_owned()))
+fn actions(sent: &[(usize, Value)]) -> Vec<(usize, &str)> {
+    sent.iter()
+        .map(|(connection, action)| (*connection, action["type"].as_str().unwrap()))
         .collect()
 }
 
@@ -89,26 +89,34 @@ fn attaches_and_polls_send_what_the_tui_sends() {
     let relay = Relay::start(&runtime, &daemon);
     let (session, branch) = (target.session_id, target.branch_id);
 
-    runtime.block_on(attach(&relay.paths, session));
-    let mut sent = relay.take();
-    // The listing runs beside the queued input, so only each connection's
-    // own order is fixed.
-    sent.sort_by_key(|(connection, _)| *connection);
-    let mut expected = actions(
-        0,
-        &[
-            "bind_session",
-            "get_branch",
-            "read_branch",
-            "get_active_run",
-            "get_chat_models",
-            "get_session_resources",
-            "get_queued_inputs",
-        ],
-    );
-    // The fixture's target is a top-level chat, so no `get_agent`.
-    expected.extend(actions(1, &["list_extension_commands"]));
-    assert_eq!(sent, expected);
+    for (connection, history, compact) in [(0, History::Raw, false), (2, History::Tui, true)] {
+        runtime.block_on(attach(&relay.paths, session, history));
+        let mut sent = relay.take();
+        // The listing runs beside the queued input, so only each connection's
+        // own order is fixed. The top-level fixture needs no `get_agent`.
+        sent.sort_by_key(|(connection, _)| *connection);
+        assert_eq!(
+            actions(&sent),
+            [
+                (connection, "bind_session"),
+                (connection, "get_branch"),
+                (connection, "read_branch"),
+                (connection, "get_active_run"),
+                (connection, "get_chat_models"),
+                (connection, "get_session_resources"),
+                (connection, "get_queued_inputs"),
+                (connection + 1, "list_extension_commands"),
+            ]
+        );
+        let mut page = json!({"branch_id": branch, "before": null, "limit": 100});
+        // The old wire format omits the opt-in entirely.
+        if compact {
+            page["compact"] = json!(true);
+        }
+        assert_eq!(sent[2].1["data"], page);
+        let listing = json!({"session_id": session, "reload": false});
+        assert_eq!(sent[7].1["data"], listing);
+    }
 
     let mut clients = vec![runtime.block_on(Client::connect(&relay.paths)).unwrap()];
     for (poll, round) in [
@@ -134,12 +142,22 @@ fn attaches_and_polls_send_what_the_tui_sends() {
         ),
     ] {
         polls(&runtime, &mut clients, 2, poll, session, branch);
-        assert_eq!(
-            relay.take(),
-            actions(2, &[round, round].concat()),
-            "{poll:?}"
-        );
+        let expected: Vec<_> = round.repeat(2).into_iter().map(|name| (4, name)).collect();
+        assert_eq!(actions(&relay.take()), expected, "{poll:?}");
     }
+}
+
+#[test]
+fn compact_attach_decodes_both_history_replies_oldest_first() {
+    let context = Context::new(Scale::Test).unwrap();
+    let nodes = ChatWindow::load(&context, "attach").unwrap().nodes;
+    let mut wire = nodes.clone();
+    wire.reverse();
+    assert_eq!(History::Raw.decode(ServerResult::Nodes(wire.clone())), wire);
+    let compact = quip_types::BranchPage::reply(wire.clone());
+    assert!(matches!(compact, ServerResult::BranchPage(_)));
+    assert_eq!(History::Tui.decode(compact), nodes);
+    assert_eq!(History::Tui.decode(ServerResult::Nodes(wire)), nodes);
 }
 
 #[test]
@@ -150,7 +168,7 @@ fn the_large_page_case_reads_its_measured_bytes_over_the_socket() {
         .unwrap();
     let (daemon, branch, bytes) = near_limit(&runtime).unwrap();
     let mut client = daemon.connect(&runtime).unwrap();
-    let page = runtime.block_on(read_page(&mut client, branch, None));
+    let page = runtime.block_on(read_page(&mut client, branch, History::Raw));
     let length = serde_json::to_vec(&page).unwrap().len();
     assert_eq!(length as u64, bytes);
     assert_eq!(page.len(), 16);

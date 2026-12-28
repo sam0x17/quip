@@ -395,6 +395,18 @@ fn blocked_images_are_sent_as_placeholder_text_and_never_read() {
         sent(&request.messages[3]),
         [format!("tool: {BLOCKED_IMAGE_TEXT}")]
     );
+
+    // A separate full output is still retrievable beside a blocked preview.
+    alone.messages[2].content = vec![
+        image(&stored),
+        ContentBlock::Resource {
+            source: missing.clone(),
+            description: "Full tool output".into(),
+        },
+    ];
+    let request = prepare_request(&alone, &fixture.blobs, &options).unwrap();
+    assert!(sent(&request.messages[3])[0].contains("Retrieve with the read tool"));
+    assert!(sent(&request.messages[3])[0].contains(&missing.sha256));
 }
 
 #[test]

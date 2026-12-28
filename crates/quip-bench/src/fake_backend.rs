@@ -520,6 +520,32 @@ impl FakeBackend {
         self.state.records(self.http.timings())
     }
 
+    /// Waits for the first completion to end, regardless of how many
+    /// tokenizer requests precede it. This lets the terminal observe a
+    /// stream without the harness polling the daemon during generation.
+    pub(crate) async fn first_completion(
+        &self,
+        timeout: Duration,
+    ) -> Result<RequestRecord, String> {
+        let ended = |timings: &[ReplyTiming]| {
+            let plans = self.state.plans();
+            timings.iter().any(|timing| {
+                matches!(
+                    timing.tag.and_then(|tag| plans.get(&tag)),
+                    Some(Plan::Completion { .. })
+                )
+            })
+        };
+        let timings = tokio::time::timeout(timeout, self.http.wait_for_timings(ended))
+            .await
+            .map_err(|_| format!("no completion ended within {timeout:?}"))?;
+        self.state
+            .records(timings)
+            .into_iter()
+            .find(|record| record.route == Route::Completion)
+            .ok_or_else(|| "missing completion record".into())
+    }
+
     /// Waits up to `timeout` until `n` of the backend's replies have ended,
     /// and returns the records. A request it could not answer (no response
     /// queued, an unknown route) leaves no record and is not counted;
@@ -801,6 +827,22 @@ mod tests {
             "{arrivals:?} {record:?}"
         );
         backend.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_completion_wait_skips_the_tokenizer_and_dates_whole_deltas() {
+        let backend = FakeBackend::start(unpaced(bytes(1))).await;
+        let client = client(&backend);
+        client.count_tokens(&request("count")).await.unwrap();
+        backend.push(Response::text("abcd0123"));
+        let (record, _) = tokio::join!(backend.first_completion(WAIT), complete(&client, "stream"));
+        let record = record.unwrap();
+        assert_eq!(record.route, Route::Completion);
+        assert_eq!(record.deltas.len(), 2);
+        assert!(record.last_byte.unwrap() >= record.deltas[1]);
+        let records = backend.finish().await.unwrap();
+        assert_eq!(records[0].route, Route::Tokenize);
+        assert_eq!(records[1], record);
     }
 
     #[tokio::test]

@@ -743,8 +743,38 @@ async fn queued_image_attachments_dispatch_in_the_next_request() {
     assert_eq!(sent_images(&requests[1]).len(), 1);
 }
 
+async fn read_and_check_saved_chart(fixture: &Fixture, bytes: &[u8]) {
+    let path = fixture.root.path().join("chart.png");
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(run(fixture).await, TurnOutcome::Completed);
+    std::fs::remove_file(path).unwrap();
+
+    let history = fixture.history();
+    let NodePayload::Message(result) = &history[history.len() - 2].payload else {
+        panic!("the read result should precede the answer");
+    };
+    assert_eq!(result.role, Role::Tool);
+    let ContentBlock::Image { source } = &result.content[0] else {
+        panic!("the saved tool result must still have its image");
+    };
+    assert_eq!(source.media_type, "image/png");
+    assert!(matches!(
+        &result.content[1],
+        ContentBlock::Resource { source: full, .. } if full == source
+    ));
+    assert_eq!(
+        fixture
+            .executor
+            .blobs
+            .read_range(source, 0, bytes.len())
+            .unwrap(),
+        bytes
+    );
+}
+
 #[tokio::test]
 async fn native_read_saves_a_chat_preview_independently_of_model_vision() {
+    let bytes = png_file(960, 640, 1024, 0);
     let qwen = ProviderProfile::qwen_omlx("fixture-qwen");
     let text_only = ProviderProfile {
         supports_images: false,
@@ -771,39 +801,95 @@ async fn native_read_saves_a_chat_preview_independently_of_model_vision() {
                 .unwrap()
                 .into();
         fixture.executor.request_options.block_images = blocked;
-        let path = fixture.root.path().join("chart.png");
-        let bytes = png_file(960, 640, 1024, 0);
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(run(&fixture).await, TurnOutcome::Completed);
-        std::fs::remove_file(path).unwrap();
-
-        let history = fixture.history();
-        let NodePayload::Message(result) = &history[history.len() - 2].payload else {
-            panic!("the read result should precede the answer");
-        };
-        assert_eq!(result.role, Role::Tool);
-        let ContentBlock::Image { source } = &result.content[0] else {
-            panic!("the saved tool result must still have its image");
-        };
-        assert_eq!(source.media_type, "image/png");
-        assert_eq!(
-            fixture
-                .executor
-                .blobs
-                .read_range(source, 0, bytes.len())
-                .unwrap(),
-            bytes
-        );
+        read_and_check_saved_chart(&fixture, &bytes).await;
 
         let requests = server.finish().await;
         assert_eq!(requests.len(), 2);
+        let read = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "read")
+            .unwrap();
+        let hint = read["function"]["description"].as_str().unwrap();
+        assert!(hint.contains("inline with path alone"));
+        assert!(hint.contains("still saves the preview in chat"));
         assert_eq!(sent_images(&requests[1]).len(), usize::from(vision));
+        let sent = requests[1]["messages"].to_string();
+        assert!(sent.contains("Image preview saved in chat."));
+        assert!(!sent.contains("Retrieve with the read tool"));
         if !vision {
             let messages = requests[1]["messages"].as_array().unwrap();
             assert!(messages.iter().any(|message| {
                 message["role"] == "tool"
                     && message_text(message).contains(quip_agent::bridge::BLOCKED_IMAGE_TEXT)
             }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_native_read_keeps_the_preview_and_respects_model_vision() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use quip_agent::bridge::BLOCKED_IMAGE_TEXT;
+
+    let bytes = png_file(960, 640, 1024, 0);
+    for images in [false, true] {
+        let local = FakeServer::start(Vec::new()).await;
+        let codex = FakeResponses::start().await;
+        codex.push(responses::function_call_answer(
+            CODEX,
+            "call_chart",
+            "read",
+            json!({"path":"chart.png"}),
+        ));
+        codex.push(responses::text(CODEX, "I attached the chart."));
+        let mut fixture = Fixture::new(local.endpoint.clone());
+        let settings = ResponsesSettings {
+            images,
+            ..ResponsesSettings::new(CODEX)
+        };
+        let router = codex_router_with_settings(&codex, settings);
+        fixture.executor.inference_router = Some(Arc::new(router));
+        read_and_check_saved_chart(&fixture, &bytes).await;
+        assert!(!fixture.executor.request_options.block_images);
+        assert!(local.finish().await.is_empty());
+
+        let requests = codex.requests();
+        assert_eq!(requests.len(), 2);
+        let follow_up = requests[1].json();
+        // Accepted calls get a durable ID. The result must match the
+        // replayed read, even when the provider reuses a call ID.
+        let input = follow_up["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call" && item["name"] == "read")
+            .unwrap();
+        let result = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert!(call["call_id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(result["call_id"], call["call_id"]);
+        let output = &result["output"];
+        assert!(output.to_string().contains("Image preview saved in chat."));
+        assert!(!output.to_string().contains("Retrieve with the read tool"));
+        if images {
+            let image = output
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part["type"] == "input_image")
+                .unwrap();
+            assert_eq!(
+                image["image_url"],
+                format!("data:image/png;base64,{}", STANDARD.encode(&bytes))
+            );
+            assert!(!output.to_string().contains(BLOCKED_IMAGE_TEXT));
+        } else {
+            let text = output.as_str().unwrap();
+            assert_eq!(text.matches(BLOCKED_IMAGE_TEXT).count(), 1);
+            assert!(!follow_up.to_string().contains("data:image/"));
         }
     }
 }
@@ -831,6 +917,43 @@ async fn a_generated_media_preview_reaches_the_next_vision_request() {
             .to_string()
             .contains("PNG saved on the daemon host")
     );
+}
+
+#[tokio::test]
+async fn text_only_media_results_keep_the_path_and_the_saved_image() {
+    let server = FakeServer::start(vec![answer("I attached the PNG.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.provider = OpenAiProvider::new(
+        server.endpoint.clone(),
+        ProviderProfile::cascade_omlx("local-nemotron-cascade-3"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .into();
+    let source = screenshot(&fixture, 0);
+    fixture.append(NodePayload::Message(call_message(
+        "result-1",
+        "mcp__media__media_result",
+        json!({"job_id":"job"}),
+    )));
+    let mut result = Message::text(Role::Tool, "Saved at /media/chart.png");
+    result.tool_call_id = Some("result-1".into());
+    result.content.push(ContentBlock::Image { source });
+    let original = NodePayload::Message(result);
+    fixture.append(original.clone());
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .any(|node| node.payload == original)
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert!(sent_images(&requests[0]).is_empty());
+    let messages = requests[0]["messages"].to_string();
+    assert!(messages.contains("/media/chart.png"));
+    assert!(messages.contains(quip_agent::bridge::BLOCKED_IMAGE_TEXT));
 }
 
 #[tokio::test]

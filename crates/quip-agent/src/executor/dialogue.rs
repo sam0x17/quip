@@ -144,8 +144,7 @@ impl Executor {
             };
             let mut options = self.request_options.clone();
             options.reasoning = route.reasoning;
-            options.block_images = blocked
-                || matches!(provider, ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
+            options.block_images = blocked || !provider.supports_images();
             let output = policy.output_tokens.min(2048);
             options.max_output_tokens = Some(output as u32);
             self.mark_options(&mut options, &security, provider);

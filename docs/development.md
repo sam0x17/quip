@@ -136,11 +136,13 @@ profile's largest image (16,386 tokens for an unmanaged endpoint). Quip
 sends stored images unchanged and leaves resizing to the server.
 `[images] auto_resize` is saved, but nothing reads it yet.
 
-With `[images] block_images = true`, a model request carries the text `Image reading is disabled.` in place of each image in
-user input and tool results. Consecutive copies in one message become one.
-The images are not read, so the image count and size limits do not
-apply to them, and the chat keeps them: turning the setting off sends them
-again. The daemon reads the setting before each model request, so a change
+When the selected model lacks vision or `[images] block_images = true`,
+Quip sends `Image reading is disabled.` in place of each image in user
+input and tool results. Consecutive copies in one message become one.
+Quip skips loading image data for that request, so the model's image count
+and size limits do not apply. A successful `read` still saves the preview
+in chat. A vision model can receive it while the message remains in context
+and image input is enabled. The daemon checks before each request, so a change
 also applies to the next request of a running turn. A turn's token estimates,
 its automatic compaction and `/compact` then charge each image's placeholder
 text instead of its vision tokens, so a manual compaction keeps as much of the
@@ -14996,7 +14998,7 @@ starts the fake backend and runs `quip daemon run` against it in its own
 process group. The daemon gets a private config and home directory, and an
 environment of only `PATH`, `SHELL` and `HOME`. One smoke daemon runs without
 `HOME`. A case that runs turns (the streaming keystroke cases,
-`rss.idle_after_activity` and `mail.wake_claim`) lengthens the target chat,
+`rss.idle_after_activity`, `mail.wake_claim` and `stream.delta_to_screen`) lengthens the target chat,
 pushing its tail marker out of view, or adds chats, so the case after it
 starts on a new copy and daemon (`Group::benches`), and every case sees the
 fixture as it was built.
@@ -15020,6 +15022,13 @@ attach the harness detaches with Ctrl-D, or Esc in the picker. It then checks
 that `quip` exited successfully and left line editing and echo as it found
 them. Streaming cases send a turn whose scripted answer lasts as long as the
 keys need, and wait after detaching until the daemon completes it.
+
+Use `--only stream` to time the delay from a scripted delta to the first
+terminal chunk that draws its glyph. `--only load` in full mode runs a
+direct attach alongside 16 idle clients and a session metadata probe.
+The [performance guide](performance/README.md) describes the sampling
+interval and what each timer includes. Both cases report latency and
+fail the check if their required observations are missing.
 
 `mail.wake_claim` (`scenarios::mail`) is the one case without a terminal.
 Over the socket it creates a root chat with the target's captured

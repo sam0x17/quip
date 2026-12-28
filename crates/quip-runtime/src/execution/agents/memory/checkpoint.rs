@@ -242,15 +242,18 @@ impl Supervisor {
             .message_source_ids()
             .find(|id| later.contains(id));
         let turn = self.turn_settings();
-        let inference = self.chat_inference_for(&self.journal, &turn);
-        let (limit, ceiling) = inference.context_ceilings(parent).await?;
+        let external = self.external_chat(&self.journal, parent, None).await;
+        let inference = self
+            .chat_inference_for(&self.journal, &turn)
+            .with_external(external);
+        let (limit, ceiling, images) = inference.context_ceilings_and_images(parent).await?;
         let mut policy = turn.policy;
         policy.replay_thinking = options.replay_thinking;
         let Ok((_, policy)) = policy.with_ceilings(Some(limit), Some(ceiling)) else {
             return Ok(Outcome::Incomplete);
         };
         let estimator = LocalEstimator::for_policy(policy);
-        let mut costs = if self.images_blocked() {
+        let mut costs = if self.images_blocked() || !images {
             blocked_image_costs(&loaded.projection, estimator)
         } else {
             context_costs(

@@ -20,7 +20,9 @@ Ghostty, kitty and iTerm2 can show the preview inline. With `quip connect`,
 the file lives on the daemon host and the local terminal displays it.
 Press **Alt-I** to enlarge the latest visible image, use the arrow keys
 to browse and press **Esc** to return. A text-only model can show you
-the image. Inspecting its pixels requires a vision model.
+the image. Quip keeps the preview in the chat and sends the model a text
+placeholder. Inspecting the pixels requires a vision model with image input
+enabled.
 
 ## Install from a chat
 

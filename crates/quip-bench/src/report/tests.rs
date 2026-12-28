@@ -662,6 +662,61 @@ fn publishing_writes_named_files_and_refreshes_the_index() {
     );
 }
 
+#[test]
+fn same_day_full_and_live_reports_publish_in_either_order() {
+    let full = sample();
+    let live = Report::new(
+        Mode::Live,
+        at(),
+        vec!["quip-perf".into(), "live".into()],
+        full.build.clone(),
+        full.hardware.clone(),
+    );
+    let stem = "2026-12-15-mac-m5max-128g-b34ec43";
+    let redactor = redactor();
+    for order in [[&full, &live], [&live, &full]] {
+        let root = tempfile::tempdir().unwrap();
+        let readme = readme(root.path());
+        let reports = root.path().join("reports");
+        for report in order {
+            publish(report, &redactor, &reports, false).unwrap();
+        }
+
+        let index = fs::read_to_string(&readme).unwrap();
+        assert_eq!(index, refresh_index(&readme, &reports).unwrap());
+        for (report, suffix) in [(&full, ""), (&live, "-live")] {
+            let sidecar = reports.join(format!("{stem}{suffix}.json"));
+            assert_eq!(Report::load(&sidecar).unwrap(), redactor.report(report));
+            let problems = check_published(&sidecar, &redactor);
+            assert!(problems.is_empty(), "{problems:?}");
+            let link = format!("](reports/{stem}{suffix}.md): {},", report.mode.as_str());
+            assert_eq!(index.matches(&link).count(), 1, "{index}");
+        }
+    }
+}
+
+#[test]
+fn publication_checks_require_the_live_suffix_only_for_live_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let mut report = sample();
+    let stem = "2026-12-15-mac-m5max-128g-b34ec43";
+    for (mode, wrong, expected) in [
+        (Mode::Live, "", "-live"),
+        (Mode::Full, "-live", ""),
+        (Mode::Smoke, "-live", ""),
+    ] {
+        report.mode = mode;
+        let path = root.path().join(format!("{stem}{wrong}.json"));
+        report.write_files(&path).unwrap();
+        let problems = check_published(&path, &redactor());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains(&format!("should be named {stem}{expected}.json")),
+            "{problems:?}"
+        );
+    }
+}
+
 /// `sample` with as many results as the full catalog (performance design
 /// 4.6 and 4.9) and a little more, every one compared with a baseline.
 fn full_catalog() -> Report {

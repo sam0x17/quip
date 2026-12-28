@@ -4,8 +4,9 @@
 //! A run writes `report.json` and `report.md` into its raw run directory
 //! under ignored `.local/perf/`. Publishing writes a redacted copy as
 //! `<YYYY-MM-DD>-<profile-id>-<git short>.md` with a `.json` sidecar of
-//! summary statistics, and refreshes the report index in the README beside
-//! the reports directory.
+//! summary statistics. Live reports add `-live` before both extensions.
+//! Publishing refreshes the report index in the README beside the reports
+//! directory.
 
 pub mod baseline;
 pub mod build_info;
@@ -677,7 +678,8 @@ impl Report {
         results.chain(regressions).collect()
     }
 
-    /// `<YYYY-MM-DD>-<profile-id>-<git short>`, the published file stem.
+    /// `<YYYY-MM-DD>-<profile-id>-<git short>`, with `-live` appended for
+    /// live runs so they can accompany a full report from the same day.
     pub fn published_stem(&self) -> Result<String, Error> {
         let date = self
             .id
@@ -690,8 +692,12 @@ impl Report {
                 self.hardware.profile_id
             )));
         }
+        let suffix = match self.mode {
+            Mode::Full | Mode::Smoke => "",
+            Mode::Live => "-live",
+        };
         Ok(format!(
-            "{date}-{}-{}",
+            "{date}-{}-{}{suffix}",
             self.hardware.profile_id,
             git_short(self.build.git_commit.as_deref())
         ))
