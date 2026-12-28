@@ -827,6 +827,7 @@ struct SpawnCheckout<'a> {
 
 #[derive(Clone)]
 pub(super) struct ModelCoordination {
+    pub(super) writers: Vec<std::sync::Weak<SharedWriter>>,
     working: Option<Arc<Working>>,
     review: Option<Branch>,
     review_checkpoint: bool,
@@ -841,6 +842,17 @@ pub(super) struct ModelCoordination {
 }
 
 impl CoordinatedTools for ModelCoordination {
+    fn shared_writers(&self) -> Vec<AgentId> {
+        let mut ids: Vec<_> = self
+            .writers
+            .iter()
+            .filter_map(|owner| owner.upgrade().map(|writer| writer.agent))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     fn supports_memory(&self) -> bool {
         self.working.is_some()
     }
@@ -1486,6 +1498,7 @@ impl Supervisor {
         registration: Option<&secrets::Registration>,
     ) -> ModelCoordination {
         ModelCoordination {
+            writers: Vec::new(),
             working: None,
             review: None,
             review_checkpoint: false,

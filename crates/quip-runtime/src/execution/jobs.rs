@@ -41,7 +41,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 /// constants, not settings; tests override them here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobConfig {
-    /// Let short commands finish inline before checking for steering or mail.
+    /// Let short commands finish inline before detaching for agent mail.
     pub detach_after: Duration,
     /// How often to retry a failed journal read or check a recovered job.
     pub poll: Duration,
@@ -70,7 +70,7 @@ const RECORD_RETRY: (Duration, Duration) = (Duration::from_millis(50), Duration:
 pub(super) struct JobPlace {
     pub(super) directory: PathBuf,
     /// The job's chat is a shared child that writes.
-    pub(super) shared_writer: bool,
+    pub(super) shared_writer: Option<Arc<SharedWriter>>,
 }
 
 struct Tracked {
@@ -178,22 +178,21 @@ impl JobMonitor {
         })
     }
 
-    /// Whether another chat's running job holds a directory that overlaps
-    /// `directory` against work of `session`: any job does against a shared
-    /// child that writes, and a shared writer's job does against anything.
+    /// Apply the same admission rule to detached jobs as to active runs.
+    /// A chat's own background jobs never exclude it.
     pub(super) fn occupies(
         &self,
         session: SessionId,
         directory: &std::path::Path,
-        shared_writer: bool,
+        mut conflicts: impl FnMut(Option<&Arc<SharedWriter>>) -> bool,
     ) -> bool {
         let jobs = self.jobs.lock().expect("job table");
         jobs.values().any(|job| {
             job.session != session
                 && job.place.as_ref().is_some_and(|place| {
-                    (shared_writer || place.shared_writer)
-                        && (place.directory.starts_with(directory)
-                            || directory.starts_with(&place.directory))
+                    (place.directory.starts_with(directory)
+                        || directory.starts_with(&place.directory))
+                        && conflicts(place.shared_writer.as_ref())
                 })
         })
     }
@@ -863,11 +862,8 @@ fn create_private_dir(directory: &std::path::Path) -> std::io::Result<()> {
 fn job_place(store: &Store, session: SessionId) -> quip_store::Result<JobPlace> {
     let directory = PathBuf::from(store.get_session(session)?.effective_cwd());
     let shared_writer = match store.get_agent(session) {
-        Ok(agent) => {
-            matches!(agent.workspace, AgentWorkspace::Shared)
-                && agent.permissions.files == AgentFileAccess::ReadWrite
-        }
-        Err(quip_store::StoreError::NotFound { .. }) => false,
+        Ok(agent) => SharedWriter::for_child(&agent),
+        Err(quip_store::StoreError::NotFound { .. }) => None,
         Err(error) => return Err(error),
     };
     Ok(JobPlace {
@@ -991,6 +987,10 @@ impl JobHost for RunJobs {
     }
 
     fn wanted(&self) -> JobFuture<'_, ()> {
+        self.wanted_after(tokio::time::Instant::now())
+    }
+
+    fn wanted_after(&self, after: tokio::time::Instant) -> JobFuture<'_, ()> {
         Box::pin(async move {
             let session = self.session;
             let branch = self.branch;
@@ -1000,10 +1000,11 @@ impl JobHost for RunJobs {
             // the actual messages once the tool group has settled.
             let mut commits = journal.watch_commits(session);
             while !self.monitor.stopping.load(Ordering::SeqCst) {
+                let check_mail = tokio::time::Instant::now() >= after;
                 let pending = journal
                     .call(move |store| {
-                        Ok(store.has_queued_steering(branch)?
-                            || store.reply_needed_mail(session)?)
+                        Ok(store.has_unanswered_steering(branch)?
+                            || (check_mail && store.reply_needed_mail(session)?))
                     })
                     .await;
                 match pending {
@@ -1014,8 +1015,9 @@ impl JobHost for RunJobs {
                         break;
                     }
                     Ok(false) => {
-                        if commits.changed().await.is_err() {
-                            break;
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(after), if !check_mail => {}
+                            update = commits.changed() => if update.is_err() { break; }
                         }
                     }
                     Err(_) => tokio::time::sleep(self.monitor.config.poll).await,

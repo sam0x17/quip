@@ -130,6 +130,9 @@ pub trait ProcessObserver: Send + Sync {
 
     /// A live display can observe captured stdout and stderr before the final result.
     fn output(&self, _bytes: &[u8]) {}
+
+    /// The command could not detach. It can still be adopted if a slot opens.
+    fn retained_in_foreground(&self) {}
 }
 
 pub type JobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -167,9 +170,17 @@ pub trait JobHost: Send + Sync {
     /// How long a call runs before it may detach automatically.
     fn detach_after(&self) -> Duration;
 
-    /// Resolves once the call should detach. The shell waits for it only
-    /// after the call has run `detach_after`.
+    /// Resolves once the call should detach.
     fn wanted(&self) -> JobFuture<'_, ()>;
+
+    /// A host that distinguishes user input from other wakeups can act
+    /// on that input before the usual grace period for short commands.
+    fn wanted_after(&self, after: tokio::time::Instant) -> JobFuture<'_, ()> {
+        Box::pin(async move {
+            tokio::time::sleep_until(after).await;
+            self.wanted().await;
+        })
+    }
 
     /// Takes the running command and returns the job's ID, or gives the
     /// command back when it may not detach. Monitor commands wait for

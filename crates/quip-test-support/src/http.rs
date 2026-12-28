@@ -1276,6 +1276,20 @@ pub fn check_request_clock(body: &mut Value) {
         } else {
             stamp
         };
+        let stamp = if let Some((clock, advisory)) =
+            stamp.split_once("\n[Quip] Shared checkout advisory write lock held by your child agents or their jobs (")
+        {
+            let (writers, guidance) = advisory.split_once("). ").unwrap();
+            assert!(writers.split(", ").all(|id| id.parse::<quip_types::AgentId>().is_ok()));
+            let tail = guidance.strip_prefix(
+                "Work can continue now. Coordinate overlapping edits or use a separate worktree. You decide whether to write here."
+            ).unwrap();
+            assert!(tail.is_empty() || tail.starts_with('\n'));
+            std::borrow::Cow::Owned(format!("{clock}{tail}"))
+        } else {
+            std::borrow::Cow::Borrowed(stamp)
+        };
+        let stamp = stamp.as_ref();
         let stamp = if let Some((clock, hint)) = stamp.split_once('\n') {
             assert!(
                 hint.starts_with("[Quip capacity. ") && hint.ends_with(']'),

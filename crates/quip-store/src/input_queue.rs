@@ -1,7 +1,11 @@
 use crate::*;
 
 pub(super) mod bodies;
+mod dialogue;
 pub(super) mod workspace;
+
+pub(super) use dialogue::has_answers;
+pub use dialogue::{TOOL_DIALOGUE_CONTINUE, ToolDialogue};
 
 const MAX_QUEUED_INPUTS: u32 = 128;
 // The queue and command receipt both have to fit a journal record.
@@ -41,6 +45,18 @@ impl Store {
         has_queued_steering(&self.connection, branch)
     }
 
+    /// Only new steering can move a later shell call into the background.
+    /// Goal recovery still needs to see all queued steering until delivery.
+    pub fn has_unanswered_steering(&self, branch: BranchId) -> Result<bool> {
+        Ok(enabled(&self.connection)?
+            && self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1 AND priority = 0
+                   AND json_type(record, '$.reply_during_tool') IS NULL)",
+                [branch.to_string()],
+                |row| row.get(0),
+            )?)
+    }
+
     /// Return a pending message for editing when a saved root chat
     /// reopens on a blocked goal. Merely looking must never dequeue it.
     pub fn queued_draft(
@@ -67,7 +83,8 @@ impl Store {
         let goal = follow_up_owner(&self.connection)?;
         let mut statement = self.connection.prepare(&format!(
             "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END,
-                    json_extract(record, '$.workspace_session') IS NOT NULL
+                    json_extract(record, '$.workspace_session') IS NOT NULL,
+                    json_extract(record, '$.reply_during_tool.text')
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -83,6 +100,7 @@ impl Store {
                 .transpose()
                 .map_err(|_| StoreError::Corrupt("invalid queued goal ID".into()))?;
             previews.push(QueuedInputPreview {
+                reply_during_tool: row.get(5)?,
                 waiting_for_workspace: row.get(4)?,
                 id: Some(id),
                 goal_id,
@@ -172,8 +190,14 @@ impl Store {
             return Ok(InputAdvance::Empty);
         }
         let lease_session = run.session_id;
+        // An earlier, already answered batch always stays together, even
+        // when the delivery mode has changed since the tool started.
+        let answered = !run.pause_requested && !answering && dialogue::append(&tx, &run, now)?;
         let outcome = if !queued.is_empty() {
             append_inputs(&tx, &run, queued, self.queue_blobs.as_deref(), now)?;
+            InputAdvance::Appended
+        } else if answered {
+            changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
         } else if final_response
             && !run.pause_requested
@@ -219,10 +243,18 @@ pub(super) fn append_before_prompt(
     c: &Connection,
     run: &Run,
     message: &Message,
+    deliver_pending: bool,
     blobs: Option<&BlobStore>,
     now: TimestampMs,
 ) -> Result<()> {
     if !enabled(c)? {
+        return Ok(());
+    }
+    let answered = dialogue::append(c, run, now)?;
+    if !deliver_pending {
+        if answered {
+            changed(c, run.session_id, run.branch_id, now)?;
+        }
         return Ok(());
     }
     let owner = follow_up_owner(c)?;
@@ -234,7 +266,7 @@ pub(super) fn append_before_prompt(
         ),
         [run.branch_id.to_string()],
     )?;
-    if !queued.is_empty() {
+    if answered || !queued.is_empty() {
         // A verbatim resubmission already delivers one held-goal message.
         // Remove it in this batch so the queue changes only once.
         if let Some(id) = retyped_steering(c, run.session_id, run.branch_id, message)? {
@@ -595,7 +627,10 @@ pub(super) fn editable(
     let [item] = inputs.as_slice() else {
         return Ok(None);
     };
-    if item.id != draft.input_id || item.text.byte_length() == 0 {
+    if item.id != draft.input_id
+        || item.text.byte_length() == 0
+        || dialogue::has_answers(c, branch)?
+    {
         return Ok(None);
     }
     // Follow-ups explicitly reserved for a goal wait for that goal.
@@ -656,7 +691,8 @@ fn retyped_steering(
         records(
             c,
             "SELECT record FROM queued_inputs
-             WHERE branch_id = ?1 AND priority = 0 AND goal_id = ?2 ORDER BY ordinal",
+             WHERE branch_id = ?1 AND priority = 0 AND goal_id = ?2
+               AND json_type(record, '$.reply_during_tool') IS NULL ORDER BY ordinal",
             params![branch.to_string(), goal.id.to_string()],
         )?
     } else {
@@ -688,7 +724,8 @@ pub(super) fn take_one(
     }
     let raw = c
         .query_row(
-            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND id = ?2
+               AND json_type(record, '$.reply_during_tool') IS NULL",
             params![branch.to_string(), id.to_string()],
             |row| row.get::<_, String>(0),
         )
@@ -752,7 +789,8 @@ pub(super) fn take(
     }
     if !inputs.is_empty() {
         c.execute(
-            "DELETE FROM queued_inputs WHERE branch_id = ?1",
+            "DELETE FROM queued_inputs WHERE branch_id = ?1
+               AND json_type(record, '$.reply_during_tool') IS NULL",
             [branch.to_string()],
         )?;
         changed(c, session, branch, now)?;
@@ -766,7 +804,8 @@ fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
     }
     records(
         c,
-        "SELECT record FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal",
+        "SELECT record FROM queued_inputs WHERE branch_id = ?1
+           AND json_type(record, '$.reply_during_tool') IS NULL ORDER BY priority, ordinal",
         [branch.to_string()],
     )
 }
@@ -833,6 +872,7 @@ fn batch(
     let head: Option<u32> = c.query_row(
         &format!(
             "SELECT MIN(priority) FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
+         AND json_type(record, '$.reply_during_tool') IS NULL
          AND (priority = 0 OR {column} IS ?3)"
         ),
         params![branch.to_string(), max_priority, recipient],
@@ -856,6 +896,7 @@ fn batch(
         c,
         &format!(
             "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
+         AND json_type(record, '$.reply_during_tool') IS NULL
          AND (priority = 0 OR {column} IS ?4) ORDER BY priority, ordinal LIMIT ?3"
         ),
         params![branch.to_string(), last_priority, limit, recipient],
@@ -939,6 +980,7 @@ fn changed(
 mod tests {
     use super::*;
 
+    mod dialogue_tests;
     mod stored_tests;
     mod workspace_tests;
 

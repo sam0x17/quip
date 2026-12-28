@@ -217,7 +217,10 @@ async fn attachment_and_child_capture_choose_their_order_once_per_family() {
     let mail = f.supervisor.mail_views();
     let place = crate::execution::jobs::JobPlace {
         directory: f.directory.path().to_owned(),
-        shared_writer: true,
+        shared_writer: Some(Arc::new(SharedWriter {
+            parent: root.session_id,
+            agent: worker.session_id,
+        })),
     };
 
     // A reservation by itself must not disrupt existing work. A child

@@ -1396,8 +1396,18 @@ async fn limited_jobs(free_slot_first: bool) {
         std::slice::from_ref(&job)
     );
     if free_slot_first {
+        // With no job slot available, the model can still answer immediately.
+        // Keep the reply open until a slot returns. The in-flight command
+        // must detach exactly once and resume with its real receipt.
+        let (provisional, body) = requests.root().await;
+        assert_eq!(text(&body).matches(MORE_NEWS).count(), 1);
+        assert!(
+            body.get("tools")
+                .is_none_or(|tools| tools.as_array().unwrap().is_empty())
+        );
         first.open().await;
         let (call, body) = requests.root().await;
+        drop(provisional);
         assert_eq!(text(&body).matches(MORE_NEWS).count(), 1);
         let (event, _) = job_notice(&mut client, root.id, &body).await;
         assert!(matches!(event, MailEvent::JobExited { job: id, .. } if id == job.id));
@@ -1506,6 +1516,83 @@ async fn detached_job_timeout_is_a_known_failure() {
     daemon.stop().await;
 }
 
+/// Inspect the live warning before the ordinary request helper strips it
+/// with the clock. It must never become part of saved history.
+async fn parent_request(listener: &TcpListener, writer: Option<SessionId>) -> (TcpStream, Value) {
+    let (stream, mut body) = crate::memory::wire(listener).await;
+    assert!(!from_child(&body));
+    let messages = text(&body);
+    assert_eq!(
+        messages.contains("advisory write lock"),
+        writer.is_some(),
+        "{messages}"
+    );
+    if let Some(writer) = writer {
+        assert!(messages.contains(&format!("({writer})")), "{messages}");
+    }
+    quip_test_support::http::check_request_clock(&mut body);
+    assert!(!text(&body).contains("advisory write lock"));
+    for tool in ["read", "write", "edit", "bash", "agent_send", "agent_spawn"] {
+        assert!(advertised(&body, tool), "missing {tool}");
+    }
+    (stream, body)
+}
+
+/// A second root in the same checkout has no authority over the writer.
+async fn assert_unrelated_root_busy(fixture: &Fixture, client: &mut Client) {
+    let unrelated = fixture.session(client).await;
+    let action = ClientAction::StartTurn(Box::new(prompt(&unrelated, 0)));
+    let refused = bounded(client.request(action)).await.unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::Conflict,
+                detail: Some(ErrorDetail::WorkspaceBusy),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(client_idle(client, unrelated.id).await);
+    assert!(history(client, unrelated.active_branch).await.is_empty());
+}
+
+/// An ordinary parent prompt can run while a shared child waits on its job.
+#[tokio::test]
+async fn parent_sees_the_shared_writer_until_its_job_exits() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let gate = Gate::new(&fixture, "build");
+    let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
+    let (mut call, _) = requests.child().await;
+    reply(&mut call, &bash("shared-build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, child.id).await;
+    user_mail(&mut client, (root.id, child.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.child().await;
+    let child_job = detached(&mut client, &build).await;
+    say(&mut call, "The build runs.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+    let prompted = start_turn(&mut client, &root).await;
+    let (call, _) = parent_request(&listener, Some(child.id)).await;
+    assert_eq!(run_origin(&mut client, prompted.id).await, None);
+    assert_eq!(jobs(&mut client, Some(child.id)).await, vec![child_job]);
+    close(&mut client, root.id, call, "The child is building.").await;
+    gate.open().await;
+    let (mut child_call, _) = requests.child().await;
+    say(&mut child_call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, _) = parent_request(&listener, None).await;
+    close(&mut client, root.id, call, "The build finished.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
 /// Cancelling an agent, deleting a chat and the user's kill each stop the
 /// jobs they concern.
 #[tokio::test]
@@ -1545,36 +1632,8 @@ async fn cancel_and_delete_kill_jobs() {
     say(&mut call, "Still building.").await;
     child_at(&mut client, child.id, AgentState::Waiting).await;
 
-    // The build keeps the shared checkout the child's, as its run did: the
-    // root starts no work there for the user, and mail to it starts a
-    // one-turn answer run that cannot change files.
-    let ServerResult::Branch(branch) = ask(
-        &mut client,
-        ClientAction::GetBranch {
-            branch_id: root.active_branch,
-        },
-    )
-    .await
-    else {
-        panic!("expected branch");
-    };
-    let refused = bounded(client.request(ClientAction::StartTurn(Box::new(prompt(
-        &root,
-        branch.context_revision,
-    )))))
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            &refused,
-            RuntimeError::Remote(ProtocolError {
-                code: ErrorCode::Conflict,
-                detail: Some(ErrorDetail::WorkspaceBusy),
-                ..
-            })
-        ),
-        "{refused:?}"
-    );
+    // A detached command still excludes unrelated chats and limits mail wakes.
+    assert_unrelated_root_busy(&fixture, &mut client).await;
     user_mail(&mut client, (other.id, root.id), MailKind::Update, NEWS).await;
     let (mut call, body) = requests.root().await;
     assert_model_mail(&body, NEWS, AgentMailOrigin::User);
@@ -1832,7 +1891,86 @@ async fn a_shared_writer_starts_beside_an_answer_run() {
     daemon.stop().await;
 }
 
-/// A saved prompt has priority over the completion mail that releases it.
+async fn branch_revision(client: &mut Client, root: &Session) -> Revision {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: root.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    branch.context_revision
+}
+
+/// The writer's open provider request makes the overlap deterministic.
+/// Its parent can write a separate file while a sibling still has to wait.
+#[tokio::test]
+async fn parent_user_turn_keeps_tools_beside_its_shared_writer() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let writer = spawn_shared_child(&mut client, root.id, "Edit the fixture.").await;
+    let (mut writing, _) = requests.child().await;
+    assert_unrelated_root_busy(&fixture, &mut client).await;
+    let sibling = spawn_shared_child(&mut client, root.id, "Check the fixture.").await;
+    requests.none(Duration::from_millis(200)).await;
+    child_at(&mut client, sibling.id, AgentState::Pending).await;
+
+    let revision = branch_revision(&mut client, &root).await;
+    let start = ClientAction::StartTurn(Box::new(prompt(&root, revision)));
+    let receipt = command(ask(&mut client, start.clone()).await);
+    let run = receipt_run(&receipt);
+    let (mut call, _) = parent_request(&listener, Some(writer.id)).await;
+    assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+    assert_eq!(run_origin(&mut client, run.id).await, None);
+    drop(client);
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    assert_eq!(command(ask(&mut client, start.clone()).await), receipt);
+
+    let write = json!({"path": "output.txt", "content": "written once\n"});
+    reply(&mut call, &tool("write-once", "write", write)).await;
+    let (mut call, _) = parent_request(&listener, Some(writer.id)).await;
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
+        "written once\n"
+    );
+    child_at(&mut client, sibling.id, AgentState::Pending).await;
+
+    // The warning must disappear on the next request of this same turn.
+    say(&mut writing, RESULT).await;
+    child_at(&mut client, writer.id, AgentState::Complete).await;
+    reply(
+        &mut call,
+        &tool("read-once", "read", json!({"path": "output.txt"})),
+    )
+    .await;
+    let (call, body) = parent_request(&listener, None).await;
+    assert_eq!(active_run(&mut client, root.id).await.id, run.id);
+    assert!(text(&body).contains("completed its assignment"));
+    close(&mut client, root.id, call, "The file is ready.").await;
+
+    // Replaying the original receipt while the sibling writes starts no turn.
+    let (mut checking, body) = requests.child().await;
+    assert!(text(&body).contains("Check the fixture."));
+    assert_eq!(command(ask(&mut client, start).await), receipt);
+    requests.none(Duration::from_millis(200)).await;
+    say(&mut checking, RESULT).await;
+    child_at(&mut client, sibling.id, AgentState::Complete).await;
+    let (call, _) = parent_request(&listener, None).await;
+    close(&mut client, root.id, call, "Noted.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, writer.id, sibling.id]).await;
+    daemon.stop().await;
+}
+
+/// The writer occupies the only run slot. A saved prompt has priority
+/// over the completion mail that releases it.
 /// Replaying its receipt, even after delivery, must never start more work.
 #[tokio::test]
 async fn idle_parent_queues_messages_once_while_its_shared_writer_runs() {
@@ -1845,17 +1983,8 @@ async fn idle_parent_queues_messages_once_while_its_shared_writer_runs() {
     let writer = spawn_shared_child(&mut client, root.id, "Edit the fixture.").await;
     let mut requests = Requests::new(&listener);
     let (mut writing, _) = requests.child().await;
-    let ServerResult::Branch(branch) = ask(
-        &mut client,
-        ClientAction::GetBranch {
-            branch_id: root.active_branch,
-        },
-    )
-    .await
-    else {
-        panic!("expected branch");
-    };
-    let mut start = prompt(&root, branch.context_revision);
+    let revision = branch_revision(&mut client, &root).await;
+    let mut start = prompt(&root, revision);
     let Command::BeginTurn { message, .. } = &mut start.command else {
         unreachable!()
     };
@@ -1875,7 +2004,7 @@ async fn idle_parent_queues_messages_once_while_its_shared_writer_runs() {
                 expected_metadata_revision: root.metadata_revision,
                 session_id: root.id,
                 branch_id: root.active_branch,
-                expected_revision: branch.context_revision,
+                expected_revision: revision,
                 input: QueuedInput {
                     id,
                     kind: QueuedInputKind::Steering,
@@ -1933,7 +2062,7 @@ async fn idle_parent_queues_messages_once_while_its_shared_writer_runs() {
 
     say(&mut writing, RESULT).await;
     child_at(&mut client, writer.id, AgentState::Complete).await;
-    let (call, body) = requests.root().await;
+    let (call, body) = parent_request(&listener, None).await;
     let run = active_run(&mut client, root.id).await;
     assert_eq!(run_origin(&mut client, run.id).await, None);
     let messages = text(&body);
@@ -1999,7 +2128,7 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
         Some(AgentTurnKind::Answer)
     );
     // A follow-up targets this answer run. Only ordinary Enter can
-    // schedule a separate user turn once the directory is free.
+    // schedule a separate user turn once the answer finishes.
     let refused = bounded(client.request(queue_action(
         &answering,
         None,
@@ -2084,8 +2213,8 @@ async fn parent_steering_during_mail_answer_waits_for_answer_after_writer_finish
     queue_during_busy_answer(true).await;
 }
 
-/// Keep both model requests open through the receipt. Completing just one
-/// must never expose the user's message to the read-only answer.
+/// Keep both model requests open through the receipt. The user message
+/// must stay out of the read-only answer and start as soon as it ends.
 async fn queue_during_busy_answer(writer_first: bool) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
@@ -2143,19 +2272,10 @@ async fn queue_during_busy_answer(writer_first: bool) {
         newest_mail(&mut client, other.id).await.item.mail.body,
         ANSWER
     );
-    if writer_first {
-        check_waiting(&mut client).await;
-        requests.none(Duration::from_millis(200)).await;
-    }
+    check_waiting(&mut client).await;
+    requests.none(Duration::from_millis(200)).await;
     close(&mut client, root.id, call, "Answered.").await;
-    if !writer_first {
-        assert!(client_idle(&mut client, root.id).await);
-        check_waiting(&mut client).await;
-        requests.none(Duration::from_millis(200)).await;
-        say(&mut writing, RESULT).await;
-        child_at(&mut client, writer.id, AgentState::Complete).await;
-    }
-    let (call, body) = requests.root().await;
+    let (call, body) = parent_request(&listener, (!writer_first).then_some(writer.id)).await;
     let run = active_run(&mut client, root.id).await;
     assert_ne!(run.id, answering.id);
     assert_eq!(run_origin(&mut client, run.id).await, None);
@@ -2165,6 +2285,14 @@ async fn queue_during_busy_answer(writer_first: bool) {
     );
     close(&mut client, root.id, call, "Noted.").await;
     assert_eq!(command(ask(&mut client, enter).await), receipt);
+    if !writer_first {
+        // The writer remained active throughout the ordinary user turn.
+        say(&mut writing, RESULT).await;
+        child_at(&mut client, writer.id, AgentState::Complete).await;
+        let (call, body) = parent_request(&listener, None).await;
+        assert!(text(&body).contains("completed its assignment"));
+        close(&mut client, root.id, call, "The fixture is ready.").await;
+    }
     requests.none(Duration::from_millis(200)).await;
     assert_eq!(
         history(&mut client, root.active_branch)

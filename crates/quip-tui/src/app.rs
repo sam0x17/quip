@@ -4198,6 +4198,14 @@ impl App {
             self.status = "No queued messages to restore".into();
             return;
         };
+        if let Some((shown, items)) = &self.input_queue
+            && *shown == branch.id
+            && !items.is_empty()
+            && items.iter().all(|item| item.reply_during_tool.is_some())
+        {
+            self.status = "No queued messages to restore".into();
+            return;
+        }
         let (draft, _) = self.editor.unfinished_draft();
         let occupied = if draft.is_empty() { 0 } else { draft.len() + 2 };
         let max_bytes = MAX_INPUT_BYTES.saturating_sub(occupied);
@@ -6438,6 +6446,7 @@ mod tests {
                 app.update(Update::InputQueue {
                     branch_id: branch.id,
                     items: vec![QueuedInputPreview {
+                        reply_during_tool: None,
                         waiting_for_workspace: false,
                         id: Some(NodeId::new()),
                         kind: QueuedInputKind::Steering,

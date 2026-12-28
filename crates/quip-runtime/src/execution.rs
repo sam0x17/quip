@@ -402,7 +402,7 @@ struct ActiveRun {
     lease: RunLease,
     session_id: SessionId,
     directory: PathBuf,
-    shared_writer: bool,
+    shared_writer: Option<Arc<SharedWriter>>,
     /// A one-turn answer run, which only reads and sends mail: it neither
     /// waits for a shared directory nor keeps one busy.
     answering: bool,
@@ -427,7 +427,29 @@ enum RunOrigin {
     Unattended,
 }
 
+/// The active turn and every job it detaches share this marker. A parent
+/// observes the marker weakly so it cannot extend the child's reservation.
+#[derive(Debug)]
+struct SharedWriter {
+    parent: SessionId,
+    agent: AgentId,
+}
+
+impl SharedWriter {
+    fn for_child(child: &AgentRecord) -> Option<Arc<Self>> {
+        (matches!(child.workspace, AgentWorkspace::Shared)
+            && child.permissions.files == AgentFileAccess::ReadWrite)
+            .then(|| {
+                Arc::new(Self {
+                    parent: child.parent_id,
+                    agent: child.id,
+                })
+            })
+    }
+}
+
 struct PreparedExecution {
+    writers: Vec<std::sync::Weak<SharedWriter>>,
     session_id: SessionId,
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
@@ -952,7 +974,7 @@ impl Supervisor {
         let (goal, coordinated_turn, shared_writer, ephemeral, session_id) = (
             run.goal,
             run.coordinated_turn,
-            run.shared_writer,
+            run.shared_writer.is_some(),
             run.ephemeral.is_some(),
             run.session_id,
         );
@@ -1393,7 +1415,7 @@ impl Supervisor {
         }
         // Validate the execution environment before durably accepting the prompt.
         let session = journal.get_session(session_id).await.map_err(store_error)?;
-        let prepared = self.prepare_scoped_execution(session, ephemeral.clone(), launch)?;
+        let mut prepared = self.prepare_scoped_execution(session, ephemeral.clone(), launch)?;
         let ordinary_start = ephemeral.is_none()
             && prepared.root_session
             && prepared.turn.launch.uses_chat_defaults()
@@ -1407,7 +1429,9 @@ impl Supervisor {
                     ..
                 }
             );
-        if self.workspace_busy(&prepared) {
+        // Keep durable delivery when the daemon cannot admit another run.
+        let interactive = ordinary_start && !self.at_active_work_limit();
+        let Some(writers) = self.workspace_access(&prepared, interactive) else {
             // Receipt lookup precedes admission. Only a definitively refused
             // fresh start may become an ordinary queued user message.
             if ordinary_start {
@@ -1421,7 +1445,8 @@ impl Supervisor {
                 ErrorCode::Busy,
                 "a shared child is still working in this directory",
             ));
-        }
+        };
+        prepared.writers = writers;
         // A child may own both the directory and the last execution
         // slot. Recognize that wait before asking the client to retry.
         self.check_turn_capacity()?;
@@ -1786,6 +1811,7 @@ impl Supervisor {
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
         Ok(PreparedExecution {
+            writers: Vec::new(),
             session_id: session.id,
             ephemeral,
             tool_context,
@@ -1808,6 +1834,7 @@ impl Supervisor {
         answer: Option<AnswerMode>,
     ) {
         let PreparedExecution {
+            writers,
             session_id: _,
             ephemeral,
             mut tool_context,
@@ -1825,11 +1852,10 @@ impl Supervisor {
         // An answer run reads and sends mail only, so it writes nothing to a
         // shared checkout.
         let answering = answer.is_some();
-        let shared_writer = !answering
-            && child.as_ref().is_some_and(|child| {
-                matches!(child.workspace, AgentWorkspace::Shared)
-                    && child.permissions.files == AgentFileAccess::ReadWrite
-            });
+        let shared_writer = child
+            .as_ref()
+            .filter(|_| !answering)
+            .and_then(SharedWriter::for_child);
         // A long `bash` call of a persistent chat's work turn may detach into
         // a background job. An answer run's single turn does not run one.
         if ephemeral.is_none() && answer.is_none() {
@@ -1838,7 +1864,7 @@ impl Supervisor {
                 secrets.clone(),
                 jobs::JobPlace {
                     directory: directory.clone(),
-                    shared_writer,
+                    shared_writer: shared_writer.clone(),
                 },
             );
         }
@@ -2039,6 +2065,7 @@ impl Supervisor {
             let _registration = registration;
             let result = async {
                 if let Some(mut tools) = coordinated {
+                    tools.writers = writers;
                     if !answering && permissions.files != AgentFileAccess::None {
                         tools.writable = permissions.files == AgentFileAccess::ReadWrite;
                         tools.start_memory(lease, child.as_ref(), secrets).await?;

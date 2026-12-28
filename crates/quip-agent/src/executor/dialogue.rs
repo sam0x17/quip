@@ -1,0 +1,294 @@
+//! A running tool keeps its original owner and journal lease. A question
+//! can use the idle model without splitting a tool group in saved history.
+use super::*;
+use crate::context::NodeContribution;
+use crate::untrusted::{MessageOrigin, Provenance};
+use quip_store::ToolDialogue;
+
+const GUIDANCE: &str = "[Quip] A tool is still running. Answer the new user messages now in plain conversation. The tool has no result yet. You cannot start actions in this reply. The original turn will continue with the actual result and these messages.";
+
+impl Executor {
+    /// The caller races this listener against the original worker. Dropping
+    /// the listener never drops the worker or cancels its process.
+    pub(super) async fn talk_during_tool(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        tool: ToolInvocationId,
+        foreground: Option<Arc<tokio::sync::Notify>>,
+        stop: &Cancellation,
+    ) {
+        let Some(mut changes) = self.journal.tool_input_changes(branch.session_id) else {
+            return;
+        };
+        let listen = async {
+            // Bash can hand the real process off and immediately restore
+            // all tools. Prefer that path when a background slot is free.
+            if let Some(ready) = foreground {
+                ready.notified().await;
+            }
+            let mut refused = None;
+            loop {
+                changes.borrow_and_update();
+                let delivery = self.queue_delivery(Some(self.policy));
+                match self.journal.tool_dialogue(lease, tool, delivery).await {
+                    Ok(Some(mut dialogue)) => {
+                        let inputs = std::mem::take(&mut dialogue.inputs);
+                        // An edit may have withdrawn the prompt while its reply
+                        // was streaming. Wait for a different batch in that case.
+                        if refused.as_ref() == Some(&inputs) {
+                            if changes.changed().await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let Some(reply) = self.dialogue_reply(lease, branch, dialogue, stop).await
+                        else {
+                            // Leave the input for the normal delivery boundary.
+                            // Never replay a failed provider request in a loop.
+                            return;
+                        };
+                        if stop.is_cancelled() {
+                            return;
+                        }
+                        match self
+                            .journal
+                            .answer_during_tool(lease, tool, delivery, inputs.clone(), reply)
+                            .await
+                        {
+                            Ok(true) => refused = None,
+                            Ok(false) => refused = Some(inputs),
+                            Err(_) => return,
+                        }
+                    }
+                    Ok(None) => {
+                        if changes.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            _ = listen => {},
+        }
+    }
+
+    async fn dialogue_reply(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        dialogue: ToolDialogue,
+        stop: &Cancellation,
+    ) -> Option<Message> {
+        let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
+        let initial = privacy()?;
+        let router = self.inference_router.as_ref()?;
+        let Routing::Ready(route) = router
+            .route(branch.session_id, Some(lease.run_id), self.private)
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        let revoked = &route.revoked;
+        let guard = async {
+            let gate = route.gate.as_deref();
+            let admission = RouteAdmission::new(&route.permit, gate);
+            let pool = admission.pool();
+            if let Some(pool) = pool {
+                pool.prepare(branch.session_id, false);
+            }
+            let _active = gate.map(|g| g.acquire()).transpose().ok()?;
+            let _permit = admission.acquire().await.ok()?;
+            if let Some(gate) = gate {
+                gate.check_dispatch().await.ok()?;
+            }
+
+            let provider = &route.provider;
+            let policy = match route.policy {
+                Some(policy) => policy,
+                None => {
+                    self.policy
+                        .with_ceilings(route.context_limit, route.context_tokens)
+                        .ok()?
+                        .1
+                }
+            };
+            let mut loaded = self.load_context(branch.id, None).await.ok()?;
+            if loaded.branch.context_revision != branch.context_revision {
+                return None;
+            }
+            let projection = &mut loaded.projection;
+            project_dialogue(projection, dialogue)?;
+            let permissions = self.current_permissions().ok()?;
+            let security = self.current_security();
+            let blocked = self.images_blocked();
+            let unchanged = || {
+                privacy() == Some(initial)
+                    && self.current_security() == security
+                    && self.current_permissions() == Ok(permissions)
+                    && self.images_blocked() == blocked
+                    && !stop.is_cancelled()
+                    && !revoked.is_cancelled()
+            };
+            let mut options = self.request_options.clone();
+            options.reasoning = route.reasoning;
+            options.block_images = blocked
+                || matches!(provider, ModelProvider::OpenAiChat(local) if !local.profile().supports_images);
+            let output = policy.output_tokens.min(2048);
+            options.max_output_tokens = Some(output as u32);
+            self.mark_options(&mut options, &security, provider);
+            let advisory = self.workspace_advisory();
+            let stamp = crate::clock::request_time() + &advisory;
+            let mut request = bridge::prepare_turn_request(
+                projection,
+                0,
+                &self.blobs,
+                &options,
+                Some(GUIDANCE),
+                Some(&stamp),
+            )
+            .ok()?;
+            if let Some(secrets) = self.secrets.as_deref() {
+                bridge::active::request(secrets, &mut request).ok()?;
+            }
+            if !unchanged() {
+                return None;
+            }
+
+            // Pooled routes must reserve the size of this request, never
+            // borrow the original generation's slot or its token count.
+            if let Some(pool) = pool {
+                pool.begin_count();
+                let mut count = provider.count_tokens(&request).await;
+                pool.end_count(count.as_mut().err());
+                let input = count.ok()?.input_tokens;
+                if input.saturating_add(output) > policy.context_window {
+                    return None;
+                }
+                if let Some(wait) = pool.settle(input, output) {
+                    wait.await.ok()?;
+                }
+                if !unchanged() || advisory != self.workspace_advisory() {
+                    return None;
+                }
+                pool.begin(input, output).ok()?;
+            }
+
+            // Only a complete text reply with a committed queue receipt
+            // is displayed. Keep provisional content out of the tool preview.
+            let mut progress = Progress::new(lease, None).with_secrets(self.secrets.as_ref());
+            let mut finished = None;
+            let mut generation = self
+                .generate(
+                    provider,
+                    (request, None, &mut finished),
+                    stop,
+                    Some(revoked),
+                    &mut progress,
+                    |reasoning| {
+                        unchanged() && reasoning.is_none_or(|r| r == self.current_reasoning())
+                    },
+                )
+                .await;
+            if let Some(pool) = pool {
+                match &mut generation {
+                    Generation::Complete(_) => pool.end(None),
+                    Generation::Interrupted { partial, error }
+                        if error.kind == ErrorKind::Truncated
+                            && partial.finish_reason == Some(quip_models::FinishReason::Length) =>
+                    {
+                        pool.end(None);
+                    }
+                    Generation::Interrupted { error, .. } => pool_refusal(pool, error),
+                }
+            }
+            if let Some(secrets) = self.secrets.as_deref() {
+                generation.scrub(secrets);
+            }
+            let Generation::Complete(response) = generation else {
+                return None;
+            };
+            if !unchanged()
+                || progress.lost_filter()
+                || !response.tool_calls.is_empty()
+                || response.text.trim().is_empty()
+            {
+                return None;
+            }
+            Some(Message {
+                model: Some(
+                    route
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| provider.model().to_owned()),
+                ),
+                usage: Some(response.usage),
+                ..Message::text(Role::Assistant, response.text)
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = revoked.cancelled() => None,
+            reply = guard => reply,
+        }
+    }
+}
+
+/// Only the transient provider request sees these placeholders. They can
+/// never become evidence of a tool result or allow an effect to run twice.
+fn project_dialogue(projection: &mut NativeProjection, dialogue: ToolDialogue) -> Option<()> {
+    let pending = pending_calls(projection).ok()?;
+    if pending.is_empty() {
+        return None;
+    }
+    projection.issues.clear();
+    projection.system.tools.clear();
+    for (index, (call, _, _)) in pending.into_iter().enumerate() {
+        let mut placeholder = Message::text(
+            Role::Tool,
+            if index == 0 {
+                "In progress. No result yet."
+            } else {
+                "Waiting for the current tool. Not started."
+            },
+        );
+        placeholder.tool_call_id = Some(call);
+        push(
+            projection,
+            NodeId::new(),
+            placeholder,
+            MessageOrigin::ToolResult,
+        );
+    }
+    for message in dialogue.exchanges {
+        let origin = match message.role {
+            Role::User => MessageOrigin::User,
+            Role::Assistant => MessageOrigin::Assistant,
+            _ => return None,
+        };
+        push(projection, NodeId::new(), message, origin);
+    }
+    for (id, message) in dialogue.pending {
+        push(projection, id, message, MessageOrigin::User);
+    }
+    Some(())
+}
+
+fn push(
+    projection: &mut NativeProjection,
+    node_id: NodeId,
+    message: Message,
+    origin: MessageOrigin,
+) {
+    projection.messages.push(message);
+    projection.provenance.push(Provenance::new(origin));
+    projection.sources.push(NodeContribution {
+        node_id,
+        message_count: 1,
+    });
+}

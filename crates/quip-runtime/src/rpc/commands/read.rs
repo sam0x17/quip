@@ -12,8 +12,8 @@ use crate::rpc::{
 };
 use quip_types::{
     BlobRef, BranchId, ChatModel, ClientAction, ContentBlock, ContextMessage, ConversationNode,
-    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, QueuedInputKind, Role, RunState,
-    ServerResult, SessionId, TextBlobKind, ThinkingLevel, TokenUsage, TurnPhase,
+    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, Role, RunState, ServerResult, SessionId,
+    TextBlobKind, ThinkingLevel, TokenUsage, TurnPhase,
     rpc::{MAX_RPC_OUTPUT_RECORD_BYTES, RpcBlobRef, RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -133,7 +133,14 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
         display.automatic_compaction.into(),
     );
     state.insert("messageCount".into(), message_count.into());
-    state.insert("pendingMessageCount".into(), queued.len().into());
+    state.insert(
+        "pendingMessageCount".into(),
+        queued
+            .iter()
+            .filter(|item| item.reply_during_tool.is_none())
+            .count()
+            .into(),
+    );
     state.insert("cwd".into(), session.cwd.into());
     state.insert("branchId".into(), branch.id.to_string().into());
     state.insert("ephemeral".into(), binding.ephemeral_chat().into());
@@ -569,16 +576,7 @@ pub(super) async fn get_queue(shared: &Arc<Shared>) -> Outcome {
     else {
         return Err(unexpected("queue"));
     };
-    let (steering, follow_up): (Vec<_>, Vec<_>) = queued
-        .into_iter()
-        .partition(|input| input.kind == QueuedInputKind::Steering);
-    let previews = |inputs: Vec<quip_types::QueuedInputPreview>| -> Vec<String> {
-        inputs.into_iter().map(|input| input.preview).collect()
-    };
-    Ok(Data::Value(json!({
-        "steering": previews(steering),
-        "followUp": previews(follow_up),
-    })))
+    Ok(Data::Value(shape::queue(queued)))
 }
 
 #[derive(Deserialize)]

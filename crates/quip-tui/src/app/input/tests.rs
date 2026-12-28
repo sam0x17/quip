@@ -1442,7 +1442,7 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
     use crate::network::QueueTarget;
     for (code, kind) in [
         (KeyCode::Enter, QueuedInputKind::Steering),
-        (KeyCode::Tab, QueuedInputKind::FollowUp),
+        (KeyCode::Tab, QueuedInputKind::Steering),
     ] {
         let mut app = attached();
         let run = running(&app);
@@ -1460,12 +1460,53 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
 
 fn queued(text: &str) -> quip_types::QueuedInputPreview {
     quip_types::QueuedInputPreview {
+        reply_during_tool: None,
         waiting_for_workspace: false,
         id: Some(quip_types::NodeId::new()),
         goal_id: None,
         kind: QueuedInputKind::FollowUp,
         preview: text.into(),
     }
+}
+
+#[test]
+fn answered_steering_shows_one_reply_and_only_pending_messages_can_be_edited() {
+    use crate::network::Update;
+    let mut app = attached();
+    app.run = Some(running(&app));
+    let branch_id = app.branch.as_ref().unwrap().id;
+    let mut items = vec![queued("Still running?"), queued("How far along?")];
+    for item in &mut items {
+        item.kind = QueuedInputKind::Steering;
+        item.reply_during_tool = Some(String::new());
+    }
+    items[1].reply_during_tool = Some("Yes.\n\x1b[32mHalfway there.\x1b[0m".into());
+    app.update(Update::InputQueue {
+        branch_id,
+        items: items.clone(),
+    });
+    let shown = document(&mut app);
+    assert!(shown.contains("You · Still running?"));
+    assert!(shown.contains("You · How far along?"));
+    assert_eq!(shown.matches("Quip · Yes.").count(), 1);
+    assert!(shown.lines().any(|row| row.trim() == "Halfway there."));
+    assert!(!shown.contains("[32m"));
+    assert!(!shown.contains("Queued for") && !shown.contains("edit queued"));
+    let (tx, mut rx) = mpsc::channel(4);
+    let edit = key(KeyCode::Left, KeyModifiers::SHIFT);
+    app.key(edit, &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::ALT), &tx);
+    assert!(!app.dialog_open() && rx.try_recv().is_err());
+
+    let pending = queued("Summarize the results.");
+    let expected = pending.id.unwrap();
+    items.push(pending);
+    app.update(Update::InputQueue { branch_id, items });
+    let shown = document(&mut app);
+    assert!(shown.contains("Queued follow-ups"));
+    assert!(shown.contains("Shift+Left edit queued message"));
+    app.key(edit, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInput { id, .. }) if id == expected));
 }
 
 #[test]

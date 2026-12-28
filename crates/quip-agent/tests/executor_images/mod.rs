@@ -809,6 +809,31 @@ async fn native_read_saves_a_chat_preview_independently_of_model_vision() {
 }
 
 #[tokio::test]
+async fn a_generated_media_preview_reaches_the_next_vision_request() {
+    let server = FakeServer::start(vec![answer("The image has arrived.")]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let source = screenshot(&fixture, 0);
+    fixture.append(NodePayload::Message(call_message(
+        "result-1",
+        "mcp__media__media_result",
+        json!({"job_id":"job"}),
+    )));
+    let mut message = Message::text(Role::Tool, "PNG saved on the daemon host");
+    message.tool_call_id = Some("result-1".into());
+    message.content.push(ContentBlock::Image { source });
+    fixture.append(NodePayload::Message(message));
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(sent_images(&requests[0]).len(), 1);
+    assert!(
+        requests[0]
+            .to_string()
+            .contains("PNG saved on the daemon host")
+    );
+}
+
+#[tokio::test]
 async fn tool_result_images_dispatch_with_the_follow_up_request() {
     let server = FakeServer::start(vec![answer("The photo shows a desk.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());

@@ -108,6 +108,11 @@ fn legacy_gent_prefix(existing: &[ToolDefinition]) -> Option<&str> {
 
 /// The daemon validates relationships and persists each operation under its tool invocation.
 pub trait CoordinatedTools: Send + Sync {
+    /// Direct children with an advisory write lock on this turn's checkout.
+    fn shared_writers(&self) -> Vec<AgentId> {
+        Vec::new()
+    }
+
     /// This turn may use the daemon's saved, per-chat notes.
     fn supports_memory(&self) -> bool {
         false
@@ -618,6 +623,26 @@ pub(super) enum Recheck {
 }
 
 impl Executor {
+    pub(super) fn workspace_advisory(&self) -> String {
+        let Some(tools) = &self.coordinated else {
+            return String::new();
+        };
+        let writers = tools.shared_writers();
+        if writers.is_empty() {
+            return String::new();
+        }
+        let ids = writers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "\n[Quip] Shared checkout advisory write lock held by your child agents or their jobs ({ids}). \
+             Work can continue now. Coordinate overlapping edits or use a separate worktree. \
+             You decide whether to write here."
+        )
+    }
+
     /// Use the actual tool projection after permissions and filters. Never
     /// advertise a tool the model cannot call, even when the setting is on.
     pub(super) async fn side_agent_hint(

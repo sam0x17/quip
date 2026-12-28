@@ -3896,6 +3896,10 @@ until it restarts, also after the settings stop naming one.
 
 ### Configured MCP servers
 
+For image generation and local [ACE Music](https://acemusic.ai) v1 Flash, see
+[Local images and music](media.md). The opt-in stdio server keeps long jobs
+outside the 60-second call deadline and returns typed image attachments.
+
 Quip automatically offers Gent to chats with full MCP access when the daemon
 finds a trusted installation and a private Gent node. Each chat, including a
 child agent with full permissions, gets its own `gent --home <node> mcp serve
@@ -8708,7 +8712,7 @@ parent using that whole budget can wait for five 128K children to generate
 together. A 256K parent can generate alongside three 128K children. To
 request 128K, pass `context="131072"` to `agent_spawn`. These are upper
 bounds for independent requests. Other work and agent limits can reduce
-them. Writers in the same shared checkout run one at a time. The numbers can
+them. Shared child writers in one checkout take turns. The numbers can
 change between listing and starting an agent. External providers report
 their own windows and omit local GPU counts.
 
@@ -9256,12 +9260,12 @@ command in the foreground inside its shell. Quip stops remaining group members
 when the shell exits, even if they used `nohup`. Long jobs can omit the timeout.
 Use `/ps` to see the chat's jobs and `/stop` to stop them.
 
-When you press Enter during a long model shell command, Quip can move the
-same process to the background and answer you. Short commands have one
-second to finish inline. Steering already queued at that point or arriving
-later prompts a handoff, as does mail requiring a reply. The chat reads
-the messages in order at the next tool group boundary. Follow-ups, agent
-updates and status mail alone leave the command in the foreground.
+Pressing Enter or Tab during a model shell command asks Quip to move
+the same process into a background slot right away. A message already
+waiting when the model finishes generating has the same effect. Mail
+requiring a reply allows a short command one second to finish inline.
+Deferred follow-ups, agent updates and status mail alone leave the command
+in the foreground.
 
 If the journal loses the acknowledgement of a handoff, Quip checks for
 the exact running job, including the original tool and process identities.
@@ -9293,14 +9297,20 @@ Answering turns, ephemeral chats and your own `!` commands never move to the
 background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
 
-A job keeps its directory as busy as the turn that started it did, because a
-shared child that writes works alone in its checkout. A job that a restarted
-daemon re-attaches holds the directory its chat runs in, the chat's override
-when it has one, as before the restart. While a shared child's
-job runs, no other chat starts a turn or a `!` command in an overlapping
-directory. An idle saved root can queue messages for delivery when the
-checkout becomes available. Other jobs there keep a shared child that
-writes from starting. A chat's own jobs never hold it up.
+Each shared child with write access reserves its directory while its turn
+or any of its background jobs runs. On restart Quip restores the reservation
+using the child's effective directory, including overrides. Another shared
+writer, an unrelated chat or a user shell still waits for overlapping work.
+A chat's own jobs never hold it up.
+
+When you send a normal message to a saved parent chat, its direct children's
+write locks are advisory. The parent can answer, coordinate edits, spawn a
+worktree agent or use its ordinary tools while the child runs. Overlapping
+writes can conflict. Each model request names the children still holding
+the checkout, without adding a permanent message to history. The notice
+disappears when the last turn and background job release the checkout.
+If the parent is answering mail, the queued message starts an ordinary
+turn after the answer. Daemon and model capacity limits still apply.
 
 The daemon refuses a fresh start with `WorkspaceBusy` only when the
 terminal can retry it as `QueueWorkspaceInput`. The terminal keeps the
@@ -9310,8 +9320,8 @@ daemon's refusal returns the draft for review. A connection failure
 retries the original command to recover its receipt. Neither case gives
 the terminal permission to redirect a prompt to a different run.
 
-Only these queued messages can start a user turn on their own. Once the
-directory is free, the daemon rechecks the active branch, environment,
+Only these queued messages can start a user turn on their own. Once
+all other directory reservations allow the turn, the daemon rechecks the active branch, environment,
 engine and run admission. It claims the saved messages in order and
 starts one turn in the same journal transaction. Taking the last message
 for editing withdraws that start. Archiving the chat also withdraws it.
@@ -9927,7 +9937,7 @@ it. The client reads one image at a time, in full, when its rows are on the
 screen, or in fullscreen within a screen of it. For kitty, which takes PNG,
 JPEG, GIF (its first frame) and WebP images are converted to PNG on the
 client, upright by their EXIF orientation; iTerm2 reads those types itself
-and gets the stored bytes. An image larger than 4 MiB or 40 megapixels, of
+and gets the stored bytes. An image larger than 16 MiB or 40 megapixels, of
 another type, or whose bytes are not of its type or, for kitty, do not decode
 keeps its fallback line, without the blank rows, and is not read again. A
 read that loses its connection waits, with no other image read meanwhile,
@@ -10037,7 +10047,7 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Up / Down | Move through the draft or browse input history |
 | Shift-Left | Choose a queued message to edit when the editor is empty |
 | Alt-Up | Restore all queued messages to the editor |
-| Tab | Complete the current selection or queue a plain follow-up during active work |
+| Tab | Complete the selection or send plain text when the model is free |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. It also expands or collapses the startup header and the listing of loaded resources below it. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the fullscreen transcript with four rows of overlap. In regular mode, page through the draft. An open completion menu takes these keys first |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
@@ -10647,14 +10657,23 @@ Available commands also include `/settings`, `/permissions`, `/model`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
 turn after its blockers are resolved.
-During an active turn, Enter steers after the current response and
-tool group. While the model is generating, Esc with steering pending
-can interrupt generation and deliver it immediately. This targets the
-displayed stream and first steering message. A stale request cannot
-interrupt a later stream. A running tool still gets to finish.
-Tab queues plain text as a follow-up while the turn runs. Completion
-menus, slash commands and shell input keep their normal Tab behavior.
-Alt+Enter also queues a follow-up.
+During an active turn, Enter and Tab deliver plain text as soon as generation
+ends. Completion menus, slash commands and shell input keep their normal
+Tab behavior. Esc with steering pending can interrupt generation to send it
+immediately. This targets the displayed stream and first steering message.
+A stale request cannot interrupt a later stream. Alt+Enter explicitly
+defers a follow-up until the end of the turn.
+
+A running model shell command can hand off to a background job on user input.
+If the job table is full or the tool cannot detach, the same chat can answer
+in text while the tool continues. The model sees outstanding calls marked
+as pending for this request only. No actions are available in that reply.
+Accepted exchanges stay on the original queue rows across reconnects.
+After the real tool results, the journal appends those exchanges in order
+and tells the model to continue its work. If the tool finishes first, a
+provisional response is discarded and pending messages go to the next
+request. Pauses, changes to queued text and expired leases invalidate late
+replies. Private entry, user shell input and agent mail use separate paths.
 
 With the editor empty, Shift+Left brings a single queued message into
 the editor. With several queued, the chooser opens on the last one.

@@ -74,6 +74,32 @@ fn stopped() -> StoreError {
 }
 
 impl Journal for JournalHandle {
+    fn tool_input_changes(&self, session: SessionId) -> Option<watch::Receiver<EventSequence>> {
+        Some(self.watch_commits(session))
+    }
+
+    fn tool_dialogue(
+        &self,
+        lease: RunLease,
+        tool: ToolInvocationId,
+        delivery: QueueDelivery,
+    ) -> JournalFuture<'_, Option<quip_store::ToolDialogue>> {
+        Box::pin(self.call(move |store| store.tool_dialogue(lease, tool, delivery)))
+    }
+
+    fn answer_during_tool(
+        &self,
+        lease: RunLease,
+        tool: ToolInvocationId,
+        delivery: QueueDelivery,
+        inputs: Vec<quip_types::QueuedInput>,
+        reply: Message,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(self.call(move |store| {
+            store.answer_during_tool(lease, tool, delivery, &inputs, &reply, crate::now_ms())
+        }))
+    }
+
     fn observe_prompt(
         &self,
         branch: &Branch,

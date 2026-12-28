@@ -5224,6 +5224,65 @@ mod tests {
     }
 
     #[test]
+    fn media_results_have_drawable_rows_both_folded_and_expanded() {
+        use crate::terminal_caps::ImageProtocol;
+        let source = image('a', "image/png");
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = vec![ContentBlock::ToolCall {
+            call_id: "media-1".into(),
+            name: "mcp__media__media_result".into(),
+            arguments: serde_json::json!({"job_id":"job"}),
+            item: None,
+        }];
+        let nodes = [
+            node(NodePayload::Message(request)),
+            tool_result(
+                "media-1",
+                vec![
+                    ContentBlock::text("PNG saved on the daemon host"),
+                    ContentBlock::Image {
+                        source: source.clone(),
+                    },
+                ],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.set_collapse(Collapse::default());
+        transcript.replace(&nodes);
+        assert_eq!(transcript.image_reads(1), std::slice::from_ref(&source));
+        transcript.set_images_prepared(vec![(
+            source.sha256.clone(),
+            Some(ImageDimensions {
+                width: 1024,
+                height: 1024,
+            }),
+        )]);
+        for protocol in [ImageProtocol::Kitty, ImageProtocol::Iterm2] {
+            transcript.set_image_display(ImageDisplay {
+                protocol: Some(protocol),
+                width_cells: 36,
+                ..Default::default()
+            });
+            for expanded in [false, true] {
+                transcript.set_visibility(true, expanded);
+                let output = lines(&mut transcript, 100);
+                assert_eq!(output.contains("PNG saved on the daemon host"), expanded);
+                let images: Vec<_> = transcript
+                    .row_sources()
+                    .iter()
+                    .filter_map(|row| row.image.as_ref())
+                    .collect();
+                assert!(images.len() > 1);
+                assert!(
+                    images
+                        .iter()
+                        .all(|row| row.source.as_ref() == &source && row.fit.is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tool_result_images_show_fallback_text_and_gain_their_dimensions_once_read() {
         let png = image('a', "image/png");
         let jpeg = image('c', "image/jpeg");

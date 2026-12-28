@@ -13,29 +13,53 @@ impl Supervisor {
         self.coordination.signal();
     }
 
-    /// Whether work prepared for a session must wait for its directory: a
-    /// shared child that writes runs alone in its checkout. It waits for any
-    /// run, user shell or other chat's background job in an overlapping
-    /// directory, and anything waits for its run or its background jobs. A
-    /// session's own jobs never hold it up: its turns go on beside them. A
-    /// one-turn answer run, which only reads and sends mail, holds nothing
-    /// up, and mail that would start a turn here starts one in its place.
+    /// Automated turns, user shells, and shared writers require exclusive
+    /// access relative to any other shared writer. Mail may still run with
+    /// its existing read-only restrictions.
     pub(in crate::execution) fn workspace_busy(&self, prepared: &PreparedExecution) -> bool {
+        self.workspace_access(prepared, false).is_none()
+    }
+
+    /// Only interactive parent input can proceed beside its own children.
+    /// Inspect every overlapping owner, including jobs surviving a restart.
+    /// A running parent already prevents any new shared writer from starting.
+    pub(in crate::execution) fn workspace_access(
+        &self,
+        prepared: &PreparedExecution,
+        interactive: bool,
+    ) -> Option<Vec<std::sync::Weak<SharedWriter>>> {
         let directory = &prepared.tool_context.cwd;
         let shared_writer = prepared.child.as_ref().is_some_and(|child| {
             matches!(child.workspace, AgentWorkspace::Shared)
                 && child.permissions.files == AgentFileAccess::ReadWrite
         });
-        (shared_writer && self.user_shells.overlaps_directory(directory))
-            || self.active.values().any(|active| {
-                !active.answering
-                    && (shared_writer || active.shared_writer)
-                    && (active.directory.starts_with(directory)
-                        || directory.starts_with(&active.directory))
-            })
-            || self
-                .jobs
-                .occupies(prepared.session_id, directory, shared_writer)
+        if shared_writer && self.user_shells.overlaps_directory(directory) {
+            return None;
+        }
+        let mut writers = Vec::new();
+        let mut conflicts = |owner: Option<&Arc<SharedWriter>>| {
+            if shared_writer {
+                return true;
+            }
+            let Some(owner) = owner else { return false };
+            if !interactive || !prepared.root_session || owner.parent != prepared.session_id {
+                return true;
+            }
+            writers.push(Arc::downgrade(owner));
+            false
+        };
+        if self.active.values().any(|active| {
+            !active.answering
+                && (active.directory.starts_with(directory)
+                    || directory.starts_with(&active.directory))
+                && conflicts(active.shared_writer.as_ref())
+        }) || self
+            .jobs
+            .occupies(prepared.session_id, directory, conflicts)
+        {
+            return None;
+        }
+        Some(writers)
     }
 
     /// When to recheck a skipped wake or deferred mail, while the scheduler
@@ -345,16 +369,17 @@ impl Supervisor {
                         continue;
                     }
                 };
-                let prepared = match self.prepare_execution(session.clone()) {
+                let mut prepared = match self.prepare_execution(session.clone()) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         self.unprepared(&session, None, error).await?;
                         continue;
                     }
                 };
-                if self.workspace_busy(&prepared) {
+                let Some(writers) = self.workspace_access(&prepared, true) else {
                     continue;
-                }
+                };
+                prepared.writers = writers;
                 let claimed = self
                     .journal
                     .call(move |store| {
