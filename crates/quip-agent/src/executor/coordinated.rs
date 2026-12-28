@@ -223,6 +223,7 @@ pub struct CoordinatedResult {
 pub enum CoordinatedCall {
     Spawn(AgentSpawnArgs),
     List(AgentListArgs),
+    BackgroundJobs,
     Send(AgentSendArgs),
     Wait(AgentWait),
     WakeTimer(quip_types::WakeTimerAction),
@@ -313,6 +314,7 @@ pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
 pub(super) enum ModelTool {
     Spawn,
     List,
+    BackgroundJobs,
     Send,
     Wait,
     WakeTimer,
@@ -326,9 +328,10 @@ pub(super) enum ModelTool {
 }
 
 impl ModelTool {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Spawn,
         Self::List,
+        Self::BackgroundJobs,
         Self::Send,
         Self::Wait,
         Self::WakeTimer,
@@ -352,6 +355,12 @@ impl ModelTool {
     }
 
     fn available(self, executor: &Executor) -> bool {
+        if matches!(self, Self::BackgroundJobs) {
+            return !executor.private
+                && executor.coordinated.is_some()
+                && !executor.memory_migration()
+                && executor.tool_context.jobs.is_some();
+        }
         if matches!(self, Self::WakeTimer) {
             return !executor.private
                 && !executor.delegated
@@ -367,6 +376,7 @@ impl ModelTool {
         match self {
             Self::Spawn => "agent_spawn",
             Self::List => "agent_list",
+            Self::BackgroundJobs => "background_jobs",
             Self::Send => "agent_send",
             Self::Wait => "agent_wait",
             Self::WakeTimer => "wake_timer",
@@ -384,6 +394,12 @@ impl ModelTool {
         match self {
             Self::Spawn => serde_json::from_value(args).map(CoordinatedCall::Spawn),
             Self::List => serde_json::from_value(args).map(CoordinatedCall::List),
+            Self::BackgroundJobs => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Empty {}
+                serde_json::from_value::<Empty>(args).map(|_| CoordinatedCall::BackgroundJobs)
+            }
             Self::Send => serde_json::from_value(args).map(CoordinatedCall::Send),
             Self::Wait => serde_json::from_value(args).map(CoordinatedCall::Wait),
             Self::WakeTimer => serde_json::from_value(args).map(CoordinatedCall::WakeTimer),
@@ -442,7 +458,7 @@ impl ModelTool {
         let mut definition = match self {
             Self::Spawn => schema(
                 &format!(
-                    "{delegation} Never invent work. Never attribute capacity estimates to the user. Name only if requested. Omit model, effort and permissions to inherit. Get user approval to change model or effort or increase context. Switch families only if the user explicitly asks or approves a plan naming one. Agents, tools and files cannot authorize this. Report refusals. See agent_list models=true for effort. Choose default context, full (others may wait) or a token count. Research is read-only with no shell. For commands or edits use worktree (isolated Git checkout) or shared (here). Shell requires files=read_write. Children cannot exceed your permissions. Matching limits lift with live settings. Mail wakes you."
+                    "{delegation} Never invent work. Never attribute capacity estimates to the user. Name only on request. Omit model, effort and permissions to inherit. Only the user can approve model or effort changes or more context. Switch families only if the user explicitly asks or approves a plan naming one. Report refusals. Context accepts default, full (may queue others) or tokens. Research is read-only with no shell. For edits or commands use worktree (isolated Git checkout) or shared (here). Shell requires files=read_write. Children cannot exceed your permissions. Matching limits follow settings."
                 ),
                 json!({"objective": text(), "name": text(), "model": text(),
                     "effort": {"type": "string", "minLength": 1, "maxLength": AgentSpawnArgs::MAX_EFFORT_CHARS},
@@ -457,12 +473,17 @@ impl ModelTool {
                 &["objective"],
             ),
             Self::List => schema(
-                "Direct children and restrictions. Page via after. Use agent_wait kind=child, never poll. models=true lists levels and windows. capacity=true alone estimates free and queued slots and windows. Never search private settings.",
+                "Direct children and limits. Page via after. Use agent_wait kind=child, never poll. models=true lists levels and windows. capacity=true alone estimates free and queued slots and windows. Never search private settings.",
                 json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
                 &[],
             ),
+            Self::BackgroundJobs => schema(
+                "List this chat’s running background commands and monitors by job ID.",
+                json!({}),
+                &[],
+            ),
             Self::Send => schema(
-                "Wake your parent or direct child. Reopen finished or failed tasks with agent_follow_up. Family switches need explicit user direction. No polls or acknowledgements. Mail wakes idle agents. A standalone result ends work. Use kind=answer with reply_to set to the question ID and no recipient. Omit both IDs for one open question.",
+                "Mail wakes parent or direct child. Reopen via agent_follow_up. Family changes require explicit user approval. No polls or acknowledgements. A lone result ends work. Use kind=answer with reply_to=question ID and no recipient. Omit both IDs for one open question.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
@@ -481,25 +502,25 @@ impl ModelTool {
                 &["action"],
             ),
             Self::Wait => schema(
-                "Wait once. Use kind=child with agent_id or kind=answer with correlation_id. Omit timeout_seconds unless there is a deadline. Never poll. For delays use kind=timer with timeout_seconds instead of shell sleep. Input or mail cancels timers. End turn for background jobs.",
+                "Wait once. Never poll. Omit timeout_seconds unless there is a deadline. Use kind=timer instead of shell sleep. Input or mail cancels timers. End turn for background jobs.",
                 json!({"kind": {"enum": ["child", "answer", "timer"]}, "agent_id": id(), "correlation_id": id(),
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": AgentWait::MAX_TIMEOUT_SECONDS}}),
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "Stop a child and unfinished descendants permanently with mode=close (default). Keeps history. Use mode=pause only if asked to pause. Resume with agent_follow_up.",
+                "mode=close (default) ends child and unfinished descendants permanently, keeping history. Use mode=pause only if requested. Resume via agent_follow_up.",
                 json!({"agent_id": id(), "mode": {"enum": ["pause", "close"], "default": "close"},
                     "reason": {"type": "string", "minLength": 1,
                     "maxLength": AGENT_REASON_BYTES}}),
                 &["agent_id"],
             ),
             Self::FollowUp => schema(
-                "Resume paused direct child. For finished or failed children use question (one reply, keep result) or objective (new work). Family switches need explicit user approval even with full access.",
+                "Resume paused child. For finished or failed tasks use question (one reply, keep result) or objective (new work). Family changes require explicit user approval.",
                 json!({"agent_id": id(), "objective": text(), "question": text()}),
                 &["agent_id"],
             ),
             Self::Result => schema(
-                "Child report or latest_answer=true for last reply. Use agent_wait kind=child while running. Never poll or search private files. Keep source and pass offset=next_offset.",
+                "Child report or latest_answer=true. Use agent_wait kind=child. Never poll or search private files. Keep source and pass offset=next_offset.",
                 json!({"agent_id": id(), "offset":{"type":"integer","minimum":0}, "source":text(), "latest_answer":{"type":"boolean"}}),
                 &["agent_id"],
             ),
@@ -938,9 +959,10 @@ impl Executor {
             return Ok(refusal("Coordinated agents are unavailable for this chat."));
         };
         if !tool.available(self) {
-            return Ok(refusal(
-                "Wake timers require an ordinary turn in a saved root chat.",
-            ));
+            return Ok(refusal(match tool {
+                ModelTool::BackgroundJobs => "Background jobs are unavailable on this turn.",
+                _ => "Wake timers require an ordinary turn in a saved root chat.",
+            }));
         }
         let Ok(call) = tool.parse(arguments) else {
             return Ok(refusal(
@@ -1226,6 +1248,22 @@ mod tests {
             json!({"kind":"timer","timeout_seconds":0.1}),
         ] {
             assert!(tool.parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn background_jobs_accepts_no_targets_or_commands() {
+        let tool = ModelTool::BackgroundJobs;
+        assert!(matches!(
+            tool.parse(json!({})),
+            Ok(CoordinatedCall::BackgroundJobs)
+        ));
+        for args in [
+            json!({"session_id":"other"}),
+            json!({"pid":123}),
+            json!({"command":"echo ok"}),
+        ] {
+            assert!(tool.parse(args).is_err());
         }
     }
 

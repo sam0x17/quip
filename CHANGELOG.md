@@ -12,6 +12,8 @@ journal format or the library APIs.
 
 - The footer shows combined decoding speed for your chat and its working
   agents, including over SSH. Overlapping intervals count once.
+- Ask Quip which background commands and monitors are running in this chat.
+  It can match jobs to the IDs in the footer and report how long each has run.
 - On Linux with two RTX 4090s and managed Qwen4 Q3_K_M, run
   `quip probe --overlap` to check whether two requests decode at the same
   time and estimate their combined speed. Your capacity settings stay unchanged.

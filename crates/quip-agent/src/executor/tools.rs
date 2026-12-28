@@ -990,6 +990,7 @@ pub fn tool_effect(name: &str) -> EffectKind {
         | "ls"
         | "load_skill"
         | "agent_list"
+        | "background_jobs"
         | "agent_result"
         | "agent_mail_read"
         | "read_history"

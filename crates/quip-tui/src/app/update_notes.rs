@@ -119,6 +119,10 @@ const EDITIONS: &[&[&str]] = &[
         "Overlapping replies count the same second once. /statistics stays per chat.",
         "Agents now see which workspaces allow shell commands before delegating.",
     ],
+    &[
+        "Quip can check this chat’s running background jobs.",
+        "Use /ps to list them or /stop JOB to end one.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

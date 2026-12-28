@@ -505,9 +505,22 @@ async fn question_detaches_a_long_bash_call() {
         RunState::Completed
     );
 
-    // The child reports, and its completion wakes the root.
+    // The research child cannot inspect jobs, even with a stale tool call.
     let (mut call, body) = requests.child().await;
     assert!(body["messages"].to_string().contains(ANSWER));
+    assert_research_tools(&body);
+    let run = active_run(&mut client, child.id).await;
+    reply(&mut call, &tool("jobs", "background_jobs", json!({}))).await;
+    let (mut call, _) = requests.child().await;
+    assert_refused(
+        &mut client,
+        run.id,
+        "background_jobs",
+        ("shell", "workspace"),
+    )
+    .await;
+
+    // The child reports, and its completion wakes the root.
     say(&mut call, RESULT).await;
     child_at(&mut client, child.id, AgentState::Complete).await;
     let (call, _) = requests.root().await;
@@ -598,6 +611,10 @@ async fn update_mail_never_detaches() {
 /// for the command instead of completing, and the exit wakes it.
 #[tokio::test]
 async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
+    use crate::{child_permissions::last_result, memory::wire};
+    use quip_test_support::http::check_request_clock;
+
+    const HINT: &str = "[Quip background jobs in this chat: ";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture
@@ -623,9 +640,25 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         CHANGELOG,
     )
     .await;
-    let (mut call, body) = requests.child().await;
-    assert_model_mail(&body, CHANGELOG, AgentMailOrigin::User);
+    let (mut call, mut body) = wire(&listener).await;
     let job = detached(&mut client, &build).await;
+    let id = job.id.to_string();
+    let short_id = &id[id.len() - 8..];
+    assert!(advertised(&body, "background_jobs"));
+    assert!(text(&body).contains(&format!("{HINT}1 running ({short_id})")));
+    check_request_clock(&mut body);
+    assert_model_mail(&body, CHANGELOG, AgentMailOrigin::User);
+
+    reply(&mut call, &tool("jobs", "background_jobs", json!({}))).await;
+    let (mut call, body) = requests.child().await;
+    let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
+    let rows = listed["running_jobs"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["job_id"], id);
+    assert_eq!(rows[0]["short_id"], short_id);
+    assert_eq!(rows[0]["kind"], "shell");
+    assert!(rows[0]["elapsed_seconds"].is_u64());
+    assert_eq!(rows[0]["command_preview"], piped);
     say(&mut call, "The build runs in the background.").await;
     let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
     assert_eq!(
@@ -638,9 +671,33 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     assert!(summary.jobs[0].label.starts_with("echo building"));
     requests.none(Duration::from_millis(300)).await;
 
+    // Let the parent work outside the busy checkout. It cannot select
+    // the child's chat or see its job in its own hint or list.
+    let elsewhere = fixture.cwd.with_file_name("parent");
+    fs::create_dir(&elsewhere).unwrap();
+    super::answers::override_cwd(&mut client, &root, &elsewhere, false).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, body) = wire(&listener).await;
+    assert!(advertised(&body, "background_jobs"));
+    assert!(!text(&body).contains(HINT));
+    let args = json!({"session_id": child.id});
+    reply(&mut call, &tool("other", "background_jobs", args)).await;
+    let (mut call, _) = requests.root().await;
+    assert_eq!(
+        known_refusal(&mut client, run.id).await,
+        "Arguments do not match the coordinated tool schema."
+    );
+    reply(&mut call, &tool("mine", "background_jobs", json!({}))).await;
+    let (call, body) = requests.root().await;
+    let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
+    assert_eq!(listed, json!({"running_jobs": []}));
+    close(&mut client, root.id, call, "No jobs here.").await;
+
     // The exit wakes the child, which then completes.
     gate.open().await;
-    let (mut call, body) = requests.child().await;
+    let (mut call, mut body) = wire(&listener).await;
+    assert!(!text(&body).contains(HINT));
+    check_request_clock(&mut body);
     let (event, text) = job_notice(&mut client, child.id, &body).await;
     assert!(
         matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
@@ -651,6 +708,10 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         text.contains("A pipeline can hide earlier failures"),
         "{text}"
     );
+    reply(&mut call, &tool("after", "background_jobs", json!({}))).await;
+    let (mut call, body) = requests.child().await;
+    let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
+    assert_eq!(listed, json!({"running_jobs": []}));
     say(&mut call, RESULT).await;
     let done = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(done.result.unwrap().summary, RESULT);

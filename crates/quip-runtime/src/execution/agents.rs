@@ -1103,6 +1103,36 @@ impl CoordinatedTools for ModelCoordination {
                         )),
                     }
                 }
+                CoordinatedCall::BackgroundJobs => {
+                    let Some(host) = self.tool_context.jobs.as_ref() else {
+                        return Err(ToolError::Refused(
+                            "Background jobs are unavailable on this turn.".into(),
+                        ));
+                    };
+                    let jobs = coordination
+                        .journal
+                        .call(move |store| {
+                            store
+                                .running_jobs(Some(session))?
+                                .into_iter()
+                                .map(|job| Ok((store.is_monitor_job(&job)?, job)))
+                                .collect::<quip_store::Result<Vec<_>>>()
+                        })
+                        .await
+                        .map_err(|error| refused(Act::Read, &error))?;
+                    let now = crate::now_ms();
+                    let rows = jobs.into_iter().map(|(monitor, job)| {
+                        serde_json::json!({
+                            "job_id": job.id,
+                            "short_id": job.id.short(),
+                            "kind": if monitor { "monitor" } else { "shell" },
+                            "elapsed_seconds": now.saturating_sub(job.started_at) / 1000,
+                            "timeout_at_ms": (job.timeout_at != JobRecord::NO_TIMEOUT).then_some(job.timeout_at),
+                            "command_preview": host.command_preview(&job.command),
+                        })
+                    }).collect::<Vec<_>>();
+                    output(&serde_json::json!({"running_jobs": rows}))?
+                }
                 CoordinatedCall::List(args) if args.capacity => {
                     if args.models || args.after.is_some() || args.limit.is_some() {
                         return Err(ToolError::Refused("Use capacity=true by itself.".into()));

@@ -1264,6 +1264,18 @@ pub fn check_request_clock(body: &mut Value) {
         } else {
             stamp
         };
+        let stamp = if let Some((clock, jobs)) =
+            stamp.split_once("\n[Quip background jobs in this chat: ")
+        {
+            assert!(
+                jobs.ends_with("Agent capacity and wake timers are separate.]"),
+                "{jobs}"
+            );
+            assert!(jobs.len() <= 160 && !jobs.contains('\n'), "{jobs}");
+            clock
+        } else {
+            stamp
+        };
         let stamp = if let Some((clock, hint)) = stamp.split_once('\n') {
             assert!(
                 hint.starts_with("[Quip capacity. ") && hint.ends_with(']'),

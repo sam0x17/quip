@@ -8,7 +8,7 @@ const SOURCE: &str = "source=\"MEMORY.md\"";
 
 // The usual request helper strips the timestamp, including its live hints.
 // Inspect the raw model input to check the actual suffix instead.
-async fn wire(listener: &TcpListener) -> (TcpStream, Value) {
+pub(super) async fn wire(listener: &TcpListener) -> (TcpStream, Value) {
     let (mut stream, _) = bounded(listener.accept()).await.unwrap();
     let raw = bounded(quip_test_support::http::receive(&mut stream)).await;
     (stream, raw.json())

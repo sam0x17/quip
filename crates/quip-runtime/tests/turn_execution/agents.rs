@@ -377,7 +377,14 @@ fn assert_research_tools(request: &Value) {
         .collect();
     assert!(names.contains(&"read"), "{names:?}");
     assert!(names.contains(&"agent_send"), "{names:?}");
-    for name in ["write", "edit", "bash", "git_integrate", "git_worktree"] {
+    for name in [
+        "write",
+        "edit",
+        "bash",
+        "background_jobs",
+        "git_integrate",
+        "git_worktree",
+    ] {
         assert!(
             !names.contains(&name),
             "research scope leaked {name}: {names:?}"

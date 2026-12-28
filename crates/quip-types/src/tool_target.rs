@@ -96,6 +96,12 @@ fn scalar_arguments(arguments: &Value) -> Option<String> {
     (!listed.is_empty()).then_some(listed)
 }
 
+/// A single-line preview of a recorded shell command or monitor label.
+/// Filter sensitive values before calling this, even beyond the visible cutoff.
+pub fn job_command_preview(command: &str) -> String {
+    clean(command, MAX_TOOL_TARGET_CHARS)
+}
+
 /// Collapse whitespace, remove control and format characters, and cut to
 /// `limit` characters with a final `…`.
 fn clean(text: &str, limit: usize) -> String {

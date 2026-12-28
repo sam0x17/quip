@@ -301,11 +301,13 @@ fn a_new_chat_offers_only_the_tools_its_flags_select() {
     fixture.print(&["-xt", "bash,ls"]);
     let tools = next();
     assert!(tools.contains(&"read".to_owned()), "{tools:?}");
-    assert!(
-        !tools.iter().any(|tool| tool == "bash" || tool == "ls"),
-        "{tools:?}"
-    );
-    assert_eq!(tools.len(), all.len() - 2, "{tools:?} against {all:?}");
+    // Excluding bash also hides its job reader. Every unrelated tool stays.
+    assert!(all.iter().any(|name| name == "background_jobs"));
+    let expected: Vec<_> = all
+        .into_iter()
+        .filter(|name| !matches!(name.as_str(), "bash" | "ls" | "background_jobs"))
+        .collect();
+    assert_eq!(tools, expected);
 }
 
 /// A `--models` pattern that matches none of the daemon's models warns on

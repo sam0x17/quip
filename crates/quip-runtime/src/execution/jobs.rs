@@ -949,9 +949,33 @@ fn filter_tail(secrets: &SecretRedactor, text: &mut String, cut_start: bool, cut
     *text = filtered[start..].to_owned();
 }
 
+// An additional value may have become sensitive since the job started.
+fn filtered_command(secrets: &SecretRedactor, command: &str) -> String {
+    job_command_preview(&secrets.redact(command))
+}
+
 impl JobHost for RunJobs {
     fn filter_preview(&self, text: &mut String, cut_start: bool) {
         filter_tail(&self.secrets, text, cut_start, true);
+    }
+
+    fn active_job_ids(&self) -> Option<Vec<JobId>> {
+        // A job still belongs to this chat while its exit is being recorded.
+        let mut ids = self
+            .monitor
+            .jobs
+            .try_lock()
+            .ok()?
+            .iter()
+            .filter(|(_, job)| job.session == self.session && job.place.is_some())
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        Some(ids)
+    }
+
+    fn command_preview(&self, command: &str) -> String {
+        filtered_command(&self.secrets, command)
     }
 
     fn allows_background_request(&self) -> bool {
@@ -1020,6 +1044,19 @@ impl JobHost for RunJobs {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn job_list_redacts_before_shortening_the_command() {
+        let value = "fixture-sensitive-value-spanning-the-cutoff";
+        let secrets = SecretRedactor::new([("JOB_API_TOKEN", value)], &Default::default());
+        let prefix = "é".repeat(MAX_TOOL_TARGET_CHARS - 12);
+        let command = format!(" {prefix}\n\u{202e}\u{200b}{value}");
+        let preview = filtered_command(&secrets, &command);
+        assert!(preview.starts_with(&format!("{prefix} <redacted")));
+        assert_eq!(preview.chars().count(), MAX_TOOL_TARGET_CHARS);
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains("fixture"));
+    }
 
     #[test]
     fn a_temporary_open_failure_does_not_discard_a_recovered_spool() {

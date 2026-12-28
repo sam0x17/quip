@@ -626,7 +626,9 @@ impl ToolFilter {
         if CHANNEL_TOOLS.contains(&name) && (self.is_child() || self.enables(AGENT_SPAWN_TOOL)) {
             return true;
         }
-        if self.exclude.matches(name) {
+        // Listing jobs can reveal command text. Keep the same shell
+        // restrictions even when a tool list explicitly names this reader.
+        if self.exclude.matches(name) || (name == "background_jobs" && !self.enables("bash")) {
             return false;
         }
         let levels = self.levels.iter().all(|level| level.enables(name));
@@ -927,6 +929,17 @@ mod tests {
 
     #[test]
     fn root_flags_select_tools() {
+        assert!(root(&[]).enables("background_jobs"));
+        assert!(root(&["--tools", "bash,background_jobs"]).enables("background_jobs"));
+        for flags in [
+            &["--tools", "background_jobs"][..],
+            &["--tools", "bash"],
+            &["--exclude-tools", "bash"],
+            &["--exclude-tools", "background_jobs"],
+            &["-nbt"],
+        ] {
+            assert!(!root(flags).enables("background_jobs"), "{flags:?}");
+        }
         let cases: &[(&[&str], Vec<&str>)] = &[
             // Built-ins and load_skill off; extension-class tools stay.
             (&["-nbt"], only(EXTENSION_CLASS)),
