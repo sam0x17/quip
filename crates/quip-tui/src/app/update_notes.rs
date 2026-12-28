@@ -146,8 +146,8 @@ const EDITIONS: &[&[&str]] = &[
     ],
     &[
         "The footer shows the Git branch and commit beside the directory, even over SSH.",
-        "Memory reviews use the parent chat’s current model and context window.",
-        "Messages you send during a review stay in context.",
+        "Memory reviews use the parent’s current model and keep new messages.",
+        "Quip asks agents to put standing rules first and replace stale notes.",
     ],
 ];
 

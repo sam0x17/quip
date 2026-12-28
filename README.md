@@ -382,7 +382,11 @@ Ask Quip to remember a project decision, why it was made, or where to verify it.
 
 Each saved chat has its own `MEMORY.md` under `memory/<chat-id>/` in the daemon's state directory. Branches in a chat share the notes. A new chat in the same directory starts independently. A parent can give a child a one-time copy with `inherit_memory: true` on `agent_spawn` or `--inherit-memory` on the CLI. Later edits stay separate. Anonymous chats (`/anon`) have no saved memory.
 
-Each chat can save up to 1 MiB of UTF-8 Markdown. When permissions and context space allow, Quip supplies the model with the temporary path and up to the first 4 KiB of notes. Keep a short index and the most useful facts at the top. The agent can search and edit the rest on demand with ordinary file tools. An oversized edit leaves the last saved copy intact. Shorten the temporary file during the same turn to save the change.
+Each chat can save up to 1 MiB of UTF-8 Markdown. When permissions and context space allow, Quip supplies the model with the temporary path and up to the first 4 KiB of notes. If the preview would crowd out a request, Quip tries to keep the path and guidance without the preview.
+
+Quip asks agents with write access to put standing preferences and stable environment facts first, ahead of any index. They should search the relevant topic before relying on an old decision, check recent corrections and update the existing entry in place. Routine progress belongs in chat history. These instructions apply as the agent works. Quip does not automatically reorganize existing files.
+
+The agent can search and edit the rest on demand with ordinary file tools. An oversized edit leaves the last saved copy intact. Shorten the temporary file during the same turn to save the change.
 
 A saved chat keeps the same private working path across turns while the daemon is running. Quip refreshes it from the saved notes at the start of each turn. A restart, a missing directory or a rejected edit can give the chat a new path. Use the path Quip supplies in the current context. A path change alone does not mean the notes were lost.
 

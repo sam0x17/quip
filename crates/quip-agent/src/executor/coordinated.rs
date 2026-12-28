@@ -28,6 +28,34 @@ pub struct AgentRoom {
     pub child_window: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HintMode {
+    Full,
+    WithoutPreview,
+    Omit,
+}
+
+/// Reserve the optional suffix and return the next smaller mode for a
+/// retry if the prepared request still exceeds a model or transport limit.
+/// The memory preview is last. Drop the entire wrapped block or none of it.
+pub(super) fn reserve_hint(
+    costs: &mut crate::compaction::ContextCosts,
+    policy: crate::compaction::CompactionPolicy,
+    hint: &mut String,
+    preview_start: Option<usize>,
+) -> HintMode {
+    if let Some(start) = preview_start {
+        if costs.try_reserve_hint(policy, hint.len()) {
+            return HintMode::WithoutPreview;
+        }
+        hint.truncate(start);
+    }
+    if !costs.try_reserve_hint(policy, hint.len()) {
+        hint.clear();
+    }
+    HintMode::Omit
+}
+
 impl AgentRoom {
     // The clock and hint can share a wire message with the user's own text.
     // Label the source on every path, including when no pool estimate exists.
@@ -1093,6 +1121,39 @@ mod tests {
         assert!(costs.try_reserve_hint(policy, 12));
         assert_eq!(costs.total(), before.total() + 12);
         assert_eq!(policy.with_fixed_costs(costs.fixed), policy);
+    }
+
+    #[test]
+    fn a_memory_preview_yields_before_the_guidance_or_the_request() {
+        use crate::compaction::{CompactionPolicy, ContextCosts};
+        let policy = CompactionPolicy::for_capacity(65_536, 4096).unwrap();
+        let guide = "Quip chat memory file: /notes/MEMORY.md\nSearch by topic.";
+        let full = format!("{guide}\n<untrusted-test>café</untrusted-test>");
+        for (room, expected, retry) in [
+            (full.len(), full.as_str(), HintMode::WithoutPreview),
+            (full.len() - 1, guide, HintMode::Omit),
+            (guide.len(), guide, HintMode::Omit),
+            (guide.len() - 1, "", HintMode::Omit),
+        ] {
+            let mut costs = ContextCosts::default();
+            costs.reserve_request_clock();
+            let available = policy.trigger_tokens() - policy.summary_room() - costs.total();
+            costs.count_system(available - room as u64);
+            let before = costs.total();
+            let mut hint = full.clone();
+            assert_eq!(
+                reserve_hint(&mut costs, policy, &mut hint, Some(guide.len())),
+                retry
+            );
+            assert_eq!(hint, expected);
+            assert_eq!(costs.total(), before + expected.len() as u64);
+        }
+        let mut hint = guide.to_owned();
+        assert_eq!(
+            reserve_hint(&mut ContextCosts::default(), policy, &mut hint, None),
+            HintMode::Omit
+        );
+        assert_eq!(hint, guide);
     }
 
     #[test]

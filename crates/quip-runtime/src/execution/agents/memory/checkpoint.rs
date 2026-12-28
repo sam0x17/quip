@@ -10,6 +10,7 @@ use quip_agent::{
 
 enum Outcome {
     Waiting,
+    CheckingProvider,
     Incomplete,
     Applied,
 }
@@ -64,6 +65,13 @@ impl Supervisor {
             {
                 Ok(Outcome::Applied) => Migration::Applied { checkpoint },
                 Ok(Outcome::Incomplete) => Migration::Incomplete,
+                Ok(Outcome::CheckingProvider) => {
+                    // Provider discovery fills a cache without waking the
+                    // scheduler. A quiet parent may have no other deadline.
+                    let retry = crate::now_ms().saturating_add(1_000);
+                    self.agent_wake_at = Some(self.agent_wake_at.map_or(retry, |at| at.min(retry)));
+                    continue;
+                }
                 Ok(Outcome::Waiting) | Err(_) => continue,
             };
             if self
@@ -250,7 +258,7 @@ impl Supervisor {
             .review_context(parent, options.replay_thinking)
             .await?
         {
-            ReviewContext::Checking => return Ok(Outcome::Waiting),
+            ReviewContext::Checking => return Ok(Outcome::CheckingProvider),
             ReviewContext::Unavailable => return Ok(Outcome::Incomplete),
             ReviewContext::Ready {
                 policy,

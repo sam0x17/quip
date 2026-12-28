@@ -11,6 +11,22 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path};
 pub(super) const FINISH_REVIEW: &str = "finish_memory_review";
 const MAX_SUMMARY_BYTES: usize = 24 * 1024;
 
+// The approved migration already supplies its own chronological review instructions.
+pub(super) fn guidance(migration: bool, access: AgentFileAccess) -> &'static str {
+    if migration {
+        "Quip saves edits. Keep concise Markdown on durable decisions, reasons, sources and corrections. Index long notes at the top. Update or remove stale notes. No secrets, raw logs or temporary tasks. "
+    } else if access == AgentFileAccess::ReadWrite {
+        "Quip saves edits. The preview can end mid-section. Before relying on or changing a note, \
+         search MEMORY.md and read the relevant lines. Check user corrections and verify live state. \
+         Put standing preferences and stable environment facts before any index. \
+         Use one entry per topic with scope, reason and source. Replace stale claims and remove duplicates. \
+         Honor requests to remember or forget. Save reusable lessons. Skip edits for routine progress and one-off results. \
+         No secrets, raw logs or backup copies. "
+    } else {
+        ""
+    }
+}
+
 /// Only a new, explicitly approved review has this tool. Never include it
 /// in the default coordination catalog or let a model select its target.
 pub(super) fn finish_definition() -> ToolDefinition {
@@ -354,6 +370,22 @@ pub(super) fn restrict_definition(tool: &mut ToolDefinition) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_memory_guidance_is_only_for_writable_chats() {
+        for access in [AgentFileAccess::None, AgentFileAccess::Read] {
+            assert!(guidance(false, access).is_empty());
+        }
+        let writable = guidance(false, AgentFileAccess::ReadWrite);
+        assert!(writable.contains("before any index"));
+        assert!(writable.contains("Replace stale claims"));
+        assert!(writable.contains("remember or forget"));
+        assert!(writable.contains("Skip edits"));
+        let reviewer = guidance(true, AgentFileAccess::Read);
+        assert_eq!(reviewer, guidance(true, AgentFileAccess::ReadWrite));
+        assert!(reviewer.contains("Index long notes at the top."));
+        assert_ne!(reviewer, writable);
+    }
 
     #[test]
     fn migration_checkpoint_takes_only_bounded_handoff_text() {

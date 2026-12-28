@@ -1041,6 +1041,9 @@ journal format or the library APIs.
 
 ### Changed
 
+- Quip asks agents to put standing preferences first in chat memory, look up
+  past decisions and replace outdated notes. When space is tight, Quip drops
+  the preview before the file path and guidance.
 - Agents see workspace restrictions before delegating command work. A parent
   can check the permission limits of each agent it lists.
 - Background job notices report the shell exit code. A zero exit code from
