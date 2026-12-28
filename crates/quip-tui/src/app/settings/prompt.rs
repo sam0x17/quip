@@ -234,7 +234,7 @@ impl Modal {
         let mut candidate = self.draft.clone();
         candidate.system_prompt = text.to_owned();
         match self.session.validate(&candidate) {
-            Ok(()) => self.draft = candidate,
+            Ok(()) => self.refresh_labels(|panel| panel.draft = candidate),
             Err(error) => self.error = Some(error),
         }
     }
@@ -446,6 +446,19 @@ mod tests {
             configured_editor(Some("hx".into()), environment(&[("VISUAL", "code -w")])).as_deref(),
             Some("hx")
         );
+    }
+
+    #[test]
+    fn returning_a_prompt_edit_keeps_the_filtered_row_selected() {
+        let (_, mut modal) = fixture(false);
+        modal.paste("d");
+        let previous = modal.main_index(MainRow::Prompt);
+        modal.selected = previous;
+        modal.external = External::Running;
+        modal.take_edited_prompt(Ok("New instructions".into()));
+        assert_eq!(modal.draft.system_prompt, "New instructions");
+        assert_ne!(modal.selected, previous);
+        assert_eq!(modal.main_rows()[modal.selected], MainRow::Prompt);
     }
 
     #[test]

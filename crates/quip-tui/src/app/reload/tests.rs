@@ -764,9 +764,8 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     app.open_settings();
     // "Automatic model retry", two rows above the last one, changes the
     // draft; "Save and apply changes" below it saves the draft.
-    for _ in 0..64 {
-        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
-    }
+    // Up wraps from the first setting to the last.
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -795,9 +794,8 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     app.open_settings();
     // "Apply saved settings / reload resources", the row above the last
     // one, with no change in the draft.
-    for _ in 0..64 {
-        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
-    }
+    // Up wraps from the first setting to the last.
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     settings_closed(&mut app, &tx).await;

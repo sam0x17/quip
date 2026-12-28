@@ -51,6 +51,7 @@ impl Tab {
                     }
                     Appearance | Interface | AutoUpdate | AutoRetry => Self::Interface,
                     Save | Close => return true,
+                    Nested(section, _) => return self.includes(section.parent()),
                 }
     }
 
@@ -208,10 +209,8 @@ impl Modal {
             return Effect::Stay;
         }
         self.tab = tab;
-        self.selected = 0;
-        self.main_selection = 0;
-        self.hit_rows.clear();
-        self.tab_hits.clear();
+        self.search = super::Editor::new();
+        self.changed_search();
         self.error = None;
         if tab == Tab::Prompt {
             Effect::InspectPrompt

@@ -135,6 +135,11 @@ const EDITIONS: &[&[&str]] = &[
         "Choose Yes to install on the daemon host and follow download progress.",
         "Ask to see a PNG or JPEG directly. Alt-I enlarges the preview.",
     ],
+    &[
+        "Type in /settings to search the current tab. Try auto update.",
+        "Search for image to find preview settings and model image access.",
+        "Enter on a submenu result takes you there without changing it.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

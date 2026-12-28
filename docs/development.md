@@ -11671,6 +11671,24 @@ in 4 MiB. Images can use up to 16 MiB each after preparation. The client
 may re-encode or resize a large pasted image and limits decoding to
 40 megapixels. A draft accepts up to 16 attachments totaling 32 MiB.
 
+### Finding a setting
+
+Open `/settings` and type part of a setting name. Quip filters the current
+tab as you type. Try `auto update` for **Automatic Quip updates**. Use the
+arrow keys to move between matches and Enter to open or change a setting.
+Space works like Enter when the search is empty. While searching, it adds a
+space between words. Backspace edits the search.
+
+Search also finds individual controls in **Terminal interface**, **Appearance**,
+**Context policy** and **Agent permissions and coordination**. Enter on a
+submenu result opens the page with that control selected. Press Enter again
+to change it. For example, search for `image` on the All tab. **Show images**
+and **Image width** control previews on terminals with graphics support.
+**Block images** controls what the chat model receives.
+
+Leaving a submenu returns to the filtered list. Switching tabs clears the
+search and keeps your draft changes. Esc on the main list closes the panel.
+
 ### Inspecting the system prompt
 
 Open `/settings` and use Tab or the left and right arrows to select

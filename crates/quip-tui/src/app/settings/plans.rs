@@ -195,7 +195,7 @@ impl Modal {
             else {
                 unreachable!()
             };
-            self.selected = self.main_selection;
+            self.selected = self.main_selection.map_or(0, |row| self.main_index(row));
             self.hit_rows.clear();
             self.submit_operation(false, None, move |control| {
                 (plans.switch)(choice.rows(), control)

@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- In `/settings`, type part of a setting name to filter the current tab.
+  Open a matching submenu control to review it before making changes.
+  Returning from a submenu keeps the search and the selected setting.
 - Enter and Tab send messages as soon as the model is free. Quip can answer
   during a long tool call without stopping it. Alt+Enter defers a follow-up.
 - Ask a saved, full-access chat for an image or song. Quip can offer to

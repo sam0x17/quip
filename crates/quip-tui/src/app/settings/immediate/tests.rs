@@ -325,6 +325,66 @@ async fn the_terminal_interface_page_lists_its_rows() {
 }
 
 #[tokio::test]
+async fn searching_for_image_controls_opens_the_right_setting_without_toggling_it() {
+    use crate::terminal_caps::{Detector, Environment};
+
+    for (program, supported) in [("kitty", true), ("Apple_Terminal", false)] {
+        let mut preferences = Saved::default();
+        preferences.ui.terminal.show_images = false;
+        let (mut app, host, _) = with_host(preferences, false, Vec::new());
+        app.apply_ui(host.preferences.ui);
+        app.detect_terminal(Detector::new(
+            Environment::of(&[("TERM_PROGRAM", program)]),
+            || None,
+        ));
+        let (actions, _) = mpsc::channel(4);
+        app.command("/settings", &actions);
+        for ch in "image".chars() {
+            press(&mut app, KeyCode::Char(ch), &actions);
+        }
+        let results = options(&app);
+        let block = results
+            .iter()
+            .position(|label| label == "Block images · Context policy")
+            .unwrap();
+        let show = results
+            .iter()
+            .position(|label| label == "Show images · Terminal interface");
+        let width = results
+            .iter()
+            .position(|label| label == "Image width · Terminal interface");
+        assert_eq!(show.is_some(), supported);
+        assert_eq!(width.is_some(), supported);
+        for (position, setting) in [
+            (Some(block), Setting::BlockImages),
+            (width, Setting::ImageWidth),
+            (show, Setting::ShowImages),
+        ] {
+            let Some(position) = position else {
+                continue;
+            };
+            choose(&mut app, position, &actions);
+            assert_eq!(modal(&app).preference_row(), Some(setting));
+            assert!(!app.image_display().shown());
+            assert!(host.writes().is_empty());
+            press(&mut app, KeyCode::Esc, &actions);
+            assert_eq!(modal(&app).selected, position);
+            assert_eq!(options(&app), results);
+        }
+        if supported {
+            press(&mut app, KeyCode::Enter, &actions);
+            press(&mut app, KeyCode::Enter, &actions);
+            finish_writes(&mut app, &actions).await;
+            assert!(app.image_display().shown());
+            assert_eq!(
+                host.writes(),
+                [recorded("ui.terminal.show_images", "false", "true")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn image_controls_follow_the_protocol_even_with_show_images_off() {
     use crate::terminal_caps::{Detector, Environment, ImageProtocol};
 

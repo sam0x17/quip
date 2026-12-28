@@ -6,6 +6,7 @@ mod info;
 mod levels;
 mod plans;
 mod prompt;
+mod search;
 mod tabs;
 use tabs::Tab;
 mod theme;
@@ -138,7 +139,10 @@ enum MainRow {
     AutoRetry,
     Save,
     Close,
+    Nested(search::Section, usize),
 }
+
+const SEARCH_LIMIT: usize = 4096;
 
 const MAIN_ROWS: [MainRow; 30] = [
     MainRow::Model,
@@ -292,6 +296,7 @@ impl AppearanceRow {
 pub(super) struct Modal {
     pub(super) allocation: bool,
     tab: Tab,
+    search: Editor,
     tab_hits: Vec<(usize, std::ops::Range<usize>, Tab)>,
     inspection: tabs::Inspection,
     path: PathBuf,
@@ -313,7 +318,7 @@ pub(super) struct Modal {
     /// The chat's models, while the thinking level per model pages are open.
     levels: Option<levels::Models>,
     selected: usize,
-    main_selection: usize,
+    main_selection: Option<MainRow>,
     agents_selection: usize,
     context_selection: usize,
     models_selection: usize,
@@ -431,6 +436,9 @@ impl Field {
 
 impl Modal {
     pub(super) fn input_editor(&self) -> Option<(&Editor, &'static str)> {
+        if matches!(self.mode, Mode::Main) && self.result.is_none() {
+            return Some((&self.search, "settings-search"));
+        }
         let Mode::Edit(edit) = &self.mode else {
             return None;
         };
@@ -507,9 +515,10 @@ impl Modal {
             },
             selected: 0,
             tab: Tab::All,
+            search: Editor::new(),
             tab_hits: Vec::new(),
             inspection: tabs::Inspection::default(),
-            main_selection: 0,
+            main_selection: None,
             agents_selection: 0,
             context_selection: 0,
             models_selection: 0,
@@ -578,37 +587,6 @@ impl Modal {
     pub(super) fn open_appearance(&mut self) {
         self.selected = self.main_index(MainRow::Appearance);
         self.show(Mode::Appearance);
-    }
-
-    /// The main page's rows in order: every row, but the model memory and
-    /// hardware probe rows only with a managed engine that reports them.
-    fn main_rows(&self) -> Vec<MainRow> {
-        let managed = self.draft.managed_omlx.is_some();
-        let inspect = [
-            MainRow::InspectPrompt,
-            MainRow::AdvertisedSkills,
-            MainRow::RefreshPrompt,
-        ];
-        inspect
-            .into_iter()
-            .filter(|_| self.tab == Tab::Prompt)
-            .chain(MAIN_ROWS.into_iter().filter(|row| self.tab.includes(*row)))
-            .filter(|row| match row {
-                MainRow::Memory => managed && self.memory.is_some(),
-                MainRow::Probe => managed && self.hardware_probe.is_some(),
-                MainRow::Gpus => managed && self.gpus.is_some(),
-                MainRow::OsReserve => managed,
-                _ => true,
-            })
-            .collect()
-    }
-
-    /// Where `row` is on the main page.
-    fn main_index(&self, row: MainRow) -> usize {
-        self.main_rows()
-            .iter()
-            .position(|candidate| *candidate == row)
-            .unwrap_or(0)
     }
 
     /// Opens the default thinking level list on `level`, for Ctrl+S in
@@ -771,8 +749,8 @@ impl Modal {
                 self.live.refresh = None;
                 // No answer keeps the profile the panel opened with.
                 let changed = profile.is_some() && profile != self.live.profile;
-                if profile.is_some() {
-                    self.live.profile = profile;
+                if changed {
+                    self.refresh_labels(|panel| panel.live.profile = profile);
                 }
                 changed
             }
@@ -810,9 +788,11 @@ impl Modal {
             saved.context.auto_compaction = self.draft.context.auto_compaction;
             outcome.appearance =
                 (saved.appearance != self.original.appearance).then(|| saved.appearance.clone());
-            self.draft.refresh_unchanged(&self.original, &saved);
-            self.original = saved;
-            self.sync_preferences();
+            self.refresh_labels(|panel| {
+                panel.draft.refresh_unchanged(&panel.original, &saved);
+                panel.original = saved;
+                panel.sync_preferences();
+            });
         }
         // A theme chosen in the submenu applies once a save wrote it: the
         // whole draft, or a partial save whose saved part holds it. The Theme
@@ -906,7 +886,8 @@ impl Modal {
             Mode::Unavailable(..) | Mode::Note(..) => 1,
             Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         };
-        self.selected = if count == 1 && matches!(self.mode, Mode::Models) && size > 0 {
+        self.selected = if count == 1 && matches!(self.mode, Mode::Main | Mode::Models) && size > 0
+        {
             if down {
                 (self.selected + 1) % size
             } else {
@@ -976,9 +957,9 @@ impl Modal {
             return Effect::Stay;
         }
         if let Some(page @ (TuiSelectPageUp | TuiSelectPageDown)) = action {
-            // The model filter has its own fixed page size, including before
+            // Searchable lists have a fixed page size, including before
             // the first render. Page keys stop at either end even when Up and Down wrap.
-            let rows = if matches!(self.mode, Mode::Models) {
+            let rows = if matches!(self.mode, Mode::Main | Mode::Models) {
                 levels::PAGE
             } else {
                 self.hit_rows.len().max(1)
@@ -986,11 +967,22 @@ impl Modal {
             self.move_by(page == TuiSelectPageDown, rows);
             return Effect::Stay;
         }
+        let space = key.code == KeyCode::Char(' ') && key.modifiers.is_empty();
         let choose = action == Some(TuiSelectConfirm)
             || (key.code == KeyCode::Char('\n')
                 && key.modifiers.is_empty()
-                && !keymap.configured(TuiSelectConfirm));
+                && !keymap.configured(TuiSelectConfirm))
+            || (space && matches!(self.mode, Mode::Main) && self.search.is_empty());
         if !choose {
+            if matches!(self.mode, Mode::Main) {
+                let action = keymap.first_match(crate::keymap::order::INPUT, &key);
+                let previous = self.search.text().to_owned();
+                super::input::edit_bounded(&mut self.search, key, action, SEARCH_LIMIT);
+                if self.search.text() != previous {
+                    self.changed_search();
+                }
+                return Effect::Stay;
+            }
             if matches!(self.mode, Mode::Gpus) && action.is_none() && self.adjust_gpu(key) {
                 return Effect::Stay;
             }
@@ -1004,13 +996,18 @@ impl Modal {
                 return Effect::Stay;
             }
         }
-        self.activate(
-            choose,
-            key.code == KeyCode::Char(' ') && key.modifiers.is_empty(),
-        )
+        self.activate(choose, space)
     }
 
     fn activate(&mut self, choose: bool, space: bool) -> Effect {
+        let main_row = if matches!(self.mode, Mode::Main) {
+            let Some(row) = self.main_rows().get(self.selected).copied() else {
+                return Effect::Stay;
+            };
+            Some(row)
+        } else {
+            None
+        };
         // Keep focus on a checkbox after changing it, including on repeated Space.
         if choose || space {
             if matches!(self.mode, Mode::Gpus) && self.toggle_gpu() {
@@ -1025,7 +1022,7 @@ impl Modal {
                 return Effect::Change { setting, previous };
             }
             let toggle = match (&self.mode, self.selected) {
-                (Mode::Main, row) => match self.main_rows()[row] {
+                (Mode::Main, _) => match main_row.expect("main row checked above") {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
                     MainRow::Gent => Some(&mut self.draft.gent_enabled),
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
@@ -1060,6 +1057,14 @@ impl Modal {
             };
             if let Some(value) = toggle {
                 *value = !*value;
+                // The Save and Close labels can change when the draft becomes
+                // dirty, which can also change the order of fuzzy matches.
+                if let Some(row) = main_row
+                    && !self.search.is_empty()
+                {
+                    self.selected = self.main_index(row);
+                    self.hit_rows.clear();
+                }
                 return Effect::Stay;
             }
         }
@@ -1068,7 +1073,7 @@ impl Modal {
         }
 
         match self.mode {
-            Mode::Main => match self.main_rows()[self.selected] {
+            Mode::Main => match main_row.expect("main row checked above") {
                 MainRow::Model if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
                     MODEL_TITLE,
                     "No inference model is available.",
@@ -1109,6 +1114,12 @@ impl Modal {
                 MainRow::Prompt if self.long_prompt() => return Effect::EditPrompt,
                 MainRow::Prompt => self.edit(Field::Prompt),
                 MainRow::SkillDirectories => self.edit(Field::Directories),
+                MainRow::Nested(section, index) => {
+                    // Opening a search hit lets the user inspect its description
+                    // before taking a second action to change the value.
+                    self.show(section.mode());
+                    self.selected = index;
+                }
                 MainRow::Context => self.show(Mode::Context),
                 MainRow::Thinking => self.show(Mode::Thinking),
                 MainRow::ModelThinking => return Effect::OpenLevels,
@@ -1252,6 +1263,17 @@ impl Modal {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        if matches!(self.mode, Mode::Main)
+            && self.result.is_none()
+            && !text.is_empty()
+            && self.search.text().len().saturating_add(text.len()) <= SEARCH_LIMIT
+            && self
+                .search
+                .insert(&text.replace(char::is_control, " "))
+                .is_ok()
+        {
+            self.changed_search();
+        }
         if let Mode::Edit(edit) = &mut self.mode {
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
@@ -1311,7 +1333,7 @@ impl Modal {
     fn show(&mut self, mode: Mode) {
         match self.mode {
             Mode::Main => {
-                self.main_selection = self.selected;
+                self.main_selection = self.main_rows().get(self.selected).copied();
                 self.agents_selection = 0;
                 self.context_selection = 0;
                 self.models_selection = 0;
@@ -1325,7 +1347,7 @@ impl Modal {
             // Leaving the Theme submenu returns to its row, as the reference
             // agent's `SettingsList` does.
             Mode::Appearance if matches!(self.mode, Mode::Theme(_)) => AppearanceRow::Theme.index(),
-            Mode::Main => self.main_selection,
+            Mode::Main => self.main_selection.map_or(0, |row| self.main_index(row)),
             Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
             Mode::Context => self.context_selection,
             Mode::Thinking => self.current_thinking_choice(),
@@ -1864,13 +1886,6 @@ impl Modal {
         options
     }
 
-    fn main_options(&self) -> Vec<String> {
-        self.main_rows()
-            .into_iter()
-            .map(|row| self.main_label(row))
-            .collect()
-    }
-
     fn main_label(&self, row: MainRow) -> String {
         let dirty = self.original != self.draft;
         let model = self.model_alias().unwrap_or("none");
@@ -1880,6 +1895,7 @@ impl Modal {
             "requires a managed engine"
         };
         match row {
+            MainRow::Nested(..) => unreachable!("submenu results carry their own label"),
             MainRow::InspectPrompt => self.inspection.label(false),
             MainRow::AdvertisedSkills => self.inspection.label(true),
             MainRow::RefreshPrompt => "Refresh prompt and skill counts".into(),
@@ -2031,34 +2047,18 @@ impl Modal {
 
     /// The page of choices the current mode shows.
     fn list_page(&self) -> Option<ListPage> {
+        self.list_for(&self.mode)
+    }
+
+    fn list_for(&self, mode: &Mode) -> Option<ListPage> {
         let page = |title: &str, options| ListPage {
             title: title.into(),
             context: Vec::new(),
             options,
             note: None,
         };
-        Some(match &self.mode {
-            Mode::Main => ListPage {
-                title: if self.original == self.draft {
-                    "Quip settings"
-                } else {
-                    "Quip settings (unsaved changes)"
-                }
-                .into(),
-                context: match self.tab {
-                    Tab::All => vec![self.path.to_string_lossy().into_owned()],
-                    Tab::Prompt => self.inspection.context(),
-                    _ => Vec::new(),
-                },
-                options: self.main_options(),
-                note: (self.main_rows().get(self.selected) == Some(&MainRow::AutoUpdate)).then(|| {
-                    if self.draft.auto_update {
-                        "Git installs following main check every five minutes and switch between turns.".into()
-                    } else {
-                        "Run quip update to check and install manually.".into()
-                    }
-                }),
-            },
+        Some(match mode {
+            Mode::Main => self.main_page(),
             Mode::Model => page(
                 if self.draft.managed_omlx.is_some() {
                     MODEL_TITLE
@@ -2078,7 +2078,10 @@ impl Modal {
                 options: self.instance_options(),
                 note: None,
             },
-            Mode::Instances if self.read_plans.is_some() => page("Capacity plan or separate model copies", self.instance_options()),
+            Mode::Instances if self.read_plans.is_some() => page(
+                "Capacity plan or separate model copies",
+                self.instance_options(),
+            ),
             Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
             Mode::Plans(panel) => panel.page(),
             Mode::CheckRows => ListPage {
@@ -2089,7 +2092,10 @@ impl Modal {
                      The probe temporarily stops the engine and checks this plan on one copy."
                         .into(),
                 ],
-                options: CHECK_PLAN_CHOICES.iter().map(|choice| (*choice).into()).collect(),
+                options: CHECK_PLAN_CHOICES
+                    .iter()
+                    .map(|choice| (*choice).into())
+                    .collect(),
                 note: None,
             },
             Mode::ReplaceRows(candidate) => {
@@ -2146,7 +2152,10 @@ impl Modal {
                 note: None,
             },
             Mode::Gpus => {
-                let reserve = self.draft.managed_omlx.map_or(0, |managed| managed.os_reserve_percent);
+                let reserve = self
+                    .draft
+                    .managed_omlx
+                    .map_or(0, |managed| managed.os_reserve_percent);
                 let mut page = self.gpu_panel().page(self.allocation, reserve);
                 if self.allocation
                     && let Some(model) = &self.draft.model_alias
@@ -2191,8 +2200,16 @@ impl Modal {
                     // alone cannot tell us how many are currently serving.
                     None if self.draft.gpus.is_some() => None,
                     None => Some(self.draft.managed_omlx.map_or_else(
-                        || self.draft.external_inference_slots.map_or(1, std::num::NonZeroU32::get),
-                        |plan| plan.instances.get().min(self.max_instances.unwrap_or(u32::MAX)),
+                        || {
+                            self.draft
+                                .external_inference_slots
+                                .map_or(1, std::num::NonZeroU32::get)
+                        },
+                        |plan| {
+                            plan.instances
+                                .get()
+                                .min(self.max_instances.unwrap_or(u32::MAX))
+                        },
                     )),
                 };
                 page(
@@ -2374,10 +2391,30 @@ impl Modal {
                     for line in &context {
                         push_text(&mut rows, line, " ", width, muted);
                     }
+                    if matches!(self.mode, Mode::Main) {
+                        self.selected = self.selected.min(options.len().saturating_sub(1));
+                        let query = self
+                            .search
+                            .display_with_cursor_column(width.saturating_sub(3).max(1), 1);
+                        cursor = Some((
+                            query
+                                .cursor
+                                .0
+                                .saturating_add(2)
+                                .min(width.saturating_sub(1)),
+                            rows.len() as u16,
+                        ));
+                        rows.push(Line::from(vec![
+                            Span::styled("> ", accent),
+                            Span::raw(query.lines.into_iter().next().unwrap_or_default()),
+                        ]));
+                    }
                     rows.push(Line::raw(""));
-                    let selection_is_checkbox = [CHECKED, UNCHECKED]
-                        .iter()
-                        .any(|marker| options[self.selected].starts_with(marker));
+                    let selection_is_checkbox = options.get(self.selected).is_some_and(|option| {
+                        [CHECKED, UNCHECKED]
+                            .iter()
+                            .any(|marker| option.starts_with(marker))
+                    });
                     let escape = if matches!(self.mode, Mode::Main) {
                         "cancel"
                     } else {
@@ -2390,6 +2427,28 @@ impl Modal {
                                 ("space", "toggle"),
                                 (keys.text(crate::keymap::Action::AppModelsSave), "save"),
                                 (short_cancel, "discard"),
+                            ],
+                            muted,
+                        )
+                    } else if matches!(self.mode, Mode::Main) {
+                        let activate = if self.search.is_empty() {
+                            toggle.as_str()
+                        } else {
+                            confirm
+                        };
+                        hint(
+                            &[
+                                ("type", "to search"),
+                                (&navigation, "move"),
+                                (
+                                    activate,
+                                    if selection_is_checkbox {
+                                        "toggle"
+                                    } else {
+                                        "select"
+                                    },
+                                ),
+                                (short_cancel, escape),
                             ],
                             muted,
                         )
@@ -2446,15 +2505,19 @@ impl Modal {
                                 + error_height(self.error.as_deref(), width, muted),
                         )
                         .max(1);
-                    self.hit_rows = push_choices(
-                        &mut rows,
-                        &options,
-                        self.selected,
-                        width,
-                        available,
-                        accent,
-                        muted,
-                    );
+                    if options.is_empty() {
+                        push_text(&mut rows, "No matching settings", "  ", width, muted);
+                    } else {
+                        self.hit_rows = push_choices(
+                            &mut rows,
+                            &options,
+                            self.selected,
+                            width,
+                            available,
+                            accent,
+                            muted,
+                        );
+                    }
                     if matches!(self.mode, Mode::Gpus) {
                         self.gpus
                             .as_mut()
@@ -3216,6 +3279,7 @@ pub(super) fn managed_source() -> Arc<dyn Source> {
 mod tests {
     mod gpus;
     mod plans;
+    mod search;
 
     use super::*;
     use crate::settings::{
@@ -3503,7 +3567,7 @@ mod tests {
     fn settings_separates_rows_and_preserves_the_external_alias() {
         let (host, mut modal) = fixture(false);
         let (rows, cursor) = modal.rows(100, 34, Style::default(), Style::default());
-        assert!(cursor.is_none());
+        assert_eq!(cursor, Some((2, 4)));
         let text = rows
             .into_iter()
             .map(|line| line.to_string())
@@ -3511,9 +3575,11 @@ mod tests {
         assert_eq!(text[1], " Quip settings");
         assert!(text[2].contains("[All]") && text[2].contains("Prompt & skills"));
         assert_eq!(text[3], " /quip-test-config/settings.toml");
-        assert!(text[5].starts_with(" ▸ External model") && text[5].ends_with("local-qwen4"));
-        assert_eq!(text[6], "");
-        assert!(text[7].contains("Separate model instances"));
+        assert_eq!(text[4], "> ");
+        assert_eq!(text[5], "");
+        assert!(text[6].starts_with(" ▸ External model") && text[6].ends_with("local-qwen4"));
+        assert_eq!(text[7], "");
+        assert!(text[8].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
         let skills: Vec<_> = text
             .iter()
@@ -5965,6 +6031,28 @@ mod tests {
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, modal.main_index(MainRow::Extensions));
         assert!(modal.draft == host.initial);
+    }
+
+    #[test]
+    fn a_late_profile_keeps_the_focused_setting_when_matches_move() {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = None;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        modal.paste("e");
+        let original = modal.main_index(MainRow::Extensions);
+        modal.selected = original;
+        let _ = screen(&mut modal, 100, 34);
+        assert!(!modal.hit_rows.is_empty());
+        let (sender, receiver) = oneshot::channel();
+        modal.live.refresh = Some(receiver);
+        assert!(sender.send(Some(small_window())).is_ok());
+        assert!(modal.poll_profile());
+        assert_ne!(modal.selected, original);
+        assert_eq!(modal.main_rows()[modal.selected], MainRow::Extensions);
+        assert!(modal.hit_rows.is_empty());
+        modal.key(key(KeyCode::Enter));
+        assert!(matches!(modal.mode, Mode::Info(info::Page::Extensions)));
     }
 
     #[test]
