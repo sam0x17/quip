@@ -4,6 +4,23 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The 28 December Linux performance run on `a255ee28` met the host
+conditions but stopped short of a complete comparison. The session
+statistics scrolled their heading out of view. The idle memory check
+timed out before sampling. The corrected check recognizes the visible
+cache status and waits for the editor to clear. Replaying that case
+against the same binary collected 30 samples with zero bytes of idle
+terminal output. The focused replay does not qualify as a full run.
+
+The largest measured attach response fell from 80,938 bytes on
+`2ca1d561` to 67,345. The run also found slower keystrokes, more
+allocations and a wider spread in response sizes across histories.
+Of 542 traced frames, 48 came from the logo during streaming. These
+frames took 16.5 ms at the 95th percentile from event to start of drawing.
+During work the logo now shares the existing animation ticks. A fresh
+full run and microbenchmarks are needed to quantify the change. The
+[accepted Linux baseline](performance/README.md) remains in place.
+
 On a Mac, a capacity probe holds the production lock locally until
 oMLX starts. A staging or spawn failure releases it before restoration.
 The daemon records the child before waiting for readiness and retains

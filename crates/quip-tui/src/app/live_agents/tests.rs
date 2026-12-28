@@ -554,6 +554,44 @@ fn an_agent_model_wait_is_distinct_from_its_total_time() {
 }
 
 #[test]
+fn work_ticks_turn_the_editor_logo_and_idle_parents_leave_it_to_the_child_timer() {
+    use crate::app::{frame_trace::Frames, logo_timing};
+
+    let (mut app, mut terminal) = fullscreen_chat(32, 120, 40);
+    let (tx, _rx) = mpsc::channel(8);
+    children(&mut app, vec![child("Kant")]);
+    redraw(&mut app, &mut terminal);
+    assert!(!app.logo_visible);
+    assert!(app.animating_logo());
+    assert!(!app.work_animates());
+
+    app.update(Update::Run(Some(running(&app))));
+    assert!(app.work_animates());
+    let (_, hold) = logo_timing(Duration::ZERO);
+    let (_, step) = logo_timing(hold);
+    let mut frames = Frames::new(None);
+    for face in 1..=3 {
+        app.clock = Clock::Fixed {
+            since_start: hold + step * (face - 1),
+            now_ms: 4_000,
+        };
+        app.draw_tick(&tx, &mut frames, false, |app, _, _| {
+            redraw(app, &mut terminal);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(app.editor_logo_frame, face as usize);
+    }
+    app.update(Update::Run(None));
+    assert!(!app.work_animates());
+    assert!(app.animating_logo());
+    children(&mut app, Vec::new());
+    assert!(app.advance_logos(3));
+    assert_eq!(app.editor_logo_frame, 0);
+    assert!(!app.animating_logo());
+}
+
+#[test]
 fn editor_logo_turns_until_the_last_active_child_leaves() {
     use crate::app::render::LOGO_FRAMES;
 

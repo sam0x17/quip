@@ -566,11 +566,18 @@ async fn run_client(
             }
             preview_update.sync(&app, &actions);
         }
-        let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
-        if app.advance_logos(frame) {
-            frames.receive(Cause::Logo, dirty);
-            dirty = true;
-        }
+        // The header and child-only activity still need their own timer.
+        // During a turn the work tick paints the current face directly.
+        let next_logo_frame = if app.work_animates() {
+            None
+        } else {
+            let (frame, delay) = logo_timing(app.clock.since(app.started));
+            if app.advance_logos(frame) {
+                frames.receive(Cause::Logo, dirty);
+                dirty = true;
+            }
+            app.animating_logo().then(|| Instant::now() + delay)
+        };
         if app.screen != Screen::Picker {
             app.picker_watch = Default::default();
         }
@@ -585,7 +592,7 @@ async fn run_client(
                 terminal.set_title(title)?;
                 title_at = next;
             }
-            _ = tokio::time::sleep(next_logo_frame), if app.animating_logo() => {},
+            _ = sleep_until(next_logo_frame), if next_logo_frame.is_some() => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
                 frames.receive(Cause::Tick, dirty);
                 dirty |= app.poll_pointer(Instant::now());

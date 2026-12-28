@@ -151,14 +151,20 @@ pub(super) async fn until(deadline: Option<Instant>) {
 }
 
 impl App {
+    /// These activities already draw on every work tick. Their frames
+    /// can advance both logos without scheduling another redraw.
+    pub(super) fn work_animates(&self) -> bool {
+        self.is_working()
+            || self.running_shell().is_some()
+            || self.branch_summary_working()
+            || self.compaction.is_some()
+    }
+
     /// Whether the loop ticks without a frame due: while work under way
     /// animates, or while something is polled.
     pub(super) fn ticking(&self) -> bool {
         self.attachments.reading
-            || self.is_working()
-            || self.running_shell().is_some()
-            || self.branch_summary_working()
-            || self.compaction.is_some()
+            || self.work_animates()
             || self.goal_commands_need_tick()
             || self.chat_model_needs_tick()
             || self.settings_pending()

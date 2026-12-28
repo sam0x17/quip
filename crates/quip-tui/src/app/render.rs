@@ -262,11 +262,7 @@ impl App {
         // While the header is on screen it already owns a frame timer.
         self.logo_visible
             || (self.view.editor_logo.is_some()
-                && (self.is_working()
-                    || !self.active_agents().is_empty()
-                    || self.running_shell().is_some()
-                    || self.compaction.is_some()
-                    || self.branch_summary_working()))
+                && (self.work_animates() || !self.active_agents().is_empty()))
     }
 
     /// Both marks use one clock. The header can stop independently when

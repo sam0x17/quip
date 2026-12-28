@@ -248,12 +248,7 @@ fn activity(bench: &Bench, terminal: &Terminal) -> Result<(), Failure> {
     escape_to_chat(terminal, screen::TREE_TITLE)?;
     // `/session` reads the whole history's statistics, which takes a
     // while on a long chat; it is not what this case measures.
-    command_within(
-        terminal,
-        "/session",
-        Predicate::contains(screen::SESSION_TITLE),
-        SLOW_LIMIT,
-    )?;
+    command_within(terminal, "/session", screen::session_report(), SLOW_LIMIT)?;
     terminal.quiet(SETTLE_QUIET, SETTLE_LIMIT)?;
     Ok(())
 }

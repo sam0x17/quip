@@ -22,8 +22,6 @@ pub const WORKING: &str = "Working";
 pub const PICKER_TITLE: &str = "Resume Session";
 /// The session tree's title.
 pub const TREE_TITLE: &str = "Session Tree";
-/// The `/session` panel's title.
-pub const SESSION_TITLE: &str = "Session Info";
 
 /// Both the standalone progress line and the upper rule use the spinner
 /// followed by a space and the current activity.
@@ -248,6 +246,22 @@ pub fn tree_open() -> Predicate {
     ])
 }
 
+/// The model breakdown can scroll the title off the top of the terminal.
+/// The cache section always ends the statistics, before optional cost and
+/// context rows. Wait for all three rows and for the command to clear.
+pub fn session_report() -> Predicate {
+    Predicate::all([
+        editor_empty(),
+        Predicate::new("the session report shows its cache status", |screen| {
+            rows(screen).windows(3).any(|group| {
+                group[0].trim() == "Cache Warming"
+                    && group[1].trim() == "Mode: off"
+                    && group[2].trim() == "Status: Inactive (cache warming unavailable)"
+            })
+        }),
+    ])
+}
+
 /// A turn is running: the progress row shows.
 pub fn working() -> Predicate {
     Predicate::new("a turn is working", |screen| {
@@ -319,6 +333,27 @@ mod tests {
         out.push_str(&format!("\x1b[{};1H{rule}", 7 + editor.len()));
         out.push_str(&format!("\x1b[{};1H~/project  ctx 12%", 8 + editor.len()));
         out.into_bytes()
+    }
+
+    #[test]
+    fn session_completion_survives_a_scrolled_title_and_optional_context() {
+        let shown = |report: &str, input: &str| {
+            let rule = "─".repeat(84);
+            let text = format!("{report}\r\n{rule}\r\n{input}\x1b[7m \x1b[27m\r\n{rule}\r\n");
+            session_report().holds(parse(84, 14, text.as_bytes()).screen())
+        };
+        let tail = " Cache Warming\r\n Mode: off\r\n Status: Inactive (cache warming unavailable)";
+        assert!(shown(tail, ""));
+        assert!(shown(
+            &format!("{tail}\r\n Context\r\n Chat ceiling: 262,144 tokens"),
+            ""
+        ));
+        assert!(!shown(tail, "/session"));
+        assert!(!shown(" Session Info\r\n Cache Warming\r\n Mode: off", ""));
+        assert!(!shown(
+            " Cache Warming\r\n Mode: off\r\n Status: Loading",
+            ""
+        ));
     }
 
     #[test]

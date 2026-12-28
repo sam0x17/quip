@@ -1383,6 +1383,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- While a turn, shell command or compaction is running, the rotating Q
+  uses the same screen updates as the work indicator. It still turns
+  when only a child agent is active.
+- The idle memory benchmark recognizes a long `/session` report even
+  when the heading scrolls off the screen.
+
 - A memory review now uses the parent chat’s selected external model,
   context window and image costs when it saves the final summary.
   Switching models during a review keeps new messages in context.

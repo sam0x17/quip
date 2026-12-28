@@ -76,12 +76,11 @@ impl App {
         // Patches that arrived, or their deadline, release a waiting change.
         frames.receive(Cause::Update, dirty);
         dirty |= self.poll_prefetch();
-        if dirty
-            || self.is_working()
-            || self.running_shell().is_some()
-            || self.branch_summary_working()
-            || self.compaction.is_some()
-        {
+        let animating = self.work_animates();
+        if dirty || animating {
+            if animating {
+                self.advance_logos(super::logo_timing(self.clock.since(self.started)).0);
+            }
             // Bind the acknowledgment to the pending notice before building
             // the frame. A debug composition or a failed synchronized write
             // cannot start the countdown.
