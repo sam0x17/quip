@@ -91,6 +91,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         trust: Default::default(),
         link: Default::default(),
         totals: Default::default(),
+        checkout: None,
         report: Default::default(),
         window: Default::default(),
     }

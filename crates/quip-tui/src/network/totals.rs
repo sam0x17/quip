@@ -109,6 +109,9 @@ pub(super) struct Totals {
     cursor: Option<UsageCursor>,
     // The foreground socket may now reach a daemon newer than the reader's.
     probe_activity: bool,
+    // Remote clients share this connection's metadata poll even while
+    // the first statistics read is in progress.
+    unsupported: bool,
     sent: Option<(SessionId, Option<TokenUsage>, bool)>,
     pending: Option<Reading>,
     // The anonymous owner shares one daemon count between these readers.
@@ -120,6 +123,7 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) fn reconnected(&mut self) {
         self.probe_activity = true;
+        self.unsupported = false;
     }
 
     #[cfg(test)]
@@ -141,16 +145,29 @@ impl Totals {
     }
 }
 
+struct Activity {
+    session: Session,
+    cursor: UsageCursor,
+    recount: bool,
+    checkout: Option<String>,
+}
+
 fn activity(
     response: Result<ServerResult, TuiError>,
     id: SessionId,
-) -> Result<Option<(Session, UsageCursor, bool)>, TuiError> {
+) -> Result<Option<Activity>, TuiError> {
     match response {
         Ok(ServerResult::SessionActivity {
             session,
             cursor,
             recount,
-        }) if session.id == id => Ok(Some((session, cursor, recount))),
+            checkout,
+        }) if session.id == id => Ok(Some(Activity {
+            session,
+            cursor,
+            recount,
+            checkout,
+        })),
         // A daemon without the additive request can still count the chat.
         Err(TuiError::Runtime(RuntimeError::Remote(error)))
             if error.code == quip_types::ErrorCode::InvalidRequest =>
@@ -177,11 +194,12 @@ async fn snapshot(
         session_id,
         branch_id,
         after,
+        checkout: false,
     };
     let mut cursor = match activity(exchange(&mut client, request(None)).await, session_id)? {
-        Some((session, cursor, _)) if session.active_branch == branch_id && !session.archived => {
-            Some(cursor)
-        }
+        Some(Activity {
+            session, cursor, ..
+        }) if session.active_branch == branch_id && !session.archived => Some(cursor),
         Some(_) => return Ok(None),
         None => None,
     };
@@ -198,7 +216,12 @@ async fn snapshot(
         }
         let mut stable = head == branch.head;
         if let Some(before) = cursor {
-            let Some((session, after, recount)) = activity(
+            let Some(Activity {
+                session,
+                cursor: after,
+                recount,
+                ..
+            }) = activity(
                 exchange(&mut client, request(Some(before))).await,
                 session_id,
             )?
@@ -277,23 +300,35 @@ impl Worker {
     /// between counts. On a dropped poll leave the last checked cursor
     /// intact so the next successful refresh covers the gap.
     async fn saved_session(&mut self, id: SessionId) -> Result<Session, TuiError> {
+        let remote = self.paths.is_remote();
+        let check_count = self.totals.pending.is_none()
+            && self.totals.counted.is_some()
+            && (self.totals.cursor.is_some() || self.totals.probe_activity);
+        let mut label = None;
         let session = if let Some((owner, branch_id)) = self.totals.scope
             && owner == id
-            && self.totals.pending.is_none()
-            && self.totals.counted.is_some()
-            && (self.totals.cursor.is_some() || self.totals.probe_activity)
+            && (check_count || (remote && !self.totals.unsupported))
         {
             let after = self.totals.cursor;
             let request = ClientAction::GetSessionActivity {
                 session_id: id,
                 branch_id,
                 after,
+                checkout: remote,
             };
             let observed = activity(self.ask(request).await, id)?;
-            self.totals.probe_activity = false;
+            if check_count {
+                self.totals.probe_activity = false;
+            }
             match observed {
-                Some((session, cursor, recount)) => {
-                    if session.active_branch == branch_id && !session.archived {
+                Some(Activity {
+                    session,
+                    cursor,
+                    recount,
+                    checkout,
+                }) => {
+                    label = checkout;
+                    if check_count && session.active_branch == branch_id && !session.archived {
                         if recount || after.is_none() {
                             // A fresh cursor cannot cover changes made while
                             // attached to a daemon without activity support.
@@ -306,6 +341,7 @@ impl Worker {
                 }
                 None => {
                     // A reconnect may have reached an older daemon.
+                    self.totals.unsupported = true;
                     self.totals.cursor = None;
                     self.session(id).await?
                 }
@@ -321,6 +357,32 @@ impl Worker {
         {
             // Retire the pending reader even if the next branch read fails.
             self.totals = Totals::default();
+        }
+        if remote && !session.archived {
+            // A directory change clears the old label with the Session
+            // update. Publish the new one only once that directory is shown.
+            if self
+                .attached
+                .as_ref()
+                .is_none_or(|old| old.effective_cwd() != session.effective_cwd())
+            {
+                self.checkout = None;
+            } else {
+                let cwd = session.effective_cwd();
+                let shown = self
+                    .checkout
+                    .as_ref()
+                    .map(|(path, name)| (path.as_str(), name.as_str()));
+                if shown != label.as_deref().map(|name| (cwd, name)) {
+                    self.checkout = label.clone().map(|name| (cwd.to_owned(), name));
+                    self.emit(Update::Checkout {
+                        session_id: id,
+                        cwd: cwd.to_owned(),
+                        label,
+                    })
+                    .await;
+                }
+            }
         }
         Ok(session)
     }

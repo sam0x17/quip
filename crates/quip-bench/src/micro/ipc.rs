@@ -526,6 +526,7 @@ fn polls(
                     // Measure the steady-state metadata poll once the
                     // whole-chat count has established a cursor.
                     let activity = ClientAction::GetSessionActivity {
+                        checkout: false,
                         session_id,
                         branch_id,
                         after,

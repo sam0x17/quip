@@ -15231,33 +15231,36 @@ Each fix to a path the harness measures lands with a run of the cases it
 affects before and after the change, on the same host and with the same
 options, published under `docs/performance/reports/`.
 
-**The footer's Git branch** (`quip-tui/src/app/git.rs`). The terminal reads
-the branch when a chat opens and when the chat's directory changes, on the
-thread that draws. A background task checks the directory every 200 ms.
-The footer updates after two matching samples so a checkout can replace
-`HEAD` without flashing an intermediate label. Unchanged samples request
-no redraw. Changing directories discards the old result. Slow storage or
-Git can take longer than the usual half second. For ordinary repositories
-there is no subprocess. From the chat's directory the reader walks up to
-the first `.git`. A directory is a repository; a file whose
-content starts with `gitdir: ` names a worktree's or submodule's directory,
-resolved from the file's directory by its path text, so `..` is not taken out
-of a symbolic link's target. A `.git` file without that prefix is passed over,
-and a repository whose `HEAD` is missing ends the walk with no branch. So does
-a `commondir` file in the `gitdir:` directory that is a directory or cannot be
-read; its content, the main repository's directory, is not used, and a
-`commondir` that is missing or a symbolic link that leads nowhere changes
-nothing. `HEAD` and `commondir` are read only when they are regular files, so
-a pipe in place of either shows no branch instead of blocking the thread that
-draws while it waits for a writer. A `HEAD` reading `ref: refs/heads/NAME`
-shows `(NAME)`; any other `HEAD`, a commit ID or a ref outside `refs/heads/`,
-shows `(detached)`. A reftable repository's `HEAD` always names `.invalid`, so
-for it alone the terminal runs
-`git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
-repository's directory. Exit code 1 means `(detached)`. On other failures
-Quip retries at the next 200 ms check. After two failures it hides the
-label and retries every two seconds. A change to the worktree or shared
-reftable list triggers a fresh lookup at the next check.
+**The footer's Git checkout** (`quip-runtime/src/checkout.rs`). The reader
+walks up from the effective chat directory to the nearest `.git` directory
+or `gitdir: ` file. A linked worktree has its own `HEAD` and can share
+branch refs through `commondir`. Relative paths follow the spelling of
+the path, including any symbolic links. Quip reads only regular files and
+uses nonblocking descriptors. Loose refs take precedence over packed
+refs. It checks the exact branch name in up to 64 MiB of packed refs and
+caches the result until the file or branch changes.
+
+A branch with a complete SHA-1 or SHA-256 object name shows as
+`(main • 1234abcd)`. Before the first commit, only the branch appears.
+A detached HEAD shows `detached` with its short commit when available.
+Only the reftable placeholder `.invalid` requires Git. Quip asks the system
+Git for the symbolic ref and object ID, caches them until either the
+shared or local table list changes, and backs off after repeated errors.
+
+Local attachment reads the branch and inexpensive commit metadata for
+the first frame. Expensive lookups run in the background. The terminal
+samples every 200 ms, confirms changes with a second sample, and requests
+no redraw for an unchanged label. Changing directories drops a pending
+read.
+
+For `quip connect`, the client requests checkout details on its existing
+foreground `GetSessionActivity` poll. The daemon uses the bound session's
+effective directory. A blocking worker checks the files outside the
+journal and confirms a change with a second sample. The poll waits at
+most 12 ms for the result and reuses an outstanding read on slow storage.
+The label is optional on the wire. Older daemons omit it. The client
+never probes the remote path on the local filesystem. Network delays
+and slow storage can lengthen the usual half-second refresh.
 
 The walk follows the directory as written, so a chat whose directory is gone shows
 the branch of the repository around it. Before this, every attach ran `git
@@ -15427,7 +15430,8 @@ unavailable `/session` count instead of blocking the owner connection.
 For saved and shared temporary chats the reader checks the visible branch
 head and a whole-chat cursor on both sides of the count. Once the count
 succeeds, the reader disconnects. The existing foreground connection uses
-`GetSessionActivity` for its next metadata polls. In addition to the
+`GetSessionActivity` for its next metadata polls. Remote clients also use
+this request during the count for the checkout label. In addition to the
 session, the daemon returns a cursor and a flag indicating whether the
 client needs to recount. It checks up to 129 branch IDs in the index order
 of new nodes. It never sends another branch's text. An append elsewhere

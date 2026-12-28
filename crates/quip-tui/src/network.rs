@@ -526,6 +526,11 @@ pub(crate) enum Update {
     /// asking for again.
     ToolPatchSupport(bool),
     Session(Session),
+    Checkout {
+        session_id: SessionId,
+        cwd: String,
+        label: Option<String>,
+    },
     Renamed(Session),
     Deleted(Session),
     SessionStats {
@@ -1174,6 +1179,7 @@ async fn run_worker(
         trust: trust::State::new(approve),
         link: Default::default(),
         totals: Default::default(),
+        checkout: None,
         report: Default::default(),
         window: Default::default(),
     };
@@ -1343,6 +1349,9 @@ struct Worker {
     link: outage::Link,
     /// The footer's token totals for the attached chat.
     totals: totals::Totals,
+    /// Last remote checkout delivered to the editor. A silent socket
+    /// replacement and a new token count leave that line on screen.
+    checkout: Option<(String, String)>,
     /// The user's /session request, separate from interactive commands.
     report: totals::Report,
     /// The newest page of the attached chat's active branch, while the
@@ -4387,6 +4396,7 @@ impl Worker {
         self.trust.flags_applied(id);
         self.report = totals::Report::default();
         self.totals = totals::Totals::default();
+        self.checkout = None;
         self.update_totals(&branch, &nodes).await;
         let shown = window::Shown::new(branch.id, nodes.clone());
         let first_shell = self
@@ -4665,6 +4675,7 @@ impl Worker {
         self.patches.forget();
         self.report = totals::Report::default();
         self.totals = totals::Totals::default();
+        self.checkout = None;
         self.agent_names.forget();
         self.window.forget();
         if self.pending_attach == Some(id) {

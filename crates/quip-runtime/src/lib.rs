@@ -23,6 +23,8 @@ mod chat_memory;
 #[cfg(feature = "client")]
 pub mod chat_setup;
 #[cfg(feature = "client")]
+pub mod checkout;
+#[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
 mod context_page;

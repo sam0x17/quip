@@ -145,6 +145,7 @@ const EDITIONS: &[&[&str]] = &[
         "Performance reports now show how soon streamed text appears.",
     ],
     &[
+        "The footer shows the Git branch and commit beside the directory, even over SSH.",
         "Memory reviews use the parent chat’s current model and context window.",
         "Messages you send during a review stay in context.",
     ],

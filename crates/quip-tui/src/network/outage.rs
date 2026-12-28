@@ -322,6 +322,7 @@ impl Worker {
             )
         });
         if changed {
+            self.checkout = None;
             self.emit(Update::Connection(Some(view))).await;
         }
         if let Some(status) = status {

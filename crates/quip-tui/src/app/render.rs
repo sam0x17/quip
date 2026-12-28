@@ -1672,28 +1672,44 @@ impl App {
             && !self.attachments.reading
     }
 
-    fn footer_with_jobs(&self, width: u16, jobs: bool) -> [Line<'static>; 2] {
-        let width = usize::from(width);
-        let mut cwd = self.session.as_ref().map_or_else(
+    fn checkout_location(&self, width: usize, room: usize) -> String {
+        let directory = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
             |session| short_path(session.effective_cwd()),
         );
-        if let Some(branch) = &self.git_branch {
-            cwd.push_str(&format!(" ({branch})"));
-        }
+        let mut cwd = safe_text(&directory).replace('\n', " ");
+        let mut suffix = String::new();
         if let Some(session) = &self.session
             && !session.name.is_empty()
         {
+            let name = safe_text(&session.name);
             if session.parent_id.is_some() {
-                let name = safe_text(&session.name)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
                 cwd = format!("{} • {cwd}", truncate(&name, (width / 2).max(1), "…"));
             } else {
-                cwd.push_str(&format!(" • {}", session.name));
+                suffix = format!(" • {}", name.replace('\n', " "));
             }
         }
+        if let Some(label) = &self.git_branch {
+            // Keep the commit whole. A narrow footer can still show the
+            // branch alone, or leave the space for the chat and its controls.
+            let label = safe_text(label).replace('\n', " ");
+            let branch = label
+                .split_once(" • ")
+                .map_or(label.as_str(), |(name, _)| name);
+            let available = room.saturating_sub(cwd.width() + 3 + suffix.width());
+            if label.width() <= available {
+                cwd.push_str(&format!(" ({label})"));
+            } else if branch.width() <= available {
+                cwd.push_str(&format!(" ({branch})"));
+            }
+        }
+        cwd.push_str(&suffix);
+        cwd
+    }
+
+    fn footer_with_jobs(&self, width: u16, jobs: bool) -> [Line<'static>; 2] {
+        let width = usize::from(width);
         // Reserve room before appending the other controls. Their
         // status and any attachment transfer still take priority.
         let cwd_prefix = if self.anonymous.active() {
@@ -1703,9 +1719,6 @@ impl App {
         } else {
             ""
         };
-        // Measure what will be drawn. A tab in a project path or a
-        // blocked reason can expand into several cells.
-        cwd = safe_text(&cwd).replace('\n', " ");
         let controls = jobs && !self.dialog_open() && self.search.is_none();
         let chat = self.keymap.text(TuiInputSubmit);
         let can_chat = controls
@@ -1882,8 +1895,13 @@ impl App {
             left_width = add_client_version(&mut right, left_width, controls);
         }
         let cells = left_width.saturating_sub(cwd_prefix.width() + suffix.width());
+        let room = if action_hint.is_some() {
+            cells.saturating_sub(hint_width + 3)
+        } else {
+            cells
+        };
+        let mut cwd = self.checkout_location(width, room);
         if let Some(hint) = action_hint {
-            let room = cells.saturating_sub(hint.width() + 3);
             cwd = if hint.width() > cells
                 && let Some(shortcut) = primary.strip_prefix(" · ")
                 && shortcut.width() <= cells
@@ -3331,6 +3349,31 @@ fn ssh_update_progress_keeps_the_host_visible_without_moving_the_context_meter()
         }
         app.update(crate::network::Update::ServiceNotice(None));
         assert_eq!(app.footer_with_jobs(width, true), before);
+    }
+}
+
+#[test]
+fn checkout_yields_whole_fields_to_narrow_footer_controls() {
+    let mut app = super::tests::attached();
+    app.session.as_mut().unwrap().cwd = "/作業".into();
+    app.git_branch = Some("main • 1234abcd".into());
+    for name in ["", "A"] {
+        app.session.as_mut().unwrap().name = name.into();
+        let suffix = if name.is_empty() { "" } else { " • A" };
+        let full = format!("/作業 (main • 1234abcd){suffix}");
+        let branch = format!("/作業 (main){suffix}");
+        let path = format!("/作業{suffix}");
+        for width in path.width()..=full.width() + 1 {
+            let text = app.footer(width as u16)[0].to_string();
+            let expected = if width >= full.width() {
+                &full
+            } else if width >= branch.width() {
+                &branch
+            } else {
+                &path
+            };
+            assert_eq!(text.trim_end(), expected);
+        }
     }
 }
 

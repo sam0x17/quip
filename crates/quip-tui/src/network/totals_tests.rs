@@ -104,11 +104,12 @@ fn activity(
     let session = session.clone();
     step(move |action| {
         assert!(
-            matches!(action, ClientAction::GetSessionActivity { session_id, branch_id, after: seen }
+            matches!(action, ClientAction::GetSessionActivity { session_id, branch_id, after: seen, checkout: false }
             if *session_id == session.id && *branch_id == session.active_branch && *seen == after),
             "{action:?}"
         );
         Ok(ServerResult::SessionActivity {
+            checkout: None,
             session,
             cursor,
             recount,
@@ -576,6 +577,7 @@ async fn a_branch_switch_inside_the_reader_never_publishes_the_previous_count() 
                     ClientAction::GetSessionActivity { after: Some(_), .. }
                 ));
                 Ok(ServerResult::SessionActivity {
+                    checkout: None,
                     session: changed,
                     cursor: cursor(10),
                     recount: false,

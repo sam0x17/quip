@@ -821,6 +821,9 @@ pub enum ClientAction {
         session_id: SessionId,
         branch_id: BranchId,
         after: Option<UsageCursor>,
+        /// Ask for the bound chat's checkout on the daemon host.
+        #[serde(default, skip_serializing_if = "is_false")]
+        checkout: bool,
     },
     GetSessionStats {
         session_id: SessionId,
@@ -1345,6 +1348,10 @@ pub enum ServerResult {
         session: Session,
         cursor: UsageCursor,
         recount: bool,
+        /// Optional display text for a remote footer. Absent on older
+        /// daemons, during discovery and outside a checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<String>,
     },
     Session(Session),
     Branch(Branch),

@@ -19,6 +19,28 @@ fn running(chat: &Session, id: RunId) -> Run {
     }
 }
 
+fn remote_metadata(chat: &Session, label: Option<&str>) -> Step {
+    let session = chat.clone();
+    let checkout = label.map(str::to_owned);
+    step(move |action| {
+        assert!(
+            matches!(action, ClientAction::GetSessionActivity {
+            session_id, branch_id, after: None, checkout: true,
+        } if *session_id == session.id && *branch_id == session.active_branch),
+            "{action:?}"
+        );
+        Ok(ServerResult::SessionActivity {
+            session,
+            cursor: quip_types::UsageCursor {
+                through: 1,
+                imports: 0,
+            },
+            recount: false,
+            checkout,
+        })
+    })
+}
+
 async fn reconnect(listener: &UnixListener, chat: &Session) -> BufReader<UnixStream> {
     let (socket, _) = listener.accept().await.unwrap();
     let mut stream = BufReader::new(socket);
@@ -42,6 +64,106 @@ async fn reconnect(listener: &UnixListener, chat: &Session) -> BufReader<UnixStr
 }
 
 #[tokio::test]
+async fn ssh_checkout_changes_share_the_metadata_poll_without_counting_or_idle_redraws() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.remote = true;
+        let (chat, branch) = session();
+        let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+        let steps = vec![
+            remote_metadata(&chat, Some("main • 12345678")),
+            remote_metadata(&chat, Some("main • 12345678")),
+            remote_metadata(&chat, Some("main • abcdef12")),
+            remote_metadata(&chat, None),
+            step(|action| {
+                assert!(matches!(action, ClientAction::GetSessionActivity {checkout:true,..}));
+                refused(ErrorCode::InvalidRequest)
+            }),
+            get_session(&chat),
+            get_session(&chat),
+        ];
+        let peer = chat.clone();
+        let server = tokio::spawn(async move {
+            let mut stream = reconnect(&listener, &peer).await;
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+        for expected in [Some(Some("main • 12345678")), None, Some(Some("main • abcdef12")), Some(None), None, None] {
+            assert_eq!(worker.refresh_session(chat.id).await.unwrap(), chat);
+            let updates = drain(&mut rx);
+            if let Some(value) = expected {
+                assert!(matches!(updates.as_slice(), [Update::Checkout {session_id,cwd,label}]
+                    if *session_id == chat.id && cwd == chat.effective_cwd() && label.as_deref() == value));
+            } else {
+                assert!(updates.is_empty());
+            }
+        }
+        drop(worker);
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn ssh_checkout_tracks_the_display_across_silent_and_visible_reconnects() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.remote = true;
+        let (chat, branch) = session();
+        let (mut worker, mut rx) = attached_worker(paths, &chat, &branch);
+        let peer = chat.clone();
+        let server = tokio::spawn(async move {
+            let mut stream = reconnect(&listener, &peer).await;
+            let label = Some("trunk • 12345678");
+            serve(
+                &mut stream,
+                vec![remote_metadata(&peer, label), remote_metadata(&peer, label)],
+            )
+            .await;
+            finished(stream).await;
+            let mut stream = reconnect(&listener, &peer).await;
+            serve(
+                &mut stream,
+                vec![remote_metadata(&peer, None), remote_metadata(&peer, None)],
+            )
+            .await;
+            finished(stream).await;
+        });
+        worker.refresh_session(chat.id).await.unwrap();
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Checkout { label: Some(_), .. }]
+        ));
+        let error = TuiError::Runtime(RuntimeError::Io(std::io::ErrorKind::TimedOut.into()));
+        assert!(worker.connection_failed(&error).await);
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Connection(Some(_))]
+        ));
+        worker.answered().await;
+        worker.refresh_session(chat.id).await.unwrap();
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [
+                Update::Connection(None),
+                Update::Checkout { label: Some(_), .. }
+            ]
+        ));
+        worker.client = None;
+        worker.refresh_session(chat.id).await.unwrap();
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Checkout { label: None, .. }]
+        ));
+        worker.refresh_session(chat.id).await.unwrap();
+        assert!(drain(&mut rx).is_empty());
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_failed_chat_poll_cannot_reject_input_waiting_in_the_client() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for remote in [false, true] {
@@ -58,7 +180,12 @@ async fn a_failed_chat_poll_cannot_reject_input_waiting_in_the_client() {
                 } else {
                     BufReader::new(listener.accept().await.unwrap().0)
                 };
-                serve(&mut stream, vec![get_session(&chat)]).await;
+                let metadata = if remote {
+                    remote_metadata(&chat, None)
+                } else {
+                    get_session(&chat)
+                };
+                serve(&mut stream, vec![metadata]).await;
                 let read = read_request(&mut stream).await;
                 assert!(matches!(read.action, ClientAction::GetBranch { .. }));
                 // Enter arrives while the daemon is answering the poll.
@@ -120,7 +247,7 @@ async fn history_navigation_failures_do_not_reject_a_pending_send() {
                 if older {
                     assert!(matches!(read.action, ClientAction::ReadBranch { before: Some(id), .. } if id == before));
                 } else {
-                    assert!(matches!(read.action, ClientAction::GetSession { .. }));
+                    assert!(matches!(read.action, ClientAction::GetSessionActivity { checkout: true, session_id, .. } if session_id == chat.id));
                 }
                 reply_result(&mut stream, &read, refused(ErrorCode::Busy)).await;
             };
@@ -159,7 +286,7 @@ async fn a_failed_read_after_compaction_does_not_reject_the_next_send() {
             let done = CompactionStatus::Completed(Box::new(chat.clone()));
             reply_result(&mut stream, &start, Ok(ServerResult::Compaction(done))).await;
             let read = read_request(&mut stream).await;
-            assert!(matches!(read.action, ClientAction::GetSession { .. }));
+            assert!(matches!(read.action, ClientAction::GetSessionActivity { checkout: true, session_id, .. } if session_id == chat.id));
             reply_result(&mut stream, &read, refused(ErrorCode::Busy)).await;
         };
         let (result, ()) = tokio::join!(worker.handle(Action::Compact(request)), server);
@@ -185,7 +312,7 @@ async fn ssh_chat_polls_still_signal_upgrade_and_reconnect() {
             let server = async {
                 let mut stream = reconnect(&listener, &chat).await;
                 let read = read_request(&mut stream).await;
-                assert!(matches!(read.action, ClientAction::GetSession { .. }));
+                assert!(matches!(read.action, ClientAction::GetSessionActivity { checkout: true, session_id, .. } if session_id == chat.id));
                 if upgrade {
                     let error = ProtocolError::new(
                         ErrorCode::VersionMismatch,
@@ -235,7 +362,7 @@ async fn ssh_slow_history_and_catch_up_reach_a_running_turn() {
             for (revision, read) in [2, 3].into_iter().zip(reads) {
                 serve(
                     &mut stream,
-                    vec![get_session(&chat), get_branch(&branch, revision)],
+                    vec![remote_metadata(&chat, None), get_branch(&branch, revision)],
                 )
                 .await;
                 let request = read_request(&mut stream).await;
@@ -364,7 +491,7 @@ async fn ssh_archive_recovers_the_original_receipt_then_leaves_the_same_name_rep
                 finished(retry).await;
             }
             let mut refresh = reconnect(&listener, &chat).await;
-            archived_metadata(&mut refresh, &chat).await;
+            serve(&mut refresh, vec![remote_metadata(&chat, None)]).await;
             finished(refresh).await;
             show_replacement(&listener, replacement).await;
         });
@@ -418,9 +545,14 @@ async fn ssh_archive_never_sends_a_new_prompt_or_accepts_another_chats_metadata(
             let mut refresh = reconnect(&listener, &chat).await;
             let read = read_request(&mut refresh).await;
             assert!(matches!(read.action,
-                ClientAction::GetSession { session_id } if session_id == original_id));
+                ClientAction::GetSessionActivity { session_id, checkout: true, .. } if session_id == original_id));
             replacement.archived = true;
-            reply(&mut refresh, &read, ServerResult::Session(replacement)).await;
+            reply(&mut refresh, &read, ServerResult::SessionActivity {
+                session: replacement,
+                cursor: quip_types::UsageCursor { through: 1, imports: 0 },
+                recount: false,
+                checkout: Some("wrong".to_owned())
+            }).await;
             finished(refresh).await;
         });
         worker.finish_pending().await.unwrap();

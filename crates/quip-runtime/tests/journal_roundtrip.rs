@@ -115,6 +115,80 @@ async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
     bounded(client.request(action)).await.unwrap()
 }
 
+#[tokio::test]
+async fn checkout_is_live_and_only_visible_on_the_bound_sessions_opted_in_poll() {
+    async fn poll(client: &mut Client, chat: &Session, checkout: bool) -> Option<String> {
+        let action = ClientAction::GetSessionActivity {
+            session_id: chat.id,
+            branch_id: chat.active_branch,
+            after: None,
+            checkout,
+        };
+        if !checkout {
+            let value = serde_json::to_value(&action).unwrap();
+            assert!(value["data"].get("checkout").is_none());
+            assert!(matches!(
+                serde_json::from_value::<ClientAction>(value).unwrap(),
+                ClientAction::GetSessionActivity {
+                    checkout: false,
+                    ..
+                }
+            ));
+        }
+        let result = ask(client, action).await;
+        let ServerResult::SessionActivity {
+            session,
+            checkout: label,
+            ..
+        } = &result
+        else {
+            panic!("unexpected reply {result:?}")
+        };
+        assert_eq!(session.id, chat.id);
+        if !checkout {
+            assert!(
+                serde_json::to_value(&result).unwrap()["data"]
+                    .get("checkout")
+                    .is_none()
+            );
+        }
+        label.clone()
+    }
+
+    let fixture = Fixture::new();
+    let git = fixture.directory.path().join(".git");
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let tip = git.join("refs/heads/main");
+    fs::write(&tip, "a".repeat(40)).unwrap();
+    let (daemon, mut client) = fixture.start().await;
+    let a = session(&execute(&mut client, &fixture.create(None)).await);
+    let b = session(&execute(&mut client, &fixture.create(None)).await);
+    assert!(poll(&mut client, &a, true).await.is_none());
+    ask(&mut client, ClientAction::BindSession { session_id: a.id }).await;
+    for (bytes, expected) in [
+        ("a".repeat(40), Some("main • aaaaaaaa")),
+        ("b".repeat(40), Some("main • bbbbbbbb")),
+        (String::new(), None),
+    ] {
+        if bytes.is_empty() {
+            fs::remove_file(git.join("HEAD")).unwrap();
+        } else {
+            fs::write(&tip, bytes).unwrap();
+        }
+        bounded(async {
+            while poll(&mut client, &a, true).await.as_deref() != expected {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(poll(&mut client, &a, false).await.is_none());
+        assert!(poll(&mut client, &b, true).await.is_none());
+    }
+    drop(client);
+    daemon.stop().await;
+}
+
 async fn raw_reply(paths: &RuntimePaths, action: ClientAction) -> String {
     let mut stream = bounded(UnixStream::connect(paths.socket())).await.unwrap();
     let request = ClientRequest {

@@ -38,6 +38,7 @@ use tokio::{
 };
 
 mod agent_list;
+mod checkout;
 mod handoff;
 mod secret_input;
 mod secret_review;
@@ -1455,6 +1456,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut anonymous_count = AnonymousCount::default();
     // Persistent binds share a journal, so remember the exact session too.
     let mut inspection_session = None;
+    let mut checkout_watch = checkout::Watch::default();
     let mut partial = None;
     let mut transfer = Transfer::default();
     let mut tool_summaries = RequestPace::default();
@@ -1601,6 +1603,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         // The notices of a preview this answer hands over, delivered once
         // it is written (CP §3.4).
         let mut delivery = None;
+        let wants_checkout = matches!(
+            request.action,
+            ClientAction::GetSessionActivity { checkout: true, .. }
+        );
         let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
         // A preview opt-in and writes that can invalidate it must be
         // ordered with closing admission. See withdrawal below.
@@ -2745,6 +2751,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             );
         }
         let mut result = result;
+        if wants_checkout
+            && let Ok(ServerResult::SessionActivity {
+                session, checkout, ..
+            }) = &mut result
+            && inspection_session == Some(session.id)
+            && !session.archived
+        {
+            *checkout = checkout_watch
+                .poll(session.id, session.effective_cwd())
+                .await;
+        }
         if let (Some(parent), Some(requests), Ok(ServerResult::Agents(agents))) =
             (capacity_for, &estimates, &mut result)
             && let Some(additional_agents) = agent_room(requests, parent).await
@@ -3443,6 +3460,7 @@ fn dispatch(
             session_id,
             branch_id,
             after,
+            ..
         } => {
             let (session, cursor, recount) =
                 store.session_activity(session_id, branch_id, after)?;
@@ -3450,6 +3468,7 @@ fn dispatch(
                 session,
                 cursor,
                 recount,
+                checkout: None,
             }
         }
         ClientAction::GetSession { session_id } => {

@@ -40,6 +40,7 @@ impl Reader {
             Self::Activity { branch, after } => {
                 let branch_id = *branch;
                 let activity = ClientAction::GetSessionActivity {
+                    checkout: false,
                     session_id,
                     branch_id,
                     after: *after,

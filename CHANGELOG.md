@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- The footer shows the Git branch and the first eight digits of the commit
+  beside the working directory. In `quip connect`, both come from the remote
+  checkout and update as you switch branches or commit.
 - Performance reports measure how soon streamed text appears and how long
   it takes to open a chat while other clients refresh. Full and live
   reports from the same day now have separate filenames.

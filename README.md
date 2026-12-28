@@ -310,6 +310,8 @@ A single model can split its layers across two GPUs. In that layout, the parent 
 
 ### Models and context
 
+In a Git checkout, the directory line shows the branch and the first eight digits of the current commit, for example `~/workspace/app (main • 7c05d140)`. It follows new commits and branch switches. A new repository shows the branch until its first commit. A detached checkout shows `detached` and the commit. With `quip connect`, these details come from the host running the chat. On a narrow screen the commit disappears first, then the branch.
+
 The eight-character bar at the left of the status line shows how much of the selected context window the latest prompt and reply used. The percentage sits beside the bar, followed by the chat’s token counters. After a successful compaction, the footer shows `Compacted · awaiting count` until the next reply reports prompt usage. If a reconnect loads only part of the history and that page has no measurement or checkpoint, the footer shows `Awaiting context count`. The chat’s cumulative counters stay visible. `(auto)` means automatic compaction is on. On narrow screens, Quip hides the bar and keeps the percentage when space allows.
 
 The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/statistics` or `/session` for details.

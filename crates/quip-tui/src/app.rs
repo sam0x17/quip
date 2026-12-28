@@ -2681,9 +2681,7 @@ impl App {
                 {
                     self.totals.restart();
                 }
-                if !self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
-                    self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
-                }
+                self.reset_checkout(session.effective_cwd());
                 self.observe_messages(&nodes);
                 self.agent_panel.attached(&session);
                 self.orphaned_draft = None;
@@ -2831,6 +2829,20 @@ impl App {
                 self.forget_deleted_chat(&session, "This chat was deleted in another client.");
             }
             Update::Session(session) => self.update_session_metadata(session),
+            Update::Checkout {
+                session_id,
+                cwd,
+                label,
+            } => {
+                if self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.id == session_id && s.effective_cwd() == cwd)
+                {
+                    self.git_branch = label;
+                }
+            }
             Update::ReducedContext { request, result } => self.reduction_reply(request, result),
             Update::ModelLoad {
                 session_id,
@@ -3533,6 +3545,9 @@ impl App {
             Update::Connection(view) => {
                 let changed = self.connection.is_some() != view.is_some();
                 if view.is_some() {
+                    if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+                        self.git_branch = None;
+                    }
                     self.close_image_viewer();
                     self.restart.cancel();
                 }
@@ -3760,6 +3775,15 @@ impl App {
         }
     }
 
+    fn reset_checkout(&mut self, cwd: &str) {
+        // A remote path can exist on the client and point to unrelated work.
+        self.git_branch = if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+            None
+        } else {
+            self.git_watch.reset(Path::new(cwd))
+        };
+    }
+
     fn update_session_metadata(&mut self, session: Session) {
         if session.archived {
             self.input.goal_commands.forget(session.id);
@@ -3778,12 +3802,11 @@ impl App {
         {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
-            if current.effective_cwd() != session.effective_cwd()
-                && !self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
-            {
-                self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
+            let branch_changed = current.active_branch != session.active_branch;
+            if current.effective_cwd() != session.effective_cwd() {
+                self.reset_checkout(session.effective_cwd());
             }
-            if current.active_branch != session.active_branch {
+            if branch_changed {
                 self.leave_image_frame();
             }
             self.session = Some(session);
@@ -4753,6 +4776,43 @@ mod tests {
             logo_timing(hold + step * (render::LOGO_FRAMES as u32 - 1)).0,
             0
         );
+    }
+
+    #[test]
+    fn remote_checkout_never_uses_an_identical_local_path_or_a_late_label() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        paths.remote = true;
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/laptop\n").unwrap();
+
+        let mut app = attached();
+        app.paths = Some(paths);
+        let mut chat = app.session.clone().unwrap();
+        chat.cwd = root.path().to_string_lossy().into_owned();
+        let cwd = chat.cwd.clone();
+        let update = |session_id| Update::Checkout {
+            session_id,
+            cwd: cwd.clone(),
+            label: Some("server • abcdef12".to_owned()),
+        };
+        app.update(Update::Session(chat.clone()));
+        assert_eq!(app.git_branch, None);
+        app.update(update(SessionId::new()));
+        assert_eq!(app.git_branch, None);
+        app.update(update(chat.id));
+        let screen = drawn_screen(&mut app, 200, 24);
+        assert!(
+            screen.contains(&format!("{cwd} (server • abcdef12) • A chat")),
+            "{screen}"
+        );
+        chat.cwd.push_str("/elsewhere");
+        app.update(Update::Session(chat.clone()));
+        assert_eq!(app.git_branch, None);
+        app.update(update(chat.id));
+        assert_eq!(app.git_branch, None);
     }
 
     pub(super) fn attached() -> App {
