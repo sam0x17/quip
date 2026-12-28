@@ -26,6 +26,10 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 pub trait TurnObserver: Send + Sync {
     fn observe(&self, preview: &TurnPreview);
 
+    /// Completed, non-private requests only. The finish instant is local
+    /// to this process and is never saved with the conversation.
+    fn observe_decode(&self, _model: &str, _usage: &TokenUsage, _finished: Option<Instant>) {}
+
     /// Include the current request's model and context window with the
     /// same revision as its phase. These facts are local to the observer.
     fn observe_request(

@@ -1209,6 +1209,10 @@ pub struct ActiveAgent {
 pub struct MailboxSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_agents: Vec<ActiveAgent>,
+    /// Recent decode throughput of this chat and its working children.
+    /// Present only with a measured child. Overlaps count once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined_milli_tokens_per_second: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_model_review: Option<ChildModelReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

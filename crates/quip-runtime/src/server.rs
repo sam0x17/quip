@@ -2781,6 +2781,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 for child in &mut summary.active_agents {
                     previews.update_agent(child);
                 }
+                summary.combined_milli_tokens_per_second =
+                    previews.combined_rate(session, &summary.active_agents);
             }
             if gent_poll && let Some(gent) = &gent {
                 summary.gent_secret = gent.poll(session).await;

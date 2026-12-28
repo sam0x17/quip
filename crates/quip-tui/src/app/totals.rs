@@ -297,6 +297,50 @@ mod tests {
     }
 
     #[test]
+    fn combined_rate_replaces_the_solo_sample_only_while_agents_work() {
+        use quip_types::{ActiveAgent, AgentState, MailboxSummary, RunId};
+        let mut app = attached();
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        read(&mut app, vec![timed("oMLX", 101, 1_000_000)]);
+        let id = app.session.as_ref().unwrap().id;
+        let summary = |session_id, rate| Update::MailboxSummary {
+            session_id,
+            summary: Some(Box::new(MailboxSummary {
+                combined_milli_tokens_per_second: rate,
+                active_agents: vec![ActiveAgent {
+                    agent_id: SessionId::new(),
+                    assignment_event: Some(17),
+                    name: "Helper".into(),
+                    model: None,
+                    effort: None,
+                    context_tokens: None,
+                    run_id: Some(RunId::new()),
+                    started_at_ms: 1,
+                    model_wait_started_at_ms: None,
+                    phase: None,
+                    state: AgentState::Running,
+                }],
+                ..Default::default()
+            })),
+        };
+        app.update(summary(id, None));
+        assert!(drawn_screen(&mut app, 180, 24).contains("100.0tok/s"));
+        app.update(summary(id, Some(147_864)));
+        app.update(summary(SessionId::new(), Some(999_000)));
+        let wide = drawn_screen(&mut app, 180, 24);
+        assert!(wide.contains("147.9tok/s combined"), "{wide}");
+        assert_eq!(wide.matches("tok/s").count(), 1);
+        assert!(!drawn_screen(&mut app, 52, 24).contains("tok/s"));
+        app.update(Update::MailboxSummary {
+            session_id: id,
+            summary: None,
+        });
+        let solo = drawn_screen(&mut app, 180, 24);
+        assert!(solo.contains("100.0tok/s") && !solo.contains("combined"));
+    }
+
+    #[test]
     fn connected_long_chat_keeps_speed_before_optional_model_and_idle_details() {
         use quip_types::{GenerationHardware, ModelLoad, ReasoningLevel};
         let mut app = attached();

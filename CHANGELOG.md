@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- The footer shows combined decoding speed for your chat and its working
+  agents, including over SSH. Overlapping intervals count once.
 - On Linux with two RTX 4090s and managed Qwen4 Q3_K_M, run
   `quip probe --overlap` to check whether two requests decode at the same
   time and estimate their combined speed. Your capacity settings stay unchanged.
@@ -1020,6 +1022,10 @@ journal format or the library APIs.
 
 ### Changed
 
+- Agents see workspace restrictions before delegating command work. A parent
+  can check the permission limits of each agent it lists.
+- Background job notices report the shell exit code. A zero exit code from
+  the last command in a pipeline can hide a failure earlier in the pipeline.
 - When several chats share a model on Linux, Quip can adjust how many
   layers each GPU holds for the requested concurrency. This can fit more
   chats on cards with different sizes or memory limits.

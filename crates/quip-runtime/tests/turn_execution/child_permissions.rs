@@ -392,7 +392,10 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                             entry["effective_permissions"],
                             json!(AgentPermissions::RESEARCH)
                         ),
-                        Some(STRICT) => assert!(entry.get("effective_permissions").is_none()),
+                        Some(STRICT) => {
+                            assert_eq!(entry["permissions"], json!(NO_FILES));
+                            assert!(entry.get("effective_permissions").is_none());
+                        }
                         _ => panic!("unexpected entry: {entry}"),
                     }
                 }
@@ -455,6 +458,12 @@ async fn a_restricted_spawn_under_full_settings_reads_as_its_receipt() {
     assert_eq!(result, spawned.to_string());
     assert_eq!(spawned["result"]["data"]["permissions"], json!(NO_SHELL));
     assert!(spawned.get("effective_permissions").is_none());
+    // A later assignment to the same child still needs to respect its cap.
+    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    let (mut call, third) = request(&listener).await;
+    let list = receipt(&last_result(&third));
+    assert_eq!(list[0]["permissions"], json!(NO_SHELL));
+    assert!(list[0].get("effective_permissions").is_none());
     say(&mut call, "Started.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,

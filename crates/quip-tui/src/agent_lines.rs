@@ -44,6 +44,11 @@ pub(crate) fn pending(
     // or the question.
     match summary.open_questions {
         0 => {}
+        1 if summary.questions.first().is_some_and(|q| q.read) => {
+            lines.push(
+                "↳ /agents reply <answer> · This chat has seen the question and can reply.".into(),
+            );
+        }
         1 => lines.push("↳ /agents reply <answer>".into()),
         open if open as usize > summary.questions.len() => lines.push(format!(
             "↳ {open} open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
@@ -496,6 +501,12 @@ mod tests {
                 "↳ /agents reply <answer>".into(),
                 "Agent update (Tester): Tests pass.".into(),
             ]
+        );
+        let mut seen = summary.clone();
+        seen.questions[0].read = true;
+        assert_eq!(
+            pending(&seen, 0, |_| false)[1],
+            "↳ /agents reply <answer> · This chat has seen the question and can reply."
         );
         // With more than one, the reply names the agent or the question,
         // and each question line shows its ID.

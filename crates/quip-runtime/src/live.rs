@@ -8,6 +8,7 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+mod throughput;
 mod wait;
 
 pub(crate) use wait::{WaitEvents, wait_events};
@@ -27,6 +28,7 @@ struct State {
 struct Slot {
     session_id: SessionId,
     lease: RunLease,
+    speed: throughput::Recent,
     preview: Option<TurnPreview>,
     context: Option<(Arc<str>, u64)>,
     model_wait_started_at_ms: Option<TimestampMs>,
@@ -95,6 +97,7 @@ impl LivePreviews {
                 Slot {
                     session_id,
                     lease,
+                    speed: throughput::Recent::new(),
                     preview: None,
                     context: None,
                     model_wait_started_at_ms: None,
@@ -159,6 +162,7 @@ impl LivePreviews {
         {
             slot.completed_at = Some(sequence);
             slot.inspection = None;
+            slot.speed = throughput::Recent::new();
         }
         state.watches.retain(|_, watch| watch.receiver_count() != 0);
         let mut completed: Vec<_> = state
@@ -318,6 +322,21 @@ struct Observer {
 }
 
 impl TurnObserver for Observer {
+    fn observe_decode(
+        &self,
+        model: &str,
+        usage: &TokenUsage,
+        finished: Option<std::time::Instant>,
+    ) {
+        if let Ok(mut state) = self.previews.0.try_lock()
+            && let Some(slot) = state.slots.get_mut(&self.lease.run_id)
+            && slot.lease == self.lease
+            && slot.completed_at.is_none()
+        {
+            slot.speed.record(model, usage, finished);
+        }
+    }
+
     fn observe(&self, preview: &TurnPreview) {
         self.observe_request(preview, None, None);
     }

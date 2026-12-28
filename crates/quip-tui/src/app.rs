@@ -3373,6 +3373,7 @@ impl App {
                 {
                     self.pending = false;
                     if let Some(summary) = &mut self.mailbox {
+                        summary.combined_milli_tokens_per_second = None;
                         summary.active_agents.retain(|child| {
                             !child
                                 .assignment_event

@@ -998,16 +998,26 @@ impl CompletionStream {
     /// the second measurement. CLI frames may batch whole messages or
     /// combine multiple requests, so neither measurement is reliable there.
     pub fn generation_times(&self) -> (Option<u64>, Option<u64>) {
-        let Some(response) = self.result() else {
+        let (Some(response), Some(timing)) = (self.result(), self.timing()) else {
             return (None, None);
         };
-        let timing = match &self.inner {
+        timing.times(response.usage.output)
+    }
+
+    /// The monotonic arrival time of the finish event. Trailing usage
+    /// reports can arrive later and must not shift the decode interval.
+    pub fn generation_finished_at(&self) -> Option<std::time::Instant> {
+        self.result()?;
+        self.timing()?.finish
+    }
+
+    fn timing(&self) -> Option<&timing::StreamTiming> {
+        Some(match &self.inner {
             StreamInner::Chat(stream) => &stream.timing,
             StreamInner::Anthropic(stream) => &stream.timing,
             StreamInner::Responses(stream) => &stream.timing,
-            StreamInner::CodexPipe(_) | StreamInner::ClaudeSession(_) => return (None, None),
-        };
-        timing.times(response.usage.output)
+            StreamInner::CodexPipe(_) | StreamInner::ClaudeSession(_) => return None,
+        })
     }
 
     /// Highest explicit cache-read count seen on a chat-completions stream.

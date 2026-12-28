@@ -608,7 +608,10 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     let mut requests = Requests::new(&listener);
     let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
     let (mut call, _) = requests.child().await;
-    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let piped = gate
+        .build(0)
+        .replace("echo built; exit 0", "echo built | tail -1");
+    reply(&mut call, &bash("build", &piped)).await;
     let (_, build) = running_bash(&mut client, child.id).await;
 
     // The user's update detaches the build.
@@ -643,8 +646,9 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
         "{event:?}"
     );
+    assert!(text.contains("finished (shell exit code 0)."), "{text}");
     assert!(
-        text.contains("finished successfully (exit code 0)."),
+        text.contains("A pipeline can hide earlier failures"),
         "{text}"
     );
     say(&mut call, RESULT).await;
@@ -1700,7 +1704,7 @@ async fn a_root_job_holds_shared_work_but_not_answer_runs() {
             wrote = true;
         } else {
             let text = body["messages"].to_string();
-            built |= text.contains("finished successfully (exit code 0).");
+            built |= text.contains("finished (shell exit code 0).");
             // The first finished child's report is there already.
             reported |= text.matches("completed its assignment").count() == 2;
             say(&mut call, "Noted.").await;
@@ -3041,7 +3045,7 @@ async fn long_build_answers(configuration: (usize, usize)) {
                 .id;
             question = Some(asked);
             answer_child(&mut stream, child.unwrap(), asked).await;
-        } else if text.contains("finished successfully (exit code 0).") {
+        } else if text.contains("finished (shell exit code 0).") {
             root_turns.push("built");
             let (event, _) = job_notice(&mut client, root.id, &body).await;
             let job = job.as_ref().unwrap();

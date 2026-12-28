@@ -2016,8 +2016,19 @@ impl App {
             + if window.is_empty() { 0 } else { 3 };
         // Reserve speed alongside the ordinary counters before spending
         // spare columns on the unload timer or the longer model name.
-        if let Some(rate) = self.totals.rate(self.models.profile()) {
-            let speed = format!(" {}tok/s", format_rate(rate));
+        let combined = self
+            .mailbox
+            .as_ref()
+            .filter(|summary| !summary.active_agents.is_empty())
+            .and_then(|summary| summary.combined_milli_tokens_per_second);
+        if let Some(speed) = combined
+            .map(|milli| format!(" {}tok/s combined", format_rate(milli as f64 / 1000.0)))
+            .or_else(|| {
+                self.totals
+                    .rate(self.models.profile())
+                    .map(|rate| format!(" {}tok/s", format_rate(rate)))
+            })
+        {
             let needed = reserved + safe_text(&model).width() + speed.width();
             if needed <= width {
                 counters.push_str(&speed);

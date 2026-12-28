@@ -160,7 +160,11 @@ impl Executor {
     pub(super) async fn generate(
         &self,
         provider: &ModelProvider,
-        (request, sample): (CompletionRequest, Option<&mut GenerationSample>),
+        (request, sample, finished): (
+            CompletionRequest,
+            Option<&mut GenerationSample>,
+            &mut Option<std::time::Instant>,
+        ),
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
@@ -242,6 +246,7 @@ impl Executor {
         span.preview(|| progress.flush());
         if let Some(sample) = sample {
             (sample.first_output_ms, sample.decode_us) = stream.generation_times();
+            *finished = stream.generation_finished_at();
         }
         match stream.into_result() {
             Ok(response) => {

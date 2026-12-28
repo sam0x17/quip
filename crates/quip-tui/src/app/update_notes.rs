@@ -114,6 +114,11 @@ const EDITIONS: &[&[&str]] = &[
         "If shutdown is uncertain, Quip keeps the old limits. Retry quip engine stop.",
         "Copying a long reply preserves nonbreaking spaces in the preview.",
     ],
+    &[
+        "The footer shows combined tok/s while agents work.",
+        "Overlapping replies count the same second once. /statistics stays per chat.",
+        "Agents now see which workspaces allow shell commands before delegating.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -9,7 +9,7 @@ pub(crate) struct StreamTiming {
     dispatched: Instant,
     received: Instant,
     first: Option<Instant>,
-    finish: Option<Instant>,
+    pub(super) finish: Option<Instant>,
     waited: bool,
     streamed: bool,
 }

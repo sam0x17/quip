@@ -1321,8 +1321,8 @@ fn workspace_limit(cap: AgentPermissions, research: bool) -> AgentPermissions {
     }
 }
 
-/// Include the selected effort when known and effective permissions only
-/// when settings narrow this child's cap.
+/// Show assignment restrictions even when settings leave them unchanged.
+/// A separate effective value records any further limits from live settings.
 fn list_entry(child: &quip_store::AgentListEntry, ceiling: AgentPermissions) -> serde_json::Value {
     let mut entry = serde_json::json!({
         "id": child.id, "model": child.model, "state": child.state,
@@ -1330,6 +1330,9 @@ fn list_entry(child: &quip_store::AgentListEntry, ceiling: AgentPermissions) -> 
     });
     if let Some(effort) = &child.effort {
         entry["effort"] = serde_json::json!(effort);
+    }
+    if child.permissions != AgentPermissions::FULL {
+        entry["permissions"] = serde_json::json!(child.permissions);
     }
     let effective = child.permissions.intersect(ceiling);
     if effective != child.permissions {
@@ -1675,7 +1678,9 @@ impl Supervisor {
 
 pub(crate) fn child_instruction(child: &AgentRecord) -> String {
     format!(
-        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Do this assignment yourself by default. Avoid delegating small steps or adding optional work. Parent messages arrive automatically. Never poll. After asking a question, you do not need agent_wait. End your turn and Quip wakes you with the answer. When done, finish with your final message or send agent_send kind result alone. Use kind answer for a question during work. Do not repeat an answer or send acknowledgements.\n\nDelegated task (JSON string): {}",
+        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. \
+         If bash is unavailable, inspect files with read, grep, find or ls when offered. If still blocked, ask your parent for the missing evidence with agent_send kind=question when allowed, or return partial findings and say what remains unverified. \
+         Do this assignment yourself by default. Avoid delegating small steps or adding optional work. Parent messages arrive automatically. Never poll. After asking a question, you do not need agent_wait. End your turn and Quip wakes you with the answer. When done, finish with your final message or send agent_send kind result alone. Use kind answer for a question during work. Do not repeat an answer or send acknowledgements.\n\nDelegated task (JSON string): {}",
         child.id,
         child.parent_id,
         match child.workspace {

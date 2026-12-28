@@ -695,7 +695,13 @@ fn exit_text(
         (_, Some(0)) if !notes.is_empty() => {
             format!("Your {name} exited with code 0 but needs verification.")
         }
-        (_, Some(0)) => format!("Your {name} finished successfully (exit code 0)."),
+        (_, Some(0)) => {
+            let mut result = format!("Your {name} finished (shell exit code 0).");
+            if job.command.contains('|') {
+                result.push_str(" A pipeline can hide earlier failures. Check the output or run the check without a pipe.");
+            }
+            result
+        }
         (_, Some(code)) => format!("Your {name} failed with exit code {code}."),
         (_, None) => format!(
             "Your {name} ended. Its exit code is unknown: Quip restarted while it ran. Check its effects before you rely on them."

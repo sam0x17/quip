@@ -1751,8 +1751,30 @@ async fn ask_and_wait_with_one_active_run() {
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let parent = fixture.session(&mut client).await;
-    let child = spawn_research_child(&mut client, parent.id, "Ask for the fixture value.").await;
-    let (mut call, _) = request(&listener).await;
+    let child = spawn_research_child(&mut client, parent.id, "Check the fixture value.").await;
+    let (mut call, body) = request(&listener).await;
+    assert_research_tools(&body);
+    assert!(advertised(&body, "agent_spawn"));
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("read, grep, find or ls when offered"));
+    assert!(
+        system.contains("ask your parent for the missing evidence with agent_send kind=question")
+    );
+    assert!(system.contains("return partial findings"));
+
+    // Asking for a shell in another workspace cannot widen this assignment.
+    // The child can still ask its parent for the missing evidence.
+    let run = active_run(&mut client, child.id).await;
+    let spawn = json!({
+        "objective": "Run the fixture check.",
+        "workspace": "shared",
+        "permissions": {"shell": true}
+    });
+    reply(&mut call, &tool("check", "agent_spawn", spawn)).await;
+    let (mut call, body) = request(&listener).await;
+    assert_research_tools(&body);
+    assert_refused(&mut client, run.id, "agent_spawn", ("shell", "assignment")).await;
+    assert!(list(&mut client, child.id).await.is_empty());
     ask_parent(&mut call, parent.id).await;
     let (mut call, _) = request(&listener).await;
     let question = inbox(&mut client, parent.id).await.pop().unwrap();
@@ -1763,6 +1785,11 @@ async fn ask_and_wait_with_one_active_run() {
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    assert!(
+        body["tools"]
+            .to_string()
+            .contains("kind=answer with reply_to")
+    );
     assert_eq!(
         child_at(&mut client, child.id, AgentState::Waiting)
             .await
@@ -1775,6 +1802,7 @@ async fn ask_and_wait_with_one_active_run() {
 
     let (mut call, body) = request(&listener).await;
     assert!(from_child(&body));
+    assert_research_tools(&body);
     assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
     say(&mut call, RESULT).await;
     let done = child_at(&mut client, child.id, AgentState::Complete).await;
@@ -2276,6 +2304,7 @@ async fn agent_list_shows_the_selected_model_and_effort_for_a_completed_child() 
     assert_eq!(entries[0]["model"], "alternate");
     assert_eq!(entries[0]["effort"], "low");
     assert_eq!(entries[0]["state"], "complete");
+    assert_eq!(entries[0]["permissions"], json!(AgentPermissions::RESEARCH));
     assert_eq!(completed.model, "primary");
     assert_eq!(list(&mut client, parent.id).await, [completed]);
     acknowledge(&mut client, call, &run).await;

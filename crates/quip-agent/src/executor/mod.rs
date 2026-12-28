@@ -2422,9 +2422,10 @@ impl Executor {
                         policy.context_window,
                     ))
                 });
+                let mut finished = None;
                 let generated = Box::pin(self.generate(
                     provider,
-                    (request, sample.as_deref_mut()),
+                    (request, sample.as_deref_mut(), &mut finished),
                     &stop,
                     revoked,
                     progress,
@@ -2515,6 +2516,12 @@ impl Executor {
                         "The 1M backend reported {received} for {input_tokens} counted input tokens. \
                          Quip could not verify the full prompt. The response was discarded. Check the engine or change context in /model."
                     )).await;
+                }
+                if let (Generation::Complete(response), Some(observer)) =
+                    (&generation, &self.observer)
+                    && response.usage.generation.is_some()
+                {
+                    observer.observe_decode(model, &response.usage, finished);
                 }
                 if let (Generation::Interrupted { error, .. }, Some(gate)) = (&generation, gate)
                     && is_capacity(error)
