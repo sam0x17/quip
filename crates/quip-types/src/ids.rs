@@ -27,6 +27,14 @@ macro_rules! id_type {
     )+};
 }
 
+impl JobId {
+    /// The last eight hex digits shown in a chat's background job list.
+    /// Use the full ID for lookups.
+    pub fn short(self) -> String {
+        format!("{:08x}", self.0.as_u128() as u32)
+    }
+}
+
 impl SessionId {
     /// A version 8 ID for a client-defined, stable 128-bit digest prefix.
     pub fn from_digest(mut bytes: [u8; 16]) -> Self {

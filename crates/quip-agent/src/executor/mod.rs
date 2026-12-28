@@ -1835,6 +1835,33 @@ impl Executor {
                     String::new()
                 } else {
                     let mut hint = self.side_agent_hint(&loaded.projection, gate, model).await;
+                    // Use the same optional, counted suffix as the capacity
+                    // hint. Only local IDs belong here, never shell input.
+                    if loaded
+                        .projection
+                        .system
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "background_jobs")
+                        && let Some(jobs) = self
+                            .tool_context
+                            .jobs
+                            .as_ref()
+                            .and_then(|host| host.active_job_ids())
+                        && !jobs.is_empty()
+                    {
+                        let ids = jobs
+                            .iter()
+                            .take(4)
+                            .map(|id| id.short())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        hint.push_str(&format!(
+                            "\n[Quip background jobs in this chat: {} running ({ids}). \
+                             Use background_jobs for details. Agent capacity and wake timers are separate.]",
+                            jobs.len()
+                        ));
+                    }
                     if let Some(tools) = &self.coordinated
                         && !self.private
                         && let Some(path) = tools.memory_path().and_then(std::path::Path::to_str)

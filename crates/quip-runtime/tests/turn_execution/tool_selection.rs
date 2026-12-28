@@ -206,6 +206,7 @@ async fn a_tools_exclusion_saved_mid_turn_reaches_the_next_call_and_request() {
     let run = begin(&mut client, &session).await;
     let (mut stream, first) = request(&listener).await;
     assert!(advertised(&first, "bash"), "{first}");
+    assert!(advertised(&first, "background_jobs"), "{first}");
 
     // Saved while the model answers with a call to the tool it was offered.
     set_exclude(&store, Some(r#"["bash"]"#));
@@ -216,6 +217,7 @@ async fn a_tools_exclusion_saved_mid_turn_reaches_the_next_call_and_request() {
     .await;
     let (mut stream, second) = request(&listener).await;
     assert!(!advertised(&second, "bash"), "{second}");
+    assert!(!advertised(&second, "background_jobs"), "{second}");
     for name in ["read", "write", "edit", "agent_spawn"] {
         assert!(advertised(&second, name), "{name}: {second}");
     }
@@ -237,9 +239,9 @@ async fn a_tools_exclusion_saved_mid_turn_reaches_the_next_call_and_request() {
         .iter()
         .flat_map(|patch| patch.tools_removed.clone())
         .collect();
-    assert_eq!(removed, ["bash"]);
+    assert_eq!(removed, ["bash", "background_jobs"]);
 
-    // Removing the key gives the tool back to the next turn.
+    // Removing the key gives both tools back to the next turn.
     set_exclude(&store, None);
     let ServerResult::Branch(branch) = ask(
         &mut client,
@@ -260,6 +262,7 @@ async fn a_tools_exclusion_saved_mid_turn_reaches_the_next_call_and_request() {
     ));
     let (mut stream, third) = request(&listener).await;
     assert!(advertised(&third, "bash"), "{third}");
+    assert!(advertised(&third, "background_jobs"), "{third}");
     say(&mut stream, "Done.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,

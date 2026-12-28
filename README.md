@@ -209,7 +209,7 @@ An older chat may show **[Quip update]** in the timeline on its next step. If th
 
 Quip’s `bash` tool uses the chat’s saved `$SHELL`, defaulting to `/bin/sh`. In zsh, an unmatched glob can stop a command. Pass quoted patterns to `find`, as in `find . -name '*.yml'`. Keep commands in the foreground inside that shell and use the tool’s `background=true` for long jobs. When the shell exits Quip stops remaining members of its process group and briefly drains buffered output. Give the program inside a terminal recording its own deadline. A descendant that starts a separate session can survive.
 
-The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs. To leave them running, type `/close` or press Ctrl-D with an empty message box. Return with `quip resume`. To stop just one job, use `/stop <job-id>`. **`/stop` by itself stops every background job in this chat.**
+The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs. You can also ask Quip what’s running. In a saved chat with shell access, it can check the job IDs shown in the footer, a short description and elapsed time. Each agent sees only its own jobs. Agent capacity and wake timers are separate. To leave them running, type `/close` or press Ctrl-D with an empty message box. Return with `quip resume`. To stop just one job, use `/stop <job-id>`. **`/stop` by itself stops every background job in this chat.**
 
 Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 

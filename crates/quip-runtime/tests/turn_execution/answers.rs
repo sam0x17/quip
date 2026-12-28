@@ -633,8 +633,8 @@ const ROOT_RULE: &str = "root-directory-rule";
 /// The project instruction in a root's stored directory once it is back.
 const STORED_RULE: &str = "stored-directory-rule";
 
-/// Points `chat` at `directory` in place of its missing stored directory.
-async fn override_cwd(
+/// Points `chat` at `directory` in place of its stored directory.
+pub(super) async fn override_cwd(
     client: &mut Client,
     chat: &Session,
     directory: &std::path::Path,

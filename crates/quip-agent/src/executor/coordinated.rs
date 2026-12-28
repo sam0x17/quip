@@ -223,6 +223,7 @@ pub struct CoordinatedResult {
 pub enum CoordinatedCall {
     Spawn(AgentSpawnArgs),
     List(AgentListArgs),
+    BackgroundJobs,
     Send(AgentSendArgs),
     Wait(AgentWait),
     WakeTimer(quip_types::WakeTimerAction),
@@ -313,6 +314,7 @@ pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
 pub(super) enum ModelTool {
     Spawn,
     List,
+    BackgroundJobs,
     Send,
     Wait,
     WakeTimer,
@@ -326,9 +328,10 @@ pub(super) enum ModelTool {
 }
 
 impl ModelTool {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Spawn,
         Self::List,
+        Self::BackgroundJobs,
         Self::Send,
         Self::Wait,
         Self::WakeTimer,
@@ -352,6 +355,12 @@ impl ModelTool {
     }
 
     fn available(self, executor: &Executor) -> bool {
+        if matches!(self, Self::BackgroundJobs) {
+            return !executor.private
+                && executor.coordinated.is_some()
+                && !executor.memory_migration()
+                && executor.tool_context.jobs.is_some();
+        }
         if matches!(self, Self::WakeTimer) {
             return !executor.private
                 && !executor.delegated
@@ -367,6 +376,7 @@ impl ModelTool {
         match self {
             Self::Spawn => "agent_spawn",
             Self::List => "agent_list",
+            Self::BackgroundJobs => "background_jobs",
             Self::Send => "agent_send",
             Self::Wait => "agent_wait",
             Self::WakeTimer => "wake_timer",
@@ -384,6 +394,12 @@ impl ModelTool {
         match self {
             Self::Spawn => serde_json::from_value(args).map(CoordinatedCall::Spawn),
             Self::List => serde_json::from_value(args).map(CoordinatedCall::List),
+            Self::BackgroundJobs => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Empty {}
+                serde_json::from_value::<Empty>(args).map(|_| CoordinatedCall::BackgroundJobs)
+            }
             Self::Send => serde_json::from_value(args).map(CoordinatedCall::Send),
             Self::Wait => serde_json::from_value(args).map(CoordinatedCall::Wait),
             Self::WakeTimer => serde_json::from_value(args).map(CoordinatedCall::WakeTimer),
@@ -459,6 +475,11 @@ impl ModelTool {
             Self::List => schema(
                 "Direct children and restrictions. Page via after. Use agent_wait kind=child, never poll. models=true lists levels and windows. capacity=true alone estimates free and queued slots and windows. Never search private settings.",
                 json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
+                &[],
+            ),
+            Self::BackgroundJobs => schema(
+                "List this chat's running background terminals and monitors by job ID. Exits arrive automatically.",
+                json!({}),
                 &[],
             ),
             Self::Send => schema(
@@ -938,9 +959,10 @@ impl Executor {
             return Ok(refusal("Coordinated agents are unavailable for this chat."));
         };
         if !tool.available(self) {
-            return Ok(refusal(
-                "Wake timers require an ordinary turn in a saved root chat.",
-            ));
+            return Ok(refusal(match tool {
+                ModelTool::BackgroundJobs => "Background jobs are unavailable on this turn.",
+                _ => "Wake timers require an ordinary turn in a saved root chat.",
+            }));
         }
         let Ok(call) = tool.parse(arguments) else {
             return Ok(refusal(
@@ -1226,6 +1248,22 @@ mod tests {
             json!({"kind":"timer","timeout_seconds":0.1}),
         ] {
             assert!(tool.parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn background_jobs_accepts_no_targets_or_commands() {
+        let tool = ModelTool::BackgroundJobs;
+        assert!(matches!(
+            tool.parse(json!({})),
+            Ok(CoordinatedCall::BackgroundJobs)
+        ));
+        for args in [
+            json!({"session_id":"other"}),
+            json!({"pid":123}),
+            json!({"command":"echo ok"}),
+        ] {
+            assert!(tool.parse(args).is_err());
         }
     }
 

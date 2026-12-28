@@ -635,6 +635,26 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     assert!(job.command.contains("fixture counts"));
     assert_eq!(job.state, JobState::Running);
     assert!(!body["messages"].to_string().contains("Monitor event:"));
+    let mut call = call;
+    reply(
+        &mut call,
+        json!({"tool_calls":[{"index":0,"id":"list","type":"function",
+            "function":{"name":"background_jobs","arguments":"{}"}}]}),
+        "tool_calls",
+    )
+    .await;
+    let (call, body) = request(&listener).await;
+    let messages = body["messages"].as_array().unwrap();
+    let listing = messages.last().unwrap();
+    let request_call = &messages[messages.len() - 2]["tool_calls"][0];
+    assert_eq!(request_call["function"]["name"], "background_jobs");
+    assert_eq!(listing["role"], "tool");
+    assert_eq!(listing["tool_call_id"], request_call["id"]);
+    let text = listing["content"].as_str().unwrap();
+    assert!(text.contains("\"kind\":\"monitor\""), "{text}");
+    assert!(text.contains("fixture counts"));
+    assert!(text.contains(&job.id.to_string()));
+    assert!(!text.contains("cat ticks"));
     finish_answer(call, &mut client, session.id).await;
 
     let mut writer = monitor_writer(&path).await;

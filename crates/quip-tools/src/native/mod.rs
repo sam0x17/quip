@@ -153,6 +153,17 @@ pub trait JobHost: Send + Sync {
     /// The command can still be writing, including part of a credential.
     fn filter_preview(&self, _text: &mut String, _cut_start: bool) {}
 
+    /// Best-effort snapshot of the jobs still tracked in this chat.
+    /// A missing snapshot must never delay a model request.
+    fn active_job_ids(&self) -> Option<Vec<quip_types::JobId>> {
+        None
+    }
+
+    /// A one-line preview of a recorded command, filtered before truncation.
+    fn command_preview(&self, _command: &str) -> String {
+        String::new()
+    }
+
     /// How long a call runs before it may detach automatically.
     fn detach_after(&self) -> Duration;
 
