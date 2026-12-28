@@ -272,6 +272,8 @@ fn a_new_chat_offers_only_the_tools_its_flags_select() {
     let (output, everything) = fixture.print(&["--print"]);
     assert!(stderr(&output).is_empty(), "{output:?}");
     let all = next();
+    // A print-only chat has no terminal to review a model download.
+    assert!(!all.iter().any(|name| name == "media_setup"));
     for tool in BUILTIN_TOOL_NAMES {
         assert!(all.iter().any(|name| name == tool), "{tool}: {all:?}");
     }

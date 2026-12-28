@@ -56,6 +56,14 @@ use tokio::{
     task::{Id, JoinError, JoinSet},
 };
 
+/// The daemon host supplies the installer. The model can choose only the
+/// kind. The daemon creates the private directory after terminal approval.
+pub type MediaInstaller = fn(
+    PathBuf,
+    MediaKind,
+    tokio::sync::watch::Sender<MediaProgress>,
+) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// Explicit endpoint configuration for development and externally managed engines.
 /// Managed settings and service ownership are added above this layer.
 #[derive(Clone)]
@@ -64,6 +72,7 @@ pub struct ExecutionConfig {
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
     pub exec_helper: PathBuf,
+    pub media_installer: Option<MediaInstaller>,
     pub base_system_prompt: String,
     /// Shared with each run, so a long prompt is not copied per turn.
     pub custom_system_prompt: Arc<str>,
@@ -303,6 +312,7 @@ impl ExecutionConfig {
                 ..RequestOptions::default()
             },
             exec_helper,
+            media_installer: None,
             base_system_prompt: quip_agent::context::DEFAULT_SYSTEM_PROMPT.into(),
             custom_system_prompt: Arc::default(),
             security: quip_types::SecurityPreferences::default(),
@@ -421,6 +431,8 @@ struct ActiveRun {
 }
 
 enum RunOrigin {
+    // The terminal cannot poll a promoted draft until it gets the receipt.
+    FirstPrompt,
     Interactive(Option<Box<ReviewStart>>),
     Goal,
     Assignment,
@@ -1954,6 +1966,7 @@ impl Supervisor {
         let stop = generation_stop.clone();
         // The executor task, rather than any clone of its tools, owns the
         // registration. Closing that task invalidates pending reviews.
+        let first_prompt = matches!(origin, RunOrigin::FirstPrompt);
         let coordinated_turn = matches!(origin, RunOrigin::Assignment | RunOrigin::Unattended);
         let registration = if ephemeral.is_none()
             && !answering
@@ -1980,13 +1993,15 @@ impl Supervisor {
         };
         // Agent selection must see the same providers and settings as /model.
         let coordinated = ephemeral.is_none().then(|| {
-            self.agent_tools_for(
+            let mut tools = self.agent_tools_for(
                 run.session_id,
                 &tool_context,
                 inference.clone(),
                 root_session && !answering && goal_id.is_none(),
                 registration.as_ref(),
-            )
+            );
+            tools.first_prompt = first_prompt;
+            tools
         });
         let turn_models = inference.bind_turn_models();
         let (context_updates, context_changes) = tokio::sync::watch::channel(());

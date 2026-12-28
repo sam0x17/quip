@@ -454,7 +454,8 @@ async fn binary_raw_bytes_and_image_content_are_preserved() {
         binary
     );
 
-    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02\x08\x02\0\0\0\xfd\xd4\x9a\x73\0\0\0\x12IDAT\x78\x9c\x63\x64\x68\x78\xc0\xc0\xc0\xc0\xc4\0\x06\0\x11\x6a\x01\x84\x27\xa1\x05\xc2\0\0\0\0IEND\xae\x42\x60\x82";
+    // Valid 7 x 3 PNG, also used by the image dimension tests.
+    let png = b"\x89PNG\x0d\x0a\x1a\x0a\0\0\0\x0dIHDR\0\0\0\x07\0\0\0\x03\x08\x02\0\0\0\xd0\xa1\x82\x92\0\0\0\x14IDATx\x9cc<!\x17\xc5\x80\x01\x980\x85p\x8a\x02\0Qv\x01Fm\xfd\xfb-\0\0\0\0IEND\xaeB`\x82";
     fs::write(fixture.root.path().join("pixel.png"), png).unwrap();
     let result = fixture
         .call("read", json!({"path":"pixel.png"}))

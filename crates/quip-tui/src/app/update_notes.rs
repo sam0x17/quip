@@ -130,6 +130,11 @@ const EDITIONS: &[&[&str]] = &[
         "Enter and Tab send during long tools. Alt+Enter holds a follow-up.",
         "After compaction, the footer waits for a fresh context count.",
     ],
+    &[
+        "Quip offers local setup for image and music requests.",
+        "Choose Yes to install on the daemon host and follow download progress.",
+        "Ask to see a PNG or JPEG directly. Alt-I enlarges the preview.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -45,6 +45,15 @@ impl Drop for Ticket<'_> {
 }
 
 impl Pending {
+    pub(super) fn attached(&self, session: SessionId) -> bool {
+        self.0
+            .lock()
+            .expect("model reviews")
+            .terminals
+            .get(&session)
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(15))
+    }
+
     fn decide(&self, session: SessionId, id: CommandId, allow: bool) -> bool {
         let mut state = self.0.lock().expect("model reviews");
         if let std::collections::hash_map::Entry::Occupied(entry) = state.waiting.entry(session)

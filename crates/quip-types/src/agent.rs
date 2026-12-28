@@ -1164,6 +1164,48 @@ pub enum UndeliveredCause {
     Unknown,
 }
 
+/// Local generators that a root chat can offer to install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Music,
+}
+
+impl MediaKind {
+    pub fn question(self) -> &'static str {
+        match self {
+            Self::Image => {
+                "Install Z-Image-Turbo and ComfyUI on the daemon host? Download 20.7 GB of weights plus Python and dependencies. Enable local generation on demand for full-access chats. It shares memory with your chat model."
+            }
+            Self::Music => {
+                "Install ACE Music v1 Flash on the daemon host? Download about 13 GB of weights plus Python and dependencies. Enable local generation on demand for full-access chats. It shares memory with your chat model. Yes accepts the Community License and use policy at https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/24af681c6be59f85cca8213a898de2e0b854ea04/LICENSE"
+            }
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Music => "music",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaReview {
+    pub id: CommandId,
+    pub kind: MediaKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProgress {
+    pub kind: MediaKind,
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
 /// A single pending child model decision. It exists only while the
 /// corresponding tool is waiting and is never added to the model prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,6 +1249,10 @@ pub struct ActiveAgent {
 /// per direct child, up to the maximum permitted fan-out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_review: Option<MediaReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_progress: Option<MediaProgress>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_agents: Vec<ActiveAgent>,
     /// Recent decode throughput of this chat and its working children.
@@ -1940,6 +1986,11 @@ pub struct AgentWorkspaceChange {
     deny_unknown_fields
 )]
 pub enum AgentUserCommand {
+    /// A response from the terminal that received this particular offer.
+    DecideMedia {
+        review: CommandId,
+        allow: bool,
+    },
     /// One terminal decision, valid only on a connection that displayed it.
     DecideModel {
         review: CommandId,

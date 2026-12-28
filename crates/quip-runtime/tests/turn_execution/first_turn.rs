@@ -1,7 +1,7 @@
 use super::project_trust::{choose, trust_view};
 use super::*;
 
-async fn draft(fixture: &Fixture, owner: &mut Client) -> (Session, FirstTurnRequest) {
+pub(super) async fn draft(fixture: &Fixture, owner: &mut Client) -> (Session, FirstTurnRequest) {
     let open = fixture.ephemeral_create();
     let ClientAction::OpenEphemeral { request, .. } = &open else {
         unreachable!()

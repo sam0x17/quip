@@ -626,6 +626,10 @@ impl ToolFilter {
         if CHANNEL_TOOLS.contains(&name) && (self.is_child() || self.enables(AGENT_SPAWN_TOOL)) {
             return true;
         }
+        // A restricted tool selection must not acquire a new MCP server.
+        if name == "media_setup" && (self.is_child() || !self.unrestricted) {
+            return false;
+        }
         // Listing jobs can reveal command text. Keep the same shell
         // restrictions even when a tool list explicitly names this reader.
         if self.exclude.matches(name) || (name == "background_jobs" && !self.enables("bash")) {

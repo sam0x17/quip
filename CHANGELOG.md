@@ -12,9 +12,12 @@ journal format or the library APIs.
 
 - Enter and Tab send messages as soon as the model is free. Quip can answer
   during a long tool call without stopping it. Alt+Enter defers a follow-up.
-- `quip mcp media` connects chats to local Z-Image-Turbo and [ACE Music](https://acemusic.ai)
-  v1 Flash services. Reopen a job in the same chat to see its image preview or
-  get the path to the saved PNG or FLAC on the daemon host.
+- Ask a saved, full-access chat for an image or song. Quip can offer to
+  install Z-Image-Turbo or [ACE Music](https://acemusic.ai) v1 Flash on the
+  daemon host. The prompt defaults to **No**. After approval, Quip shows
+  download progress and starts the generator on demand. Use `quip mcp media`
+  to connect existing services. Reopen a job in the same chat to see its
+  image preview or get the path to the saved PNG or FLAC.
 - The footer shows combined decoding speed for your chat and its working
   agents, including over SSH. Overlapping intervals count once.
 - Ask Quip which background commands and monitors are running in this chat.

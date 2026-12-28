@@ -2,6 +2,11 @@
 mod ace;
 mod comfy;
 mod files;
+mod image_setup;
+mod install_music;
+mod managed;
+pub(crate) use managed::install;
+use managed::progress;
 mod protocol;
 mod service;
 
@@ -24,25 +29,28 @@ pub(crate) struct Options {
     /// Private absolute output directory on the daemon host.
     #[arg(long)]
     output_dir: PathBuf,
+    #[arg(long, hide = true, conflicts_with_all = ["comfy_port", "ace_port", "abliterated_encoder"])]
+    managed: Option<Kind>,
     /// Enable Z-Image-Turbo on this local ComfyUI port (usually 8188).
-    #[arg(long, required_unless_present = "ace_port", value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, required_unless_present_any = ["ace_port","managed"], value_parser = clap::value_parser!(u16).range(1..))]
     comfy_port: Option<u16>,
     /// Offer an optional abliterated Z-Image text encoder by installed .safetensors filename.
     #[arg(long, requires = "comfy_port")]
     abliterated_encoder: Option<String>,
     /// Enable local ACE Music v1 Flash (<https://acemusic.ai>) on this port (usually 23765).
-    #[arg(long, required_unless_present = "comfy_port", value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, required_unless_present_any = ["comfy_port","managed"], value_parser = clap::value_parser!(u16).range(1..))]
     ace_port: Option<u16>,
 }
 
 struct Server {
     directory: PathBuf,
+    managed: Option<managed::Managed>,
     comfy: Option<Service>,
     alternate: Option<String>,
     ace: Option<Service>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Image,
@@ -86,12 +94,16 @@ impl Server {
         {
             return Err("Use a .safetensors filename without directories or spaces.");
         }
-        if options.ace_port == options.comfy_port {
+        if options.managed.is_none() && options.ace_port == options.comfy_port {
             return Err(
                 "Set at least one media port and use distinct ports for different services.",
             );
         }
         Ok(Self {
+            managed: options
+                .managed
+                .map(|kind| managed::Managed::new(&options.output_dir, kind))
+                .transpose()?,
             directory: files::chat_directory(&options.output_dir, session)?,
             comfy: options.comfy_port.map(Service::new).transpose()?,
             alternate: options.abliterated_encoder.clone(),
@@ -101,10 +113,10 @@ impl Server {
 
     fn tools(&self) -> Vec<Value> {
         let mut tools = Vec::new();
-        if self.comfy.is_some() {
+        if self.comfy.is_some() || self.managed.as_ref().is_some_and(|m| m.kind == Kind::Image) {
             tools.push(comfy::tool(self.alternate.is_some()));
         }
-        if self.ace.is_some() {
+        if self.ace.is_some() || self.managed.as_ref().is_some_and(|m| m.kind == Kind::Music) {
             tools.push(ace::tool());
         }
         tools.push(json!({
@@ -130,29 +142,28 @@ impl Server {
             "media_result" => {
                 let lookup: Lookup =
                     serde_json::from_value(args).map_err(|_| "Pass only the returned job_id.")?;
+                if let Some(managed) = &self.managed {
+                    return managed.resume(&self.directory, lookup.job_id).await;
+                }
                 return self.result(lookup.job_id).await;
             }
             _ => return Err("Unknown media tool."),
         };
-        let service = self.service(kind)?;
-        // Only the explicit create tools submit work. A slow poll, dropped
-        // connection or daemon restart must never create a second job.
-        let remote = timeout(Duration::from_secs(40), async {
-            match kind {
-                Kind::Image => comfy::start(service, args, self.alternate.as_deref()).await,
-                Kind::Music => ace::start(service, args).await,
+        let request = match kind {
+            Kind::Image => {
+                let id = JobId::new().to_string();
+                let body = comfy::request(&id, args, self.alternate.as_deref())?;
+                Request::Image { id, body }
             }
-        })
-        .await
-        .map_err(|_| UNCONFIRMED)??;
-        let job = Job {
-            kind,
-            port: service.port,
-            remote,
+            Kind::Music => Request::Music(ace::request(args)?),
         };
-        let id = JobId::new();
-        files::record(&self.directory, id, &job)?;
-        Ok(pending(id))
+        if let Some(managed) = &self.managed {
+            if kind != managed.kind {
+                return Err("This media service is disabled.");
+            }
+            return managed.submit(&self.directory, request).await;
+        }
+        submit(&self.directory, self.service(kind)?, request, JobId::new()).await
     }
 
     async fn result(&self, id: JobId) -> Result<Vec<Value>> {
@@ -164,27 +175,68 @@ impl Server {
         if let Some(blocks) = files::cached(&self.directory, id, job.kind)? {
             return Ok(blocks);
         }
-        // Leave room inside the MCP client's 60-second deadline for reading
-        // and storing the file, even when the last request takes a while.
-        let until = Instant::now() + Duration::from_secs(20);
-        loop {
-            let poll = async {
-                match job.kind {
-                    Kind::Image => comfy::result(service, &job.remote).await,
-                    Kind::Music => ace::result(service, &job.remote).await,
-                }
-            };
-            if let Some(bytes) = tokio::time::timeout_at(until + Duration::from_secs(20), poll)
-                .await
-                .map_err(|_| "Result request timed out. Check this job again.")??
-            {
-                return files::save(&self.directory, id, job.kind, &bytes);
-            }
-            if Instant::now() >= until {
-                return Ok(pending(id));
-            }
-            sleep(Duration::from_secs(2)).await;
+        collect(&self.directory, service, id, &job).await
+    }
+}
+
+// Prepare and validate the entire request before starting a local service.
+enum Request {
+    Image { id: String, body: Value },
+    Music(Value),
+}
+
+async fn submit(
+    dir: &std::path::Path,
+    service: &Service,
+    request: Request,
+    id: JobId,
+) -> Result<Vec<Value>> {
+    // Only the explicit create tools submit work. A slow poll, dropped
+    // connection or daemon restart must never create a second job.
+    let (kind, remote) = timeout(Duration::from_secs(35), async {
+        match request {
+            Request::Image { id, body } => (Kind::Image, comfy::start(service, id, body).await),
+            Request::Music(body) => (Kind::Music, ace::start(service, body).await),
         }
+    })
+    .await
+    .map_err(|_| UNCONFIRMED)?;
+    let remote = remote?;
+    let job = Job {
+        kind,
+        port: service.port,
+        remote,
+    };
+    files::record(dir, id, &job)?;
+    Ok(pending(id))
+}
+
+async fn collect(
+    dir: &std::path::Path,
+    service: &Service,
+    id: JobId,
+    job: &Job,
+) -> Result<Vec<Value>> {
+    // Leave room inside the MCP client's 60-second deadline for reading
+    // and storing the file, even when the last request takes a while.
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let poll = async {
+            match job.kind {
+                Kind::Image => comfy::result(service, &job.remote).await,
+                Kind::Music => ace::result(service, &job.remote).await,
+            }
+        };
+        if let Some(bytes) = tokio::time::timeout_at(until + Duration::from_secs(20), poll)
+            .await
+            .map_err(|_| "Result request timed out. Check this job again.")??
+        {
+            return files::save(dir, id, job.kind, &bytes);
+        }
+        if Instant::now() >= until {
+            return Ok(pending(id));
+        }
+        sleep(Duration::from_secs(2)).await;
     }
 }
 

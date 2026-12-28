@@ -436,7 +436,7 @@ fn definitions() -> Vec<ToolDefinition> {
     let definitions = [
         (
             "read",
-            "Read a file or full-output blob. To preview an image for the user, read its path without byte ranges, even on text-only models. Use offset/limit for lines (1-based) or byte_offset/byte_limit for giant lines and binary output, never both.",
+            "Read a file or full-output blob. For charts prefer direct PNG export. Show PNG, JPEG, GIF or WebP inline with path alone, even on text-only models. Use offset/limit for lines (1-based) or byte_offset/byte_limit for bytes, never both.",
             json!({"path":{"type":"string"},"blob":blob,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"byte_limit":{"type":"integer","minimum":1}}),
             vec![],
         ),

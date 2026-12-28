@@ -180,6 +180,11 @@ pub trait CoordinatedTools: Send + Sync {
         None
     }
 
+    /// Installation requires a local callback and an interactive user review.
+    fn supports_media_setup(&self) -> bool {
+        false
+    }
+
     /// Only a daemon serving a persistent root chat can deliver future prompts.
     fn supports_wake_timers(&self) -> bool {
         false
@@ -226,6 +231,7 @@ pub struct CoordinatedResult {
 
 #[derive(Debug)]
 pub enum CoordinatedCall {
+    MediaSetup(quip_types::MediaKind),
     Spawn(AgentSpawnArgs),
     List(AgentListArgs),
     BackgroundJobs,
@@ -317,6 +323,7 @@ pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
 
 #[derive(Clone, Copy)]
 pub(super) enum ModelTool {
+    MediaSetup,
     Spawn,
     List,
     BackgroundJobs,
@@ -333,7 +340,8 @@ pub(super) enum ModelTool {
 }
 
 impl ModelTool {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
+        Self::MediaSetup,
         Self::Spawn,
         Self::List,
         Self::BackgroundJobs,
@@ -360,6 +368,15 @@ impl ModelTool {
     }
 
     fn available(self, executor: &Executor) -> bool {
+        if matches!(self, Self::MediaSetup) {
+            return !executor.private
+                && !executor.delegated
+                && !executor.memory_migration()
+                && executor
+                    .coordinated
+                    .as_ref()
+                    .is_some_and(|host| host.supports_media_setup());
+        }
         if matches!(self, Self::BackgroundJobs) {
             return !executor.private
                 && executor.coordinated.is_some()
@@ -381,6 +398,7 @@ impl ModelTool {
         match self {
             Self::Spawn => "agent_spawn",
             Self::List => "agent_list",
+            Self::MediaSetup => "media_setup",
             Self::BackgroundJobs => "background_jobs",
             Self::Send => "agent_send",
             Self::Wait => "agent_wait",
@@ -399,6 +417,15 @@ impl ModelTool {
         match self {
             Self::Spawn => serde_json::from_value(args).map(CoordinatedCall::Spawn),
             Self::List => serde_json::from_value(args).map(CoordinatedCall::List),
+            Self::MediaSetup => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Setup {
+                    kind: quip_types::MediaKind,
+                }
+                serde_json::from_value::<Setup>(args)
+                    .map(|args| CoordinatedCall::MediaSetup(args.kind))
+            }
             Self::BackgroundJobs => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -478,17 +505,22 @@ impl ModelTool {
                 &["objective"],
             ),
             Self::List => schema(
-                "Direct children and limits. Page via after. Use agent_wait kind=child, never poll. models=true lists levels and windows. capacity=true alone estimates free and queued slots and windows. Never search private settings.",
+                "Direct children and limits. Page via after. Use agent_wait kind=child, never poll. models lists levels and windows. capacity alone estimates free/queued slots and windows. Never search private settings.",
                 json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
                 &[],
             ),
+            Self::MediaSetup => schema(
+                "Missing generate_image or generate_music? Call alone to request setup. Respect No. Never seek keys or paid fallbacks. Preview files with read.",
+                json!({"kind": {"type":"string", "enum":["image","music"]}}),
+                &["kind"],
+            ),
             Self::BackgroundJobs => schema(
-                "List this chat’s running background commands and monitors by job ID.",
+                "This chat’s background commands and monitors by job ID.",
                 json!({}),
                 &[],
             ),
             Self::Send => schema(
-                "Mail wakes parent or direct child. Reopen via agent_follow_up. Family changes require explicit user approval. No polls or acknowledgements. A lone result ends work. Use kind=answer with reply_to=question ID and no recipient. Omit both IDs for one open question.",
+                "Wake parent or direct child. Reopen via agent_follow_up. Family changes need explicit user approval. No polls or acknowledgements. A lone result ends work. Use kind=answer with reply_to=question ID, no recipient. Omit both for a sole question.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
@@ -498,7 +530,7 @@ impl ModelTool {
                 &["kind", "body"],
             ),
             Self::WakeTimer => schema(
-                "Schedule requested checks even when closed. For Gent dashboard refreshes prefer the publishing chat's Gent scheduler when available. Use name, prompt and after_seconds or every_seconds. Update or cancel by name. No polling, sleep or duplicates.",
+                "Run requested checks when closed too. For Gent dashboard refreshes prefer the publishing chat's Gent scheduler when available. Give name, prompt and after_seconds or every_seconds. Update/cancel by name. No polling, sleep or duplicates.",
                 json!({"action": {"enum":["schedule","list","cancel"]},
                     "name":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
                     "prompt":{"type":"string","minLength":1,"maxLength":4096},
@@ -513,7 +545,7 @@ impl ModelTool {
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "mode=close (default) ends child and unfinished descendants permanently, keeping history. Use mode=pause only if requested. Resume via agent_follow_up.",
+                "mode=close ends child and unfinished descendants permanently. Keeps history. Use mode=pause only on request. Resume via agent_follow_up.",
                 json!({"agent_id": id(), "mode": {"enum": ["pause", "close"], "default": "close"},
                     "reason": {"type": "string", "minLength": 1,
                     "maxLength": AGENT_REASON_BYTES}}),
@@ -525,7 +557,7 @@ impl ModelTool {
                 &["agent_id"],
             ),
             Self::Result => schema(
-                "Child report or latest_answer=true. Use agent_wait kind=child. Never poll or search private files. Keep source and pass offset=next_offset.",
+                "Child report or latest_answer=true. Use agent_wait kind=child. Never poll or search private files. Keep source, offset=next_offset.",
                 json!({"agent_id": id(), "offset":{"type":"integer","minimum":0}, "source":text(), "latest_answer":{"type":"boolean"}}),
                 &["agent_id"],
             ),
@@ -985,6 +1017,7 @@ impl Executor {
         };
         if !tool.available(self) {
             return Ok(refusal(match tool {
+                ModelTool::MediaSetup => "Use a full-access saved root chat to set up local media.",
                 ModelTool::BackgroundJobs => "Background jobs are unavailable on this turn.",
                 _ => "Wake timers require an ordinary turn in a saved root chat.",
             }));
@@ -1273,6 +1306,26 @@ mod tests {
             json!({"kind":"timer","timeout_seconds":0.1}),
         ] {
             assert!(tool.parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn media_setup_only_accepts_a_generator_kind() {
+        let tool = ModelTool::MediaSetup;
+        assert_eq!(tool.definition().parameters["required"], json!(["kind"]));
+        for kind in [quip_types::MediaKind::Image, quip_types::MediaKind::Music] {
+            assert!(
+                matches!(tool.parse(json!({"kind":kind.name()})), Ok(CoordinatedCall::MediaSetup(k)) if k == kind)
+            );
+        }
+        for args in [
+            json!({}),
+            json!({"kind":"other"}),
+            json!({"kind":"image","allow":true}),
+            json!({"kind":"music","url":"custom"}),
+            json!({"kind":"image","path":"/tmp"}),
+        ] {
+            assert!(tool.parse(args).is_err());
         }
     }
 

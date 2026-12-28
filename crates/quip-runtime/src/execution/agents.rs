@@ -3,6 +3,7 @@
 mod approval;
 mod external;
 mod inspection;
+mod media;
 mod memory;
 use crate::chat_memory::{Memory, Working};
 mod schedule;
@@ -61,6 +62,7 @@ pub(super) struct Coordination {
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
     approvals: approval::Pending,
+    media: media::Setup,
     pub(super) gent_reviews: crate::mcp::Reviews,
     reviews: secrets::Registry,
     spawn_lock: Mutex<()>,
@@ -98,6 +100,7 @@ impl Coordination {
             blobs,
             signal: Arc::new(Notify::new()),
             approvals: approval::Pending::default(),
+            media: media::Setup::new(paths, config),
             gent_reviews: crate::mcp::Reviews::default(),
             reviews: secrets::Registry::default(),
             spawn_lock: Mutex::new(()),
@@ -827,6 +830,7 @@ struct SpawnCheckout<'a> {
 
 #[derive(Clone)]
 pub(super) struct ModelCoordination {
+    pub(super) first_prompt: bool,
     pub(super) writers: Vec<std::sync::Weak<SharedWriter>>,
     working: Option<Arc<Working>>,
     review: Option<Branch>,
@@ -941,6 +945,12 @@ impl CoordinatedTools for ModelCoordination {
     fn secret_service(&self) -> Option<&dyn quip_agent::executor::SecretService> {
         let service = self.secret_work.as_ref()?;
         service.available().then_some(service)
+    }
+
+    fn supports_media_setup(&self) -> bool {
+        self.coordination.media.installer.is_some()
+            && self.coordination.saved_settings.is_some()
+            && (self.first_prompt || self.coordination.approvals.attached(self.session))
     }
 
     fn supports_wake_timers(&self) -> bool {
@@ -1114,6 +1124,11 @@ impl CoordinatedTools for ModelCoordination {
                             child.id
                         )),
                     }
+                }
+                CoordinatedCall::MediaSetup(kind) => {
+                    coordination
+                        .install_media(session, kind, self.first_prompt, &cancellation)
+                        .await?
                 }
                 CoordinatedCall::BackgroundJobs => {
                     let Some(host) = self.tool_context.jobs.as_ref() else {
@@ -1498,6 +1513,7 @@ impl Supervisor {
         registration: Option<&secrets::Registration>,
     ) -> ModelCoordination {
         ModelCoordination {
+            first_prompt: false,
             writers: Vec::new(),
             working: None,
             review: None,
@@ -1591,7 +1607,7 @@ impl Supervisor {
         let parent = request.session_id;
         let actor = AgentActor::User;
         let result = match request.command {
-            User::DecideModel { .. } => {
+            User::DecideModel { .. } | User::DecideMedia { .. } => {
                 return Err(protocol(
                     ErrorCode::InvalidRequest,
                     "Expected an attached terminal for this decision",

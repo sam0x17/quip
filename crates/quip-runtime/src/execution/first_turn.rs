@@ -349,7 +349,7 @@ impl Supervisor {
                         prepared,
                         None,
                         None,
-                        super::RunOrigin::Interactive(None),
+                        super::RunOrigin::FirstPrompt,
                         None,
                     );
                     self.notify_agent_scheduler();

@@ -388,6 +388,7 @@ pub(crate) fn prepare_execution(
     };
     Ok(ServeOptions {
         guard_model_shells: true,
+        media_installer: Some(crate::media::install),
         model_catalog: Some(|config| {
             crate::model_cli::inventory(config, &crate::model_cli::Host::current()).catalog()
         }),

@@ -58,7 +58,11 @@ struct Input {
     variant: Option<String>,
 }
 
-fn request(id: &str, arguments: Value, alternate_encoder: Option<&str>) -> Result<Value> {
+pub(super) fn request(
+    id: &str,
+    arguments: Value,
+    alternate_encoder: Option<&str>,
+) -> Result<Value> {
     if !arguments.is_object() || arguments.get("variant").is_some_and(Value::is_null) {
         return Err("Invalid image arguments.");
     }
@@ -115,13 +119,7 @@ fn request(id: &str, arguments: Value, alternate_encoder: Option<&str>) -> Resul
     }))
 }
 
-pub(super) async fn start(
-    service: &Service,
-    arguments: Value,
-    alternate_encoder: Option<&str>,
-) -> Result<String> {
-    let id = JobId::new().to_string();
-    let body = request(&id, arguments, alternate_encoder)?;
+pub(super) async fn start(service: &Service, id: String, body: Value) -> Result<String> {
     let reply = service.post("/prompt", body).await?;
     if reply["prompt_id"] != id || reply.get("error").is_some() || reply["node_errors"] != json!({})
     {
