@@ -615,6 +615,7 @@ pub(crate) fn is_quip_custom_kind(kind: &str) -> bool {
         || kind == crate::interchange::import::GOAL_CONTINUE_KIND
         || kind == crate::executor::PERMISSIONS_NOTE
         || kind == crate::executor::EXTERNAL_REPLY
+        || kind == quip_store::TOOL_DIALOGUE_CONTINUE
 }
 
 /// How a mail node shows its messages.

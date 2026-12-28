@@ -693,6 +693,28 @@ fn imported(metadata: &ImportedMetadata) -> (&'static str, Vec<(&'static str, Va
     }
 }
 
+/// Answered messages remain visible until the tool group closes. Exclude
+/// them from editable pending lists in both snapshots and notifications.
+pub(crate) fn queue(inputs: Vec<quip_types::QueuedInputPreview>) -> Value {
+    let mut steering = vec![];
+    let mut later = vec![];
+    let mut dialogue = vec![];
+    for input in inputs {
+        if let Some(reply) = input.reply_during_tool {
+            dialogue.push(json!({"id": input.id, "preview": input.preview, "reply": reply}));
+        } else if input.kind == quip_types::QueuedInputKind::Steering {
+            steering.push(input.preview);
+        } else {
+            later.push(input.preview);
+        }
+    }
+    let mut queue = json!({"steering": steering, "followUp": later});
+    if !dialogue.is_empty() {
+        queue["toolDialogue"] = Value::Array(dialogue);
+    }
+    queue
+}
+
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;

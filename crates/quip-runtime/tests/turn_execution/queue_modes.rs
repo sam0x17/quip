@@ -8,7 +8,7 @@ async fn start_saved(
     endpoint: &str,
     saved: Settings,
 ) -> (Daemon, Client, SettingsStore, SettingsSnapshot) {
-    fs::write(fixture.cwd.join("note.txt"), "note\n").unwrap();
+    fs::write(fixture.cwd.join("note.txt"), "contents of the saved note\n").unwrap();
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let startup = store.initialize(saved).unwrap();
     let mut config = ExecutionConfig::qwen(
@@ -95,6 +95,29 @@ fn delivered(request: &Value) -> Vec<String> {
             other => panic!("unexpected user content {other}"),
         })
         .collect()
+}
+
+/// An immediate read should finish before a separate tool-free reply
+/// starts. Steering goes to the ordinary request with the real result.
+fn assert_read_completed(body: &Value) {
+    assert!(
+        body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    let result = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert!(
+        result["content"]
+            .to_string()
+            .contains("contents of the saved note"),
+        "{result}"
+    );
 }
 
 fn read_note() -> String {
@@ -256,6 +279,7 @@ async fn queued_input_follows_the_modes_saved_at_each_boundary() {
     reply(&mut call, &read_note()).await;
 
     let (mut call, body) = request(&listener).await;
+    assert_read_completed(&body);
     assert_eq!(delivered(&body), ["steer one", "steer two"]);
     let messages = body["messages"].as_array().unwrap();
     let tool_result = messages
@@ -311,6 +335,7 @@ async fn queued_input_follows_the_modes_saved_at_each_boundary() {
     .await;
     reply(&mut call, &read_note()).await;
     let (mut call, body) = request(&listener).await;
+    assert_read_completed(&body);
     assert_eq!(delivered(&body), ["steer three"]);
     reply(&mut call, &settings::stop()).await;
     let (mut call, body) = request(&listener).await;
@@ -353,6 +378,7 @@ async fn an_all_delivery_leaves_what_the_recent_tail_cannot_hold_queued() {
     reply(&mut call, &read_note()).await;
 
     let (mut call, body) = request(&listener).await;
+    assert_read_completed(&body);
     assert_eq!(delivered(&body), texts[..2]);
     let left = queued(&mut client, &session).await;
     assert_eq!(left.len(), 1);

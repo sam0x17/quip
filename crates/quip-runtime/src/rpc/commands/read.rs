@@ -12,8 +12,8 @@ use crate::rpc::{
 };
 use quip_types::{
     BlobRef, BranchId, ChatModel, ClientAction, ContentBlock, ContextMessage, ConversationNode,
-    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, QueuedInputKind, Role, RunState,
-    ServerResult, SessionId, TextBlobKind, ThinkingLevel, TokenUsage, TurnPhase,
+    MAX_BLOB_CHUNK_BYTES, Message, NodeId, NodePayload, Role, RunState, ServerResult, SessionId,
+    TextBlobKind, ThinkingLevel, TokenUsage, TurnPhase,
     rpc::{MAX_RPC_OUTPUT_RECORD_BYTES, RpcBlobRef, RpcError, RpcErrorCode},
 };
 use serde::Deserialize;
@@ -133,7 +133,14 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
         display.automatic_compaction.into(),
     );
     state.insert("messageCount".into(), message_count.into());
-    state.insert("pendingMessageCount".into(), queued.len().into());
+    state.insert(
+        "pendingMessageCount".into(),
+        queued
+            .iter()
+            .filter(|item| item.reply_during_tool.is_none())
+            .count()
+            .into(),
+    );
     state.insert("cwd".into(), session.cwd.into());
     state.insert("branchId".into(), branch.id.to_string().into());
     state.insert("ephemeral".into(), binding.ephemeral_chat().into());
@@ -217,8 +224,8 @@ fn older(page: &[ConversationNode]) -> Option<NodeId> {
         .map(|node| node.id)
 }
 
-/// `get_session_stats`. `contextUsage` is the terminal footer's figure: the
-/// newest reply's prompt and output against the chat's context window.
+/// `get_session_stats`. Only a reply with a measured prompt can report the
+/// size of the context after a checkpoint. Totals cover the entire chat.
 pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
@@ -231,29 +238,32 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
         return Err(unexpected("statistics"));
     };
     let models = chat_models(&mut lease, session_id).await?;
-    let mut used = 0;
     let mut before = None;
-    'path: loop {
+    let used = 'path: loop {
         let page = path_page(&mut lease, branch.id, before).await?;
         for node in &page {
-            if let NodePayload::Message(Message {
-                role: Role::Assistant,
-                usage: Some(usage),
-                model,
-                ..
-            }) = &node.payload
-            {
-                used = usage
-                    .prompt(TokenUsage::cache_apart_for(model.as_deref()))
-                    .saturating_add(usage.output);
-                break 'path;
+            match &node.payload {
+                NodePayload::Compaction { .. } => break 'path None,
+                NodePayload::Message(Message {
+                    role: Role::Assistant,
+                    usage: Some(usage),
+                    model,
+                    ..
+                }) => {
+                    let prompt = usage.prompt(TokenUsage::cache_apart_for(model.as_deref()));
+                    if prompt > 0 {
+                        break 'path Some(prompt.saturating_add(usage.output));
+                    }
+                }
+                _ => {}
             }
         }
         match older(&page) {
             Some(next) => before = Some(next),
-            None => break,
+            // Keep the initial zero reading for a chat without a checkpoint.
+            None => break Some(0),
         }
-    }
+    };
     drop(lease);
     let mut data = json!({
         "sessionFile": null,
@@ -271,7 +281,7 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
         data["contextUsage"] = json!({
             "tokens": used,
             "contextWindow": window,
-            "percent": used as f64 / window as f64 * 100.0,
+            "percent": used.map(|tokens| tokens as f64 / window as f64 * 100.0),
         });
     }
     Ok(Data::Value(data))
@@ -569,16 +579,7 @@ pub(super) async fn get_queue(shared: &Arc<Shared>) -> Outcome {
     else {
         return Err(unexpected("queue"));
     };
-    let (steering, follow_up): (Vec<_>, Vec<_>) = queued
-        .into_iter()
-        .partition(|input| input.kind == QueuedInputKind::Steering);
-    let previews = |inputs: Vec<quip_types::QueuedInputPreview>| -> Vec<String> {
-        inputs.into_iter().map(|input| input.preview).collect()
-    };
-    Ok(Data::Value(json!({
-        "steering": previews(steering),
-        "followUp": previews(follow_up),
-    })))
+    Ok(Data::Value(shape::queue(queued)))
 }
 
 #[derive(Deserialize)]

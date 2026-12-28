@@ -15,6 +15,8 @@ pub(crate) enum McpAction {
         /// Show the servers of one name: the global one and each project's.
         name: Option<String>,
     },
+    /// Serve image and song tools over stdio with ComfyUI or ACE Music (<https://acemusic.ai>).
+    Media(crate::media::Options),
     /// Enable a configured server.
     Enable { name: String },
     /// Disable a configured server.
@@ -23,6 +25,7 @@ pub(crate) enum McpAction {
 
 pub(crate) async fn run(paths: RuntimePaths, action: McpAction) -> Result<()> {
     let output = match action {
+        McpAction::Media(_) => unreachable!("media runs before profile discovery"),
         McpAction::List => list(&SettingsStore::open(&paths.config)?)?,
         McpAction::Status { name } => status(&paths, name.as_deref()).await?,
         McpAction::Enable { name } => set_enabled(&paths, &name, true)?,

@@ -138,6 +138,12 @@ async fn compact_writes_manual_records_and_answers_with_its_checkpoint() {
     assert_eq!(end["willRetry"], false);
     let state = host.call(json!({"id": "after", "type": "get_state"})).await;
     assert_eq!(data(&state)["isCompacting"], false, "{state}");
+    let stats = host
+        .call(json!({"id": "after-stats", "type": "get_session_stats"}))
+        .await;
+    let usage = &data(&stats)["contextUsage"];
+    assert_eq!(usage.get("tokens"), Some(&Value::Null));
+    assert_eq!(usage.get("percent"), Some(&Value::Null));
 
     // Nothing was said since: the second one fails, after its own records.
     host.send_all(&[json!({"id": "again", "type": "compact"})])
@@ -194,6 +200,14 @@ async fn a_cancelled_compact_ends_aborted_and_a_new_chat_has_nothing_to_compact(
     );
     let state = host.call(json!({"id": "state", "type": "get_state"})).await;
     assert_eq!(data(&state)["isCompacting"], false, "{state}");
+    // This fixture reports no prompt counts. Without a committed checkpoint
+    // the original zero reading survives cancellation.
+    let stats = host
+        .call(json!({"id": "cancelled-stats", "type": "get_session_stats"}))
+        .await;
+    let usage = &data(&stats)["contextUsage"];
+    assert_eq!(usage["tokens"], 0);
+    assert_eq!(usage["percent"], 0.0);
     assert_eq!(host.close().await, RpcExit::InputClosed);
 
     let empty = fixture.session(&mut client, "empty").await;

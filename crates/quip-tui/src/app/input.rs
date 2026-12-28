@@ -566,7 +566,7 @@ impl App {
                     && !self.editor.text().trim().is_empty()
                     && !self.editor.text().trim_start().starts_with(['/', '!'])
                 {
-                    return self.submit(actions, QueuedInputKind::FollowUp);
+                    return self.submit(actions, QueuedInputKind::Steering);
                 } else {
                     self.refresh_completion_mode(true, false);
                 }

@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- Enter and Tab send messages as soon as the model is free. Quip can answer
+  during a long tool call without stopping it. Alt+Enter defers a follow-up.
+- `quip mcp media` connects chats to local Z-Image-Turbo and [ACE Music](https://acemusic.ai)
+  v1 Flash services. Reopen a job in the same chat to see its image preview or
+  get the path to the saved PNG or FLAC on the daemon host.
 - The footer shows combined decoding speed for your chat and its working
   agents, including over SSH. Overlapping intervals count once.
 - Ask Quip which background commands and monitors are running in this chat.
@@ -1363,6 +1368,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- After compaction, the footer waits for a new context count before
+  displaying a percentage. Reconnecting keeps the old reading hidden.
+
 - If a Mac capacity probe fails before starting oMLX, the previous engine
   can reclaim its lock immediately. After launch Quip tracks the process
   through startup and cancellation. If Quip cannot confirm shutdown, it
@@ -1417,9 +1425,9 @@ journal format or the library APIs.
   warmup and recall. A sample above the limit rules out that size even
   when the card still has plenty of free memory.
 
-- Press Enter in the parent chat while it answers an agent’s question.
-  If another agent is writing in the same directory, the message stays
-  queued until both finish. Pressing Esc during the reply keeps the
+- Press Enter while the parent answers an agent’s question. Your message
+  starts a normal turn after that reply, even if a child is still writing.
+  Pressing Esc during the reply keeps the
   message in the regular queue without starting a separate turn.
 
 - Child context choices now reflect the saved prompt and context settings
@@ -1442,9 +1450,9 @@ journal format or the library APIs.
   reported memory limit against the highest usage it observed. A brief
   drop can now stop the probe and preserve your previous limits.
 
-- An idle parent can queue messages while a child writes in the shared
-  directory. The messages survive reconnects and start one turn in order
-  when the directory is free. Older daemons leave the draft in the editor.
+- You can talk to a parent chat while its child writes in the same checkout.
+  Quip tells the parent who holds the advisory write lock and leaves the
+  decision to edit or use a separate worktree to the parent.
 - A pending send stays visible until confirmation. Double Ctrl+C waits
   up to five seconds for a stop confirmation and warns if the outcome is
   unknown. Another Ctrl+C detaches immediately during that wait.

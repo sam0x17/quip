@@ -535,6 +535,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
                         assert_eq!(requested, branch_id);
                         read_queue = true;
                         ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            reply_during_tool: None,
                             waiting_for_workspace: false,
                             id: None,
                             goal_id: None,
@@ -2629,6 +2630,58 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
     })
     .await
     .expect("blob upload must finish");
+}
+
+#[tokio::test]
+async fn copy_last_reply_uses_the_latest_visible_tool_reply_on_this_branch() {
+    let (_directory, paths, listener) = fixture();
+    let mut worker = worker(paths);
+    let branch = BranchId::new();
+    let other = BranchId::new();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        for expected in [other, branch] {
+            let frame = read_request(&mut stream).await;
+            assert!(
+                matches!(frame.action, ClientAction::ReadBranch { branch_id, .. } if branch_id == expected)
+            );
+            reply(&mut stream, &frame, ServerResult::Nodes(Vec::new())).await;
+        }
+    });
+    let preview = |reply: Option<&str>| QueuedInputPreview {
+        waiting_for_workspace: false,
+        id: Some(NodeId::new()),
+        goal_id: None,
+        kind: QueuedInputKind::Steering,
+        preview: "user text".into(),
+        reply_during_tool: reply.map(str::to_owned),
+    };
+    let markdown = "    example()  \n";
+    let mut held = preview(None);
+    held.kind = QueuedInputKind::FollowUp;
+    worker.input_queue = Some((
+        branch,
+        vec![
+            preview(Some("earlier")),
+            preview(Some("")),
+            preview(Some(markdown)),
+            preview(None),
+            held,
+        ],
+    ));
+    assert_eq!(
+        worker.last_assistant_text(branch).await.unwrap().as_deref(),
+        Some(markdown)
+    );
+    worker.input_queue = Some((branch, vec![preview(Some("/secret fixture"))]));
+    let error = worker.last_assistant_text(branch).await.unwrap_err();
+    assert!(error.to_string().contains("hidden text"));
+    assert!(!error.to_string().contains("fixture"));
+    assert!(worker.last_assistant_text(other).await.unwrap().is_none());
+    worker.input_queue = Some((branch, vec![preview(None)]));
+    assert!(worker.last_assistant_text(branch).await.unwrap().is_none());
+    server.await.unwrap();
 }
 
 #[tokio::test]

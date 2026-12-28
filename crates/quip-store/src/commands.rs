@@ -535,8 +535,18 @@ fn apply_with_waiting(
                 revision(branch(c, *branch_id)?.context_revision, expected_revision)?;
                 input_queue::workspace::deliver(c, &run, context.queue_blobs, now)?;
                 expected_revision = branch(c, *branch_id)?.context_revision;
-            } else if deliver_pending && from_queue.is_none() {
-                input_queue::append_before_prompt(c, &run, message, context.queue_blobs, now)?;
+            } else if from_queue.is_none()
+                && (deliver_pending || input_queue::has_answers(c, *branch_id)?)
+            {
+                revision(branch(c, *branch_id)?.context_revision, expected_revision)?;
+                input_queue::append_before_prompt(
+                    c,
+                    &run,
+                    message,
+                    deliver_pending,
+                    context.queue_blobs,
+                    now,
+                )?;
                 expected_revision = branch(c, *branch_id)?.context_revision;
             }
             apply(

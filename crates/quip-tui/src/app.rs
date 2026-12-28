@@ -1414,6 +1414,8 @@ struct App {
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
+    /// Why the saved reading and any overlapping preview are unusable.
+    pending_context: Option<&'static str>,
     totals: totals::Totals,
     /// Only an unmodified new chat can display the daemon profile
     /// while waiting for its own. Settings can use it on any chat.
@@ -1632,6 +1634,7 @@ impl Default for App {
             switching: false,
             model: None,
             usage: None,
+            pending_context: None,
             totals: Default::default(),
             show_default_model: true,
             profile: None,
@@ -2657,6 +2660,7 @@ impl App {
                 self.models = models::Controls::default();
                 self.login = login::Login::default();
                 self.usage = None;
+                self.pending_context = None;
                 // A repeated attach at the same head must preserve a reset
                 // after a settings change, even if the user switched back.
                 if self
@@ -2743,6 +2747,7 @@ impl App {
                     {
                         self.totals.restart();
                         self.usage = None;
+                        self.pending_context = None;
                         self.model = None;
                     }
                     self.observe_messages(&nodes);
@@ -3681,6 +3686,7 @@ impl App {
             self.models = models::Controls::default();
             self.model = None;
             self.usage = None;
+            self.pending_context = None;
             self.totals = Default::default();
             self.resources = ResourceInventory::default();
             self.input.menu.set_inventory(&self.resources);
@@ -3779,15 +3785,40 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        self.totals.read(nodes);
+        let gap = self.totals.read(nodes);
+        // Keep cumulative totals, but never look through a checkpoint
+        // for a measurement of the new prompt. A checkpoint may be the
+        // only new node, including on reattach after manual compaction.
         for node in nodes.iter().rev() {
-            if let NodePayload::Message(message) = &node.payload
-                && message.role == Role::Assistant
-            {
-                self.model = message.model.clone();
-                self.usage = message.usage.clone();
-                break;
+            match &node.payload {
+                NodePayload::Compaction { .. } => {
+                    self.usage = None;
+                    self.pending_context = Some("Compacted · awaiting count");
+                    return;
+                }
+                NodePayload::Message(message) if message.role == Role::Assistant => {
+                    let Some(usage) = &message.usage else {
+                        continue;
+                    };
+                    if usage.prompt(TokenUsage::cache_apart_for(message.model.as_deref())) == 0 {
+                        continue;
+                    }
+                    self.model = message.model.clone();
+                    self.usage = Some(usage.clone());
+                    self.pending_context = None;
+                    return;
+                }
+                _ => {}
             }
+        }
+        // Reconnect can land more than a page past a checkpoint. If
+        // this window has no measurement and misses part of the path,
+        // neither zero nor an earlier window's count is trustworthy.
+        if (gap || (self.usage.is_none() && self.pending_context.is_none()))
+            && nodes.first().is_some_and(|node| node.parent.is_some())
+        {
+            self.usage = None;
+            self.pending_context = Some("Awaiting context count");
         }
     }
 
@@ -4198,6 +4229,14 @@ impl App {
             self.status = "No queued messages to restore".into();
             return;
         };
+        if let Some((shown, items)) = &self.input_queue
+            && *shown == branch.id
+            && !items.is_empty()
+            && items.iter().all(|item| item.reply_during_tool.is_some())
+        {
+            self.status = "No queued messages to restore".into();
+            return;
+        }
         let (draft, _) = self.editor.unfinished_draft();
         let occupied = if draft.is_empty() { 0 } else { draft.len() + 2 };
         let max_bytes = MAX_INPUT_BYTES.saturating_sub(occupied);
@@ -6438,6 +6477,7 @@ mod tests {
                 app.update(Update::InputQueue {
                     branch_id: branch.id,
                     items: vec![QueuedInputPreview {
+                        reply_during_tool: None,
                         waiting_for_workspace: false,
                         id: Some(NodeId::new()),
                         kind: QueuedInputKind::Steering,

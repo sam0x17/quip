@@ -4925,6 +4925,7 @@ impl Worker {
         let [item] = items.as_slice() else { return };
         let Some(input_id) = item.id else { return };
         if *branch_id != session.active_branch
+            || item.reply_during_tool.is_some()
             || item.goal_id.is_some()
             || self
                 .run

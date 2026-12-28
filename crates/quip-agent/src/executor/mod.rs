@@ -3,6 +3,7 @@
 
 mod browser;
 mod coordinated;
+mod dialogue;
 mod fixed;
 mod history;
 mod hold;
@@ -104,6 +105,32 @@ pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
 pub trait Journal: Send + Sync {
+    /// Subscribe before looking for new steering beside a running tool.
+    /// Only daemon-backed journals with atomic dialogue receipts opt in.
+    fn tool_input_changes(&self, _session: SessionId) -> Option<watch::Receiver<EventSequence>> {
+        None
+    }
+
+    fn tool_dialogue(
+        &self,
+        _lease: RunLease,
+        _tool: ToolInvocationId,
+        _delivery: QueueDelivery,
+    ) -> JournalFuture<'_, Option<quip_store::ToolDialogue>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn answer_during_tool(
+        &self,
+        _lease: RunLease,
+        _tool: ToolInvocationId,
+        _delivery: QueueDelivery,
+        _inputs: Vec<quip_types::QueuedInput>,
+        _reply: Message,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Observe the final system text of a chat generation, after request
     /// preparation and before dispatch. Implementations must not block
     /// inference or retain the conversation, provider or tool schemas.
@@ -1148,8 +1175,13 @@ impl Executor {
                             prior_tools.pending.get(&call_id),
                             review,
                             fresh.take(),
-                            (cancellation.clone(), &stop),
+                            (
+                                cancellation.clone(),
+                                &stop,
+                                options.stop_after_tool.as_ref(),
+                            ),
                             answer_tools,
+                            boundary_policy,
                             neutralised,
                             progress,
                         )
@@ -1725,7 +1757,11 @@ impl Executor {
                     Some(larger) => policy.choice_shortfall(larger, fixed),
                     None => policy.ceiling_shortfall(maximum, fixed),
                 };
+                // Count the advisory separately so dropping optional hints
+                // under context pressure cannot hide a concurrent writer.
+                let advisory = self.workspace_advisory();
                 costs.reserve_request_clock();
+                costs.fixed.other = costs.fixed.other.saturating_add(advisory.len() as u64);
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
                 } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
@@ -1918,6 +1954,7 @@ impl Executor {
                     "[Quip] This goal is still active. Continue from the latest conversation. Follow the goal instructions and correct any rejected completion report before finishing."
                 );
                 let mut stamp = crate::clock::request_time();
+                stamp.push_str(&advisory);
                 stamp.push_str(&hint);
                 let mut request = match selected.read(&mut loaded.projection, |projection| {
                     bridge::prepare_turn_request(
@@ -2375,6 +2412,7 @@ impl Executor {
                                 .await
                             // The final tool lookup can outlast both checks
                             // in needs_refresh.
+                            || self.workspace_advisory() != advisory
                             || resized()
                             || self.current_security() != security
                             || privacy_changed()
@@ -2433,6 +2471,7 @@ impl Executor {
                     // requests a pause. Return to the loop before marking
                     // this request sent, even if the worker is ready.
                     stale = resized()
+                        || self.workspace_advisory() != advisory
                         || self.current_permissions() != Ok(prepared_permissions)
                         || self.images_blocked() != block_images
                         || self.current_security() != security

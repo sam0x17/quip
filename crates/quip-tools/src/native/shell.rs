@@ -767,11 +767,7 @@ pub(super) async fn execute_gated(
             if background && host.allows_background_request() {
                 return Box::pin(std::future::ready(())) as JobFuture<'_, ()>;
             }
-            let after = started + host.detach_after();
-            Box::pin(async move {
-                sleep_until(after).await;
-                host.wanted().await;
-            }) as JobFuture<'_, ()>
+            host.wanted_after(started + host.detach_after())
         });
         loop {
             stop = running
@@ -826,6 +822,7 @@ pub(super) async fn execute_gated(
                 }
                 Err(job) => {
                     running = job.running;
+                    context.process_observer.retained_in_foreground();
                     if let Some(mut slot) = job.slot {
                         // Keep draining output and honor the original deadline
                         // while waiting. Steering may have been withdrawn.

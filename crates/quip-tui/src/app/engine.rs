@@ -504,6 +504,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id: run.branch_id,
             items: vec![QueuedInputPreview {
+                reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(NodeId::new()),
                 kind: QueuedInputKind::Steering,

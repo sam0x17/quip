@@ -308,6 +308,30 @@ impl Worker {
         &mut self,
         branch: BranchId,
     ) -> Result<Option<String>, TuiError> {
+        // A completed reply can be visible before its tool group closes.
+        // Empty markers share a later reply. The worker caches the original
+        // text, so apply the display's privacy check before copying it.
+        if let Some((shown, items)) = &self.input_queue
+            && *shown == branch
+            && let Some(text) = items
+                .iter()
+                .rev()
+                .filter(|item| item.kind == QueuedInputKind::Steering)
+                .filter_map(|item| item.reply_during_tool.as_deref())
+                .find(|text| !text.is_empty())
+        {
+            if text.len() > MAX_STORED_TEXT_BYTES {
+                return Err(TuiError::Message(
+                    "selected message exceeds the text limit".into(),
+                ));
+            }
+            if crate::terminal::markers::marked(text) {
+                return Err(TuiError::Message(
+                    "Cannot copy a reply containing hidden text.".into(),
+                ));
+            }
+            return Ok(Some(text.to_owned()));
+        }
         let mut before = None;
         loop {
             let page = self.history(branch, before).await?;

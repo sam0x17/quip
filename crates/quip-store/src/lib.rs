@@ -66,7 +66,7 @@ pub use foreign_import::{
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
-pub use input_queue::{InputAdvance, InputBoundary};
+pub use input_queue::{InputAdvance, InputBoundary, TOOL_DIALOGUE_CONTINUE, ToolDialogue};
 pub use legacy_import::{
     LegacyImportBranch, LegacyImportEntryMapping, LegacyImportOutcome, LegacyImportRequest,
     LegacyImportRevision, PreparedImport, PreparedImportEntry,

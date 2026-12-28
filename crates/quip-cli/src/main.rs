@@ -38,6 +38,7 @@ mod launch_resources;
 mod launch_wait;
 mod list_models;
 mod mcp_cli;
+mod media;
 mod migration_cli;
 mod model_cli;
 mod print;
@@ -995,6 +996,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             _ => &[],
         };
         rpc_cli::check_prompt(arguments.prompt.iter().chain(more))?;
+    }
+    // A stdio tool server must start without a daemon or profile discovery.
+    if let Some(Action::Mcp {
+        command: mcp_cli::McpAction::Media(options),
+    }) = &arguments.command
+    {
+        return media::serve(options).await;
     }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),

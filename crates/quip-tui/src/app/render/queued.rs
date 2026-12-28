@@ -111,15 +111,33 @@ impl App {
         let Some((branch, items)) = &self.input_queue else {
             return;
         };
-        if self.input.queue_picker.is_some()
-            || self.branch.as_ref().is_none_or(|shown| shown.id != *branch)
+        if self.branch.as_ref().is_none_or(|shown| shown.id != *branch)
             || items.is_empty()
             || width < 5
         {
             return;
         }
-        let mut last = None;
+        // Until the tool finishes, answered messages live here instead of
+        // in the transcript. Show the whole reply once per delivered batch.
+        let mut dialogue = Vec::new();
         for item in items {
+            if let Some(reply) = &item.reply_during_tool {
+                dialogue.push(Span::styled("\nYou · ", role("accent")));
+                dialogue.push(Span::styled(item.preview.trim(), role("text")));
+                if !reply.is_empty() {
+                    dialogue.push(Span::styled("\nQuip · ", role("accent")));
+                    dialogue.push(Span::styled(reply.trim(), role("text")));
+                }
+            }
+        }
+        if !dialogue.is_empty() {
+            lines.extend(crate::transcript::text_lines(&dialogue, width));
+        }
+        if self.input.queue_picker.is_some() {
+            return;
+        }
+        let mut last = None;
+        for item in items.iter().filter(|item| item.reply_during_tool.is_none()) {
             if self
                 .editing_queued()
                 .is_some_and(|d| Some(d.input_id) == item.id)
@@ -127,7 +145,10 @@ impl App {
                 continue;
             }
             let heading = match item.kind {
-                _ if item.waiting_for_workspace => "Queued until the shared directory is free",
+                _ if item.waiting_for_workspace && self.is_working() => {
+                    "Queued after the current reply"
+                }
+                _ if item.waiting_for_workspace => "Queued for the next available turn",
                 QueuedInputKind::Steering if self.is_working() => "Queued for the next response",
                 QueuedInputKind::Steering => "Messages for the next turn",
                 QueuedInputKind::FollowUp
@@ -172,7 +193,9 @@ impl App {
         }
         let edit = self.keymap.display(AppEditQueued);
         let all = self.keymap.display(AppMessageDequeue);
-        let hint = if self.editable_queue().is_some() && !edit.is_empty() {
+        let hint = if let Some((_, _, items)) = self.editable_queue()
+            && !edit.is_empty()
+        {
             let action = if items.len() == 1 {
                 "edit queued message"
             } else {

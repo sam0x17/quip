@@ -43,8 +43,8 @@ use crate::rpc::{
 use quip_types::{
     BranchId, ChatModel, ContentBlock, ConversationNode, DisplayProfile, Event, EventSequence,
     GoalId, GoalSlot, GoalStatusKind, JournalEvent, Message, ModelRetryStatus, NodeId, NodePayload,
-    QueuedInputKind, Role, Run, RunId, RunLease, RunState, SessionId, ThinkingLevel, TimestampMs,
-    ToolInvocation, ToolState, TurnPhase, TurnPreview, TurnWait,
+    Role, Run, RunId, RunLease, RunState, SessionId, ThinkingLevel, TimestampMs, ToolInvocation,
+    ToolState, TurnPhase, TurnPreview, TurnWait,
     rpc::{NoticeLevel, RPC_AGENT_END_MESSAGES_BYTES, Resync, ResyncReason, RpcEvent},
 };
 use serde_json::{Map, Value, json};
@@ -405,16 +405,7 @@ impl Translator {
             Event::ToolChanged(tool) => self.tool(tool, event.recorded_at, &bodies),
             Event::InputQueueChanged { branch_id } if *branch_id == self.branch_id => {
                 if let Some(queue) = queue {
-                    let (steering, follow_up): (Vec<_>, Vec<_>) = queue
-                        .into_iter()
-                        .partition(|input| input.kind == QueuedInputKind::Steering);
-                    let previews = |inputs: Vec<quip_types::QueuedInputPreview>| -> Vec<String> {
-                        inputs.into_iter().map(|input| input.preview).collect()
-                    };
-                    self.session(
-                        "queue_update",
-                        json!({"steering": previews(steering), "followUp": previews(follow_up)}),
-                    );
+                    self.session("queue_update", shape::queue(queue));
                 }
             }
             Event::SessionRenamed { name, .. } => {

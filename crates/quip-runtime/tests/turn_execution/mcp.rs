@@ -1107,3 +1107,127 @@ async fn an_http_credential_missing_from_the_snapshot_names_the_variable_and_env
     );
     daemon.stop().await;
 }
+
+/// A real stdio child cannot finish until the test releases it. Neither
+/// generation nor reconnects may delay an answer until the regular boundary.
+#[tokio::test]
+async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
+    let fixture = Fixture::new();
+    let (store, _) = initialize(&fixture);
+    let script = notes_server()
+        .ledger(fixture.cwd.join("notes-calls"))
+        .on_call("write_note", CallBehavior::Text(STORED.into()))
+        .script()
+        .replace(
+            "case $tool in",
+            "while [ ! -f release ]; do /bin/sleep 0.05; done\ncase $tool in",
+        );
+    add_server(&fixture, &store, "notes", &script);
+    let (provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = chat(&fixture, &mut client, "parent").await;
+    let run = start_turn(&mut client, &session).await;
+    let (mut first, _) = request(&provider).await;
+    let mut conversation: Vec<&str> = Vec::new();
+    let queue = ClientAction::GetQueuedInputs {
+        session_id: session.id,
+        branch_id: run.branch_id,
+    };
+    let submit = |question: &str| {
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+            session_id: session.id,
+            branch_id: run.branch_id,
+            lease: run.lease(),
+            input: QueuedInput {
+                id: NodeId::new(),
+                kind: QueuedInputKind::Steering,
+                text: question.into(),
+                expanded: None,
+                attachments: vec![],
+            },
+        })))
+    };
+    let pairs = [
+        ("Which file did you choose?", "I chose notes.md."),
+        ("And is the action finished?", "It is still running."),
+        ("Can I still ask questions?", "Yes, you can."),
+    ];
+    let mut action = submit(pairs[0].0);
+    let mut receipt = command(ask(&mut client, action.clone()).await);
+    reply(&mut first, &tool("saved", NOTE_TOOL, json!({}))).await;
+    bounded(async {
+        while notes_calls(&fixture).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    for (i, (question, response)) in pairs.into_iter().enumerate() {
+        let (mut stream, pending) = request(&provider).await;
+        let shown = pending["messages"].to_string();
+        assert!(
+            pending
+                .get("tools")
+                .is_none_or(|t| t.as_array().unwrap().is_empty())
+        );
+        assert!(
+            shown.contains(question) && !shown.contains(STORED),
+            "{shown}"
+        );
+        for sent in &conversation {
+            assert!(shown.contains(*sent), "{shown}");
+        }
+        // Send the next message while the provider still owes the first
+        // answer. The original reply must commit and the new input go next.
+        let mut next = None;
+        if i == 0 {
+            let new = submit(pairs[1].0);
+            let sent = command(ask(&mut client, new.clone()).await);
+            next = Some((new, sent));
+        }
+        agents::say(&mut stream, response).await;
+        bounded(async {
+            loop {
+                let ServerResult::QueuedInputs(rows) = ask(&mut client, queue.clone()).await else {
+                    panic!("expected queue");
+                };
+                if rows.get(i).and_then(|row| row.reply_during_tool.as_deref()) == Some(response) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        conversation.extend([question, response]);
+        drop(client);
+        client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+        assert_eq!(command(ask(&mut client, action.clone()).await), receipt);
+        assert_eq!(notes_calls(&fixture).len(), 1);
+        if let Some(sent) = next {
+            (action, receipt) = sent;
+        } else if let Some((question, _)) = pairs.get(i + 1) {
+            action = submit(question);
+            receipt = command(ask(&mut client, action.clone()).await);
+        }
+    }
+    fs::write(fixture.cwd.join("release"), b"go").unwrap();
+    let (mut stream, normal) = request(&provider).await;
+    assert!(has_tool(&normal));
+    assert!(model_saw(&normal, STORED));
+    let shown = normal["messages"].to_string();
+    for sent in conversation {
+        assert_eq!(shown.matches(sent).count(), 1, "{shown}");
+    }
+    agents::say(&mut stream, "The command finished.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(
+        matches!(ask(&mut client, queue).await, ServerResult::QueuedInputs(rows) if rows.is_empty())
+    );
+    assert_eq!(notes_calls(&fixture).len(), 1);
+    assert_eq!(history(&mut client, run.branch_id).await.iter().filter(|node|
+        matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)
+    ).count(), 1);
+    daemon.stop().await;
+}

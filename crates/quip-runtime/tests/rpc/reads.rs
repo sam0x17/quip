@@ -447,6 +447,77 @@ fn said(role: Role, text: &str) -> NodePayload {
 }
 
 #[tokio::test]
+async fn session_stats_wait_for_a_measured_reply_after_a_checkpoint_on_an_older_page() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "compacted").await;
+    let branch = session.active_branch;
+    let reply = |input, cache_read, output| {
+        let mut message = Message::text(Role::Assistant, "Answer");
+        message.model = Some("claude/fixture".into());
+        message.usage = Some(TokenUsage {
+            input,
+            cache_read,
+            output,
+            ..Default::default()
+        });
+        NodePayload::Message(message)
+    };
+    let kept = append(&mut client, session.id, branch, reply(40_000, 10, 14)).await;
+    let checkpoint =
+        quip_store::checkpoint_payload("Summary".into(), Some(kept), 1, SystemPatch::default())
+            .unwrap();
+    append(&mut client, session.id, branch, checkpoint).await;
+    // Fill a whole history page. Neither a missing usage record nor output
+    // alone can measure the new prompt, even if the old reply was retained.
+    for _ in 0..256 {
+        append(&mut client, session.id, branch, said(Role::User, "More")).await;
+    }
+    append(
+        &mut client,
+        session.id,
+        branch,
+        said(Role::Assistant, "Okay"),
+    )
+    .await;
+    append(&mut client, session.id, branch, reply(0, 0, 7)).await;
+
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, _) = fixture.rpc(options, 1024 * 1024).await;
+    let pending = host
+        .call(json!({"id": "pending", "type": "get_session_stats"}))
+        .await;
+    let stats = data(&pending);
+    let window = stats["contextUsage"]["contextWindow"].as_u64().unwrap();
+    assert!(window > 0);
+    assert_eq!(
+        stats["contextUsage"],
+        json!({"contextWindow": window, "tokens": null, "percent": null})
+    );
+    assert_eq!(stats["tokens"]["total"], 40_031);
+
+    append(&mut client, session.id, branch, reply(1000, 10, 14)).await;
+    let (fresh, _) = host
+        .call_among_events(json!({"id": "fresh", "type": "get_session_stats"}))
+        .await;
+    let stats = data(&fresh);
+    assert_eq!(stats["contextUsage"]["tokens"], 1024);
+    assert_eq!(
+        stats["contextUsage"]["percent"],
+        1024.0 / window as f64 * 100.0
+    );
+    assert_eq!(stats["tokens"]["total"], 41_055);
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn the_last_assistant_text_passes_over_a_reply_that_only_calls_tools() {
     let (_listener, endpoint) = listener().await;
     let fixture = Fixture::new();

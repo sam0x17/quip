@@ -21,9 +21,11 @@ pub(super) fn masked_previews(mut items: Vec<QueuedInputPreview>) -> Vec<QueuedI
     // Keep the count and IDs. Hiding an entry would change which message
     // the blocked goal appears to own and could turn a list into a single item.
     for item in &mut items {
-        if crate::terminal::markers::marked(&item.preview) {
-            zeroize::Zeroize::zeroize(&mut item.preview);
-            item.preview.push_str("[Secret input hidden]");
+        for text in std::iter::once(&mut item.preview).chain(item.reply_during_tool.as_mut()) {
+            if crate::terminal::markers::marked(text) {
+                zeroize::Zeroize::zeroize(text);
+                text.push_str("[Secret input hidden]");
+            }
         }
     }
     items
@@ -42,6 +44,12 @@ impl App {
     pub(super) fn editable_queue(&self) -> Option<(SessionId, BranchId, &[QueuedInputPreview])> {
         let session = self.session.as_ref()?;
         let (branch, items) = self.input_queue.as_ref()?;
+        // Answered steering stays at the head until the tool finishes.
+        // Leave only pending inputs in the picker and its saved snapshot.
+        let first = items
+            .iter()
+            .position(|item| item.reply_during_tool.is_none())?;
+        let items = &items[first..];
         if *branch != self.branch.as_ref()?.id
             || *branch != session.active_branch
             || self.pending
@@ -49,8 +57,9 @@ impl App {
             || self.restoring_inputs
             || !self.editor.is_empty()
             || self.editing_queued().is_some()
-            || items.is_empty()
-            || items.iter().any(|item| item.id.is_none())
+            || items
+                .iter()
+                .any(|item| item.id.is_none() || item.reply_during_tool.is_some())
         {
             return None;
         }
@@ -171,7 +180,8 @@ impl App {
     }
 
     pub(super) fn sole_draft(items: &[QueuedInputPreview], draft: QueuedDraftId) -> bool {
-        matches!(items, [item] if item.id == Some(draft.input_id) && item.goal_id.is_none())
+        matches!(items, [item] if item.id == Some(draft.input_id)
+            && item.goal_id.is_none() && item.reply_during_tool.is_none())
     }
 
     pub(super) fn can_send_draft(&self, branch: BranchId, draft: QueuedDraftId) -> bool {
@@ -264,6 +274,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(draft.input_id),
                 goal_id: None,
@@ -323,6 +334,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(draft.input_id),
                 goal_id: None,
@@ -396,6 +408,7 @@ mod tests {
         let session_id = app.session.as_ref().unwrap().id;
         let branch_id = app.branch.as_ref().unwrap().id;
         let preview = QueuedInputPreview {
+            reply_during_tool: None,
             waiting_for_workspace: false,
             id: Some(draft.input_id),
             goal_id: None,
@@ -416,6 +429,18 @@ mod tests {
         assert_eq!(displayed[0].id, Some(draft.input_id));
         assert!(!displayed[0].preview.contains("fixture"));
         assert_eq!(displayed[1], second);
+        assert!(!app.can_send_draft(branch_id, draft));
+        let mut answered = preview.clone();
+        answered.reply_during_tool = Some("/secret fixture".into());
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![answered],
+        });
+        let displayed = &app.input_queue.as_ref().unwrap().1;
+        assert_eq!(
+            displayed[0].reply_during_tool.as_deref(),
+            Some("[Secret input hidden]")
+        );
         assert!(!app.can_send_draft(branch_id, draft));
         app.update(Update::InputQueue {
             branch_id,

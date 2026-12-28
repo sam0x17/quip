@@ -2,9 +2,9 @@ use super::*;
 use crate::rpc::test_daemon::session;
 use quip_types::{
     BlobRef, ChatModelPreferences, ChatModelState, GoalCard, GoalCheckpoint, GoalRecord,
-    GoalRevision, GoalRevisionKind, ModelRetry, NodeId, PreviewToolCall, QueuedInputPreview,
-    ReasoningLevel, RunLease, Session, SystemPatch, TokenUsage, ToolInvocationId, ToolOutcome,
-    TurnWait,
+    GoalRevision, GoalRevisionKind, ModelRetry, NodeId, PreviewToolCall, QueuedInputKind,
+    QueuedInputPreview, ReasoningLevel, RunLease, Session, SystemPatch, TokenUsage,
+    ToolInvocationId, ToolOutcome, TurnWait,
 };
 use serde_json::json;
 
@@ -1180,6 +1180,7 @@ fn chat_changes_write_their_records() {
     let mut chat = Chat::new();
     let queue = vec![
         QueuedInputPreview {
+            reply_during_tool: None,
             waiting_for_workspace: false,
             id: None,
             goal_id: None,
@@ -1187,6 +1188,7 @@ fn chat_changes_write_their_records() {
             preview: "stop".into(),
         },
         QueuedInputPreview {
+            reply_during_tool: None,
             waiting_for_workspace: false,
             id: None,
             goal_id: None,
@@ -1194,6 +1196,15 @@ fn chat_changes_write_their_records() {
             preview: "then this".into(),
         },
     ];
+    let mut answered = queue[0].clone();
+    answered.reply_during_tool = Some("Still building.".into());
+    answered.id = Some(NodeId::new());
+    let snapshot = shape::queue(vec![answered.clone(), queue[1].clone()]);
+    assert_eq!(
+        snapshot,
+        json!({"steering": [], "followUp": ["then this"],
+        "toolDialogue": [{"id": answered.id, "preview": "stop", "reply":"Still building."}]})
+    );
     let branch_id = chat.session.active_branch;
     let changed = chat.journal(
         Event::InputQueueChanged { branch_id },

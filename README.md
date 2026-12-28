@@ -31,6 +31,7 @@ Run `quip doctor` to check the installation.
 
 - **Daemon-owned chats.** The daemon owns every accepted turn. Use `/close` to leave saved work running and reattach later with `quip resume`.
 - **Goals and agents.** `/goal` keeps working toward an objective across turns. Delegated agents ask and answer questions over agent mail, and coding agents use separate Git worktrees by default.
+- **[Local images and music](https://github.com/sam0x17/quip/blob/main/docs/media.md).** Connect Z-Image-Turbo and [ACE Music](https://acemusic.ai) v1 Flash with `quip mcp media`. Open generated images in the terminal, ask a vision model to review them and save songs as FLAC.
 - **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
 - **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.
@@ -189,7 +190,11 @@ Use `/rename` to edit the current chat's name or type `/rename NAME`. Use `/move
 
 Use `/tree`, `/fork`, and `/clone` to manage history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While Quip works, press **Enter** to steer it. In a saved chat with room for a background job, Quip can move a long model shell command to the background, answer you and receive the command’s exit status later. Other tools, user shell commands and calls that cannot detach finish before the next reply. During generation, **Esc** sends pending steering immediately. **Tab** queues an ordinary message for the end of the turn. **Alt+Enter** also queues a follow-up. With the editor empty, press **Shift+Left** to edit a queued message. If several are waiting, select one with **↑** or **↓** and press **Enter** to edit it. **Esc** leaves the queue untouched. **Alt+Up** brings back all of them. Use `/pause` to pause even with steering pending.
+While Quip works, press **Enter** or **Tab** to send a message. If the model is generating, Quip delivers it as soon as the model is free. **Esc** interrupts generation to send pending messages now. Use **Alt+Enter** to explicitly hold a follow-up for the end of the turn.
+
+You can keep talking during a tool call. Quip can move a shell command into a free background slot. When a tool stays in the foreground, the model can answer in text while the tool runs. Actions wait for the real result. If the tool finishes before the reply, the model answers with the result available. Private entry and user shell commands keep their own controls.
+
+With the editor empty, press **Shift+Left** to edit a queued message. If several are waiting, select one with **↑** or **↓** and press **Enter** to edit it. **Esc** leaves the queue untouched. **Alt+Up** brings back all of them. Use `/pause` to pause even with steering pending.
 
 For a reminder or a recurring check, ask a saved chat to schedule one. For example, “Check the build every 14 minutes and report changes.” You can keep chatting or close the terminal. Quip saves the schedule and releases the model between checks. The daemon must be running to deliver a wake. If it misses several intervals, it delivers one catch-up check.
 
@@ -283,7 +288,9 @@ Press **Down** with an empty draft or click **[+]** in fullscreen to see each ag
 
 When **Esc** interrupts a chat, it also cancels its active agents. This works while the parent waits for them. Press **Ctrl+C** twice to stop the work and close, or **Ctrl+D** with an empty draft to leave it running. Scheduled reminders survive either choice. If the daemon stops responding, Quip waits up to five seconds for confirmation. Press **Ctrl+C** once more to detach immediately. If the stop or delivery is unconfirmed, check the chat and queue when you reconnect.
 
-While an agent writes in a shared checkout, the idle parent can still accept messages. **Sending** means the terminal is waiting for confirmation. **Queued until the shared directory is free** means the daemon saved your message. You can edit it with the shortcut shown under the queue or disconnect and let Quip deliver the messages together, in order. Stopping the child can free the directory and start this turn.
+You can talk to the parent while its child edits the shared checkout or runs a background command there. Quip tells the parent which children hold the advisory write lock. The parent keeps its usual tools and decides whether to coordinate edits, work in a separate worktree or write in the same checkout. Simultaneous edits can conflict.
+
+**Sending** means the terminal is waiting for confirmation. If another chat’s agent holds the directory or all run slots are busy, a queued message stays with the daemon. You can edit it with the shortcut under the queue or disconnect. Quip delivers saved messages in order.
 
 To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 
@@ -303,7 +310,7 @@ A single model can split its layers across two GPUs. In that layout, the parent 
 
 ### Models and context
 
-The eight-character bar at the left of the status line shows how much of the selected context window the latest prompt and reply used. The percentage sits beside the bar, followed by the chat’s token counters. `(auto)` means automatic compaction is on. On narrow screens, Quip hides the bar and keeps the percentage when space allows.
+The eight-character bar at the left of the status line shows how much of the selected context window the latest prompt and reply used. The percentage sits beside the bar, followed by the chat’s token counters. After a successful compaction, the footer shows `Compacted · awaiting count` until the next reply reports prompt usage. If a reconnect loads only part of the history and that page has no measurement or checkpoint, the footer shows `Awaiting context count`. The chat’s cumulative counters stay visible. `(auto)` means automatic compaction is on. On narrow screens, Quip hides the bar and keeps the percentage when space allows.
 
 The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/statistics` or `/session` for details.
 

@@ -170,6 +170,7 @@ impl App {
             items.insert(
                 index,
                 quip_types::QueuedInputPreview {
+                    reply_during_tool: None,
                     waiting_for_workspace,
                     id: Some(input_id),
                     kind: QueuedInputKind::Steering,
@@ -189,9 +190,6 @@ impl App {
         let run = self.run.as_ref()?;
         let preview = self.preview.as_ref()?;
         let (queued_branch, items) = self.input_queue.as_ref()?;
-        if items.first().is_some_and(|item| item.waiting_for_workspace) {
-            return None;
-        }
         if self.agent.is_some()
             || session.parent_id.is_some()
             || session.id != run.session_id
@@ -207,9 +205,12 @@ impl App {
             return None;
         }
         // Steering belongs to this branch even across goal attempts.
-        let first = items
-            .iter()
-            .find(|item| item.kind == QueuedInputKind::Steering)?;
+        let first = items.iter().find(|item| {
+            item.kind == QueuedInputKind::Steering && item.reply_during_tool.is_none()
+        })?;
+        if first.waiting_for_workspace {
+            return None;
+        }
         Some((preview, first.id?))
     }
 
@@ -487,11 +488,11 @@ impl App {
             return;
         }
         self.restore_queue_text(&items, true);
-        // The take emptied the branch's queue, so its lines go at once.
+        // A pause restores only messages the agent has yet to answer.
         if let Some((queued, previews)) = &mut self.input_queue
             && *queued == branch
         {
-            previews.clear();
+            previews.retain(|item| item.reply_during_tool.is_some());
         }
     }
 }

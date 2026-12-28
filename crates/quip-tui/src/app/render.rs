@@ -1389,8 +1389,8 @@ impl App {
         (document, prompts)
     }
 
-    /// The context the chat's last saved request used, its prompt and
-    /// reply, or 0 before any.
+    /// The prompt and reply tokens of the last measured request since
+    /// the latest checkpoint, or zero until the next measurement.
     pub(super) fn context_used(&self) -> u64 {
         self.usage.as_ref().map_or(0, |usage| {
             prompt_tokens(usage, self.model.as_deref()).saturating_add(usage.output)
@@ -1920,7 +1920,9 @@ impl App {
         let latest = self
             .preview
             .as_ref()
-            .filter(|preview| preview.usage.prompt(false) > 0)
+            // The last live preview can outlast the checkpoint, even on
+            // reconnect. Wait for a measured reply on the new context.
+            .filter(|preview| self.pending_context.is_none() && preview.usage.prompt(false) > 0)
             .map(|preview| {
                 (
                     &preview.usage,
@@ -1950,9 +1952,15 @@ impl App {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
-        let meter = context_meter(used, context, self.solid_glyphs());
+        let meter = if self.pending_context.is_some() {
+            Line::default()
+        } else {
+            context_meter(used, context, self.solid_glyphs())
+        };
         let reading_model = !self.show_default_model && self.models.state().is_none();
-        let context_stat = if reading_model {
+        let context_stat = if let Some(reason) = self.pending_context {
+            reason.to_owned()
+        } else if reading_model {
             "…".to_owned()
         } else if context == 0 {
             "?/0".to_owned()

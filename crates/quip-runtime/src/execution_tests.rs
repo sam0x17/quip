@@ -688,7 +688,7 @@ impl Fixture {
                 goal: None,
                 session_id: run.session_id,
                 directory: PathBuf::new(),
-                shared_writer: false,
+                shared_writer: None,
                 answering: false,
                 coordinated_turn: false,
                 lease,
@@ -1023,7 +1023,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
                 goal: None,
                 session_id: run.session_id,
                 directory: PathBuf::new(),
-                shared_writer: false,
+                shared_writer: None,
                 answering: false,
                 coordinated_turn: false,
                 lease,
@@ -1150,7 +1150,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
                 goal: None,
                 session_id: run.session_id,
                 directory: PathBuf::new(),
-                shared_writer: false,
+                shared_writer: None,
                 answering: false,
                 coordinated_turn: false,
                 lease,
@@ -1235,7 +1235,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
                 goal: None,
                 session_id: run.session_id,
                 directory: PathBuf::new(),
-                shared_writer: false,
+                shared_writer: None,
                 answering: false,
                 coordinated_turn: false,
                 lease,
@@ -2440,18 +2440,18 @@ async fn a_reattached_job_that_left_its_group_holds_the_workspace_until_exit() {
     let jobs = &fixture.supervisor.jobs;
     jobs.recover().await.unwrap();
     let other = SessionId::new();
-    assert!(jobs.occupies(other, root, true));
+    assert!(jobs.occupies(other, root, |_| true));
     let result = timeout(Duration::from_secs(5), jobs.kill_by_user(id))
         .await
         .unwrap();
     assert!(result.unwrap_err().to_string().contains("still running"));
     assert_eq!(liveness(&process), Liveness::Running);
     assert!(leader.try_wait().unwrap().is_none());
-    assert!(jobs.occupies(other, root, true));
+    assert!(jobs.occupies(other, root, |_| true));
     drop(worker.stdin.take());
     assert!(worker.wait().unwrap().success());
     timeout(Duration::from_secs(5), async {
-        while jobs.occupies(other, root, true) {
+        while jobs.occupies(other, root, |_| true) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

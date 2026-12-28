@@ -122,7 +122,8 @@ impl Totals {
 
     /// Counts the nodes of a new window of the active branch that follow the
     /// last node counted, or all of them when it is not in the window.
-    pub(super) fn read(&mut self, nodes: &[ConversationNode]) {
+    /// Returns true when the previously counted tail falls before a gap.
+    pub(super) fn read(&mut self, nodes: &[ConversationNode]) -> bool {
         let start = self
             .tail
             .and_then(|tail| nodes.iter().position(|node| node.id == tail))
@@ -144,6 +145,7 @@ impl Totals {
             }
         }
         self.tail = nodes.last().map(|node| node.id).or(self.tail);
+        gap
     }
 
     /// What the footer shows for the chat `session`: the worker's totals
@@ -558,6 +560,89 @@ mod tests {
         assert!(footer(&mut app).starts_with("?/0 counting… ↑90 ↓10 "));
         app.update(totals(id, None, false));
         assert!(footer(&mut app).starts_with("?/0 partial ↑7 ↓2 "));
+    }
+
+    #[test]
+    fn a_checkpoint_hides_stale_context_until_the_next_measured_reply() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.display.context_tokens = 262_144;
+        chat_model_update(&mut app, &state, None);
+        let previous = usage(196_608, 4096, 180_224, 0);
+        read(&mut app, vec![reply(previous.clone())]);
+        let screen = drawn_screen(&mut app, 180, 24);
+        assert!(
+            screen.contains("76.6%") && screen.contains("CH91.7%"),
+            "{screen}"
+        );
+
+        let run = super::super::tests::running(&app);
+        app.preview = Some(quip_types::TurnPreview {
+            steerable: true,
+            settled_tools: None,
+            cache_apart: Some(false),
+            lease: run.lease(),
+            stream_id: "old".into(),
+            revision: 2,
+            phase: quip_types::TurnPhase::Compacting,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: previous,
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            summarized_bytes: None,
+            prefill: None,
+            wait: None,
+        });
+        read(
+            &mut app,
+            vec![NodePayload::Compaction {
+                summary: "Saved".into(),
+                first_kept: None,
+                source_revision: 1,
+                system_checkpoint: Default::default(),
+                controller_notes: None,
+            }],
+        );
+        let screen = drawn_screen(&mut app, 180, 24);
+        assert!(screen.contains("Compacted · awaiting count"), "{screen}");
+        assert!(
+            !screen.contains("76.6%") && !screen.contains("CH91.7%"),
+            "{screen}"
+        );
+        assert_eq!(app.context_used(), 0);
+        assert_eq!(
+            app.totals.shown(app.session.as_ref().map(|s| s.id)).input,
+            16_384
+        );
+
+        // A visible page can contain both the checkpoint and the old reply.
+        reattach(&mut app);
+        chat_model_update(&mut app, &state, None);
+        read(&mut app, vec![reply(usage(0, 13, 0, 0))]);
+        assert!(drawn_screen(&mut app, 180, 24).contains("Compacted · awaiting count"));
+        // Reconnect after the checkpoint has scrolled out of the newest
+        // page. The client can no longer say why the count is missing.
+        read(&mut app, vec![reply(usage(0, 1, 0, 0)); 100]);
+        reattach(&mut app);
+        chat_model_update(&mut app, &state, None);
+        let screen = drawn_screen(&mut app, 180, 24);
+        assert!(
+            screen.contains("Awaiting context count") && !screen.contains("0.0%"),
+            "{screen}"
+        );
+
+        read(&mut app, vec![reply(usage(40_960, 2048, 32_768, 0))]);
+        let screen = drawn_screen(&mut app, 180, 24);
+        assert!(
+            screen.contains("16.4%") && !screen.contains("awaiting count"),
+            "{screen}"
+        );
+        assert_eq!(app.context_used(), 43_008);
     }
 
     #[test]

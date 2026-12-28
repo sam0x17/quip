@@ -184,6 +184,14 @@ exported.
 | `read_blob` | Supply `blob` with `sha256`, `bytes` and `mimeType`, optional byte `offset` and `length` of 1 to 65,536. Decode `base64` and advance by the decoded size. |
 | `get_events` | Native journal events after required `after`, oldest first, and the chat's `head`. Optional `limit` up to 256. |
 
+`get_session_stats` counts `tokens` across the whole chat, including earlier
+branches and compacted history. When the context window is known,
+`contextUsage` reports the latest measured assistant reply on the active
+branch. Its `tokens` include the prompt and output, and `percent` gives
+their share of `contextWindow`. After a compaction checkpoint, `tokens` and
+`percent` inside `contextUsage` are JSON `null` until a new reply records a
+prompt count. A new chat starts at zero.
+
 For `get_messages`, `get_entries` and `get_tree`, request `blobs` equal to
 `ref` to avoid inlining large bodies. Page a large result after `too_large`.
 When a system section is missing or corrupt, `get_entries` and `get_tree`
@@ -203,7 +211,12 @@ and event images use references. Events from a journal commit share its
 - `tool_execution_start` and `tool_execution_end` describe model tools.
   `bash_execution_update` carries a user shell request's `id` and `delta`.
   A `gap` means to consult the final output. `queue_update` reports pending
-  inputs. `compaction_start` and `compaction_end` report checkpoint work.
+  inputs. During a tool call, `queue_update` and `get_queue` can also include
+  `toolDialogue`, an ordered list of delivered messages with `id`, `preview`
+  and `reply`. An empty reply shares the next answer. These messages do
+  not count toward `pendingMessageCount`. They move to history after the
+  tool results arrive. Match the user message by ID to avoid duplicates.
+  `compaction_start` and `compaction_end` report checkpoint work.
 - `run_wait` names the current delay before a model request in `wait.kind`.
   It can be `queued` (with `ahead`), `engine`, `model` or `codex_calibration`.
   A null `wait` clears it. Ignore unfamiliar kinds.

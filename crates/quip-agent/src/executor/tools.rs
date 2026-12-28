@@ -98,8 +98,9 @@ impl Executor {
         existing: Option<&ToolInvocation>,
         review: history::review::Progress,
         mut fresh: Option<Box<super::secret::Pending>>,
-        (cancellation, stop): (Cancellation, &Cancellation),
+        (cancellation, stop, goal_stop): (Cancellation, &Cancellation, Option<&Cancellation>),
         answer: Option<AnswerTools>,
+        boundary_policy: Option<CompactionPolicy>,
         neutralised: Option<&'static [&'static str]>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
@@ -362,7 +363,12 @@ impl Executor {
         if protection.as_ref().is_some_and(|p| p.private()) {
             context.jobs = None;
         }
+        // A detachable shell gets first choice of a real background
+        // handoff. Only a refused handoff needs the foreground listener.
+        let foreground = (context.jobs.is_some() && name == "bash")
+            .then(|| Arc::new(tokio::sync::Notify::new()));
         context.process_observer = Arc::new(JournalObserver {
+            foreground: foreground.clone(),
             journal: self.journal.clone(),
             lease,
             tool: tool.id,
@@ -377,6 +383,14 @@ impl Executor {
         // The worker owns the journal through effect cleanup AND settlement.
         // Dropping its caller cancels the token; the worker still records its
         // observed result (or finds that the runtime already fenced its lease).
+        // The existing shell handoff normally answers first. If the job
+        // table is full, the same dialogue path still works in foreground.
+        let id = tool.id;
+        let interactive = !self.delegated && answer.is_none() && !protected;
+        // Observe the effect itself, not the time spent committing its
+        // result. The worker still owns settlement on every exit path.
+        let (dispatch, dispatched) = tokio::sync::oneshot::channel();
+        let (finished, effect_done) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(handoff.scope(move || async move {
                 let execute_span = perf::span(perf::Kind::ToolExecute);
@@ -408,6 +422,7 @@ impl Executor {
                     || owner.secrets.as_deref().is_some_and(|s| {
                         s.matches_active(&name) || s.matches_active_json(&arguments)
                     }));
+                let _ = dispatch.send(());
                 let result = if privacy_denied {
                     Err(ToolError::Refused("Private entry changed before dispatch. No tool ran.".into()))
                 } else if let Some(refused) = refused {
@@ -460,6 +475,7 @@ impl Executor {
                         .await;
                     owner.sync_after_native_tool(&name, edits_notes, result)
                 };
+                let _ = finished.send(());
                 // Protected operations deliberately change the filter and
                 // return only fixed status or a public reference.
                 let protection = if protected { None } else { protection.as_deref() };
@@ -484,9 +500,23 @@ impl Executor {
                 (worker_branch, outcome)
             }))
         });
-        let (updated, outcome) = worker
-            .await
-            .map_err(|error| ExecutorError::Worker(error.to_string()))?;
+        if interactive {
+            let dialogue = Box::pin(async {
+                if dispatched.await.is_ok() {
+                    self.talk_during_tool(lease, branch, id, foreground, boundary_policy, stop)
+                        .await;
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = effect_done => {},
+                () = goal_stop.unwrap_or(stop).cancelled() => {},
+                () = dialogue => {},
+            }
+        }
+        let result = worker.await;
+        let (updated, outcome) =
+            result.map_err(|error| ExecutorError::Worker(error.to_string()))?;
         drop(guard);
         *branch = updated;
         outcome
@@ -871,11 +901,18 @@ impl Drop for ToolDropGuard {
 }
 
 struct JournalObserver {
+    foreground: Option<Arc<tokio::sync::Notify>>,
     journal: Arc<dyn Journal>,
     lease: RunLease,
     tool: ToolInvocationId,
 }
 impl ProcessObserver for JournalObserver {
+    fn retained_in_foreground(&self) {
+        if let Some(ready) = &self.foreground {
+            ready.notify_one();
+        }
+    }
+
     fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_> {
         Box::pin(async move {
             let execution = self

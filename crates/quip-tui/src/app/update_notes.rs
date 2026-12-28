@@ -123,6 +123,13 @@ const EDITIONS: &[&[&str]] = &[
         "Quip can check this chat’s running background jobs.",
         "Use /ps to list them or /stop JOB to end one.",
     ],
+    &[
+        "Use quip mcp media for optional local image and music tools.",
+        "Open generated images inline and ask a vision model to review them.",
+        "Talk to a parent while its child edits the same checkout.",
+        "Enter and Tab send during long tools. Alt+Enter holds a follow-up.",
+        "After compaction, the footer waits for a fresh context count.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
