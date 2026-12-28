@@ -12,7 +12,7 @@ use crate::settings::ProvidersSettings;
 use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings};
 use quip_agent::{
     compaction::{self, ConfiguredPrompt, ContextOverrides, FixedContextCosts, SystemTokenCache},
-    context::SystemState,
+    context::{ContextEstimator, ExternalEstimator, LocalEstimator, SystemState},
     executor::{
         InferenceFuture, InferenceRoute, InferenceRouter, RouteTurn, Routing,
         coordinated_tool_definitions,
@@ -1663,6 +1663,17 @@ impl ExternalModel<'_> {
     }
 }
 
+/// The costs of a memory review checkpoint, without acquiring an inference route.
+pub(super) enum ReviewContext {
+    Checking,
+    Unavailable,
+    Ready {
+        policy: CompactionPolicy,
+        estimator: Box<dyn ContextEstimator>,
+        images: Option<ImageTokenProfile>,
+    },
+}
+
 /// The models one chat can select now: the daemon's, then the Claude and
 /// Codex models its configurations list.
 struct ChatView {
@@ -2146,22 +2157,103 @@ impl ChatInference {
     /// ceiling under it. An external model's route carries its own policy
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
-        let (limit, ceiling, _) = self.context_ceilings_and_images(id).await?;
-        Ok((limit, ceiling))
-    }
-
-    /// A memory checkpoint has no inference route. Use the same selected
-    /// model for its context window and its ability to read retained images.
-    pub(super) async fn context_ceilings_and_images(
-        &self,
-        id: SessionId,
-    ) -> quip_store::Result<(u64, u64, bool)> {
         let (preferences, observed) = self.preferences_with_window(id).await?;
         let view = self.view();
         let (model, _) = self.selection(&view, &preferences);
-        let context = self.context_of(&model.id);
-        let target = context.target(&model.id, &preferences, observed.as_ref());
-        Ok((context.limit, context.effective(target), model.images))
+        Ok(self.local_ceilings(&model.id, &preferences, observed.as_ref()))
+    }
+
+    fn local_ceilings(
+        &self,
+        model: &str,
+        preferences: &ChatModelPreferences,
+        observed: Option<&(String, u64)>,
+    ) -> (u64, u64) {
+        let context = self.context_of(model);
+        let target = context.target(model, preferences, observed);
+        (context.limit, context.effective(target))
+    }
+
+    /// Size the review for the parent at installation time. The picker
+    /// can fall back to a local row while a saved provider is unavailable.
+    /// Never commit a checkpoint on that fallback.
+    pub(super) async fn review_context(
+        &self,
+        id: SessionId,
+        replay_thinking: bool,
+    ) -> quip_store::Result<ReviewContext> {
+        let (preferences, observed) = self.preferences_with_window(id).await?;
+        let view = self.view();
+        if let Some(saved) = preferences.model.as_deref()
+            && view.unavailable(&preferences).is_some()
+        {
+            let checking = if saved.starts_with(CLAUDE_PREFIX) {
+                view.claude
+                    .as_ref()
+                    .is_some_and(|r| r.status().is_checking())
+            } else {
+                view.codex
+                    .as_ref()
+                    .is_some_and(|r| r.status().is_checking())
+            };
+            return Ok(if checking {
+                ReviewContext::Checking
+            } else {
+                ReviewContext::Unavailable
+            });
+        }
+        if view.models.is_empty() {
+            return Ok(ReviewContext::Unavailable);
+        }
+        let (model, _) = self.selection(&view, &preferences);
+        let base = self.context.policy;
+        let Some(external) = view.external(&model.id) else {
+            let (limit, ceiling) = self.local_ceilings(&model.id, &preferences, observed.as_ref());
+            let Ok((_, mut policy)) = base.with_ceilings(Some(limit), Some(ceiling)) else {
+                return Ok(ReviewContext::Unavailable);
+            };
+            policy.replay_thinking = replay_thinking;
+            return Ok(ReviewContext::Ready {
+                policy,
+                estimator: Box::new(LocalEstimator::new(replay_thinking)),
+                images: model.images.then_some(self.provider.profile().image_tokens),
+            });
+        };
+
+        let Some(mut policy) = external.policy(external.ceiling(&preferences), base.overrides)
+        else {
+            return Ok(ReviewContext::Unavailable);
+        };
+        policy.replay_thinking = replay_thinking;
+        let (counter, profile) = match external {
+            ExternalModel::Claude(_) => (
+                TokenCounter::ClaudeEstimate,
+                model
+                    .external
+                    .as_ref()
+                    .and_then(|info| info.image_tier)
+                    .and_then(ImageTokenProfile::for_image_tier)
+                    .unwrap_or(ImageTokenProfile::AnthropicHighRes),
+            ),
+            ExternalModel::Codex(codex) => {
+                let Some(profile) = view
+                    .codex
+                    .as_ref()
+                    .and_then(|r| r.review_image_profile(codex))
+                else {
+                    return Ok(ReviewContext::Unavailable);
+                };
+                (TokenCounter::OpenAiEstimate, profile)
+            }
+        };
+        // Planning calls request_tokens. A detached estimator leaves
+        // the real chat's last request and usage anchor unchanged.
+        let estimator = ExternalEstimator::new(model.id.clone(), counter, Arc::default());
+        Ok(ReviewContext::Ready {
+            policy,
+            estimator: Box::new(estimator),
+            images: model.images.then_some(profile),
+        })
     }
 
     /// These preferences were already accepted in the draft. Recheck the
@@ -3500,6 +3592,17 @@ mod tests {
 
     #[tokio::test]
     async fn memory_review_uses_the_parent_models_image_support_and_context() {
+        async fn context(chat: &ChatInference, parent: SessionId) -> (u64, bool) {
+            let ReviewContext::Ready { policy, images, .. } =
+                chat.review_context(parent, false).await.unwrap()
+            else {
+                panic!("expected a local review")
+            };
+            assert!(!policy.replay_thinking);
+            assert!(policy.external_trigger.is_none());
+            (policy.context_window, images.is_some())
+        }
+
         let (journal, parent) = journal_with_chat().await;
         let mut chat = inference(vec![
             ChatModel {
@@ -3513,15 +3616,9 @@ mod tests {
         ]);
         chat.journal = journal;
         let (limit, ceiling) = chat.context_ceilings(parent).await.unwrap();
-        assert_eq!(
-            chat.context_ceilings_and_images(parent).await.unwrap(),
-            (limit, ceiling, true)
-        );
+        assert_eq!(context(&chat, parent).await, (ceiling, true));
         chat.default_model = Some("text".into());
-        assert_eq!(
-            chat.context_ceilings_and_images(parent).await.unwrap(),
-            (limit, ceiling, false)
-        );
+        assert_eq!(context(&chat, parent).await, (ceiling, false));
         chat.default_model = Some("vision".into());
         let preferences = ChatModelPreferences {
             model: Some("text".into()),
@@ -3533,9 +3630,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            chat.context_ceilings_and_images(parent).await.unwrap(),
-            (limit, 65_536, false)
+            chat.context_ceilings(parent).await.unwrap(),
+            (limit, 65_536)
         );
+        assert_eq!(context(&chat, parent).await, (65_536, false));
     }
 
     #[test]
@@ -4192,6 +4290,40 @@ mod tests {
         (inference, session)
     }
 
+    #[tokio::test]
+    async fn memory_review_does_not_open_a_login_or_change_the_parent_model() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut chat, parent) = pending_codex_chat(&root).await;
+        let id = "codex/gpt-5.5";
+        let preferences = ChatModelPreferences {
+            model: Some(id.into()),
+            ..ChatModelPreferences::default()
+        };
+        chat.journal
+            .call(move |store| store.set_chat_model_preferences(parent, preferences, 2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            chat.review_context(parent, true).await.unwrap(),
+            ReviewContext::Unavailable
+        ));
+        let listing = chat.external.take().unwrap().codex();
+        assert!(listing.model(id).is_some());
+        assert_eq!(listing.status().transport.unwrap().kind, "codex_login");
+        // The saved provider is now absent. The local default cannot
+        // stand in for it. An actual local row with the same ID can.
+        assert!(matches!(
+            chat.review_context(parent, true).await.unwrap(),
+            ReviewContext::Unavailable
+        ));
+        chat.models = vec![chat_model(id, "fixture", true)].into();
+        let ReviewContext::Ready { policy, .. } = chat.review_context(parent, true).await.unwrap()
+        else {
+            panic!("expected the matching local row")
+        };
+        assert!(policy.external_trigger.is_none());
+    }
+
     /// Listing a chat's models and routing its local model never connect
     /// to the user's Codex daemon; only a request for a Codex model reads
     /// the login through it (CP §3.1, §3.4). The daemon's socket looks
@@ -4248,13 +4380,9 @@ mod tests {
         assert_eq!(login(), ("codex.pipe_daemon_not_running".into(), None));
     }
 
-    /// With the default settings a configured Claude and Codex are listed
-    /// beside the local model, but the chat stays on the local model, even
-    /// when every local row is hidden behind a reserved prefix; an
-    /// unconfigured provider lists nothing and hides nothing.
-    #[tokio::test]
-    async fn default_settings_list_claude_and_codex_but_select_the_local_model() {
-        let root = tempfile::tempdir().unwrap();
+    fn configured_providers(
+        root: &tempfile::TempDir,
+    ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         let home = root.path().join("home");
         let codex_home = root.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
@@ -4265,6 +4393,10 @@ mod tests {
             serde_json::json!({"models": [{
                 "slug": "gpt-5.5", "display_name": "GPT-5.5", "context_window": 272_000,
                 "visibility": "list", "priority": 1, "supported_in_api": true,
+            }, {
+                "slug": "gpt-text", "display_name": "Text", "context_window": 272_000,
+                "visibility": "list", "priority": 2, "supported_in_api": true,
+                "input_modalities": ["text"],
             }]})
             .to_string(),
         )
@@ -4280,25 +4412,103 @@ mod tests {
             ),
         )
         .unwrap();
-        let configured = vec![
-            ("HOME".into(), home.clone().into()),
-            ("CODEX_HOME".into(), codex_home.clone().into()),
+        vec![
+            ("HOME".into(), home.into()),
+            ("CODEX_HOME".into(), codex_home.into()),
             ("PATH".into(), "/nonexistent".into()),
             ("ANTHROPIC_API_KEY".into(), "sk-ant-test-key".into()),
             ("GATEWAY_KEY".into(), "gateway-test-key".into()),
-        ];
-        let chat = |variables: Vec<(std::ffi::OsString, std::ffi::OsString)>, local: &str| {
-            let external = ExternalChat {
-                providers: Arc::new(ExternalProviders::with_state(&root.path().join("state"))),
-                environment: ChatEnvironment::stored(
-                    EnvironmentId::new(),
-                    root.path().to_owned(),
-                    variables,
-                ),
-                settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
-            };
-            inference(vec![chat_model(local, "oMLX", true)]).with_external(Some(external))
+        ]
+    }
+
+    fn provider_chat(
+        root: &tempfile::TempDir,
+        variables: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        local: &str,
+    ) -> ChatInference {
+        let external = ExternalChat {
+            providers: Arc::new(ExternalProviders::with_state(&root.path().join("state"))),
+            environment: ChatEnvironment::stored(
+                EnvironmentId::new(),
+                root.path().to_owned(),
+                variables,
+            ),
+            settings: ProvidersSource::Fixed(Arc::new(ProvidersSettings::default())),
         };
+        inference(vec![chat_model(local, "oMLX", true)]).with_external(Some(external))
+    }
+
+    #[tokio::test]
+    async fn memory_review_uses_each_external_window_counter_and_image_profile() {
+        use quip_agent::context::counters::count_message;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut chat = provider_chat(&root, configured_providers(&root), "qwen");
+        let (journal, parent) = journal_with_chat().await;
+        chat.journal = journal;
+        chat.context.policy = chat.context.policy.with_overrides(ContextOverrides {
+            keep_recent: Some(1_234),
+            ..Default::default()
+        });
+        let message = Message::text(Role::User, "review".repeat(512));
+        for (id, ceiling, counter, profile) in [
+            (
+                "claude/claude-opus-5-5",
+                200_000,
+                TokenCounter::ClaudeEstimate,
+                Some(ImageTokenProfile::AnthropicHighRes),
+            ),
+            (
+                "codex/gpt-5.5",
+                131_072,
+                TokenCounter::OpenAiEstimate,
+                Some(ImageTokenProfile::OpenAiResponses),
+            ),
+            (
+                "codex/gpt-text",
+                131_072,
+                TokenCounter::OpenAiEstimate,
+                None,
+            ),
+        ] {
+            let mut preferences = chat.preferences(parent).await.unwrap();
+            preferences.model = Some(id.into());
+            preferences.context_tokens = Some(65_536);
+            preferences.context_by_model.insert(id.into(), ceiling);
+            chat.journal
+                .call(move |store| store.set_chat_model_preferences(parent, preferences, 2))
+                .await
+                .unwrap();
+            let ReviewContext::Ready {
+                policy,
+                estimator,
+                images,
+            } = chat.review_context(parent, false).await.unwrap()
+            else {
+                panic!("expected a review on {id}")
+            };
+            assert_eq!(policy.context_window, ceiling);
+            assert!(policy.external_trigger.is_some());
+            assert_eq!(policy.keep_recent_tokens, 1_234);
+            assert!(!policy.replay_thinking);
+            assert_eq!(images, profile);
+            assert_eq!(
+                estimator.message_tokens(&message),
+                count_message(counter, &message)
+            );
+        }
+    }
+
+    /// With the default settings a configured Claude and Codex are listed
+    /// beside the local model, but the chat stays on the local model, even
+    /// when every local row is hidden behind a reserved prefix; an
+    /// unconfigured provider lists nothing and hides nothing.
+    #[tokio::test]
+    async fn default_settings_list_claude_and_codex_but_select_the_local_model() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = configured_providers(&root);
+        let home = root.path().join("home");
+        let chat = |variables, local: &str| provider_chat(&root, variables, local);
         let (journal, session) = journal_with_chat().await;
 
         let inference = chat(configured.clone(), "qwen");

@@ -366,6 +366,10 @@ async fn only_an_explicit_spawn_request_shares_the_parent_notes() {
 
 async fn legacy_chat(fixture: &Fixture, client: &mut Client) -> (Session, String) {
     let session = fixture.session(client).await;
+    seed_legacy_chat(session, client).await
+}
+
+async fn seed_legacy_chat(session: Session, client: &mut Client) -> (Session, String) {
     for (revision, role, text) in [
         (0, Role::User, "Remember the historical reader."),
         (1, Role::Assistant, "Previously verified: cedar-stream."),
@@ -403,6 +407,116 @@ async fn legacy_chat(fixture: &Fixture, client: &mut Client) -> (Session, String
     assert!(prompt.contains("next_after") && prompt.contains("MEMORY.md"));
     assert!(agents::list(client, session.id).await.is_empty());
     (session, prompt)
+}
+
+#[tokio::test]
+async fn review_keeps_the_external_parents_tail_after_a_model_switch_without_another_request() {
+    Box::pin(exercise_review_switch()).await;
+}
+
+async fn exercise_review_switch() {
+    use claude::fake_providers::FakeAnthropic;
+    use quip_runtime::settings::{ClaudeTransportSetting, ProviderEnabled};
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let remote = FakeAnthropic::start().await;
+    let mut config = claude::local_config(&endpoint);
+    config.providers.claude.enabled = ProviderEnabled::On;
+    config.providers.claude.transport = ClaudeTransportSetting::Direct;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = fixture._directory.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let environment = claude::environment(
+        &home,
+        &[
+            ("ANTHROPIC_BASE_URL", &remote.base_url()),
+            ("ANTHROPIC_AUTH_TOKEN", "fixture-only"),
+        ],
+    );
+    let parent = fixture
+        .session_with_environment(&mut client, environment)
+        .await;
+    let (parent, prompt) = seed_legacy_chat(parent, &mut client).await;
+    let ServerResult::MemoryMigrationDecided {
+        agent_id: Some(child),
+    } = ask(
+        &mut client,
+        ClientAction::DecideMemoryMigration {
+            session_id: parent.id,
+            prompt,
+            run: true,
+        },
+    )
+    .await
+    else {
+        panic!("expected an approved reviewer")
+    };
+    let (mut stream, _) = Box::pin(wire(&listener)).await;
+    reply(&mut stream, &tool("overview", "read_history", json!({}))).await;
+    let (mut stream, page) = Box::pin(wire(&listener)).await;
+    assert!(child_permissions::last_result(&page).contains("willow-stream"));
+
+    let before = claude::state(&mut client, parent.id).await;
+    let selected = claude::change(
+        &mut client,
+        &before,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Context(Some(200_000)),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.display.context_tokens, 200_000);
+    // This new message must survive. At the local 4,096-token tail or
+    // with the local byte estimate it would crowd out the earlier turns.
+    // The parent now has a 12,500-token tail and counts about 6,300 here.
+    let later = NodeId::new();
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id: parent.id,
+                branch_id: parent.active_branch,
+                expected_revision: 4,
+                id: later,
+                payload: NodePayload::Message(Message::text(
+                    Role::User,
+                    "More context. ".repeat(1_150),
+                )),
+                lease: None,
+                consume_mail: None,
+            }))),
+        )
+        .await,
+    );
+    reply(&mut stream, &tool(
+        "handoff", "finish_memory_review",
+        json!({"summary": "Historical queries use cedar-stream. Live queries use willow-stream."}),
+    )).await;
+    let (mut stream, accepted) = Box::pin(wire(&listener)).await;
+    assert!(child_permissions::last_result(&accepted).contains("Draft accepted"));
+    agents::say(&mut stream, "Reviewed the branch.").await;
+    agents::child_at(&mut client, child, AgentState::Complete).await;
+    let nodes = bounded(async {
+        loop {
+            let nodes = history(&mut client, parent.active_branch).await;
+            if nodes.len() > 5 {
+                break nodes;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(nodes.len(), 6);
+    assert_eq!(nodes[4].id, later);
+    let NodePayload::Compaction { first_kept, .. } = &nodes[5].payload else {
+        panic!("expected a review checkpoint")
+    };
+    assert_eq!(*first_kept, Some(nodes[1].id));
+    assert!(remote.requests().is_empty());
+    daemon.stop().await;
 }
 
 #[tokio::test]

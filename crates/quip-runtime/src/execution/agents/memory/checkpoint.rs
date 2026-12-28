@@ -2,9 +2,9 @@
 //! newer messages and commits a revision-fenced checkpoint. A normal result
 //! message, a note on disk or an imported conversation cannot request one.
 use super::*;
+use crate::execution::chat_models::ReviewContext;
 use quip_agent::{
     compaction::{self, plan_review_checkpoint, prepare_review_checkpoint},
-    context::LocalEstimator,
     executor::{ImageSizes, ReviewPages, blocked_image_costs, context_costs, load_context},
 };
 
@@ -246,23 +246,29 @@ impl Supervisor {
         let inference = self
             .chat_inference_for(&self.journal, &turn)
             .with_external(external);
-        let (limit, ceiling, images) = inference.context_ceilings_and_images(parent).await?;
-        let mut policy = turn.policy;
-        policy.replay_thinking = options.replay_thinking;
-        let Ok((_, policy)) = policy.with_ceilings(Some(limit), Some(ceiling)) else {
-            return Ok(Outcome::Incomplete);
+        let (policy, estimator, images) = match inference
+            .review_context(parent, options.replay_thinking)
+            .await?
+        {
+            ReviewContext::Checking => return Ok(Outcome::Waiting),
+            ReviewContext::Unavailable => return Ok(Outcome::Incomplete),
+            ReviewContext::Ready {
+                policy,
+                estimator,
+                images,
+            } => (policy, estimator, images),
         };
-        let estimator = LocalEstimator::for_policy(policy);
-        let mut costs = if self.images_blocked() || !images {
-            blocked_image_costs(&loaded.projection, estimator)
-        } else {
+        let estimator = estimator.as_ref();
+        let mut costs = if let Some(profile) = images.filter(|_| !self.images_blocked()) {
             context_costs(
                 &loaded.projection,
                 &self.blobs,
-                self.config.provider.profile().image_tokens,
+                profile,
                 estimator,
                 &mut ImageSizes::default(),
             )
+        } else {
+            blocked_image_costs(&loaded.projection, estimator)
         };
         costs.fixed.other = costs
             .fixed

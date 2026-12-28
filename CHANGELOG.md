@@ -1377,6 +1377,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A memory review now uses the parent chat’s selected external model,
+  context window and image costs when it saves the final summary.
+  Switching models during a review keeps new messages in context.
 - Text-only models can keep chatting after showing an image. Quip keeps
   the preview in the chat and tells the model it was saved.
 - After compaction, the footer waits for a new context count before

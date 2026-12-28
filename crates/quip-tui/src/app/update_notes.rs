@@ -144,6 +144,10 @@ const EDITIONS: &[&[&str]] = &[
         "Text-only models can show you PNGs and continue the conversation.",
         "Performance reports now show how soon streamed text appears.",
     ],
+    &[
+        "Memory reviews use the parent chat’s current model and context window.",
+        "Messages you send during a review stay in context.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

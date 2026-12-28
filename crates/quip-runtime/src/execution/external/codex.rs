@@ -34,6 +34,7 @@ use quip_external_config::{
 };
 use quip_models::{
     external::http::{EndpointKey, Family, HttpPlan, ResponsesEndpoint},
+    vision::ImageTokenProfile,
     wire::{
         codex_pipe::{
             CatalogFile, CodexPipe, CodexPipeProvider, CodexPipeSettings as PipeRouteSettings,
@@ -71,6 +72,10 @@ pub(crate) struct CodexModel {
 }
 
 impl CodexModel {
+    fn transport<'a>(&'a self, ready: &'a ReadyCodex) -> &'a CodexTransport {
+        self.companion.as_deref().unwrap_or(&ready.transport)
+    }
+
     fn context(&self) -> &ModelContext {
         self.row
             .context
@@ -261,6 +266,27 @@ impl CodexResolution {
 
     pub(crate) fn model(&self, id: &str) -> Option<&CodexModel> {
         self.models().iter().find(|model| model.row.id == id)
+    }
+
+    /// Match the selected transport without opening a thread or reading a
+    /// login. A provisional listing can change when the login is read.
+    pub(in crate::execution) fn review_image_profile(
+        &self,
+        model: &CodexModel,
+    ) -> Option<ImageTokenProfile> {
+        let CodexState::Ready(ready) = &self.state else {
+            return None;
+        };
+        if self.pipe.login_pending {
+            return None;
+        }
+        Some(match model.transport(ready) {
+            CodexTransport::Direct(_) => ImageTokenProfile::OpenAiResponses,
+            CodexTransport::Pipe(route) => route
+                .catalog
+                .image_detail(&model.external().wire_model)
+                .token_profile(),
+        })
     }
 
     /// The credential values a chat's redactor removes, with the values its
@@ -1464,7 +1490,7 @@ impl ExternalProviders {
             .filter(|_| effort.as_deref() != Some("none"));
         let wire = model.external().wire_model.clone();
         let mut notices = Vec::new();
-        let (provider, permit) = match model.companion.as_deref().unwrap_or(&ready.transport) {
+        let (provider, permit) = match model.transport(ready) {
             CodexTransport::Direct(provider) => {
                 let responses = ResponsesSettings {
                     effort,
@@ -2034,11 +2060,19 @@ mod tests {
             assert_eq!(pipe.provider_id, "gateway");
             assert!(pipe.catalog.lite(&info.wire_model));
             assert!(!pipe.catalog.lists("gpt-5.5"));
+            assert_eq!(
+                resolution.review_image_profile(model),
+                Some(ImageTokenProfile::OpenAiOriginal)
+            );
             let step = route(&providers, &environment, &resolution, id);
             assert!(matches!(step.provider, ModelProvider::CodexPipe(_)));
             assert_eq!(step.notices.len(), 1);
         }
         for id in ["codex/gpt-5.5", "codex/other-extra"] {
+            assert_eq!(
+                resolution.review_image_profile(resolution.model(id).unwrap()),
+                Some(ImageTokenProfile::OpenAiResponses)
+            );
             let step = route(&providers, &environment, &resolution, id);
             assert!(matches!(step.provider, ModelProvider::Responses(_)));
             assert!(step.notices.is_empty());
