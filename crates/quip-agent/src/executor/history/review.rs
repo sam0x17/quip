@@ -174,7 +174,7 @@ impl Progress {
         let next = if self.submitted {
             "Handoff received. End now with a brief report of changes and gaps."
         } else if self.exhausted && checkpoint {
-            "End of overview. Finish relevant lookups, reconcile MEMORY.md, then call finish_memory_review with the parent handoff before ending."
+            "End of overview. Finish relevant lookups, reconcile MEMORY.md, then call finish_memory_review with the parent handoff before ending. Lead with ## Pending work when applicable. Keep every unfinished request on a separate '- [stable-key] task, status and next check' line. Use DONE plus the verified result, or CANCEL plus the exact user line cancelling or replacing it. Leave a blank line after the list."
         } else if self.exhausted {
             "End of overview. Finish relevant long messages by id, reconcile MEMORY.md and report any gaps."
         } else {

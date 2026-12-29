@@ -99,6 +99,26 @@ async fn short_review_keeps_a_tail_and_verifies_standing_rules_without_another_r
     let refreshed = project_native(&nodes).unwrap();
     assert!(refreshed.issues.is_empty());
     assert_eq!(refreshed.messages[1..], history.messages[1..]);
+
+    // An indented example cannot withdraw an earlier request, even when
+    // no quoted user messages are carried with the review.
+    let mut nodes = Vec::new();
+    let pending = "## Pending work\n- [archive] Check the offline copy.";
+    append(&mut nodes, checkpoint(pending));
+    append(&mut nodes, message(Role::Assistant, "Checking."));
+    append(&mut nodes, message(Role::Assistant, "Progress."));
+    let history = project_native(&nodes).unwrap();
+    let example = "    ## Pending work\n    - [archive] DONE Example.";
+    let saved = prepare(plan(&history, None), example, &nodes)
+        .await
+        .unwrap();
+    assert!(saved.user_turns.is_empty());
+    assert!(saved.summary.starts_with(pending));
+    assert!(
+        saved
+            .summary
+            .contains("A follow-up does not cancel earlier work.")
+    );
 }
 
 #[tokio::test]

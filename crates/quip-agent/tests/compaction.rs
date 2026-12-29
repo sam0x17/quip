@@ -3277,19 +3277,20 @@ async fn resumed_chunks_keep_facts_from_completed_summaries_only() {
     let history = projection(vec![Message::text(Role::Assistant, "x".repeat(9_000))]);
     let plan = || manual(&history, retry_policy());
     let fact = "- [reader] Confirmed the reader uses the amber index.";
+    let pending = "- [other] Earlier request awaits verification.";
     let mut provider = RetrySummary {
         resume: SummaryRetry::default(),
         calls: Vec::new(),
         outputs: Vec::new(),
         responses: VecDeque::from([
             Ok(SummaryResponse::text(format!(
-                "## Project facts\n{fact}\n\nStarted."
+                "## Pending work\n{pending}\n\n## Project facts\n{fact}\n\nStarted."
             ))),
             Ok(SummaryResponse::text("Second segment.")),
             Ok(SummaryResponse {
                 finish: SummaryFinish::Length,
                 content: vec![ContentBlock::text(
-                    "## Project facts\n- [reader] RETIRED\n\nPartial",
+                    "## Pending work\n- [other] DONE Checked.\n\n## Project facts\n- [reader] RETIRED\n\nPartial",
                 )],
             }),
             pressure(),
@@ -3310,8 +3311,10 @@ async fn resumed_chunks_keep_facts_from_completed_summaries_only() {
     assert_eq!(provider.calls[3], provider.calls[4]);
     for (_, previous) in &provider.calls[1..] {
         assert_eq!(previous.matches(fact).count(), 1);
+        assert_eq!(previous.matches(pending).count(), 1);
     }
     assert_eq!(result.summary.matches(fact).count(), 1);
+    assert_eq!(result.summary.matches(pending).count(), 1);
     assert!(result.summary.contains("finished"));
 }
 
@@ -3939,6 +3942,17 @@ async fn a_length_retry_preserves_prior_work_and_uses_the_available_output_budge
             assert_eq!(request.focus, Some("retain test names"));
             assert!(request.system_prompt.ends_with(SUMMARY_DATA_CLAUSE));
             assert!(request.system_prompt.contains("Project facts"));
+            assert!(request.system_prompt.contains("## Pending work"));
+            assert!(
+                request
+                    .system_prompt
+                    .contains("keep every unfinished user request")
+            );
+            assert!(
+                request
+                    .system_prompt
+                    .contains("DONE plus the verified result, or CANCEL plus the exact user line")
+            );
             assert!(request.system_prompt.contains("RETIRED"));
             for quota in ["words", "bytes", "tokens"] {
                 assert!(!request.system_prompt.contains(quota));
@@ -4092,6 +4106,73 @@ async fn project_facts_survive_omissions_and_follow_corrections_across_reloads()
         assert_eq!(rebuilt.checkpoint_user_turns, [request]);
         check_facts(rebuilt.checkpoint_summary.as_deref().unwrap(), round);
         check_facts(&transcript(&rebuilt.messages), round);
+    }
+}
+
+#[tokio::test]
+async fn finishing_a_follow_up_keeps_the_original_task_across_compactions() {
+    let first = "Check the archive, including its offline copy.";
+    let second = "Also update the chart.";
+    let a = "- [archive] Verify the offline copy once the volume is available.";
+    let b = "- [chart] Regenerate the chart and inspect it.";
+    let mut history = nodes(vec![NodePayload::Message(Message::text(Role::User, first))]);
+    let replies = [
+        format!("## Pending work\n{a}\n\nWaiting on the volume."),
+        format!("## Pending work\n{b}\n\nChart started."),
+        "## Pending work\n- [chart] DONE Chart checked.\n\nChart checked.".into(),
+        "    ## Pending work\n    - [archive] DONE Example only.".into(),
+        "## Pending work\n- [archive] CANCEL Cancel the archive check.\n\nUser cancelled the check.".into(),
+        "No more changes.".into(),
+    ];
+    for (round, reply) in replies.into_iter().enumerate() {
+        if let Some(request) = match round {
+            1 => Some(second),
+            4 => Some("Cancel the archive check."),
+            _ => None,
+        } {
+            append(
+                &mut history,
+                NodePayload::Message(Message::text(Role::User, request)),
+            );
+        }
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::Assistant, "Progress.")),
+        );
+        let projected = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &projected,
+            41,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        let mut provider = Scripted::new([Ok(SummaryResponse::text(reply))]);
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(provider.requests[0].1.contains(a), (1..=4).contains(&round));
+        let bytes = serde_json::to_vec(&saved.into_payload()).unwrap();
+        append(&mut history, serde_json::from_slice(&bytes).unwrap());
+        let rebuilt = project_native(&history).unwrap();
+        let checkpoint = rebuilt.checkpoint_summary.as_deref().unwrap();
+        assert_eq!(checkpoint.matches(a).count(), usize::from(round < 4));
+        assert_eq!(checkpoint.contains(b), round == 1);
+        if round == 2 {
+            assert!(checkpoint.contains("Reported change for [chart]"));
+            assert!(checkpoint.contains("DONE Chart checked."));
+        }
+        if round == 4 {
+            assert!(checkpoint.contains("CANCEL Cancel the archive check."));
+        }
+        assert_eq!(checkpoint.contains("## Pending work"), round < 4);
+        assert!(!checkpoint.contains("RETIRED"));
+        let replay = transcript(&rebuilt.messages);
+        assert_eq!(replay.contains(a), round < 4);
+        assert!(replay.contains("A follow-up does not cancel earlier work."));
     }
 }
 

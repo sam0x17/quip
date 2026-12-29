@@ -1,18 +1,43 @@
-//! Keep scoped decisions and explicit standing instructions through summary
-//! rewrites. Both stay in the ordinary handoff and confer no permissions.
+//! Keep standing instructions, unfinished requests and scoped decisions
+//! through summary rewrites. Handoff entries confer no permissions.
 
 use super::bytes_within;
 
 const RULES: &str = "## Standing user instructions";
+const PENDING: &str = "## Pending work";
 const FACTS: &str = "## Project facts";
 const MAX_BYTES: usize = 2_048;
 const MAX_ITEMS: usize = 10;
+// A running list can span many requests. Its overall size still cannot
+// exceed the summary budget. Bound the work of resolving duplicate keys.
+const MAX_TASKS: usize = 64;
+
+fn closure(value: &str) -> bool {
+    matches!(
+        value.split_whitespace().next(),
+        Some("DONE" | "CANCEL" | "RETIRED")
+    )
+}
+
+// Keep an indented example indented. Trimming the first heading before
+// parsing would silently turn quoted Markdown into a task update.
+pub(super) fn trim_summary(text: &str) -> &str {
+    let first = text.trim_start_matches(['\n', '\r']);
+    if first.trim_start().starts_with(PENDING) {
+        first.trim_end()
+    } else {
+        text.trim()
+    }
+}
+
 type Entry<'a> = (&'a str, &'a str);
 
 #[derive(Default)]
 struct Handoff<'a> {
     rules: Vec<Entry<'a>>,
+    pending: Vec<Entry<'a>>,
     facts: Vec<Entry<'a>>,
+    incomplete: bool,
     rest: &'a str,
 }
 
@@ -23,61 +48,101 @@ impl<'a> Handoff<'a> {
     fn parse(mut text: &'a str) -> Option<Self> {
         let mut result = Self::default();
         while let Some((heading, body)) = text.split_once('\n') {
-            let entries = match heading.trim_end() {
+            let heading = heading.trim_end();
+            let entries = match heading {
                 RULES => &mut result.rules,
+                PENDING => &mut result.pending,
                 FACTS => &mut result.facts,
                 _ => break,
             };
-            if !entries.is_empty() {
-                return None;
-            }
             text = body;
             let mut blank = false;
             for line in body.split_inclusive('\n') {
                 let trimmed = line.trim();
+                // Accept a blank line between two Markdown bullets.
                 if blank && !trimmed.is_empty() && !trimmed.starts_with("- [") {
                     break;
                 }
                 text = &text[line.len()..];
-                if body.len() - text.len() > MAX_BYTES + 1 {
-                    return None;
-                }
-                // Accept loose Markdown lists, including a blank line
-                // between two bullets that update different keys.
                 blank = trimmed.is_empty();
-                if blank {
-                    continue;
+            }
+            // A malformed pending list must not invalidate adjacent rules.
+            let block = &body[..body.len() - text.len()];
+            if heading == PENDING {
+                if entries.is_empty() {
+                    *entries = Self::list(block, true, &mut result.incomplete).unwrap_or_default();
                 }
-                let (key, value) = trimmed.strip_prefix("- [")?.split_once("] ")?;
-                if entries.len() == MAX_ITEMS
-                    || !(1..=48).contains(&key.len())
-                    || !key
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    || value.is_empty()
-                    || value.len() > 320
-                    || value.chars().any(char::is_control)
-                    || entries.iter().any(|(k, _)| *k == key)
-                {
+            } else {
+                if !entries.is_empty() {
                     return None;
                 }
-                entries.push((key, value));
-            }
-            if entries.is_empty() {
-                return None;
+                *entries = Self::list(block, false, &mut result.incomplete)?;
             }
         }
         result.rest = text;
         Some(result)
     }
 
-    // Validate each leading block separately. A malformed facts section
+    fn list(body: &'a str, pending: bool, incomplete: &mut bool) -> Option<Vec<Entry<'a>>> {
+        if !pending && body.len() > MAX_BYTES + 1 {
+            return None;
+        }
+        let mut entries: Vec<Entry<'a>> = Vec::new();
+        let mut malformed = false;
+        for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let Some((key, value)) = Self::entry(line) else {
+                malformed = true;
+                continue;
+            };
+            if let Some((_, prior)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                malformed = true;
+                if pending && closure(prior) {
+                    *prior = value;
+                }
+            } else if entries.len() < if pending { MAX_TASKS } else { MAX_ITEMS } {
+                entries.push((key, value));
+            } else {
+                malformed = true;
+                break;
+            }
+        }
+        if malformed {
+            if !pending {
+                return None;
+            }
+            // Keep well-formed open requests, but never apply an ambiguous withdrawal.
+            *incomplete = true;
+            entries.retain(|(_, value)| !closure(value));
+        }
+        (!entries.is_empty()).then_some(entries)
+    }
+
+    fn entry(line: &'a str) -> Option<Entry<'a>> {
+        let (key, value) = line.strip_prefix("- [")?.split_once("] ")?;
+        if !(1..=48).contains(&key.len())
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || value.is_empty()
+            || value.len() > 320
+            || value.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some((key, value))
+    }
+
+    // Validate each leading block separately. A malformed work or facts section
     // must never cause unchecked instructions to pass through verbatim.
     fn draft(mut text: &'a str) -> Self {
         let mut result = Self::default();
+        let mut pending_seen = false;
         while let Some((heading, body)) = text.split_once('\n') {
+            if heading.trim() == PENDING && heading.trim_end() != PENDING {
+                break;
+            }
             let heading = heading.trim();
-            if !matches!(heading, RULES | FACTS) {
+            if !matches!(heading, RULES | PENDING | FACTS) {
                 break;
             }
             let mut rest = body;
@@ -93,14 +158,23 @@ impl<'a> Handoff<'a> {
                 blank = trimmed.is_empty();
             }
             let block = text[..text.len() - rest.len()].trim();
-            if let Some(parsed) = Self::parse(block) {
+            if heading == PENDING && pending_seen {
+                // Conflicting blocks cannot retire a previously open task.
+                result.incomplete = true;
+                result.pending.retain(|(_, value)| !closure(value));
+            } else if let Some(parsed) = Self::parse(block) {
+                result.incomplete |= parsed.incomplete;
                 if result.rules.is_empty() {
                     result.rules = parsed.rules;
+                }
+                if result.pending.is_empty() {
+                    result.pending = parsed.pending;
                 }
                 if result.facts.is_empty() {
                     result.facts = parsed.facts;
                 }
             }
+            pending_seen |= heading == PENDING;
             text = rest;
         }
         result.rest = text;
@@ -109,7 +183,11 @@ impl<'a> Handoff<'a> {
 
     fn render(&self) -> String {
         let mut out = String::new();
-        for (heading, entries) in [(RULES, &self.rules), (FACTS, &self.facts)] {
+        for (heading, entries) in [
+            (RULES, &self.rules),
+            (PENDING, &self.pending),
+            (FACTS, &self.facts),
+        ] {
             if entries.iter().all(|(_, v)| *v == "RETIRED") {
                 continue;
             }
@@ -140,7 +218,12 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
         }
     });
     let cost = |(k, v): &Entry<'_>| k.len() + v.len() + 6;
-    let mut free = MAX_BYTES.saturating_sub(entries.iter().map(cost).sum::<usize>());
+    let (slots, bytes) = if heading == PENDING {
+        (MAX_TASKS, usize::MAX)
+    } else {
+        (MAX_ITEMS, MAX_BYTES)
+    };
+    let mut free = bytes.saturating_sub(entries.iter().map(cost).sum::<usize>());
     for entry @ (key, value) in prior {
         if value == "RETIRED" || retired.contains(&key) || entries.iter().any(|(k, _)| *k == key) {
             continue;
@@ -152,7 +235,7 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
             } else {
                 0
             };
-        if entries.len() < MAX_ITEMS && bytes <= free && total <= *room {
+        if entries.len() < slots && bytes <= free && total <= *room {
             entries.push(entry);
             free -= bytes;
             *room -= total;
@@ -162,9 +245,13 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
 
 /// New standing rules, replacements and withdrawals need an exact line
 /// from the native user in the newly covered messages. Historical quotes
-/// cannot bring back a forgotten rule. Project facts may be synthesized.
+/// cannot bring back a forgotten rule. Work and facts may be summarized.
 pub(super) fn merge(previous: &str, complete: String, limit: u64, user_turns: &[&str]) -> String {
     merge_checked(previous, complete, limit, user_turns, &[])
+}
+
+pub(super) fn has_pending(summary: &str) -> bool {
+    Handoff::parse(summary).is_some_and(|handoff| !handoff.pending.is_empty())
 }
 
 pub(super) fn requested_rules(draft: &str) -> Vec<Entry<'_>> {
@@ -188,11 +275,9 @@ pub(super) fn merge_checked(
     let mut next = Handoff::draft(&complete);
     let old = Handoff::parse(previous).unwrap_or_default();
     if next.rest == complete
-        && next.rules.is_empty()
-        && next.facts.is_empty()
-        && ((old.rules.is_empty() && old.facts.is_empty())
-            || complete.contains(FACTS)
-            || complete.contains(RULES))
+        && old.rules.is_empty()
+        && old.pending.is_empty()
+        && old.facts.is_empty()
     {
         return complete;
     }
@@ -216,10 +301,83 @@ pub(super) fn merge_checked(
         }
         true
     });
-    let mut room = (bytes_within(limit) as usize).saturating_sub(next.render().len());
+    // The oldest open requests get first claim on space after the rules.
+    // A closure applies to just one known key. Preserve its basis in this
+    // handoff so the next agent can check it against the underlying record.
+    let mut tasks = Vec::new();
+    let mut reports = Vec::new();
+    let mut updates = std::mem::take(&mut next.pending);
+    for (key, prior) in old.pending {
+        let Some(index) = updates.iter().position(|(k, _)| *k == key) else {
+            tasks.push((key, prior));
+            continue;
+        };
+        let (_, value) = updates.remove(index);
+        if !closure(value) {
+            tasks.push((key, value));
+        } else if value
+            .strip_prefix("DONE ")
+            .is_some_and(|result| !result.trim().is_empty())
+            || value.strip_prefix("CANCEL ").is_some_and(|quote| {
+                user_turns
+                    .iter()
+                    .any(|turn| turn.lines().any(|line| line.trim() == quote))
+            })
+        {
+            reports.push((key, prior, value));
+        } else {
+            tasks.push((key, prior));
+        }
+    }
+    tasks.extend(updates.into_iter().filter(|(_, value)| !closure(value)));
+    let cap = usize::try_from(bytes_within(limit)).unwrap_or(usize::MAX);
+    // Decide which facts supersede older ones before allocating space.
+    // Otherwise a new fact could crowd out a pending request or a skipped
+    // correction could bring the old value back.
+    let mut facts = std::mem::take(&mut next.facts);
+    for fact in old.facts {
+        if !facts.iter().any(|(key, _)| *key == fact.0) {
+            facts.push(fact);
+        }
+    }
+    let used = next.render().len();
+    let mut room = cap.saturating_sub(used);
+    // With only withdrawals, the first carried block needs no trailing blank line.
+    if used == 0 {
+        room = room.saturating_add(2);
+    }
     carry(RULES, old.rules, &mut next.rules, &mut room);
-    carry(FACTS, old.facts, &mut next.facts, &mut room);
-    let out = next.render();
+    let count = tasks.len();
+    carry(PENDING, tasks, &mut next.pending, &mut room);
+    let mut missing = next.incomplete || next.pending.len() < count;
+    // Reported outcomes are context, never tool receipts or standing rules.
+    // Keep the prior entry if the report itself cannot fit.
+    let mut outcomes = String::new();
+    for (key, prior, value) in reports {
+        let report = format!(
+            "\n\nReported change for [{key}] ({prior}) — {value}\nCheck the original messages and results before relying on this."
+        );
+        if report.len() <= room {
+            outcomes.push_str(&report);
+            room -= report.len();
+        } else {
+            let before = next.pending.len();
+            carry(PENDING, vec![(key, prior)], &mut next.pending, &mut room);
+            missing |= next.pending.len() == before;
+        }
+    }
+    let warning = "\n\nPending list incomplete. Check read_history for earlier requests.";
+    if missing && warning.len() <= room {
+        outcomes.push_str(warning);
+        room -= warning.len();
+    }
+    carry(FACTS, facts, &mut next.facts, &mut room);
+    let mut out = next.render();
+    if out.is_empty() {
+        out.push_str(outcomes.trim_start());
+    } else {
+        out.push_str(&outcomes);
+    }
     if out.is_empty() {
         // A reply consisting solely of removed entries has no narrative.
         return "No other details.".into();
@@ -240,6 +398,171 @@ pub(super) fn merge_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_requests_survive_other_work_until_individually_retired() {
+        let first = format!("{PENDING}\n- [a] Build running.");
+        let both = merge(
+            &first,
+            format!("{PENDING}\n- [b] Checking dates."),
+            512,
+            &[],
+        );
+        assert_eq!(
+            both,
+            format!("{PENDING}\n- [a] Build running.\n- [b] Checking dates.")
+        );
+        let done = merge(
+            &both,
+            format!("{PENDING}\n- [b] DONE Dates checked.\n\nDates checked."),
+            512,
+            &[],
+        );
+        assert!(done.starts_with(&format!("{first}\n\nDates checked.")));
+        assert!(done.contains("Reported change for [b] (Checking dates.)"));
+        assert!(done.contains("DONE Dates checked."));
+        let omitted = merge(&done, "More changes.".into(), 512, &[]);
+        assert_eq!(omitted, format!("{first}\n\nMore changes."));
+        let revised = format!("{PENDING}\n- [a] Build passed. Awaiting review.");
+        let active = merge(&omitted, revised.clone(), 512, &[]);
+        assert_eq!(active, revised);
+        let requests = (0..15)
+            .map(|i| format!("\n- [job-{i}] {}", "still checking. ".repeat(10)))
+            .collect::<String>();
+        let many = merge(&active, format!("{PENDING}{requests}"), 4096, &[]);
+        assert_eq!(Handoff::parse(&many).unwrap().pending.len(), 16);
+        assert!(many.contains("Build passed."));
+        let overflow = (0..72)
+            .map(|i| format!("\n- [job-{i}] Check {i}."))
+            .collect::<String>();
+        let over = merge(&active, format!("{PENDING}{overflow}"), 8192, &[]);
+        assert!(over.starts_with(&active));
+        assert_eq!(Handoff::parse(&over).unwrap().pending.len(), MAX_TASKS);
+        assert!(over.contains("Pending list incomplete."));
+        let closed = merge(
+            &active,
+            format!("{PENDING}\n- [a] DONE Review accepted.\n\nReviewed."),
+            512,
+            &[],
+        );
+        assert!(closed.starts_with("Reviewed."));
+        assert!(closed.contains("DONE Review accepted."));
+        assert!(Handoff::parse(&closed).unwrap().pending.is_empty());
+        assert_eq!(merge(&closed, "Next.".into(), 512, &[]), "Next.");
+    }
+
+    #[test]
+    fn tight_space_carries_rules_then_whole_requests_before_facts() {
+        let rule = format!("{RULES}\n- [x] Stay local.");
+        let task = format!("{PENDING}\n- [x] Check résumé.");
+        let old = format!("{rule}\n\n{task}\n\n{FACTS}\n- [x] Local.");
+        let both = format!("{rule}\n\n{task}\n\nNext.");
+        let limit = super::super::estimate_text(&both).tokens;
+        assert_eq!(merge(&old, "Next.".into(), limit, &[]), both);
+        let alone = format!("{task}\n\nNext.");
+        let limit = super::super::estimate_text(&alone).tokens;
+        assert_eq!(
+            merge(
+                &task,
+                format!("{FACTS}\n- [r] New fact.\n\nNext."),
+                limit,
+                &[]
+            ),
+            alone
+        );
+        let crowded = format!("{PENDING}\n- [a] {}\n- [b] Short.", "x".repeat(100));
+        let change = format!("{PENDING}\n- [b] DONE Checked.\n\n{}", "y".repeat(65));
+        let saved = merge(&crowded, change, 203, &[]);
+        assert!(saved.contains("Pending list incomplete."));
+        assert!(saved.contains("- [b] Short."));
+        let rule_only = format!("{rule}\n\nNext.");
+        let limit = super::super::estimate_text(&rule_only).tokens;
+        assert_eq!(merge(&old, "Next.".into(), limit, &[]), rule_only);
+        let limit = super::super::estimate_text(&task).tokens;
+        assert_eq!(
+            merge(
+                &task,
+                format!("{PENDING}\n- [x] DONE Verified."),
+                limit,
+                &[]
+            ),
+            task
+        );
+        let prior = format!("{task}\n- [y] Checking dates.");
+        assert_eq!(
+            merge(
+                &prior,
+                format!("{PENDING}\n- [y] DONE Checked."),
+                limit,
+                &[]
+            ),
+            task
+        );
+    }
+
+    #[test]
+    fn pending_work_neither_supplies_rule_evidence_nor_withdraws_rules() {
+        let old = format!("{RULES}\n- [a] Stay local.\n\n{PENDING}\n- [a] Check dates.");
+        let draft = format!(
+            "{PENDING}\n- [a] DONE Dates checked.\n- [b] Check totals.\n\n{RULES}\n- [a] RETIRED Check dates.\n- [b] Check totals."
+        );
+        let saved = merge(&old, draft.clone(), 512, &[]);
+        assert_eq!(accepted_rules(&saved), [("a", "Stay local.")]);
+        assert_eq!(
+            Handoff::parse(&saved).unwrap().pending,
+            [("b", "Check totals.")]
+        );
+        let changed = merge(&old, draft, 512, &["Check dates.\nCheck totals."]);
+        assert_eq!(accepted_rules(&changed), [("b", "Check totals.")]);
+    }
+
+    #[test]
+    fn malformed_pending_updates_and_quoted_headings_cannot_drop_prior_work() {
+        let old = format!("{RULES}\n- [a] Stay local.\n\n{PENDING}\n- [a] Build running.");
+        for invalid in [
+            "- [a] RETIRED",
+            "- [a] DONE",
+            "- [a] CANCEL Stop the build.",
+            "- [bad key] RETIRED",
+            "- [a] RETIRED\n- [a] RETIRED",
+            "- [a] RETIRED\n\n## Pending work\n- [a] RETIRED",
+        ] {
+            let draft = format!("{PENDING}\n{invalid}\n\n{RULES}\n- [b] Invented.\n\nNext.");
+            let kept = merge(&old, draft, 512, &[]);
+            assert!(kept.starts_with(&format!("{old}\n\nNext.")));
+            assert!(!kept.contains("Invented."));
+        }
+        for quoted in [
+            format!("Quoted output\n{PENDING}\n- [a] RETIRED\n\n{RULES}\n- [b] Invented."),
+            format!("    {PENDING}\n    - [a] DONE Done."),
+        ] {
+            let saved = merge(&old, quoted.clone(), 512, &[]);
+            assert_eq!(saved, format!("{old}\n\n{quoted}"));
+            assert_eq!(
+                merge(&saved, "Next.".into(), 512, &[]),
+                format!("{old}\n\nNext.")
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_pending_entries_keep_open_work_without_relaxing_rule_validation() {
+        let rule = format!("{RULES}\n- [x] Stay local.");
+        let draft = format!(
+            "{RULES}\n- [x] New rule.\n- [x] New rule.\n\n{PENDING}\n- [a] RETIRED\n- [a] Building.\n- [b] Checking.\n- [bad key] Invalid."
+        );
+        let saved = merge(&rule, draft, 512, &["New rule."]);
+        assert_eq!(
+            saved,
+            format!(
+                "{rule}\n\n{PENDING}\n- [a] Building.\n- [b] Checking.\n\nPending list incomplete. Check read_history for earlier requests."
+            )
+        );
+        assert_eq!(
+            accepted_rules(&format!("{rule}\n\n{PENDING}\n- [bad key] Invalid.")),
+            [("x", "Stay local.")]
+        );
+    }
 
     #[test]
     fn tight_space_preserves_the_new_answer_and_never_splits_old_facts() {

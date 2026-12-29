@@ -160,6 +160,10 @@ const EDITIONS: &[&[&str]] = &[
         "After compaction, Quip can flag a recent MEMORY.md edit error.",
         "It asks the agent to check each change, including any index entry.",
     ],
+    &[
+        "Compaction now tracks unfinished requests separately.",
+        "Earlier requests can stay on the list when a follow-up finishes first.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

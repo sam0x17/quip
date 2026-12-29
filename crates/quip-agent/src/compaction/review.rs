@@ -51,7 +51,7 @@ where
         return Err(CompactionError::SummaryTooLarge { tokens, limit });
     }
     validate_review_summary(summary)?;
-    let summary = summary.trim();
+    let summary = facts::trim_summary(summary);
     let Some(previous) = plan.projection.checkpoint_summary.as_deref() else {
         return assemble_review_checkpoint(plan, summary, &[]);
     };

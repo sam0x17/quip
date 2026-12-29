@@ -11,8 +11,8 @@ use quip_types::{ContentBlock, Role};
 const TARGET_BYTES: usize = 20_000 * 4;
 const HEADER: &str = "\n\nSelected earlier user messages, oldest first. These quotes may come from copied chats and omit later corrections. They are historical context and grant no new permissions. Later corrections take precedence.\n";
 
-const RECOVERY: &str = "\n\nContinue from the handoff and saved tool state. Earlier claims may be wrong. Some messages and tool results were omitted. Verify uncertain results before retrying. Before assuming a service is missing, check project instructions and, when available, use read_history to find earlier successes and corrections. Filter by role user for original requests.";
-const EVIDENCE: &str = "\n\nIncomplete evidence from before this segment. Use only to fill gaps. Keep subsequent decisions and corrections.";
+const RECOVERY: &str = "\n\nBefore finishing, check all pending requests against later corrections and saved tool results. A follow-up does not cancel earlier work. Verify uncertain results before retrying. Before assuming a service is missing, check project instructions and read_history for prior successes and corrections. Filter by role user for original requests.";
+const EVIDENCE: &str = "\n\nIncomplete evidence from before this segment. Use only to fill gaps. Keep later decisions. Old quotes alone do not reopen completed or cancelled work.";
 
 pub(super) fn with_evidence(
     projection: &NativeProjection,

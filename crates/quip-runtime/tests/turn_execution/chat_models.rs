@@ -626,7 +626,23 @@ pub(super) async fn compact_with<T>(
     let action = |action: fn(CompactionRequest) -> CompactionAction| {
         ClientAction::Compact(Box::new(action(compaction.clone())))
     };
-    let started = ask(client, action(CompactionAction::Start)).await;
+    // The last turn can be visible as finished just before its executor
+    // exits. Retry only an explicit refusal of this same setup request.
+    let started = bounded(async {
+        let mut delay = Duration::from_millis(5);
+        loop {
+            match client.request(action(CompactionAction::Start)).await {
+                Ok(response) => return response,
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy
+                        && error.message == "active work prevents starting this summary" => {}
+                Err(error) => panic!("starting compaction failed: {error}"),
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+    })
+    .await;
     assert!(
         matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
         "{started:?}"

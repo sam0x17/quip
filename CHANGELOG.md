@@ -1383,6 +1383,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Compaction asks for every unfinished request, including earlier work
+  when a follow-up finishes first. Quip carries pending entries forward
+  when later summaries omit them and space permits.
 - Long chat memory previews can show matching lines from beyond the opening
   of `MEMORY.md`. Quip uses the current conversation to find them locally
   and keeps the same preview budget after compaction.
