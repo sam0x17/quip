@@ -1383,6 +1383,14 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Quip asks agents using its default prompt to resume earlier requests
+  after follow-ups. Compaction keeps saved tasks separate from Markdown
+  checklists and preserves progress bullets after structured lists.
+- The terminal skips a second keyboard check when a redraw is already due
+  and the first check found no input.
+- Automatic footer counts can omit per-model rows over the local connection
+  or SSH. Explicit `/statistics` reports still include every group.
+
 - Compaction asks for every unfinished request, including earlier work
   when a follow-up finishes first. Quip carries pending entries forward
   when later summaries omit them and space permits.

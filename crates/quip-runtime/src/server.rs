@@ -1215,6 +1215,7 @@ impl Drop for StatsPage {
 async fn session_stats(
     journal: &JournalHandle,
     session_id: SessionId,
+    aggregate_only: bool,
     blobs: &Arc<BlobStore>,
     scans: &Arc<tokio::sync::Semaphore>,
     admission: &Arc<tokio::sync::Semaphore>,
@@ -1243,7 +1244,7 @@ async fn session_stats(
             .map_err(store_error)?;
         (scan, slot) = page.result.take().expect("completed statistics page");
     }
-    let stats = if scan.has_sources() {
+    let mut stats = if scan.has_sources() {
         let permit = admission
             .clone()
             .acquire_owned()
@@ -1259,6 +1260,9 @@ async fn session_stats(
     } else {
         scan.finish(blobs).map_err(store_error)?
     };
+    if aggregate_only {
+        stats.by_model.clear();
+    }
     Ok(ServerResult::SessionStats(stats))
 }
 
@@ -2226,9 +2230,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     "requires the anonymous owner",
                 ))
             }
-        } else if let ClientAction::GetSessionStats { session_id } = request.action {
+        } else if let ClientAction::GetSessionStats {
+            session_id,
+            aggregate_only,
+        } = request.action
+        {
             tokio::select! {
-                result = session_stats(journal, session_id, blobs, &stats_admission, &blob_admission) => result,
+                result = session_stats(journal, session_id, aggregate_only, blobs, &stats_admission, &blob_admission) => result,
                 () = hung_up(&mut stream) => return Ok(()),
             }
         } else if let ClientAction::ListSessionCards { ids } = request.action {

@@ -41,7 +41,7 @@ impl Report {
             Box::pin(async move {
                 let response = async {
                     let mut client = open_chat_reader(&paths, session_id, binding).await?;
-                    statistics(&mut client, session_id).await
+                    statistics(&mut client, session_id, false).await
                 }
                 .await;
                 match response {
@@ -65,10 +65,14 @@ impl Report {
 async fn statistics(
     client: &mut quip_runtime::Client,
     session_id: SessionId,
+    aggregate_only: bool,
 ) -> Result<quip_types::SessionStats, TuiError> {
     match exchange_within(
         client,
-        ClientAction::GetSessionStats { session_id },
+        ClientAction::GetSessionStats {
+            session_id,
+            aggregate_only,
+        },
         STATS_TIMEOUT,
     )
     .await?
@@ -205,7 +209,7 @@ async fn snapshot(
     };
     let original = head;
     for _ in 0..2 {
-        let stats = statistics(&mut client, session_id).await?;
+        let stats = statistics(&mut client, session_id, true).await?;
         let ServerResult::Branch(branch) =
             exchange(&mut client, ClientAction::GetBranch { branch_id }).await?
         else {

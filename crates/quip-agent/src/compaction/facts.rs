@@ -59,8 +59,9 @@ impl<'a> Handoff<'a> {
             let mut blank = false;
             for line in body.split_inclusive('\n') {
                 let trimmed = line.trim();
-                // Accept a blank line between two Markdown bullets.
-                if blank && !trimmed.is_empty() && !trimmed.starts_with("- [") {
+                // render() writes adjacent entries. A blank line ends the
+                // stored list even when the narrative starts with a checklist.
+                if blank && !trimmed.is_empty() {
                     break;
                 }
                 text = &text[line.len()..];
@@ -132,6 +133,17 @@ impl<'a> Handoff<'a> {
         Some((key, value))
     }
 
+    // Model drafts may leave gaps between entries. Keep malformed keys in
+    // the same list so they still invalidate ambiguous withdrawals. A link
+    // or an unchecked box after a gap starts the following narrative.
+    fn draft_bullet(line: &str) -> bool {
+        let Some(rest) = line.strip_prefix("- [") else {
+            return false;
+        };
+        rest.split_once(']')
+            .is_none_or(|(key, tail)| key != " " && !tail.starts_with('('))
+    }
+
     // Validate each leading block separately. A malformed work or facts section
     // must never cause unchecked instructions to pass through verbatim.
     fn draft(mut text: &'a str) -> Self {
@@ -150,28 +162,27 @@ impl<'a> Handoff<'a> {
             for line in body.split_inclusive('\n') {
                 let trimmed = line.trim();
                 if trimmed.starts_with('#')
-                    || (blank && !trimmed.is_empty() && !trimmed.starts_with("- "))
+                    || (blank && !trimmed.is_empty() && !Self::draft_bullet(trimmed))
                 {
                     break;
                 }
                 rest = &rest[line.len()..];
                 blank = trimmed.is_empty();
             }
-            let block = text[..text.len() - rest.len()].trim();
+            let block = body[..body.len() - rest.len()].trim();
             if heading == PENDING && pending_seen {
                 // Conflicting blocks cannot retire a previously open task.
                 result.incomplete = true;
                 result.pending.retain(|(_, value)| !closure(value));
-            } else if let Some(parsed) = Self::parse(block) {
-                result.incomplete |= parsed.incomplete;
-                if result.rules.is_empty() {
-                    result.rules = parsed.rules;
-                }
-                if result.pending.is_empty() {
-                    result.pending = parsed.pending;
-                }
-                if result.facts.is_empty() {
-                    result.facts = parsed.facts;
+            } else {
+                let entries = match heading {
+                    RULES => &mut result.rules,
+                    PENDING => &mut result.pending,
+                    _ => &mut result.facts,
+                };
+                if entries.is_empty() {
+                    *entries = Self::list(block, heading == PENDING, &mut result.incomplete)
+                        .unwrap_or_default();
                 }
             }
             pending_seen |= heading == PENDING;
@@ -574,6 +585,74 @@ mod tests {
             if text != "Status." {
                 assert!(Handoff::parse(&text).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn a_checklist_after_a_saved_section_cannot_erase_or_add_work() {
+        let open = format!("{PENDING}\n- [archive] Verify the copy.");
+        let saved = format!("{open}\n\n{FACTS}\n- [cache] Local.");
+        for summary in [&saved, &open] {
+            for prose in [
+                "- [ ] Check dates.",
+                "- [x] Chart ready.",
+                "- [Chart](chart.md)",
+            ] {
+                let first = merge(summary, prose.into(), 512, &[]);
+                assert_eq!(first, format!("{summary}\n\n{prose}"));
+                assert_eq!(
+                    merge(&first, "Next.".into(), 512, &[]),
+                    format!("{summary}\n\nNext.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draft_sections_keep_progress_bullets_as_narrative() {
+        let tasks = format!("{PENDING}\n- [archive] Verify the copy.\n- [map] Read the map.");
+        for prose in [
+            "- Chart ready.\n- Check dates.",
+            "- [ ] Check dates.",
+            "- [Chart](chart.md)",
+        ] {
+            let draft = format!(
+                "{PENDING}\r\n\r\n- [archive] Verify the copy.\r\n\r\n- [map] Read the map.\r\n\r\n{prose}"
+            );
+            let saved = merge("", draft, 512, &[]);
+            assert_eq!(saved, format!("{tasks}\n\n{prose}"));
+            assert_eq!(
+                merge(&saved, "Next.".into(), 512, &[]),
+                format!("{tasks}\n\nNext.")
+            );
+        }
+    }
+
+    #[test]
+    fn a_spaced_malformed_entry_cannot_validate_a_partial_update() {
+        let first = format!("{PENDING}\n- [a] Verify the archive.");
+        let open = "- [a] Waiting for the volume.\n- [b] Review the chart.";
+        for bad in [
+            "- [bad key] No access.",
+            "- [c_d] Waiting.",
+            &format!("- [c] {}", "x".repeat(321)),
+        ] {
+            for change in ["", "- [a] DONE Archive checked.\n"] {
+                let draft = format!("{PENDING}\n{change}\n{bad}\n{open}");
+                let saved = merge(&first, draft, 1024, &[]);
+                assert!(saved.contains("Pending list incomplete."));
+                assert!(!saved.contains("DONE"));
+                assert_eq!(
+                    merge(&saved, "Next.".into(), 1024, &[]),
+                    format!("{PENDING}\n{open}\n\nNext.")
+                );
+            }
+            let rule = format!("{RULES}\n- [a] Keep local.");
+            let proposed = format!("{RULES}\n- [a] Upload.\n\n{bad}\n\nNext.");
+            assert_eq!(
+                merge(&rule, proposed, 1024, &["Upload."]),
+                format!("{rule}\n\nNext.")
+            );
         }
     }
 

@@ -118,7 +118,15 @@ async fn navigate(client: &mut Client, id: SessionId, node: NodeId) {
 }
 
 async fn statistics(client: &mut Client, id: SessionId) -> TokenUsage {
-    match ask(client, ClientAction::GetSessionStats { session_id: id }).await {
+    match ask(
+        client,
+        ClientAction::GetSessionStats {
+            session_id: id,
+            aggregate_only: false,
+        },
+    )
+    .await
+    {
         ServerResult::SessionStats(stats) => stats.usage,
         other => panic!("unexpected answer {other:?}"),
     }

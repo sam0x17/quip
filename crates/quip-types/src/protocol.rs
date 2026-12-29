@@ -827,6 +827,10 @@ pub enum ClientAction {
     },
     GetSessionStats {
         session_id: SessionId,
+        /// The automatic footer only needs totals. Older daemons can
+        /// ignore this and return the full breakdown on the same read.
+        #[serde(default, skip_serializing_if = "is_false")]
+        aggregate_only: bool,
     },
     /// On the owning connection only. Return Session immediately while
     /// counting or AnonymousSession with the result of a previous poll.

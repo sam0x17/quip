@@ -555,6 +555,89 @@ async fn stale_ephemeral_start_cannot_repeat_a_previous_daemons_external_effect(
 }
 
 #[tokio::test]
+async fn session_totals_omit_only_the_model_rows_for_the_requested_read() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(None).await;
+    let session = fixture.session(&mut client).await;
+    let session_id = session.id;
+    let usage = TokenUsage {
+        input: 81,
+        output: 13,
+        cache_read: 17,
+        ..Default::default()
+    };
+    for (expected_revision, model) in [(0, "alpha"), (1, "beta")] {
+        let message = Message {
+            model: Some(model.into()),
+            usage: Some(usage.clone()),
+            ..Message::text(Role::Assistant, "Answer")
+        };
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id,
+                branch_id: session.active_branch,
+                expected_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(message),
+                lease: None,
+                consume_mail: None,
+            }))),
+        )
+        .await;
+    }
+    let action = ClientAction::GetSessionStats {
+        session_id,
+        aggregate_only: false,
+    };
+    let ServerResult::SessionStats(report) = ask(&mut client, action.clone()).await else {
+        panic!("expected statistics");
+    };
+    assert_eq!(report.by_model.len(), 2);
+    assert_eq!(report.usage.input, 162);
+    assert_eq!(report.usage.output, 26);
+    let mut totals = report.clone();
+    totals.by_model.clear();
+    assert!(json!(totals).get("by_model").is_none());
+
+    // A proxy must forward the hint only for this request. The absent and
+    // explicit false cases both preserve the full reply for old clients.
+    for hint in [Some(true), None, Some(false)] {
+        let request = ClientRequest {
+            version: PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: action.clone(),
+        };
+        let mut frame = json!(request);
+        let data = &mut frame["action"]["data"];
+        assert_eq!(*data, json!({"session_id": session_id}));
+        if let Some(value) = hint {
+            data["aggregate_only"] = value.into();
+        }
+        let mut input = serde_json::to_vec(&frame).unwrap();
+        input.push(b'\n');
+        let mut output = Vec::new();
+        bounded(quip_runtime::proxy_ipc(
+            &mut client,
+            &mut input.as_slice(),
+            &mut output,
+        ))
+        .await
+        .unwrap();
+        let response: ServerResponse = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        let ServerResult::SessionStats(stats) = response.result.unwrap() else {
+            panic!("expected statistics");
+        };
+        assert_eq!(&stats, if hint == Some(true) { &totals } else { &report });
+    }
+    assert!(matches!(ask(&mut client, action).await,
+        ServerResult::SessionStats(stats) if stats == report));
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn idle_ephemeral_side_connections_require_the_original_creation() {
     let (_listener, endpoint) = listener().await;
     let fixture = Fixture::new();
@@ -574,7 +657,12 @@ async fn idle_ephemeral_side_connections_require_the_original_creation() {
         session_id,
         creation,
     };
+    let totals = ClientAction::GetSessionStats {
+        session_id,
+        aggregate_only: true,
+    };
     for refused in [
+        totals.clone(),
         ClientAction::BindSession { session_id },
         ClientAction::BindEphemeral {
             session_id,
@@ -598,7 +686,18 @@ async fn idle_ephemeral_side_connections_require_the_original_creation() {
     assert!(matches!(ask(&mut side, join.clone()).await,
         ServerResult::BoundSession { session, ephemeral: true } if session == chat));
     assert!(matches!(
-        ask(&mut side, ClientAction::GetSessionStats { session_id }).await,
+        ask(&mut side, totals).await,
+        ServerResult::SessionStats(_)
+    ));
+    assert!(matches!(
+        ask(
+            &mut side,
+            ClientAction::GetSessionStats {
+                session_id,
+                aggregate_only: false
+            }
+        )
+        .await,
         ServerResult::SessionStats(_)
     ));
     assert!(matches!(

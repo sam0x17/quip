@@ -53,6 +53,34 @@ impl Mode {
     }
 }
 
+pub(super) struct Wait {
+    pub(super) tick_at: Option<Instant>,
+    pub(super) read_input: bool,
+}
+
+// A due tick checks the standard decoder for buffered keys. After an
+// empty poll the tick is immediately ready, so avoid polling the decoder
+// a second time in this same select. If another branch wins, check again
+// next iteration. Leave errors to the normal event reader.
+fn standard_wait(
+    schedule: &mut schedule::Schedule,
+    dirty: bool,
+    ticking: bool,
+    now: Instant,
+    ready: impl FnOnce() -> io::Result<bool>,
+) -> Wait {
+    let mut read_input = true;
+    let tick_at = schedule.deadline(dirty, ticking, now, || {
+        let input = ready();
+        read_input = !matches!(input, Ok(false));
+        matches!(input, Ok(true))
+    });
+    Wait {
+        tick_at,
+        read_input,
+    }
+}
+
 impl Events {
     pub(super) fn standard(&self) -> bool {
         matches!(self, Self::Standard(_))
@@ -83,24 +111,35 @@ impl Events {
         }
     }
 
-    pub(super) fn deadline(
+    pub(super) fn wait(
         &mut self,
         app: &mut App,
         schedule: &mut schedule::Schedule,
         dirty: &mut bool,
         palette_ready: bool,
-    ) -> io::Result<Option<Instant>> {
+    ) -> io::Result<Wait> {
         match self {
-            Self::Standard(_) => Ok(schedule.deadline(
+            Self::Standard(_) => Ok(standard_wait(
+                schedule,
                 *dirty,
                 app.ticking() || !palette_ready,
                 Instant::now(),
-                || !app.gent.reader_paused() && schedule::input_ready(),
+                || {
+                    if app.gent.reader_paused() {
+                        Ok(false)
+                    } else {
+                        crate::terminal::events::input_ready()
+                    }
+                },
             )),
             #[cfg(any(test, feature = "native-secrets"))]
             Self::Protected(source, _) => {
                 *dirty |= source.prepare(app)?;
-                source.deadline(app, schedule, *dirty, app.ticking())
+                let tick_at = source.deadline(app, schedule, *dirty, app.ticking())?;
+                Ok(Wait {
+                    tick_at,
+                    read_input: true,
+                })
             }
         }
     }
@@ -140,5 +179,53 @@ impl Events {
             source.interrupt(app)?;
         }
         source.dispatch_ready(app, actions, schedule).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_due_tick_with_an_empty_decoder_skips_the_second_poll() {
+        let mut schedule = schedule::Schedule::default();
+        let now = Instant::now();
+        let mut polls = 0;
+        let mut wait = |ready| {
+            standard_wait(&mut schedule, true, false, now, || {
+                polls += 1;
+                ready
+            })
+        };
+        let empty = wait(Ok(false));
+        assert!(!empty.read_input);
+        assert_eq!(empty.tick_at, Some(now));
+        // Another select branch won, then two keys arrived. Keep
+        // draining those keys even though the frame is already due.
+        for _ in 0..2 {
+            let key = wait(Ok(true));
+            assert!(key.read_input);
+            assert_eq!(key.tick_at, None);
+        }
+        let error = wait(Err(io::ErrorKind::BrokenPipe.into()));
+        assert!(error.read_input);
+        assert_eq!(error.tick_at, Some(now));
+        assert_eq!(polls, 4);
+
+        // The throttle expired while input kept arriving. Both the
+        // frame and the reader must remain eligible without probing.
+        let limit = now + schedule::THROTTLE;
+        let held = standard_wait(&mut schedule, true, false, limit, || {
+            panic!("hold exhausted")
+        });
+        assert!(held.read_input);
+        assert_eq!(held.tick_at, Some(limit));
+        schedule.drew(limit);
+        let later = standard_wait(&mut schedule, true, false, limit, || panic!("early poll"));
+        assert!(later.read_input);
+        assert_eq!(later.tick_at, Some(limit + schedule::THROTTLE));
+        let idle = standard_wait(&mut schedule, false, false, limit, || panic!("idle"));
+        assert!(idle.read_input);
+        assert_eq!(idle.tick_at, None);
     }
 }

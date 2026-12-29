@@ -199,7 +199,7 @@ async fn anonymous_followup_uses_the_snapshot_and_leaves_the_saved_journal_untou
     assert_eq!(branch, current(&mut owner, &private).await);
     assert_eq!(stats.user_messages, 1);
     assert!(
-        matches!(ask(&mut owner, ClientAction::GetSessionStats { session_id: private.id }).await,
+        matches!(ask(&mut owner, ClientAction::GetSessionStats { session_id: private.id, aggregate_only: false }).await,
         ServerResult::SessionStats(ordinary) if ordinary == stats)
     );
 

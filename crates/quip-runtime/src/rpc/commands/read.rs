@@ -232,7 +232,10 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
     let mut lease = pool.general().await?;
     let (session, branch) = chat(&mut lease, session_id).await?;
     let ServerResult::SessionStats(stats) = lease
-        .request(ClientAction::GetSessionStats { session_id })
+        .request(ClientAction::GetSessionStats {
+            session_id,
+            aggregate_only: false,
+        })
         .await?
     else {
         return Err(unexpected("statistics"));

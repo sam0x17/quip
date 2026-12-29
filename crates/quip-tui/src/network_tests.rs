@@ -13967,7 +13967,7 @@ async fn idle_draft_lookup_and_reconnect_use_the_opening_id_without_replaying_cr
         let serve = async {
             let (mut socket, request) = draft_request(&listener, &session, creation).await;
             assert!(
-                matches!(request.action,ClientAction::GetSessionStats {session_id} if session_id==id)
+                matches!(request.action,ClientAction::GetSessionStats { session_id, aggregate_only: false } if session_id==id)
             );
             reply(
                 &mut socket,

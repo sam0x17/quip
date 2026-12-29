@@ -164,6 +164,11 @@ const EDITIONS: &[&[&str]] = &[
         "Compaction now tracks unfinished requests separately.",
         "Earlier requests can stay on the list when a follow-up finishes first.",
     ],
+    &[
+        "Quip reminds the agent to return to unfinished work after follow-ups.",
+        "Checklists in summaries no longer hide earlier requests.",
+        "The footer can fetch smaller totals. /statistics keeps the full breakdown.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

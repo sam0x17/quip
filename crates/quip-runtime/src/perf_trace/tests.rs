@@ -213,7 +213,10 @@ fn action_names_come_from_the_frame_tag() {
         ClientAction::GetDisplayProfile,
         ClientAction::GetChatModels { session_id },
         ClientAction::ListChatModels,
-        ClientAction::GetSessionStats { session_id },
+        ClientAction::GetSessionStats {
+            session_id,
+            aggregate_only: false,
+        },
         ClientAction::GetSessionCard { session_id },
         ClientAction::ListSessionCards {
             ids: vec![session_id],

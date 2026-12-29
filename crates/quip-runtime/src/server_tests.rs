@@ -711,7 +711,7 @@ async fn a_session_count_yields_to_other_journal_requests_and_keeps_its_boundary
     let permits = Arc::new(tokio::sync::Semaphore::new(1));
     tokio::time::timeout(Duration::from_secs(5), async {
         let scans = Arc::new(tokio::sync::Semaphore::new(1));
-        let count = session_stats(&journal, session_id, &blobs, &scans, &permits);
+        let count = session_stats(&journal, session_id, false, &blobs, &scans, &permits);
         tokio::pin!(count);
         // Drive the real queue one job at a time. Queue a write while
         // the first page is being read, before the next can be submitted.
@@ -759,7 +759,7 @@ async fn a_disconnected_count_keeps_its_slot_until_the_journal_releases_the_job(
     let blobs = Arc::new(BlobStore::in_memory());
     let scans = Arc::new(tokio::sync::Semaphore::new(1));
     let permits = Arc::new(tokio::sync::Semaphore::new(1));
-    let count = || session_stats(&journal, SessionId::new(), &blobs, &scans, &permits);
+    let count = || session_stats(&journal, SessionId::new(), false, &blobs, &scans, &permits);
     let mut first = Box::pin(count());
     let mut second = Box::pin(count());
     // Poll each request just until it needs a slot or a journal reply.
@@ -894,7 +894,7 @@ async fn anonymous_count_yields_for_large_records_and_never_needs_shared_permits
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let anonymous = anonymous_stats(journal.clone(), session_id, blobs.clone());
-        let foreground = session_stats(&journal, session_id, &blobs, &scans, &permits);
+        let foreground = session_stats(&journal, session_id, false, &blobs, &scans, &permits);
         tokio::pin!(anonymous, foreground);
 
         // Hold the owner's first page. An ordinary count can take the

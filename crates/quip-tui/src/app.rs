@@ -574,7 +574,10 @@ async fn run_client(
         let upgrade_at = upgrade.retry_at();
         let gent_at = app.gent.deadline();
         let palette_ready = probe.can_handoff();
-        let tick_at = events.deadline(&mut app, &mut schedule, &mut dirty, palette_ready)?;
+        let keyboard::Wait {
+            tick_at,
+            read_input,
+        } = events.wait(&mut app, &mut schedule, &mut dirty, palette_ready)?;
         tokio::select! {
             _ = sleep_until(title_at), if title_at.is_some() => {
                 let (title, next) = app.title_frame();
@@ -746,7 +749,7 @@ async fn run_client(
             }
             // F10 and the final Esc both leave the reader idle for a
             // synchronous check. No asynchronous read may race either one.
-            event = events.next(), if !app.gent.reader_paused() => match event? {
+            event = events.next(), if read_input && !app.gent.reader_paused() => match event? {
                 #[cfg(any(test, feature = "native-secrets"))]
                 Some(Incoming::Review(change)) => {
                     if let keyboard::Events::Protected(source, resize) = &mut events {

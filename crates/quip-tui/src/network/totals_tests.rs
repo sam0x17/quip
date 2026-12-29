@@ -74,7 +74,7 @@ fn branch_at(branch: &Branch, head: Option<NodeId>, revision: Revision) -> Step 
 fn stats(session: SessionId, reply: Reply) -> Step {
     step(move |action| {
         assert!(
-            matches!(action, ClientAction::GetSessionStats { session_id } if *session_id == session),
+            matches!(action, ClientAction::GetSessionStats { session_id, aggregate_only: true } if *session_id == session),
             "expected the chat's statistics, got {action:?}"
         );
         reply
@@ -977,6 +977,49 @@ async fn unavailable_statistics_leave_the_client_counting_only_the_window() {
     assert!(totals(&drain(&mut rx)).is_empty());
 }
 
+fn with_model(usage: TokenUsage) -> SessionStats {
+    SessionStats {
+        by_model: vec![quip_types::ModelUsage {
+            model: Some("fixture".into()),
+            usage: usage.clone(),
+            ..Default::default()
+        }],
+        usage,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_report_keeps_the_model_breakdown() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, _rx) = attached_worker(paths, &session, &branch);
+    worker.handle(Action::SessionStats(id)).await.unwrap();
+    let expected = with_model(usage(107, 11, 0, 0));
+    let serve = async {
+        let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+        let request = read_request(&mut reader).await;
+        assert!(
+            matches!(request.action, ClientAction::GetSessionStats { session_id, aggregate_only: false } if session_id == id)
+        );
+        super::reply(
+            &mut reader,
+            &request,
+            ServerResult::SessionStats(expected.clone()),
+        )
+        .await;
+        finished(reader).await;
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(worker.report.reading(), serve)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(report, Update::SessionStats { session_id, stats }
+        if session_id == id && stats == expected));
+}
+
 #[tokio::test]
 async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -999,7 +1042,7 @@ async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
             request = read_request(&mut background) => request,
             _ = worker.totals.reading() => panic!("no response yet"),
         };
-        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id } if session_id == id));
+        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id, aggregate_only: true } if session_id == id));
         let foreground = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -1012,7 +1055,8 @@ async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
         let chat = usage(100,10,0,0);
         let slow = async {
             tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_millis(100)).await;
-            reply_result(&mut background, &request, counting(chat.clone())).await;
+            // A daemon without the flag returns its model breakdown as usual.
+            reply_result(&mut background, &request, Ok(ServerResult::SessionStats(with_model(chat.clone())))).await;
             serve(&mut background, vec![branch_at(&branch, None, 1)]).await;
             finished(background).await;
         };
@@ -1091,7 +1135,7 @@ async fn an_explicit_count_keeps_the_chat_connection_on_failure() {
             request = read_request(&mut reader) => request,
             _ = worker.report.reading() => panic!("no answer yet"),
         };
-        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id } if session_id == id));
+        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id, aggregate_only: false } if session_id == id));
         worker.handle(Action::SessionStats(id)).await.unwrap();
         let foreground = async {
             let (socket, _) = listener.accept().await.unwrap();
