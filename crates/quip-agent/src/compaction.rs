@@ -29,6 +29,7 @@ use std::task::{Poll, Waker};
 
 mod checkout;
 mod facts;
+pub(crate) use facts::pending_topic;
 pub(crate) mod history;
 mod ledger;
 mod review;

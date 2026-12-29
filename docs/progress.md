@@ -4,6 +4,17 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Compaction measures the standing instructions and project facts without
+their section separators. A 2,048-byte list can survive another summary
+alongside pending tasks. Indented examples and a separate checklist
+stay outside task updates. The memory reviewer gets the pending list
+format at submission and when asked to shorten a handoff.
+
+For native chats, the memory preview can search on the oldest pending
+key and description, even when a long recap discusses only later work.
+A new user request still takes priority. Matching notes can be stale
+and a preview can omit relevant lines. The preview budget is unchanged.
+
 The quote selector reserves space for the first eligible short user
 message, even after an opening paste. A scripted chat exercises two
 summaries that omit the request and a reload after each. The message

@@ -178,6 +178,10 @@ const EDITIONS: &[&[&str]] = &[
         "After a long paste, Quip saves room for your first short request.",
         "A long status can keep the task name and point the agent to chat history.",
     ],
+    &[
+        "A full list of standing instructions no longer hides open tasks.",
+        "Quip also looks for notes about your earliest unfinished request.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

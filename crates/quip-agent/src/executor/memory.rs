@@ -66,6 +66,7 @@ pub(super) fn recall_queries(projection: &crate::context::NativeProjection) -> V
         .as_deref()
         .filter(|_| projection.import_notices.is_empty() && projection.import_ends.is_empty())
         .unwrap_or_default();
+    let pending = crate::compaction::pending_topic(summary);
     let open = summary
         .lines()
         .filter_map(open_topic)
@@ -75,7 +76,8 @@ pub(super) fn recall_queries(projection: &crate::context::NativeProjection) -> V
         .checkpoint_user_turns
         .last()
         .filter(|_| request.is_none());
-    if open.is_empty() && request.is_none() {
+    let prior_first = open.is_empty() && pending.is_none();
+    if prior_first && request.is_none() {
         request = prior;
     }
     let mut queries: Vec<String> = [request, assistant]
@@ -83,14 +85,19 @@ pub(super) fn recall_queries(projection: &crate::context::NativeProjection) -> V
         .flatten()
         .map(|text| text.chars().take(1024).collect())
         .collect();
+    // Local selection gives the first query extra weight. Keep a new
+    // request first. Otherwise prefer unfinished work to the latest recap.
+    if let Some(topic) = pending {
+        queries.insert(usize::from(request.is_some()), topic);
+    }
     if !open.is_empty() {
         queries.push(open.join("\n"));
-        if let Some(prior) = prior {
-            queries.push(prior.chars().take(1024).collect());
-        }
     } else if !summary.is_empty() {
         let start = summary.char_indices().nth_back(1024).map_or(0, |(i, _)| i);
         queries.push(summary[start..].to_owned());
+    }
+    if !prior_first && let Some(prior) = prior {
+        queries.push(prior.chars().take(1024).collect());
     }
     queries
 }
@@ -142,7 +149,7 @@ pub(super) fn guidance(migration: bool, access: AgentFileAccess) -> &'static str
 pub(super) fn finish_definition() -> ToolDefinition {
     ToolDefinition {
         name: FINISH_REVIEW.into(),
-        description: "After the full history overview and all MEMORY.md edits, call this tool alone to submit one parent compaction summary (up to 24 KiB). Preserve intent, standing rules, decisions, current state, unresolved work and next steps. Omit secrets and logs. Report to your parent after acceptance.".into(),
+        description: "After the full overview and MEMORY.md edits, call alone to submit the parent summary (up to 24 KiB). Lead with ## Pending work for unfinished requests, one '- [stable-key] task, status and next check' per line. Follow-ups add work unless cancelled or replaced. Keep intent, rules, decisions and current state. Omit secrets and logs. Report after acceptance.".into(),
         parameters: json!({
             "type": "object",
             "properties": {"summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES}},
@@ -159,7 +166,7 @@ pub(super) fn size_error(
     let text = args["summary"].as_str()?;
     let bytes = crate::compaction::bytes_within(policy.summary_ceiling());
     (text.len() as u64 > bytes).then(|| format!(
-        "Shorten the handoff to at most {bytes} UTF-8 bytes for this context window. Keep the key decisions, user instructions and next steps."
+        "Shorten the handoff to at most {bytes} UTF-8 bytes for this context window. Keep ## Pending work with a separate '- [stable-key] task' line for every unfinished request. Keep decisions, user instructions and next steps."
     ))
 }
 
@@ -480,6 +487,61 @@ pub(super) fn restrict_definition(tool: &mut ToolDefinition) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_topic_survives_a_long_recap_and_a_new_request() {
+        use crate::untrusted::{MessageOrigin, Provenance};
+        use quip_types::{Message, Role};
+
+        let mut projection = crate::context::NativeProjection {
+            messages: vec![Message::text(Role::User, "Compare dates.")],
+            provenance: vec![Provenance::new(MessageOrigin::User)],
+            checkpoint_summary: Some(format!(
+                "## Pending work\n- [atlas] Verify the timer.\n- [map] Check labels.\n\n{}",
+                "Other work finished. ".repeat(200)
+            )),
+            ..Default::default()
+        };
+        let queries = recall_queries(&projection);
+        assert_eq!(queries[0], "Compare dates.");
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("atlas") && q.contains("Verify the timer."))
+        );
+        projection.import_ends.push(None);
+        assert_eq!(recall_queries(&projection), ["Compare dates."]);
+    }
+
+    #[test]
+    fn memory_recall_keeps_the_first_pending_key_beside_open_questions() {
+        let mut projection = crate::context::NativeProjection {
+            checkpoint_summary: Some(format!(
+                "## Pending work\n- [atlas-timer] Check read_history.\n\nWhich build?\n{}",
+                "Done. ".repeat(300)
+            )),
+            ..Default::default()
+        };
+        let queries = recall_queries(&projection);
+        assert!(queries.contains(&"atlas-timer".to_owned()));
+        assert!(queries.contains(&"Which build?".to_owned()));
+        projection
+            .checkpoint_summary
+            .as_mut()
+            .unwrap()
+            .insert_str(0, "Quoted example\n");
+        assert_eq!(recall_queries(&projection), ["Which build?"]);
+    }
+
+    #[test]
+    fn review_submission_and_shortening_keep_the_pending_list() {
+        let policy = crate::compaction::CompactionPolicy::for_capacity(65_536, 4096).unwrap();
+        let refusal = size_error(&json!({"summary":"猫".repeat(5000)}), policy).unwrap();
+        for message in [finish_definition().description, refusal] {
+            assert!(message.contains("## Pending work"));
+            assert!(message.contains("[stable-key]"));
+        }
+    }
 
     #[test]
     fn memory_search_uses_recent_native_text_and_checkpoint_topics_only() {

@@ -69,13 +69,17 @@ impl<'a> Handoff<'a> {
                 blank = trimmed.is_empty();
             }
             // A malformed pending list must not invalidate adjacent rules.
-            let block = &body[..body.len() - text.len()];
+            // The separator before another section is outside the list's
+            // byte allowance, just as it is when reading a draft.
+            let block = body[..body.len() - text.len()].trim_end_matches(['\r', '\n']);
             if heading == PENDING {
                 if entries.is_empty() {
                     *entries = Self::list(block, true, &mut result.incomplete).unwrap_or_default();
                 }
             } else {
-                if !entries.is_empty() {
+                // A legacy final section could contain one extra byte.
+                let limit = MAX_BYTES + usize::from(text.is_empty());
+                if !entries.is_empty() || block.len() > limit {
                     return None;
                 }
                 *entries = Self::list(block, false, &mut result.incomplete)?;
@@ -86,13 +90,19 @@ impl<'a> Handoff<'a> {
     }
 
     fn list(body: &'a str, pending: bool, incomplete: &mut bool) -> Option<Vec<Entry<'a>>> {
-        if !pending && body.len() > MAX_BYTES + 1 {
-            return None;
-        }
         let mut entries: Vec<Entry<'a>> = Vec::new();
         let mut malformed = false;
-        for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            let Some((key, mut value)) = Self::entry(line) else {
+        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+            // A continuation can qualify an apparent completion. Reject
+            // closures but keep reading later tasks. Never treat an
+            // indented example as a separate status update.
+            if pending
+                && (line.starts_with("    ") || line.trim_start_matches(' ').starts_with('\t'))
+            {
+                malformed = true;
+                continue;
+            }
+            let Some((key, mut value)) = Self::entry(line.trim()) else {
                 malformed = true;
                 continue;
             };
@@ -170,6 +180,15 @@ impl<'a> Handoff<'a> {
             let mut blank = false;
             for line in body.split_inclusive('\n') {
                 let trimmed = line.trim();
+                // A checked item alone can be a legitimate task named x.
+                // Only split off a checklist with an adjacent empty box.
+                if heading == PENDING
+                    && blank
+                    && trimmed.starts_with("- [x] ")
+                    && rest[line.len()..].trim_start().starts_with("- [ ] ")
+                {
+                    break;
+                }
                 if trimmed.starts_with('#')
                     || (blank && !trimmed.is_empty() && !Self::draft_bullet(trimmed))
                 {
@@ -178,7 +197,12 @@ impl<'a> Handoff<'a> {
                 rest = &rest[line.len()..];
                 blank = trimmed.is_empty();
             }
-            let block = body[..body.len() - rest.len()].trim();
+            let block = &body[..body.len() - rest.len()];
+            let block = if heading == PENDING {
+                block
+            } else {
+                block.trim()
+            };
             if heading == PENDING && pending_seen {
                 // Conflicting blocks cannot retire a previously open task.
                 result.incomplete = true;
@@ -206,7 +230,7 @@ impl<'a> Handoff<'a> {
                     PENDING => &mut result.pending,
                     _ => &mut result.facts,
                 };
-                if entries.is_empty() {
+                if entries.is_empty() && (heading == PENDING || block.len() <= MAX_BYTES) {
                     *entries = Self::list(block, heading == PENDING, &mut result.incomplete)
                         .unwrap_or_default();
                 }
@@ -293,7 +317,9 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
         }
     });
     let cost = |(k, v): &Entry<'_>| k.len() + v.len() + 6;
-    let mut free = MAX_BYTES.saturating_sub(entries.iter().map(cost).sum::<usize>());
+    // cost includes a newline for every item. Only the separators
+    // between items count towards the section body.
+    let mut free = (MAX_BYTES + 1).saturating_sub(entries.iter().map(cost).sum::<usize>());
     for entry @ (key, value) in prior {
         if value == "RETIRED" || retired.contains(&key) || entries.iter().any(|(k, _)| *k == key) {
             continue;
@@ -322,6 +348,18 @@ pub(super) fn merge(previous: &str, complete: String, limit: u64, user_turns: &[
 
 pub(super) fn has_pending(summary: &str) -> bool {
     Handoff::parse(summary).is_some_and(|handoff| !handoff.pending.is_empty())
+}
+
+/// A local memory search hint from the oldest open entry. Keep its key
+/// even when the description had to yield to the handoff budget.
+pub(crate) fn pending_topic(summary: &str) -> Option<String> {
+    let handoff = Handoff::parse(summary)?;
+    let (key, value) = handoff.pending.into_iter().find(|(_, v)| !closure(v))?;
+    Some(if value == REMINDER {
+        key.to_owned()
+    } else {
+        format!("{key} {value}")
+    })
 }
 
 pub(super) fn requested_rules(draft: &str) -> Vec<Entry<'_>> {
@@ -470,6 +508,109 @@ pub(super) fn merge_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_loose_task_with_key_x_cannot_hide_a_later_cancellation() {
+        let old = format!("{PENDING}\n- [publish] Publish draft.");
+        let draft = format!(
+            "{PENDING}\n- [dates] Compare dates.\n\n- [x] Inspect labels.\n\n- [publish] CANCEL Do not publish.\n- [third] Check backups."
+        );
+        let saved = merge(&old, draft, 1024, &["Do not publish."]);
+        let next = merge(&saved, "Next.".into(), 1024, &[]);
+        assert!(!next.contains("Publish draft."));
+        assert!(next.contains("Check backups."));
+        assert!(next.contains("Inspect labels."));
+    }
+
+    #[test]
+    fn wrapped_status_keeps_the_original_and_the_next_task() {
+        let prior = format!("{PENDING}\n- [release] Deploy and verify.");
+        for wrap in [
+            "    Deployment still pending.",
+            "\tWaiting for the service.",
+            "    - [sample] DONE Example.",
+        ] {
+            let draft = format!(
+                "{PENDING}\n- [release] DONE Build passed.\n{wrap}\n- [dates] Compare dates."
+            );
+            let saved = merge(&prior, draft, 1024, &[]);
+            assert!(!saved.contains("Reported change"));
+            assert_eq!(
+                merge(&saved, "Next.".into(), 1024, &[]),
+                format!("{prior}\n- [dates] Compare dates.\n\nNext.")
+            );
+        }
+    }
+
+    #[test]
+    fn full_rule_lists_leave_pending_work_intact_on_the_next_summary() {
+        for size in [MAX_BYTES - 1, MAX_BYTES, MAX_BYTES + 1] {
+            let mut rules = (0..6)
+                .map(|i| format!("- [{i}] {}\n", "é".repeat(160)))
+                .collect::<String>();
+            rules.push_str("- [z] ");
+            rules.push_str(&"z".repeat(size - rules.len()));
+            let evidence = format!("{}\n{}", "é".repeat(160), rules.rsplit_once(' ').unwrap().1);
+            let tasks = format!("{PENDING}\n- [a] Check the build.\n- [b] Compare dates.");
+            let draft = format!("{RULES}\n{rules}\n\n{tasks}");
+            // Previously accepted final lists may include one more byte.
+            let legacy = format!("{RULES}\n{rules}");
+            assert_eq!(accepted_rules(&legacy).len(), 7);
+            let first = merge("", draft, 8192, &[&evidence]);
+            let count = if size <= MAX_BYTES { 7 } else { 0 };
+            assert!(has_pending(&first), "{size}");
+            assert_eq!(accepted_rules(&first).len(), count);
+            let second = merge(
+                &first,
+                format!("{PENDING}\n- [b] DONE Dates match."),
+                8192,
+                &[],
+            );
+            let third = merge(&second, "Next.".into(), 8192, &[]);
+            for saved in [second, third] {
+                let parsed = Handoff::parse(&saved).unwrap();
+                assert_eq!(parsed.pending, [("a", "Check the build.")]);
+                assert_eq!(parsed.rules.len(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn indented_examples_inside_a_draft_cannot_close_real_tasks() {
+        let old = format!("{PENDING}\n- [archive] Verify the backup.");
+        for gap in ["\n", "\n\n", "\r\n\r\n"] {
+            for indent in ["    ", "\t", "        ", "  \t"] {
+                for report in ["DONE Copied.", "CANCEL Stop."] {
+                    let draft =
+                        format!("{PENDING}\n- [map] Check dates.{gap}{indent}- [archive] {report}");
+                    let saved = merge(&old, draft, 1024, &["Stop."]);
+                    assert!(!saved.contains("Reported change"));
+                    assert_eq!(
+                        merge(&saved, "Next.".into(), 1024, &[]),
+                        format!("{old}\n- [map] Check dates.\n\nNext.")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_progress_after_a_gap_does_not_replace_a_task_named_x() {
+        let old = format!("{PENDING}\n- [x] Verify the backup.");
+        let draft = format!(
+            "{PENDING}\n- [dates] Compare dates.\n\n- [x] Wrote the chart.\n- [ ] Check totals."
+        );
+        let saved = merge(&old, draft, 1024, &[]);
+        assert_eq!(
+            saved,
+            format!(
+                "{old}\n- [dates] Compare dates.\n\n- [x] Wrote the chart.\n- [ ] Check totals."
+            )
+        );
+        assert_eq!(
+            merge(&saved, "Next.".into(), 1024, &[]),
+            format!("{old}\n- [dates] Compare dates.\n\nNext.")
+        );
+    }
 
     #[test]
     fn a_growing_update_keeps_its_key_without_reviving_old_instructions() {

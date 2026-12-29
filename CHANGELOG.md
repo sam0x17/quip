@@ -1383,6 +1383,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A full section of standing instructions no longer hides pending work
+  after compaction. Indented examples in the pending list cannot mark
+  a task complete. Quip also looks for notes on the earliest open task
+  when choosing a memory preview.
 - Compaction reserves room for the first short user message after a
   large paste. A pending task with an oversized status can keep its
   name without bringing back instructions the update replaced.
