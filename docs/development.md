@@ -206,8 +206,9 @@ Copies and imports discard these session-specific links.
 
 A checkpoint can also carry selected user messages in `CheckpointNotes.user_turns`.
 The selector reads native inline text in the summarized prefix and the previous
-checkpoint's typed list. It sets aside the opening request if it fits within
-4,096 bytes and a quarter of the quote budget. The selector prioritizes
+checkpoint's typed list. It sets aside the first nonblank message whose
+JSON string and newline fit within 4,096 bytes and a quarter of the quote
+budget. This can be a request after an opening paste. The selector prioritizes
 messages up to 512 bytes and the newest request if it fits the opening
 request limit. Messages up to 4,096 bytes come next, followed by larger
 pastes. It chooses the newest messages in each group and shows whole

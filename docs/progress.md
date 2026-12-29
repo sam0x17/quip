@@ -4,6 +4,20 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The quote selector reserves space for the first eligible short user
+message, even after an opening paste. A scripted chat exercises two
+summaries that omit the request and a reload after each. The message
+survives as quoted history. If an open task’s description exceeds 320
+bytes, the handoff can keep the key and a pointer to history. A model
+can still overlook a request or report an incorrect outcome.
+
+For experimental variable Mac layouts, a capacity query reads activity,
+the current request limit and the cost of adding children together.
+The estimate accounts for batch padding and the selected model’s window.
+Synthetic tests exercise alias changes, queued requests, pressure and
+cancelled streams. The launcher still uses the existing layouts. Live
+performance and recovery on variable layouts remain unverified.
+
 When the pending list would exceed the summary budget, Quip reserves
 space for task keys and a reminder to check history before filling in
 longer descriptions. A verified cancellation closes its task even if the

@@ -87,7 +87,7 @@ fn select_for(
     }
     remaining -= overhead;
     let native = native_turns(projection, end);
-    let mut messages = projection.checkpoint_user_turns.iter().chain(native);
+    let messages = projection.checkpoint_user_turns.iter().chain(native);
     let cost = |text: &str| {
         serde_json::to_string(text)
             .expect("strings serialize")
@@ -97,18 +97,23 @@ fn select_for(
     // An opening request can otherwise disappear permanently on the
     // next checkpoint. Never let it take more than a quarter of the room.
     let short = (remaining / 4).min(4_096);
-    let mut turns = Vec::new();
-    if let Some(first) = messages.clone().next()
-        && first.len() <= short
-        && !first.trim().is_empty()
-    {
-        let size = cost(first);
-        if size <= short {
-            remaining -= size;
-            turns.push(first.clone());
-            messages.next();
+    // A chat may begin with a long paste. Reserve the first whole
+    // message that fits, keeping its position among any earlier pastes.
+    let mut candidates = messages.clone();
+    let mut selected = Vec::new();
+    let opening = candidates.find_map(|text| {
+        if text.len() > short || text.trim().is_empty() {
+            return None;
         }
-    }
+        let size = cost(text);
+        (size <= short).then_some((text, size))
+    });
+    let reserved_age = opening.map(|(text, size)| {
+        let age = candidates.count();
+        remaining -= size;
+        selected.push((age, text));
+        age
+    });
 
     // Increasing the target must not put pasted references in the same
     // class as terse corrections. Also favor the latest request when,
@@ -124,13 +129,15 @@ fn select_for(
     };
     // Index from the newest end so we can restore chronological order
     // without collecting the entire conversation. Keep only whole quotes.
-    let mut selected = Vec::new();
     for tier in 0..=2 {
         for (age, text) in messages.clone().rev().enumerate() {
             if remaining < 4 {
                 break;
             }
-            if text.len() > remaining || priority(age, text.len()) != tier || text.trim().is_empty()
+            if Some(age) == reserved_age
+                || text.len() > remaining
+                || priority(age, text.len()) != tier
+                || text.trim().is_empty()
             {
                 continue;
             }
@@ -142,8 +149,43 @@ fn select_for(
         }
     }
     selected.sort_unstable_by_key(|(age, _)| std::cmp::Reverse(*age));
-    turns.extend(selected.into_iter().map(|(_, text)| text.clone()));
-    turns
+    selected.into_iter().map(|(_, text)| text.clone()).collect()
+}
+
+#[test]
+fn opening_quote_reservation_counts_escapes_and_preserves_duplicate_turns_in_order() {
+    let mut projection = NativeProjection::default();
+    let request = "a".repeat(800);
+    projection.checkpoint_user_turns.extend([
+        " ".into(),
+        "\"".repeat(3000),
+        request.clone(),
+        "Also check this.".into(),
+        request.clone(),
+    ]);
+    let turns = select(&projection, 0, 32_768);
+    assert_eq!(turns, projection.checkpoint_user_turns[1..]);
+    for i in 0..100 {
+        projection
+            .checkpoint_user_turns
+            .push(format!("{i} {}", "b".repeat(800)));
+    }
+    projection
+        .checkpoint_user_turns
+        .push("Keep the new name.".into());
+    for text in [with_evidence(&projection, "", 32_768).unwrap(), {
+        let mut text = String::new();
+        append(&mut text, &select(&projection, 0, 32_768));
+        text
+    }] {
+        let quotes = text.split_once(HEADER).unwrap().1;
+        assert_eq!(
+            quotes.lines().next().unwrap(),
+            serde_json::to_string(&request).unwrap()
+        );
+        assert_eq!(quotes.lines().last(), Some("\"Keep the new name.\""));
+        assert!(text.len() as u64 <= bytes_within(32_768));
+    }
 }
 
 #[test]

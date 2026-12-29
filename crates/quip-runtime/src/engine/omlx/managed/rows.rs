@@ -161,13 +161,28 @@ impl StoreGate {
         Some(status.max_requests.unwrap_or(checked).min(checked) as u32)
     }
 
-    pub(super) fn load(&self, model: &str) -> (u64, u64) {
-        let copy = self.index(model).expect("staged Mac model");
-        let activity = self.ledger.copy_activity(copy);
-        (
-            (activity.in_flight + activity.draining + activity.storing) as u64,
-            activity.in_flight as u64,
-        )
+    pub(super) fn variable_child_load(
+        &self,
+        model: &str,
+        assigned: u64,
+        child: Option<(SessionId, u64)>,
+    ) -> Option<(ChildLoad, Option<u16>)> {
+        let (activity, limit, room) = self.ledger.mac_child_load(self.index(model)?, child);
+        let limit = limit.filter(|_| self.admission.0.open.load(Ordering::Acquire));
+        let waiting = assigned.saturating_sub(activity.in_flight as u64);
+        let running = (activity.in_flight + activity.draining + activity.storing) as u64;
+        Some((
+            ChildLoad {
+                fixed_row_window: None,
+                current_copy_window_tokens: None,
+                pool_tokens: None,
+                limit_confirmed: limit.is_some(),
+                chats_at_once: limit.unwrap_or(1),
+                running,
+                waiting,
+            },
+            room.filter(|_| limit.is_some() && waiting == 0),
+        ))
     }
 
     pub(super) fn has_orphans(&self) -> bool {

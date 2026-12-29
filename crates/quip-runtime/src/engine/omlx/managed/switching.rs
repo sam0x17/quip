@@ -291,9 +291,12 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         drop(waiting);
+        assert!(!gate.can_start("a"));
+        assert!(!gate.can_start("b"));
         let mut next = Box::pin(gate.admit_window("a", SessionId::new(), false));
         assert!(next.as_mut().poll(&mut cx).is_pending());
         drop(next.await.unwrap());
+        assert!(gate.can_start("a"));
         assert_eq!(ledger.activity(), Activity::default());
         engine.stop(false).await.unwrap();
     }

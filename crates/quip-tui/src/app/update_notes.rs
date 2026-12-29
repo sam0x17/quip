@@ -174,6 +174,10 @@ const EDITIONS: &[&[&str]] = &[
         "Quip keeps distinct open tasks across repeated lists.",
         "A confirmed cancellation still counts when the summary is full.",
     ],
+    &[
+        "After a long paste, Quip saves room for your first short request.",
+        "A long status can keep the task name and point the agent to chat history.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

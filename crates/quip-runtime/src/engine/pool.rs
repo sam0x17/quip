@@ -886,9 +886,54 @@ impl Ledger {
         activity
     }
 
-    /// A child requesting one model must not inherit another alias's load.
-    pub(in crate::engine) fn copy_activity(&self, copy: usize) -> Activity {
-        Self::summarize(&self.lock(), None, Some(copy))
+    /// Price a child on one Mac alias. Its activity and pressure limit
+    /// belong to the same observation as the padded batch cost. A query
+    /// must never expire old stores or advance the queue.
+    pub(in crate::engine) fn mac_child_load(
+        &self,
+        copy: usize,
+        child: Option<(SessionId, u64)>,
+    ) -> (Activity, Option<u32>, Option<u16>) {
+        let state = self.lock();
+        let activity = Self::summarize(&state, None, Some(copy));
+        if !state.accepting
+            || state
+                .rows
+                .values()
+                .any(|row| matches!(row.phase, Phase::Orphaned))
+        {
+            return (activity, None, None);
+        }
+        let slots = state.copies[copy].slots.len();
+        let limit = state.row_cap.unwrap_or(slots).min(slots) as u32;
+        let room = child.and_then(|(session, tokens)| {
+            // The switch gate admits only one alias at a time. A late
+            // drain or store can outlive its route assignment.
+            if activity.draining != 0
+                || state
+                    .rows
+                    .values()
+                    .any(|row| row.order.request.copy != copy)
+                || state
+                    .copies
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != copy && other.resident)
+            {
+                return None;
+            }
+            state.child_room(
+                Request {
+                    root: session,
+                    session,
+                    tokens,
+                    copy,
+                    exclusive: false,
+                },
+                None,
+            )
+        });
+        (activity, Some(limit), room)
     }
 
     fn summarize(

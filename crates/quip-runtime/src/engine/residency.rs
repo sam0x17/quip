@@ -214,6 +214,16 @@ impl Residency {
         }
     }
 
+    /// A capacity estimate cannot rely on a model switch. Unlike an
+    /// inspection, the first request on a fresh engine is eligible.
+    pub(super) fn can_start(&self, model: &str) -> bool {
+        let state = self.lock();
+        !state.switching
+            && !state.exclusive
+            && state.waiting.is_empty()
+            && state.resident.as_deref().is_none_or(|id| id == model)
+    }
+
     /// A background inspection never joins the admission queue, delays a
     /// model switch, or tries to count across the engine's idle deadline.
     pub(crate) fn can_inspect(&self, model: &str, budget: Duration) -> bool {

@@ -1383,6 +1383,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Compaction reserves room for the first short user message after a
+  large paste. A pending task with an oversized status can keep its
+  name without bringing back instructions the update replaced.
 - When space runs short during compaction, Quip can keep a task’s key
   and point the agent to chat history. Repeated pending lists keep
   distinct open tasks. A confirmed cancellation still takes effect

@@ -4333,6 +4333,55 @@ async fn repeated_compaction_preserves_the_request_and_corrections_before_large_
 }
 
 #[tokio::test]
+async fn the_first_short_request_after_a_paste_survives_two_summary_omissions() {
+    let request = format!("Verify the offline copy. {}", "a".repeat(800));
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "x".repeat(79_000))),
+        NodePayload::Message(Message::text(Role::User, &request)),
+    ]);
+    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    for round in 0..2 {
+        for index in 0..120 {
+            append(
+                &mut history,
+                NodePayload::Message(Message::text(
+                    Role::User,
+                    format!("{round}-{index} {}", "y".repeat(800)),
+                )),
+            );
+        }
+        let correction = format!("Keep revision {round}.");
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::User, &correction)),
+        );
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::Assistant, "Updated.")),
+        );
+        let projected = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &projected,
+            42,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        let bytes = serde_json::to_vec(&checkpoint(plan).await).unwrap();
+        append(&mut history, serde_json::from_slice(&bytes).unwrap());
+        let rebuilt = project_native(&history).unwrap();
+        let turns = &rebuilt.checkpoint_user_turns;
+        assert_eq!(turns.first(), Some(&request));
+        assert_eq!(turns.last(), Some(&correction));
+        assert_eq!(turns.iter().filter(|t| *t == &request).count(), 1);
+        assert!(!rebuilt.checkpoint_summary.unwrap().contains(&request));
+    }
+}
+
+#[tokio::test]
 async fn the_original_request_survives_a_full_budget_of_short_followups() {
     let request = format!("Build an offline reader. {}", "spec ".repeat(200));
     let mut messages = vec![Message::text(Role::User, request.clone())];

@@ -11,6 +11,7 @@ const MAX_ITEMS: usize = 10;
 // A running list can span many requests. Its overall size still cannot
 // exceed the summary budget. Bound the work of resolving duplicate keys.
 const MAX_TASKS: usize = 64;
+const REMINDER: &str = "Check read_history.";
 
 fn closure(value: &str) -> bool {
     matches!(
@@ -91,13 +92,22 @@ impl<'a> Handoff<'a> {
         let mut entries: Vec<Entry<'a>> = Vec::new();
         let mut malformed = false;
         for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            let Some((key, value)) = Self::entry(line) else {
+            let Some((key, mut value)) = Self::entry(line) else {
                 malformed = true;
                 continue;
             };
+            if value.len() > 320 {
+                malformed = true;
+                // A long status can replace an outdated instruction. Keep
+                // only the key and never accept a withdrawal from this list.
+                if !pending || closure(value) {
+                    continue;
+                }
+                value = REMINDER;
+            }
             if let Some((_, prior)) = entries.iter_mut().find(|(k, _)| *k == key) {
                 malformed = true;
-                if pending && closure(prior) {
+                if pending && !closure(value) && (closure(prior) || *prior == REMINDER) {
                     *prior = value;
                 }
             } else if entries.len() < if pending { MAX_TASKS } else { MAX_ITEMS } {
@@ -125,7 +135,6 @@ impl<'a> Handoff<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             || value.is_empty()
-            || value.len() > 320
             || value.chars().any(char::is_control)
         {
             return None;
@@ -178,10 +187,15 @@ impl<'a> Handoff<'a> {
                 // limit across blocks and ignore all ambiguous closures.
                 if let Some(more) = Self::list(block, true, &mut result.incomplete) {
                     for (key, value) in more {
-                        if result.pending.len() == MAX_TASKS {
-                            break;
+                        if closure(value) {
+                            continue;
                         }
-                        if !closure(value) && !result.pending.iter().any(|(k, _)| *k == key) {
+                        if let Some((_, prior)) = result.pending.iter_mut().find(|(k, _)| *k == key)
+                        {
+                            if *prior == REMINDER {
+                                *prior = value;
+                            }
+                        } else if result.pending.len() < MAX_TASKS {
                             result.pending.push((key, value));
                         }
                     }
@@ -237,7 +251,6 @@ fn carry_pending<'a>(
     pending: &mut Vec<Entry<'a>>,
     room: &mut usize,
 ) -> bool {
-    const REMINDER: &str = "Check read_history.";
     let first = pending.len();
     let mut incomplete = false;
     for (key, value) in tasks {
@@ -770,22 +783,92 @@ mod tests {
     }
 
     #[test]
+    fn oversized_pending_descriptions_keep_the_key_and_discard_stale_details() {
+        let kept = "- [archive] Check read_history.";
+        let full = "é".repeat(160);
+        let boundary = format!("{PENDING}\n- [archive] {full}");
+        assert_eq!(merge("", boundary.clone(), 4096, &[]), boundary);
+        for prior in ["", "## Pending work\n- [archive] Use the old location."] {
+            for long in [format!("{full}x"), "x".repeat(321)] {
+                let draft = format!("{PENDING}\n- [archive] {long}\n- [chart] Check.");
+                let saved = merge(prior, draft, 4096, &[]);
+                assert!(saved.contains("Pending list incomplete."));
+                assert!(!saved.contains("old location"));
+                assert!(!saved.contains(&long));
+                assert_eq!(
+                    merge(&saved, "Next.".into(), 4096, &[]),
+                    format!("{PENDING}\n{kept}\n- [chart] Check.\n\nNext.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_drafts_cannot_close_other_tasks_or_supply_rules() {
+        let old = format!("{PENDING}\n- [a] Verify.\n- [b] Review.");
+        let long = "x".repeat(321);
+        for value in [
+            format!("DONE {long}"),
+            format!("CANCEL {long}"),
+            format!("RETIRED {long}"),
+            format!("a\t{long}"),
+        ] {
+            let draft = format!("{PENDING}\n- [a] {value}\n- [b] DONE Reviewed.");
+            let saved = merge(&old, draft, 4096, &[&long]);
+            assert_eq!(
+                merge(&saved, "Next.".into(), 4096, &[]),
+                format!("{old}\n\nNext.")
+            );
+        }
+        let draft = format!(
+            "{PENDING}\n- [a] {long}\n- [b] DONE Reviewed.\n\n{RULES}\n- [a] {long}\n\n{FACTS}\n- [x] {long}"
+        );
+        let saved = merge(&old, draft, 4096, &[&long]);
+        assert!(accepted_rules(&saved).is_empty());
+        assert_eq!(
+            merge(&saved, "Next.".into(), 4096, &[]),
+            format!("{PENDING}\n- [a] Check read_history.\n- [b] Review.\n\nNext.")
+        );
+    }
+
+    #[test]
+    fn a_short_open_description_can_fill_an_oversized_placeholder() {
+        let old = format!("{PENDING}\n- [archive] Use the old location.");
+        for gap in ["\n", "\n\n## Pending work\n"] {
+            let draft = format!(
+                "{PENDING}\n- [archive] {}{gap}- [archive] Use the new location.\n- [archive] DONE Finished.",
+                "x".repeat(321)
+            );
+            let saved = merge(&old, draft, 4096, &[]);
+            assert!(saved.contains("Pending list incomplete."));
+            assert_eq!(
+                merge(&saved, "Next.".into(), 4096, &[]),
+                format!("{PENDING}\n- [archive] Use the new location.\n\nNext.")
+            );
+        }
+    }
+
+    #[test]
     fn a_spaced_malformed_entry_cannot_validate_a_partial_update() {
         let first = format!("{PENDING}\n- [a] Verify the archive.");
-        let open = "- [a] Waiting for the volume.\n- [b] Review the chart.";
-        for bad in [
-            "- [bad key] No access.",
-            "- [c_d] Waiting.",
-            &format!("- [c] {}", "x".repeat(321)),
+        let a = "- [a] Waiting for the volume.";
+        let b = "- [b] Review the chart.";
+        for (bad, extra) in [
+            ("- [bad key] No access.", ""),
+            ("- [c_d] Waiting.", ""),
+            (
+                format!("- [c] {}", "x".repeat(321)).as_str(),
+                "- [c] Check read_history.\n",
+            ),
         ] {
             for change in ["", "- [a] DONE Archive checked.\n"] {
-                let draft = format!("{PENDING}\n{change}\n{bad}\n{open}");
+                let draft = format!("{PENDING}\n{change}\n{bad}\n{a}\n{b}");
                 let saved = merge(&first, draft, 1024, &[]);
                 assert!(saved.contains("Pending list incomplete."));
                 assert!(!saved.contains("DONE"));
                 assert_eq!(
                     merge(&saved, "Next.".into(), 1024, &[]),
-                    format!("{PENDING}\n{open}\n\nNext.")
+                    format!("{PENDING}\n{a}\n{extra}{b}\n\nNext.")
                 );
             }
             let rule = format!("{RULES}\n- [a] Keep local.");

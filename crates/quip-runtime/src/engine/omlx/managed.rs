@@ -1699,14 +1699,21 @@ impl ManagedInference {
     ) -> Option<(ChildLoad, Option<u16>)> {
         use crate::engine::pool::{Request, SlotSnapshot};
 
-        let count = self
-            .slots
-            .iter()
-            .filter(|slot| slot.model_id == model)
-            .count();
-        if count == 0 {
-            return None;
+        let mut matching = self.slots.iter().filter(|slot| slot.model_id == model);
+        let first = matching.next()?;
+        let other_assigned = || {
+            self.slots
+                .iter()
+                .any(|slot| slot.model_id != model && slot.assigned.load(Ordering::Acquire) != 0)
+        };
+        if let Some(gate) = first.stores.as_ref().filter(|gate| gate.variable()) {
+            // A variable plan binds one slot per unique model. The ledger
+            // prices its actual copy, including the secondary aliases.
+            let assigned = first.assigned.load(Ordering::Acquire) as u64;
+            let child = child.filter(|_| !other_assigned() && self.residency.can_start(model));
+            return gate.variable_child_load(model, assigned, child);
         }
+        let count = 1 + matching.count();
         let fixed_row_window = self.checked_rows(model).map(|rows| rows.window);
         // Checked fixed layouts have one copy. A smaller Mac grant still
         // occupies the full row. A query never enters the scheduling queue.
@@ -1739,21 +1746,10 @@ impl ManagedInference {
             Some(_) if fixed_row_window.is_some() && snapshot.orphaned => None,
             Some(pool) => Some(pool.limit as u32),
             None if self.fixed_pool(model).is_some() => None,
-            // Variable Mac layouts count activity per alias. Their limit
-            // comes from the accepting ledger for that model.
-            None => match self.checked_pool(model) {
-                Some(gate) => gate.live_sequences(model),
-                None => Some(self.checked_sequences(model).unwrap_or(count as u32)),
-            },
+            None => Some(self.checked_sequences(model).unwrap_or(count as u32)),
         };
         let chats_at_once = limit.unwrap_or(1);
-        let parallel = if child.is_none()
-            || waiting > 0
-            || self
-                .slots
-                .iter()
-                .any(|slot| slot.model_id != model && slot.assigned.load(Ordering::Acquire) != 0)
-        {
+        let parallel = if child.is_none() || waiting > 0 || other_assigned() {
             None
         } else if snapshot.pool.is_some() {
             snapshot.parallel_now.map(|n| n.min(chats_at_once as u16))
@@ -1810,16 +1806,14 @@ impl ManagedInference {
         if let Some(gate) = self.slots.first().and_then(|slot| slot.stores.as_ref())
             && gate.variable()
         {
+            // Per-model queries use variable_child_load above.
+            debug_assert!(model.is_none());
             let assigned = self
                 .slots
                 .iter()
-                .filter(|slot| model.is_none_or(|id| id == slot.model_id))
                 .map(|slot| slot.assigned.load(Ordering::Relaxed) as u64)
                 .sum::<u64>();
-            let (active, serving) = match model {
-                Some(id) => gate.load(id),
-                None => gate.activity(include_orphans, slots),
-            };
+            let (active, serving) = gate.activity(include_orphans, slots);
             return (active, assigned.saturating_sub(serving));
         }
         self.slots

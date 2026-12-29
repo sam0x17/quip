@@ -1,3 +1,4 @@
+mod child_load;
 mod fixed;
 mod orphan;
 
@@ -329,8 +330,7 @@ async fn invalid_sizes_and_generation_closure_cannot_dispatch() {
     assert_eq!(gate.ledger.activity(), Activity::default());
 }
 
-#[tokio::test]
-async fn a_second_alias_waits_for_residency_without_consuming_the_first_alias_pool() {
+fn two_aliases() -> ManagedInference {
     let (mut admission, _) = super::super::tests::row_fixture();
     let state = Arc::get_mut(&mut admission.0).unwrap();
     state.aliases.push("other".into());
@@ -356,8 +356,12 @@ async fn a_second_alias_waits_for_residency_without_consuming_the_first_alias_po
             ..model()
         },
     });
-    let routes =
-        ManagedInference::with_layout(admission, provider, None, None, Some(plan)).unwrap();
+    ManagedInference::with_layout(admission, provider, None, None, Some(plan)).unwrap()
+}
+
+#[tokio::test]
+async fn a_second_alias_waits_for_residency_without_consuming_the_first_alias_pool() {
+    let routes = two_aliases();
     assert_eq!(routes.checked_sequences(MODEL), Some(2));
     assert_eq!(routes.checked_sequences("second"), Some(1));
     let snapshot = || {
