@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct InspectedTools {
+    pub recovery: recovery::Receipts,
     pub review: history::review::Progress,
     pub pending: BTreeMap<String, ToolInvocation>,
     pub blocker: Option<String>,
@@ -771,8 +772,9 @@ impl Executor {
         &self,
         run: RunId,
         pending: &[(String, String, serde_json::Value)],
-        latest_group: &[String],
+        loaded: &LoadedContext,
     ) -> Result<InspectedTools, ExecutorError> {
+        let latest_group = latest_tool_group(&loaded.projection);
         let wanted = pending
             .iter()
             .map(|(id, _, _)| id.as_str())
@@ -796,6 +798,9 @@ impl Executor {
             for tool in page {
                 if let Some(source) = source {
                     pages.observe(source, &tool);
+                }
+                if loaded.recovery_start.is_some() {
+                    result.recovery.observe(&tool);
                 }
                 // An answer run gave an unknown outcome a placeholder result;
                 // it stays unknown until the user reconciles it.

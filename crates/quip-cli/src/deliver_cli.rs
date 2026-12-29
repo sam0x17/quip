@@ -40,6 +40,7 @@ A resend with the same --session and --message-id and the same label, body
 and --expects-reply returns the original receipt with \"duplicate\": true and
 does not wake the chat again; state says where the message stands now. Any
 other content under that message ID is refused with the code conflict.
+Only the first acceptance sets --scheduled-wake. Retries cannot change it.
 
 Prints one JSON line on stdout:
   {\"ok\":true,\"duplicate\":false,\"session_id\":\"...\",\"message_id\":\"...\",
@@ -76,8 +77,8 @@ Exit status:
 
 /// The usage line, whatever the executable is called, so a host can probe
 /// for this command by its help.
-const USAGE: &str =
-    "quip deliver --session <UUID> --from <LABEL> --message-id <UUID> [--expects-reply] < BODY";
+const USAGE: &str = "quip deliver --session <UUID> --from <LABEL> --message-id <UUID> \
+    [--expects-reply] [--scheduled-wake] < BODY";
 
 /// Deliver a message from outside Quip to a chat as external mail.
 #[derive(clap::Args, Debug)]
@@ -95,6 +96,11 @@ pub(crate) struct DeliverArgs {
     /// The sender expects a reply through its own service.
     #[arg(long)]
     expects_reply: bool,
+    /// For trusted local adapters only. Deliver a scheduled wake as promptly
+    /// as user input while keeping external mail permissions. Never infer this
+    /// flag from the sender label or message body.
+    #[arg(long)]
+    scheduled_wake: bool,
     /// The global terminal option, which this command ignores; declared here
     /// with the global one's type only to keep it out of this command's help.
     #[arg(long = "tui-mode", id = "tui_mode", hide = true, value_enum)]
@@ -208,6 +214,7 @@ fn request(arguments: DeliverArgs) -> Result<ExternalMailRequest, Failure> {
         sender,
         message_id,
         expects_reply: arguments.expects_reply,
+        scheduled_wake: arguments.scheduled_wake,
         body,
     })
 }

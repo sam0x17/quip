@@ -508,6 +508,13 @@ pub struct AgentMailContext {
     /// A timer's own turn must read its reminder before it can finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// A local scheduler requested prompt delivery of this external message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled_wake: bool,
+    /// The run an external message joined or waited on at acceptance.
+    /// A retry cannot transfer a scheduled wake to a different run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_run: Option<RunId>,
     /// An answer Quip took from its sender's final message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
@@ -552,6 +559,8 @@ impl AgentMailContext {
             event: None,
             sent_from: None,
             quiet: false,
+            scheduled_wake: false,
+            external_run: None,
             captured: false,
             reopened_assignment: None,
             captured_node: None,

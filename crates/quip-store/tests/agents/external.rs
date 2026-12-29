@@ -14,6 +14,7 @@ fn request(session_id: SessionId, message_id: uuid::Uuid, body: &str) -> Externa
         sender: LABEL.into(),
         message_id,
         expects_reply: true,
+        scheduled_wake: false,
         body: body.into(),
     }
 }
@@ -171,6 +172,67 @@ fn external_mail_wakes_an_idle_chat_as_mail_from_its_sender() {
             .unwrap(),
         Some(MailState::Staged)
     );
+}
+
+#[test]
+fn first_acceptance_fixes_scheduled_wake_across_retries_and_restarts() {
+    for scheduled in [false, true] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let branch = fixture.branch;
+        let lease = fixture.run(root, branch);
+        let mut wake = request(root, uuid::Uuid::now_v7(), "Review the board.");
+        wake.scheduled_wake = scheduled;
+        let first = receipt(deliver(&mut fixture, &wake, 10));
+        assert_eq!(first.run_id, Some(lease.run_id));
+        assert_eq!(
+            fixture
+                .store
+                .has_scheduled_wake(root, lease.run_id)
+                .unwrap(),
+            scheduled
+        );
+        let head = fixture.store.last_event_sequence().unwrap();
+
+        fixture.reopen();
+        wake.scheduled_wake = !scheduled;
+        let retry = receipt(deliver(&mut fixture, &wake, 20));
+        assert_eq!(
+            retry,
+            ExternalMailReceipt {
+                duplicate: true,
+                ..first
+            }
+        );
+        assert_eq!(fixture.store.last_event_sequence().unwrap(), head);
+        let inbox = fixture.store.read_agent_inbox(root, 0, 10).unwrap();
+        assert_eq!(inbox.len(), 1);
+        let context = inbox[0].context.as_ref().unwrap();
+        assert_eq!(context.scheduled_wake, scheduled);
+        assert_eq!(context.external_run, Some(lease.run_id));
+        assert!(
+            !fixture
+                .store
+                .has_scheduled_wake(root, RunId::new())
+                .unwrap()
+        );
+        assert_eq!(
+            fixture
+                .store
+                .has_scheduled_wake(root, lease.run_id)
+                .unwrap(),
+            scheduled
+        );
+        assert!(!fixture.store.reply_needed_mail(root).unwrap());
+
+        consume(&mut fixture, root, branch, lease, 1);
+        assert!(
+            !fixture
+                .store
+                .has_scheduled_wake(root, lease.run_id)
+                .unwrap()
+        );
+    }
 }
 
 #[test]
@@ -377,11 +439,15 @@ fn stopped_or_busy_chats_hold_or_queue_the_mail() {
         .store
         .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 7)
         .unwrap();
-    let paused = receipt(deliver(
-        &mut fixture,
-        &request(root, uuid::Uuid::now_v7(), "Paused."),
-        8,
-    ));
+    let mut wake = request(root, uuid::Uuid::now_v7(), "Paused.");
+    wake.scheduled_wake = true;
+    let paused = receipt(deliver(&mut fixture, &wake, 8));
+    assert!(
+        !fixture
+            .store
+            .has_scheduled_wake(root, lease.run_id)
+            .unwrap()
+    );
     assert_eq!(paused.disposition, ExternalDisposition::Held);
     assert_eq!(paused.reason, Some(HoldReason::UserPaused));
     assert_eq!(paused.run_id, Some(lease.run_id));

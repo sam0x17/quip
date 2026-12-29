@@ -1331,3 +1331,89 @@ async fn cancelling_an_approved_reviewer_keeps_the_parent_idle_and_allows_a_retr
     assert_eq!(history(&mut client, parent.active_branch).await.len(), 4);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn a_note_claiming_completion_after_compaction_is_not_a_file_receipt() {
+    Box::pin(check_resumed_receipts()).await;
+}
+
+async fn check_resumed_receipts() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, _store) =
+        Box::pin(settings::context_daemon(&fixture, &endpoint)).await;
+    let session = fixture.session(&mut client).await;
+    let earlier = settings::turn(&mut client, &session, "Inspect the project.").await;
+    let (mut stream, first) = wire(&listener).await;
+    assert!(!suffix(&first).contains("since compaction"));
+    let path = working_path(&first);
+    reply(
+        &mut stream,
+        &tool("save-note", "write", json!({"path":path, "content":NOTE})),
+    )
+    .await;
+    let (mut stream, _) = wire(&listener).await;
+    agents::say(&mut stream, &settings::long_answer()).await;
+    assert_eq!(
+        finished_run(&mut client, earlier.id).await.state,
+        RunState::Completed
+    );
+
+    let run = settings::turn(&mut client, &session, "Write the plan.").await;
+    let (mut stream, summary) = request(&listener).await;
+    assert!(settings::summarizes(&summary));
+    agents::say(&mut stream, "Plan still needs to be written.").await;
+    let (mut stream, resumed) = wire(&listener).await;
+    let path = working_path(&resumed);
+    let check = |request: &Value, notes: usize, files: usize| {
+        let text = suffix(request);
+        let counts = format!(
+            "since compaction (confirmed edit/write changes to MEMORY.md={notes}, \
+            other files={files}, foreground commands exiting zero=0)"
+        );
+        assert!(text.contains(&counts), "{text}");
+        assert!(text.contains("Correct unsupported notes."));
+        assert!(text.contains("Use only verified hashes."));
+    };
+    check(&resumed, 0, 0);
+    reply(
+        &mut stream,
+        &tool("read-note", "read", json!({"path":path})),
+    )
+    .await;
+    let (mut stream, after_read) = wire(&listener).await;
+    check(&after_read, 0, 0);
+    let claim = "Plan committed and pushed as abc1234.";
+    let edit = |before: &str, after: &str| json!({"path":path, "edits":[{"oldText":before, "newText":after}]});
+    reply(&mut stream, &tool("claim", "edit", edit(NOTE, claim))).await;
+    let (mut stream, after_note) = wire(&listener).await;
+    check(&after_note, 1, 0);
+    assert!(suffix(&after_note).contains(claim));
+    assert!(!fixture.cwd.join("PLAN.md").exists());
+    reply(
+        &mut stream,
+        &tool(
+            "plan",
+            "write",
+            json!({"path":"PLAN.md","content":"First step"}),
+        ),
+    )
+    .await;
+    let (mut stream, after_write) = wire(&listener).await;
+    check(&after_write, 1, 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.cwd.join("PLAN.md")).unwrap(),
+        "First step"
+    );
+    reply(&mut stream, &tool("correct", "edit", edit(claim, NOTE))).await;
+    let (mut stream, corrected) = wire(&listener).await;
+    check(&corrected, 2, 1);
+    assert!(!suffix(&corrected).contains(claim));
+    finish(&mut client, &run, &mut stream).await;
+    let later = settings::turn(&mut client, &session, "Review it.").await;
+    let (mut stream, body) = wire(&listener).await;
+    assert!(!suffix(&body).contains("since compaction"));
+    finish(&mut client, &later, &mut stream).await;
+    drop(client);
+    daemon.stop().await;
+}

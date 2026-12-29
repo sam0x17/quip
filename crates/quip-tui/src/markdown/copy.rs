@@ -150,7 +150,11 @@ impl Cells {
                 break;
             }
             offset += usize::from(row.lead);
-            let text = line.to_string();
+            let text = match line.spans.as_slice() {
+                [] => Cow::Borrowed(""),
+                [span] => Cow::Borrowed(span.content.as_ref()),
+                _ => Cow::Owned(line.to_string()),
+            };
             let end = offset + text.len();
             let mut pieces = Vec::new();
             let mut col = 0;

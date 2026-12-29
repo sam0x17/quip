@@ -314,3 +314,29 @@ fn request_defaults_follow_checkpoint_tool_changes_on_incremental_and_fresh_load
     assert_ne!(keys[0], keys[1]);
     assert_eq!(keys[0], keys[2]);
 }
+
+#[test]
+fn recovery_covers_only_new_results_until_the_next_user_or_final_answer() {
+    for next in [Role::User, Role::Assistant] {
+        let mut history = History::new();
+        let retained = history.append(message(Role::User, "previous request"));
+        history.append(message(Role::Assistant, "previous result"));
+        history.append(NodePayload::Compaction {
+            first_kept: Some(retained),
+            source_revision: history.branch.context_revision,
+            summary: "handoff".into(),
+            system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
+        });
+        let resumed = history.load(None);
+        assert_eq!(resumed.recovery_start, Some(3));
+        history.append(NodePayload::SystemPatch(SystemPatch::default()));
+        assert_eq!(history.load(Some(1)).recovery_start, Some(3));
+        history.cache = None;
+        assert_eq!(history.load(None).recovery_start, Some(3));
+        history.append(message(next, "later"));
+        assert_eq!(history.load(Some(1)).recovery_start, None);
+        history.cache = None;
+        assert_eq!(history.load(None).recovery_start, None);
+    }
+}

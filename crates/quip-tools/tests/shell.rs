@@ -370,6 +370,7 @@ fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
         "$SHELL",
         "zsh",
         "find . -name '*.yml'",
+        "echo '===LOG==='",
         "background=true",
         "kind=timer",
         "monitor",

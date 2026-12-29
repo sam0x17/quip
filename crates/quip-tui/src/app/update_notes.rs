@@ -149,6 +149,12 @@ const EDITIONS: &[&[&str]] = &[
         "Memory reviews use the parent’s current model and keep new messages.",
         "Quip asks agents to put standing rules first and replace stale notes.",
     ],
+    &[
+        "After compaction, Quip reminds agents to verify files, commits and pushes.",
+        "Compatible schedulers can wake a chat during a shell command.",
+        "The command keeps running in the background.",
+        "Markdown wrapping uses less memory. The Q redraws with the work indicator.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

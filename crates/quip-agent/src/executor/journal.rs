@@ -269,10 +269,12 @@ fn project_pages(
     pages: quip_store::ContextPages,
     previous: Option<&mut LoadedContext>,
 ) -> Result<LoadedContext, ExecutorError> {
+    let mut recovery_start = None;
     let (mut projection, mut initialized, importing) = if pages.appended {
         let previous = previous.ok_or_else(|| {
             ExecutorError::Invariant("context suffix without a matching projection".into())
         })?;
+        recovery_start = previous.recovery_start;
         (
             std::mem::take(&mut previous.projection),
             previous.initialized,
@@ -320,8 +322,27 @@ fn project_pages(
             )
         }));
         nodes.push(checkpoint);
+        // Pages arrive newest first. The first index nodes are the only
+        // ones written after this checkpoint, even when it retained a tail.
+        recovery_start = Some(nodes.len() - index);
     }
     nodes.reverse();
+    if let Some(start) = recovery_start {
+        let new = start.saturating_sub(projection.selected_node_ids.len());
+        if nodes[new..].iter().any(|node| match &node.payload {
+            NodePayload::Message(message) => {
+                message.role == Role::User
+                    || (message.role == Role::Assistant
+                        && !message
+                            .content
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::ToolCall { .. })))
+            }
+            _ => false,
+        }) {
+            recovery_start = None;
+        }
+    }
     let importing = ProjectionBuilder::from_selected(nodes)
         .extend_projection(&mut projection, importing)
         .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
@@ -333,6 +354,7 @@ fn project_pages(
         projection,
         initialized,
         cursor: pages.cursor,
+        recovery_start,
         importing,
     })
 }

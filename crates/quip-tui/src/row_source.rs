@@ -9,7 +9,7 @@
 
 use crate::{
     images::Fit,
-    links::{LinkSpan, RowLinks},
+    links::RowLinks,
     markdown::copy::{Document, Piece},
 };
 use quip_types::BlobRef;
@@ -117,38 +117,77 @@ impl RowSource {
     }
 
     /// The same source drawn `by` columns further right, after a prefix of decoration.
-    pub(crate) fn shifted(self, by: u16) -> Self {
-        let cells = self.cells.map(|cells| {
-            cells
-                .iter()
-                .map(|cell| TableCell {
-                    columns: (
-                        cell.columns.0.saturating_add(by),
-                        cell.columns.1.saturating_add(by),
-                    ),
-                    ..*cell
-                })
-                .collect()
-        });
-        let pieces = self
-            .pieces
-            .map(|parts| parts.iter().map(|part| part.shifted(by)).collect());
-        let links = shifted_links(self.links.as_deref(), by);
-        Self {
-            start: self.start.saturating_add(by),
-            hole: (
-                self.hole.0.saturating_add(by),
-                self.hole.1.saturating_add(by),
-            ),
-            cells,
-            pieces,
-            links,
-            ..self
+    pub(crate) fn shifted(mut self, by: u16) -> Self {
+        if by == 0 {
+            return self;
         }
+        self.start = self.start.saturating_add(by);
+        self.hole.0 = self.hole.0.saturating_add(by);
+        self.hole.1 = self.hole.1.saturating_add(by);
+        // Cached rows can share the same offsets. Copy only those arrays
+        // that still have another owner.
+        if let Some(cells) = &mut self.cells {
+            for cell in Arc::make_mut(cells) {
+                cell.columns.0 = cell.columns.0.saturating_add(by);
+                cell.columns.1 = cell.columns.1.saturating_add(by);
+            }
+        }
+        if let Some(pieces) = &mut self.pieces {
+            for part in Arc::make_mut(pieces) {
+                *part = part.shifted(by);
+            }
+        }
+        if let Some(links) = &mut self.links {
+            for link in Arc::make_mut(links) {
+                link.start = link.start.saturating_add(by);
+                link.end = link.end.saturating_add(by);
+            }
+        }
+        self
     }
 }
 
-/// `links` drawn `by` columns further right.
-fn shifted_links(links: Option<&[LinkSpan]>, by: u16) -> RowLinks {
-    links.map(|links| links.iter().map(|link| link.shifted(by)).collect())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::links::LinkSpan;
+
+    #[test]
+    fn shifting_a_row_reuses_private_offsets_and_leaves_cached_offsets_alone() {
+        let row = RowSource {
+            cells: Some(Arc::from([TableCell {
+                columns: (0, 2),
+                wraps: Some(1),
+            }])),
+            pieces: Some(Arc::from([Piece {
+                columns: 1..2,
+                source: 7..8,
+            }])),
+            links: Some(Arc::from([LinkSpan {
+                start: 1,
+                end: 2,
+                target: Arc::from("https://example.com"),
+            }])),
+            ..RowSource::default()
+        };
+        let cached = row.clone();
+        let row = row.shifted(0);
+        assert!(Arc::ptr_eq(
+            row.pieces.as_ref().unwrap(),
+            cached.pieces.as_ref().unwrap()
+        ));
+        let row = row.shifted(3);
+        assert_eq!(cached.cells.as_ref().unwrap()[0].columns, (0, 2));
+        assert_eq!(cached.pieces.as_ref().unwrap()[0].columns, 1..2);
+        assert_eq!(cached.links.as_ref().unwrap()[0].start, 1);
+        assert_eq!(row.cells.as_ref().unwrap()[0].columns, (3, 5));
+        assert_eq!(row.pieces.as_ref().unwrap()[0].columns, 4..5);
+        assert_eq!(row.links.as_ref().unwrap()[0].start, 4);
+        let addr = row.pieces.as_ref().unwrap().as_ptr();
+        let row = row.shifted(u16::MAX);
+        assert_eq!(row.pieces.as_ref().unwrap().as_ptr(), addr);
+        assert_eq!(row.pieces.as_ref().unwrap()[0].source, 7..8);
+        assert_eq!(row.links.as_ref().unwrap()[0].end, u16::MAX);
+        assert_eq!(row.cells.as_ref().unwrap()[0].wraps, Some(1));
+    }
 }

@@ -1460,6 +1460,7 @@ fn pending_monitor_readings_show_only_recent_observations_until_consumed() {
         sender: "outside".into(),
         message_id: uuid::Uuid::now_v7(),
         expects_reply: false,
+        scheduled_wake: false,
         body: "Monitor event: private-text · traffic".into(),
     };
     assert!(matches!(

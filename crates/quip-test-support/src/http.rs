@@ -1276,6 +1276,19 @@ pub fn check_request_clock(body: &mut Value) {
         } else {
             stamp
         };
+        let stamp = if let Some((clock, recovery)) =
+            stamp.split_once("\n[Quip] This run since compaction (")
+        {
+            assert!(recovery.starts_with("confirmed edit/write changes to MEMORY.md="));
+            assert!(recovery.ends_with("Continue unfinished work."));
+            assert!(
+                recovery.len() <= 420 && !recovery.contains('\n'),
+                "{recovery}"
+            );
+            clock
+        } else {
+            stamp
+        };
         let stamp = if let Some((clock, advisory)) =
             stamp.split_once("\n[Quip] Shared checkout advisory write lock held by your child agents or their jobs (")
         {

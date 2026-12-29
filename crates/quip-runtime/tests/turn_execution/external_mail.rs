@@ -20,6 +20,7 @@ pub(super) fn letter(
         sender: LABEL.into(),
         message_id: MailId::new().0,
         expects_reply,
+        scheduled_wake: false,
         body: body.into(),
     }
 }
@@ -52,7 +53,7 @@ pub(super) fn accepted(outcome: ExternalMailOutcome) -> ExternalMailReceipt {
 fn assert_duplicate(resent: &ExternalMailReceipt, original: &ExternalMailReceipt) {
     let mut expected = original.clone();
     expected.duplicate = true;
-    expected.run_id = resent.run_id;
+    expected.run_id = original.run_id.or(resent.run_id);
     assert!(resent.state.is_some(), "{resent:?}");
     expected.state = resent.state.clone();
     assert_eq!(resent, &expected);
@@ -61,7 +62,7 @@ fn assert_duplicate(resent: &ExternalMailReceipt, original: &ExternalMailReceipt
 /// The model-visible text of the mail that carries `body`. It reaches the
 /// model once, as a tool result of `quip_agent_mail`, and no user message
 /// holds any of it.
-fn model_mail(request: &Value, body: &str) -> String {
+pub(super) fn model_mail(request: &Value, body: &str) -> String {
     let messages = request["messages"].as_array().unwrap();
     let first = body.lines().next().unwrap();
     let text = |message: &Value| {
@@ -93,16 +94,17 @@ fn model_mail(request: &Value, body: &str) -> String {
 
 /// The external mail's text names its sender and how to reply, wraps its
 /// body as data from that sender and denies it user authority.
-fn assert_external(text: &str, request: &ExternalMailRequest) {
+pub(super) fn assert_external(text: &str, request: &ExternalMailRequest) {
+    let label = &request.sender;
     let message = request.message_id;
     assert!(
         text.contains(&format!(
-            "from external sender \"{LABEL}\" (outside Quip, message_id {message})"
+            "from external sender \"{label}\" (outside Quip, message_id {message})"
         )),
         "{text}"
     );
     let open = text
-        .find(&format!("source=\"external:{LABEL}\" ref=\"{message}\">"))
+        .find(&format!("source=\"external:{label}\" ref=\"{message}\">"))
         .unwrap_or_else(|| panic!("the body is wrapped as external data: {text}"));
     let close = text[open..].find("</untrusted-").unwrap() + open;
     for line in request.body.lines() {
@@ -332,8 +334,8 @@ async fn mail_for_a_turn_stopped_with_its_daemon_is_read_once_on_resume() {
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let resent = accepted(deliver(&mut client, &letter).await);
     assert_duplicate(&resent, &receipt);
-    // A resend names only a turn the mail started itself.
-    assert_eq!(resent.run_id, None);
+    // A resend also keeps the turn the message joined before restart.
+    assert_eq!(resent.run_id, Some(started.id));
     let paused = get_run(&mut client, started.id).await;
     assert_eq!(paused.state, RunState::Paused);
     let pending = inbox(&mut client, session.id).await;

@@ -141,6 +141,10 @@ pub struct ExternalMailRequest {
     pub message_id: uuid::Uuid,
     #[serde(default)]
     pub expects_reply: bool,
+    /// A trusted local adapter attests to a scheduled wake. This only affects
+    /// timing, never the sender's authority or whether a reply is due.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled_wake: bool,
     pub body: String,
 }
 
@@ -426,6 +430,7 @@ mod tests {
             sender: "gent:alice".into(),
             message_id,
             expects_reply: true,
+            scheduled_wake: false,
             body: "Hello.".into(),
         }));
         assert_eq!(
@@ -438,6 +443,18 @@ mod tests {
                 "body": "Hello.",
             }})
         );
+        let mut wire = serde_json::to_value(&request).unwrap();
+        for scheduled in [false, true] {
+            if scheduled {
+                wire["data"]["scheduled_wake"] = json!(true);
+            }
+            let action: ClientAction = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&action).unwrap(), wire);
+            let ClientAction::DeliverExternalMail(mail) = action else {
+                panic!("expected external mail");
+            };
+            assert_eq!(mail.scheduled_wake, scheduled);
+        }
     }
 
     #[test]

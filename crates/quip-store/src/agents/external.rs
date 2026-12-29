@@ -416,7 +416,10 @@ fn deliver(
             decision: DeliveryDecision::Unknown,
             text: String::new(),
         });
-        let run_id = started_run(c, id, mail_id)?;
+        let run_id = match saved.envelope.context.external_run {
+            Some(run) => Some(run),
+            None => started_run(c, id, mail_id)?,
+        };
         let mut receipt = receipt(request, mail_id, &delivery, run_id, accepted_at, true);
         receipt.state = surfaces::mail_state(c, id, mail_id, policy.mail_view(), limits, now)?;
         return Ok(ExternalMailOutcome::Accepted(receipt));
@@ -492,6 +495,9 @@ fn deliver(
         attachments: Vec::new(),
     };
     let mut context = AgentMailContext::new(mail_id, mail_id, AgentMailOrigin::External);
+    // The hint belongs to first acceptance, outside the sender and content
+    // comparison above. Retrying through another adapter cannot change it.
+    context.scheduled_wake = request.scheduled_wake;
     context.external = Some(sender);
     let decided = delivery::decide(c, limits, policy, &mail, &context, now)?;
     let live = commands::live_run(c, id)?;
@@ -510,13 +516,14 @@ fn deliver(
         decision,
     };
     let first_event = increment(last_sequence(c)?)?;
-    mail::insert(c, &mail, context, Some(&delivery), first_event, now)?;
     // The live run reads mail at its next model request; a stopped run
     // holds it.
     let run_id = match delivery.decision {
         DeliveryDecision::Boundary | DeliveryDecision::Held { .. } => live.map(|run| run.id),
         _ => None,
     };
+    context.external_run = run_id;
+    mail::insert(c, &mail, context, Some(&delivery), first_event, now)?;
     let mut receipt = receipt(request, mail_id, &delivery, run_id, now, false);
     receipt.state = surfaces::mail_state(c, id, mail_id, policy.mail_view(), limits, now)?;
     Ok(ExternalMailOutcome::Accepted(receipt))

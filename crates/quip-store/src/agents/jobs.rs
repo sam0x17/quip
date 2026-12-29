@@ -297,12 +297,30 @@ impl Store {
         running_job(&self.connection, session_id)
     }
 
+    /// A local scheduler sent an unread wake to a live turn. Only a wake
+    /// admitted for the next model request can move a shell aside now.
+    pub fn has_scheduled_wake(&self, session_id: SessionId, run: RunId) -> Result<bool> {
+        if !schema_available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender = m.recipient
+               AND json_extract(a.record, '$.origin') = 'external'
+               AND json_type(a.record, '$.scheduled_wake') = 'true'
+               AND json_extract(a.record, '$.external_run') = ?2
+               AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+               AND json_extract(a.delivery, '$.decision.kind') = 'boundary')",
+            [session_id.to_string(), run.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Whether mail that needs a reply waits unread for the session: a
     /// question, a redirect, or anything the user sent, other than a quiet
-    /// note. It makes a long `bash` call of the session detach. Mail from
-    /// outside Quip never does, even when it expects a reply: a remote
-    /// sender must not be able to push a chat's commands into the
-    /// background by sending messages.
+    /// note. It makes a long `bash` call of the session detach. A remote
+    /// sender asking for a reply cannot push commands into the background.
     pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
         if !schema_available(&self.connection)? {
             return Ok(false);

@@ -16,6 +16,7 @@ mod notice;
 mod output;
 mod preview;
 mod quip_paths;
+mod recovery;
 mod refusal;
 mod retry;
 mod secret;
@@ -54,8 +55,8 @@ pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use secret::{FreshCall, SecretGeneration, SecretResult, SecretService, SecretSnapshot};
+use tools::pending_calls;
 pub use tools::{answer_permits, tool_effect};
-use tools::{latest_tool_group, pending_calls};
 pub(crate) use waits::SummaryWait;
 pub use waits::{QueuePlace, RouteAdmission, name_route_wait, queue_place};
 
@@ -774,6 +775,9 @@ pub struct LoadedContext {
     // Tool execution can advance branch before the projection catches up.
     // Only this immutable cursor describes the projected head.
     cursor: quip_store::ContextCursor,
+    // First selected node newer than the checkpoint, while resuming the
+    // interrupted turn. Retained messages can include earlier tool results.
+    recovery_start: Option<usize>,
     importing: bool,
 }
 
@@ -1144,9 +1148,7 @@ impl Executor {
                 }
                 unrun_settled = true;
             }
-            let prior_tools = self
-                .inspect_tools(run.id, &pending, latest_tool_group(&loaded.projection))
-                .await?;
+            let prior_tools = self.inspect_tools(run.id, &pending, loaded).await?;
             if let Some(reason) = prior_tools.blocker {
                 return self.block(lease, reason).await;
             }
@@ -1582,6 +1584,7 @@ impl Executor {
             // Shed the memory preview before the remaining optional hints.
             // Each retry rebuilds the request before sending any bytes.
             let mut hint_mode = HintMode::Full;
+            let mut hint_revision = loaded.branch.context_revision;
             let mut review = None;
             let mut allow_review =
                 answer.is_none() && !goal_attempt && provider.preserves_tool_argument_json();
@@ -1867,11 +1870,26 @@ impl Executor {
                         }
                     }
                 }
+                // A checkpoint committed during a retry frees space and
+                // introduces new guidance. Re-budget hints for that revision.
+                if hint_revision != loaded.branch.context_revision {
+                    hint_revision = loaded.branch.context_revision;
+                    hint_mode = HintMode::Full;
+                }
                 let mut preview_start = None;
                 let mut hint = if hint_mode == HintMode::Omit || answer.is_some() {
                     String::new()
                 } else {
                     let mut hint = self.side_agent_hint(&loaded.projection, gate, model).await;
+                    if !self.memory_migration()
+                        && let Some(start) = loaded.recovery_start
+                    {
+                        // A compaction inside this request loop can replace the
+                        // checkpoint after inspection. Match only newer nodes.
+                        prior_tools
+                            .recovery
+                            .append_hint(&mut hint, &loaded.projection.selected_node_ids[start..]);
+                    }
                     // Use the same optional, counted suffix as the capacity
                     // hint. Only local IDs belong here, never shell input.
                     if loaded

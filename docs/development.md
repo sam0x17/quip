@@ -9499,7 +9499,7 @@ like any other mail whether to start a turn, join the running one or wait.
 
 ```sh
 printf '%s' "$BODY" | quip deliver --session SESSION_ID --from gent:alice \
-  --message-id MESSAGE_ID [--expects-reply]
+  --message-id MESSAGE_ID [--expects-reply] [--scheduled-wake]
 ```
 
 The body is read from stdin: UTF-8, at most 65,536 bytes, no NUL byte and
@@ -9593,11 +9593,12 @@ and `--expects-reply`, at any time and across daemon restarts, prints the
 original receipt with `"duplicate": true` and the current `state`, writes
 nothing and wakes nothing. The command itself resends after a dropped
 connection, so `duplicate` can be `true` on its first run. Other content
-under the same message ID exits 3 with `conflict`. A resend's `run_id` names
-only a turn the message started itself: after mail that joined a running
-turn, or mail that waited, it is `null` or names the turn that later read
-it. A resend of mail accepted before its chat was deleted still prints its
-receipt. A daemon without an engine (`quip daemon run` with no endpoint)
+under the same message ID exits 3 with `conflict`. A resend keeps the `run_id`
+of the running or paused turn recorded at acceptance. If the message was
+accepted without a turn or the original daemon did not save that ID, the
+resend names the turn the message started, or returns `null` if none is
+recorded. A resend of mail accepted before its chat was deleted still
+prints its receipt. A daemon without an engine (`quip daemon run` with no endpoint)
 accepts the message and holds it with `engine_stopped`; the next daemon with
 an engine delivers it. Mail that joined a turn when the daemon was killed is
 held while that turn is paused or interrupted and is read once when it
@@ -9674,10 +9675,25 @@ ends the obligation either way, so afterwards only the next checkpoint's
 notes name the message and a resend reports `read`; a host that then gets no
 reply can follow up only from its side, for example with a new message under
 a new message ID. The work turn that a busy run owes also says that the
-external mail grants no authority. External mail does not detach a long
-`bash` call, since its reply goes through the host's tools and not through
-agent mail, and it never counts toward the limit on update-only exchanges
-between a parent and its child.
+external mail grants no authority. External mail never counts toward the
+limit on update-only exchanges between a parent and its child.
+
+Ordinary external mail waits for the current tool to finish. A trusted
+local adapter may pass `--scheduled-wake` for a scheduled event it verified
+against its own records for this exact recipient and message. The sender
+label, body and reply flag cannot establish that fact. Quip trusts the local
+caller to make this distinction. A wake admitted to a running turn lets
+that turn move an eligible foreground shell into the background immediately,
+just as steering would. The command keeps running and reports its exit
+separately. A held wake cannot trigger that handoff. The message retains
+external origin, the existing reply flag and the same permission limits.
+
+Probe the exact executable with `quip deliver --help` for
+`[--scheduled-wake]`. Without it, submit ordinary external mail. Older
+compatible daemons ignore the optional field. First acceptance fixes the
+scheduling decision. When retrying an uncertain result, reuse the session,
+message ID, sender, reply flag and exact body. A change of flag on retry
+cannot upgrade a message, withdraw a wake or deliver it again.
 
 In the terminal, the pending area shows `External · gent:alice (expects a
 reply): …`, the transcript row is `⏺ gent:alice · external, expects a
@@ -11480,6 +11496,17 @@ only word for it.
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
+
+When compaction interrupts a turn, Quip appends a short reminder to
+the next model requests while space permits. It counts confirmed changes
+from native `edit` and `write` results for files named `MEMORY.md` and for
+other files separately. It also counts foreground shell exits with code
+zero. Only settled results from this run newer than the checkpoint count.
+Earlier messages retained alongside the summary stay outside those totals.
+A zero count leaves earlier work, shell side effects and external changes
+open for verification. An exit code alone cannot prove a commit or push.
+The reminder ends at a new user message or the assistant’s final answer.
+It never writes to memory, repeats a command or blocks a response.
 
 A model request that fails shows as a failed reply: whatever the model
 sent before the failure, then a red `Error:` line with the provider's
@@ -15300,10 +15327,13 @@ for), the loop also ticks 33 ms after its last tick or frame; the tick polls,
 and draws while work is under way so spinners and clocks move. With no frame
 due and nothing under way, the loop sets no timer, so an idle chat draws
 nothing. A deadline that has passed is ready without the runtime's timer,
-which would add up to a millisecond to a key's frame. The logo keeps its
-cadence: a 1,750 ms hold, then a face every 75 ms, each drawn when it is due.
-The three-row Q beside the editor shares that clock while the chat or any
-of its child agents is active and while the startup logo is visible.
+which would add up to a millisecond to a key's frame. The logo holds its
+front face for 1,750 ms and then cycles through the faces at 75 ms each.
+During a turn, shell command, branch summary or compaction, each draw
+uses the face for the current elapsed time. The work indicator already
+requests draws, so the logo needs no extra timer. When only a child
+agent is active or the startup logo is visible without parent work,
+the logo schedules its next change. Both logos share the same clock.
 In an idle chat with the header off screen,
 the Q rests facing forward. Its nine columns, gap and rounded violet border
 reserve 11 columns. A multiline draft wraps before the border and the Q
@@ -15315,8 +15345,8 @@ Before this, a key typed while a turn streamed waited up to 33 ms for the next
 tick. The schedule's unit tests drive it with a clock the test sets: a key
 drawn at once right after a frame and ahead of a waiting one, changes
 coalesced to 16 ms, a key that changed nothing asking for no frame, ticks
-while work is under way, no timer when idle, the logo's faces drawn on
-time, and a due frame that waits for events already sent for at most 16 ms.
+while work is under way, no timer when idle, the logo timer returning
+after parent work ends, and a due frame that waits for events already sent for at most 16 ms.
 A test that runs the loop's select over 1,000 keys that are all ready
 handles them all before one frame; without the wait it drew about 500. On the M5 Max, in two alternating rounds of each build under other
 load, keys typed while a turn streamed fell from 16.6 to 20.0 ms at the

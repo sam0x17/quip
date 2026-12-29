@@ -201,6 +201,8 @@ fn help_is_safe_and_names_the_contract() {
             "--from <LABEL>",
             "--message-id <UUID>",
             "--expects-reply",
+            "[--scheduled-wake]",
+            "trusted local adapters",
             "read from stdin",
             "QUIP_HOME",
             "\"duplicate\": true",
@@ -514,7 +516,10 @@ fn held_mail_is_delivered_once_and_resends_return_the_receipt() {
         deliver(fixture.command(), &arguments, body)
     };
 
-    let output = send(b"Can you review PR 12?", &["--expects-reply"]);
+    let output = send(
+        b"Can you review PR 12?",
+        &["--expects-reply", "--scheduled-wake"],
+    );
     let (receipt, status) = answer(&output);
     assert_eq!(status, 0, "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
@@ -577,6 +582,7 @@ fn held_mail_is_delivered_once_and_resends_return_the_receipt() {
     assert_eq!(items.len(), 1, "{inbox}");
     assert_eq!(items[0]["item"]["mail"]["body"], "Can you review PR 12?");
     assert_eq!(items[0]["context"]["origin"], "external");
+    assert_eq!(items[0]["context"]["scheduled_wake"], true);
     assert_eq!(
         items[0]["context"]["external"],
         json!({"label": "gent:alice", "message_id": MESSAGE, "expects_reply": true})
@@ -596,6 +602,8 @@ fn held_mail_is_delivered_once_and_resends_return_the_receipt() {
     let store = fixture.store();
     let inbox = store.read_agent_inbox(chat, 0, 10).unwrap();
     assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert!(inbox[0].context.as_ref().unwrap().scheduled_wake);
+    assert_eq!(inbox[0].context.as_ref().unwrap().external_run, None);
 }
 
 /// Refusals change nothing and exit with their codes: an unknown chat 7,
@@ -823,7 +831,7 @@ fn busy_mail_survives_a_killed_daemon_and_is_read_once() {
     assert_eq!(status, 0);
     let mut expected = receipt.clone();
     expected["duplicate"] = json!(true);
-    expected["run_id"] = Value::Null;
+    assert_eq!(resent["run_id"], run, "a retry keeps the original turn");
     // The receipt is the original; its state is where the mail stands now.
     assert_eq!(receipt["state"]["kind"], "pending", "{receipt}");
     assert_eq!(resent["state"]["kind"], "held", "{resent}");

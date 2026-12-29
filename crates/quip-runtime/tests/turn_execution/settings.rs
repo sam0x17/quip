@@ -318,7 +318,7 @@ async fn a_daemon_without_a_settings_baseline_reports_no_live_settings() {
 
 /// Whether `request` asks for a summary, whose system prompt ends with the
 /// data clause under the default `[security]` settings.
-fn summarizes(request: &Value) -> bool {
+pub(super) fn summarizes(request: &Value) -> bool {
     use quip_agent::compaction::{SUMMARY_DATA_CLAUSE, SUMMARY_SYSTEM};
     system(request) == format!("{SUMMARY_SYSTEM}{SUMMARY_DATA_CLAUSE}")
 }
@@ -331,7 +331,10 @@ fn answer(text: &str) -> String {
 /// output limit, which compacts automatically above 49,152 tokens, started
 /// from saved settings it reads again at each turn. Skills are off, so the
 /// fixed prompt is Quip's own prompt and tools, about 4,000 tokens.
-async fn context_daemon(fixture: &Fixture, endpoint: &str) -> (Daemon, Client, SettingsStore) {
+pub(super) async fn context_daemon(
+    fixture: &Fixture,
+    endpoint: &str,
+) -> (Daemon, Client, SettingsStore) {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut saved = Settings::default();
     saved.skills.enabled = false;
@@ -379,7 +382,7 @@ async fn display_profile(client: &mut Client) -> DisplayProfile {
 /// that carries it is above the automatic 49,152-token trigger, below the
 /// 61,440-token trigger a 4,096-token reserve leaves, and leaves room for
 /// the output in a 65,536-token window.
-fn long_answer() -> String {
+pub(super) fn long_answer() -> String {
     "context-settings ".repeat(2_600)
 }
 

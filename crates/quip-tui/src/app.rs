@@ -566,18 +566,7 @@ async fn run_client(
             }
             preview_update.sync(&app, &actions);
         }
-        // The header and child-only activity still need their own timer.
-        // During a turn the work tick paints the current face directly.
-        let next_logo_frame = if app.work_animates() {
-            None
-        } else {
-            let (frame, delay) = logo_timing(app.clock.since(app.started));
-            if app.advance_logos(frame) {
-                frames.receive(Cause::Logo, dirty);
-                dirty = true;
-            }
-            app.animating_logo().then(|| Instant::now() + delay)
-        };
+        let next_logo_frame = app.logo_deadline(&mut frames, &mut dirty);
         if app.screen != Screen::Picker {
             app.picker_watch = Default::default();
         }
@@ -1717,6 +1706,24 @@ impl Default for App {
 }
 
 impl App {
+    /// Only the visible header and child-only activity need a separate
+    /// timer. During work, draw_tick samples the same clock on each draw.
+    fn logo_deadline(
+        &mut self,
+        frames: &mut frame_trace::Frames,
+        dirty: &mut bool,
+    ) -> Option<Instant> {
+        if self.work_animates() {
+            return None;
+        }
+        let (frame, delay) = logo_timing(self.clock.since(self.started));
+        if self.advance_logos(frame) {
+            frames.receive(Cause::Logo, *dirty);
+            *dirty = true;
+        }
+        self.animating_logo().then(|| Instant::now() + delay)
+    }
+
     fn set_keymap(&mut self, keymap: Keymap) {
         self.transcript.set_hints(&keymap.hints);
         if let Some(search) = &mut self.search {

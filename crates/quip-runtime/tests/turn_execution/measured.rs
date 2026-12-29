@@ -417,3 +417,53 @@ async fn inspect_prompt_requires_the_bound_chat_and_never_estimates() {
     drop(other);
     daemon.stop().await;
 }
+
+/// A near-threshold count sheds optional hints. Once even the bare
+/// request needs compaction, the new handoff gets a fresh hint budget.
+#[tokio::test]
+async fn a_compaction_after_dropping_hints_restores_the_recovery_reminder() {
+    use super::memory::wire;
+    let (listener, _) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = counting_daemon(&fixture, &listener, "").await;
+    let session = fixture.session(&mut client).await;
+    let earlier = turn(&mut client, &session, "Inspect the project.").await;
+    serve(&listener, &"older-turn-padding|".repeat(1400)).await;
+    assert_eq!(
+        finished_run(&mut client, earlier.id).await.state,
+        RunState::Completed
+    );
+
+    let run = turn(&mut client, &session, "Write a plan.").await;
+    let mut compacted = false;
+    let mut counts = Vec::new();
+    loop {
+        let (mut stream, body) = wire(&listener).await;
+        if body.get("add_generation_prompt").is_some() {
+            if counts_system(&body) {
+                count(&mut stream, SMALL_SYSTEM_TOKENS).await;
+            } else if compacted {
+                count(&mut stream, 4_000).await;
+            } else {
+                counts.push(body.to_string().contains("Quip chat memory file"));
+                count(&mut stream, 49_153).await;
+            }
+        } else if settings::summarizes(&body) {
+            assert!(!compacted);
+            compacted = true;
+            agents::say(&mut stream, "The plan remains pending.").await;
+        } else {
+            assert!(compacted);
+            assert_eq!(counts, [true, false]);
+            assert!(body.to_string().contains("This run since compaction"));
+            agents::say(&mut stream, "Checking the plan.").await;
+            break;
+        }
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}

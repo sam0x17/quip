@@ -1383,6 +1383,16 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When a turn resumes after compaction, Quip separates confirmed changes
+  to `MEMORY.md` from changes to other files. It reminds the model to
+  check the actual files, commits and pushes before claiming success.
+- A local scheduler can use `quip deliver --scheduled-wake` to reach
+  a chat during a long shell command. The command keeps running in the
+  background. This requires support from the scheduling service.
+- Shell guidance now covers zsh expansion of words starting with `=`.
+- Markdown wrapping uses less temporary storage for prose. Copying
+  still returns the original Markdown.
+
 - While a turn, shell command or compaction is running, the rotating Q
   uses the same screen updates as the work indicator. It still turns
   when only a child agent is active.

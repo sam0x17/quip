@@ -994,6 +994,7 @@ impl JobHost for RunJobs {
         Box::pin(async move {
             let session = self.session;
             let branch = self.branch;
+            let run = self.run;
             let journal = &self.monitor.journal;
             // Subscribe first so a commit during the initial read cannot be
             // missed. A wake only prompts another read. The executor takes
@@ -1004,6 +1005,7 @@ impl JobHost for RunJobs {
                 let pending = journal
                     .call(move |store| {
                         Ok(store.has_unanswered_steering(branch)?
+                            || store.has_scheduled_wake(session, run)?
                             || (check_mail && store.reply_needed_mail(session)?))
                     })
                     .await;

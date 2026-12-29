@@ -6219,7 +6219,8 @@ mod tests {
             let style = |token: &str| {
                 rows.iter()
                     .flat_map(|row| &row.spans)
-                    .find(|span| span.content == token)
+                    // The comment and its spaces can share one styled span.
+                    .find(|span| span.content.split_whitespace().any(|word| word == token))
                     .unwrap_or_else(|| panic!("missing {token:?} in {rows:?}"))
                     .style
             };

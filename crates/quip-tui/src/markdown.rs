@@ -254,29 +254,21 @@ impl Cells {
         if text.is_empty() {
             return;
         }
-        self.spelling.bytes += text.len();
         if let (Some(last), Some(last_link)) = (self.spans.last_mut(), self.links.last())
             && last.style == style
             && last_link.as_ref() == link
         {
+            self.spelling.bytes += text.len();
             last.content.to_mut().push_str(text);
             return;
         }
+        self.push_span(text, style, link);
+    }
+
+    fn push_span(&mut self, text: &str, style: Style, link: Option<&Arc<str>>) {
+        self.spelling.bytes += text.len();
         self.spans.push(Span::styled(text.to_owned(), style));
         self.links.push(link.cloned());
-    }
-
-    fn is_empty(&self) -> bool {
-        self.spans.is_empty()
-    }
-
-    fn append(&mut self, other: Self) {
-        self.spans.extend(other.spans);
-        self.links.extend(other.links);
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&Span<'static>, Option<&Arc<str>>)> {
-        self.spans.iter().zip(self.links.iter().map(Option::as_ref))
     }
 
     /// The row these cells make, with the columns of its links.
@@ -1583,17 +1575,17 @@ fn push(cells: &mut Vec<Span<'static>>, text: &str, style: Style) {
 struct Segment {
     cells: Cells,
     width: usize,
+    /// The last span can accept another ASCII token. Remember this here
+    /// so each new word only scans its own bytes.
+    join_ascii: bool,
 }
 
 impl Segment {
     fn push(&mut self, text: &str, style: Style, link: Option<&Arc<str>>) {
         self.cells.push_linked(text, style, link);
         self.width += text.width();
-    }
-
-    fn append(&mut self, other: Self) {
-        self.cells.append(other.cells);
-        self.width += other.width;
+        // Preserve the boundary after a word split into graphemes.
+        self.join_ascii = false;
     }
 }
 
@@ -1603,36 +1595,88 @@ fn wrap(cells: Cells, width: usize) -> Rows {
     rows
 }
 
-fn wrap_cells(cells: &Cells, width: usize) -> Rows {
-    let mut rows = Rows::default();
-    let mut tokens = Vec::new();
-    let mut token = Segment::default();
-    let mut spaces = false;
-    for (span, link) in cells.iter() {
-        for grapheme in span.content.graphemes(true) {
-            if grapheme == "\n" {
-                tokens.push((std::mem::take(&mut token), spaces));
-                wrap_line(&mut rows, std::mem::take(&mut tokens), width);
-                if rows.len() == MAX_ROWS {
-                    return rows;
-                }
-                continue;
+/// A word, a run of spaces, or a single CJK grapheme. The source may
+/// change style or link in the middle of a word. Only the final rows own
+/// their text. The endpoints are span indices and UTF-8 byte offsets.
+struct Token {
+    start: (usize, usize),
+    end: (usize, usize),
+    width: usize,
+    spaces: bool,
+}
+
+impl Token {
+    fn parts<'a>(
+        &self,
+        cells: &'a Cells,
+    ) -> impl Iterator<Item = (&'a str, Style, Option<&'a Arc<str>>)> {
+        let (first, start) = self.start;
+        let (last, end) = self.end;
+        (first..=last).map(move |index| {
+            let span = &cells.spans[index];
+            let from = if index == first { start } else { 0 };
+            let to = if index == last {
+                end
+            } else {
+                span.content.len()
+            };
+            (
+                &span.content[from..to],
+                span.style,
+                cells.links[index].as_ref(),
+            )
+        })
+    }
+
+    fn write(&self, cells: &Cells, line: &mut Segment) {
+        for (text, style, link) in self.parts(cells) {
+            // Ratatui positions the next span by its predecessor's width,
+            // which can differ from the sum of its rendered grapheme widths.
+            let ascii = text.is_ascii();
+            if ascii && line.join_ascii {
+                line.cells.push_linked(text, style, link);
+            } else {
+                line.cells.push_span(text, style, link);
             }
-            let space = grapheme == " ";
-            let cjk = grapheme.chars().any(is_cjk);
-            if (space != spaces || cjk) && !token.cells.is_empty() {
-                tokens.push((std::mem::take(&mut token), spaces));
-            }
-            token.push(grapheme, span.style, link);
-            spaces = space;
-            if cjk {
-                tokens.push((std::mem::take(&mut token), spaces));
+            line.join_ascii = ascii;
+        }
+        line.width += self.width;
+    }
+}
+
+/// A newline ends the current line even when it is empty.
+fn tokens(cells: &Cells) -> impl Iterator<Item = Option<Token>> + '_ {
+    let mut chars = cells
+        .spans
+        .iter()
+        .enumerate()
+        .flat_map(|(index, span)| {
+            span.content
+                .grapheme_indices(true)
+                .map(move |(offset, text)| (index, offset, text))
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let (index, offset, text) = chars.next()?;
+        if text == "\n" {
+            return Some(None);
+        }
+        let mut word = Token {
+            start: (index, offset),
+            end: (index, offset + text.len()),
+            width: text.width(),
+            spaces: text == " ",
+        };
+        if !text.chars().any(is_cjk) {
+            while let Some((index, offset, next)) = chars.next_if(|&(_, _, next)| {
+                next != "\n" && (next == " ") == word.spaces && !next.chars().any(is_cjk)
+            }) {
+                word.end = (index, offset + next.len());
+                word.width += next.width();
             }
         }
-    }
-    tokens.push((token, spaces));
-    wrap_line(&mut rows, tokens, width);
-    rows
+        Some(Some(word))
+    })
 }
 
 /// A row of wrapped text, with the links on it.
@@ -1641,85 +1685,98 @@ fn sourced_row(line: Segment, source: RowSource) -> (Line<'static>, RowSource) {
     (line, RowSource { links, ..source })
 }
 
-fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
-    let first_row = rows.len();
-    // Leading spaces that did not fit beside the first word, which the screen leaves out.
+fn wrap_cells(cells: &Cells, width: usize) -> Rows {
+    let mut rows = Rows::default();
+    let mut first_row = 0;
     let mut dropped = 0;
     let mut line = Segment::default();
-    let fits = tokens
-        .iter()
-        .map(|(segment, _)| segment.width)
-        .sum::<usize>()
-        <= width;
-    if fits {
-        for (token, _) in tokens {
-            line.append(token);
+    let mut pending: Option<Token> = None;
+    for token in tokens(cells).chain(std::iter::once(None)) {
+        let Some(token) = token else {
+            // Keep trailing spaces only when the entire logical line fits.
+            if let Some(space) = pending.take()
+                && rows.len() == first_row
+                && dropped == 0
+                && line.width + space.width <= width
+            {
+                space.write(cells, &mut line);
+            }
+            let (row, source) = sourced_row(std::mem::take(&mut line), RowSource::default());
+            rows.push_with(row, source);
+            if rows.len() == MAX_ROWS {
+                break;
+            }
+            rows.sources[first_row].lead = dropped as u16;
+            first_row = rows.len();
+            dropped = 0;
+            continue;
+        };
+        if token.spaces {
+            pending = Some(token);
+            continue;
         }
-    } else {
-        let mut pending_space = Segment::default();
-        for (token, spaces) in tokens {
-            if spaces {
-                pending_space.append(token);
-                continue;
+        let spaces = pending.take();
+        let gap = spaces.as_ref().map_or(0, |s| s.width);
+        if line.width + gap + token.width > width && line.width > 0 {
+            let (row, source) = sourced_row(
+                std::mem::take(&mut line),
+                RowSource {
+                    wraps: Some(gap as u16),
+                    ..RowSource::default()
+                },
+            );
+            rows.push_with(row, source);
+            if rows.len() == MAX_ROWS {
+                break;
             }
-            if token.cells.is_empty() {
-                continue;
+        } else if gap + token.width <= width {
+            if let Some(space) = spaces {
+                space.write(cells, &mut line);
             }
-            if line.width + pending_space.width + token.width > width && line.width > 0 {
-                // A soft wrap: the spaces before the token are dropped between the rows.
+        } else if line.width == 0 && rows.len() == first_row {
+            dropped += gap;
+        }
+        if token.width <= width {
+            token.write(cells, &mut line);
+        } else {
+            split_word(&mut rows, &mut line, cells, &token, width);
+            if rows.len() == MAX_ROWS {
+                break;
+            }
+        }
+    }
+    // Hitting the row cap can end a logical line before the newline,
+    // including in the middle of a word. Copy still needs its indent.
+    if rows.len() == MAX_ROWS {
+        rows.sources[first_row].lead = dropped as u16;
+    }
+    rows
+}
+
+fn split_word(rows: &mut Rows, line: &mut Segment, cells: &Cells, token: &Token, width: usize) {
+    for (text, style, link) in token.parts(cells) {
+        for grapheme in text.graphemes(true) {
+            let symbol = if grapheme.width() > width {
+                rows.substituted = true;
+                "�"
+            } else {
+                grapheme
+            };
+            if line.width + symbol.width() > width {
                 let (row, source) = sourced_row(
-                    std::mem::take(&mut line),
+                    std::mem::take(line),
                     RowSource {
-                        wraps: Some(pending_space.width as u16),
+                        wraps: Some(0),
                         ..RowSource::default()
                     },
                 );
                 rows.push_with(row, source);
-            } else if pending_space.width + token.width <= width {
-                line.append(std::mem::take(&mut pending_space));
-            } else if line.width == 0 && rows.len() == first_row {
-                dropped += pending_space.width;
-            }
-            pending_space = Segment::default();
-            if token.width <= width {
-                line.append(token);
-            } else {
-                for (span, link) in token.cells.iter() {
-                    for grapheme in span.content.graphemes(true) {
-                        let symbol = if grapheme.width() > width {
-                            rows.substituted = true;
-                            "�"
-                        } else {
-                            grapheme
-                        };
-                        if line.width + symbol.width() > width {
-                            let (row, source) = sourced_row(
-                                std::mem::take(&mut line),
-                                RowSource {
-                                    wraps: Some(0),
-                                    ..RowSource::default()
-                                },
-                            );
-                            rows.push_with(row, source);
-                        }
-                        if rows.len() == MAX_ROWS {
-                            return;
-                        }
-                        line.push(symbol, span.style, link);
-                    }
-                }
             }
             if rows.len() == MAX_ROWS {
                 return;
             }
+            line.push(symbol, style, link);
         }
-    }
-    if rows.len() < MAX_ROWS {
-        let (row, source) = sourced_row(line, RowSource::default());
-        rows.push_with(row, source);
-    }
-    if let Some(first) = rows.sources.get_mut(first_row) {
-        first.lead = dropped as u16;
     }
 }
 
@@ -2144,6 +2201,102 @@ mod tests {
             };
             assert_eq!(rows("rust"), rows("text"), "width {width}");
         }
+    }
+
+    #[test]
+    fn wrapping_prose_owns_one_span_per_row_and_keeps_whitespace_for_copy() {
+        let raw = "ab cd  ef gh  \n  two   \n\nxyz\n";
+        let mut cells = Cells::default();
+        cells.push(raw, Style::default());
+        cells.spell(0, 0..raw.len());
+        let rows = wrap(cells, 6);
+        let shown: Vec<_> = rows.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["ab cd", "ef gh", "  two", "", "xyz", ""]);
+        assert!(rows.lines.iter().all(|line| line.spans.len() <= 1));
+        assert_eq!(rows.sources[0].wraps, Some(2));
+        assert_eq!(rows.sources[1].wraps, None);
+        for (row, source) in rows.lines.iter().zip(rows.sources.iter()) {
+            if !row.spans.is_empty() {
+                let pieces = source.pieces.as_deref().unwrap();
+                assert_eq!(pieces.len(), 1);
+                assert_eq!(&raw[pieces[0].source.clone()], row.to_string());
+            }
+        }
+        let short = wrap(Cells::plain(Span::raw("hi  \n   \n  word")), 4);
+        assert_eq!(short.lines[0].to_string(), "hi  ");
+        assert_eq!(short.lines[1].to_string(), "   ");
+        assert_eq!(short.lines[2].to_string(), "word");
+        assert_eq!(short.sources[2].lead, 2);
+        // Dropping the indent can make a trailing space appear to fit.
+        let indented = wrap(Cells::plain(Span::raw("  abc ")), 4);
+        assert_eq!(indented.lines[0].to_string(), "abc");
+        assert_eq!(indented.sources[0].lead, 2);
+    }
+
+    #[test]
+    fn a_truncated_logical_line_keeps_the_indent_for_copy() {
+        for word in ["ab ", "ab"] {
+            let raw = format!("  {}", word.repeat(MAX_ROWS + 1));
+            let mut cells = Cells::plain(Span::raw(raw.clone()));
+            cells.spell(0, 0..raw.len());
+            let rows = wrap(cells, 2);
+            assert_eq!(rows.len(), MAX_ROWS);
+            assert_eq!(rows.sources[0].lead, 2);
+            let pieces = rows.sources[0].pieces.as_deref().unwrap();
+            assert_eq!(&raw[pieces[0].source.clone()], "ab");
+        }
+    }
+
+    #[test]
+    fn unicode_link_labels_keep_their_last_cell_before_punctuation() {
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+        let area = Rect::new(0, 0, 20, 1);
+        for (label, last) in [
+            ("لا x", "x"),
+            ("ｶﾞ x", "x"),
+            ("ﾊﾟ x", "x"),
+            ("a \u{200b}x", "\u{200b}x"),
+        ] {
+            let (lines, sources) = render_markdown_sourced(
+                &format!("[{label}](https://example.org)!"),
+                area.width,
+                Style::default(),
+                MarkdownOptions::chat().hyperlinks(true),
+            );
+            let link = &sources[0].links.as_deref().unwrap()[0];
+            assert_eq!((link.start, link.end), (0, label.width() as u16));
+            let mut buffer = Buffer::empty(area);
+            (&lines[0]).render(area, &mut buffer);
+            assert_eq!(buffer[(link.end - 1, 0)].symbol(), last, "{label:?}");
+            assert_eq!(buffer[(link.end, 0)].symbol(), "!", "{label:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_can_cross_styles_and_destinations_even_when_it_splits() {
+        let style = Style::default();
+        let bold = style.add_modifier(Modifier::BOLD);
+        let a = Arc::from("https://first.example");
+        let b = Arc::from("https://second.example");
+        let mut cells = Cells::default();
+        cells.push("a ", style);
+        cells.push_linked("b", style, Some(&a));
+        cells.push_linked("e\u{301}", bold, Some(&a));
+        cells.push_linked("ta", bold, Some(&b));
+        cells.push(" 界", style);
+        let rows = wrap(cells, 3);
+        let shown: Vec<_> = rows.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["a", "be\u{301}t", "a", "界"]);
+        assert_eq!(rows.sources[0].wraps, Some(1));
+        assert_eq!(rows.sources[1].wraps, Some(0));
+        assert_eq!(rows.sources[2].wraps, Some(1));
+        let links = rows.sources[1].links.as_deref().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[0].start, links[0].end, &links[0].target), (0, 2, &a));
+        assert_eq!((links[1].start, links[1].end, &links[1].target), (2, 3, &b));
+        assert_eq!(rows.lines[1].spans[1].style, bold);
+        assert_eq!(rows.sources[2].links.as_deref().unwrap()[0].target, b);
     }
 
     #[test]

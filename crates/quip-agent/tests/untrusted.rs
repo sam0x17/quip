@@ -772,6 +772,7 @@ fn a_checkpoint_after_external_mail_carries_none_of_its_body_unwrapped() {
                 sender: "gent:alice".into(),
                 message_id: message,
                 expects_reply: true,
+                scheduled_wake: false,
                 body: body.clone(),
             },
             &AgentPolicy::new("fixture-qwen".into()),

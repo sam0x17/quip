@@ -4,6 +4,22 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+After a checkpoint, Quip uses the current run’s journal to distinguish
+changes to notes from file work. An isolated model fixture reads the notes,
+writes an unsupported completion claim to them and then creates the actual
+file. Only the last step counts as a change outside `MEMORY.md`. The
+reminder is guidance. A model can still make an unsupported claim.
+
+A trusted local scheduler can mark a delivery with `--scheduled-wake`.
+An isolated run checks that a busy shell keeps its process and reports
+its own completion. Ordinary external mail with the same sender label
+cannot request a handoff. The scheduler must verify the event locally.
+
+Markdown wrapping now walks borrowed text and coalesces matching ASCII
+spans. Keeping Unicode word boundaries protects glyph positioning in
+links. Allocation measurements from development builds are separate
+from the qualified performance comparison.
+
 The 28 December Linux performance run on `a255ee28` met the host
 conditions but stopped short of a complete comparison. The session
 statistics scrolled their heading out of view. The idle memory check

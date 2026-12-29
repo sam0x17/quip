@@ -570,11 +570,14 @@ fn work_ticks_turn_the_editor_logo_and_idle_parents_leave_it_to_the_child_timer(
     let (_, hold) = logo_timing(Duration::ZERO);
     let (_, step) = logo_timing(hold);
     let mut frames = Frames::new(None);
+    let mut dirty = false;
     for face in 1..=3 {
         app.clock = Clock::Fixed {
-            since_start: hold + step * (face - 1),
+            since_start: hold + step * (face - 1) + Duration::from_millis(23),
             now_ms: 4_000,
         };
+        assert!(app.logo_deadline(&mut frames, &mut dirty).is_none());
+        assert!(!dirty);
         app.draw_tick(&tx, &mut frames, false, |app, _, _| {
             redraw(app, &mut terminal);
             Ok(())
@@ -585,8 +588,11 @@ fn work_ticks_turn_the_editor_logo_and_idle_parents_leave_it_to_the_child_timer(
     app.update(Update::Run(None));
     assert!(!app.work_animates());
     assert!(app.animating_logo());
+    assert!(app.logo_deadline(&mut frames, &mut dirty).is_some());
+    assert!(!dirty);
     children(&mut app, Vec::new());
-    assert!(app.advance_logos(3));
+    assert!(app.logo_deadline(&mut frames, &mut dirty).is_none());
+    assert!(dirty);
     assert_eq!(app.editor_logo_frame, 0);
     assert!(!app.animating_logo());
 }
