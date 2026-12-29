@@ -174,6 +174,18 @@ impl<'a> Handoff<'a> {
                 // Conflicting blocks cannot retire a previously open task.
                 result.incomplete = true;
                 result.pending.retain(|(_, value)| !closure(value));
+                // A repeated heading still introduces work. Share one key
+                // limit across blocks and ignore all ambiguous closures.
+                if let Some(more) = Self::list(block, true, &mut result.incomplete) {
+                    for (key, value) in more {
+                        if result.pending.len() == MAX_TASKS {
+                            break;
+                        }
+                        if !closure(value) && !result.pending.iter().any(|(k, _)| *k == key) {
+                            result.pending.push((key, value));
+                        }
+                    }
+                }
             } else {
                 let entries = match heading {
                     RULES => &mut result.rules,
@@ -217,6 +229,45 @@ impl<'a> Handoff<'a> {
     }
 }
 
+// Reserve space for the open keys before spending it on status details.
+// A longer update may correct an earlier instruction, so never substitute
+// the old text for an update that did not fit.
+fn carry_pending<'a>(
+    tasks: Vec<Entry<'a>>,
+    pending: &mut Vec<Entry<'a>>,
+    room: &mut usize,
+) -> bool {
+    const REMINDER: &str = "Check read_history.";
+    let first = pending.len();
+    let mut incomplete = false;
+    for (key, value) in tasks {
+        let heading = if pending.is_empty() {
+            PENDING.len() + 2
+        } else {
+            0
+        };
+        let cost = heading + key.len() + 6 + value.len().min(REMINDER.len());
+        if pending.len() == MAX_TASKS || cost > *room {
+            incomplete = true;
+            continue;
+        }
+        *room -= cost;
+        pending.push((key, value));
+    }
+    // Prefer details for the earliest outstanding request. Always keep
+    // complete UTF-8 entries, including when a description is very short.
+    for (_, value) in &mut pending[first..] {
+        let extra = value.len().saturating_sub(REMINDER.len());
+        if extra <= *room {
+            *room -= extra;
+        } else {
+            *value = REMINDER;
+            incomplete = true;
+        }
+    }
+    incomplete
+}
+
 fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>, room: &mut usize) {
     // Withdrawals block the old key but consume no space in the new list.
     let mut retired = Vec::new();
@@ -229,12 +280,7 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
         }
     });
     let cost = |(k, v): &Entry<'_>| k.len() + v.len() + 6;
-    let (slots, bytes) = if heading == PENDING {
-        (MAX_TASKS, usize::MAX)
-    } else {
-        (MAX_ITEMS, MAX_BYTES)
-    };
-    let mut free = bytes.saturating_sub(entries.iter().map(cost).sum::<usize>());
+    let mut free = MAX_BYTES.saturating_sub(entries.iter().map(cost).sum::<usize>());
     for entry @ (key, value) in prior {
         if value == "RETIRED" || retired.contains(&key) || entries.iter().any(|(k, _)| *k == key) {
             continue;
@@ -246,7 +292,7 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
             } else {
                 0
             };
-        if entries.len() < slots && bytes <= free && total <= *room {
+        if entries.len() < MAX_ITEMS && bytes <= free && total <= *room {
             entries.push(entry);
             free -= bytes;
             *room -= total;
@@ -358,11 +404,10 @@ pub(super) fn merge_checked(
         room = room.saturating_add(2);
     }
     carry(RULES, old.rules, &mut next.rules, &mut room);
-    let count = tasks.len();
-    carry(PENDING, tasks, &mut next.pending, &mut room);
-    let mut missing = next.incomplete || next.pending.len() < count;
+    let mut missing = carry_pending(tasks, &mut next.pending, &mut room) || next.incomplete;
     // Reported outcomes are context, never tool receipts or standing rules.
-    // Keep the prior entry if the report itself cannot fit.
+    // An unverified completion can wait for review. A cancellation
+    // matched to the user's own words must never reopen for lack of space.
     let mut outcomes = String::new();
     for (key, prior, value) in reports {
         let report = format!(
@@ -371,13 +416,16 @@ pub(super) fn merge_checked(
         if report.len() <= room {
             outcomes.push_str(&report);
             room -= report.len();
-        } else {
-            let before = next.pending.len();
-            carry(PENDING, vec![(key, prior)], &mut next.pending, &mut room);
-            missing |= next.pending.len() == before;
+        } else if value.starts_with("DONE ") {
+            missing |= carry_pending(vec![(key, prior)], &mut next.pending, &mut room);
         }
     }
     let warning = "\n\nPending list incomplete. Check read_history for earlier requests.";
+    let warning = if warning.len() <= room {
+        warning
+    } else {
+        "\n\nPending list incomplete. Check read_history."
+    };
     if missing && warning.len() <= room {
         outcomes.push_str(warning);
         room -= warning.len();
@@ -409,6 +457,99 @@ pub(super) fn merge_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_growing_update_keeps_its_key_without_reviving_old_instructions() {
+        let rule = format!("{RULES}\n- [r] Keep it local.");
+        let old = format!("{rule}\n\n{PENDING}\n- [a] Replace the copy.");
+        let change = format!("Keep both copies. {}", "x".repeat(66));
+        let draft = format!("{PENDING}\n- [a] {change}\n- [b] Map.");
+        let limit = 135;
+        assert!(super::super::estimate_text(&draft).tokens <= limit);
+        let saved = merge(&old, draft, limit, &[]);
+        assert!(super::super::estimate_text(&saved).tokens <= limit);
+        assert!(saved.starts_with(&rule));
+        assert!(!saved.contains("Replace"));
+        let open = [("a", "Check read_history."), ("b", "Map.")];
+        assert_eq!(Handoff::parse(&saved).unwrap().pending, open);
+        let again = merge(&saved, "Next.".into(), 512, &[]);
+        assert_eq!(Handoff::parse(&again).unwrap().pending, open);
+
+        let cancel = format!("{PENDING}\n- [a] CANCEL Stop checking.");
+        let ignored = merge(&again, cancel.clone(), 512, &[]);
+        assert_eq!(Handoff::parse(&ignored).unwrap().pending, open);
+        for closed in [
+            merge(&again, cancel, 512, &["Stop checking."]),
+            merge(&again, format!("{PENDING}\n- [a] DONE Verified."), 512, &[]),
+        ] {
+            assert_eq!(Handoff::parse(&closed).unwrap().pending, [open[1]]);
+            assert!(closed.contains("Reported change for [a]"));
+        }
+    }
+
+    #[test]
+    fn pending_keys_get_space_before_long_descriptions() {
+        let a = "Résumé. ".repeat(15);
+        let b = "Check the archive.";
+        let draft = format!("{PENDING}\n- [a] {}", a.trim_end());
+        let full = format!("{draft}\n- [b] {b}");
+        let old = format!("{PENDING}\n- [a] Started.\n- [b] {b}");
+        let shortened = format!("{PENDING}\n- [a] Check read_history.\n- [b] {b}");
+        let first = super::super::estimate_text(&draft).tokens;
+        let last = super::super::estimate_text(&full).tokens;
+        assert!(super::super::estimate_text(&shortened).tokens <= first);
+        for limit in first..=last {
+            let saved = merge(&old, draft.clone(), limit, &[]);
+            assert!(super::super::estimate_text(&saved).tokens <= limit);
+            let entries = Handoff::parse(&saved).unwrap().pending;
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1], ("b", b));
+            assert_eq!(entries[0].0, "a");
+            assert_eq!(
+                entries[0].1,
+                if limit == last {
+                    a.trim_end()
+                } else {
+                    "Check read_history."
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_pending_sections_keep_distinct_open_tasks_and_reject_closures() {
+        let old = format!("{PENDING}\n- [a] Verify the archive.");
+        let draft = format!(
+            "{PENDING}\n- [a] DONE Verified.\n- [b] Check dates.\n\n{FACTS}\n- [x] Local.\n\n{PENDING}\n- [b] CANCEL Stop.\n- [c] Check totals.\n\n{PENDING}\n- [d] Draw.\n\nNext."
+        );
+        let saved = merge(&old, draft, 2048, &["Stop."]);
+        assert!(!saved.contains("Reported change"));
+        assert!(saved.contains("Pending list incomplete."));
+        assert_eq!(
+            merge(&saved, "Next.".into(), 2048, &[]),
+            format!(
+                "{old}\n- [b] Check dates.\n- [c] Check totals.\n- [d] Draw.\n\n{FACTS}\n- [x] Local.\n\nNext."
+            )
+        );
+        let blocks = (0..80)
+            .map(|i| format!("{PENDING}\n- [job-{i}] Check.\n\n"))
+            .collect::<String>();
+        let saved = merge("", blocks, 8192, &[]);
+        let entries = Handoff::parse(&saved).unwrap().pending;
+        assert_eq!(entries.len(), MAX_TASKS);
+        assert_eq!(entries.last().unwrap().0, "job-63");
+    }
+
+    #[test]
+    fn verified_cancellation_does_not_reopen_work_when_the_report_is_too_long() {
+        let old = format!("{PENDING}\n- [a] Publish.");
+        let draft = format!("{PENDING}\n- [a] CANCEL Stop.\n\nPaused.");
+        let limit = super::super::estimate_text(&draft).tokens;
+        let saved = merge(&old, draft.clone(), limit, &["Stop."]);
+        assert_eq!(saved, "Paused.");
+        let kept = merge(&old, draft, limit, &[]);
+        assert_eq!(kept, format!("{old}\n\nPaused."));
+    }
 
     #[test]
     fn unfinished_requests_survive_other_work_until_individually_retired() {

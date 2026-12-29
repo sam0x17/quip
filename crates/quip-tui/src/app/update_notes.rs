@@ -169,6 +169,11 @@ const EDITIONS: &[&[&str]] = &[
         "Checklists in summaries no longer hide earlier requests.",
         "The footer can fetch smaller totals. /statistics keeps the full breakdown.",
     ],
+    &[
+        "Short summaries can keep task names and point the agent to chat history.",
+        "Quip keeps distinct open tasks across repeated lists.",
+        "A confirmed cancellation still counts when the summary is full.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

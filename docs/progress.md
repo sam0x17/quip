@@ -4,6 +4,23 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When the pending list would exceed the summary budget, Quip reserves
+space for task keys and a reminder to check history before filling in
+longer descriptions. A verified cancellation closes its task even if the
+explanation will not fit. Isolated tests cover a longer correction,
+Unicode text, repeated sections and a cancellation in a short summary.
+A model can still miss a task, and the list still has a limit of 64 keys.
+
+The 29 December Linux terminal run on `ee5bbe5b` passed all 69 absolute
+checks. Compared with `7bbd4af3`, the automatic statistics reply on the
+largest synthetic chat fell from 622 to 313 bytes. The difference across
+chat sizes returned to the nine-byte baseline. Key frames took 1.11 ms at
+the 95th percentile, down from 1.27 ms. Five comparisons still exceeded
+their relative limits, covering large drafts, memory after activity and
+three frame measurements. All three resize samples were initial paints.
+The separate Criterion run stopped at the CPU pressure limit during
+provider streaming. It supplied no qualified comparison.
+
 After a checkpoint, Quip uses the current run’s journal to distinguish
 changes to notes from file work. An isolated model fixture reads the notes,
 writes an unsupported completion claim to them and then creates the actual

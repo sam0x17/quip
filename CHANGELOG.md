@@ -1383,6 +1383,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When space runs short during compaction, Quip can keep a task’s key
+  and point the agent to chat history. Repeated pending lists keep
+  distinct open tasks. A confirmed cancellation still takes effect
+  when its explanation would exceed the summary limit.
 - Quip asks agents using its default prompt to resume earlier requests
   after follow-ups. Compaction keeps saved tasks separate from Markdown
   checklists and preserves progress bullets after structured lists.
