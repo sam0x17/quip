@@ -341,7 +341,7 @@ fn model_panel_omits_unbound_actions() {
 }
 
 #[test]
-fn switching_the_probe_to_cascade_drops_the_qwen_offload_comparison() {
+fn switching_the_probe_away_from_qwen_drops_the_offload_comparison() {
     let mut app = attached();
     let mut plan = status(None);
     plan.probe_model = Some("qwen4-abliterated".into());
@@ -353,14 +353,20 @@ fn switching_the_probe_to_cascade_drops_the_qwen_offload_comparison() {
     press(&mut app, &actions, KeyCode::Down);
     press(&mut app, &actions, KeyCode::Char(' '));
     assert!(drawn_screen(&mut app, 110, 40).contains("[✔]  Include SSD-backed embeddings"));
-    plan.probe_model = Some(quip_types::models::CASCADE_ID.into());
-    capacity(&mut app, plan);
-    let screen = drawn_screen(&mut app, 110, 40);
-    assert!(
-        !screen.contains("Include SSD-backed embeddings"),
-        "{screen}"
-    );
-    assert!(!screen.contains("The SSD comparison"), "{screen}");
+    for model in [
+        quip_types::models::CASCADE_ID,
+        "muse-glimmer-1-5-standard",
+        "mistral-5-nano-heretic",
+    ] {
+        plan.probe_model = Some(model.into());
+        capacity(&mut app, plan.clone());
+        let screen = drawn_screen(&mut app, 110, 40);
+        assert!(
+            !screen.contains("Include SSD-backed embeddings"),
+            "{screen}"
+        );
+        assert!(!screen.contains("The SSD comparison"), "{screen}");
+    }
     press(&mut app, &actions, KeyCode::Up);
     press(&mut app, &actions, KeyCode::Up);
     press(&mut app, &actions, KeyCode::Enter);

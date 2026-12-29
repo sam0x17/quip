@@ -85,6 +85,38 @@
       ]
     }
   },
+  "llama_cpp_b13805": {
+    "observed_on": "2026-12-29",
+    "source_revision": "7bbd213072979b31829186d401fdfd8bd917e655",
+    "tag": "b13805",
+    "architectures": [
+      "muse-glimmer",
+      "nemochonk"
+    ],
+    "platform": "linux/amd64",
+    "license": "MIT",
+    "asset": "https://github.com/ggml-org/llama.cpp/releases/download/b13805/llama-b13805-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    "bytes": 244723000,
+    "sha256": "68dd56b199591dfd5d419baea99a0be0dbb041e9ff3540a1a6ff020e2c3c4237",
+    "server_sha256": "1bdbe1f0a94dfe31893d4288570c5c685d3774cf3ac7eda5c4be32ea1b3359a2",
+    "server_library_sha256": "8955fe870a0e4aaf4e38f60b10e339ea69c43b13af8d6d5611b969b7910e213a",
+    "cuda_backend_sha256": "3f082e6077ebce226b319d1725585cd0af6cf03b46901b938bdd558313273b0c",
+    "verified_sm89_cubins": 174,
+    "verification": "Verified the upstream release digest, pinned regular archive members, license, ELF architecture, library dependencies and SM89 cubins. No server or inference run.",
+    "native_gpu_inference_verified": false,
+    "cuda_runtime_packages": [
+      "cuda-cudart-12-8",
+      "libcublas-12-8"
+    ],
+    "driver_dependency": "libcuda.so.1 from the host NVIDIA driver",
+    "source_urls": {
+      "muse": "https://github.com/ggml-org/llama.cpp/blob/7bbd213072979b31829186d401fdfd8bd917e655/src/models/muse-glimmer.cpp",
+      "nano": "https://github.com/ggml-org/llama.cpp/blob/7bbd213072979b31829186d401fdfd8bd917e655/src/models/nemochonk.cpp",
+      "parser": "https://github.com/ggml-org/llama.cpp/blob/7bbd213072979b31829186d401fdfd8bd917e655/common/parsers/muse.cpp",
+      "router": "https://github.com/ggml-org/llama.cpp/blob/7bbd213072979b31829186d401fdfd8bd917e655/tools/server/server-models.cpp",
+      "release": "https://github.com/ggml-org/llama.cpp/blob/7bbd213072979b31829186d401fdfd8bd917e655/.github/workflows/release.yml"
+    }
+  },
   "models": [
     {
       "id": "qwen4-standard",
@@ -209,6 +241,237 @@
           "sha256": "422bc7c5936014f965ecab18d0f39d0bfc3ff8a15ee110251a4250ac03fb408f",
           "download_url": "https://huggingface.co/mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/resolve/a09b21b91d2be085c9a59edeb43d5a4ea7a3ade4/Nemotron-Labs-Cascade-3-30B-A3B.Q4_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata. Only the header was read."
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-1-5-standard",
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "source_family": "meta-models/Muse-Glimmer-1.5-30B",
+      "license": "Apache-2.0",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "INT4-Q4_K",
+          "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "bytes": 15686273440,
+          "gpu_resident_bytes": 14916681728,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+          "download_url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "INT4",
+          "file": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+          "bytes": 1664293760,
+          "gpu_resident_bytes": 1664247808,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+          "download_url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-1-5-abliterated",
+      "repo": "mradermacher/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+      "revision": "19856ef12ebac919b10161a8d3f6bbf9784f6584",
+      "source_family": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored",
+      "license": "Apache-2.0",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "Q4_K_M",
+          "file": "Muse-Glimmer-1.5-30B-Uncensored.Q4_K_M.gguf",
+          "bytes": 16935316768,
+          "gpu_resident_bytes": 16165710080,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "281582d4ca29f1c492ffd46ab79360b5f38e612412883bde387e194a55137bd9",
+          "download_url": "https://huggingface.co/mradermacher/Muse-Glimmer-1.5-30B-Uncensored-GGUF/resolve/19856ef12ebac919b10161a8d3f6bbf9784f6584/Muse-Glimmer-1.5-30B-Uncensored.Q4_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "F16",
+          "file": "Muse-Glimmer-1.5-30B-Uncensored.mmproj-f16.gguf",
+          "bytes": 3849174528,
+          "gpu_resident_bytes": 3849127936,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "702ecfe7e8349b93f910c4bbfd0026fa8f7ca32dbf2a0fedf863787495f2c39d",
+          "download_url": "https://huggingface.co/mradermacher/Muse-Glimmer-1.5-30B-Uncensored-GGUF/resolve/19856ef12ebac919b10161a8d3f6bbf9784f6584/Muse-Glimmer-1.5-30B-Uncensored.mmproj-f16.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-1-5-qad-abliterated",
+      "repo": "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
+      "revision": "765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64",
+      "source_family": "mrfakename/Muse-Glimmer-1.5-30B-abliterated",
+      "license": "Apache-2.0",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "INT4-Q4_K",
+          "file": "Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf",
+          "bytes": 15686273440,
+          "gpu_resident_bytes": 14916681728,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "2fee3a36c36d6365262601ea786c433ed03e3e5f2a3c3858e5f1276da61d85a3",
+          "download_url": "https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF/resolve/765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64/Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "INT4",
+          "file": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+          "bytes": 1664293760,
+          "gpu_resident_bytes": 1664247808,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+          "download_url": "https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF/resolve/765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "mistral-5-nano-standard",
+      "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+      "source_family": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "Q2_K",
+          "file": "NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf",
+          "bytes": 44222280096,
+          "gpu_resident_bytes": 43347371308,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "20c1720df89bcddcb00ffb9b27f99baa6473c96080219cee432451ac79b90505",
+          "download_url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "Q8_0",
+          "file": "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+          "bytes": 1827190752,
+          "gpu_resident_bytes": 1827172352,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345",
+          "download_url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "mistral-5-nano-abliterated",
+      "repo": "mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF",
+      "revision": "8df211141d81b6886686d2266c91a1a36929cb85",
+      "source_family": "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "APEX-I-Mini",
+          "file": "NemoChonk-Nano-95B-A7B-Uncensored-APEX-I-Mini.gguf",
+          "bytes": 39512685440,
+          "gpu_resident_bytes": 39040428604,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "5eb0429a01b955a158c264e833ea4068d1457ea5adfdb8428f4fa88be58effc4",
+          "download_url": "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF/resolve/8df211141d81b6886686d2266c91a1a36929cb85/NemoChonk-Nano-95B-A7B-Uncensored-APEX-I-Mini.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "BF16",
+          "file": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+          "bytes": 3375478720,
+          "gpu_resident_bytes": 3375460352,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd",
+          "download_url": "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF/resolve/8df211141d81b6886686d2266c91a1a36929cb85/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "mistral-5-nano-heretic",
+      "repo": "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF",
+      "revision": "94088afb2daffec819dabacb361a96c1e4bbcb08",
+      "source_family": "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "IQ3_XXS",
+          "file": "NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS.gguf",
+          "bytes": 38759071200,
+          "gpu_resident_bytes": 38393766460,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 1801869312,
+          "sha256": "d452d03562f624aa9f477f79e9b08a0da898cb0d9795b37921bed31c471c207c",
+          "download_url": "https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/resolve/94088afb2daffec819dabacb361a96c1e4bbcb08/NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "BF16",
+          "file": "mmproj-NemoChonk-Nano-95B-A7B-Heretic-BF16.gguf",
+          "bytes": 3375479104,
+          "gpu_resident_bytes": 3375460352,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "accc77e328e4db415df8819d34ec7bba0c0699d270b085a0584d1aaf7e22c869",
+          "download_url": "https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/resolve/94088afb2daffec819dabacb361a96c1e4bbcb08/mmproj-NemoChonk-Nano-95B-A7B-Heretic-BF16.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        }
+      ]
+    },
+    {
+      "id": "mistral-5-nano-kitani",
+      "repo": "mudler/NemoChonk-Nano-95B-A7B-Abliterated-APEX-GGUF",
+      "revision": "27cae298311826a1a94afba9c6c13901632dfcdf",
+      "source_family": "kitaniai/NemoChonk-Nano-95B-A7B-Abliterated",
+      "license": "Mistral 5 Ecosystem Open-Weight License",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "APEX-I-Mini",
+          "file": "NemoChonk-Nano-95B-A7B-Abliterated-APEX-I-Mini.gguf",
+          "bytes": 39512684640,
+          "gpu_resident_bytes": 39040428604,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "468abc666884b17745e0930a525c24155832155c37fc9728868a4c09e5d3fe92",
+          "download_url": "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Abliterated-APEX-GGUF/resolve/27cae298311826a1a94afba9c6c13901632dfcdf/NemoChonk-Nano-95B-A7B-Abliterated-APEX-I-Mini.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "BF16",
+          "file": "mmproj.gguf",
+          "bytes": 3375477984,
+          "gpu_resident_bytes": 3375460352,
+          "gpu_resident_provenance": "Pinned GGUF tensor table, 2026-12-29",
+          "mtp_bytes": 0,
+          "sha256": "adf3c0db1195fb3678792281dfd25cafa7d8afec95e163998ff1fe8a080f66f3",
+          "download_url": "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Abliterated-APEX-GGUF/resolve/27cae298311826a1a94afba9c6c13901632dfcdf/mmproj.gguf",
+          "digest_provenance": "Hugging Face LFS object ID at the pinned revision"
         }
       ]
     }

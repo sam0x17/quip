@@ -28,6 +28,8 @@ use std::{
     time::Duration,
 };
 
+/// Directory of pinned server installations under the daemon state.
+pub const ENVIRONMENTS: &str = "llama-environments";
 const RECEIPT_LIMIT: usize = 64 * 1024;
 const GHCR_TOKEN: &str = "https://ghcr.io/token?scope=repository:ggml-org/llama.cpp:pull";
 
@@ -162,42 +164,142 @@ fn validate_root(path: &Path) -> Result<(), ProvisionError> {
     Ok(())
 }
 
-fn receipt_name() -> String {
-    format!("ready-{}.json", Pins::identity())
+/// Every worker in one router runs the router executable. The build
+/// therefore identifies the whole generation, including its companions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    B13085,
+    B13805,
 }
 
-/// Identifies the pinned llama.cpp and CUDA build.
+impl Build {
+    /// A router that includes either new architecture needs b13805.
+    /// Other installations keep their original binary and measurements.
+    pub fn for_model(entry: &quip_models::catalog::CatalogEntry) -> Self {
+        if entry.linux_candidate.backend_source_revision == Self::B13805.revision() {
+            Self::B13805
+        } else {
+            Self::B13085
+        }
+    }
+
+    /// Prefer an existing extended environment when setup has published
+    /// one. The launcher verifies the receipt and every file before use.
+    pub(crate) fn for_state(state: &Path, entry: &quip_models::catalog::CatalogEntry) -> Self {
+        if state
+            .join(ENVIRONMENTS)
+            .join(Self::B13805.receipt_name())
+            .is_file()
+        {
+            Self::B13805
+        } else {
+            Self::for_model(entry)
+        }
+    }
+
+    /// Setup also upgrades a Qwen or Cascade installation when the user
+    /// has already downloaded a new family as a companion.
+    pub fn for_setup(
+        entry: &quip_models::catalog::CatalogEntry,
+        storage: &crate::settings::ModelStorage,
+        config: &Path,
+        state: &Path,
+    ) -> Self {
+        if Self::for_state(state, entry) == Self::B13805
+            || quip_models::catalog::MODEL_CATALOG.iter().any(|candidate| {
+                Self::for_model(candidate) == Self::B13805
+                    && storage.destination(config, candidate.id).is_ok_and(|dir| {
+                        super::llama_weights::verified_weights(config, candidate.id, &dir).is_ok()
+                    })
+            })
+        {
+            Self::B13805
+        } else {
+            Self::B13085
+        }
+    }
+
+    pub(crate) fn supports(self, entry: &quip_models::catalog::CatalogEntry) -> bool {
+        let required = entry.linux_candidate.backend_source_revision;
+        required == Self::B13085.revision() || required == self.revision()
+    }
+
+    pub fn revision(self) -> &'static str {
+        match self {
+            Self::B13085 => quip_models::catalog::LLAMA_CPP_CANDIDATE_REVISION,
+            Self::B13805 => quip_models::catalog::LLAMA_CPP_B13805_REVISION,
+        }
+    }
+
+    pub fn environment_identity(self) -> String {
+        Pins::identity(self)
+    }
+
+    pub fn binary_identity(self) -> String {
+        self.component_identity(match self {
+            Self::B13085 => pins::Format::Oci,
+            Self::B13805 => pins::Format::Release,
+        })
+    }
+
+    pub fn runtime_identity(self) -> String {
+        self.component_identity(pins::Format::Deb)
+    }
+
+    fn component_identity(self, kind: pins::Format) -> String {
+        // The catalog is compiled in and checked by tests. If it fails
+        // to load, the whole-catalog digest still names it.
+        Pins::load(self).map_or_else(
+            |_| self.environment_identity(),
+            |pins| pins.component_identity(kind),
+        )
+    }
+
+    fn receipt_name(self) -> String {
+        format!("ready-{}.json", self.environment_identity())
+    }
+
+    /// Locate one published generation without downloading anything. Check
+    /// its files' identities and timestamps against the verification receipt.
+    pub fn installed(self, root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError> {
+        validate_root(root)?;
+        let Some(root) = Directory::open(root)? else {
+            return Ok(None);
+        };
+        let Some(data) = root.read(&self.receipt_name(), RECEIPT_LIMIT)? else {
+            return Ok(None);
+        };
+        verify_receipt(&root, &Pins::load(self)?, &data).map(Some)
+    }
+
+    pub async fn provision(
+        self,
+        root: &Path,
+        cancellation: &DownloadCancellation,
+        progress: impl FnMut(ProvisionProgress),
+    ) -> Result<LinuxEnvironment, ProvisionError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(ProvisionError::UnsupportedHost);
+        }
+        install(self, root, cancellation, progress).await
+    }
+}
+
+/// Identity of the original deployment for checks tied to that build.
 pub fn environment_identity() -> String {
-    Pins::identity()
+    Build::B13085.environment_identity()
 }
 
-/// Identifies the pinned llama.cpp server and its GGML libraries.
 pub fn binary_identity() -> String {
-    component_identity(pins::Format::Oci)
+    Build::B13085.binary_identity()
 }
 
-/// Identifies the pinned CUDA user-space libraries.
 pub fn runtime_identity() -> String {
-    component_identity(pins::Format::Deb)
+    Build::B13085.runtime_identity()
 }
 
-fn component_identity(kind: pins::Format) -> String {
-    // The catalog is compiled in and checked by tests, so a load failure means
-    // a broken build; the whole-catalog digest still names it.
-    Pins::load().map_or_else(|_| Pins::identity(), |pins| pins.component_identity(kind))
-}
-
-/// Locate a published generation without downloading anything. Check its files'
-/// identities and timestamps against the post-verification receipt.
 pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError> {
-    validate_root(root)?;
-    let Some(root) = Directory::open(root)? else {
-        return Ok(None);
-    };
-    let Some(data) = root.read(&receipt_name(), RECEIPT_LIMIT)? else {
-        return Ok(None);
-    };
-    verify_receipt(&root, &Pins::load()?, &data).map(Some)
+    Build::B13085.installed(root)
 }
 
 /// Stand sparse files of the pinned sizes in for a provisioned generation
@@ -205,9 +307,15 @@ pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError
 /// extraction. Nothing in it can run.
 #[cfg(test)]
 pub(crate) fn sparse_installed_fixture(root: &Path) -> LinuxEnvironment {
+    sparse_build_fixture(root, Build::B13085)
+}
+
+#[cfg(test)]
+pub(crate) fn sparse_build_fixture(root: &Path, build: Build) -> LinuxEnvironment {
     use std::os::unix::fs::OpenOptionsExt;
-    let pins = Pins::load().unwrap();
+    let pins = Pins::load(build).unwrap();
     let directory = Directory::create(root).unwrap();
+    let root = directory.path();
     let id = CommandId::new();
     let generation = root.join(format!("generation-{id}"));
     for path in [&generation, &generation.join("app")] {
@@ -235,7 +343,7 @@ pub(crate) fn sparse_installed_fixture(root: &Path) -> LinuxEnvironment {
     })
     .unwrap();
     directory
-        .write(&receipt_name(), &receipt, || Ok(()))
+        .write(&build.receipt_name(), &receipt, || Ok(()))
         .unwrap();
     environment
 }
@@ -304,13 +412,11 @@ pub async fn provision(
     cancellation: &DownloadCancellation,
     progress: impl FnMut(ProvisionProgress),
 ) -> Result<LinuxEnvironment, ProvisionError> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err(ProvisionError::UnsupportedHost);
-    }
-    install(root, cancellation, progress).await
+    Build::B13085.provision(root, cancellation, progress).await
 }
 
 async fn install(
+    build: Build,
     path: &Path,
     cancel: &DownloadCancellation,
     mut progress: impl FnMut(ProvisionProgress),
@@ -319,15 +425,17 @@ async fn install(
     check_cancelled(cancel)?;
     let root = Directory::create(path)?;
     let _lock = operation_lock(&root)?;
-    let pins = Pins::load()?;
-    let previous = root.read(&receipt_name(), RECEIPT_LIMIT)?;
+    let pins = Pins::load(build)?;
+    let identity = build.environment_identity();
+    let name = build.receipt_name();
+    let previous = root.read(&name, RECEIPT_LIMIT)?;
     if let Some(environment) = previous
         .as_deref()
         .and_then(|data| verify_receipt(&root, &pins, data).ok())
     {
         return Ok(environment);
     }
-    let assets = Directory::create(&root.path().join(format!("assets-{}", Pins::identity())))?;
+    let assets = Directory::create(&root.path().join(format!("assets-{identity}")))?;
     let expanded: u64 = pins.members().map(|m| m.bytes).sum();
     let missing: u64 = pins
         .packages
@@ -348,20 +456,20 @@ async fn install(
     }
     let downloader = Downloader::new(DownloadOptions::default())?;
     let mut on_progress = |p| progress(ProvisionProgress::Download(p));
-    let manifest = pins.manifest(None)?;
+    let manifest = pins.manifest(&identity, None)?;
     match downloader
         .download(&manifest, assets.path(), cancel, &mut on_progress)
         .await
     {
         Ok(_) => {}
-        Err(e) if registry_unauthorized(&e) => {
+        Err(e) if build == Build::B13085 && registry_unauthorized(&e) => {
             let token = tokio::select! {
                 _ = cancel.cancelled() => return Err(ProvisionError::Cancelled),
                 token = registry_token() => token?,
             };
             downloader
                 .download(
-                    &pins.manifest(Some(&token))?,
+                    &pins.manifest(&identity, Some(&token))?,
                     assets.path(),
                     cancel,
                     on_progress,
@@ -393,7 +501,6 @@ async fn install(
     // A directory sync can fail after the receipt was renamed into place.
     // Retain the complete generation once publication begins.
     staged.keep = true;
-    let name = receipt_name();
     root.write(&name, &receipt, || {
         if root.read(&name, RECEIPT_LIMIT)? != previous {
             return Err(SettingsError::Conflict);

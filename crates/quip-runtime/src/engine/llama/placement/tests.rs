@@ -205,6 +205,25 @@ fn the_pinned_weights_are_checked_against_what_the_pinned_backend_allocates() {
     // until they are rechecked on hardware.
     assert_eq!(RULES_BACKEND_REVISION, LLAMA_CPP_CANDIDATE_REVISION);
     for entry in MODEL_CATALOG {
+        if matches!(
+            entry.family,
+            quip_models::catalog::MUSE_FAMILY | quip_models::catalog::NANO_FAMILY
+        ) {
+            assert_eq!(
+                entry.linux_candidate.backend_source_revision,
+                quip_models::catalog::LLAMA_CPP_B13805_REVISION
+            );
+            assert!(!entry.linux_candidate.runtime_qualified);
+            let files = linux_model_files(entry);
+            let placement =
+                WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes);
+            assert_eq!(
+                placement.gpu_bytes,
+                files.weights_bytes.layer_layout.unwrap().allocated_bytes()
+            );
+            assert_eq!(placement.projector_bytes > 0, files.projector.is_some());
+            continue;
+        }
         assert_eq!(
             entry.linux_candidate.backend_source_revision,
             RULES_BACKEND_REVISION

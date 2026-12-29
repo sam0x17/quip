@@ -46,7 +46,7 @@ fn managed(settings: &Settings) -> SettingsResult<&ManagedOmlxSettings> {
     let ExecutionSettings::ManagedOmlx(mac) = &settings.execution else {
         return Err(SettingsError::Invalid("this change requires managed oMLX"));
     };
-    if mac.instances.is_some() || mac.context_tokens.is_some() || mac.qwen4_ple_ssd_offload {
+    if mac.instances.is_some() || mac.context_tokens.is_some() || mac.ple_ssd_offload() {
         return Err(SettingsError::Invalid(
             "review the existing execution pins first",
         ));

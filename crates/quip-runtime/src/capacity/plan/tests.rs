@@ -1217,6 +1217,54 @@ fn mac_automatic_alias_count_uses_the_selected_window_and_custom_reserve() {
 }
 
 #[test]
+fn mac_planning_prices_each_muse_and_nano_snapshot_without_qwen_offload() {
+    use quip_models::catalog::{MUSE_FAMILY, NANO_FAMILY};
+
+    let host = mac_host(256);
+    let state = tempfile::tempdir().unwrap();
+    for entry in MODEL_CATALOG {
+        let (kv_kib, predicted) = match entry.family {
+            MUSE_FAMILY => (26, 1_048_576),
+            NANO_FAMILY => (24, 303_104),
+            _ => continue,
+        };
+        let mut managed = ManagedOmlxSettings::new("/opt/python".into());
+        managed.model = entry.id.into();
+        managed.qwen4_ple_ssd_offload = true;
+        let target = CapacityTarget::omlx(&managed, &host).unwrap();
+        assert_eq!(target.profile.instances, 3);
+        assert!(!target.profile.ple_ssd_offload);
+        assert_eq!(target.fallback, 262_144);
+        let cost = InstanceCost::for_mac(&target, target.instances, 256 * GIB, None);
+        assert!(!cost.measured);
+        assert_eq!(cost.bytes_per_token, kv_kib * 1024);
+        assert_eq!(
+            cost.resident_bytes,
+            (u64::from(entry.mac_profile.estimated_resident_memory_gib) + 2) * GIB
+        );
+        let preview = build(
+            &Settings {
+                execution: ExecutionSettings::ManagedOmlx(managed.clone()),
+                ..Default::default()
+            },
+            &host,
+            &FakeGpus::default(),
+            state.path(),
+        );
+        assert_eq!(preview.prediction.instances, 3);
+        assert_eq!(preview.prediction.context_tokens, Some(predicted));
+        assert!(preview.render().contains(mac_ladder(entry)[0].id));
+        assert!(!preview.render().contains("PLE SSD offload"));
+        managed.instances = NonZeroU32::new(3);
+        managed.context_tokens = Some(1_048_576);
+        assert_eq!(
+            CapacityTarget::omlx(&managed, &host).unwrap().fallback,
+            predicted
+        );
+    }
+}
+
+#[test]
 fn mac_legacy_instance_pins_keep_the_setting_but_use_the_new_limit() {
     for (gib, saved, limit, window) in [(512, 7, 6, 65_536), (384, 5, 4, 262_144)] {
         let host = mac_host(gib);

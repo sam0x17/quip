@@ -13,8 +13,8 @@
 
 use quip_models::{
     catalog::{
-        CatalogEntry, LINUX_WEIGHTS_QUANTIZATION, MODEL_CATALOG, PinnedArtifact,
-        linux_download_manifest, mac_download_manifest,
+        CatalogEntry, MODEL_CATALOG, PinnedArtifact, linux_download_manifest, linux_setup_tier,
+        mac_download_manifest,
     },
     download::ArtifactManifest,
     mirror::fetch::human_bytes,
@@ -135,10 +135,10 @@ impl Platform {
     }
 
     /// The default download tier on platforms that report a quantization.
-    fn quantization(self) -> Option<&'static str> {
+    fn quantization(self, entry: &CatalogEntry) -> Option<&'static str> {
         match self {
             Self::MacMlx => None,
-            Self::LinuxGguf => Some(LINUX_WEIGHTS_QUANTIZATION),
+            Self::LinuxGguf => Some(linux_setup_tier(entry).id),
         }
     }
 }
@@ -384,7 +384,7 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
                 None => (
                     platform.model_name(entry),
                     manifest.total_bytes(),
-                    platform.quantization(),
+                    platform.quantization(entry),
                 ),
             };
             Some(ModelRecord {
@@ -1034,7 +1034,7 @@ fn show_unverified_copy(platform: Platform, model: &mut ModelRecord) {
     }
     for tier in linux_ladder(model.entry)
         .iter()
-        .filter(|tier| tier.downloadable() && tier.id != LINUX_WEIGHTS_QUANTIZATION)
+        .filter(|tier| tier.downloadable() && tier.id != linux_setup_tier(model.entry).id)
     {
         let Ok(manifest) = linux_tier_manifest(model.entry, tier) else {
             continue;

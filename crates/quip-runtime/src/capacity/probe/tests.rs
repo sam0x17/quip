@@ -114,6 +114,8 @@ fn the_image_is_the_largest_each_backend_takes() {
     for (profile, side, tokens) in [
         (ImageTokenProfile::Qwen4Omlx, 2_048, 4_098),
         (ImageTokenProfile::Qwen4LlamaCpp, 1_472, 2_118),
+        (ImageTokenProfile::MuseGlimmer, 1_792, 4_098),
+        (ImageTokenProfile::MistralNano, 1_540, 3_080),
     ] {
         let image = ProbeImage::largest(profile);
         assert_eq!(image.dimensions().width, side);

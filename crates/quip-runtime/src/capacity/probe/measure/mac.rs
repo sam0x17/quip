@@ -1249,7 +1249,7 @@ where
         {
             let rows = crate::capacity::elastic::rows_check::Rows::new(count, window)
                 .map_err(|msg| End::Failed(msg.into()))?;
-            if !result.validated || !rows.fits(result.context_tokens) {
+            if !result.validated || !rows.fits(&cx.profile.model, result.context_tokens) {
                 return Err(End::Failed("These rows need more room than the measured Mac context provides. Choose fewer rows or a smaller window.".into()));
             }
             // Only the opted-in second engine gets its own time budget.

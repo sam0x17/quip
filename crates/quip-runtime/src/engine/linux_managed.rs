@@ -1,7 +1,7 @@
 //! Bind the provisioned server and the verified GGUF pair to daemon execution.
 use super::{
     generations::{self, ProbeGenerations},
-    linux_provision,
+    linux_provision::{self, ENVIRONMENTS},
     llama::{
         self, LlamaConfig, LlamaEngine, LlamaError, ProbePreset, ProbeRouter, WeightPlacement,
     },
@@ -49,9 +49,6 @@ pub enum ProbeStartError {
     #[error(transparent)]
     Runtime(#[from] crate::RuntimeError),
 }
-
-/// The provisioned CUDA environments, under the state directory.
-const ENVIRONMENTS: &str = "llama-environments";
 
 /// Reads `[capacity] gpus` at each launch, so a saved change applies at the
 /// next engine launch without a daemon restart. A settings file that cannot
@@ -354,6 +351,7 @@ struct Rejected {
 
 #[derive(Clone)]
 pub struct ManagedLlamaPlan {
+    build: linux_provision::Build,
     settings: Settings,
     managed: ManagedLlamaSettings,
     catalog: &'static CatalogEntry,
@@ -424,6 +422,7 @@ impl ManagedLlamaPlan {
         let catalog =
             catalog_entry(&managed.model).ok_or(SettingsError::Invalid("unknown Linux model"))?;
         let mut plan = Self {
+            build: linux_provision::Build::for_state(&state_dir, catalog),
             settings: settings.clone(),
             managed: managed.clone(),
             catalog,
@@ -464,7 +463,9 @@ impl ManagedLlamaPlan {
     fn verified_inputs(
         &self,
     ) -> SettingsResult<(linux_provision::LinuxEnvironment, VerifiedWeights)> {
-        let environment = linux_provision::installed(&self.state_dir.join(ENVIRONMENTS))
+        let environment = self
+            .build
+            .installed(&self.state_dir.join(ENVIRONMENTS))
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?
             .ok_or(SettingsError::Invalid(
                 "the pinned CUDA environment is missing; run quip setup --linux-candidate",
@@ -507,9 +508,10 @@ impl ManagedLlamaPlan {
         host: &HostFacts,
         gpus: &GpuFacts,
     ) -> Option<CapacityTarget> {
-        CapacityTarget::llama(
+        CapacityTarget::llama_on_build(
             &self.managed,
             tier,
+            self.build,
             host,
             self.settings.capacity.allow_partial_offload,
             gpus,
@@ -769,7 +771,7 @@ impl ManagedLlamaPlan {
                 self.catalog.linux_candidate.gguf_architecture,
                 self.catalog.linux_candidate.backend_source_revision,
             ),
-            backend: linux_provision::environment_identity(),
+            backend: self.build.environment_identity(),
             working_directory: work,
             gpu_reading,
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
@@ -1649,6 +1651,7 @@ impl ManagedLlamaPlan {
             .unwrap();
         llama_weights::sparse_verified_fixture(&config_dir, catalog.id, &weights);
         let plan = Self {
+            build: linux_provision::Build::for_state(&state_dir, catalog),
             settings: settings.clone(),
             managed,
             catalog,
@@ -1832,6 +1835,138 @@ mod tests {
             managed,
             "/fixture/quip-exec".into(),
         )
+    }
+
+    #[test]
+    fn setup_upgrades_a_mixed_inventory_without_reusing_an_earlier_measurement() {
+        use crate::capacity::{ReceiptLookup, host::gpu::tests::FIRST};
+        use linux_provision::Build;
+
+        let root = tempfile::tempdir().unwrap();
+        let (plan, settings) = fixture_plan(root.path(), Default::default());
+        let mut plan = on_gpus(plan, &[FIRST]);
+        let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
+        let environments = paths.state.join(ENVIRONMENTS);
+        let primary = plan.catalog;
+        let setup_build = || {
+            Build::for_setup(
+                primary,
+                &settings.model_storage,
+                &paths.config,
+                &paths.state,
+            )
+        };
+        let old = linux_provision::sparse_installed_fixture(&environments);
+        assert_eq!(setup_build(), Build::B13085);
+        let previous = measure_on(&plan, 65_536);
+        let companion = "muse-glimmer-1-5-standard";
+        let directory = settings
+            .model_storage
+            .destination(&paths.config, companion)
+            .unwrap();
+        llama_weights::sparse_verified_fixture(&paths.config, companion, &directory);
+        assert_eq!(setup_build(), Build::B13805);
+        let gpus = plan.read_gpus_now();
+        assert_eq!(plan.verified_inputs().unwrap().0, old);
+        assert!(plan.others(&paths.state, &gpus, None).is_empty());
+        let offline = || {
+            settings
+                .chat_model_catalog_on(&paths, &gpus.host)
+                .unwrap()
+                .models
+        };
+        assert_eq!(offline().len(), 1);
+
+        let current = linux_provision::sparse_build_fixture(&environments, setup_build());
+        plan.build = Build::for_state(&paths.state, primary);
+        assert_eq!(plan.build, Build::B13805);
+        assert_eq!(plan.verified_inputs().unwrap().0, current);
+        assert!(matches!(
+            next_receipt(&plan), ReceiptLookup::Stale { receipt, .. } if receipt == previous
+        ));
+        assert_eq!(plan.resolve(&paths.state).measured, None);
+        let target =
+            CapacityTarget::for_runtime_on(&settings, &paths, &gpus.host, &gpus.facts()).unwrap();
+        assert_eq!(plan.capacity_target(plan.tier).unwrap(), target);
+        assert!(
+            target
+                .profile
+                .backend_revision
+                .starts_with(Build::B13805.revision())
+        );
+        let others = plan.others(&paths.state, &gpus, None);
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].id(), companion);
+        assert_eq!(others[0].plan.verified_inputs().unwrap().0, current);
+        assert!(
+            others[0]
+                .target
+                .profile
+                .backend_revision
+                .starts_with(Build::B13805.revision())
+        );
+        assert_eq!(offline().len(), 2);
+    }
+
+    #[test]
+    fn each_new_linux_tier_stages_its_own_weights_projector_and_capacity_profile() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        use linux_provision::Build;
+        use quip_models::catalog::{MODEL_CATALOG, MUSE_FAMILY, NANO_FAMILY, linux_setup_tier};
+
+        for entry in MODEL_CATALOG
+            .iter()
+            .filter(|e| matches!(e.family, MUSE_FAMILY | NANO_FAMILY))
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (plan, _) = fixture_plan(
+                root.path(),
+                ManagedLlamaSettings {
+                    model: entry.id.into(),
+                    ..Default::default()
+                },
+            );
+            let plan = on_gpus(plan, &[FIRST, SECOND]);
+            let environments = plan.state_dir.join(ENVIRONMENTS);
+            linux_provision::sparse_installed_fixture(&environments);
+            assert_eq!(plan.build, Build::B13805);
+            assert!(plan.verified_inputs().is_err());
+            let expected = linux_provision::sparse_build_fixture(&environments, plan.build);
+            let (server, weights) = plan.verified_inputs().unwrap();
+            assert_eq!(server, expected);
+            assert_eq!(weights.tier.id, linux_setup_tier(entry).id);
+            let gpus = plan.read_gpus_now();
+            let target = plan.capacity_target(weights.tier).unwrap();
+            let config = plan.launch_config(
+                (server.executable(), server.library_directory()),
+                &weights,
+                &plan.resolve(&plan.state_dir),
+                private(private(root.path().join("lease")).join("generation")),
+                gpus.reading,
+            );
+            let files = weights.tier.files;
+            assert_eq!(config.weights, weights.directory.join(files.weights));
+            assert_eq!(
+                config.projector,
+                Some(weights.directory.join(files.projector.unwrap()))
+            );
+            assert_eq!(config.backend, plan.build.environment_identity());
+            let (preset, visible, digest) = config.staged_on_gpus().unwrap();
+            assert_eq!(visible, format!("{FIRST},{SECOND}"));
+            assert!(preset.contains("device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = "));
+            assert!(preset.contains(&format!(
+                "[{}]\nmodel = weights/{}\n",
+                entry.id, files.weights
+            )));
+            assert!(preset.contains("mmproj = projector.gguf\n"));
+            assert!(preset.contains("spec-type = none\n"));
+            let (_, named) = target
+                .profile
+                .backend_revision
+                .split_once(" preset:")
+                .unwrap();
+            assert_eq!(&named[..8], &digest.strip_prefix("sha256:").unwrap()[..8]);
+        }
     }
 
     #[test]

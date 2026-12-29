@@ -86,7 +86,13 @@ impl OmlxOracle {
             .aliases
             .first()
             .ok_or(OmlxError::Invalid("oMLX engine has no model alias"))?;
-        Self::connect(state.address, &state.api_key, alias, engine.pid)
+        Self::with_control(
+            state.address,
+            &state.api_key,
+            alias,
+            engine.pid,
+            engine.control.clone(),
+        )
     }
 
     /// The oracle of the oMLX server listening on `address` as process
@@ -98,6 +104,22 @@ impl OmlxOracle {
         alias: &str,
         pid: u32,
     ) -> Result<Self, OmlxError> {
+        Self::with_control(
+            address,
+            api_key,
+            alias,
+            pid,
+            Control::new(address, api_key)?,
+        )
+    }
+
+    fn with_control(
+        address: SocketAddrV4,
+        api_key: &str,
+        alias: &str,
+        pid: u32,
+        control: Control,
+    ) -> Result<Self, OmlxError> {
         let invalid = |_| OmlxError::Invalid("invalid oMLX probe endpoint");
         let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
             .map_err(invalid)?
@@ -105,7 +127,7 @@ impl OmlxOracle {
             .with_tokenizer_endpoint(&format!("http://{address}/v1/tokenize"))
             .map_err(invalid)?;
         Ok(Self {
-            control: Control::new(address, api_key)?,
+            control,
             row_guard: None,
             pid,
             provider: OpenAiProvider::new(

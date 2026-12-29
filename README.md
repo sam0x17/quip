@@ -96,6 +96,22 @@ Open `/model` to see which models are installed and which you can download. With
 
 The picker shows full local model names, including the weight format. Search by name or ID, press Enter to choose a model, then pick a reasoning level. The footer uses the short ID when space is tight.
 
+**Muse Glimmer 1.5 and Mistral 5 Nano Preview** support text, image input and tools. Both start at **high**. Choose **low** for shorter reasoning or **xhigh** for the highest level (called **max** on Nano). These are experimental options. Qwen4 remains the default. Performance and context limits depend on the host and the specific weights.
+
+| Model ID | Apple Silicon weights | Linux weights |
+| --- | --- | --- |
+| `muse-glimmer-1-5-standard` | QAD INT4 | INT4-Q4_K |
+| `muse-glimmer-1-5-abliterated` | OpenUncensored 4-bit | OpenUncensored Q4_K_M |
+| `muse-glimmer-1-5-qad-abliterated` | Abliterated QAD INT4 | Abliterated INT4-Q4_K |
+| `mistral-5-nano-standard` | oQ4e | Q2_K |
+| `mistral-5-nano-abliterated` | OpenUncensored oQ4e | OpenUncensored APEX-I-Mini |
+| `mistral-5-nano-heretic` | Heretic oQ4e | Heretic IQ3_XXS |
+| `mistral-5-nano-kitani` | Kitani oQ4e | Kitani APEX-I-Mini |
+
+Allow about 17–21 GB of disk for Muse, 58–59 GB for Nano on Mac or 42–47 GB for Nano on Linux. The context cache needs additional memory. Use `quip models` on the engine host for the exact download. Read the license for each model before you install it. Modified weights can change refusal behavior and accuracy.
+
+These families need managed oMLX 0.8.9 or llama.cpp b13805. If a verified download does not appear in the running engine, run `quip setup --model muse-glimmer-1-5-standard` on the Mac or `quip setup --linux-candidate --model muse-glimmer-1-5-standard` on Linux. Substitute the ID you want. Setup also makes that model the default. Use `quip probe` to measure a suitable context on the host.
+
 To try [NVIDIA Nemotron Labs Cascade 3 30B A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B), select it under **Available** or run `quip model download nemotron-cascade-3`. This experimental option is text-only and offers **high** (thinking on) and **off**. Earlier images stay in the chat and appear as placeholders to Cascade. Allow about 33.6 GB of disk space for the Mac oQ8e weights or 19.9 GB for the default Linux Q3_K_M weights. Quip also recognizes the pinned Linux Q4_K_M weights (24.5 GB). Context requires additional memory. Qwen4 Uncensored remains the default.
 
 In a local chat, choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
@@ -503,7 +519,7 @@ Native extensions add model tools, slash commands, and transcript panels. Add on
 
 Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. More terminal controls are under development. The macOS migration command supports an explicit cutover from the legacy harness's service, and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
 
-Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
+Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. The current oMLX release includes the Qwen4 prefill cache fix. Quip keeps the compatibility patch for verified 0.8.5 installations.
 
 ## Development
 

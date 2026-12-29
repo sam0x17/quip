@@ -298,10 +298,8 @@ pub struct GgufLayout {
     /// `block_count`, the multi-token prediction blocks included. Empty
     /// without a block count.
     pub block_bytes: Vec<u64>,
-    /// The blocks before the multi-token prediction blocks that have an
-    /// `attn_k` tensor, ascending: the blocks that hold KV cache. A
-    /// prediction block may have one too, but holds no KV cache while
-    /// speculative decoding is off.
+    /// The blocks whose KV cache grows with context. Excludes unused
+    /// prediction layers, recurrent layers and fixed sliding windows.
     pub attention_blocks: Vec<u32>,
     /// GPU-resident bytes outside the blocks: the output layer, which the
     /// pinned build places on the last device of a layer split. For a file
@@ -447,7 +445,19 @@ impl GgufLayout {
             if first_mtp_block.is_some_and(|first| block >= first) {
                 layout.mtp_bytes += tensor.bytes;
             }
-            if block < allocated_blocks && rest.starts_with("attn_k.") {
+            // Nano recurrent blocks also have attn_k, but only the sparse
+            // attention blocks have an indexer. Muse bounds the local caches.
+            let grows = match layout.architecture.as_deref() {
+                Some(quip_models::catalog::NANO_GGUF_ARCHITECTURE) => {
+                    rest.starts_with("indexer.attn_k.")
+                }
+                Some(quip_models::catalog::MUSE_GGUF_ARCHITECTURE) => {
+                    rest.starts_with("attn_k.")
+                        && metadata.muse_sliding.get(block as usize) != Some(&1)
+                }
+                _ => rest.starts_with("attn_k."),
+            };
+            if block < allocated_blocks && grows {
                 attention.insert(block as u32);
             }
         }
@@ -498,6 +508,7 @@ struct Metadata {
     /// `.nextn_predict_layers`, which are read for the architecture once all
     /// entries are known.
     integers: HashMap<String, u64>,
+    muse_sliding: Vec<u8>,
 }
 
 impl Metadata {
@@ -660,6 +671,16 @@ impl<R: Read> Header<R> {
                 TYPE_STRING => {
                     let length = self.u64()?;
                     self.skip(length)?;
+                }
+                TYPE_ARRAY if key == "muse-glimmer.attention.sliding_window_pattern" => {
+                    let element = self.u32()?;
+                    let length = self.u64()?;
+                    if element != TYPE_BOOL || length > HeaderLimits::DEFAULT.max_tensors {
+                        return Err(invalid("invalid Muse sliding window pattern"));
+                    }
+                    self.admit(length)?;
+                    metadata.muse_sliding.resize(length as usize, 0);
+                    self.read_exact(&mut metadata.muse_sliding)?;
                 }
                 TYPE_ARRAY => self.skip_array(&key)?,
                 _ => {

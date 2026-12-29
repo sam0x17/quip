@@ -695,7 +695,11 @@ async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
         chat_model_update(&mut app, &state, Some(change));
         let screen = draw(&mut app);
         assert!(
-            screen.contains("(llama.cpp) Qwen4 35B A3B Uncensored (8-bit) • xhigh • 256K"),
+            screen.contains(if width == 80 {
+                "(llama.cpp) qwen4-abliterated • xhigh • 256K"
+            } else {
+                "(llama.cpp) Qwen4 35B A3B Uncensored (8-bit) • xhigh • 256K"
+            }),
             "{screen}"
         );
         let shortcut = if width == 80 {

@@ -31,11 +31,20 @@ struct SnapshotFile<'a> {
 const MAC_TIER_ID: &str = "oQ8e";
 
 const fn mac_tier(entry: &CatalogEntry, files: &'static [TierFile]) -> QuantTier {
+    mlx_tier(entry, MAC_TIER_ID, 8, files)
+}
+
+pub(super) const fn mlx_tier(
+    entry: &CatalogEntry,
+    id: &'static str,
+    bits: u8,
+    files: &'static [TierFile],
+) -> QuantTier {
     QuantTier {
-        id: MAC_TIER_ID,
+        id,
         format: QuantFormat::MlxBits {
-            bits: 8,
-            recipe: Some(MAC_TIER_ID),
+            bits,
+            recipe: Some(id),
         },
         quality_rank: 1,
         files,
@@ -43,7 +52,7 @@ const fn mac_tier(entry: &CatalogEntry, files: &'static [TierFile]) -> QuantTier
     }
 }
 
-const fn snapshot(path: &'static str, size: u64) -> TierFile {
+pub(super) const fn snapshot(path: &'static str, size: u64) -> TierFile {
     TierFile {
         role: TierFileRole::Snapshot,
         path,
@@ -75,10 +84,11 @@ const CASCADE_MAC: [QuantTier; 1] = [mac_tier(
     )],
 )];
 
-/// The Mac quantization ladder: the one pinned 8-bit MLX snapshot (oMLX's
-/// `oQ8e` mixed-precision layout). Its file facts match the embedded
-/// snapshot metadata [`mac_download_manifest`] reads.
+/// The MLX snapshot for this model, backed by [`mac_download_manifest`].
 pub fn mac_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    if let Some(ladder) = super::generation::ladder(entry.id) {
+        return ladder;
+    }
     if entry.id == CASCADE_ID {
         return &CASCADE_MAC;
     }

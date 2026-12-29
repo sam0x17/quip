@@ -4,8 +4,8 @@ use super::verified_model::{self, ModelFormat, ModelPin};
 use crate::capacity::gguf::{GgufLayout, HeaderLimits, LLAMA_CPP_PLACEMENT};
 use quip_models::{
     catalog::{
-        CatalogEntry, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes, LinuxModelFiles, QuantTier,
-        catalog_entry, linux_ladder, linux_model_files, linux_setup_tier, linux_tier_manifest,
+        CatalogEntry, LinuxFileBytes, LinuxModelFiles, QuantTier, catalog_entry, linux_ladder,
+        linux_model_files, linux_setup_tier, linux_tier_manifest,
     },
     download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress},
 };
@@ -152,7 +152,19 @@ pub fn layout_matches_pin(
     layout: &GgufLayout,
     pinned: LinuxFileBytes,
 ) -> Result<(), String> {
-    let revision = &LLAMA_CPP_PLACEMENT.backend_revision[..9];
+    let revision = layout
+        .architecture
+        .as_deref()
+        .and_then(|arch| {
+            quip_models::catalog::MODEL_CATALOG
+                .iter()
+                .map(|entry| entry.linux_candidate)
+                .find(|candidate| candidate.gguf_architecture == arch)
+        })
+        .map_or(LLAMA_CPP_PLACEMENT.backend_revision, |candidate| {
+            candidate.backend_source_revision
+        });
+    let revision = &revision[..9];
     let mismatch = |read: String, recorded: String| {
         Err(format!(
             "{path} {read}, under the placement of llama.cpp {revision}, but its pin records \
@@ -269,7 +281,7 @@ impl GgufTier {
     /// The tier setup installs for `entry`.
     pub fn setup(entry: &CatalogEntry) -> Self {
         Self {
-            id: LINUX_WEIGHTS_QUANTIZATION,
+            id: linux_setup_tier(entry).id,
             files: linux_model_files(entry),
         }
     }
@@ -366,7 +378,8 @@ fn tier_manifest(
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
-    sparse_tier_fixture(config, model, weights, LINUX_WEIGHTS_QUANTIZATION);
+    let tier = linux_setup_tier(catalog_entry(model).unwrap());
+    sparse_tier_fixture(config, model, weights, tier.id);
 }
 
 /// Like [`sparse_verified_fixture`] for an explicitly named pinned tier.
@@ -405,7 +418,7 @@ mod tests {
         GgmlType,
         writer::{GgufFile, Value},
     };
-    use quip_models::catalog::LayerLayout;
+    use quip_models::catalog::{LINUX_WEIGHTS_QUANTIZATION, LayerLayout};
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::DirBuilderExt};
 
@@ -530,6 +543,19 @@ mod tests {
         for entry in quip_models::catalog::MODEL_CATALOG {
             let root = tempfile::tempdir().unwrap();
             let (config, weights) = directories(root.path());
+            let setup = GgufTier::setup(entry);
+            if entry.linux_candidate.backend_source_revision
+                == quip_models::catalog::LLAMA_CPP_B13805_REVISION
+            {
+                sparse_verified_fixture(&config, entry.id, &weights);
+                let verified = verified_weights(&config, entry.id, &weights).unwrap();
+                assert_eq!(verified.tier, setup);
+                assert_eq!(verified.tier.id, linux_setup_tier(entry).id);
+                assert!(check_verified_layout(&config, entry.id, &weights).is_err());
+                fs::remove_file(weights.join(setup.files.weights)).unwrap();
+                assert!(verified_weights(&config, entry.id, &weights).is_err());
+                continue;
+            }
             sparse_tier_fixture(&config, entry.id, &weights, "Q4_K_M");
             let verified = verified_weights(&config, entry.id, &weights).unwrap();
             assert_eq!(verified.tier.id, "Q4_K_M");
@@ -548,11 +574,10 @@ mod tests {
             }
             // Sparse files cannot pass a real header check even with the test receipt.
             assert!(check_verified_layout(&config, entry.id, &weights).is_err());
-            let setup = linux_model_files(entry);
-            let q3 = weights.join(setup.weights);
+            let q3 = weights.join(setup.files.weights);
             File::create(&q3)
                 .unwrap()
-                .set_len(setup.weights_bytes.size)
+                .set_len(setup.files.weights_bytes.size)
                 .unwrap();
             assert!(
                 matches!(verified_weights(&config, entry.id, &weights), Err(LlamaWeightsError::Invalid(message)) if message.contains("more than one"))

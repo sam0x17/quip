@@ -571,14 +571,21 @@ impl ProbePlan {
                 "  Instances: {}",
                 pin(self.pins.instances.map(u64::from))
             ));
-            line(format!(
-                "  PLE SSD offload: {}",
-                if self.pins.ple_ssd_offload {
-                    "on"
-                } else {
-                    "off"
-                }
-            ));
+            if self
+                .model
+                .as_deref()
+                .and_then(catalog_entry)
+                .is_some_and(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+            {
+                line(format!(
+                    "  PLE SSD offload: {}",
+                    if self.pins.ple_ssd_offload {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
+            }
         }
         if self.backend.as_deref() == Some("llama.cpp") {
             line(format!(
@@ -1137,9 +1144,10 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         }
     }
     if !cost.measured {
-        prediction.estimate = Some(
-            "planning estimates of the 8-bit profile's resident memory and cost per token".into(),
-        );
+        prediction.estimate = Some(format!(
+            "planning estimates of the {} profile's resident memory and cost per token",
+            quip_models::catalog::mac_ladder(entry).first()?.id
+        ));
     }
     // The output limit follows the context a launch would stage: the
     // predicted ceiling, or the fallback without a prediction.
@@ -1236,6 +1244,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         CapacityTarget::llama_preview(
             profile,
             tier,
+            crate::engine::linux_provision::Build::for_state(context.state_dir, entry),
             context.facts,
             context.settings.capacity.allow_partial_offload,
             &gpus,

@@ -669,6 +669,30 @@ fn a_sparse_file_reads_from_disk_without_its_data() {
 }
 
 #[test]
+fn only_growing_kv_blocks_are_charged_per_token_for_muse_and_nano() {
+    let muse = GgufFile::new()
+        .with("general.architecture", Value::Str("muse-glimmer".into()))
+        .with("muse-glimmer.block_count", Value::U32(2))
+        .with(
+            "muse-glimmer.attention.sliding_window_pattern",
+            Value::Array(7, vec![Value::Bool(true), Value::Bool(false)]),
+        )
+        .tensor("blk.0.attn_k.weight", GgmlType::F16, &[8])
+        .tensor("blk.1.attn_k.weight", GgmlType::F16, &[8]);
+    let nano = GgufFile::new()
+        .with("general.architecture", Value::Str("nemochonk".into()))
+        .with("nemochonk.block_count", Value::U32(3))
+        .with("nemochonk.nextn_predict_layers", Value::U32(1))
+        .tensor("blk.0.attn_k.weight", GgmlType::F16, &[8])
+        .tensor("blk.1.attn_k.weight", GgmlType::F16, &[8])
+        .tensor("blk.1.indexer.attn_k.weight", GgmlType::F16, &[8])
+        .tensor("blk.2.indexer.attn_k.weight", GgmlType::F16, &[8]);
+    for file in [muse, nano] {
+        assert_eq!(read(&file).unwrap().attention_blocks, [1]);
+    }
+}
+
+#[test]
 fn blocks_sum_their_tensors_and_attention_blocks_hold_kv() {
     let file = GgufFile::new()
         .with("general.architecture", Value::Str("qwen4exp".into()))

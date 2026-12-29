@@ -238,7 +238,7 @@ impl Installer<'_> {
             .await?;
         let mut help = self.command(python);
         help.args(["-I", "-B", "-c", COMPAT, "--help"]);
-        self.run(help, "importing the patched oMLX command").await?;
+        self.run(help, "importing the pinned oMLX command").await?;
         Ok(())
     }
 }

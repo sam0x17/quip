@@ -1,6 +1,6 @@
 use crate::vision::ImageTokenProfile;
 pub use quip_types::{ItemTag, TransientCause};
-use quip_types::{ReasoningSeal, TimestampMs, TokenUsage};
+use quip_types::{ReasoningLevel, ReasoningSeal, TimestampMs, TokenUsage};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +122,13 @@ pub enum ProviderProtocol {
     LlamaCpp,
 }
 
+/// Native effort controls for families whose templates require a level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortTemplate {
+    Muse,
+    Nano,
+}
+
 /// Capabilities must describe the configured backend, not just model metadata.
 #[derive(Clone, Debug)]
 pub struct ProviderProfile {
@@ -133,6 +140,7 @@ pub struct ProviderProfile {
     pub qwen_reasoning: bool,
     /// Cascade's text-only template accepts a boolean thinking switch.
     pub cascade: bool,
+    pub effort_template: Option<EffortTemplate>,
     /// The managed oMLX server can end thinking early to leave room for
     /// tools and text. External Qwen endpoints share the base profile.
     pub omlx_thinking_budget: bool,
@@ -149,7 +157,17 @@ pub struct ProviderProfile {
 
 impl ProviderProfile {
     pub fn supports_reasoning(&self) -> bool {
-        self.qwen_reasoning || self.cascade
+        self.qwen_reasoning || self.cascade || self.effort_template.is_some()
+    }
+
+    /// Lowest valid setting for internal requests and output recovery.
+    /// Some managed templates require reasoning even for a short answer.
+    pub fn minimum_reasoning(&self) -> Option<ReasoningLevel> {
+        if self.effort_template.is_some() {
+            Some(ReasoningLevel::Low)
+        } else {
+            self.supports_reasoning().then_some(ReasoningLevel::Off)
+        }
     }
 
     pub fn cascade_omlx(model: impl Into<String>) -> Self {
@@ -162,33 +180,60 @@ impl ProviderProfile {
         }
     }
 
-    /// Managed oMLX gives additional instances a numeric suffix.
+    /// Match a catalog ID or the exact managed alias, with an optional
+    /// numeric replica suffix. External endpoints never enter this path.
     pub fn managed_omlx(model: impl Into<String>) -> Self {
+        use crate::{
+            catalog::{CASCADE_FAMILY, MODEL_CATALOG, MUSE_FAMILY, NANO_FAMILY},
+            control_tokens::{MUSE_CONTROL_TOKENS, NANO_CONTROL_TOKENS},
+        };
         let model = model.into();
-        let alias = crate::catalog::MAC_CASCADE_PROFILE.model_alias;
-        if model == crate::catalog::CASCADE_ID
-            || model == alias
-            || model
-                .strip_prefix(alias)
-                .and_then(|s| s.strip_prefix('-'))
-                .is_some_and(|s| s.parse::<u32>().is_ok())
-        {
-            Self::cascade_omlx(model)
-        } else {
-            Self::qwen_omlx(model)
+        let entry = MODEL_CATALOG.iter().find(|entry| {
+            let alias = entry.mac_profile.model_alias;
+            model == entry.id
+                || model == alias
+                || model
+                    .strip_prefix(alias)
+                    .and_then(|s| s.strip_prefix('-'))
+                    .is_some_and(|s| {
+                        s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok()
+                    })
+        });
+        let Some(entry) = entry else {
+            return Self::qwen_omlx(model);
+        };
+        let (template, image_tokens, tokens) = match entry.family {
+            CASCADE_FAMILY => return Self::cascade_omlx(model),
+            MUSE_FAMILY => (
+                EffortTemplate::Muse,
+                ImageTokenProfile::MuseGlimmer,
+                MUSE_CONTROL_TOKENS,
+            ),
+            NANO_FAMILY => (
+                EffortTemplate::Nano,
+                ImageTokenProfile::MistralNano,
+                NANO_CONTROL_TOKENS,
+            ),
+            _ => return Self::qwen_omlx(model),
+        };
+        Self {
+            effort_template: Some(template),
+            supports_images: true,
+            supports_tools: true,
+            stream_usage: true,
+            image_tokens,
+            control_tokens: Some(tokens),
+            ..Self::generic(model, entry.mac_profile.max_output_tokens)
         }
     }
 
     pub fn managed_llama_cpp(model: impl Into<String>) -> Self {
-        let model = model.into();
-        if model == crate::catalog::CASCADE_ID {
-            Self {
-                protocol: ProviderProtocol::LlamaCpp,
-                ..Self::cascade_omlx(model)
-            }
-        } else {
-            Self::qwen_llama_cpp(model)
+        let mut profile = Self::managed_omlx(model);
+        profile.protocol = ProviderProtocol::LlamaCpp;
+        if profile.qwen_reasoning {
+            profile.image_tokens = ImageTokenProfile::Qwen4LlamaCpp;
         }
+        profile
     }
 
     pub fn qwen_omlx(model: impl Into<String>) -> Self {
@@ -200,6 +245,7 @@ impl ProviderProfile {
             supports_tools: true,
             qwen_reasoning: true,
             cascade: false,
+            effort_template: None,
             omlx_thinking_budget: false,
             stream_usage: true,
             require_done: true,
@@ -230,6 +276,7 @@ impl ProviderProfile {
             supports_tools: false,
             qwen_reasoning: false,
             cascade: false,
+            effort_template: None,
             omlx_thinking_budget: false,
             stream_usage: false,
             require_done: true,

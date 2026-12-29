@@ -1312,9 +1312,10 @@ impl Modal {
             }
             Mode::Theme(_) => Mode::Appearance,
             Mode::ReplaceRows(candidate)
-                if candidate
-                    .managed_omlx
-                    .is_some_and(|m| m.memory == MemoryMode::SsdPle) =>
+                if self.memory.is_some()
+                    && candidate
+                        .managed_omlx
+                        .is_some_and(|m| m.memory == MemoryMode::SsdPle) =>
             {
                 Mode::Memory
             }
@@ -1442,6 +1443,7 @@ impl Modal {
         let memory = self
             .draft
             .managed_omlx
+            .filter(|_| self.memory.is_some())
             .map_or(MemoryMode::Resident, |managed| managed.memory);
         self.instance_report
             .as_ref()
@@ -1812,9 +1814,11 @@ impl Modal {
             self.gpus = Some(gpus::Panel::new(choice.clone(), read));
             self.hardware_probe = Some("checking GPUs…".into());
         }
+        let changed_model = self.draft.model_alias != candidate.model_alias;
         if let (Some(old), Some(mac)) = (self.draft.managed_omlx, candidate.managed_omlx)
             && self.overview.backend.mode == crate::settings::BackendMode::ManagedOmlx
-            && (old.os_reserve_percent != mac.os_reserve_percent
+            && (changed_model
+                || old.os_reserve_percent != mac.os_reserve_percent
                 || (!old.automatic && mac.automatic && self.instance_report.is_none()))
             && let Some(capacity) = self.session.mac_capacity(&candidate)
         {
@@ -1825,6 +1829,9 @@ impl Modal {
             if mac.automatic && candidate.fixed_rows.is_none() {
                 candidate.managed_omlx.as_mut().unwrap().instances = capacity.automatic;
             }
+        } else if changed_model && candidate.managed_omlx.is_some() {
+            self.memory = self.session.model_memory(&candidate);
+            self.instance_report = None;
         }
         self.draft = candidate;
         self.back();
@@ -2101,7 +2108,7 @@ impl Modal {
             Mode::ReplaceRows(candidate) => {
                 let plan = candidate.fixed_rows?.label();
                 let managed = candidate.managed_omlx?;
-                let replacement = if managed.memory == MemoryMode::SsdPle {
+                let replacement = if self.memory.is_some() && managed.memory == MemoryMode::SsdPle {
                     "Automatic with SSD-backed embeddings".to_owned()
                 } else if managed.automatic {
                     "Automatic".to_owned()

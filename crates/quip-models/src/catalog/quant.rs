@@ -196,9 +196,8 @@ pub struct LayerLayout {
     /// prediction blocks, which come last and stay unallocated while
     /// speculative decoding is off.
     pub allocated_blocks: u32,
-    /// The allocated blocks that hold KV cache, those with an `attn_k`
-    /// tensor, ascending. Other blocks may hold recurrent state or contain
-    /// only feed-forward layers.
+    /// Blocks whose KV cache grows with context, in ascending order.
+    /// Fixed sliding windows and recurrent state are budgeted separately.
     pub attention_blocks: &'static [u32],
     /// GPU-resident bytes outside the blocks: the output layer, which goes
     /// to the last GPU of a split.

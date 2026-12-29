@@ -709,6 +709,17 @@ impl ManagedOmlxSettings {
         self.instances.unwrap_or(NonZeroU32::MIN)
     }
 
+    pub(crate) fn supports_ple_offload(&self) -> bool {
+        quip_models::catalog::catalog_entry(&self.model)
+            .is_some_and(|entry| entry.family == quip_models::catalog::QWEN4_FAMILY)
+    }
+
+    /// A saved Qwen4 preference can still apply to a peer while the
+    /// configured model runs entirely resident.
+    pub(crate) fn ple_ssd_offload(&self) -> bool {
+        self.qwen4_ple_ssd_offload && self.supports_ple_offload()
+    }
+
     fn validate(&self) -> SettingsResult<()> {
         if !self.python.is_absolute() || self.python.as_os_str().len() > 4096 {
             return Err(SettingsError::Invalid(
@@ -1307,9 +1318,7 @@ impl Settings {
         self.validate()?;
         let state_dir = paths.state.as_path();
         let gpus = crate::capacity::host::GpuFacts::cached_for(self, state_dir, host);
-        let target = || {
-            crate::capacity::CapacityTarget::for_installation_on(self, &paths.config, host, &gpus)
-        };
+        let target = || crate::capacity::CapacityTarget::for_runtime_on(self, paths, host, &gpus);
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
             ExecutionSettings::ExternalQwen(external) => BackendModels::external(external, host),
@@ -1343,9 +1352,10 @@ impl Settings {
             ExecutionSettings::ManagedLlamaCpp(managed) => {
                 let entry = catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown Linux model"))?;
+                let build = crate::engine::linux_provision::Build::for_state(state_dir, entry);
                 let others = quip_models::catalog::MODEL_CATALOG
                     .iter()
-                    .filter(|other| other.id != entry.id)
+                    .filter(|other| other.id != entry.id && build.supports(other))
                     .filter_map(|other| {
                         let location = self
                             .model_storage
@@ -1361,9 +1371,10 @@ impl Settings {
                             model: other.id.to_owned(),
                             ..managed.clone()
                         };
-                        let target = crate::capacity::CapacityTarget::llama(
+                        let target = crate::capacity::CapacityTarget::llama_on_build(
                             &settings,
                             weights.tier,
+                            build,
                             host,
                             self.capacity.allow_partial_offload,
                             &gpus,

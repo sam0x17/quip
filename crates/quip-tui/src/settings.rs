@@ -129,13 +129,12 @@ pub struct ManagedOmlxDraft {
     /// Memory kept for the OS and other apps, as a whole percentage.
     pub os_reserve_percent: u8,
     pub idle_timeout_seconds: u32,
-    /// How every instance holds the model's per-layer embeddings. One
-    /// mode for the engine today; the capacity status reports one per
-    /// instance so a later plan can mix them.
+    /// The saved preference for Qwen4's per-layer embeddings. Other
+    /// models run resident without changing that preference.
     pub memory: MemoryMode,
 }
 
-/// Counts and measurements after editing the macOS RAM reserve.
+/// Counts and measurements after editing the macOS RAM reserve or model.
 pub struct MacCapacity {
     pub maximum: u32,
     pub automatic: NonZeroU32,
@@ -595,8 +594,13 @@ pub trait Session: Send + Sync {
         None
     }
 
-    /// Recompute the count and applicable measurements under a new reserve.
+    /// Recompute the count and measurements under a new reserve or model.
     fn mac_capacity(&self, _draft: &Draft) -> Option<MacCapacity> {
+        None
+    }
+
+    /// Refresh the model memory row when no Mac capacity report is available.
+    fn model_memory(&self, _draft: &Draft) -> Option<MemoryChoices> {
         None
     }
 

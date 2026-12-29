@@ -531,7 +531,7 @@ fn every_unmet_mac_requirement_is_listed() {
         message(small),
         format!(
             "Quip's managed inference cannot run on this Mac:\n  \
-             - Unified memory: need at least 96 GiB for the resident 8-bit profile; found 64 GiB\n\
+             - Unified memory: need at least 96 GiB for managed oMLX; found 64 GiB\n\
              {FOOTER}"
         )
     );
@@ -546,14 +546,14 @@ fn every_unmet_mac_requirement_is_listed() {
             "Quip build: need the arm64 build; found the x86_64 build running under Rosetta. \
              Install the arm64 build of Quip",
             "macOS: need 15 or newer; found 14.6.1",
-            "Unified memory: need at least 96 GiB for the resident 8-bit profile; found 64 GiB",
+            "Unified memory: need at least 96 GiB for managed oMLX; found 64 GiB",
         ]
     );
     assert_eq!(
         rosetta.summary(),
         "Quip build: need the arm64 build; found the x86_64 build running under Rosetta. \
          Install the arm64 build of Quip. macOS: need 15 or newer; found 14.6.1. Unified memory: \
-         need at least 96 GiB for the resident 8-bit profile; found 64 GiB."
+         need at least 96 GiB for managed oMLX; found 64 GiB."
     );
 
     let intel = Eligibility::omlx(&mac_host("x86_64", 137_438_953_472, "15.7", false));
@@ -576,7 +576,7 @@ fn every_unmet_mac_requirement_is_listed() {
             .collect::<Vec<_>>(),
         [
             "macOS: need 15 or newer; found an unknown version",
-            "Unified memory: need at least 96 GiB for the resident 8-bit profile; found an \
+            "Unified memory: need at least 96 GiB for managed oMLX; found an \
              unknown amount",
         ]
     );

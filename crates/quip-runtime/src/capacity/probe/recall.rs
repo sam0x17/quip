@@ -16,7 +16,7 @@
 use super::{OracleError, ProbeImage};
 use quip_models::{
     CompletionRequest, ImageSource, OpenAiProvider, ProviderProtocol, RequestMessage, UserContent,
-    catalog::{ReasoningLevel, Sampling},
+    catalog::Sampling,
 };
 use quip_types::ToolDefinition;
 use std::{fmt, fs::File, io, io::Read};
@@ -437,6 +437,46 @@ struct Composed {
     marker_offsets: [usize; 4],
 }
 
+#[test]
+fn recall_uses_an_effort_the_model_can_count_and_generate() {
+    use quip_models::{EndpointConfig, ProviderProfile, StreamLimits, catalog::ReasoningLevel};
+    let spec = RecallSpec {
+        system: String::new(),
+        tools: Vec::new(),
+        seed: 42,
+        image: None,
+    };
+    let codes =
+        Markers::from_codes(["CAFE-0001", "CAFE-0002", "CAFE-0003", "CAFE-0004"].map(String::from))
+            .unwrap();
+    for (model, expected) in [
+        ("mistral-5-nano-standard", ReasoningLevel::Low),
+        ("muse-glimmer-1-5-standard", ReasoningLevel::Low),
+        ("qwen4-abliterated", ReasoningLevel::Off),
+        (quip_models::catalog::CASCADE_ID, ReasoningLevel::Off),
+    ] {
+        for profile in [
+            ProviderProfile::managed_omlx(model),
+            ProviderProfile::managed_llama_cpp(model),
+        ] {
+            let provider = OpenAiProvider::new(
+                EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").unwrap(),
+                profile,
+                StreamLimits::default(),
+            )
+            .unwrap();
+            for mode in [
+                RecallMode::Benchmark,
+                RecallMode::FullContext,
+                RecallMode::Overlap,
+            ] {
+                let prompt = Composed::new(&provider, &spec, &codes, 32, mode);
+                assert_eq!(prompt.request.reasoning, Some(expected), "{model}");
+            }
+        }
+    }
+}
+
 impl Composed {
     fn new(
         provider: &OpenAiProvider,
@@ -489,7 +529,7 @@ impl Composed {
             request: CompletionRequest {
                 messages,
                 tools: spec.tools.clone(),
-                reasoning: Some(ReasoningLevel::Off),
+                reasoning: provider.profile().minimum_reasoning(),
                 sampling: Some(Sampling {
                     temperature: 0.0,
                     top_p: 1.0,

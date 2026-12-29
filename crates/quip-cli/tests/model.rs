@@ -106,19 +106,24 @@ fn a_fresh_home_lists_no_installed_models_and_the_downloads_it_offers() {
             .collect()
     };
     if SUPPORTED {
-        assert_eq!(
-            field("id"),
-            ["qwen4-abliterated", "qwen4-standard", "nemotron-cascade-3"]
-        );
-        assert_eq!(field("state"), ["not_downloaded"; 3]);
+        let expected = [
+            "qwen4-abliterated",
+            "qwen4-standard",
+            "nemotron-cascade-3",
+            "muse-glimmer-1-5-standard",
+            "muse-glimmer-1-5-abliterated",
+            "muse-glimmer-1-5-qad-abliterated",
+            "mistral-5-nano-standard",
+            "mistral-5-nano-abliterated",
+            "mistral-5-nano-heretic",
+            "mistral-5-nano-kitani",
+        ];
+        assert_eq!(field("id"), expected);
+        assert_eq!(field("state"), vec!["not_downloaded"; expected.len()]);
         // The default config directory needs no `--config-dir`.
         assert_eq!(
             field("command"),
-            [
-                "quip model download qwen4-abliterated",
-                "quip model download qwen4-standard",
-                "quip model download nemotron-cascade-3"
-            ]
+            expected.map(|id| format!("quip model download {id}"))
         );
         assert!(quip(home, &["model", "list"]).starts_with("No curated models are installed."));
         let shown = quip(home, &["model", "available"]);

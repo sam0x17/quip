@@ -16,7 +16,7 @@ use std::{collections::HashSet, fmt, io, path::PathBuf};
 const GIB: u64 = 1 << 30;
 /// The macOS floor of the pinned oMLX environment.
 pub const OMLX_MACOS_MAJOR: u16 = 15;
-/// The unified memory the resident 8-bit oMLX profile needs.
+/// Minimum unified memory for managed oMLX.
 pub const OMLX_UNIFIED_MEMORY_BYTES: u64 = 96 * GIB;
 /// The system RAM the RTX 4090 qualification profile needs.
 pub const LLAMA_SYSTEM_MEMORY_BYTES: u64 = 60 * GIB;
@@ -317,26 +317,26 @@ fn distinct_buses(a: &GpuDetails, b: &GpuDetails) -> bool {
 }
 
 /// An unknown or incomplete layout leaves the original selection intact.
-/// The unqualified Cascade profile also budgets its fixed worker overhead
-/// on every card. Its first block alone is only about 20 MiB, with no
-/// projector. Such a tiny assignment cannot pass the cold load check.
+/// For an unmeasured architecture the planner reserves fixed worker
+/// overhead on every card, even if its mandatory tensors alone would fit.
 fn split_impossible(index: usize, bytes: u64) -> bool {
     !MODEL_CATALOG.is_empty()
         && MODEL_CATALOG.iter().all(|entry| {
             let ladder = linux_ladder(entry);
+            let candidate = entry.linux_candidate;
+            let fixed = crate::capacity::plan::OverheadEstimate::find(
+                candidate.gguf_architecture,
+                candidate.backend_source_revision,
+            )
+            .filter(|overhead| overhead.points.is_empty())
+            .map_or(0, |overhead| overhead.base_bytes);
             !ladder.is_empty()
                 && ladder.iter().all(|tier| {
                     tier.downloadable()
                         && tier
                             .linux_files()
                             .and_then(|files| split_member_bytes(files, 2, index))
-                            .is_some_and(|minimum| {
-                                bytes < minimum
-                                    || (entry.family == quip_models::catalog::CASCADE_FAMILY
-                                        && bytes
-                                            < crate::capacity::plan::vram::CASCADE_OVERHEAD
-                                                .base_bytes)
-                            })
+                            .is_some_and(|minimum| bytes < minimum.max(fixed))
                 })
         })
 }
@@ -690,7 +690,7 @@ impl Requirement {
                 need_bytes,
                 found_bytes,
             } => format!(
-                "Unified memory: need at least {} for the resident 8-bit profile; found {}",
+                "Unified memory: need at least {} for managed oMLX; found {}",
                 gib(*need_bytes),
                 found_bytes.map_or("an unknown amount".into(), gib)
             ),

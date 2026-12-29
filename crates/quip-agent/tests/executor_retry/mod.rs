@@ -1730,6 +1730,47 @@ async fn a_thinking_only_cutoff_reduces_effort_for_one_response_and_respects_the
     }
 }
 
+#[tokio::test]
+async fn required_reasoning_stays_low_for_both_output_retries_then_recovers() {
+    for (model, reason) in [
+        ("muse-glimmer-1-5-standard", "length"),
+        ("mistral-5-nano-standard", "stop"),
+    ] {
+        let server = FakeServer::start(vec![
+            thinking_only(reason),
+            thinking_only(reason),
+            tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"result.txt","content":"done"}),
+            ),
+            answer("Finished."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.provider = OpenAiProvider::new(
+            server.endpoint.clone(),
+            ProviderProfile::managed_llama_cpp(model),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .into();
+        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+            max_retries: 2,
+            ..RetryPolicy::BASELINE
+        }));
+        let outcome = run(&fixture, Cancellation::new()).await;
+        let requests = server.finish().await;
+        assert_eq!(outcome, TurnOutcome::Completed, "{model}");
+        assert_eq!(fixture.tools().len(), 1);
+        let efforts: Vec<_> = requests
+            .iter()
+            .map(|request| request["reasoning_effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["high", "low", "low", "high"], "{model}");
+    }
+}
+
 fn managed_xhigh(server: &FakeServer) -> Fixture {
     let mut fixture = Fixture::new(server.endpoint.clone());
     fixture.executor.provider = OpenAiProvider::new(

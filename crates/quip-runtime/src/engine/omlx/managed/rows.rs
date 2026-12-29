@@ -95,7 +95,9 @@ impl StoreGate {
         let (residency, variable) = switching::bind(admission, idle, variable)?;
         let ledger = match (&budget, variable) {
             (Budget::Fixed(rows), None) => {
-                Ledger::new(rows.pool()).map_err(|_| engine_error("invalid Mac row capacity"))?
+                // matches_rows proved this is the only model in the generation.
+                Ledger::new(rows.pool(&admission.models()[0]))
+                    .map_err(|_| engine_error("invalid Mac row capacity"))?
             }
             (Budget::Variable(_), Some(ledger)) => ledger,
             _ => return Err(engine_error("missing Mac pool binding")),

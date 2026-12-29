@@ -1,4 +1,4 @@
-use super::{OMLX_VERSION, OmlxError, OmlxStatus};
+use super::{OmlxError, OmlxStatus, Release};
 use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{net::SocketAddrV4, time::Duration};
@@ -28,16 +28,26 @@ pub(crate) struct Control {
     client: Client,
     address: SocketAddrV4,
     authorization: Option<HeaderValue>,
+    release: Release,
 }
 
 impl Control {
     pub(super) fn new(address: SocketAddrV4, api_key: &str) -> Result<Self, OmlxError> {
-        Self::with_optional_auth(address, Some(api_key))
+        Self::for_release(address, Some(api_key), Release::Current)
     }
 
+    /// The original listener inspected during migration runs the previous pin.
     pub(crate) fn with_optional_auth(
         address: SocketAddrV4,
         api_key: Option<&str>,
+    ) -> Result<Self, OmlxError> {
+        Self::for_release(address, api_key, Release::Previous)
+    }
+
+    pub(super) fn for_release(
+        address: SocketAddrV4,
+        api_key: Option<&str>,
+        release: Release,
     ) -> Result<Self, OmlxError> {
         let authorization = api_key
             .map(|key| -> Result<_, OmlxError> {
@@ -58,6 +68,7 @@ impl Control {
             client,
             address,
             authorization,
+            release,
         })
     }
 
@@ -133,7 +144,7 @@ impl Control {
         self.verify_listener(pid, runner).await?;
         let before = self.guard_ceiling(pid).await?;
         let status: BackendStatus = self.get("/api/status", true).await?;
-        if status.version != OMLX_VERSION {
+        if status.version != self.release.version() {
             return Err(OmlxError::VersionMismatch);
         }
         if status.status != "ok"
@@ -342,6 +353,7 @@ mod tests {
                 .unwrap(),
             address: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
             authorization: None,
+            release: Release::Current,
         };
         assert_eq!(
             control

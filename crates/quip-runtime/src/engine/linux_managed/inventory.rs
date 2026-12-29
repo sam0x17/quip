@@ -37,6 +37,11 @@ impl ManagedLlamaPlan {
         &self,
         entry: &'static CatalogEntry,
     ) -> Option<(Self, VerifiedWeights, Serving)> {
+        // A router cannot spawn a different server per worker. Never
+        // advertise an unsupported companion to an existing installation.
+        if !self.build.supports(entry) {
+            return None;
+        }
         let mut plan = self.clone();
         plan.managed.model = entry.id.into();
         plan.settings.execution = ExecutionSettings::ManagedLlamaCpp(plan.managed.clone());

@@ -43,21 +43,29 @@ pub const QWEN4_MAC_INSTANCE_ESTIMATE: InstanceCost = InstanceCost {
 };
 
 impl InstanceCost {
-    /// Cascade's oQ8e weights round up to 32 GiB. Leave 2 GiB for
-    /// recurrent state and buffers and budget twice the 6 KiB per
-    /// token required by the six attention blocks until measured.
+    /// Leave 2 GiB above the rounded weights for bounded caches, recurrent
+    /// state and buffers. Budget twice the growing 16-bit KV cost until
+    /// a probe measures it. Qwen4 has a separate baseline.
     pub(crate) fn mac_estimate(model: &str) -> Self {
-        if model == quip_models::catalog::CASCADE_ID {
-            Self {
-                resident_bytes: (u64::from(
-                    quip_models::catalog::MAC_CASCADE_PROFILE.estimated_resident_memory_gib,
-                ) + 2)
-                    * GIB,
-                bytes_per_token: 12 * 1024,
-                measured: false,
-            }
-        } else {
-            QWEN4_MAC_INSTANCE_ESTIMATE
+        use quip_models::catalog::{CASCADE_FAMILY, MUSE_FAMILY, NANO_FAMILY, catalog_entry};
+
+        let Some(entry) = catalog_entry(model) else {
+            return QWEN4_MAC_INSTANCE_ESTIMATE;
+        };
+        let kv_kib = match entry.family {
+            CASCADE_FAMILY => 6,
+            // Thirteen full layers with two 128-wide KV heads. The other
+            // 39 layers rotate at 2,048 tokens.
+            MUSE_FAMILY => 13,
+            // Eight sparse blocks plus one MTP block, each with a 256-wide
+            // key, 256-wide value and 128-wide index key. Round up to KiB.
+            NANO_FAMILY => 12,
+            _ => return QWEN4_MAC_INSTANCE_ESTIMATE,
+        };
+        Self {
+            resident_bytes: (u64::from(entry.mac_profile.estimated_resident_memory_gib) + 2) * GIB,
+            bytes_per_token: 2 * kv_kib * 1024,
+            measured: false,
         }
     }
 

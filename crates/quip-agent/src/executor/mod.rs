@@ -1720,17 +1720,15 @@ impl Executor {
                     && local.profile().supports_reasoning()
                     && let Some(level) = options.reasoning
                 {
-                    options.reasoning = Some(
-                        if local.profile().cascade
-                            || output_retries >= 2
-                            || level == ReasoningLevel::Off
-                            || (thinking_only && local.manages_qwen_reasoning())
-                        {
-                            ReasoningLevel::Off
-                        } else {
-                            ReasoningLevel::Low
-                        },
-                    );
+                    options.reasoning = if local.profile().cascade
+                        || output_retries >= 2
+                        || level == ReasoningLevel::Off
+                        || (thinking_only && local.manages_qwen_reasoning())
+                    {
+                        local.profile().minimum_reasoning()
+                    } else {
+                        Some(ReasoningLevel::Low)
+                    };
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
@@ -2699,7 +2697,9 @@ impl Executor {
             pool_retry = None;
             drop(permit);
             let recover_empty = matches!(provider,
-                ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning() || local.profile().cascade);
+                ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning()
+                    || local.profile().cascade
+                    || local.profile().effort_template.is_some());
             let (partial, failure) = match attempt {
                 Attempt::Generated(Generation::Complete(response)) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {

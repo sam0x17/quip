@@ -227,7 +227,8 @@ pub(crate) fn engine_note(
 ) -> String {
     let engine = &choice.label;
     let mut note = format!("{KEY}: the engine switches to {engine} when it is next idle");
-    if let Some(preview) = CapacityTarget::gpu_preview(settings, &paths.config, host, &choice.gpus)
+    if let Some(preview) =
+        CapacityTarget::gpu_preview_for_runtime(settings, paths, host, &choice.gpus)
     {
         // An earlier measurement can restore a receipt for the choice, or
         // give it a provisional floor.

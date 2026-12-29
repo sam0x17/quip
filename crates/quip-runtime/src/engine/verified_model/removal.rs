@@ -214,7 +214,7 @@ pub(crate) fn registered_alternate(
         || saved.canonical_path != path
         || saved.directory != Inode::of(&path.symlink_metadata()?)
         || !matches!(&saved.format, Some(super::ReceiptFormat::Gguf { weights_quantization, .. })
-            if weights_quantization != catalog::LINUX_WEIGHTS_QUANTIZATION)
+            if catalog::catalog_entry(model).is_some_and(|entry| weights_quantization != catalog::linux_setup_tier(entry).id))
     {
         return Ok(false);
     }

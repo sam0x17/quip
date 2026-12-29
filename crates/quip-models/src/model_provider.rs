@@ -250,14 +250,10 @@ impl ModelProvider {
         }
     }
 
-    /// The reasoning level a summary request asks for: off where the model
-    /// takes a level, none otherwise.
+    /// Use the lowest supported reasoning level for a summary.
     pub fn summary_reasoning(&self) -> Option<ReasoningLevel> {
         match self {
-            Self::OpenAiChat(provider) => provider
-                .profile()
-                .supports_reasoning()
-                .then_some(ReasoningLevel::Off),
+            Self::OpenAiChat(provider) => provider.profile().minimum_reasoning(),
             // Effort is the provider's setting, not a reasoning level.
             Self::Anthropic(_)
             | Self::Responses(_)
@@ -374,6 +370,24 @@ mod tests {
         let private = generic.without_cache_store();
         assert_eq!(private.model(), "generic");
         assert!(format!("{private:?}").contains("OpenAiProvider"));
+    }
+
+    #[test]
+    fn internal_summaries_use_the_lowest_valid_effort_for_each_template() {
+        for model in crate::catalog::MODEL_CATALOG {
+            let expected = model.mac_profile.capabilities.reasoning_levels[0];
+            for profile in [
+                ProviderProfile::managed_omlx(model.mac_profile.model_alias),
+                ProviderProfile::managed_llama_cpp(model.id),
+            ] {
+                assert_eq!(
+                    provider(profile).summary_reasoning(),
+                    Some(expected),
+                    "{}",
+                    model.id
+                );
+            }
+        }
     }
 
     #[test]

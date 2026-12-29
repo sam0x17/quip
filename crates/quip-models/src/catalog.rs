@@ -4,10 +4,12 @@
 //! admit that context. Runtime admission must also apply backend and measured
 //! hardware limits. Linux artifacts remain candidates until qualified.
 
+mod generation;
 mod linux_download;
 mod mac_download;
 mod quant;
 
+pub use generation::{MUSE_FAMILY, MUSE_GGUF_ARCHITECTURE, NANO_FAMILY, NANO_GGUF_ARCHITECTURE};
 pub use linux_download::{
     LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes, LinuxModelFiles,
     linux_download_manifest, linux_ladder, linux_model_files, linux_setup_tier,
@@ -165,6 +167,7 @@ pub const QWEN4_REMOTE_CODE: &[&str] = &[
 ];
 
 pub const LLAMA_CPP_CANDIDATE_REVISION: &str = "aa16847d7c49c1094d076dc8e1cdd2413b485a98";
+pub const LLAMA_CPP_B13805_REVISION: &str = "7bbd213072979b31829186d401fdfd8bd917e655";
 
 /// The GGUF architecture of both Qwen4 variants' weights.
 pub const QWEN4_GGUF_ARCHITECTURE: &str = "qwen4exp";
@@ -320,7 +323,18 @@ const STANDARD: CatalogEntry = CatalogEntry {
 
 /// Every curated model. A new entry needs a reviewed snapshot, pinned
 /// ladder tiers, a family, a license and its reviewed remote code.
-pub static MODEL_CATALOG: &[CatalogEntry] = &[ABLITERATED, STANDARD, CASCADE];
+pub static MODEL_CATALOG: &[CatalogEntry] = &[
+    ABLITERATED,
+    STANDARD,
+    CASCADE,
+    generation::MUSE_STANDARD,
+    generation::MUSE_ABLITERATED,
+    generation::MUSE_QAD,
+    generation::NANO_STANDARD,
+    generation::NANO_ABLITERATED,
+    generation::NANO_HERETIC,
+    generation::NANO_KITANI,
+];
 
 pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
     MODEL_CATALOG.iter().find(|entry| entry.id == id)
@@ -344,7 +358,7 @@ mod tests {
             standard.mac_artifact.revision,
             "a6ecad024f2202ba0f0969d5f98d2e4498494619"
         );
-        assert_eq!(MODEL_CATALOG.len(), 3);
+        assert_eq!(MODEL_CATALOG.len(), 10);
         assert!(catalog_entry("unknown").is_none());
         for entry in MODEL_CATALOG {
             let profile = entry.mac_profile;
@@ -352,12 +366,19 @@ mod tests {
             assert_eq!(profile.max_output_tokens, 32_768);
             assert_eq!(profile.compaction_reserve_tokens, 65_536);
             assert_eq!(profile.recent_tail_tokens, 16_384);
-            let expected = if entry.id == CASCADE_ID { 32 } else { 58 };
+            let expected = match entry.family {
+                CASCADE_FAMILY => 32,
+                QWEN4_FAMILY => 58,
+                MUSE_FAMILY | NANO_FAMILY => {
+                    mac_ladder(entry)[0].total_bytes().div_ceil(1 << 30) as u32
+                }
+                _ => unreachable!(),
+            };
             assert_eq!(profile.estimated_resident_memory_gib, expected);
             assert_eq!(profile.default_reasoning, ReasoningLevel::High);
             assert!(!profile.capabilities.supports_developer_role);
             assert!(!profile.capabilities.supports_store);
-            assert!(!profile.mtp_enabled);
+            assert_eq!(profile.mtp_enabled, entry.family == NANO_FAMILY);
         }
     }
 
@@ -375,6 +396,13 @@ mod tests {
                 assert_eq!(license.label(), "OpenMDW-1.1");
                 assert_eq!(license.url, "https://openmdw.ai/license/1-1/");
                 assert!(entry.mac_remote_code.is_empty());
+            } else if matches!(entry.family, MUSE_FAMILY | NANO_FAMILY) {
+                assert!(entry.mac_remote_code.is_empty());
+                assert_eq!(
+                    license.spdx,
+                    (entry.family == MUSE_FAMILY).then_some("Apache-2.0")
+                );
+                assert!(license.url.starts_with("https://huggingface.co/"));
             } else {
                 assert_eq!(entry.family, QWEN4_FAMILY, "{}", entry.id);
                 assert_eq!(license.label(), "Apache-2.0", "{}", entry.id);
@@ -511,13 +539,20 @@ mod tests {
             assert_eq!(candidate.measured_max_output_tokens, None);
             assert_eq!(candidate.selected_quantization, None);
             assert!(!candidate.source_tensor_equivalence_established);
-            assert_eq!(candidate.candidate_quantizations, ["Q3_K_M", "Q4_K_M"]);
+            if matches!(entry.family, QWEN4_FAMILY | CASCADE_FAMILY) {
+                assert_eq!(candidate.candidate_quantizations, ["Q3_K_M", "Q4_K_M"]);
+            } else {
+                assert_eq!(candidate.backend_source_revision, LLAMA_CPP_B13805_REVISION);
+                assert_eq!(candidate.candidate_quantizations.len(), 1);
+            }
             assert_eq!(candidate.backend_source_revision.len(), 40);
             assert_eq!(candidate.model_artifact.revision.len(), 40);
-            let expected = if entry.id == CASCADE_ID {
-                "nemotron_h_moe"
-            } else {
-                "qwen4exp"
+            let expected = match entry.family {
+                CASCADE_FAMILY => "nemotron_h_moe",
+                QWEN4_FAMILY => "qwen4exp",
+                MUSE_FAMILY => "muse-glimmer",
+                NANO_FAMILY => "nemochonk",
+                _ => unreachable!(),
             };
             assert_eq!(candidate.gguf_architecture, expected);
         }
@@ -538,21 +573,30 @@ mod tests {
                 .filter(|tier| tier.downloadable())
                 .map(|tier| tier.id)
                 .collect();
-            assert_eq!(downloadable, ["Q4_K_M", "Q3_K_M"]);
-            assert_eq!(linux_setup_tier(entry).id, LINUX_WEIGHTS_QUANTIZATION);
-            let q4 = find_tier(ladder, "Q4_K_M").unwrap();
-            assert_eq!(q4.format, QuantFormat::GgufType("Q4_K_M"));
-            assert!(q4.quality_rank > linux_setup_tier(entry).quality_rank);
-            assert_eq!(q4.pins, Some(entry.linux_candidate.model_artifact));
-            assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_some());
-            assert!(linux_tier_manifest(entry, q4).is_ok());
+            if matches!(entry.family, MUSE_FAMILY | NANO_FAMILY) {
+                assert_eq!(downloadable, entry.linux_candidate.candidate_quantizations);
+                assert_eq!(linux_setup_tier(entry), &ladder[0]);
+                assert_eq!(
+                    linux_download_manifest(entry).unwrap().total_bytes(),
+                    ladder[0].total_bytes()
+                );
+            } else {
+                assert_eq!(downloadable, ["Q4_K_M", "Q3_K_M"]);
+                assert_eq!(linux_setup_tier(entry).id, LINUX_WEIGHTS_QUANTIZATION);
+                let q4 = find_tier(ladder, "Q4_K_M").unwrap();
+                assert_eq!(q4.format, QuantFormat::GgufType("Q4_K_M"));
+                assert!(q4.quality_rank > linux_setup_tier(entry).quality_rank);
+                assert_eq!(q4.pins, Some(entry.linux_candidate.model_artifact));
+                assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_some());
+                assert!(linux_tier_manifest(entry, q4).is_ok());
+            }
             for tier in ladder {
                 assert_eq!(tier.format.engine(), QuantEngine::LlamaCpp);
                 assert!(tier.linux_files().is_some());
             }
 
             let mac = mac_ladder(entry);
-            assert_eq!(mac.len(), 1, "the 8-bit MLX snapshot is the only Mac tier");
+            assert_eq!(mac.len(), 1, "one pinned MLX snapshot per model");
             assert!(mac[0].downloadable());
             assert_eq!(mac[0].pins, Some(entry.mac_artifact));
             assert_eq!(mac[0].format.engine(), QuantEngine::Mlx);

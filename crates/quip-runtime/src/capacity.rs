@@ -61,7 +61,7 @@ pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
 use crate::{
     capacity::host::{GpuFacts, GpuSetFacts, HostFacts},
-    engine::llama_weights::GgufTier,
+    engine::{linux_provision::Build as LinuxBuild, llama_weights::GgufTier},
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
         Settings,
@@ -108,7 +108,7 @@ pub struct CapacityProfile {
 }
 
 impl CapacityProfile {
-    /// PLE offload is a Qwen4 option. A resident text model can still
+    /// PLE offload is a Qwen4 option. A resident model can still
     /// qualify for a full window without claiming an SSD embedding table.
     fn supports_ple_offload(&self) -> bool {
         self.backend == "omlx"
@@ -377,8 +377,13 @@ impl GpuPreview {
         let entry = quip_models::catalog::catalog_entry(&self.target.profile.model)?;
         let linux = entry.linux_candidate;
         let files = self.tier.files;
-        if plan::OverheadEstimate::find(linux.gguf_architecture, linux.backend_source_revision)
-            == Some(plan::QWEN4_B13085_OVERHEAD)
+        if self
+            .target
+            .profile
+            .backend_revision
+            .starts_with(LinuxBuild::B13085.revision())
+            && plan::OverheadEstimate::find(linux.gguf_architecture, linux.backend_source_revision)
+                == Some(plan::QWEN4_B13085_OVERHEAD)
             && let Some(shape) =
                 GpuLayout::packing(entry, files, set, capacity, self.target.model_limit?)
         {
@@ -414,6 +419,17 @@ impl CapacityTarget {
     pub fn for_settings(settings: &Settings, state_dir: &Path) -> Option<Self> {
         let host = HostFacts::detect();
         let gpus = GpuFacts::cached_for(settings, state_dir, &host);
+        if let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution {
+            let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+            return Self::llama_on_build(
+                managed,
+                GgufTier::setup(entry),
+                LinuxBuild::for_state(state_dir, entry),
+                &host,
+                settings.capacity.allow_partial_offload,
+                &gpus,
+            );
+        }
         Self::for_settings_on(settings, &host, &gpus)
     }
 
@@ -449,11 +465,26 @@ impl CapacityTarget {
     pub fn for_installation(settings: &Settings, paths: &crate::RuntimePaths) -> Option<Self> {
         let host = HostFacts::detect();
         let gpus = GpuFacts::cached_for(settings, &paths.state, &host);
-        Self::for_installation_on(settings, &paths.config, &host, &gpus)
+        Self::for_runtime_on(settings, paths, &host, &gpus)
     }
 
-    /// [`Self::for_installation`] on a host with the facts `host`, whose
-    /// launch uses the GPUs `gpus`.
+    /// Resolve the installed quantization and the active server from the
+    /// same runtime paths, using the supplied host and GPU snapshot.
+    pub fn for_runtime_on(
+        settings: &Settings,
+        paths: &crate::RuntimePaths,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<Self> {
+        let ExecutionSettings::ManagedLlamaCpp(_) = &settings.execution else {
+            return Self::for_settings_on(settings, host, gpus);
+        };
+        Some(Self::gpu_preview_for_runtime(settings, paths, host, gpus)?.target)
+    }
+
+    /// Use the installed tier and the model's catalog server when only the
+    /// config directory is available. [`Self::for_runtime_on`] also accounts
+    /// for a newer server installed to serve other models.
     pub fn for_installation_on(
         settings: &Settings,
         config_dir: &Path,
@@ -466,21 +497,46 @@ impl CapacityTarget {
         Some(Self::gpu_preview(settings, config_dir, host, gpus)?.target)
     }
 
-    /// Estimate the managed llama.cpp choice with the installed weights and
-    /// the proposed device budgets in one pass.
+    /// Estimate the proposed device budgets with the installed weights
+    /// and the model's catalog server.
     pub fn gpu_preview(
         settings: &Settings,
         config_dir: &Path,
         host: &HostFacts,
         gpus: &GpuFacts,
     ) -> Option<GpuPreview> {
+        Self::gpu_preview_on(settings, config_dir, None, host, gpus)
+    }
+
+    /// Like [`Self::gpu_preview`] with the active installation's server.
+    pub fn gpu_preview_for_runtime(
+        settings: &Settings,
+        paths: &crate::RuntimePaths,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<GpuPreview> {
+        Self::gpu_preview_on(settings, &paths.config, Some(&paths.state), host, gpus)
+    }
+
+    fn gpu_preview_on(
+        settings: &Settings,
+        config_dir: &Path,
+        state_dir: Option<&Path>,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<GpuPreview> {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return None;
         };
-        let (_, tier) = installed_tier(settings, config_dir, managed)?;
+        let (entry, tier) = installed_tier(settings, config_dir, managed)?;
+        let build = state_dir.map_or_else(
+            || LinuxBuild::for_model(entry),
+            |state| LinuxBuild::for_state(state, entry),
+        );
         Self::llama_preview(
             managed,
             tier,
+            build,
             host,
             settings.capacity.allow_partial_offload,
             gpus,
@@ -535,12 +591,12 @@ impl CapacityTarget {
     ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let artifact = entry.mac_artifact;
-        let environment = crate::engine::omlx::provision::environment_identity();
+        let (version, environment) =
+            crate::engine::omlx::provision::configured_identity(&managed.python);
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
         let automatic = managed.context_tokens.is_none();
-        let offload =
-            managed.qwen4_ple_ssd_offload && entry.family == quip_models::catalog::QWEN4_FAMILY;
+        let offload = managed.ple_ssd_offload();
         // Keep the saved pin in settings. Launch, probe and receipt identity
         // all use the same attainable count after an upgrade or migration.
         let pinned = managed.instances.map(|count| count.get().min(maximum));
@@ -601,7 +657,7 @@ impl CapacityTarget {
                 backend: "omlx".into(),
                 backend_revision: format!(
                     "{} {} preset:{}",
-                    crate::engine::omlx::OMLX_VERSION,
+                    version,
                     &environment[..environment.len().min(16)],
                     short_digest(&preset),
                 ),
@@ -638,8 +694,6 @@ impl CapacityTarget {
         let other = ManagedOmlxSettings {
             model: entry.id.into(),
             instances: Some(std::num::NonZeroU32::MIN),
-            qwen4_ple_ssd_offload: managed.qwen4_ple_ssd_offload
-                && entry.family == quip_models::catalog::QWEN4_FAMILY,
             ..managed.clone()
         };
         Self::omlx_with_maximum(&other, 1, host)
@@ -663,12 +717,32 @@ impl CapacityTarget {
         allow_partial_offload: bool,
         gpus: &GpuFacts,
     ) -> Option<Self> {
-        Some(Self::llama_preview(managed, tier, host, allow_partial_offload, gpus)?.target)
+        let entry = quip_models::catalog::catalog_entry(&managed.model)?;
+        Self::llama_on_build(
+            managed,
+            tier,
+            LinuxBuild::for_model(entry),
+            host,
+            allow_partial_offload,
+            gpus,
+        )
+    }
+
+    pub(crate) fn llama_on_build(
+        managed: &ManagedLlamaSettings,
+        tier: GgufTier,
+        build: LinuxBuild,
+        host: &HostFacts,
+        allow_partial_offload: bool,
+        gpus: &GpuFacts,
+    ) -> Option<Self> {
+        Some(Self::llama_preview(managed, tier, build, host, allow_partial_offload, gpus)?.target)
     }
 
     fn llama_preview(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
+        build: LinuxBuild,
         host: &HostFacts,
         allow_partial_offload: bool,
         gpus: &GpuFacts,
@@ -682,7 +756,7 @@ impl CapacityTarget {
         let LlamaSet {
             backend_revision,
             static_ceiling,
-        } = LlamaSet::plan(entry, tier, &gpus)?;
+        } = LlamaSet::for_worker(entry, tier, build, &gpus, plan::LinuxLayout::default())?;
         // Use the same reserved memory, installed tensor sizes and split
         // as the launcher. Live memory admission still runs before loading.
         let mut estimated = static_ceiling;
@@ -762,6 +836,10 @@ impl CapacityTarget {
         let candidate = entry.linux_candidate;
         let artifact = candidate.model_artifact;
         if self.profile.backend != "llama.cpp"
+            || !self
+                .profile
+                .backend_revision
+                .starts_with(LinuxBuild::B13085.revision())
             || candidate.backend_source_revision != "aa16847d7c49c1094d076dc8e1cdd2413b485a98"
             || candidate.gguf_architecture != "qwen4exp"
             || self.profile.weights
@@ -871,7 +949,12 @@ impl CapacityTarget {
             id: matched.id,
             files: matched.linux_files()?,
         };
-        LlamaSet::for_worker(entry, tier, &GpuFacts::Known(gpus.clone()), worker)
+        let build = match self.profile.backend_revision.split_once(' ')?.0 {
+            quip_models::catalog::LLAMA_CPP_CANDIDATE_REVISION => LinuxBuild::B13085,
+            quip_models::catalog::LLAMA_CPP_B13805_REVISION => LinuxBuild::B13805,
+            _ => return None,
+        };
+        LlamaSet::for_worker(entry, tier, build, &GpuFacts::Known(gpus.clone()), worker)
     }
 
     /// Read and classify this profile's receipt under its instance policy.
@@ -1015,31 +1098,43 @@ pub(crate) struct LlamaSet {
 impl LlamaSet {
     /// The revision of a launch of `entry` with the weights of `tier` on
     /// `gpus`, whose preset carries the split across several of them.
+    #[cfg(test)]
     fn plan(
         entry: &quip_models::catalog::CatalogEntry,
         tier: GgufTier,
         gpus: &GpuFacts,
     ) -> Option<Self> {
-        Self::for_worker(entry, tier, gpus, plan::LinuxLayout::default())
+        Self::for_worker(
+            entry,
+            tier,
+            LinuxBuild::for_model(entry),
+            gpus,
+            plan::LinuxLayout::default(),
+        )
     }
 
     fn for_worker(
         entry: &quip_models::catalog::CatalogEntry,
         tier: GgufTier,
+        build: LinuxBuild,
         gpus: &GpuFacts,
         worker: plan::LinuxLayout,
     ) -> Option<Self> {
+        if !build.supports(entry) {
+            return None;
+        }
         let layout = match gpus.known().filter(|set| set.used.len() > 1) {
             Some(set) => {
                 crate::engine::llama::GpuLayout::for_worker(entry, tier.files, set, worker)?
             }
             None => crate::engine::llama::GpuLayout::one(),
         };
-        Some(Self::for_layout(entry, tier, gpus, &layout, worker))
+        Some(Self::for_build(entry, tier, build, gpus, &layout, worker))
     }
 
     /// Both the worker and the GPU mapping must belong to this load.
     /// Ordinary launch still uses the single-sequence mapping above.
+    #[cfg(test)]
     fn for_layout(
         entry: &quip_models::catalog::CatalogEntry,
         tier: GgufTier,
@@ -1047,12 +1142,29 @@ impl LlamaSet {
         layout: &crate::engine::llama::GpuLayout,
         worker: plan::LinuxLayout,
     ) -> Self {
-        let candidate = entry.linux_candidate;
+        Self::for_build(
+            entry,
+            tier,
+            LinuxBuild::for_model(entry),
+            gpus,
+            layout,
+            worker,
+        )
+    }
+
+    fn for_build(
+        entry: &quip_models::catalog::CatalogEntry,
+        tier: GgufTier,
+        build: LinuxBuild,
+        gpus: &GpuFacts,
+        layout: &crate::engine::llama::GpuLayout,
+        worker: plan::LinuxLayout,
+    ) -> Self {
         let mut backend_revision = format!(
             "{} bin:{} cuda:{} preset:{}",
-            candidate.backend_source_revision,
-            short_digest(&crate::engine::linux_provision::binary_identity()),
-            short_digest(&crate::engine::linux_provision::runtime_identity()),
+            build.revision(),
+            short_digest(&build.binary_identity()),
+            short_digest(&build.runtime_identity()),
             short_digest(&crate::engine::llama::capacity_preset_digest(
                 entry.id, tier.files, layout, worker,
             )),

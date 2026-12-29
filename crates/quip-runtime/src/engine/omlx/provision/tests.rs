@@ -15,6 +15,56 @@ fn stage_fixture(root: &Directory) -> CommandId {
 }
 
 #[test]
+fn only_the_previous_receipts_own_interpreter_reuses_its_launcher_and_capacity() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = open_root(&directory.path().join("engine")).unwrap();
+    let old = stage_fixture(&root);
+    let current = stage_fixture(&root);
+    let python = |id| generation_path(&root, id).join("venv/bin/python");
+    assert_eq!(Release::configured(&python(old)), Release::Current);
+    publish(&root, PREVIOUS_IDENTITY, old).unwrap();
+    assert!(installed(root.path()).unwrap().is_none());
+    publish(&root, &Pins::identity(), current).unwrap();
+    assert_eq!(
+        installed(root.path()).unwrap().unwrap().python(),
+        python(current)
+    );
+    assert_eq!(
+        configured_identity(&python(old)),
+        ("0.8.5", PREVIOUS_IDENTITY.to_owned())
+    );
+    assert_eq!(
+        configured_identity(&python(current)),
+        (super::super::OMLX_VERSION, Pins::identity())
+    );
+    for id in [old, current] {
+        let release = Release::configured(&python(id));
+        assert!(release.launcher().contains(release.version()));
+        assert_eq!(release.launcher().contains("_pooled_index_keys"), id == old);
+    }
+    // A damaged generation must never opt a different Python into the
+    // previous launch or its measurements.
+    fs::remove_file(python(old)).unwrap();
+    symlink(python(current), python(old)).unwrap();
+    assert_eq!(Release::configured(&python(old)), Release::Current);
+}
+
+#[test]
+fn a_previous_engine_requires_setup_before_serving_the_new_families() {
+    use quip_models::catalog::{MODEL_CATALOG, MUSE_FAMILY, NANO_FAMILY};
+    for entry in MODEL_CATALOG {
+        assert!(Release::Current.check_model(entry).is_ok());
+        let previous = Release::Previous.check_model(entry);
+        if matches!(entry.family, MUSE_FAMILY | NANO_FAMILY) {
+            let repair = previous.unwrap_err().to_string();
+            assert!(repair.contains(&format!("quip setup --model {}", entry.id)));
+        } else {
+            previous.unwrap();
+        }
+    }
+}
+
+#[test]
 fn abandoned_generation_is_ignored_and_a_receipt_cannot_be_replaced() {
     let directory = tempfile::tempdir().unwrap();
     let root = open_root(&directory.path().join("engine")).unwrap();
@@ -65,12 +115,19 @@ fn the_mac_manifest_pins_the_bootstrap_and_all_engine_dependencies() {
     let pins = Pins::load().unwrap();
     let manifest = pins.manifest(&Pins::identity()).unwrap();
     assert_eq!(manifest.artifacts().len(), 119);
-    assert_eq!(manifest.total_bytes(), 552_800_776);
+    assert_eq!(manifest.total_bytes(), 553_620_158);
     let distributions: std::collections::BTreeSet<_> =
         pins.engine_distributions().map(|pin| &pin.name).collect();
     assert_eq!(distributions.len(), 114);
     assert!(distributions.iter().any(|name| *name == "omlx"));
     assert!(!distributions.iter().any(|name| *name == "setuptools-scm"));
+    assert!(pins.engine_distributions().any(|pin| {
+        pin.name == "mlx-audio"
+            && pin.version == "0.6.11"
+            && pin
+                .path
+                .ends_with("a6fd88e302b25cbb65bba75fa95b62f9fe431e56.tar.gz")
+    }));
 }
 
 #[tokio::test]

@@ -107,7 +107,10 @@ impl ManagedLlamaPlan {
         // through to the system launcher from an injected inventory.
         #[cfg(test)]
         self.copy_runtime.as_ref()?;
-        if self.managed.max_active_runs < 2 || self.settings.capacity.allow_partial_offload {
+        if self.build != linux_provision::Build::B13085
+            || self.managed.max_active_runs < 2
+            || self.settings.capacity.allow_partial_offload
+        {
             return None;
         }
         let placement = WeightPlacement::full_offload(

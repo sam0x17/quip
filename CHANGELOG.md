@@ -10,6 +10,13 @@ journal format or the library APIs.
 
 ### Added
 
+- Choose Muse Glimmer 1.5 or Mistral 5 Nano Preview in `/model` on Apple
+  Silicon or the Linux CUDA candidate. Seven experimental downloads include
+  standard and abliterated variants with image input and tool calls.
+  High is the default effort for these models. Nano maps xhigh to max.
+- The context bar spans ten columns and keeps the track visible beneath
+  partial fills on every terminal.
+
 - The footer shows the Git branch and the first eight digits of the commit
   beside the working directory. In `quip connect`, both come from the remote
   checkout and update as you switch branches or commit.

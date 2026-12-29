@@ -1349,11 +1349,16 @@ mod tiers {
         let f = q4();
         for model in MODEL_CATALOG.iter().filter(|model| model.id != ID) {
             let other = f.weights.parent().unwrap().join(model.id);
-            platform_weights::sparse_tier_fixture(&f.paths.config, model.id, &other, "Q4_K_M");
+            platform_weights::sparse_tier_fixture(
+                &f.paths.config,
+                model.id,
+                &other,
+                linux_ladder(model)[0].id,
+            );
         }
         recover(&f.paths);
         for model in MODEL_CATALOG {
-            let pinned = manifest(model, "Q4_K_M");
+            let pinned = manifest(model, linux_ladder(model)[0].id);
             let ModelReply::RemovalPreview(view) =
                 apply(&f.paths, model, Removal::Preview, None).unwrap()
             else {

@@ -37,6 +37,8 @@ impl ProbeImage {
             ImageTokenProfile::Qwen4LlamaCpp => 46 * 32,
             // The model processor's 16,777,216-pixel limit.
             ImageTokenProfile::Qwen4Conservative => 4_096,
+            ImageTokenProfile::MuseGlimmer => 64 * 28,
+            ImageTokenProfile::MistralNano => 55 * 28,
             // A probe measures only a managed engine; an external model's
             // profile gets the edge its provider fits an image to.
             ImageTokenProfile::AnthropicHighRes => 2_576,

@@ -56,17 +56,34 @@ impl Rows {
         Ok(Self { count, window })
     }
 
-    fn copy(self) -> MacCopy {
-        // Price the old half-rung and the fixed cost of every live row
-        // using the same conservative oQ8e costs as the evaluator.
+    fn copy(self, model: &str) -> MacCopy {
+        use quip_models::catalog::{MUSE_FAMILY, NANO_FAMILY, catalog_entry};
+
+        // Charge the growing KV cache once more for the old half-rung.
+        // The other layers use bounded state on each live row.
+        let (bytes_per_token, attention_bytes_per_token, bytes_per_row) =
+            match catalog_entry(model).map(|entry| entry.family) {
+                Some(MUSE_FAMILY | NANO_FAMILY) => {
+                    let cost = crate::capacity::plan::InstanceCost::mac_estimate(model);
+                    // Allow 128 MiB for Muse's 78 MiB of rotating caches or
+                    // Nano's recurrent state, convolution and draft buffers.
+                    (
+                        cost.bytes_per_token,
+                        cost.bytes_per_token / 2,
+                        128 * super::MIB,
+                    )
+                }
+                // Preserve the existing oQ8e calibration and row receipts.
+                _ => (47_207, 20_480, 66_165_146),
+            };
         MacCopy {
             sequences: self.count.into(),
             staged_sequences: self.count.into(),
             window: self.window,
             weights: 0,
-            bytes_per_token: 47_207,
-            attention_bytes_per_token: 20_480,
-            bytes_per_row: 66_165_146,
+            bytes_per_token,
+            attention_bytes_per_token,
+            bytes_per_row,
             store_fixed: Duration::ZERO,
             store_per_token: Duration::ZERO,
         }
@@ -75,8 +92,8 @@ impl Rows {
     /// The receipt already checked this exact fixed layout. Give the
     /// ledger only that much context memory, never the single-chat
     /// receipt's remaining headroom. The shared writer owns the hold.
-    pub(crate) fn pool(self) -> Plan {
-        let copy = self.copy();
+    pub(crate) fn pool(self, model: &str) -> Plan {
+        let copy = self.copy(model);
         let bytes = copy.charge(copy.sequences, copy.window, true);
         Plan::Mac {
             bytes: u64::try_from(bytes).expect("bounded Mac rows"),
@@ -84,8 +101,8 @@ impl Rows {
         }
     }
 
-    pub(crate) fn fits(self, tokens: u64) -> bool {
-        let copy = self.copy();
+    pub(crate) fn fits(self, model: &str, tokens: u64) -> bool {
+        let copy = self.copy(model);
         let usable = tokens.saturating_sub(1024 + tokens.div_ceil(50));
         copy.charge(copy.sequences, self.window, true)
             <= u128::from(usable) * u128::from(copy.bytes_per_token)
@@ -96,7 +113,7 @@ impl Rows {
         if profile.backend != "omlx"
             || profile.ple_ssd_offload
             || profile.instances != 1
-            || !self.fits(base.context_tokens)
+            || !self.fits(&profile.model, base.context_tokens)
         {
             return Err("one resident copy needs more measured room for these Mac rows");
         }
@@ -1420,11 +1437,32 @@ mod tests {
     }
 
     #[test]
+    fn resident_row_estimates_follow_the_same_cache_cost_as_the_single_request() {
+        use quip_models::catalog::{MODEL_CATALOG, MUSE_FAMILY, NANO_FAMILY};
+        for entry in MODEL_CATALOG {
+            if !matches!(entry.family, MUSE_FAMILY | NANO_FAMILY) {
+                continue;
+            }
+            let rows = Rows::new(4, 131_072).unwrap();
+            let copy = rows.copy(entry.id);
+            let cost = crate::capacity::plan::InstanceCost::mac_estimate(entry.id);
+            assert_eq!(copy.bytes_per_token, cost.bytes_per_token);
+            assert!(rows.fits(entry.id, 729_088));
+            assert!(!rows.fits(entry.id, 524_288));
+            let Plan::Mac { bytes, .. } = rows.pool(entry.id) else {
+                unreachable!()
+            };
+            assert_eq!(u128::from(bytes), copy.charge(4, rows.window, true));
+        }
+    }
+
+    #[test]
     fn every_row_must_fit_and_all_checks_must_pass() {
+        let model = quip_models::catalog::DEFAULT_MODEL_ID;
         for (n, w) in [(8, 65_536), (4, 131_072), (2, 262_144)] {
             let rows = Rows::new(n, w).unwrap();
-            assert!(rows.fits(729_088));
-            assert!(!rows.fits(u64::from(n) * w));
+            assert!(rows.fits(model, 729_088));
+            assert!(!rows.fits(model, u64::from(n) * w));
         }
         let root = tempfile::tempdir().unwrap();
         for defect in 0..6 {

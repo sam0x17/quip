@@ -2129,7 +2129,8 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
 /// Check the draft both at submission and when replaying a saved handoff.
 pub(crate) fn validate_review_summary(summary: &str) -> Result<(), CompactionError> {
     use quip_models::control_tokens::{
-        CASCADE_CONTROL_TOKENS, QWEN_CONTROL_TOKENS, contains_control_token,
+        CASCADE_CONTROL_TOKENS, MUSE_CONTROL_TOKENS, NANO_CONTROL_TOKENS, QWEN_CONTROL_TOKENS,
+        contains_control_token,
     };
 
     if summary
@@ -2137,6 +2138,8 @@ pub(crate) fn validate_review_summary(summary: &str) -> Result<(), CompactionErr
         .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n'))
         || contains_control_token(summary, QWEN_CONTROL_TOKENS)
         || contains_control_token(summary, CASCADE_CONTROL_TOKENS)
+        || contains_control_token(summary, MUSE_CONTROL_TOKENS)
+        || contains_control_token(summary, NANO_CONTROL_TOKENS)
         || summary.contains("</summary>")
         || summary.contains("<summary>")
         || summary
