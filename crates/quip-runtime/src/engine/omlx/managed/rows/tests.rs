@@ -98,6 +98,104 @@ async fn child_room_tracks_the_live_mac_charge_and_ends_with_the_lease() {
 }
 
 #[tokio::test]
+async fn evaluated_mac_windows_keep_children_queued_through_the_root_store() {
+    use crate::capacity::elastic::{
+        CapacityPlan, CopySpec, MacMemory, Memory, MemoryBudget, evaluate,
+    };
+    use crate::engine::pool::{Plan, SlotSnapshot};
+    use quip_types::PoolWait;
+
+    // Synthetic costs leave room for one long root or two short children.
+    let spec = CapacityPlan {
+        copies: vec![CopySpec {
+            memory: Memory::Resident,
+            sequences: 2,
+            staged_sequences: 2,
+            layout: Default::default(),
+            kv_cache: Default::default(),
+            devices: None,
+            role: Default::default(),
+            on_demand: false,
+            pool_tokens: None,
+        }],
+        sub_agents: None,
+    };
+    let memory = MemoryBudget::Mac(MacMemory {
+        budget: 830_000,
+        copies: vec![(Memory::Resident, model())],
+    });
+    let limits = evaluate(&spec, &memory).unwrap();
+    let (long, short) = (limits.largest_single, limits.child_window);
+    assert_eq!((long, short), (65_536, 32_768));
+    let Plan::Mac { bytes, copies } = limits.admission else {
+        panic!("expected a Mac allocation");
+    };
+
+    let (admission, provider) = super::super::tests::row_fixture();
+    let bind = |id| {
+        let mut plan = variable_plan(id);
+        plan.bytes = bytes;
+        plan.copies[0].capacity = copies[0].clone();
+        ManagedInference::with_layout(admission.clone(), provider.clone(), None, None, Some(plan))
+    };
+    assert!(bind("qwen4-standard").is_err());
+    let routes = bind(MODEL).unwrap();
+    // A fixed check at the child window cannot cover this staged root.
+    let fixed = (Rows::new(2, short).unwrap(), Duration::ZERO, 1);
+    assert!(ManagedInference::new(admission, provider, None, Some(fixed)).is_err());
+
+    let session = SessionId::new();
+    let root = routes
+        .route_context(session, MODEL, false, Some(long))
+        .unwrap();
+    let lease = enter(&root).await;
+    let pool = root.gate.pool().unwrap();
+    pool.settle(long - 4_096, 4_096).unwrap().await.unwrap();
+    pool.begin(long - 4_096, 4_096).unwrap();
+    pool.dispatched().unwrap();
+    pool.end(None);
+    assert_eq!(pool.child_room(short), Some((0, 2)));
+
+    let child = || {
+        let route = routes
+            .route_context(SessionId::new(), MODEL, false, Some(short))
+            .unwrap();
+        route.gate.pool().unwrap().prepare(session, false);
+        route
+    };
+    let (first, second) = (child(), child());
+    let mut waiting = Box::pin(async { tokio::join!(enter(&first), enter(&second)) });
+    let snapshot = || {
+        let mut slots = SlotSnapshot::default();
+        routes.snapshot(&mut slots);
+        (slots.pool.unwrap(), slots.owners)
+    };
+    assert!(poll(&mut waiting).is_pending());
+    let (busy, owners) = snapshot();
+    assert_eq!(busy.waiting_for, Some(PoolWait::BatchMemory));
+    assert_eq!(owners[0].reserved_tokens, long);
+    let gate = routes.checked_pool(MODEL).unwrap();
+    let writer = gate.writer.acquire().await.unwrap();
+    drop(lease);
+    tokio::task::yield_now().await;
+    assert!(poll(&mut waiting).is_pending());
+    let (held, _) = snapshot();
+    assert_eq!((held.storing, held.queued), (1, 2));
+    assert_eq!(held.waiting_for, Some(PoolWait::BatchMemory));
+
+    drop(writer);
+    let children = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap();
+    let (active, owners) = snapshot();
+    assert_eq!(owners.len(), 2);
+    assert!(owners.iter().all(|owner| owner.reserved_tokens == short));
+    assert_eq!((active.occupied, active.storing, active.queued), (2, 0, 0));
+    drop(children);
+    assert_eq!(gate.ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
 async fn a_growing_summary_finishes_its_store_then_requeues_without_its_old_charge() {
     let routes = routes();
     assert!(routes.checked_rows(MODEL).is_none());

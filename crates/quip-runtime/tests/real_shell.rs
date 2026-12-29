@@ -12,6 +12,7 @@ use quip_runtime::{
     rpc::{RpcOptions, RpcSelection, RpcTuning, serve_rpc},
     serve_with_executor,
 };
+use quip_test_support::{http::Reply, ledger::EffectLedger, sse};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
@@ -32,7 +33,7 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 11] = [
+const TESTS: [(&str, Test); 12] = [
     (
         "a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_window",
         || Box::pin(a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_window()),
@@ -63,6 +64,10 @@ const TESTS: [(&str, Test); 11] = [
     ("root_continues_after_a_bash_timeout", || {
         Box::pin(root_continues_after_a_bash_timeout())
     }),
+    (
+        "foreground_memory_append_survives_in_turn_compaction",
+        || Box::pin(foreground_memory_append_survives_in_turn_compaction()),
+    ),
     ("deleting_a_chat_is_refused_while_it_runs_a_shell", || {
         Box::pin(deleting_a_chat_is_refused_while_it_runs_a_shell())
     }),
@@ -199,12 +204,19 @@ async fn request(listener: &TcpListener) -> (TcpStream, Value) {
 }
 
 async fn reply(stream: &mut TcpStream, delta: Value, finish: &str) {
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
-    );
+    let events = vec![sse::delta(delta, json!(finish)), sse::done()];
+    send_reply(stream, Reply::sse(events)).await;
+}
+
+async fn send_reply(stream: &mut TcpStream, reply: Reply) {
+    let (status, mime) = match reply.status() {
+        200 => ("200 OK", "text/event-stream"),
+        400 => ("400 Bad Request", "application/json"),
+        status => panic!("unexpected fixture status {status}"),
+    };
+    let body = String::from_utf8(reply.body_bytes()).unwrap();
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     bounded(stream.write_all(response.as_bytes()))
@@ -318,7 +330,7 @@ async fn start_with_window(limit: usize, window: u64) -> (Daemon, TcpListener, C
     (daemon, listener, client, session)
 }
 
-async fn monitor_input(client: &mut Client, session: &Session, text: &str) {
+async fn begin_turn(client: &mut Client, session: &Session, text: &str) -> RunId {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {
@@ -329,10 +341,11 @@ async fn monitor_input(client: &mut Client, session: &Session, text: &str) {
     else {
         panic!("missing chat branch")
     };
+    let id = RunId::new();
     ask(
         client,
         ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
-            id: RunId::new(),
+            id,
             session_id: session.id,
             branch_id: session.active_branch,
             expected_revision: branch.context_revision,
@@ -343,7 +356,25 @@ async fn monitor_input(client: &mut Client, session: &Session, text: &str) {
         }))),
     )
     .await;
+    id
 }
+
+async fn run_tools(client: &mut Client, run_id: RunId) -> Vec<ToolInvocation> {
+    let ServerResult::Tools(tools) = ask(
+        client,
+        ClientAction::ListRunTools {
+            run_id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected tools");
+    };
+    tools
+}
+
 async fn finish_answer(mut call: TcpStream, client: &mut Client, session_id: SessionId) {
     reply(&mut call, json!({"content":"Noted."}), "stop").await;
     bounded(async {
@@ -389,7 +420,7 @@ async fn a_busy_chat_receives_a_monitor_batch_at_its_next_request() {
             .unwrap()
             .success()
     );
-    monitor_input(&mut client, &session, "Report health while we chat.").await;
+    begin_turn(&mut client, &session, "Report health while we chat.").await;
     let (mut call, _) = request(&listener).await;
     let arguments = json!({"command":"cat events", "monitor":"cluster", "timeout":60});
     reply(&mut call, json!({"tool_calls":[{"index":0,"id":"observe","type":"function","function":{"name":"bash","arguments":arguments.to_string()}}]}), "tool_calls").await;
@@ -443,7 +474,7 @@ async fn a_long_quiet_monitor_delivers_the_end_in_the_first_request_on_a_small_w
             .unwrap()
             .success()
     );
-    monitor_input(
+    begin_turn(
         &mut client,
         &session,
         "Watch traffic until the stream closes.",
@@ -512,7 +543,7 @@ async fn a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completio
             .unwrap()
             .success()
     );
-    monitor_input(&mut client, &session, "Watch traffic.").await;
+    begin_turn(&mut client, &session, "Watch traffic.").await;
     let (mut call, _) = request(&listener).await;
     let arguments = json!({"command":"cat readings", "monitor":"traffic", "timeout":60});
     reply(&mut call, json!({"tool_calls":[{"index":0,"id":"traffic","type":"function","function":{"name":"bash","arguments":arguments.to_string()}}]}), "tool_calls").await;
@@ -575,7 +606,7 @@ async fn a_quiet_monitor_shows_readings_and_only_wakes_for_changes_and_completio
                 .is_err()
         );
         if pending == 2 {
-            monitor_input(&mut client, &session, "Can you still hear me?").await;
+            begin_turn(&mut client, &session, "Can you still hear me?").await;
             let (call, body) = request(&listener).await;
             let text = body["messages"].to_string();
             assert!(text.contains("Can you still hear me?"));
@@ -608,7 +639,7 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
             .unwrap()
             .success()
     );
-    monitor_input(
+    begin_turn(
         &mut client,
         &session,
         "Monitor the counts and report every reading.",
@@ -659,7 +690,7 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
 
     let mut writer = monitor_writer(&path).await;
     writer.write_all(b"first ha").await.unwrap();
-    monitor_input(&mut client, &session, "Still taking messages?").await;
+    begin_turn(&mut client, &session, "Still taking messages?").await;
     let (call, body) = request(&listener).await;
     assert!(
         body["messages"]
@@ -705,23 +736,103 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     daemon.stop().await;
 }
 
+async fn foreground_memory_append_survives_in_turn_compaction() {
+    // The command itself contains the marker. Inspect only the live memory
+    // suffix when checking what the model can see in the preview.
+    fn memory(body: &Value) -> (&str, &str) {
+        let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+        let text = content
+            .as_str()
+            .or_else(|| content.as_array()?.last()?["text"].as_str())
+            .unwrap();
+        text.rsplit_once("\nQuip chat memory file: ")
+            .unwrap()
+            .1
+            .split_once('\n')
+            .unwrap()
+    }
+
+    let (daemon, listener, mut client, session) = start().await;
+    let run_id = begin_turn(&mut client, &session, "Record the decision.").await;
+    let (mut call, first) = request(&listener).await;
+    let path = memory(&first).0;
+    let working = EffectLedger::new(path);
+    let saved = daemon
+        .paths
+        .state
+        .join("memory")
+        .join(session.id.to_string())
+        .join("MEMORY.md");
+    assert!(working.path.is_absolute() && working.path.ends_with("MEMORY.md"));
+    assert_ne!(working.path, saved);
+    let marker = "- Use the local feed.";
+    let prefix = "- Earlier decision.\n".repeat(256);
+    let expected = format!("{prefix}{marker}\n");
+    let check = |body: &Value, notes: &str| {
+        let (active, preview) = memory(body);
+        assert_eq!(active, path);
+        assert!(preview.contains("More notes in MEMORY.md"));
+        assert!(!preview.contains(marker));
+        assert_eq!(fs::read_to_string(active).unwrap(), notes);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), notes);
+    };
+    let seed = sse::tool("seed", "write", json!({"path":path, "content":prefix}));
+    send_reply(&mut call, seed).await;
+    let (mut call, seeded) = request(&listener).await;
+    check(&seeded, &prefix);
+
+    let append = sse::tool(
+        "append",
+        "bash",
+        json!({"command":working.shell_append(marker)}),
+    );
+    send_reply(&mut call, append).await;
+    let (mut call, after) = request(&listener).await;
+    check(&after, &expected);
+    send_reply(&mut call, sse::context_overflow()).await;
+    let (mut call, summary) = request(&listener).await;
+    assert!(
+        summary["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(quip_agent::compaction::SUMMARY_SYSTEM)
+    );
+    let handoff = "Continue the review after the checkpoint.";
+    send_reply(&mut call, sse::answer(handoff)).await;
+    let (mut call, resumed) = request(&listener).await;
+    assert!(resumed["messages"].to_string().contains(handoff));
+    check(&resumed, &expected);
+
+    // The same run records both successful foreground exits. Only the
+    // first command should have changed the file, exactly once.
+    send_reply(&mut call, sse::tool("noop", "bash", json!({"command":":"}))).await;
+    let (call, after_noop) = request(&listener).await;
+    check(&after_noop, &expected);
+    finish_answer(call, &mut client, session.id).await;
+    let tools = run_tools(&mut client, run_id).await;
+    assert_eq!(tools.len(), 3);
+    for (tool, name) in tools.iter().zip(["write", "bash", "bash"]) {
+        assert_eq!(tool.name, name);
+        assert_eq!(tool.state, ToolState::Settled);
+        let outcome = tool.outcome.as_ref().unwrap();
+        assert!(!outcome.is_error);
+        let data = &outcome.structured_content;
+        assert_ne!(data["memory_sync_failed"], true);
+        if name == "bash" {
+            assert_eq!(data["exit_code"], 0);
+            assert!(data["job"].is_null());
+        }
+    }
+    begin_turn(&mut client, &session, "Check the decision.").await;
+    let (call, reopened) = request(&listener).await;
+    check(&reopened, &expected);
+    finish_answer(call, &mut client, session.id).await;
+    daemon.stop().await;
+}
+
 async fn root_continues_after_a_bash_timeout() {
     let (daemon, listener, mut client, session) = start().await;
-    let run_id = RunId::new();
-    ask(
-        &mut client,
-        ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
-            id: run_id,
-            session_id: session.id,
-            branch_id: session.active_branch,
-            expected_revision: 0,
-            user_node_id: NodeId::new(),
-            message: Message::text(Role::User, "Run the slow check."),
-            from_queue: None,
-            supersede: None,
-        }))),
-    )
-    .await;
+    let run_id = begin_turn(&mut client, &session, "Run the slow check.").await;
 
     let (mut call, _) = request(&listener).await;
     let arguments = json!({"command": "sleep 30", "timeout": 1.0}).to_string();
@@ -760,18 +871,7 @@ async fn root_continues_after_a_bash_timeout() {
     })
     .await;
     assert_eq!(run.state, RunState::Completed, "{run:?}");
-    let ServerResult::Tools(tools) = ask(
-        &mut client,
-        ClientAction::ListRunTools {
-            run_id,
-            after: None,
-            limit: 10,
-        },
-    )
-    .await
-    else {
-        panic!("expected tools");
-    };
+    let tools = run_tools(&mut client, run_id).await;
     let [tool] = &tools[..] else {
         panic!("expected one bash call: {tools:?}");
     };

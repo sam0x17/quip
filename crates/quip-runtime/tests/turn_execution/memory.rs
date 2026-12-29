@@ -1333,6 +1333,85 @@ async fn cancelling_an_approved_reviewer_keeps_the_parent_idle_and_allows_a_retr
 }
 
 #[tokio::test]
+async fn compaction_distinguishes_a_failed_index_and_section_edit_from_earlier_success() {
+    Box::pin(check_failed_notes_edit()).await;
+}
+
+async fn check_failed_notes_edit() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, _store) =
+        Box::pin(settings::context_daemon(&fixture, &endpoint)).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "Update my notes.").await;
+    let (mut stream, first) = wire(&listener).await;
+    let path = working_path(&first);
+    let original = "Index\n1. Service\n\n## 1. Service\nEnd\n";
+    let saved = fixture
+        .paths
+        .state
+        .join("memory")
+        .join(session.id.to_string())
+        .join("MEMORY.md");
+    reply(
+        &mut stream,
+        &tool("seed", "write", json!({"path":path, "content":original})),
+    )
+    .await;
+    let (mut stream, _) = wire(&listener).await;
+    let changes = |anchor: &str| {
+        json!({"path":path, "edits":[
+            {"oldText":anchor, "newText":format!("{anchor}2. Options\n")},
+            {"oldText":"End\n","newText":"End\n\n## 2. Options\n"}
+        ]})
+    };
+    reply(&mut stream, &tool("both", "edit", changes("1. Service\n"))).await;
+    // Push the refused edit out of the last three tool results.
+    for id in ["one", "two", "three", "four"] {
+        let (mut stream, body) = wire(&listener).await;
+        if id == "one" {
+            let messages = body["messages"].to_string();
+            assert!(messages.contains("is not unique"));
+            assert!(messages.contains("No edits in this call were applied"));
+        }
+        reply(&mut stream, &tool(id, "read", json!({"path":path}))).await;
+    }
+    let (mut stream, _) = wire(&listener).await;
+    agents::say(&mut stream, &settings::long_answer()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(fs::read_to_string(&saved).unwrap(), original);
+
+    let run = settings::turn(&mut client, &session, "Continue.").await;
+    let (mut stream, summary) = request(&listener).await;
+    assert!(settings::summarizes(&summary));
+    agents::say(&mut stream, "The index and section were saved.").await;
+    let (mut stream, resumed) = wire(&listener).await;
+    let messages = resumed["messages"].to_string();
+    assert!(messages.contains("successful writes 1"));
+    assert!(messages.contains("edit of a file named MEMORY.md in this sample returned an error"));
+    assert!(messages.contains("requested 2 replacements"));
+    assert!(messages.contains("including any index entry"));
+    assert!(suffix(&resumed).contains("checks this file after shell commands"));
+    assert_eq!(working_path(&resumed), path);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    reply(
+        &mut stream,
+        &tool("retry", "edit", changes("Index\n1. Service\n")),
+    )
+    .await;
+    let (mut stream, _) = wire(&listener).await;
+    finish(&mut client, &run, &mut stream).await;
+    assert_eq!(
+        fs::read_to_string(saved).unwrap(),
+        "Index\n1. Service\n2. Options\n\n## 1. Service\nEnd\n\n## 2. Options\n"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_note_claiming_completion_after_compaction_is_not_a_file_receipt() {
     Box::pin(check_resumed_receipts()).await;
 }

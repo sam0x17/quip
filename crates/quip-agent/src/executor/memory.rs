@@ -16,7 +16,9 @@ pub(super) fn guidance(migration: bool, access: AgentFileAccess) -> &'static str
     if migration {
         "Quip saves edits. Keep concise Markdown on durable decisions, reasons, sources and corrections. Index long notes at the top. Update or remove stale notes. No secrets, raw logs or temporary tasks. "
     } else if access == AgentFileAccess::ReadWrite {
-        "Quip saves edits. The preview can end mid-section. Before relying on or changing a note, \
+        "Quip saves edits. It checks this file after shell commands too. Check for sync warnings. \
+         A missing note alone cannot establish that it was written or overwritten. \
+         The preview can end mid-section. Before relying on or changing a note, \
          search MEMORY.md and read the relevant lines. Check user corrections and verify live state. \
          Put standing preferences and stable environment facts before any index. \
          Use one entry per topic with scope, reason and source. Replace stale claims and remove duplicates. \

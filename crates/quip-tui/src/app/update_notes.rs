@@ -155,6 +155,10 @@ const EDITIONS: &[&[&str]] = &[
         "The command keeps running in the background.",
         "Markdown wrapping uses less memory. The Q redraws with the work indicator.",
     ],
+    &[
+        "After compaction, Quip can flag a recent MEMORY.md edit error.",
+        "It asks the agent to check each change, including any index entry.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
