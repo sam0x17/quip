@@ -12,13 +12,19 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_CALLS: usize = 32;
 
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Report {
+    pub full: String,
+    pub brief: String,
+}
+
 pub(super) async fn observe(
     journal: &dyn Journal,
     session: SessionId,
     projection: &NativeProjection,
     cwd: &Path,
     covered: &[CheckpointTool],
-) -> (String, String, Option<PathBuf>) {
+) -> (String, Report, Option<PathBuf>) {
     let recent = calls(projection);
     if recent.is_empty() && covered.is_empty() {
         return Default::default();
@@ -40,6 +46,7 @@ struct Call<'a> {
     id: &'a str,
     name: &'a str,
     argument: &'a str,
+    replacements: Option<usize>,
     result: usize,
 }
 
@@ -100,6 +107,10 @@ fn native_calls(projection: &NativeProjection, limit: usize, actions_only: bool)
                 id: call_id,
                 name,
                 argument: argument.unwrap_or_default(),
+                replacements: arguments
+                    .get("edits")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len),
                 result: group.start + 1 + offset,
             });
             if recent.len() == limit {
@@ -275,10 +286,19 @@ fn label(command: &str) -> Option<&'static str> {
     })
 }
 
-fn describe(calls: &[Call<'_>], receipts: &[ToolSummary], cwd: &Path) -> (String, Option<PathBuf>) {
+fn describe(calls: &[Call<'_>], receipts: &[ToolSummary], cwd: &Path) -> (Report, Option<PathBuf>) {
     let (mut edits, mut writes, mut shells, mut errors, mut unconfirmed) = (0, 0, 0, 0, 0);
     let (mut files, mut verbs) = (Vec::new(), Vec::new());
     let (mut project, mut file_dir) = (None, None);
+    // Calls are newest first. A missing or uncertain newer receipt must
+    // not make an older failure look like the latest file operation.
+    let latest_notes = calls.iter().find(|call| {
+        matches!(call.name, "edit" | "write")
+            && Path::new(call.argument.strip_prefix('@').unwrap_or(call.argument))
+                .file_name()
+                .is_some_and(|name| name == "MEMORY.md")
+    });
+    let mut notes_error = None;
     for call in calls {
         let Some(receipt) = receipts
             .iter()
@@ -294,6 +314,9 @@ fn describe(calls: &[Call<'_>], receipts: &[ToolSummary], cwd: &Path) -> (String
             unconfirmed += 1;
         } else if receipt.is_error == Some(true) {
             errors += 1;
+            if latest_notes.is_some_and(|latest| latest.id == call.id) {
+                notes_error = Some(call);
+            }
         } else if call.name == "bash" {
             if receipt.exit_code != Some(0) {
                 unconfirmed += 1;
@@ -334,6 +357,28 @@ fn describe(calls: &[Call<'_>], receipts: &[ToolSummary], cwd: &Path) -> (String
     let mut text = format!(
         "Recent tool results in this session — successful edits {edits}, successful writes {writes}, {shells} shell calls with exit code 0, errors or refusals {errors}, unconfirmed {unconfirmed}."
     );
+    let mut brief = format!(
+        "{edits} edits OK, {writes} writes OK, {shells} shell exits 0, {errors} errors, {unconfirmed} uncertain."
+    );
+    if let Some(call) = notes_error {
+        let warning = format!(
+            " Latest {} of a file named MEMORY.md in this sample returned an error.",
+            call.name
+        );
+        text.push_str(&warning);
+        brief.push_str(&format!(" MEMORY.md {} error.", call.name));
+        if call.name == "edit"
+            && let Some(count @ 2..) = call.replacements
+        {
+            brief.push_str(&format!(" Verify all {count} replacements."));
+            text.push_str(&format!(
+                " It requested {count} replacements. A missing or ambiguous match rejects the entire call."
+            ));
+        }
+        text.push_str(
+            " Check the tool result and each intended change, including any index entry.",
+        );
+    }
     if !files.is_empty() {
         text.push_str(&format!(
             " Recent successful edit/write paths include {}.",
@@ -341,9 +386,17 @@ fn describe(calls: &[Call<'_>], receipts: &[ToolSummary], cwd: &Path) -> (String
         ));
     }
     if !verbs.is_empty() {
-        text.push_str(&format!(" Shell commands exiting 0 included {}. Exit status covers the whole command and does not prove individual effects.", verbs.join(", ")));
+        text.push_str(&format!(
+            " Shell commands exiting 0 included {}.",
+            verbs.join(", ")
+        ));
     }
-    (text, project.or(file_dir))
+    if shells > 0 {
+        text.push_str(
+            " Exit status covers the whole command and does not prove individual effects.",
+        );
+    }
+    (Report { full: text, brief }, project.or(file_dir))
 }
 
 #[cfg(test)]
@@ -365,6 +418,8 @@ mod tests {
             let call = format!("call_{index}");
             let args = if name == "bash" {
                 json!({"command":argument})
+            } else if name == "edit" {
+                json!({"path":argument, "edits":[{}, {}]})
             } else {
                 json!({"path":argument, "content":"private file content"})
             };
@@ -411,7 +466,8 @@ mod tests {
             ("bash", "cd /home/user/project && cargo test"),
             ("bash", "echo 'git push'"),
         ]);
-        let (text, path) = describe(&calls(&projection), &receipts, Path::new("/home/user"));
+        let (Report { full: text, .. }, path) =
+            describe(&calls(&projection), &receipts, Path::new("/home/user"));
         assert_eq!(path.as_deref(), Some(Path::new("/home/user/project")));
         for expected in [
             "successful edits 1",
@@ -445,14 +501,77 @@ mod tests {
         receipts.pop();
         let recent = calls(&projection);
         let cwd = Path::new("/home/user");
-        assert_eq!(describe(&recent, &[], cwd), (String::new(), None));
-        let (text, path) = describe(&recent, &receipts, cwd);
+        assert_eq!(describe(&recent, &[], cwd), (Report::default(), None));
+        let (Report { full: text, .. }, path) = describe(&recent, &receipts, cwd);
         assert_eq!(path, None);
         assert!(
             text.contains("errors or refusals 1, unconfirmed 3"),
             "{text}"
         );
         assert!(!text.contains(".rs") && !text.contains("git") && !text.contains("cargo"));
+    }
+
+    #[test]
+    fn only_the_latest_native_memory_result_can_flag_an_error() {
+        let (projection, mut receipts) = sample(&[
+            ("edit", "MEMORY.md"),
+            ("write", "@/private/MEMORY.md"),
+            ("bash", "printf x >> MEMORY.md"),
+            ("edit", "other/MEMORY.md.bak"),
+        ]);
+        let recent = calls(&projection);
+        let report = |rows: &[ToolSummary]| describe(&recent, rows, Path::new("/project")).0.full;
+        receipts[0].is_error = Some(true);
+        receipts[3].is_error = Some(true);
+        assert!(!report(&receipts).contains("returned an error"));
+        assert!(!report(&receipts[..1]).contains("returned an error"));
+        receipts[1].is_error = Some(true);
+        receipts[1].uncertain = true;
+        assert!(!report(&receipts).contains("returned an error"));
+        receipts[1].uncertain = false;
+        let text = report(&receipts);
+        assert!(text.contains("write of a file named MEMORY.md in this sample returned an error"));
+        assert!(text.contains("does not prove individual effects"));
+        let brief = describe(&recent, &receipts, Path::new("/project")).0.brief;
+        assert!(brief.contains("MEMORY.md write error"));
+        assert!(!brief.contains("private"));
+        for hidden in ["printf", ">>", "private", "replacements", "ambiguous"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    }
+
+    #[test]
+    fn failed_multi_edit_receipt_outlasts_an_assistant_claim_in_a_tight_checkpoint() {
+        use super::super::observation::render;
+        let (projection, mut receipts) = sample(&[
+            ("edit", "/private/MEMORY.md"),
+            ("read", "a"),
+            ("read", "b"),
+            ("read", "c"),
+        ]);
+        receipts[0].is_error = Some(true);
+        let (report, _) = describe(&calls(&projection), &receipts, Path::new("/project"));
+        let details = outcomes(&covered(&projection, None), &receipts);
+        let claim = "Saved it. ".repeat(30);
+        let secrets = crate::redact::SecretRedactor::default();
+        let show =
+            |budget, update, ledger| render(&details, update, ledger, None, &secrets, budget, 4096);
+        let totals = "Recent tool results in this session — successful edits 0, successful writes 0, 0 shell calls with exit code 0, errors or refusals 1, unconfirmed 0.";
+        let (prior, links) = show(4096, None, (totals, ""));
+        let (_, with_update) = show(4096, Some(&claim), (totals, ""));
+        assert_eq!(links.matches("result id").count(), 3);
+        assert!(with_update.contains("assistant-update"));
+        for budget in [prior.len() + links.len(), prior.len() + with_update.len()] {
+            let (notes, recent) = show(budget, Some(&claim), (&report.full, &report.brief));
+            assert!(notes.len() + recent.len() <= budget);
+            assert_eq!(recent.matches("result id").count(), 3);
+            assert!(notes.contains("MEMORY.md edit error") || notes.contains("named MEMORY.md"));
+            assert!(notes.contains("2 replacements"));
+            assert!(!notes.contains("private"));
+        }
+        let (notes, recent) = show(links.len(), Some(&claim), (&report.full, &report.brief));
+        assert!(notes.is_empty());
+        assert_eq!(recent.matches("result id").count(), 3);
     }
 
     #[test]
@@ -563,7 +682,7 @@ mod tests {
         let recent = calls(&projection);
         assert_eq!(recent.len(), MAX_CALLS);
         assert_eq!(recent.last().unwrap().id, "call_1");
-        let (text, _) = describe(&recent, &receipts, Path::new("/project"));
+        let (Report { full: text, .. }, _) = describe(&recent, &receipts, Path::new("/project"));
         assert!(text.len() < 256);
     }
 }

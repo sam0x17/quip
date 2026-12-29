@@ -1383,6 +1383,13 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Long chat memory previews can show matching lines from beyond the opening
+  of `MEMORY.md`. Quip uses the current conversation to find them locally
+  and keeps the same preview budget after compaction.
+- When the latest recorded `MEMORY.md` edit returned an error, Quip can
+  flag it separately from earlier successes after compaction. It asks the
+  model to verify each requested change, including the index. Shell exit
+  codes alone cannot confirm that a note was saved.
 - When a turn resumes after compaction, Quip separates confirmed changes
   to `MEMORY.md` from changes to other files. It reminds the model to
   check the actual files, commits and pushes before claiming success.

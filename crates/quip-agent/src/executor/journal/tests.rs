@@ -143,9 +143,15 @@ fn open_import_system_changes_and_edit_provenance_agree_with_full_history() {
     assert!(history.load(Some(1)).importing);
     let imported = history.append(message(Role::User, "outside text"));
     history.load(Some(1));
+    history.append(message(Role::Assistant, "foreign reply"));
+    let queries = crate::executor::memory::recall_queries;
+    assert!(queries(&history.load(Some(1)).projection).is_empty());
     history.append(boundary(IMPORT_END_NOTICE.into()));
+    assert!(queries(&history.load(Some(1)).projection).is_empty());
     history.append(message(Role::User, "inside text"));
-    assert!(!history.load(Some(2)).importing);
+    let loaded = history.load(Some(1));
+    assert!(!loaded.importing);
+    assert_eq!(queries(&loaded.projection), ["inside text"]);
     for section in [None, Some("new".into())] {
         history.append(NodePayload::SystemPatch(SystemPatch {
             sections: vec![("first".into(), section)],
@@ -338,5 +344,75 @@ fn recovery_covers_only_new_results_until_the_next_user_or_final_answer() {
         assert_eq!(history.load(Some(1)).recovery_start, None);
         history.cache = None;
         assert_eq!(history.load(None).recovery_start, None);
+    }
+}
+
+#[test]
+fn a_second_checkpoint_keeps_the_write_result_but_resets_its_recovery_count() {
+    fn hint(loaded: &LoadedContext, receipts: &recovery::Receipts) -> String {
+        let start = loaded.recovery_start.unwrap();
+        let mut text = String::new();
+        receipts.append_hint(&mut text, &loaded.projection.selected_node_ids[start..]);
+        text
+    }
+
+    let mut history = History::new();
+    history.append(message(Role::User, "Write the plan and update the notes."));
+    let run_id = RunId::new();
+    let mut receipts = recovery::Receipts::default();
+    let mut retained: Option<(NodeId, NodeId)> = None;
+    for (id, path, expected) in [
+        ("plan", "PLAN.md", "MEMORY.md=0, other files=1"),
+        ("note", "MEMORY.md", "MEMORY.md=1, other files=0"),
+    ] {
+        history.append(NodePayload::Compaction {
+            first_kept: retained.map(|(call, _)| call),
+            source_revision: history.branch.context_revision,
+            summary: "Continue the work.".into(),
+            system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
+        });
+        let loaded = history.load(None);
+        if let Some((_, result)) = retained {
+            // The same run still has the receipt and the retained tool result.
+            assert!(loaded.projection.selected_node_ids.contains(&result));
+        }
+        assert!(hint(loaded, &receipts).contains("MEMORY.md=0, other files=0"));
+
+        let arguments = serde_json::json!({"path":path,"content":"done"});
+        let mut call = Message::text(Role::Assistant, "");
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: id.into(),
+            name: "write".into(),
+            arguments: arguments.clone(),
+            item: None,
+        }];
+        let call = history.append(NodePayload::Message(call));
+        let result = history.append(tool_result(id));
+        retained = Some((call, result));
+        receipts.observe(&ToolInvocation {
+            id: ToolInvocationId::new(),
+            run_id,
+            session_id: history.branch.session_id,
+            call_id: id.into(),
+            name: "write".into(),
+            arguments,
+            effect: EffectKind::Mutating,
+            state: ToolState::Settled,
+            process: None,
+            outcome: Some(ToolOutcome {
+                content: vec![ContentBlock::text("ok")],
+                is_error: false,
+                structured_content: serde_json::json!({
+                    "artifact_version": {"path": path, "content_changed": true}
+                }),
+            }),
+            result_node_id: Some(result),
+        });
+
+        let incremental = hint(history.load(Some(2)), &receipts);
+        assert!(incremental.contains(expected), "{incremental}");
+        history.cache = None;
+        assert_eq!(hint(history.load(None), &receipts), incremental);
     }
 }

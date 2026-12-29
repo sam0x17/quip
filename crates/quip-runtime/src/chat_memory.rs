@@ -8,6 +8,8 @@ use crate::settings::{
 use quip_agent::redact::SecretRedactor;
 use quip_secrets::KnownSecrets;
 mod changes;
+mod preview;
+pub(crate) use preview::preview;
 mod working;
 use quip_types::{BranchId, NodeId, SessionId};
 use serde::{Deserialize, Serialize};

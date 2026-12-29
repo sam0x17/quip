@@ -11,17 +11,127 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path};
 pub(super) const FINISH_REVIEW: &str = "finish_memory_review";
 const MAX_SUMMARY_BYTES: usize = 24 * 1024;
 
+/// Local search terms for this preview only. A summary can name the topic even
+/// when the last request predates several checkpoints. It proves no claims.
+pub(super) fn recall_queries(projection: &crate::context::NativeProjection) -> Vec<String> {
+    use crate::untrusted::{MessageOrigin, Provenance};
+    use quip_types::Role;
+
+    // Assistant messages inside imports can have ordinary assistant provenance.
+    // Only consult the native chat after the last closed import.
+    if projection.messages.len() != projection.provenance.len()
+        || projection.import_notices.len() > projection.import_ends.len()
+    {
+        return Vec::new();
+    }
+    let start = projection
+        .import_ends
+        .last()
+        .copied()
+        .flatten()
+        .map_or(0, |i| i + 1);
+    let mut request = None;
+    let mut assistant = None;
+    // Use only native conversation text. Stop at the latest request to avoid
+    // using an unrelated previous answer. Never search on raw mail, tool
+    // arguments, results, hidden reasoning or imported messages.
+    for (message, source) in projection
+        .messages
+        .iter()
+        .zip(&projection.provenance)
+        .skip(start)
+        .rev()
+    {
+        if *source == Provenance::new(MessageOrigin::User) && message.role == Role::User {
+            request = match message.content.as_slice() {
+                [ContentBlock::Text { text, .. }] => Some(text),
+                _ => None,
+            };
+            break;
+        }
+        if assistant.is_none()
+            && *source == Provenance::new(MessageOrigin::Assistant)
+            && message.role == Role::Assistant
+        {
+            assistant = message.content.iter().rev().find_map(|block| match block {
+                ContentBlock::Text { text, .. } if !text.trim().is_empty() => Some(text),
+                _ => None,
+            });
+        }
+    }
+    // The previous user turn can be hours old. Prefer unresolved questions
+    // over the much longer list of finished work in a rolling summary.
+    let summary = projection
+        .checkpoint_summary
+        .as_deref()
+        .filter(|_| projection.import_notices.is_empty() && projection.import_ends.is_empty())
+        .unwrap_or_default();
+    let open = summary
+        .lines()
+        .filter_map(open_topic)
+        .take(4)
+        .collect::<Vec<_>>();
+    let prior = projection
+        .checkpoint_user_turns
+        .last()
+        .filter(|_| request.is_none());
+    if open.is_empty() && request.is_none() {
+        request = prior;
+    }
+    let mut queries: Vec<String> = [request, assistant]
+        .into_iter()
+        .flatten()
+        .map(|text| text.chars().take(1024).collect())
+        .collect();
+    if !open.is_empty() {
+        queries.push(open.join("\n"));
+        if let Some(prior) = prior {
+            queries.push(prior.chars().take(1024).collect());
+        }
+    } else if !summary.is_empty() {
+        let start = summary.char_indices().nth_back(1024).map_or(0, |(i, _)| i);
+        queries.push(summary[start..].to_owned());
+    }
+    queries
+}
+
+fn open_topic(line: &str) -> Option<String> {
+    let marker = line
+        .split(|c: char| !c.is_alphabetic())
+        .find(|word| {
+            [
+                "unknown",
+                "unclear",
+                "unconfirmed",
+                "unidentified",
+                "unsure",
+                "uncertain",
+                "unverified",
+                "missing",
+            ]
+            .iter()
+            .any(|term| word.eq_ignore_ascii_case(term))
+        })
+        .unwrap_or("?");
+    let index = line.find(marker)?;
+    let start = line[..index]
+        .char_indices()
+        .nth_back(256)
+        .map_or(0, |(i, _)| i);
+    Some(line[start..].chars().take(512).collect())
+}
+
 // The approved migration already supplies its own chronological review instructions.
 pub(super) fn guidance(migration: bool, access: AgentFileAccess) -> &'static str {
     if migration {
         "Quip saves edits. Keep concise Markdown on durable decisions, reasons, sources and corrections. Index long notes at the top. Update or remove stale notes. No secrets, raw logs or temporary tasks. "
     } else if access == AgentFileAccess::ReadWrite {
-        "Quip saves edits. The preview can end mid-section. Before relying on or changing a note, \
-         search MEMORY.md and read the relevant lines. Check user corrections and verify live state. \
-         Put standing preferences and stable environment facts before any index. \
-         Use one entry per topic with scope, reason and source. Replace stale claims and remove duplicates. \
-         Honor requests to remember or forget. Save reusable lessons. Skip edits for routine progress and one-off results. \
-         No secrets, raw logs or backup copies. "
+        "Quip saves edits. It checks this file after shell commands. Check sync warnings. \
+         Missing text alone cannot prove an overwrite. The preview can end mid-section. \
+         First search MEMORY.md and read the relevant lines. Verify corrections and live state. \
+         Put preferences and stable environment facts before any index. Replace stale claims. \
+         Keep one entry per topic with scope, reason and source. Honor requests to remember or forget. \
+         Skip edits for routine work. No secrets, logs or backups. "
     } else {
         ""
     }
@@ -370,6 +480,62 @@ pub(super) fn restrict_definition(tool: &mut ToolDefinition) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_search_uses_recent_native_text_and_checkpoint_topics_only() {
+        use crate::untrusted::{MessageOrigin, Provenance};
+        use quip_types::{Message, Role};
+
+        let mut projection = crate::context::NativeProjection {
+            checkpoint_user_turns: vec!["prior request".into()],
+            checkpoint_summary: Some("recent topic".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            recall_queries(&projection),
+            ["prior request", "recent topic"]
+        );
+        for (origin, role, text) in [
+            (MessageOrigin::Assistant, Role::Assistant, "previous topic"),
+            (MessageOrigin::User, Role::User, "current request"),
+            (MessageOrigin::Assistant, Role::Assistant, "current answer"),
+            (MessageOrigin::Imported, Role::Assistant, "unrelated answer"),
+            (MessageOrigin::ToolResult, Role::Tool, "command result"),
+            (MessageOrigin::Mail, Role::User, "external message"),
+        ] {
+            projection.messages.push(Message::text(role, text));
+            projection.provenance.push(Provenance::new(origin));
+        }
+        assert_eq!(
+            recall_queries(&projection),
+            ["current request", "current answer", "recent topic"]
+        );
+        projection.checkpoint_summary = Some(format!(
+            "{}\nService schedule unknown.\n{}",
+            "Done. ".repeat(500),
+            "Other work. ".repeat(500)
+        ));
+        assert_eq!(
+            recall_queries(&projection),
+            [
+                "current request",
+                "current answer",
+                "Service schedule unknown."
+            ]
+        );
+        projection.messages.clear();
+        projection.provenance.clear();
+        assert_eq!(
+            recall_queries(&projection),
+            ["Service schedule unknown.", "prior request"]
+        );
+        let line = format!("{}Atlas schedule unknown.", "Past work. ".repeat(200));
+        assert!(open_topic(&line).unwrap().contains("Atlas schedule"));
+        projection
+            .provenance
+            .push(Provenance::new(MessageOrigin::Mail));
+        assert!(recall_queries(&projection).is_empty());
+    }
 
     #[test]
     fn ordinary_memory_guidance_is_only_for_writable_chats() {

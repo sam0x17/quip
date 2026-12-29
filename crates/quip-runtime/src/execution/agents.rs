@@ -921,24 +921,21 @@ impl CoordinatedTools for ModelCoordination {
     fn recalled_memory(
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        self.recalled_memory_for(Vec::new())
+    }
+
+    fn recalled_memory_for(
+        &self,
+        queries: Vec<String>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
         Box::pin(async move {
             let working = self.working.clone()?;
-            // Keep the path and a small entry point even for long documents.
-            let mut notes = tokio::task::spawn_blocking(move || working.notes())
-                .await
-                .ok()?
-                .ok()?;
-            const PREVIEW_BYTES: usize = 4 * 1024;
-            if notes.len() > PREVIEW_BYTES {
-                let mut end = PREVIEW_BYTES;
-                while !notes.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let boundary = notes[..end].rfind('\n').filter(|n| *n > 0).unwrap_or(end);
-                notes.truncate(boundary);
-                notes.push_str("\n[More notes in MEMORY.md. Use grep or read by line range.]");
-            }
-            Some(notes)
+            tokio::task::spawn_blocking(move || {
+                let notes = working.notes().ok()?;
+                Some(crate::chat_memory::preview(notes, &queries))
+            })
+            .await
+            .ok()?
         })
     }
 

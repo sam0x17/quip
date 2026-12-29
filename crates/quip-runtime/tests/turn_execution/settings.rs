@@ -36,9 +36,7 @@ async fn begin(client: &mut Client, session: &Session, message: Message) -> Run 
         unreachable!()
     };
     *prompted = message;
-    receipt_run(&command(
-        ask(client, ClientAction::StartTurn(Box::new(request))).await,
-    ))
+    receipt_run(&accept_turn(client, ClientAction::StartTurn(Box::new(request))).await)
 }
 
 /// A saved prompt or skill change reaches the next turn of the same daemon. A

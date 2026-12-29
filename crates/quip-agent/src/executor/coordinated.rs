@@ -202,6 +202,15 @@ pub trait CoordinatedTools: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Optional topic hints for local selection only. Never retain these
+    /// strings or forward them to another service.
+    fn recalled_memory_for(
+        &self,
+        _queries: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        self.recalled_memory()
+    }
+
     /// Only an attached client with a local, authenticated review path
     /// can provide this. Ordinary coordination never dispatches these calls.
     fn secret_service(&self) -> Option<&dyn super::SecretService> {

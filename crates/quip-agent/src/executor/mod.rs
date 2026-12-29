@@ -1946,7 +1946,13 @@ impl Executor {
                             );
                         }
                         if hint_mode == HintMode::Full
-                            && let Some(notes) = tools.recalled_memory().await
+                            && let Some(notes) = tools
+                                .recalled_memory_for(if tools.memory_migration() {
+                                    Vec::new()
+                                } else {
+                                    memory::recall_queries(&loaded.projection)
+                                })
+                                .await
                             && !notes.is_empty()
                         {
                             preview_start = Some(hint.len());
