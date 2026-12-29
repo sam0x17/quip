@@ -59,9 +59,9 @@ pub fn model_name(entry: &CatalogEntry) -> &'static str {
     }
 }
 
-/// The name of `entry`'s Q3_K_M GGUF files, which Linux downloads.
+/// The name of `entry`'s default GGUF files, which Linux downloads.
 pub fn linux_model_name(entry: &CatalogEntry) -> &'static str {
-    linux_tier_name(entry, quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION)
+    linux_tier_name(entry, quip_models::catalog::linux_setup_tier(entry).id)
 }
 
 /// The name for a verified catalog tier in the picker and service history.
@@ -72,6 +72,9 @@ pub fn linux_tier_name(entry: &CatalogEntry, quantization: &str) -> &'static str
             "Q4_K_M" => "NVIDIA Nemotron Labs Cascade 3 30B A3B (Q4_K_M)",
             _ => entry.name,
         };
+    }
+    if entry.family != quip_models::catalog::QWEN4_FAMILY {
+        return entry.name;
     }
     match (entry.variant, quantization) {
         (ModelVariant::Abliterated, "Q4_K_M") => "Qwen4 35B A3B Uncensored (Q4_K_M)",

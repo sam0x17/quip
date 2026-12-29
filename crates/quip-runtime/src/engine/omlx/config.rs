@@ -1,7 +1,8 @@
 use super::OmlxError;
 use crate::{capacity::plan::instances::mac_budget_with_reserve, settings::ManagedOmlxSettings};
 use quip_models::catalog::{
-    CASCADE_FAMILY, CatalogEntry, QWEN4_FAMILY, catalog_entry, mac_remote_code_pins,
+    CASCADE_FAMILY, CatalogEntry, MUSE_FAMILY, NANO_FAMILY, QWEN4_FAMILY, catalog_entry,
+    mac_remote_code_pins,
 };
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use serde_json::{Value, json};
@@ -301,16 +302,29 @@ impl StagedModel<'_> {
     fn instances(&self) -> Vec<StagedInstance> {
         let profile = self.entry.mac_profile;
         let reasoning = profile.default_reasoning;
-        let sampling = reasoning.sampling();
-        // Cascade's pinned template takes a boolean and oMLX uses zero
-        // to disable top-k. Keep these defaults overridable per request.
-        let (kwargs, top_k) = if self.entry.family == CASCADE_FAMILY {
-            (json!({"enable_thinking": true}), Some(0))
-        } else {
-            (
-                json!({"reasoning_effort": reasoning.as_str()}),
-                sampling.top_k,
-            )
+        // Keep template and sampling defaults overridable per request. Zero
+        // disables top-k in oMLX. Muse ships generation_config.json, while
+        // Nano's recommended sampler uses min-p instead of a top-k cut.
+        let mut sampling = reasoning.sampling();
+        let mut min_p = 0.0;
+        let effort = reasoning.as_str();
+        let kwargs = match self.entry.family {
+            CASCADE_FAMILY => {
+                sampling.top_k = Some(0);
+                json!({"enable_thinking": true})
+            }
+            MUSE_FAMILY => {
+                sampling.top_k = Some(64);
+                json!({"reasoning_effort": effort})
+            }
+            NANO_FAMILY => {
+                sampling.top_p = 1.0;
+                sampling.top_k = Some(0);
+                min_p = 0.005;
+                let effort = if effort == "xhigh" { "max" } else { effort };
+                json!({"reasoning_effort": effort})
+            }
+            _ => json!({"reasoning_effort": effort}),
         };
         let capacity = capacity_settings(&profile);
         let allocation = &capacity["model"];
@@ -332,8 +346,8 @@ impl StagedModel<'_> {
                     "max_tokens": self.output_tokens,
                     "temperature": sampling.temperature,
                     "top_p": sampling.top_p,
-                    "top_k": top_k,
-                    "min_p": 0.0,
+                    "top_k": sampling.top_k,
+                    "min_p": min_p,
                     "repetition_penalty": 1.0,
                     "mtp_enabled": allocation["mtp_enabled"],
                     "mtp_adaptive_max_depth": allocation["mtp_adaptive_max_depth"],
@@ -363,7 +377,7 @@ pub(crate) enum Staging<'a> {
     /// cannot unload between probe steps. Everything that sets what oMLX
     /// allocates matches production, so the probe measures what production
     /// admits: the memory guard, the hot cache size and the SSD cache. oMLX
-    /// 0.8.5 builds its block prefix cache, the boundary snapshots of the
+    /// builds its block prefix cache, the boundary snapshots of the
     /// hybrid model's recurrent layers (held in memory until written, up to
     /// 512 MB) and the post-prefill cache extraction only while the SSD cache
     /// is on, so a probe without it would measure a smaller peak than
@@ -636,7 +650,7 @@ impl OmlxConfig {
                     .map_err(io::Error::from)?,
             );
 
-            // oMLX 0.8.5 expresses its process-wide custom ceiling in GiB.
+            // oMLX expresses its process-wide custom ceiling in GiB.
             // Keep the prefill guard and its lower Metal limit in effect.
             let mut capacity = capacity_settings(&profile);
             capacity["memory"]["memory_guard_custom_ceiling_gb"] =
@@ -660,6 +674,8 @@ impl OmlxConfig {
                 }
             }
 
+            // Both managed releases read schema 3. Schema 4 only removes
+            // obsolete DFlash options that Quip never writes.
             write_json(
                 &stage,
                 "model_settings.json",
@@ -740,7 +756,9 @@ fn capacity_settings(profile: &quip_models::catalog::MacProfile) -> Value {
 /// capacity profile's backend revision.
 pub(crate) fn capacity_preset_digest(entry: &quip_models::catalog::CatalogEntry) -> String {
     let images = if entry.mac_profile.capabilities.supports_images {
-        quip_models::vision::ImageTokenProfile::Qwen4Omlx.unknown_image_tokens()
+        quip_models::ProviderProfile::managed_omlx(entry.mac_profile.model_alias)
+            .image_tokens
+            .unknown_image_tokens()
     } else {
         0
     };
@@ -1005,6 +1023,78 @@ mod tests {
             assert_eq!(qwen["qwen4_ple_ssd_offload"], true);
             assert_eq!(qwen["trust_remote_code"], true);
             assert_eq!(qwen["chat_template_kwargs"]["reasoning_effort"], "high");
+        }
+    }
+
+    #[test]
+    fn glimmer_and_nano_stage_native_defaults_for_peers_and_numbered_instances() {
+        let entries: Vec<_> = quip_models::catalog::MODEL_CATALOG
+            .iter()
+            .filter(|entry| matches!(entry.family, MUSE_FAMILY | NANO_FAMILY))
+            .collect();
+        for family in [MUSE_FAMILY, NANO_FAMILY] {
+            assert!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.family == family)
+                    .count()
+                    >= 2
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        for entry in &entries {
+            let weights = root.path().join(entry.id);
+            fs::create_dir(&weights).unwrap();
+            fs::write(weights.join("config.json"), b"{}").unwrap();
+        }
+        for primary in &entries {
+            let config = OmlxConfig {
+                model_id: primary.id.into(),
+                weights: root.path().join(primary.id),
+                port: NonZeroU16::new(8200).unwrap(),
+                instances: NonZeroU32::new(2).unwrap(),
+                context_tokens: 65_536,
+                idle_timeout_seconds: 900,
+                others: entries
+                    .iter()
+                    .filter(|entry| entry.id != primary.id)
+                    .map(|entry| OmlxModel {
+                        model_id: entry.id.into(),
+                        weights: root.path().join(entry.id),
+                        context_tokens: 32_768,
+                    })
+                    .collect(),
+            };
+            let prepared = config.stage(&state.join(primary.id), 256 * GIB).unwrap();
+            let models = read_json(prepared.base.join("model_settings.json"));
+            assert_eq!(prepared.aliases.len(), entries.len() + 1);
+            for (slot, alias) in prepared.aliases.iter().enumerate() {
+                let entry = catalog_entry(&prepared.models[slot]).unwrap();
+                let nano = entry.family == NANO_FAMILY;
+                let settings = &models["models"][&prepared.directories[slot]];
+                assert_eq!(settings["model_alias"], alias.as_str());
+                assert_eq!(settings["is_default"], slot == 0);
+                assert_eq!(settings["trust_remote_code"], false);
+                assert!(settings.get("qwen4_ple_ssd_offload").is_none());
+                assert_eq!(settings["mtp_enabled"], nano);
+                assert_eq!(settings["mtp_adaptive_max_depth"], 3);
+                assert_eq!(settings["temperature"], 1.0);
+                assert_eq!(settings["top_k"], if nano { 0 } else { 64 });
+                assert_eq!(settings["top_p"], if nano { 1.0 } else { 0.95 });
+                assert_eq!(settings["min_p"], if nano { 0.005 } else { 0.0 });
+                assert_eq!(
+                    settings["chat_template_kwargs"],
+                    json!({"reasoning_effort": "high"})
+                );
+                let profile = quip_models::ProviderProfile::managed_omlx(alias);
+                assert!(profile.supports_tools && profile.supports_reasoning());
+                assert!(!profile.qwen_reasoning && !profile.cascade);
+                assert_eq!(
+                    profile.supports_images,
+                    entry.mac_profile.capabilities.supports_images
+                );
+            }
         }
     }
 
@@ -1604,7 +1694,7 @@ mod tests {
     /// a pin changes, invalidate old blocks before accepting a new mapping.
     #[test]
     fn shared_ssd_cache_ids_still_name_the_same_weights() {
-        for (id, repository, revision) in [
+        let pins = [
             (
                 "qwen4-abliterated",
                 "zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
@@ -1620,7 +1710,44 @@ mod tests {
                 "dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-oQ8e",
                 "e148438c3c8a06a097f0b47c526e6051ab8a8e44",
             ),
-        ] {
+            (
+                "muse-glimmer-1-5-standard",
+                "seudonym/Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit",
+                "65a1fcd3f48de9599e39d65b0fd87e389512b926",
+            ),
+            (
+                "muse-glimmer-1-5-abliterated",
+                "mlx-community/Muse-Glimmer-1.5-30B-Uncensored-MLX-4bit",
+                "b9b46f683a2a5831612adc0a0f6312454e68ad12",
+            ),
+            (
+                "muse-glimmer-1-5-qad-abliterated",
+                "lukejstern/Muse-Glimmer-1.5-30B-abliterated-QAD-INT4-MLX-4bit",
+                "31eca710f17029b3c762efdb56bec85e29176b58",
+            ),
+            (
+                "mistral-5-nano-standard",
+                "mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
+                "61c1d01de54b593656b7120aadff1bf0b321c20f",
+            ),
+            (
+                "mistral-5-nano-abliterated",
+                "dsif2012/NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp",
+                "3c5ad4cee3b3e05662e2f8ad41277eadd18c7878",
+            ),
+            (
+                "mistral-5-nano-heretic",
+                "underlotus/NemoChonk-Nano-95B-A7B-Heretic-oQ4e-mtp",
+                "df6c3be8edb8ccd3fb2a2e26671e8843da68f284",
+            ),
+            (
+                "mistral-5-nano-kitani",
+                "KeyAI-LLM/NemoChonk-Nano-95B-A7B-Abliterated-oQ4e-mtp",
+                "e60b91d986848e19589ea0a0f2052a61561f3f58",
+            ),
+        ];
+        assert_eq!(pins.len(), quip_models::catalog::MODEL_CATALOG.len());
+        for (id, repository, revision) in pins {
             let entry = catalog_entry(id).unwrap();
             let staged = StagedModel {
                 entry,

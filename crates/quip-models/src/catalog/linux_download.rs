@@ -1,3 +1,5 @@
+mod generation;
+
 use super::{
     ABLITERATED_GGUF, CASCADE_GGUF, CASCADE_ID, CatalogEntry, ModelVariant, PinnedArtifact,
     STANDARD_GGUF, catalog_entry,
@@ -22,10 +24,16 @@ pub struct LinuxModelFiles {
 impl LinuxModelFiles {
     /// Both verification and retirement bind receipts to this exact tier.
     pub fn projector_quantization(self) -> &'static str {
-        if self.projector.is_some() {
-            LINUX_PROJECTOR_QUANTIZATION
-        } else {
-            "none"
+        match self.projector {
+            None => "none",
+            Some("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf") => "INT4",
+            Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf") => "Q8_0",
+            Some(
+                "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+                | "mmproj-NemoChonk-Nano-95B-A7B-Heretic-BF16.gguf"
+                | "mmproj.gguf",
+            ) => "BF16",
+            Some(_) => LINUX_PROJECTOR_QUANTIZATION,
         }
     }
 }
@@ -471,6 +479,9 @@ const CASCADE_LADDER: [QuantTier; 2] = ladder(&[CASCADE_Q4_K_M], &[CASCADE_Q3_K_
 
 /// The llama.cpp quantization ladder of `entry`, best quality first.
 pub fn linux_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    if let Some(ladder) = generation::ladder(entry.id) {
+        return ladder;
+    }
     if entry.id == CASCADE_ID {
         return &CASCADE_LADDER;
     }
@@ -482,8 +493,11 @@ pub fn linux_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
 
 /// The tier setup installs for `entry`.
 pub fn linux_setup_tier(entry: &CatalogEntry) -> &'static QuantTier {
-    find_tier(linux_ladder(entry), LINUX_WEIGHTS_QUANTIZATION)
-        .expect("every Linux ladder has the setup tier")
+    match linux_ladder(entry) {
+        [only] => only,
+        ladder => find_tier(ladder, LINUX_WEIGHTS_QUANTIZATION)
+            .expect("multi-tier Linux ladders include the default tier"),
+    }
 }
 
 /// Return the GGUF weights and optional projector paths relative to the model
@@ -494,7 +508,7 @@ pub fn linux_model_files(entry: &CatalogEntry) -> LinuxModelFiles {
         .expect("the setup tier has the required GGUF files")
 }
 
-/// Build the default download manifest, including an F16 projector for vision.
+/// Build the default download manifest, including the pinned projector for vision.
 pub fn linux_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
     linux_tier_manifest(entry, linux_setup_tier(entry))
 }
@@ -665,6 +679,33 @@ mod tests {
                     assert_eq!(layout.attention_blocks, [5, 12, 19, 26, 33, 42]);
                     continue;
                 }
+                if matches!(
+                    entry.family,
+                    crate::catalog::MUSE_FAMILY | crate::catalog::NANO_FAMILY
+                ) {
+                    let blocks = if entry.family == crate::catalog::MUSE_FAMILY {
+                        52
+                    } else {
+                        40
+                    };
+                    assert_eq!(layout.allocated_blocks as usize, blocks);
+                    assert_eq!(
+                        layout.block_bytes.len(),
+                        blocks + usize::from(bytes.mtp > 0)
+                    );
+                    if entry.family == crate::catalog::MUSE_FAMILY {
+                        assert!(
+                            layout
+                                .attention_blocks
+                                .iter()
+                                .copied()
+                                .eq((3..52).step_by(4))
+                        );
+                    } else {
+                        assert_eq!(layout.attention_blocks, [3, 7, 12, 17, 22, 27, 32, 36]);
+                    }
+                    continue;
+                }
                 // 40 Qwen blocks and the prediction block, then the output layer.
                 assert_eq!(layout.block_bytes.len(), 41);
                 assert_eq!(layout.allocated_blocks, 40);
@@ -762,7 +803,7 @@ mod tests {
                 let projector = files.projector.map(|path| {
                     (
                         "vision_projector",
-                        LINUX_PROJECTOR_QUANTIZATION,
+                        files.projector_quantization(),
                         path,
                         files.projector_bytes,
                     )
@@ -810,7 +851,10 @@ mod tests {
     fn the_larger_gguf_tier_has_separate_pins_and_does_not_change_setup() {
         const MIB: f64 = 1024.0 * 1024.0;
         let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
-        for entry in MODEL_CATALOG {
+        for entry in MODEL_CATALOG
+            .iter()
+            .filter(|entry| linux_ladder(entry).len() > 1)
+        {
             let q4 = find_tier(linux_ladder(entry), "Q4_K_M").unwrap();
             let files = q4.linux_files().unwrap();
             if entry.id == CASCADE_ID {

@@ -63,6 +63,9 @@ impl ManagedLlamaPlan {
                 "The overlap probe requires full GPU offload and a 32,768-token window.".into(),
             );
         }
+        if self.build != linux_provision::Build::B13085 {
+            return Err("The overlap probe requires the Qwen4 b13085 server.".into());
+        }
         if self.catalog.family != quip_models::catalog::QWEN4_FAMILY || self.tier.id != "Q3_K_M" {
             return Err("The overlap probe requires Qwen4 Q3_K_M weights.".into());
         }

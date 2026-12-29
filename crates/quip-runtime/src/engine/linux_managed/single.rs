@@ -148,7 +148,8 @@ impl ManagedLlamaPlan {
         &self,
         ordinary: &LaunchedGpus,
     ) -> Option<SingleCard> {
-        if self.settings.capacity.allow_partial_offload
+        if self.build != linux_provision::Build::B13085
+            || self.settings.capacity.allow_partial_offload
             || self.saved_choice() != ordinary.choice
             || ordinary.used.len() < 2
             || ordinary.limit? < ROOT_WINDOW

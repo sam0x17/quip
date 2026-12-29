@@ -541,7 +541,7 @@ fn launch_preserves_the_venv_executable_path_and_rejects_symlinked_logs() {
     let prepared = prepared(root.path(), NonZeroU16::new(8000).unwrap());
     let python = root.path().join("venv-python");
     symlink("/bin/sh", &python).unwrap();
-    let command = prepared.command(&python).unwrap();
+    let command = prepared.command(&python, Release::Current).unwrap();
     assert_eq!(command.as_std().get_program(), python.as_os_str());
     assert_eq!(command.as_std().get_current_dir(), Some(root.path()));
     let args = command.as_std().get_args().collect::<Vec<_>>();
@@ -554,7 +554,7 @@ fn launch_preserves_the_venv_executable_path_and_rejects_symlinked_logs() {
     drop(command);
     fs::remove_file(root.path().join("omlx.log")).unwrap();
     symlink(&python, root.path().join("omlx.log")).unwrap();
-    assert!(prepared.command(&python).is_err());
+    assert!(prepared.command(&python, Release::Current).is_err());
 }
 
 /// The flag that lets oMLX run a curated model's reviewed code is safe only
@@ -566,7 +566,7 @@ fn the_launch_runs_isolated_python_offline_in_a_private_home() {
     let prepared = prepared(root.path(), NonZeroU16::new(8000).unwrap());
     let python = root.path().join("venv-python");
     symlink("/bin/sh", &python).unwrap();
-    let command = prepared.command(&python).unwrap();
+    let command = prepared.command(&python, Release::Current).unwrap();
     let std = command.as_std();
     let args: Vec<_> = std.get_args().collect();
     assert_eq!(args[0], "-I");

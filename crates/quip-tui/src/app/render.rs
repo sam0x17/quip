@@ -3042,13 +3042,13 @@ fn layout_header_help(lines: &mut Vec<Line<'static>>, width: u16, expanded: bool
     }
 }
 
-/// Keep the same eight columns on every terminal. Round to the nearest
+/// Keep the same ten columns on every terminal. Round to the nearest
 /// quarter cell, reserving the last quarter for a completely full window.
 fn context_meter(used: u64, context: u64, solid: bool) -> Line<'static> {
     if context == 0 {
         return Line::default();
     }
-    let cells: usize = if solid { 8 } else { 6 };
+    let cells: usize = if solid { 10 } else { 8 };
     let steps = cells * 4;
     let filled = if used >= context {
         steps
@@ -3057,83 +3057,90 @@ fn context_meter(used: u64, context: u64, solid: bool) -> Line<'static> {
             (u128::from(used) * steps as u128 + u128::from(context / 2)) / u128::from(context);
         (quarters as usize).min(steps - 1)
     };
-    const BLOCKS: [char; 5] = ['░', '▎', '▌', '▊', '█'];
-    if solid {
-        // Paint whole cells with backgrounds so even a font with padding
-        // leaves no gaps. Only the moving edge needs a glyph.
-        use ratatui::style::Color;
-        let ink = Color::Indexed(183);
-        let track = Style::new().bg(Color::Indexed(60)).fg(ink);
-        let full = filled / 4;
-        let edge = filled % 4;
-        let mut bar = Line::default();
-        if full > 0 {
-            bar.push_span(Span::styled(" ".repeat(full), Style::new().bg(ink)));
-        }
-        if edge > 0 {
-            bar.push_span(Span::styled(BLOCKS[edge].to_string(), track));
-        }
-        let empty = cells - full - usize::from(edge > 0);
-        if empty > 0 {
-            bar.push_span(Span::styled(" ".repeat(empty), track));
-        }
-        return bar;
+    // Put the same track under the partial block as under the empty cells.
+    // A terminal otherwise paints the rest of that block in its default background.
+    use ratatui::style::Color;
+    let accent = role("accent");
+    let ink = if solid {
+        Color::Indexed(183)
+    } else {
+        accent.fg.unwrap_or(Color::Indexed(183))
+    };
+    let track = Style::new().bg(Color::Indexed(60)).fg(ink);
+    let full = filled / 4;
+    let edge = filled % 4;
+    let mut bar = Line::default();
+    if !solid {
+        bar.push_span(Span::styled("◖", accent));
     }
-    let mut bar = String::with_capacity((cells + 2) * 3);
-    bar.push('◖');
-    for cell in 0..cells {
-        let quarters = filled.saturating_sub(cell * 4).min(4);
-        bar.push(BLOCKS[quarters]);
+    if full > 0 {
+        bar.push_span(Span::styled(" ".repeat(full), Style::new().bg(ink)));
     }
-    bar.push('◗');
-    Line::from(Span::styled(bar, role("accent")))
-}
-
-#[test]
-fn context_meter_tracks_usage_even_at_large_or_overfull_windows() {
-    for (used, expected) in [
-        (0, "◖░░░░░░◗"),
-        (4, "◖▎░░░░░◗"),
-        (8, "◖▌░░░░░◗"),
-        (25, "◖█▌░░░░◗"),
-        (50, "◖███░░░◗"),
-        (75, "◖████▌░◗"),
-        (99, "◖█████▊◗"),
-        (100, "◖██████◗"),
-        (101, "◖██████◗"),
-    ] {
-        let meter = context_meter(used, 100, false).to_string();
-        assert_eq!(meter, expected);
-        assert_eq!(meter.width(), 8);
+    if edge > 0 {
+        let block = ["", "▎", "▌", "▊"][edge];
+        bar.push_span(Span::styled(block, track));
     }
-    assert_eq!(context_meter(0, 0, false).to_string(), "");
-    assert_eq!(
-        context_meter(u64::MAX, u64::MAX, false).to_string(),
-        "◖██████◗"
-    );
-    assert_eq!(
-        context_meter(u64::MAX / 2, u64::MAX, false).to_string(),
-        "◖███░░░◗"
-    );
+    let empty = cells - full - usize::from(edge > 0);
+    if empty > 0 {
+        bar.push_span(Span::styled(" ".repeat(empty), track));
+    }
+    if !solid {
+        bar.push_span(Span::styled("◗", accent));
+    }
+    bar
 }
 
 #[test]
 fn solid_meter_paints_the_entire_track_and_reserves_the_last_quarter() {
-    assert_eq!(context_meter(0, 0, true).width(), 0);
-    let empty = context_meter(0, 100, true);
-    let full = context_meter(100, 100, true);
-    let bg = |line: &Line<'_>| line.spans[0].style.bg.unwrap();
-    assert_ne!(bg(&empty), bg(&full));
-    assert_eq!(full, context_meter(u64::MAX, 100, true));
-    assert_eq!(context_meter(99, 100, true).to_string(), "       ▊");
-    let half = context_meter(50, 100, true);
-    assert_eq!(half.spans[0].width(), 4);
-    assert_eq!(bg(&half), bg(&full));
-    assert_eq!(half.spans[1].style.bg, Some(bg(&empty)));
-    for used in 0..=101 {
-        let line = context_meter(used, 100, true);
-        assert_eq!(line.width(), 8);
-        assert!(line.spans.iter().all(|span| span.style.bg.is_some()));
+    let meter = context_meter(99, 100, true);
+    assert_eq!(meter.to_string(), "         ▊");
+    assert_eq!(meter.width(), 10);
+    assert!(meter.spans.iter().all(|span| span.style.bg.is_some()));
+    assert_eq!(context_meter(50, 100, true).spans[0].width(), 5);
+}
+
+#[test]
+fn context_meter_tracks_usage_even_at_large_or_overfull_windows() {
+    for solid in [false, true] {
+        assert_eq!(context_meter(0, 0, solid).width(), 0);
+        let cells: usize = if solid { 10 } else { 8 };
+        let track_cells = |used, context| {
+            let line = context_meter(used, context, solid);
+            assert_eq!(line.width(), 10);
+            let mut spans = line.spans;
+            if !solid {
+                assert_eq!(spans.remove(0).content, "◖");
+                assert_eq!(spans.pop().unwrap().content, "◗");
+            }
+            spans
+                .into_iter()
+                .flat_map(|span| {
+                    let bg = span.style.bg.unwrap();
+                    span.content.chars().map(|ch| (ch, bg)).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let empty = track_cells(0, 100)[0].1;
+        let full = track_cells(100, 100)[0].1;
+        assert_ne!(empty, full);
+        for quarters in 0..=cells * 4 {
+            let bar = track_cells(quarters as u64, (cells * 4) as u64);
+            assert_eq!(bar.len(), cells);
+            for (i, cell) in bar.into_iter().enumerate() {
+                let expected = match quarters.saturating_sub(4 * i) {
+                    0 => (' ', empty),
+                    1 => ('▎', empty),
+                    2 => ('▌', empty),
+                    3 => ('▊', empty),
+                    _ => (' ', full),
+                };
+                assert_eq!(cell, expected);
+            }
+        }
+        assert_eq!(track_cells(99, 100).last(), Some(&('▊', empty)));
+        assert_eq!(track_cells(u64::MAX, 100), vec![(' ', full); cells]);
+        assert_eq!(track_cells(u64::MAX, u64::MAX), track_cells(1, 1));
+        assert_eq!(track_cells(u64::MAX / 2, u64::MAX), track_cells(1, 2));
     }
 }
 
@@ -3413,7 +3420,7 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
             )
             .to_string()
         };
-        let prefix = "◖███░░░◗ 50.0% (auto)";
+        let prefix = "◖        ◗ 50.0% (auto)";
         let wide = stats(80);
         assert!(wide.starts_with(&format!("{prefix} {counters}")), "{wide}");
         assert!(wide.ends_with("Qwen4 • high • 256K"));
@@ -3455,7 +3462,7 @@ fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
             assert!(line.width() <= width);
             let text = line.to_string();
             let suffix = format!("{model} • 256K • automatically unloading in 4:57");
-            let prefix = "◖███░░░◗ 50.0% (auto)";
+            let prefix = "◖        ◗ 50.0% (auto)";
             if width <= 80 || width < prefix.width() + 1 + suffix.width() {
                 assert_eq!(line, stats(None), "{width} {text}");
             } else {
@@ -3518,7 +3525,10 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
             assert!(text.contains("23.5% (auto)"), "{width}: {text}");
         }
         if text.contains(['◖', '◗', '▊', '░']) || width >= 60 {
-            assert!(text.starts_with("◖█▌░░░░◗ 23.5% (auto)"), "{width}: {text}");
+            assert!(
+                text.starts_with("◖        ◗ 23.5% (auto)"),
+                "{width}: {text}"
+            );
             assert!(
                 text.ends_with("長いモデル • high • 256K"),
                 "{width}: {text}"

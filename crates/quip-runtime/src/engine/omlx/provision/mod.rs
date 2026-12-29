@@ -36,6 +36,66 @@ const LOCK: &str = "provision.lock";
 const RECEIPT_VERSION: u32 = 1;
 const MAX_RECEIPT: usize = 4096;
 
+/// Existing settings keep the absolute Python path from setup. Recognize
+/// the former generation only by its verified receipt, including the
+/// original launcher digest. Setup always provisions the current release.
+const PREVIOUS_IDENTITY: &str = "b879138a0709b77595eb086334d1999d0addf15447336484ea50a59bada604e1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Release {
+    Previous,
+    Current,
+}
+
+impl Release {
+    pub(super) fn configured(python: &Path) -> Self {
+        if python.ends_with("venv/bin/python")
+            && let Some(root) = python.ancestors().nth(4)
+            && let Ok(Some(directory)) = Directory::open(root)
+            && let Ok(Some(previous)) = read_receipt(&directory, PREVIOUS_IDENTITY)
+            && previous.python() == python
+        {
+            return Self::Previous;
+        }
+        Self::Current
+    }
+
+    pub(super) fn version(self) -> &'static str {
+        match self {
+            Self::Previous => "0.8.5",
+            Self::Current => super::OMLX_VERSION,
+        }
+    }
+
+    pub(super) fn launcher(self) -> &'static str {
+        match self {
+            Self::Previous => include_str!("../compat_085.py"),
+            Self::Current => pins::COMPAT,
+        }
+    }
+
+    pub(super) fn check_model(
+        self,
+        entry: &quip_models::catalog::CatalogEntry,
+    ) -> Result<(), super::OmlxError> {
+        use quip_models::catalog::{CASCADE_FAMILY, QWEN4_FAMILY};
+        if self == Self::Previous && !matches!(entry.family, QWEN4_FAMILY | CASCADE_FAMILY) {
+            return Err(super::OmlxError::UpgradeRequired { model: entry.id });
+        }
+        Ok(())
+    }
+}
+
+/// Bind a capacity measurement to the interpreter that actually serves it.
+pub(crate) fn configured_identity(python: &Path) -> (&'static str, String) {
+    let release = Release::configured(python);
+    let identity = match release {
+        Release::Previous => PREVIOUS_IDENTITY.to_owned(),
+        Release::Current => environment_identity(),
+    };
+    (release.version(), identity)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
     #[error(transparent)]
@@ -121,7 +181,7 @@ pub fn probe_host() -> Result<MacOmlxHost, ProvisionError> {
         ))
 }
 
-/// Digest of the pinned packages and compatibility patch in this build's
+/// Digest of the pinned packages and managed launcher in this build's
 /// managed environment.
 pub fn environment_identity() -> String {
     Pins::identity()

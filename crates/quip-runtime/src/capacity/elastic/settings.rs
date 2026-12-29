@@ -24,7 +24,7 @@ impl CapacityPlanSettings {
         let ExecutionSettings::ManagedOmlx(mac) = execution else {
             return Err("capacity.plan requires managed oMLX");
         };
-        if mac.instances.is_some() || mac.qwen4_ple_ssd_offload || mac.context_tokens.is_some() {
+        if mac.instances.is_some() || mac.ple_ssd_offload() || mac.context_tokens.is_some() {
             return Err(
                 "remove execution.instances, execution.context_tokens and execution.qwen4_ple_ssd_offload before setting capacity.plan",
             );
@@ -56,7 +56,7 @@ impl Settings {
         let copies = match &self.execution {
             ExecutionSettings::ManagedOmlx(mac) => {
                 let Some(count) = mac.instances else {
-                    return if mac.qwen4_ple_ssd_offload {
+                    return if mac.ple_ssd_offload() {
                         CapacityPins::AutomaticSsd
                     } else {
                         CapacityPins::default()
@@ -64,7 +64,7 @@ impl Settings {
                 };
                 vec![
                     CopySettings {
-                        memory: mac.qwen4_ple_ssd_offload.then_some(Memory::SsdPle),
+                        memory: mac.ple_ssd_offload().then_some(Memory::SsdPle),
                         ..Default::default()
                     };
                     count.get().min(16) as usize
@@ -94,6 +94,9 @@ impl Settings {
             let ExecutionSettings::ManagedOmlx(mac) = &mut next.execution else {
                 return Err(SettingsError::Invalid("SSD backing requires managed oMLX"));
             };
+            if !mac.supports_ple_offload() {
+                return Err(SettingsError::Invalid("SSD backing requires Qwen4"));
+            }
             mac.instances = None;
             mac.qwen4_ple_ssd_offload = true;
             next.validate()?;
@@ -104,7 +107,9 @@ impl Settings {
         match &mut next.execution {
             ExecutionSettings::ManagedOmlx(mac) => {
                 mac.instances = None;
-                mac.qwen4_ple_ssd_offload = false;
+                if mac.supports_ple_offload() {
+                    mac.qwen4_ple_ssd_offload = false;
+                }
                 let memory = plan.copies.first().and_then(|copy| copy.memory);
                 let uniform = plan.copies.iter().all(|copy| {
                     *copy
@@ -116,7 +121,12 @@ impl Settings {
                 if legacy && uniform && memory != Some(Memory::Resident) && plan.copies.len() <= 16
                 {
                     mac.instances = NonZeroU32::new(plan.copies.len() as u32);
-                    mac.qwen4_ple_ssd_offload = memory == Some(Memory::SsdPle);
+                    if memory == Some(Memory::SsdPle) {
+                        if !mac.supports_ple_offload() {
+                            return Err(SettingsError::Invalid("SSD backing requires Qwen4"));
+                        }
+                        mac.qwen4_ple_ssd_offload = true;
+                    }
                 } else {
                     next.capacity.plan = Some(plan);
                 }
@@ -219,6 +229,36 @@ mod tests {
         let before = restored.to_toml().unwrap();
         assert!(restored.set_capacity_plan(pins).is_err());
         assert_eq!(restored.to_toml().unwrap(), before);
+    }
+
+    #[test]
+    fn resident_plans_ignore_and_keep_the_preference_for_qwen_peers() {
+        for entry in quip_models::catalog::MODEL_CATALOG {
+            if entry.family == quip_models::catalog::QWEN4_FAMILY {
+                continue;
+            }
+            let mut settings = mac();
+            let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution else {
+                unreachable!()
+            };
+            managed.model = entry.id.into();
+            managed.qwen4_ple_ssd_offload = true;
+            assert_eq!(settings.capacity_plan(), CapacityPins::default());
+            assert!(
+                settings
+                    .set_capacity_plan(CapacityPins::AutomaticSsd)
+                    .is_err()
+            );
+            settings
+                .set_capacity_plan(CapacityPlanSettings::rows(2, 65_536))
+                .unwrap();
+            settings.set_capacity_plan(CapacityPins::default()).unwrap();
+            let ExecutionSettings::ManagedOmlx(managed) = &settings.execution else {
+                unreachable!()
+            };
+            assert!(managed.qwen4_ple_ssd_offload);
+            assert!(!managed.ple_ssd_offload());
+        }
     }
 
     #[test]

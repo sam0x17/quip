@@ -4,7 +4,8 @@
 use super::{MIB, MINIMUM_CONTEXT, SplitEstimate, largest_context, split::PipelineMode};
 use crate::capacity::{OverheadPoint, VramFit};
 use quip_models::catalog::{
-    CASCADE_GGUF_ARCHITECTURE, LLAMA_CPP_CANDIDATE_REVISION, LayerLayout, QWEN4_GGUF_ARCHITECTURE,
+    CASCADE_GGUF_ARCHITECTURE, LLAMA_CPP_B13805_REVISION, LLAMA_CPP_CANDIDATE_REVISION,
+    LayerLayout, MUSE_GGUF_ARCHITECTURE, NANO_GGUF_ARCHITECTURE, QWEN4_GGUF_ARCHITECTURE,
     QuantEngine, QuantTier, TierFileRole,
 };
 
@@ -110,8 +111,43 @@ pub(crate) const CASCADE_OVERHEAD: OverheadEstimate = OverheadEstimate {
     source: "Cascade 3 planning estimate from the F16 KV layout and allowances for CUDA, recurrent state and compute",
 };
 
+// The pinned Muse snapshots use 13 global layers, with two 128-wide KV
+// heads in F16. The other 39 layers use a fixed 2048-token sliding window.
+// In addition to that window, allow 2 GiB per GPU for CUDA and buffers,
+// and 2 KiB per token for compute until a local probe replaces this estimate.
+const MUSE_OVERHEAD: OverheadEstimate = OverheadEstimate {
+    architecture: MUSE_GGUF_ARCHITECTURE,
+    backend_revision: LLAMA_CPP_B13805_REVISION,
+    points: &[],
+    base_bytes: 2 * super::GIB + 39 * 2048 * 1024,
+    bytes_per_token: (13 + 2) * 1024,
+    kv_bytes_per_attention_block: 1024,
+    split_first_less_bytes: 0,
+    split_other_less_bytes: 0,
+    source: "Muse planning estimate from the F16 global and sliding KV caches plus CUDA and compute allowances",
+};
+
+// Nano has eight global layers. Each stores a 256-wide F16 key and
+// value and a 128-wide indexer key. The remaining layers are recurrent.
+const NANO_OVERHEAD: OverheadEstimate = OverheadEstimate {
+    architecture: NANO_GGUF_ARCHITECTURE,
+    backend_revision: LLAMA_CPP_B13805_REVISION,
+    points: &[],
+    base_bytes: 2 * super::GIB,
+    bytes_per_token: 8 * 1280 + 2048,
+    kv_bytes_per_attention_block: 1280,
+    split_first_less_bytes: 0,
+    split_other_less_bytes: 0,
+    source: "Nano planning estimate from the F16 KV and indexer caches plus CUDA, recurrent and compute allowances",
+};
+
 /// Every overhead estimate Quip has, by architecture and backend revision.
-pub const OVERHEAD_ESTIMATES: [OverheadEstimate; 2] = [QWEN4_B13085_OVERHEAD, CASCADE_OVERHEAD];
+pub const OVERHEAD_ESTIMATES: [OverheadEstimate; 4] = [
+    QWEN4_B13085_OVERHEAD,
+    CASCADE_OVERHEAD,
+    MUSE_OVERHEAD,
+    NANO_OVERHEAD,
+];
 
 impl OverheadEstimate {
     /// The estimate for `architecture` on `backend_revision`.

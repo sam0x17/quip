@@ -40,5 +40,7 @@ cursor hidden
 37 117..119 fg=i33 bold
 37 119..120 fg=i99
 38 0..120 dim
-39 0..8 fg=i5 dim
-39 8..120 dim
+39 0..1 fg=i5 dim
+39 1..9 fg=i5 bg=i60 dim
+39 9..10 fg=i5 dim
+39 10..120 dim

@@ -287,14 +287,12 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
             .iter()
             .map(|model| (model.entry.id, model.state.clone()))
             .collect();
-        assert_eq!(
-            states,
-            [
-                ("qwen4-abliterated", ModelState::Installed),
-                ("qwen4-standard", ModelState::Partial(present)),
-                ("nemotron-cascade-3", ModelState::NotDownloaded),
-            ]
-        );
+        assert_eq!(states.len(), MODEL_CATALOG.len());
+        assert_eq!(states[0], ("qwen4-abliterated", ModelState::Installed));
+        assert_eq!(states[1], ("qwen4-standard", ModelState::Partial(present)));
+        for (state, entry) in states[2..].iter().zip(&MODEL_CATALOG[2..]) {
+            assert_eq!(state, &(entry.id, ModelState::NotDownloaded));
+        }
 
         let abliterated = catalog_entry("qwen4-abliterated").unwrap();
         let location = config.join("models/qwen4-abliterated");
@@ -328,7 +326,10 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
             "{shown}"
         );
         let available = json(|output| inventory.write_available(true, output));
-        assert_eq!(available["models"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            available["models"].as_array().unwrap().len(),
+            MODEL_CATALOG.len() - 1
+        );
         assert_eq!(available["models"][1]["id"], "nemotron-cascade-3");
         assert_eq!(available["models"][0]["state"], "partial");
         assert_eq!(available["models"][0]["present_bytes"], present);
@@ -369,6 +370,40 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
             managed_catalog(&inventory).models[0].state,
             CatalogModelState::Unverified
         );
+    }
+}
+
+#[test]
+fn vision_model_installations_keep_their_own_identity_and_weight_format() {
+    let (_root, config) = home();
+    let host = host(Platform::LinuxGguf, &config);
+    let entries = MODEL_CATALOG.iter().filter(|entry| {
+        matches!(
+            entry.family,
+            quip_models::catalog::MUSE_FAMILY | quip_models::catalog::NANO_FAMILY
+        )
+    });
+    for entry in entries.clone() {
+        llama_weights::sparse_tier_fixture(
+            &config,
+            entry.id,
+            &config.join("models").join(entry.id),
+            linux_setup_tier(entry).id,
+        );
+    }
+    let catalog = managed_catalog(&inventory(&config, &host));
+    for entry in entries {
+        let row = catalog
+            .models
+            .iter()
+            .find(|row| row.id == entry.id)
+            .unwrap();
+        assert_eq!(row.state, CatalogModelState::Installed);
+        assert_eq!(row.name, entry.name);
+        let tier = linux_setup_tier(entry);
+        assert_eq!(row.install.quantization.as_deref(), Some(tier.id));
+        assert_eq!(row.install.total_bytes, tier.total_bytes());
+        assert_eq!(row.install.present_bytes, Some(tier.total_bytes()));
     }
 }
 
@@ -420,7 +455,11 @@ fn verified_gguf_tiers_drive_the_model_list_and_install_facts() {
         assert_eq!(model.install.present_bytes, Some(bytes));
     }
     let available = json(|output| installed.write_available(true, output));
-    assert_eq!(available["models"], json!([]));
+    let available = available["models"].as_array().unwrap();
+    assert_eq!(available.len(), MODEL_CATALOG.len() - expected.len());
+    for (row, entry) in available.iter().zip(&MODEL_CATALOG[expected.len()..]) {
+        assert_eq!(row["id"], entry.id);
+    }
 
     // A second weights file invalidates the receipt. Neither the filename
     // nor the previous inventory may keep the Q4 installation active.
@@ -785,7 +824,7 @@ fn a_linked_or_shared_model_directory_is_a_state() {
     .unwrap();
     let inventory = inventory(&config, &host(Platform::LinuxGguf, &config));
     for model in &inventory.models {
-        if model.entry.id == "nemotron-cascade-3" {
+        if model.entry.family != quip_models::catalog::QWEN4_FAMILY {
             assert_eq!(model.state, ModelState::NotDownloaded);
             continue;
         }

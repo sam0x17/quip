@@ -1,4 +1,4 @@
-//! An in-process fake of the pinned oMLX 0.8.5 server's probe surface.
+//! An in-process fake of the pinned oMLX server's probe surface.
 //!
 //! `/health` reports this process as the server with the memory guard's
 //! `engine_pool.final_ceiling`, `/api/status` the model's state and memory,
@@ -238,7 +238,7 @@ impl FakeOmlx {
                         check.chats == 1 && matches!(check.case, Some(RowCase::ChangedDiscovery))
                     });
                     json!({
-                        "status": "ok", "version": "0.8.5", "models_discovered": if changed { 2 } else { 1 },
+                        "status": "ok", "version": quip_runtime::engine::omlx::OMLX_VERSION, "models_discovered": if changed { 2 } else { 1 },
                         "models_loaded": u8::from(script.loaded), "models_loading": 0,
                         "active_requests": script.active, "waiting_requests": 0,
                         "model_memory_used": if script.loaded { script.resident_bytes } else { 0 },

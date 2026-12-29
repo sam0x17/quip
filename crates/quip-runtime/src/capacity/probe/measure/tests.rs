@@ -7107,6 +7107,11 @@ async fn pinned_full_trial_calibrates_q8_only_with_the_original_host_reserve() {
         used: vec![uuid.into()],
         memory_total_mib: vec![Some(24_564)],
     };
+    // Resolve the preset on the exact pinned engine, as setup does.
+    target.profile.backend_revision = format!(
+        "{} bin:01234567 cuda:89abcdef preset:01234567",
+        candidate.backend_source_revision
+    );
     target.profile.backend_revision = target.llama_set(&gpus).unwrap().backend_revision;
     target.gpus = GpuFacts::Known(gpus);
     let files = quip_models::catalog::linux_model_files(entry);

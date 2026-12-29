@@ -42,5 +42,7 @@ cursor hidden
 21 77..79 fg=#49a7ff bold
 21 79..80 fg=#a178ff
 22 0..80 fg=#7f7f7f
-23 0..8 fg=#e45be2
-23 8..80 fg=#7f7f7f
+23 0..1 fg=#e45be2
+23 1..9 fg=#e45be2 bg=i60
+23 9..10 fg=#e45be2
+23 10..80 fg=#7f7f7f

@@ -10,7 +10,10 @@ use crate::{
     redact::SecretRedactor,
     untrusted::{self, DataSource, MarkerKey},
 };
-use quip_models::control_tokens::{QWEN_CONTROL_TOKENS, neutralize};
+use quip_models::control_tokens::{
+    CASCADE_CONTROL_TOKENS, MUSE_CONTROL_TOKENS, NANO_CONTROL_TOKENS, QWEN_CONTROL_TOKENS,
+    neutralize,
+};
 use quip_types::{AgentPermissions, AnswerTools, CheckpointTool, CheckpointTools, ToolFilter};
 use std::{ffi::OsString, path::Path, time::Duration};
 
@@ -151,6 +154,9 @@ pub(super) fn render(
         }
         let text = secrets.redact(body);
         let text = neutralize(&text, QWEN_CONTROL_TOKENS);
+        let text = neutralize(&text, CASCADE_CONTROL_TOKENS);
+        let text = neutralize(&text, MUSE_CONTROL_TOKENS);
+        let text = neutralize(&text, NANO_CONTROL_TOKENS);
         let wrapped = untrusted::wrap(
             &key.id(source, 0),
             &DataSource::new(source, None),

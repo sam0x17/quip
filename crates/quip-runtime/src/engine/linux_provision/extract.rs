@@ -41,7 +41,7 @@ pub(super) fn unpack(
     }
     let input = BufReader::new(source);
     match package.kind {
-        Format::Oci => unpack_tar(GzDecoder::new(input), package, app, cancel),
+        Format::Oci | Format::Release => unpack_tar(GzDecoder::new(input), package, app, cancel),
         Format::File => copy_member(input, &package.members[0], app, cancel),
         Format::Deb => {
             let mut deb = ar::Archive::new(input);

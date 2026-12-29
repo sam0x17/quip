@@ -88,11 +88,23 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const KEPT_FINISHED_JOBS: usize = 32;
 
 /// A managed engine picks up verified installations between requests.
-fn installed_next_step() -> &'static str {
+fn installed_next_step(model: &str) -> String {
+    use quip_models::catalog::{MUSE_FAMILY, NANO_FAMILY, catalog_entry};
+    if catalog_entry(model).is_some_and(|entry| matches!(entry.family, MUSE_FAMILY | NANO_FAMILY)) {
+        let setup = if cfg!(target_os = "linux") {
+            "quip setup --linux-candidate"
+        } else {
+            "quip setup"
+        };
+        return format!(
+            "Choose {model} in /model. If your managed engine is too old to list it, run `{setup} --model {model}` on the engine host to upgrade and select it as the default."
+        );
+    }
     "With a managed engine, choose the model in /model for this chat or in /settings on the \
      Model row to change the default. Once the engine lists the model, chats without their \
      own model use it on the next turn. The first request may wait for other chats to finish \
      using the engine."
+        .into()
 }
 
 /// What the service downloads from, and how. Production uses the catalog,
@@ -1498,7 +1510,7 @@ impl ModelService {
                     let job = &mut entry.record.job;
                     job.phase = ModelJobPhase::Installed;
                     job.message = format!("{name} is installed in {}.", location.display());
-                    job.next_step = Some(installed_next_step().into());
+                    job.next_step = Some(installed_next_step(&model));
                     job.failure = None;
                     job.destination = Some(location);
                     let progress = &mut job.progress;

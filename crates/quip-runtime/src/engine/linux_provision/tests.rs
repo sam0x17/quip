@@ -137,8 +137,14 @@ fn malformed_deb_does_not_run_package_scripts() {
 
 #[test]
 fn pinned_generation_contains_the_server_cpu_cuda_and_vision_libraries() {
-    let pins = Pins::load().unwrap();
-    assert_eq!(pins.manifest(None).unwrap().artifacts().len(), 6);
+    let pins = Pins::load(Build::B13085).unwrap();
+    assert_eq!(
+        pins.manifest(&environment_identity(), None)
+            .unwrap()
+            .artifacts()
+            .len(),
+        6
+    );
     for required in [
         "llama-server",
         "libllama-server-impl.so",
@@ -160,8 +166,78 @@ fn pinned_generation_contains_the_server_cpu_cuda_and_vision_libraries() {
 }
 
 #[test]
+fn release_server_reuses_cuda_12_8_and_excludes_unneeded_tools_and_driver() {
+    let build = Build::B13805;
+    let pins = Pins::load(build).unwrap();
+    let manifest = pins.manifest(&build.environment_identity(), None).unwrap();
+    assert_eq!(manifest.artifacts().len(), 3);
+    let archive = &pins.packages[0];
+    assert!(archive.kind == pins::Format::Release);
+    assert_eq!(archive.bytes, 244_723_000);
+    assert_eq!(
+        archive.sha256,
+        "68dd56b199591dfd5d419baea99a0be0dbb041e9ff3540a1a6ff020e2c3c4237"
+    );
+    for required in [
+        "llama-server",
+        "libllama-server-impl.so",
+        "libllama.so.1",
+        "libllama-common.so.1",
+        "libmtmd.so.1",
+        "libggml.so.1",
+        "libggml-base.so.1",
+        "libggml-cpu-x64.so",
+        "libggml-cuda.so",
+        "libcudart.so.12",
+        "libcublas.so.12",
+        "libcublasLt.so.12",
+        "cuda-cudart-12-8-LICENSE",
+        "libcublas-12-8-LICENSE",
+        "llama.cpp-LICENSE",
+    ] {
+        assert!(pins.members().any(|m| m.name == required), "{required}");
+    }
+    assert!(
+        archive
+            .members
+            .iter()
+            .all(|m| m.member.starts_with("llama-b13805/"))
+    );
+    assert!(!pins.members().any(|m| {
+        matches!(
+            m.name.as_str(),
+            "libcuda.so.1" | "libnccl.so.2" | "llama-cli" | "libggml-rpc.so"
+        )
+    }));
+}
+
+#[test]
+fn both_builds_keep_disjoint_receipts_and_detect_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("environments");
+    let original = sparse_installed_fixture(&directory);
+    let current = Build::B13805;
+    assert_eq!(
+        environment_identity(),
+        "a8281492301bcecf6e87c7b99ce300988e219d3415f62553268eeeaf2ee7a7e5"
+    );
+    assert_ne!(binary_identity(), current.binary_identity());
+    assert_ne!(runtime_identity(), current.runtime_identity());
+    assert!(current.installed(&directory).unwrap().is_none());
+    let upgraded = sparse_build_fixture(&directory, current);
+    assert_ne!(original, upgraded);
+    assert_eq!(
+        current.installed(&directory).unwrap(),
+        Some(upgraded.clone())
+    );
+    fs::write(upgraded.executable(), b"changed").unwrap();
+    assert!(current.installed(&directory).is_err());
+    assert_eq!(installed(&directory).unwrap(), Some(original));
+}
+
+#[test]
 fn component_identities_follow_only_their_own_files() {
-    let pins = Pins::load().unwrap();
+    let pins = Pins::load(Build::B13085).unwrap();
     let binary = binary_identity();
     let runtime = runtime_identity();
     assert_eq!(binary, pins.component_identity(pins::Format::Oci));
@@ -169,7 +245,7 @@ fn component_identities_follow_only_their_own_files() {
     assert_ne!(binary, runtime);
     assert!(binary.len() == 64 && runtime.len() == 64);
 
-    let mut changed = Pins::load().unwrap();
+    let mut changed = Pins::load(Build::B13085).unwrap();
     let cuda = changed
         .packages
         .iter_mut()
@@ -189,7 +265,7 @@ async fn real_offline_generation() {
     assert!(root.is_absolute());
     let called = std::cell::Cell::new(false);
     let cancel = DownloadCancellation::new();
-    let first = install(&root, &cancel, |event| {
+    let first = install(Build::B13085, &root, &cancel, |event| {
         if matches!(event, ProvisionProgress::Step(_)) {
             called.set(true);
         }
@@ -199,7 +275,7 @@ async fn real_offline_generation() {
     assert!(called.get(), "use a fresh disposable destination");
     assert_eq!(installed(&root).unwrap().unwrap(), first);
     assert_eq!(
-        install(&root, &cancel, |_| panic!(
+        install(Build::B13085, &root, &cancel, |_| panic!(
             "cached setup performed extra work"
         ))
         .await

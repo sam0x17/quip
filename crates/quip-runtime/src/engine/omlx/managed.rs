@@ -8,7 +8,7 @@ mod switching;
 use rows::{Row, StoreGate};
 
 use super::{
-    OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, check_python,
+    OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, Release, check_python,
     config::{
         OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory,
         maximum_instances_for_reserve,
@@ -117,6 +117,10 @@ fn installed_others(
 ) -> (Vec<InstalledModel>, Vec<String>) {
     let mut installed = Vec::new();
     let mut skipped = Vec::new();
+    let release = match &settings.execution {
+        crate::ExecutionSettings::ManagedOmlx(mac) => Release::configured(&mac.python),
+        _ => Release::Current,
+    };
     for entry in MODEL_CATALOG.iter().filter(|entry| entry.id != configured) {
         let Ok(weights) = settings.model_storage.destination(config_dir, entry.id) else {
             continue;
@@ -124,13 +128,17 @@ fn installed_others(
         let Ok(reviewed) = review(entry, &weights) else {
             continue;
         };
-        match ready_model_path_for(config_dir, entry.id, &weights, &reviewed) {
+        match ready_model_path_for(config_dir, entry.id, &weights, &reviewed)
+            .and_then(|path| release.check_model(entry).map(|()| path))
+        {
             Ok(weights) => installed.push(InstalledModel {
                 entry,
                 weights,
                 reviewed,
             }),
-            Err(error @ OmlxError::ReviewedCodeChanged { .. }) => {
+            Err(
+                error @ (OmlxError::ReviewedCodeChanged { .. } | OmlxError::UpgradeRequired { .. }),
+            ) => {
                 skipped.push(format!("the engine does not serve {}: {error}", entry.id));
             }
             Err(_) => {}
@@ -304,6 +312,7 @@ impl ManagedOmlxPlan {
         }
         let catalog = quip_models::catalog::catalog_entry(&managed.model)
             .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?;
+        Release::configured(&managed.python).check_model(catalog)?;
         let config_dir = config_dir.canonicalize()?;
         let weights = settings
             .model_storage
@@ -581,7 +590,8 @@ impl ManagedOmlxPlan {
         owned_directory(&root).map_err(engine_error)?;
         // Production may have stopped for a probe that just ended.
         let process_lease = settled_engine_lease(&root).await.map_err(engine_error)?;
-        let cache = root.join(cache::name(self.catalog));
+        let release = Release::configured(&self.managed.python);
+        let cache = root.join(cache::name(self.catalog, release));
         owned_directory(&cache).map_err(engine_error)?;
         crate::capacity::host::mac::exclude_cache_from_backup(&cache);
         // Reuse the launch reading, including for aliases sharing this Mac.
@@ -1945,6 +1955,7 @@ mod tests {
     #[test]
     fn routing_keeps_the_same_idle_alias_and_distributes_concurrent_roots() {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
+            release: Release::Current,
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
             pid: 1,
@@ -2042,22 +2053,34 @@ mod tests {
 
     #[test]
     fn mixed_omlx_generation_routes_each_alias_with_its_own_capabilities() {
-        use quip_models::catalog::{CASCADE_ID, DEFAULT_MODEL_ID, MAC_CASCADE_PROFILE};
+        use quip_models::catalog::DEFAULT_MODEL_ID;
         let (mut admission, provider) = row_fixture();
         let state = Arc::get_mut(&mut admission.0).unwrap();
         state.limits.scheduler = 1;
-        state.limits.windows.push(65_536);
-        state.aliases.push(MAC_CASCADE_PROFILE.model_alias.into());
-        state.models.push(CASCADE_ID.into());
-        state.directories.push(format!("{CASCADE_ID}-instance-1"));
+        let peers = || {
+            MODEL_CATALOG
+                .iter()
+                .filter(|entry| entry.family != QWEN4_FAMILY)
+        };
+        for entry in peers() {
+            state.limits.windows.push(65_536);
+            state.aliases.push(format!("local-{}", entry.id));
+            state.models.push(entry.id.into());
+            state.directories.push(format!("{}-instance-1", entry.id));
+        }
         let routes = ManagedInference::new(admission, provider, None, None).unwrap();
-        let cascade = routes.route_model(SessionId::new(), CASCADE_ID).unwrap();
-        let profile = cascade.provider.profile();
-        assert_eq!(profile.model, MAC_CASCADE_PROFILE.model_alias);
-        assert!(profile.supports_tools && profile.supports_reasoning());
-        assert!(!profile.supports_images);
-        assert!(!profile.omlx_thinking_budget);
-        assert!(!cascade.provider.manages_qwen_reasoning());
+        for entry in peers() {
+            let route = routes.route_model(SessionId::new(), entry.id).unwrap();
+            let profile = route.provider.profile();
+            assert_eq!(profile.model, entry.mac_profile.model_alias);
+            assert!(profile.supports_tools && profile.supports_reasoning());
+            assert_eq!(
+                profile.supports_images,
+                entry.mac_profile.capabilities.supports_images
+            );
+            assert!(!profile.omlx_thinking_budget);
+            assert!(!route.provider.manages_qwen_reasoning());
+        }
         let qwen = routes
             .route_model(SessionId::new(), DEFAULT_MODEL_ID)
             .unwrap();
@@ -2072,6 +2095,7 @@ mod tests {
 
     pub(super) fn row_fixture_at(port: u16) -> (OmlxAdmission, OpenAiProvider) {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
+            release: Release::Current,
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
             pid: 1,

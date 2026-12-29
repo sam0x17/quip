@@ -56,7 +56,7 @@ use quip_runtime::engine::linux_provision::{
 #[cfg(not(target_os = "linux"))]
 use quip_runtime::engine::omlx::provision::{self, OmlxEnvironment as PlatformEnvironment};
 #[cfg(target_os = "linux")]
-const ENVIRONMENT_DIRECTORY: &str = "llama-environments";
+const ENVIRONMENT_DIRECTORY: &str = provision::ENVIRONMENTS;
 #[cfg(not(target_os = "linux"))]
 const ENVIRONMENT_DIRECTORY: &str = "omlx-environments";
 
@@ -847,7 +847,13 @@ async fn run_setup(
         () = token.cancelled() => return Err(DownloadError::Cancelled.into()),
         status = service.status() => status?,
     };
-    let environment = prepare_environment(&paths.state.join(ENVIRONMENT_DIRECTORY), token).await?;
+    let environment = prepare_environment(
+        &paths.state.join(ENVIRONMENT_DIRECTORY),
+        token,
+        #[cfg(target_os = "linux")]
+        provision::Build::for_setup(model, &settings.model_storage, &paths.config, &paths.state),
+    )
+    .await?;
     #[cfg(target_os = "linux")]
     environment.check_host_libraries().await?;
     let protected_model = if existing.daemon.is_some() {
@@ -1114,9 +1120,10 @@ fn linux_settings(
 async fn prepare_environment(
     root: &Path,
     token: &DownloadCancellation,
+    #[cfg(target_os = "linux")] build: provision::Build,
 ) -> Result<PlatformEnvironment> {
     let mut display = None;
-    let result = provision::provision(root, token, |event| match event {
+    let progress = |event| match event {
         ProvisionProgress::Download(sample) => {
             display
                 .get_or_insert_with(|| ProgressDisplay::new("Download", sample.total_bytes))
@@ -1128,8 +1135,11 @@ async fn prepare_environment(
             }
             eprintln!("{step}");
         }
-    })
-    .await;
+    };
+    #[cfg(target_os = "linux")]
+    let result = build.provision(root, token, progress).await;
+    #[cfg(not(target_os = "linux"))]
+    let result = provision::provision(root, token, progress).await;
     if let Some(display) = display {
         display.finish(result.is_ok());
     }

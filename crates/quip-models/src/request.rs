@@ -1,6 +1,6 @@
 use crate::{
-    AssistantPart, ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits,
-    ToolCall,
+    AssistantPart, EffortTemplate, ErrorKind, ModelError, ProviderProfile, ProviderProtocol,
+    Result, StreamLimits, ToolCall,
     catalog::{ReasoningLevel, Sampling},
     types::{valid_tool_call_id, valid_tool_name},
     vision,
@@ -491,10 +491,26 @@ fn prepare_wire<'a>(
     } else {
         None
     };
+    let effort = match (profile.effort_template, reasoning) {
+        (Some(_), Some(ReasoningLevel::Off)) => {
+            return Err(invalid("this model requires a reasoning level"));
+        }
+        (Some(EffortTemplate::Nano), Some(ReasoningLevel::Xhigh)) => Some("max"),
+        _ if profile.cascade => None,
+        _ => reasoning.map(ReasoningLevel::as_str),
+    };
     // llama.cpp would otherwise apply its own top-k and min-p filters.
     let cascade_defaults = profile.cascade && profile.protocol == ProviderProtocol::LlamaCpp;
+    let nano = profile.effort_template == Some(EffortTemplate::Nano);
+    let muse = profile.effort_template == Some(EffortTemplate::Muse);
     let sampling = request.sampling.or_else(|| {
-        if profile.cascade {
+        if nano || muse {
+            Some(Sampling {
+                temperature: 1.0,
+                top_p: if muse { 0.95 } else { 1.0 },
+                top_k: muse.then_some(64),
+            })
+        } else if profile.cascade {
             Some(Sampling {
                 temperature: 1.0,
                 top_p: 0.95,
@@ -774,9 +790,7 @@ fn prepare_wire<'a>(
         // a grammar is set" (HTTP 400). Without a tool choice of none it
         // builds a tool-call grammar for any request that offers tools.
         tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
-        reasoning_effort: reasoning
-            .filter(|_| !profile.cascade)
-            .map(ReasoningLevel::as_str),
+        reasoning_effort: effort,
         // Thinking counts against max_tokens. Ask the pinned engine to
         // close it with a quarter of this reply left for text or tools.
         thinking_budget: (profile.omlx_thinking_budget
@@ -788,7 +802,10 @@ fn prepare_wire<'a>(
         reasoning_control: None,
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
-            .filter(|_| profile.cascade || profile.protocol == ProviderProtocol::LlamaCpp)
+            .filter(|_| {
+                profile.cascade
+                    || (profile.qwen_reasoning && profile.protocol == ProviderProtocol::LlamaCpp)
+            })
             .map(|level| LlamaTemplateKwargs {
                 enable_thinking: level != ReasoningLevel::Off,
             }),
@@ -796,8 +813,13 @@ fn prepare_wire<'a>(
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling
             .and_then(|value| value.top_k)
-            .or(cascade_defaults.then_some(0)),
-        min_p: cascade_defaults.then_some(0.0),
+            .or((cascade_defaults || nano).then_some(0)),
+        min_p: if nano {
+            Some(0.005)
+        } else {
+            (cascade_defaults || (muse && profile.protocol == ProviderProtocol::LlamaCpp))
+                .then_some(0.0)
+        },
         ignore_eos: request.ignore_eos.then_some(true),
         id_slot: request.id_slot,
     })
@@ -1053,6 +1075,122 @@ mod tests {
                 RequestMessage::user("Hello λ"),
             ],
             ..CompletionRequest::default()
+        }
+    }
+
+    #[test]
+    fn muse_and_nano_replay_tools_and_charge_their_own_image_tokens() {
+        let mut req = with_history(vec![
+            assistant(vec![tool_call("read1")]),
+            RequestMessage::tool("read1", "Document"),
+        ]);
+        req.messages.push(RequestMessage::User {
+            content: vec![
+                UserContent::Text("Compare".into()),
+                UserContent::Image(ImageSource::Inline {
+                    media_type: "image/png".into(),
+                    bytes: png(280, 140),
+                }),
+            ],
+        });
+        for (id, expected, ceiling) in [
+            ("muse-glimmer-1-5-standard", 52, 4098),
+            ("mistral-5-nano-standard", 55, 3080),
+        ] {
+            for profile in [
+                ProviderProfile::managed_omlx(id),
+                ProviderProfile::managed_llama_cpp(id),
+            ] {
+                let (body, omitted) =
+                    encode_tokenize_request(&req, &profile, &StreamLimits::default()).unwrap();
+                let counted: Value = serde_json::from_slice(&body).unwrap();
+                let generated = encoded_with(&req, &profile);
+                assert_eq!(profile.image_tokens.unknown_image_tokens(), ceiling);
+                assert_eq!(
+                    omitted,
+                    OmittedImages {
+                        count: 1,
+                        tokens: expected
+                    }
+                );
+                assert_eq!(image_parts(&generated), 1);
+                assert_eq!(image_parts(&counted), 0);
+                assert_eq!(generated["tools"], counted["tools"]);
+                let history = &generated["messages"];
+                assert_eq!(history[2], counted["messages"][2]);
+                assert_eq!(history[2]["reasoning_content"], "inspect files");
+                let call = &history[2]["tool_calls"][0];
+                assert_eq!(call["id"], "read1");
+                assert_eq!(history[3]["tool_call_id"], "read1");
+                // Both engines parse OpenAI string arguments into objects
+                // before calling templates that require mappings.
+                let args: Value =
+                    serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+                assert_eq!(args, json!({"path":"a.txt"}));
+            }
+        }
+    }
+
+    #[test]
+    fn native_effort_and_sampling_match_generation_and_tokenization() {
+        use crate::catalog::{MODEL_CATALOG, MUSE_FAMILY, NANO_FAMILY};
+        let limits = StreamLimits::default();
+        for entry in MODEL_CATALOG
+            .iter()
+            .filter(|entry| matches!(entry.family, MUSE_FAMILY | NANO_FAMILY))
+        {
+            let nano = entry.family == NANO_FAMILY;
+            let alias = entry.mac_profile.model_alias;
+            assert!(!ProviderProfile::generic(alias, 8192).supports_reasoning());
+            for profile in [
+                ProviderProfile::managed_llama_cpp(entry.id),
+                ProviderProfile::managed_omlx(alias),
+                ProviderProfile::managed_omlx(format!("{alias}-2")),
+            ] {
+                assert!(
+                    profile.supports_images
+                        && profile.supports_tools
+                        && profile.supports_reasoning()
+                );
+                assert!(!profile.qwen_reasoning && !profile.cascade);
+                for &level in entry.mac_profile.capabilities.reasoning_levels {
+                    let mut req = request();
+                    req.reasoning = Some(level);
+                    let generated: Value = serde_json::from_slice(
+                        &encode_progress_request(&req, &profile, &limits, Some(Default::default()))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let counted: Value = serde_json::from_slice(
+                        &encode_tokenize_request(&req, &profile, &limits).unwrap().0,
+                    )
+                    .unwrap();
+                    let expected = if nano && level == ReasoningLevel::Xhigh {
+                        "max"
+                    } else {
+                        level.as_str()
+                    };
+                    assert_eq!(generated["reasoning_effort"], expected);
+                    let template = if profile.protocol == ProviderProtocol::LlamaCpp {
+                        &counted
+                    } else {
+                        &counted["chat_template_kwargs"]
+                    };
+                    assert_eq!(template["reasoning_effort"], expected);
+                    assert_eq!(generated["messages"], counted["messages"]);
+                    assert!(generated.get("reasoning_budget_tokens").is_none());
+                    assert!(generated.get("thinking_budget").is_none());
+                    assert_eq!(generated["temperature"], 1.0);
+                    assert_eq!(generated["top_p"], if nano { 1.0 } else { 0.95 });
+                    assert_eq!(generated["top_k"], if nano { 0 } else { 64 });
+                    if nano {
+                        assert_eq!(generated["min_p"], 0.005);
+                    }
+                }
+                let mut req = request();
+                req.reasoning = Some(ReasoningLevel::Off);
+                assert!(encode_tokenize_request(&req, &profile, &limits).is_err());
+            }
         }
     }
 

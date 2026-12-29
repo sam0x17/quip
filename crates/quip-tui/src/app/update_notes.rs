@@ -186,6 +186,11 @@ const EDITIONS: &[&[&str]] = &[
         "The dotted Qs are back in Apple Terminal and iTerm2. The context bar stays continuous.",
         "Quip can ask for a shorter recap to keep earlier tasks in view.",
     ],
+    &[
+        "Find Muse Glimmer 1.5 and Mistral 5 Nano Preview in /model.",
+        "Both families offer standard and modified weights, images and tools.",
+        "The context bar is two columns wider and fills without gaps.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

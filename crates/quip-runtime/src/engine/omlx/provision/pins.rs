@@ -41,7 +41,7 @@ impl Pins {
         }) || !pins.python.version.starts_with("3.13.")
         {
             return Err(ProvisionError::Invalid(
-                "embedded Python or oMLX version differs from the compatibility patch",
+                "embedded Python or oMLX version differs from the managed launcher",
             ));
         }
         Ok(pins)

@@ -1,6 +1,6 @@
 //! Only the managed SSD caches are disposable. Generation directories next
 //! to them contain links to the weights and are never walked here.
-use super::{CatalogEntry, MODEL_CATALOG, OMLX_VERSION, OmlxError, engine_lease};
+use super::{CatalogEntry, MODEL_CATALOG, OmlxError, Release, engine_lease};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
 use std::{
     fs::{self, File},
@@ -9,11 +9,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn name(model: &CatalogEntry) -> String {
+pub(super) fn name(model: &CatalogEntry, release: Release) -> String {
     format!(
-        "cache-{OMLX_VERSION}-{}-{}",
-        model.id, model.mac_artifact.revision
+        "cache-{}-{}-{}",
+        release.version(),
+        model.id,
+        model.mac_artifact.revision
     )
+}
+
+// After setup upgrades the engine, the old cache is still eligible for
+// backup exclusion and explicit cleaning. Never share it with the new pin.
+fn names() -> impl Iterator<Item = String> {
+    [Release::Previous, Release::Current]
+        .into_iter()
+        .flat_map(|release| {
+            MODEL_CATALOG
+                .iter()
+                .filter(move |model| release.check_model(model).is_ok())
+                .map(move |model| name(model, release))
+        })
 }
 
 const INVALID: OmlxError = OmlxError::Invalid("refusing an unsafe or unrecognized oMLX cache");
@@ -49,6 +64,7 @@ enum Layout {
     Shards,
     Blocks,
     Snapshots(u8),
+    Promotions,
     Responses,
 }
 
@@ -61,6 +77,7 @@ impl Layout {
             (Self::Root, "response-state") => Ok(Self::Responses),
             (Self::Root | Self::Vision, bucket) if hex(bucket, 1) => Ok(Self::Blocks),
             (Self::Shards, signature) if hex(signature, 64) => Ok(Self::Blocks),
+            (Self::Snapshots(0), "_promote") => Ok(Self::Promotions),
             (Self::Snapshots(depth), _) if depth < 2 => Ok(Self::Snapshots(depth + 1)),
             _ => Err(INVALID),
         }
@@ -78,6 +95,17 @@ impl Layout {
                         .is_some_and(|(key, tmp)| hex(key, 64) && hex(tmp, 8))
             }
             Self::Snapshots(1 | 2) => hex(stem, 32) || stem.parse::<u64>().is_ok(),
+            Self::Promotions => {
+                // Older servers used a single UUID. 0.8.9 includes the
+                // process and session that detached the snapshot.
+                hex(stem, 32)
+                    || stem.split_once('-').is_some_and(|(pid, ids)| {
+                        pid.parse::<u32>().is_ok()
+                            && ids
+                                .split_once('-')
+                                .is_some_and(|(session, file)| hex(session, 32) && hex(file, 32))
+                    })
+            }
             _ => false,
         }
     }
@@ -129,8 +157,8 @@ fn roots(root: &Path) -> Result<Vec<PathBuf>, OmlxError> {
         return Ok(Vec::new());
     };
     let mut paths = Vec::new();
-    for model in MODEL_CATALOG {
-        let path = root.join(name(model));
+    for label in names() {
+        let path = root.join(label);
         if let Some(m) = private(&path)? {
             if m.dev() != parent.dev() {
                 return Err(INVALID);
@@ -213,8 +241,7 @@ pub(crate) fn clean_cache(state: &Path) -> Result<usize, OmlxError> {
     same(&lease, &lock)?;
     same(&parent, &private(&root)?.ok_or(INVALID)?)?;
     let mut verified = Vec::new();
-    for model in MODEL_CATALOG {
-        let label = name(model);
+    for label in names() {
         let path = root.join(&label);
         let Some(m) = private(&path)? else { continue };
         if m.dev() != expected.dev() {
@@ -244,7 +271,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn cache_clean_handles_both_models_and_leaves_the_engine_and_weights_intact() {
+    fn cache_clean_handles_both_releases_and_leaves_the_engine_and_weights_intact() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().canonicalize().unwrap();
         assert_eq!(clean_cache(&state).unwrap(), 0);
@@ -261,11 +288,19 @@ mod tests {
         let untouched = root.join("cache-other");
         fs::create_dir(&untouched).unwrap();
         for model in MODEL_CATALOG {
-            let cache = root.join(name(model));
+            let cache = root.join(name(model, Release::Current));
             owned_directory(&cache).unwrap();
             for dir in ["_boundary_snapshots", "response-state", "vision_features"] {
                 fs::create_dir(cache.join(dir)).unwrap();
             }
+            let promotions = cache.join("_boundary_snapshots/_promote");
+            fs::create_dir(&promotions).unwrap();
+            let key = "f".repeat(32);
+            fs::write(
+                promotions.join(format!("123-{key}-{key}.safetensors")),
+                b"cache",
+            )
+            .unwrap();
             for shard in [
                 "a".to_string(),
                 format!("_gdn_sidecars/{}", "1".repeat(64)),
@@ -280,12 +315,15 @@ mod tests {
                 .unwrap();
             }
         }
+        let previous = root.join(name(&MODEL_CATALOG[0], Release::Previous));
+        owned_directory(&previous).unwrap();
         assert!(matches!(
             clean_cache(&state),
             Err(OmlxError::PreviousEngineAlive)
         ));
         drop(lease);
-        assert_eq!(clean_cache(&state).unwrap(), MODEL_CATALOG.len());
+        assert_eq!(clean_cache(&state).unwrap(), MODEL_CATALOG.len() + 1);
+        assert!(!previous.exists());
         assert_eq!(clean_cache(&state).unwrap(), 0);
         assert!(untouched.is_dir());
         assert!(root.join("engine.lock").is_file());
@@ -304,7 +342,7 @@ mod tests {
         let root = state.join("managed-omlx");
         owned_directory(&root).unwrap();
         let lease = engine_lease(&root).unwrap();
-        let cache = root.join(name(&MODEL_CATALOG[0]));
+        let cache = root.join(name(&MODEL_CATALOG[0], Release::Current));
         owned_directory(&cache).unwrap();
         exclude_existing_caches(&state);
         assert!(!cache_is_excluded(&cache));
@@ -322,8 +360,8 @@ mod tests {
         let root = state.join("managed-omlx");
         owned_directory(&root).unwrap();
         drop(engine_lease(&root).unwrap());
-        let first = root.join(name(&MODEL_CATALOG[0]));
-        let second = root.join(name(&MODEL_CATALOG[1]));
+        let first = root.join(name(&MODEL_CATALOG[0], Release::Current));
+        let second = root.join(name(&MODEL_CATALOG[1], Release::Current));
         owned_directory(&first).unwrap();
         fs::create_dir(first.join("b")).unwrap();
         let block = first

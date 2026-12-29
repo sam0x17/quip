@@ -706,8 +706,11 @@ impl Modal {
     fn can_compare_offload(&self, status: Option<&CapacityStatus>) -> bool {
         status.is_some_and(|s| {
             s.backend == EngineBackend::Omlx
-                && self.expected_model.as_deref().or(s.probe_model.as_deref())
-                    != Some(quip_types::models::CASCADE_ID)
+                // Older daemons omit the probe model and only serve Qwen4.
+                && matches!(
+                    self.expected_model.as_deref().or(s.probe_model.as_deref()),
+                    None | Some("qwen4-abliterated" | "qwen4-standard")
+                )
         })
     }
 

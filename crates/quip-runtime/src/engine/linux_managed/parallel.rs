@@ -98,7 +98,9 @@ impl ManagedLlamaPlan {
         staged: Option<LinuxLayout>,
     ) -> Option<Candidate> {
         // The shared worker's memory and cache checks are specific to Qwen4.
-        if self.catalog.family != quip_models::catalog::QWEN4_FAMILY {
+        if self.build != linux_provision::Build::B13085
+            || self.catalog.family != quip_models::catalog::QWEN4_FAMILY
+        {
             return None;
         }
         let reading = gpus.reading.as_deref()?;

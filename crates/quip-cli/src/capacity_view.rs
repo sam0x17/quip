@@ -309,7 +309,9 @@ impl CapacityView {
     pub(crate) fn memory(&self) -> Option<MemoryMode> {
         match self.target.profile.backend.as_str() {
             "external" => None,
-            _ if self.target.profile.model == quip_models::catalog::CASCADE_ID => {
+            _ if quip_models::catalog::catalog_entry(&self.target.profile.model)
+                .is_some_and(|entry| entry.family != quip_models::catalog::QWEN4_FAMILY) =>
+            {
                 Some(MemoryMode::Resident)
             }
             "omlx" if self.target.profile.ple_ssd_offload => Some(MemoryMode::SsdPle),
@@ -1040,6 +1042,20 @@ pub(crate) mod tests {
         parts: Parts,
     ) -> CapacityView {
         CapacityView::from_parts(target, lookup, parts)
+    }
+
+    #[test]
+    fn models_without_per_layer_embeddings_are_resident_on_both_backends() {
+        for entry in quip_models::catalog::MODEL_CATALOG {
+            if entry.family == quip_models::catalog::QWEN4_FAMILY {
+                continue;
+            }
+            for mut target in [mac_target(true), split_target()] {
+                target.profile.model = entry.id.into();
+                let capacity = view(target, ReceiptLookup::Missing, Parts::default());
+                assert_eq!(capacity.memory(), Some(MemoryMode::Resident));
+            }
+        }
     }
 
     #[test]

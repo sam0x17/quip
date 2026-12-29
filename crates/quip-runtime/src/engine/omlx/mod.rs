@@ -46,6 +46,7 @@ pub use verified_model::{
 use super::residency::UnloadError;
 pub(crate) use http::Control as LocalOmlxControl;
 use http::{Control, UnloadAnswer};
+use provision::Release;
 use quip_models::EndpointConfig;
 use rustix::{
     fs::{Mode, OFlags},
@@ -70,7 +71,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-pub const OMLX_VERSION: &str = "0.8.5";
+pub const OMLX_VERSION: &str = "0.8.9";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -114,6 +115,10 @@ pub enum OmlxError {
     PreviousEngineAlive,
     #[error("the server does not report the pinned oMLX version")]
     VersionMismatch,
+    #[error(
+        "{model} needs oMLX {OMLX_VERSION}. Run `quip setup --model {model}` to upgrade the managed engine."
+    )]
+    UpgradeRequired { model: &'static str },
     #[error("oMLX did not report all configured model aliases")]
     MissingAliases,
     #[error("oMLX exited while starting")]
@@ -152,6 +157,7 @@ impl OmlxStatus {
 
 struct AdmissionState {
     pid: u32,
+    release: Release,
     limits: config::LaunchLimits,
     open: AtomicBool,
     transition: Arc<RwLock<()>>,
@@ -205,7 +211,7 @@ impl OmlxAdmission {
     /// of its instance directories, with the generation's key.
     pub(crate) fn unloader(&self) -> Result<OmlxUnloader, OmlxError> {
         Ok(OmlxUnloader {
-            control: Control::new(self.0.address, &self.0.api_key)?,
+            control: Control::for_release(self.0.address, Some(&self.0.api_key), self.0.release)?,
             admission: self.clone(),
         })
     }
@@ -298,7 +304,7 @@ impl OmlxUnloader {
 }
 
 impl PreparedOmlx {
-    /// Start a dedicated patched oMLX from an explicitly provisioned virtualenv.
+    /// Start a dedicated pinned oMLX from an explicitly provisioned virtualenv.
     /// The Python path is kept as supplied so a venv's executable symlink keeps
     /// its intended package environment.
     pub async fn launch(&self, python: &Path) -> Result<OmlxEngine, OmlxError> {
@@ -325,16 +331,22 @@ impl PreparedOmlx {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(OmlxError::UnsupportedPlatform);
         }
-        let mut command = self.command(python)?;
+        let release = Release::configured(python);
+        let mut command = self.command(python, release)?;
         if let Some(lease) = process_lease {
             // Python sees EOF on the empty file. The inherited descriptor keeps
             // the engine lease held if the parent dies before reaping the child.
             command.stdin(Stdio::from(lease));
         }
-        OmlxEngine::spawn(self, command, stores)
+        OmlxEngine::spawn(self, command, stores, release)
     }
 
-    fn command(&self, python: &Path) -> Result<Command, OmlxError> {
+    fn command(&self, python: &Path, release: Release) -> Result<Command, OmlxError> {
+        for model in &self.models {
+            let entry = quip_models::catalog::catalog_entry(model)
+                .ok_or(OmlxError::Invalid("unknown oMLX catalog model"))?;
+            release.check_model(entry)?;
+        }
         let bin = python
             .parent()
             .filter(|path| path.is_absolute())
@@ -345,7 +357,7 @@ impl PreparedOmlx {
         let log = open_log(&self.base)?;
         let mut command = Command::new(python);
         command
-            .args(["-I", "-B", "-u", "-c", include_str!("compat.py"), "serve"])
+            .args(["-I", "-B", "-u", "-c", release.launcher(), "serve"])
             .arg("--base-path")
             .arg(&self.base)
             .arg("--model-dir")
@@ -374,7 +386,7 @@ impl OmlxEngine {
         startup_timeout: Duration,
         stores: &[&crate::engine::weight_removal::Serving],
     ) -> Result<Self, OmlxError> {
-        Self::spawn(prepared, command, stores)?
+        Self::spawn(prepared, command, stores, Release::Current)?
             .complete_start(startup_timeout)
             .await
     }
@@ -383,6 +395,7 @@ impl OmlxEngine {
         prepared: &PreparedOmlx,
         mut command: Command,
         stores: &[&crate::engine::weight_removal::Serving],
+        release: Release,
     ) -> Result<Self, OmlxError> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, prepared.port.get());
         match TcpListener::bind(address) {
@@ -392,7 +405,7 @@ impl OmlxEngine {
             }
             Err(error) => return Err(error.into()),
         }
-        let control = Control::new(address, &prepared.api_key)?;
+        let control = Control::for_release(address, Some(&prepared.api_key), release)?;
         let child = crate::engine::weight_removal::Serving::spawn(
             command.kill_on_drop(true),
             stores.iter().copied(),
@@ -404,6 +417,7 @@ impl OmlxEngine {
             control,
             admission: OmlxAdmission(Arc::new(AdmissionState {
                 pid,
+                release,
                 limits: prepared.limits.clone(),
                 open: AtomicBool::new(false),
                 transition: Arc::new(RwLock::new(())),

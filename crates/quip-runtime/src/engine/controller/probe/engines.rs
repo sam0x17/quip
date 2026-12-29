@@ -36,7 +36,7 @@ use crate::{
         omlx::OmlxOracle,
     },
 };
-use quip_models::{catalog::CatalogEntry, vision::ImageTokenProfile};
+use quip_models::{ProviderProfile, catalog::CatalogEntry};
 use quip_types::{CapacityProbeRequest, CapacityScope};
 use std::{num::NonZeroU32, path::Path, sync::Arc};
 
@@ -182,11 +182,9 @@ impl DaemonMeasurement {
                 }
                 let spec = config.probe_recall_spec(
                     seed,
-                    entry
-                        .mac_profile
-                        .capabilities
-                        .supports_images
-                        .then(|| ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
+                    entry.mac_profile.capabilities.supports_images.then(|| {
+                        ProbeImage::largest(ProviderProfile::managed_omlx(entry.id).image_tokens)
+                    }),
                 );
                 let rows = if request.trigger == quip_types::CapacityTrigger::Explicit
                     && request.scope == CapacityScope::Full
@@ -238,11 +236,11 @@ impl DaemonMeasurement {
                 let (entry, tier) = llama.installed();
                 let spec = config.probe_recall_spec(
                     seed,
-                    entry
-                        .mac_profile
-                        .capabilities
-                        .supports_images
-                        .then(|| ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
+                    entry.mac_profile.capabilities.supports_images.then(|| {
+                        ProbeImage::largest(
+                            ProviderProfile::managed_llama_cpp(entry.id).image_tokens,
+                        )
+                    }),
                 );
                 let candidate = entry.linux_candidate;
                 let overhead = OverheadEstimate::find(

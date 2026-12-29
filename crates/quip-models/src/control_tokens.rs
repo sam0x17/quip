@@ -31,6 +31,58 @@ pub const CASCADE_CONTROL_TOKENS: &[&str] = &[
     "</parameter>",
 ];
 
+/// Boundaries from the pinned tokenizers. Reserved IDs use common prefixes.
+pub const MUSE_CONTROL_TOKENS: &[&str] = &[
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+    "<|eom|>",
+    "<|eot|>",
+    "<|finetune_right_pad|>",
+    "<|start|>",
+    "<|message|>",
+    "<|image_start|>",
+    "<|image_end|>",
+    "<|vid_start|>",
+    "<|vid_end|>",
+    "<|vid_frame_separator|>",
+    "<|image|>",
+    "<|video|>",
+    "<|patch|>",
+    "<|reserved_special_token_",
+];
+
+pub const NANO_CONTROL_TOKENS: &[&str] = &[
+    "<unk>",
+    "<s>",
+    "</s>",
+    "<pad>",
+    "<SPECIAL_",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[PREFIX]",
+    "[MIDDLE]",
+    "[SUFFIX]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[TOOL_CONTENT]",
+    "[AUDIO]",
+    "[BEGIN_AUDIO]",
+    "[ARGS]",
+    "[CALL_ID]",
+    "[THINK]",
+    "[/THINK]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+];
+
 /// Added special tokens of the Qwen chat template family (Qwen4 text and
 /// vision). Every spelling starts with `<`.
 pub const QWEN_CONTROL_TOKENS: &[&str] = &[
@@ -72,7 +124,7 @@ fn matching(text: &str, at: usize, tokens: &[&str]) -> Option<usize> {
 
 /// Whether `text` contains any listed spelling.
 pub fn contains_control_token(text: &str, tokens: &[&str]) -> bool {
-    text.match_indices('<')
+    text.match_indices(['<', '['])
         .any(|(at, _)| matching(text, at, tokens).is_some())
 }
 
@@ -84,13 +136,13 @@ pub fn neutralize<'a>(text: &'a str, tokens: &[&str]) -> Cow<'a, str> {
     }
     let mut output = String::with_capacity(text.len() + 16);
     let mut copied = 0;
-    for (at, _) in text.match_indices('<') {
+    for (at, _) in text.match_indices(['<', '[']) {
         if at < copied {
             continue;
         }
         if let Some(length) = matching(text, at, tokens) {
             output.push_str(&text[copied..at]);
-            output.push('<');
+            output.push_str(&text[at..at + 1]);
             output.push(NEUTRALIZER);
             output.push_str(&text[at + 1..at + length]);
             copied = at + length;
@@ -103,21 +155,20 @@ pub fn neutralize<'a>(text: &'a str, tokens: &[&str]) -> Cow<'a, str> {
 /// Undo [`neutralize`]: every listed spelling with [`NEUTRALIZER`] after its
 /// first character becomes the spelling again. Other text is unchanged.
 pub fn restore<'a>(text: &'a str, tokens: &[&str]) -> Cow<'a, str> {
-    let marker = format!("<{NEUTRALIZER}");
-    if !text.contains(&marker) {
+    if !text.contains(NEUTRALIZER) {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
-    for (at, _) in text.match_indices(&marker) {
-        if at < copied {
+    for (at, _) in text.match_indices(['<', '[']) {
+        if at < copied || !text[at + 1..].starts_with(NEUTRALIZER) {
             continue;
         }
-        let after = at + marker.len();
-        if let Some(token) = tokens
-            .iter()
-            .find(|token| text[after..].starts_with(&token[1..]))
-        {
+        let after = at + 1 + NEUTRALIZER.len_utf8();
+        if let Some(token) = tokens.iter().find(|token| {
+            token.as_bytes().first() == Some(&text.as_bytes()[at])
+                && text[after..].starts_with(&token[1..])
+        }) {
             output.push_str(&text[copied..at]);
             output.push_str(token);
             copied = after + token.len() - 1;
@@ -198,6 +249,23 @@ mod tests {
     use serde_json::json;
 
     const T: &[&str] = QWEN_CONTROL_TOKENS;
+
+    #[test]
+    fn managed_template_boundaries_round_trip_without_rewriting_ordinary_brackets() {
+        for tokens in [
+            MUSE_CONTROL_TOKENS,
+            NANO_CONTROL_TOKENS,
+            CASCADE_CONTROL_TOKENS,
+        ] {
+            let input = format!("array[0] < 3 {}", tokens.join(""));
+            let neutral = neutralize(&input, tokens);
+            assert!(!contains_control_token(&neutral, tokens));
+            assert!(neutral.starts_with("array[0] < 3 "));
+            assert_eq!(restore(&neutral, tokens), input);
+        }
+        let wrong = format!("<{NEUTRALIZER}INST]");
+        assert_eq!(restore(&wrong, NANO_CONTROL_TOKENS), wrong);
+    }
 
     #[test]
     fn every_spelling_is_neutralised_and_restored() {

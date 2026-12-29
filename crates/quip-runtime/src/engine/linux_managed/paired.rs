@@ -92,7 +92,8 @@ impl ManagedLlamaPlan {
     pub(in crate::engine) fn study(&self, stamp: &SettingsStamp) -> RuntimeResult<Study> {
         let store = SettingsStore::open(&self.config_dir).map_err(state_error)?;
         self.check_settings(&store, stamp)?;
-        if self.catalog.id != MODEL
+        if self.build != linux_provision::Build::B13085
+            || self.catalog.id != MODEL
             || self.managed.model != MODEL
             || self.tier != GgufTier::setup(self.catalog)
             || self.tier.id != "Q3_K_M"

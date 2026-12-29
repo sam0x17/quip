@@ -112,9 +112,13 @@ fn check_set(settings: &Settings, path: &str, value: Option<&str>) -> Result<()>
             boolean(path, value)?;
             match &settings.execution {
                 quip_runtime::ExecutionSettings::ManagedOmlx(_) => {}
-                quip_runtime::ExecutionSettings::ManagedLlamaCpp(_) => {
+                quip_runtime::ExecutionSettings::ManagedLlamaCpp(managed)
+                    if quip_models::catalog::catalog_entry(&managed.model).is_some_and(
+                        |entry| entry.family == quip_models::catalog::QWEN4_FAMILY,
+                    ) =>
+                {
                     return Err(format!(
-                        "{path} applies to managed oMLX; managed llama.cpp always maps the \
+                        "{path} applies to managed oMLX. Managed llama.cpp maps Qwen4's \
                          embeddings from the GGUF file (SSD-backed embeddings are always on)"
                     )
                     .into());

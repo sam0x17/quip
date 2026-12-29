@@ -1,4 +1,4 @@
-//! Prompt-token estimates for images sent to the pinned Qwen4 vision encoders.
+//! Prompt-token estimates for images sent to the configured vision encoders.
 //!
 //! A backend expands each image into `<|vision_start|>`, one `<|image_pad|>`
 //! per merged vision patch, and `<|vision_end|>`. The patch count depends only
@@ -137,6 +137,10 @@ pub enum ImageTokenProfile {
     /// largest of the oMLX, model processor and llama.cpp counts.
     #[default]
     Qwen4Conservative,
+    /// Muse Glimmer 1.5 uses up to 4,096 merged patches plus two delimiters.
+    MuseGlimmer,
+    /// Mistral Nano's Pixtral processor inserts a delimiter after each row.
+    MistralNano,
     /// Claude 4.7 and later, and any Claude model Quip does not know: fit
     /// 2576 px and 4,784 tokens.
     AnthropicHighRes,
@@ -179,6 +183,18 @@ impl ImageTokenProfile {
                 anthropic_tiles(width, height)
             });
         }
+        if self == Self::MistralNano {
+            // Each patch covers 28 pixels after merging. Limit both axes to
+            // the longest supported edge, retaining the original aspect ratio.
+            let Some(size) = dimensions else {
+                return 55 * 56;
+            };
+            let w = u64::from(size.width);
+            let h = u64::from(size.height);
+            let longest = w.max(h).max(1540);
+            let patches = |n: u64| (n * 1540).div_ceil(longest * 28).max(1);
+            return (patches(w) + 1) * patches(h);
+        }
         let patches = match dimensions {
             Some(dimensions) => self.merged_patches(dimensions),
             None => self.max_merged_patches(),
@@ -215,12 +231,14 @@ impl ImageTokenProfile {
         let width = u64::from(dimensions.width);
         let height = u64::from(dimensions.height);
         match self {
+            Self::MuseGlimmer => (width.div_ceil(28) * height.div_ceil(28)).clamp(1, 4096),
             Self::Qwen4Omlx => omlx_patches(width, height),
             Self::Qwen4LlamaCpp => llama_cpp_patches(width, height),
             Self::Qwen4Conservative => omlx_patches(width, height)
                 .max(processor_patches(width, height))
                 .max(llama_cpp_patches(width, height)),
-            Self::AnthropicHighRes
+            Self::MistralNano
+            | Self::AnthropicHighRes
             | Self::AnthropicStandard
             | Self::OpenAiResponses
             | Self::OpenAiOriginal => self.image_tokens(Some(dimensions)),
@@ -231,6 +249,8 @@ impl ImageTokenProfile {
         let area = QWEN4_FACTOR * QWEN4_FACTOR;
         match self {
             // Both edges stay at or below 2048 pixels after downscaling.
+            Self::MuseGlimmer => 4096,
+            Self::MistralNano => 55 * 56,
             Self::Qwen4Omlx => (OMLX_MAX_IMAGE_SIDE / QWEN4_FACTOR).pow(2),
             Self::Qwen4LlamaCpp => LLAMA_CPP_MAX_PIXELS as u64 / area,
             Self::Qwen4Conservative => QWEN4_MAX_PIXELS / area,

@@ -318,7 +318,7 @@ fn resolve(
         return None;
     }
     let preview =
-        CapacityTarget::gpu_preview(settings, &paths.config, host, &GpuFacts::Known(set))?;
+        CapacityTarget::gpu_preview_for_runtime(settings, paths, host, &GpuFacts::Known(set))?;
     let capacity = preview
         .target
         .resolve_earlier(&paths.state, &host.fingerprint_facts())

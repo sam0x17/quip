@@ -2169,6 +2169,7 @@ pub(crate) fn capacity_preset_digest(
     );
     preset.runtime.push_str(&section.keys());
     capacity_digest_for(
+        model_id,
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
         layout.gpus,
@@ -2178,12 +2179,23 @@ pub(crate) fn capacity_preset_digest(
 
 #[cfg(test)]
 fn capacity_digest(preset: &str, placement: WeightPlacement, gpus: usize) -> String {
-    capacity_digest_for(preset, placement, gpus, staging::Section::default())
+    let model_id = preset
+        .lines()
+        .find_map(|line| line.strip_prefix('[')?.strip_suffix(']'))
+        .expect("model section");
+    capacity_digest_for(
+        model_id,
+        preset,
+        placement,
+        gpus,
+        staging::Section::default(),
+    )
 }
 
 /// [`capacity_preset_digest`] of the preset text `preset` on `gpus` GPUs,
 /// whose loads are judged by the placement rules of one GPU or of a split.
 fn capacity_digest_for(
+    model_id: &str,
     preset: &str,
     placement: WeightPlacement,
     gpus: usize,
@@ -2203,7 +2215,9 @@ fn capacity_digest_for(
     let images = if placement.projector_bytes == 0 {
         0
     } else {
-        quip_models::vision::ImageTokenProfile::Qwen4LlamaCpp.unknown_image_tokens()
+        quip_models::ProviderProfile::managed_llama_cpp(model_id)
+            .image_tokens
+            .unknown_image_tokens()
     }
     .to_string();
     crate::capacity::digest(&[

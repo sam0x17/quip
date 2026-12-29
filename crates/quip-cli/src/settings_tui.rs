@@ -567,6 +567,10 @@ impl Session for EditSession {
         })
     }
 
+    fn model_memory(&self, draft: &Draft) -> Option<MemoryChoices> {
+        memory_choices(&self.candidate(draft).ok()?, &self.paths)
+    }
+
     fn validate(&self, draft: &Draft) -> Result<(), String> {
         self.candidate(draft).map(|_| ())
     }
@@ -1399,21 +1403,14 @@ fn instance_report(
     ))
 }
 
-/// The Model memory row: managed oMLX chooses between resident and
-/// SSD-backed embeddings, annotated from the matching report or the
-/// benchmark; managed llama.cpp always maps them from the GGUF file.
+/// Only Qwen4 has per-layer embeddings. Managed oMLX can choose whether
+/// they stay resident. Managed llama.cpp maps them from the GGUF file.
 fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryChoices> {
+    let entry = quip_models::catalog::catalog_entry(settings.execution.managed_model()?)?;
+    if entry.family != quip_models::catalog::QWEN4_FAMILY {
+        return None;
+    }
     match &settings.execution {
-        ExecutionSettings::ManagedOmlx(managed)
-            if managed.model == quip_models::catalog::CASCADE_ID =>
-        {
-            None
-        }
-        ExecutionSettings::ManagedLlamaCpp(managed)
-            if managed.model == quip_models::catalog::CASCADE_ID =>
-        {
-            None
-        }
         ExecutionSettings::ManagedLlamaCpp(_) => Some(MemoryChoices {
             fixed: Some(
                 "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
@@ -1570,7 +1567,10 @@ fn unmeasured_mode_note(
     else {
         return None;
     };
-    if before.qwen4_ple_ssd_offload == after.qwen4_ple_ssd_offload {
+    if before.qwen4_ple_ssd_offload == after.qwen4_ple_ssd_offload
+        || quip_models::catalog::catalog_entry(&after.model)
+            .is_none_or(|entry| entry.family != quip_models::catalog::QWEN4_FAMILY)
+    {
         return None;
     }
     let target = CapacityTarget::for_installation(saved, paths)?;
@@ -4113,6 +4113,36 @@ enabled = true
                 .contains("On qualified GPUs with full offload, chats can share this model copy.")
         );
         assert!(check.message.contains("GPU Allocation"));
+    }
+
+    #[test]
+    fn models_without_ple_have_no_memory_choice_and_keep_the_qwen_preference() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let mut settings = omlx_settings(None);
+        let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution else {
+            unreachable!()
+        };
+        managed.qwen4_ple_ssd_offload = true;
+        let (_root, session, _) = saved_session(settings.clone());
+        for entry in MODEL_CATALOG {
+            if entry.family == quip_models::catalog::QWEN4_FAMILY {
+                continue;
+            }
+            let mut candidate = draft(&settings);
+            candidate.model_alias = Some(entry.id.into());
+            let mut saved = session.candidate(&candidate).unwrap();
+            assert!(memory_choices(&saved, &paths).is_none());
+            let ExecutionSettings::ManagedOmlx(mac) = &saved.execution else {
+                unreachable!()
+            };
+            assert!(mac.qwen4_ple_ssd_offload);
+            saved.execution =
+                ExecutionSettings::ManagedLlamaCpp(quip_runtime::settings::ManagedLlamaSettings {
+                    model: entry.id.into(),
+                    ..Default::default()
+                });
+            assert!(memory_choices(&saved, &paths).is_none());
+        }
     }
 
     /// Managed llama.cpp's row is read-only: it always maps the embeddings

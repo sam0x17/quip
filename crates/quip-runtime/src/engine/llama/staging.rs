@@ -765,7 +765,7 @@ mod tests {
                 assert!(!text.contains("mmproj-offload"));
                 assert!(!text.contains("ubatch-size"));
                 assert!(!text.contains("fit-target"));
-                let digest = capacity_digest_for(text, model.placement, 2, section);
+                let digest = capacity_digest_for(entry.id, text, model.placement, 2, section);
                 assert_eq!(
                     digest,
                     capacity_preset_digest(entry.id, files, &layout, worker)

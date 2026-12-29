@@ -104,5 +104,7 @@ cursor hidden
 37 117..119 fg=#49a7ff bold
 37 119..120 fg=#a178ff
 38 0..120 fg=#7f7f7f
-39 0..8 fg=#e45be2
-39 8..120 fg=#7f7f7f
+39 0..1 fg=#e45be2
+39 1..9 fg=#e45be2 bg=i60
+39 9..10 fg=#e45be2
+39 10..120 fg=#7f7f7f
