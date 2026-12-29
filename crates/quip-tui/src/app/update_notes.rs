@@ -182,6 +182,10 @@ const EDITIONS: &[&[&str]] = &[
         "A full list of standing instructions no longer hides open tasks.",
         "Quip also looks for notes about your earliest unfinished request.",
     ],
+    &[
+        "The dotted Qs are back in Apple Terminal and iTerm2. The context bar stays continuous.",
+        "Quip can ask for a shorter recap to keep earlier tasks in view.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

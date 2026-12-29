@@ -128,10 +128,9 @@ impl Environment {
         self.get(name).is_some_and(|value| !value.is_empty())
     }
 
-    /// Some fonts leave gaps between rows of Braille or draw half circles
-    /// shorter than the adjacent blocks. Choose glyphs on the client, even
-    /// when the chat is remote. An inherited iTerm session can outlive it.
-    fn solid_glyphs(&self) -> bool {
+    /// Some fonts draw half circles shorter than the adjacent blocks.
+    /// Only the context meter depends on this client-side choice.
+    fn continuous_meter(&self) -> bool {
         if self.lower("TERM").contains("ghostty") || self.present("GHOSTTY_RESOURCES_DIR") {
             return false;
         }
@@ -331,7 +330,7 @@ fn forwards_hyperlinks(features: Option<&str>) -> bool {
 /// frame, and at most once.
 pub(crate) struct Detector {
     environment: Environment,
-    pub(crate) solid_glyphs: bool,
+    pub(crate) continuous_meter: bool,
     /// tmux's answer, once it has been asked.
     tmux_features: Option<Option<String>>,
     ask_tmux: fn() -> Option<String>,
@@ -340,7 +339,7 @@ pub(crate) struct Detector {
 impl Detector {
     pub(crate) fn new(environment: Environment, ask_tmux: fn() -> Option<String>) -> Self {
         Self {
-            solid_glyphs: environment.solid_glyphs(),
+            continuous_meter: environment.continuous_meter(),
             environment,
             tmux_features: None,
             ask_tmux,

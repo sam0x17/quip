@@ -101,31 +101,18 @@ pub(super) struct HeaderCache {
     draws: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LogoFrame {
-    step: usize,
-    solid: bool,
-}
-
 impl App {
-    fn solid_glyphs(&self) -> bool {
+    fn continuous_meter(&self) -> bool {
         self.detector
             .as_ref()
-            .is_some_and(|detector| detector.solid_glyphs)
-    }
-
-    fn logo_at(&self, step: usize) -> LogoFrame {
-        LogoFrame {
-            step,
-            solid: self.solid_glyphs(),
-        }
+            .is_some_and(|detector| detector.continuous_meter)
     }
 }
 
 struct HeaderLayout {
     width: u16,
     expanded: bool,
-    frame: LogoFrame,
+    frame: usize,
     quiet: quip_types::QuietStartup,
     hints: Hints,
     palette: u64,
@@ -136,7 +123,7 @@ impl HeaderCache {
         &mut self,
         width: u16,
         expanded: bool,
-        frame: LogoFrame,
+        frame: usize,
         quiet: quip_types::QuietStartup,
         hints: &Hints,
     ) -> Vec<Line<'static>> {
@@ -1119,7 +1106,7 @@ impl App {
                 &mut dock[first..],
                 editor_width,
                 border,
-                self.logo_at(self.editor_logo_frame),
+                self.editor_logo_frame,
             );
         }
         // Completions sit below the logo and can use the whole terminal.
@@ -1183,7 +1170,7 @@ impl App {
         let mut lines = self.header.rows(
             width,
             self.startup_expanded,
-            self.logo_at(self.logo_frame),
+            self.logo_frame,
             self.preferences.quiet_startup,
             &self.keymap.hints,
         );
@@ -1464,7 +1451,7 @@ impl App {
             let rows = header(
                 width,
                 self.startup_expanded,
-                self.logo_at(0),
+                0,
                 self.preferences.quiet_startup,
                 &self.keymap.hints,
             );
@@ -1980,7 +1967,7 @@ impl App {
         let meter = if self.pending_context.is_some() {
             Line::default()
         } else {
-            context_meter(used, context, self.solid_glyphs())
+            context_meter(used, context, self.continuous_meter())
         };
         let reading_model = !self.show_default_model && self.models.state().is_none();
         let context_stat = if let Some(reason) = self.pending_context {
@@ -2853,7 +2840,7 @@ pub(super) fn spinner_at(elapsed: Duration, frame_ms: u128) -> char {
 // One closing border, one blank column, and the nine-column Q.
 const EDITOR_LOGO_COLUMNS: u16 = 11;
 
-fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: LogoFrame) {
+fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: usize) {
     let last = lines.len() - 1;
     for (i, line) in lines.iter_mut().enumerate() {
         let spaces = usize::from(width).saturating_sub(line.width());
@@ -2870,11 +2857,7 @@ fn close_editor(lines: &mut [Line<'static>], width: u16, border: Style, frame: L
         line.spans.push(Span::styled(edge, border));
     }
     let [violet, blue] = logo();
-    let marks = if frame.solid {
-        rotating_logo::render_block_footer_frame(frame.step, violet, blue)
-    } else {
-        rotating_logo::render_footer_frame(frame.step, violet, blue)
-    };
+    let marks = rotating_logo::render_footer_frame(frame, violet, blue);
     for (row, mark) in lines[last - 2..].iter_mut().zip(marks) {
         row.spans.push(Span::raw(" "));
         row.spans.extend(mark.spans);
@@ -2892,7 +2875,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
 fn header(
     width: u16,
     expanded: bool,
-    frame: LogoFrame,
+    frame: usize,
     quiet: quip_types::QuietStartup,
     keys: &Hints,
 ) -> Vec<Line<'static>> {
@@ -3011,22 +2994,13 @@ fn wide_logo(width: u16, expanded: bool) -> bool {
 
 /// Share rows with the Q where possible. Leave the last column free
 /// for the scrollbar when scrolling back to the expanded help.
-fn layout_header_help(
-    lines: &mut Vec<Line<'static>>,
-    width: u16,
-    expanded: bool,
-    frame: LogoFrame,
-) {
+fn layout_header_help(lines: &mut Vec<Line<'static>>, width: u16, expanded: bool, frame: usize) {
     let [violet, blue] = logo();
     let columns = usize::from(width.saturating_sub(1).max(1));
     let marks = if wide_logo(width, expanded) {
-        Vec::from(if frame.solid {
-            rotating_logo::render_block_frame(frame.step, violet, blue)
-        } else {
-            rotating_logo::render_frame(frame.step, violet, blue)
-        })
+        Vec::from(rotating_logo::render_frame(frame, violet, blue))
     } else {
-        let [top, bottom] = rotating_logo::render_compact_frame(frame.step, violet, blue);
+        let [top, bottom] = rotating_logo::render_compact_frame(frame, violet, blue);
         vec![Line::default(), top, bottom]
     };
     if !expanded {
@@ -4067,13 +4041,7 @@ mod header_tests {
     }
 
     fn quiet_rows(quiet: QuietStartup, expanded: bool) -> Vec<String> {
-        rows(&header(
-            100,
-            expanded,
-            LogoFrame::default(),
-            quiet,
-            &Hints::default(),
-        ))
+        rows(&header(100, expanded, 0, quiet, &Hints::default()))
     }
 
     fn resources() -> ResourceInventory {
@@ -4100,7 +4068,7 @@ mod header_tests {
             let expected = header(
                 width,
                 app.startup_expanded,
-                app.logo_at(app.logo_frame),
+                app.logo_frame,
                 app.preferences.quiet_startup,
                 &app.keymap.hints,
             );
@@ -4139,28 +4107,60 @@ mod header_tests {
             rows(&app.inline_document(244, 63))
         };
         let normal = [draw(&mut app, 0), draw(&mut app, 7)];
-        let braille = |c: char| ('\u{2801}'..='\u{28ff}').contains(&c);
-        assert!(normal[0][0].contains(braille));
+        let editor = normal[0].iter().position(|row| row.contains('╯')).unwrap();
+        assert_ne!(normal[0][..5], normal[1][..5]);
+        assert_ne!(
+            normal[0][editor - 2..=editor],
+            normal[1][editor - 2..=editor]
+        );
         for program in ["Apple_Terminal", "iTerm.app", "ghostty"] {
             app.detect_terminal(Detector::new(
                 Environment::of(&[("TERM_PROGRAM", program)]),
                 || None,
             ));
-            let frames = [draw(&mut app, 0), draw(&mut app, 7)];
-            if program == "ghostty" {
-                assert_eq!(frames, normal);
-                continue;
+            for (step, expected) in [0, 7].into_iter().zip(&normal) {
+                let frame = draw(&mut app, step);
+                assert_eq!(frame.len(), expected.len());
+                assert_eq!(frame[..5], expected[..5]);
+                assert_eq!(frame[editor - 2..=editor], expected[editor - 2..=editor]);
             }
-            assert!(frames.iter().flatten().all(|row| !row.contains(braille)));
-            let editor = |frame: &[String]| frame.iter().position(|row| row.contains('╯')).unwrap();
-            let end = editor(&normal[0]);
-            for frame in &frames {
-                assert_eq!(editor(frame), end);
-                assert_eq!(frame.len(), normal[0].len());
-                assert_eq!(frame[end].find('╯'), normal[0][end].find('╯'));
+        }
+    }
+
+    #[test]
+    fn both_dotted_marks_match_through_a_full_turn_on_mac_terminals() {
+        use crate::terminal_caps::{Detector, Environment};
+
+        let mut app = crate::app::tests::attached();
+        let braille = |c: char| ('\u{2801}'..='\u{28ff}').contains(&c);
+        for program in ["Apple_Terminal", "iTerm.app", "iTerm2", "ghostty"] {
+            app.detect_terminal(Detector::new(
+                Environment::of(&[("TERM_PROGRAM", program)]),
+                || None,
+            ));
+            for step in 0..LOGO_FRAMES {
+                app.logo_frame = step;
+                app.editor_logo_frame = step;
+                let frame = rows(&app.inline_document(244, 63));
+                let end = frame.iter().position(|row| row.contains('╯')).unwrap();
+                let [violet, blue] = logo();
+                let header = rotating_logo::render_frame(step, violet, blue);
+                let footer = rotating_logo::render_footer_frame(step, violet, blue);
+                for (row, mark) in frame[..5].iter().zip(header) {
+                    assert!(
+                        row.starts_with(mark.to_string().trim_end()),
+                        "{program} {step}"
+                    );
+                    assert!(mark.to_string().contains(braille));
+                }
+                for (row, mark) in frame[end - 2..=end].iter().zip(footer) {
+                    assert!(
+                        row.ends_with(mark.to_string().trim_end()),
+                        "{program} {step}"
+                    );
+                    assert!(mark.to_string().contains(braille));
+                }
             }
-            assert_ne!(frames[0][..5], frames[1][..5]);
-            assert_ne!(frames[0][end - 2..=end], frames[1][end - 2..=end]);
         }
     }
 
@@ -4201,7 +4201,7 @@ mod header_tests {
             rows(&header(
                 width,
                 false,
-                LogoFrame::default(),
+                0,
                 QuietStartup::Off,
                 &Hints::default(),
             ))
@@ -4224,13 +4224,7 @@ mod header_tests {
             ]
         );
         for width in [20, 40, 60, 80, 100, 120] {
-            let lines = header(
-                width,
-                false,
-                LogoFrame::default(),
-                QuietStartup::Off,
-                &Hints::default(),
-            );
+            let lines = header(width, false, 0, QuietStartup::Off, &Hints::default());
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
             let text: String = rows(&lines).join("\n");
             for word in ["Quip", "features", "extend"] {
@@ -4253,13 +4247,7 @@ mod header_tests {
     fn narrow_startup_keeps_complete_shortcuts_and_descriptions() {
         for width in [20, 24, 32, 40, 48, 60, 64, 80, 96, 120] {
             for expanded in [false, true] {
-                let lines = header(
-                    width,
-                    expanded,
-                    LogoFrame::default(),
-                    QuietStartup::Off,
-                    &Hints::default(),
-                );
+                let lines = header(width, expanded, 0, QuietStartup::Off, &Hints::default());
                 let intro = lines
                     .iter()
                     .position(|row| row.to_string().contains("Quip can"))

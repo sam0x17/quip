@@ -1,7 +1,7 @@
 //! Keep standing instructions, unfinished requests and scoped decisions
 //! through summary rewrites. Handoff entries confer no permissions.
 
-use super::bytes_within;
+use super::{CompactionError, byte_tokens, bytes_within};
 
 const RULES: &str = "## Standing user instructions";
 const PENDING: &str = "## Pending work";
@@ -92,13 +92,23 @@ impl<'a> Handoff<'a> {
     fn list(body: &'a str, pending: bool, incomplete: &mut bool) -> Option<Vec<Entry<'a>>> {
         let mut entries: Vec<Entry<'a>> = Vec::new();
         let mut malformed = false;
-        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        // A list may be uniformly indented by up to three spaces. A
+        // deeper bullet belongs to the preceding task, even if its label
+        // looks like the key of a different, still open request.
+        let lines = body.lines().filter(|line| !line.trim().is_empty());
+        let indent = lines
+            .clone()
+            .filter(|line| Self::entry(line.trim()).is_some())
+            .map(|line| line.len() - line.trim_start().len())
+            .min()
+            .unwrap_or(0)
+            .min(3);
+        let prefix = &"   "[..indent];
+        for line in lines {
             // A continuation can qualify an apparent completion. Reject
             // closures but keep reading later tasks. Never treat an
             // indented example as a separate status update.
-            if pending
-                && (line.starts_with("    ") || line.trim_start_matches(' ').starts_with('\t'))
-            {
+            if pending && line.strip_prefix(prefix) != Some(line.trim_start()) {
                 malformed = true;
                 continue;
             }
@@ -181,12 +191,17 @@ impl<'a> Handoff<'a> {
             for line in body.split_inclusive('\n') {
                 let trimmed = line.trim();
                 // A checked item alone can be a legitimate task named x.
-                // Only split off a checklist with an adjacent empty box.
+                // A mixed checklist belongs to the narrative. Keep a
+                // cancellation candidate in the list for verification
+                // against the user's own words in merge_checked.
                 if heading == PENDING
-                    && blank
-                    && trimmed.starts_with("- [x] ")
+                    && let Some((key, value)) = Self::entry(trimmed)
+                    && ((blank && key == "x") || value.starts_with("CANCEL "))
                     && rest[line.len()..].trim_start().starts_with("- [ ] ")
                 {
+                    if value.starts_with("CANCEL ") {
+                        rest = &rest[line.len()..];
+                    }
                     break;
                 }
                 if trimmed.starts_with('#')
@@ -267,6 +282,10 @@ impl<'a> Handoff<'a> {
     }
 }
 
+fn pending_bytes((key, value): Entry<'_>) -> usize {
+    key.len() + 6 + value.len().min(REMINDER.len())
+}
+
 // Reserve space for the open keys before spending it on status details.
 // A longer update may correct an earlier instruction, so never substitute
 // the old text for an update that did not fit.
@@ -283,7 +302,7 @@ fn carry_pending<'a>(
         } else {
             0
         };
-        let cost = heading + key.len() + 6 + value.len().min(REMINDER.len());
+        let cost = heading + pending_bytes((key, value));
         if pending.len() == MAX_TASKS || cost > *room {
             incomplete = true;
             continue;
@@ -339,13 +358,6 @@ fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>,
     }
 }
 
-/// New standing rules, replacements and withdrawals need an exact line
-/// from the native user in the newly covered messages. Historical quotes
-/// cannot bring back a forgotten rule. Work and facts may be summarized.
-pub(super) fn merge(previous: &str, complete: String, limit: u64, user_turns: &[&str]) -> String {
-    merge_checked(previous, complete, limit, user_turns, &[])
-}
-
 pub(super) fn has_pending(summary: &str) -> bool {
     Handoff::parse(summary).is_some_and(|handoff| !handoff.pending.is_empty())
 }
@@ -370,6 +382,9 @@ pub(super) fn accepted_rules(summary: &str) -> Vec<Entry<'_>> {
     Handoff::parse(summary).unwrap_or_default().rules
 }
 
+/// New standing rules, replacements and withdrawals need an exact line
+/// from the native user in the newly covered messages. Historical quotes
+/// cannot bring back a forgotten rule. Work and facts may be summarized.
 /// A full review can additionally supply missing key/value pairs verified
 /// against original messages. Never reuse them for withdrawals, even if a
 /// second entry happens to quote the same line.
@@ -379,7 +394,7 @@ pub(super) fn merge_checked(
     limit: u64,
     user_turns: &[&str],
     recovered: &[Entry<'_>],
-) -> String {
+) -> Result<String, CompactionError> {
     let mut next = Handoff::draft(&complete);
     let old = Handoff::parse(previous).unwrap_or_default();
     if next.rest == complete
@@ -387,7 +402,7 @@ pub(super) fn merge_checked(
         && old.pending.is_empty()
         && old.facts.is_empty()
     {
-        return complete;
+        return Ok(complete);
     }
     next.rules.retain_mut(|entry| {
         if old.rules.contains(entry) {
@@ -455,6 +470,27 @@ pub(super) fn merge_checked(
         room = room.saturating_add(2);
     }
     carry(RULES, old.rules, &mut next.rules, &mut room);
+    // A reply can fit by itself but displace tasks the summarizer
+    // omitted. Ask for a shorter recap when that can save more keys.
+    // If the window shrinks, demanding space for every key could
+    // require an empty recap. Limit the reservation to half the space
+    // after rules. The ordinary merge can use all remaining space.
+    if !next.rest.is_empty() {
+        let available = (room + next.rest.len()) / 2;
+        let mut needed = PENDING.len() + 2;
+        for &task in tasks.iter().take(MAX_TASKS) {
+            needed += pending_bytes(task);
+            if needed > available {
+                break;
+            }
+            if needed > room {
+                return Err(CompactionError::SummaryTooLarge {
+                    tokens: byte_tokens((cap + (needed - room)) as u64),
+                    limit,
+                });
+            }
+        }
+    }
     let mut missing = carry_pending(tasks, &mut next.pending, &mut room) || next.incomplete;
     // Reported outcomes are context, never tool receipts or standing rules.
     // An unverified completion can wait for review. A cancellation
@@ -490,9 +526,9 @@ pub(super) fn merge_checked(
     }
     if out.is_empty() {
         // A reply consisting solely of removed entries has no narrative.
-        return "No other details.".into();
+        return Ok("No other details.".into());
     }
-    if out.len() as u64 <= bytes_within(limit) {
+    Ok(if out.len() as u64 <= bytes_within(limit) {
         out
     } else {
         // Canonical spacing can cost an extra newline. Fall back to
@@ -502,12 +538,96 @@ pub(super) fn merge_checked(
         } else {
             next.rest.to_owned()
         }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge(previous: &str, complete: String, limit: u64, user_turns: &[&str]) -> String {
+        merge_checked(previous, complete, limit, user_turns, &[]).unwrap()
+    }
+
+    #[test]
+    fn a_smaller_window_still_reserves_space_for_the_oldest_open_requests() {
+        let mut old = PENDING.to_string();
+        for i in 0..MAX_TASKS {
+            old.push_str(&format!("\n- [task-{i:02}] {REMINDER}"));
+        }
+        let limit = 2304;
+        let cap = bytes_within(limit) as usize;
+        assert!(old.len() > cap);
+        assert!(matches!(
+            merge_checked(&old, "s".repeat(cap - 1), limit, &[], &[]),
+            Err(CompactionError::SummaryTooLarge { .. })
+        ));
+        let recap = "s".repeat(cap / 2);
+        let half = merge(&old, recap.clone(), limit, &[]);
+        assert!(half.starts_with("## Pending work\n- [task-00]"));
+        assert!(half.ends_with(&recap));
+        assert!(half.len() <= cap);
+        let short = merge(&old, "Next.".into(), limit, &[]);
+        let open = Handoff::parse(&short).unwrap().pending;
+        assert_eq!(open.len(), MAX_TASKS - 1);
+        assert_eq!(open.first().unwrap().0, "task-00");
+        assert!(short.ends_with("Next."));
+        assert!(short.len() <= cap);
+    }
+
+    #[test]
+    fn exact_cancellation_of_x_survives_a_following_checklist() {
+        let old = format!("{PENDING}\n- [x] Publish draft.");
+        for gap in ["\n", "\n\n", "\r\n \r\n"] {
+            let draft = format!(
+                "{PENDING}\n- [dates] Compare dates.\n\n- [x] CANCEL Do not publish.{gap}- [ ] Check totals."
+            );
+            for (turns, cancelled) in [(&["Do not publish."][..], true), (&[][..], false)] {
+                let saved = merge(&old, draft.clone(), 1024, turns);
+                assert!(saved.contains("- [ ] Check totals."));
+                let next = merge(&saved, "Next.".into(), 1024, &[]);
+                assert!(next.contains("Compare dates."));
+                assert_eq!(next.contains("Publish draft."), !cancelled, "{gap:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_checklist_can_immediately_follow_a_confirmed_cancellation() {
+        for key in ["x", "publish"] {
+            let old = format!("{PENDING}\n- [{key}] Publish draft.");
+            let draft = format!("{PENDING}\n- [{key}] CANCEL Do not publish.\n- [ ] Check totals.");
+            let saved = merge(&old, draft, 1024, &["Do not publish."]);
+            assert!(saved.contains("Check totals."));
+            assert!(!has_pending(&saved));
+        }
+    }
+
+    #[test]
+    fn malformed_prose_between_indented_tasks_keeps_both_entries() {
+        let old = format!("{PENDING}\n- [a] Use old location.");
+        for gap in ["Malformed.", "- [bad key] Invalid."] {
+            let draft =
+                format!("{PENDING}\n  - [a] Use new location.\n{gap}\n  - [b] Check totals.");
+            let saved = merge(&old, draft, 1024, &[]);
+            let next = merge(&saved, "Next.".into(), 1024, &[]);
+            assert!(next.contains("Use new location."));
+            assert!(next.contains("Check totals."));
+        }
+    }
+
+    #[test]
+    fn a_nested_bullet_cannot_finish_an_unrelated_task() {
+        let old = format!("{PENDING}\n- [archive] Verify backup.");
+        let draft = format!(
+            "{PENDING}\n- [chart] Check the chart.\n  - [archive] DONE Example only.\n- [dates] Compare dates."
+        );
+        let saved = merge(&old, draft, 1024, &[]);
+        let next = merge(&saved, "Next.".into(), 1024, &[]);
+        assert!(next.contains("Verify backup."));
+        assert!(next.contains("Compare dates."));
+    }
+
     #[test]
     fn a_loose_task_with_key_x_cannot_hide_a_later_cancellation() {
         let old = format!("{PENDING}\n- [publish] Publish draft.");

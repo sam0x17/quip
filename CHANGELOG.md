@@ -1383,6 +1383,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Compaction can retry a long recap before it displaces earlier open tasks.
+  A nested example can no longer close another task, and an explicit
+  cancellation of a task named `x` can precede a Markdown checklist.
+
 - A full section of standing instructions no longer hides pending work
   after compaction. Indented examples in the pending list cannot mark
   a task complete. Quip also looks for notes on the earliest open task
@@ -1455,8 +1459,8 @@ journal format or the library APIs.
   can release it once the request has finished.
 - A follow-up sent as the previous turn finishes now shows a wait
   while Quip retries the same prompt on the existing connection.
-- Apple Terminal and iTerm2 use solid blocks for both rotating logos
-  and a continuous context bar to avoid gaps between characters.
+- Apple Terminal and iTerm2 use the same dotted Qs as Ghostty in the
+  wide header and beside the editor. Their context bar stays continuous.
 - After a reconnect, the footer can show `tok/s` from recent matching
   replies. Speed takes priority over the longer model name and idle timer.
 - A lower probe result sets Auto. The Context picker still offers larger

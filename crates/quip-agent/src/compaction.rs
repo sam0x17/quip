@@ -2162,7 +2162,7 @@ fn assemble_review_checkpoint(
     let turns = history::native_turns(plan.projection, plan.messages.len())
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let text = facts::merge_checked(prior, summary.to_owned(), limit, &turns, recovered);
+    let text = facts::merge_checked(prior, summary.to_owned(), limit, &turns, recovered)?;
     assemble_checkpoint(
         plan,
         TranscriptSummary {
@@ -2457,7 +2457,25 @@ async fn summarize_transcript<P: SummaryProvider>(
             // The rendered size can include a repeated data wrapper. Bound
             // retries by the requested limit as well as the actual bytes.
             let size = limit.min(chunk.len());
-            match reply.and_then(|response| checked_summary(response, options.maximum_tokens)) {
+            let candidate = reply.and_then(|response| {
+                let complete = checked_summary(response, options.maximum_tokens)?;
+                if options.source.is_none() {
+                    return Ok(complete);
+                }
+                let prior = if completed == 0 {
+                    options.initial
+                } else {
+                    &summary
+                };
+                facts::merge_checked(
+                    prior,
+                    complete,
+                    options.maximum_tokens,
+                    &options.user_turns,
+                    &[],
+                )
+            });
+            match candidate {
                 // A normal stop can also exceed the conservative storage
                 // limit. Retry without accepting or partially saving it.
                 Err(
@@ -2514,16 +2532,7 @@ async fn summarize_transcript<P: SummaryProvider>(
                 }
                 Err(error) => return Err(error),
                 Ok(complete) => {
-                    summary = if options.source.is_some() {
-                        let prior = if completed == 0 {
-                            options.initial
-                        } else {
-                            &summary
-                        };
-                        facts::merge(prior, complete, options.maximum_tokens, &options.user_turns)
-                    } else {
-                        complete
-                    };
+                    summary = complete;
                     if retry.is_some() {
                         prefix.accepted(limit, &chunk);
                     }

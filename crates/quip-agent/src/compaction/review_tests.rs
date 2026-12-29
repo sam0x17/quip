@@ -122,6 +122,30 @@ async fn short_review_keeps_a_tail_and_verifies_standing_rules_without_another_r
 }
 
 #[tokio::test]
+async fn a_review_cannot_accept_a_recap_that_displaces_an_open_request() {
+    let mut nodes = Vec::new();
+    let pending = "## Pending work\n- [archive] Verify the copy.";
+    append(&mut nodes, checkpoint(pending));
+    append(&mut nodes, message(Role::Assistant, "Checking."));
+    append(&mut nodes, message(Role::Assistant, "Progress."));
+    let history = project_native(&nodes).unwrap();
+    let long = plan(&history, None);
+    let ceiling = long.maximum_summary_tokens;
+    let recap = "s".repeat(bytes_within(ceiling) as usize);
+    assert!(estimate_text(&recap).tokens <= ceiling);
+    assert!(matches!(
+        prepare(long, &recap, &nodes).await,
+        Err(CompactionError::SummaryTooLarge { tokens, limit }) if limit == ceiling && tokens > ceiling
+    ));
+    let saved = prepare(plan(&history, None), "Dates checked.", &nodes)
+        .await
+        .unwrap();
+    assert!(saved.summary.starts_with(pending));
+    assert!(saved.summary.contains("Dates checked."));
+    assert_eq!(saved.requests, 0);
+}
+
+#[tokio::test]
 async fn review_preserves_a_new_tool_result_with_its_call_and_every_later_message() {
     let mut nodes = Vec::new();
     append(&mut nodes, message(Role::User, "Approved request."));

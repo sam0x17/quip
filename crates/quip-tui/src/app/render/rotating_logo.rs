@@ -17,21 +17,6 @@ const FACE: [[&str; 3]; 5] = [
 ];
 const COMPACT_FACE: [[&str; 3]; 2] = [[" ▟▀▀▙", "", ""], [" ▜▄▄", "▚▖", ""]];
 
-// At two vertical samples per cell, leave room for the counter above
-// the tail and carry its tip one step beyond the ring.
-const BLOCK_FACE: [[&str; 3]; 5] = [
-    ["  ▄█████▄", "", ""],
-    [" ▟█▀   ▀█▙", "", ""],
-    [" ██  ", "▄▄", " ▜█"],
-    [" ▜█▄▄▄", "██▖", ""],
-    ["   ▀▀▀▀", "▀█▙▖", ""],
-];
-const BLOCK_FOOTER_FACE: [[&str; 3]; 3] = [
-    [" ▗█▀▀█▖", "", ""],
-    [" █▌ ", "▄▖", "▜"],
-    [" ▝▀▀▀", "▀█▄", ""],
-];
-
 // At three rows, several cells straddle the violet ring and the blue tail.
 // Keep both colors at dot resolution until the rotated view is encoded.
 const FOOTER_FACE: [[u8; 18]; 12] = [
@@ -98,10 +83,6 @@ type Frame<const R: usize> = [Vec<(Ink, String)>; R];
 // The axes bisect the visible dots of each front view.
 static FRAMES: LazyLock<[Frame<5>; FRAME_COUNT]> =
     LazyLock::new(|| prepare::<26, 20, 5>(FACE, Cells::Braille, 11.5, 2.5));
-static BLOCK_FRAMES: LazyLock<[Frame<5>; FRAME_COUNT]> =
-    LazyLock::new(|| prepare::<26, 10, 5>(BLOCK_FACE, Cells::Quadrants, 11.5, 2.5));
-static BLOCK_FOOTER_FRAMES: LazyLock<[Frame<3>; FRAME_COUNT]> =
-    LazyLock::new(|| prepare::<18, 6, 3>(BLOCK_FOOTER_FACE, Cells::Quadrants, 9.0, 1.7));
 static COMPACT_FRAMES: LazyLock<[Frame<2>; FRAME_COUNT]> =
     LazyLock::new(|| prepare::<14, 4, 2>(COMPACT_FACE, Cells::Quadrants, 6.5, 1.5));
 static FOOTER_FRAMES: LazyLock<[Frame<3>; FRAME_COUNT]> = LazyLock::new(|| {
@@ -288,18 +269,6 @@ pub(super) fn render_frame(step: usize, violet: Style, blue: Style) -> [Line<'st
     styled(&FRAMES[step % FRAME_COUNT], violet, blue)
 }
 
-pub(super) fn render_block_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 5] {
-    styled(&BLOCK_FRAMES[step % FRAME_COUNT], violet, blue)
-}
-
-pub(super) fn render_block_footer_frame(
-    step: usize,
-    violet: Style,
-    blue: Style,
-) -> [Line<'static>; 3] {
-    styled(&BLOCK_FOOTER_FRAMES[step % FRAME_COUNT], violet, blue)
-}
-
 pub(super) fn render_compact_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 2] {
     styled(&COMPACT_FRAMES[step % FRAME_COUNT], violet, blue)
 }
@@ -361,59 +330,36 @@ mod tests {
         check(&FRAMES, Cells::Braille);
         check(&COMPACT_FRAMES, Cells::Quadrants);
         check(&FOOTER_FRAMES, Cells::Braille);
-        check(&BLOCK_FRAMES, Cells::Quadrants);
-        check(&BLOCK_FOOTER_FRAMES, Cells::Quadrants);
     }
 
     #[test]
     fn block_marks_keep_their_shape_and_turn_the_blue_tail_to_the_left() {
-        fn check<const R: usize>(
-            render: fn(usize, Style, Style) -> [Line<'static>; R],
-            front: [&str; R],
-            side: &str,
-        ) {
-            let violet = Style::new().fg(Color::Magenta);
-            let blue = Style::new().fg(Color::Blue);
-            let frame = |step| render(step, violet, blue);
-            let text = |step| frame(step).map(|line| line.to_string());
-            let width = side.chars().count();
-            for step in 0..FRAME_COUNT {
-                for row in frame(step) {
-                    assert_eq!(row.width(), width);
-                    let line = row.to_string();
-                    assert!(!line.trim().is_empty(), "empty row at step {step}");
-                    assert!(line.chars().all(|ch| QUADRANTS.contains(&ch)), "{line}");
-                }
+        // Only the two-row header uses quadrants, on every terminal.
+        let violet = Style::new().fg(Color::Magenta);
+        let blue = Style::new().fg(Color::Blue);
+        let frame = |step| render_compact_frame(step, violet, blue);
+        let text = |step| frame(step).map(|line| line.to_string());
+        let side = "  ▐█   ";
+        for step in 0..FRAME_COUNT {
+            for row in frame(step) {
+                assert_eq!(row.width(), 7);
+                let line = row.to_string();
+                assert!(!line.trim().is_empty(), "empty row at step {step}");
+                assert!(line.chars().all(|ch| QUADRANTS.contains(&ch)), "{line}");
             }
-            assert_eq!(text(0), front);
-            assert_eq!(text(FRAME_COUNT / 4), [side; R]);
-            assert_eq!(frame(FRAME_COUNT), frame(0));
-            let bottom = |step| {
-                frame(step)[R - 1]
-                    .spans
-                    .iter()
-                    .filter_map(|span| span.style.fg)
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(bottom(0), [Color::Magenta, Color::Blue]);
-            assert_eq!(bottom(FRAME_COUNT / 2), [Color::Blue, Color::Magenta]);
         }
-        check(
-            render_block_frame,
-            [
-                "  ▄█████▄    ",
-                " ▟█▀   ▀█▙   ",
-                " ██  ▄▄ ▜█   ",
-                " ▜█▄▄▄██▖    ",
-                "   ▀▀▀▀▀█▙▖  ",
-            ],
-            "    ▐██      ",
-        );
-        check(
-            render_block_footer_frame,
-            [" ▗█▀▀█▖  ", " █▌ ▄▖▜  ", " ▝▀▀▀▀█▄ "],
-            "   ▐█▌   ",
-        );
+        assert_eq!(text(0), [" ▟▀▀▙  ", " ▜▄▄▚▖ "]);
+        assert_eq!(text(FRAME_COUNT / 4), [side; 2]);
+        assert_eq!(frame(FRAME_COUNT), frame(0));
+        let bottom = |step| {
+            frame(step)[1]
+                .spans
+                .iter()
+                .filter_map(|span| span.style.fg)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bottom(0), [Color::Magenta, Color::Blue]);
+        assert_eq!(bottom(FRAME_COUNT / 2), [Color::Blue, Color::Magenta]);
     }
 
     #[test]

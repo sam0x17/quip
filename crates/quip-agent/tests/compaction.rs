@@ -4110,6 +4110,66 @@ async fn project_facts_survive_omissions_and_follow_corrections_across_reloads()
 }
 
 #[tokio::test]
+async fn a_full_recap_retries_the_same_segment_before_losing_earlier_work() {
+    let task = "- [archive] Verify the offline copy.";
+    let mut history = nodes(vec![NodePayload::Message(Message::text(
+        Role::User,
+        "Check the offline archive.",
+    ))]);
+    for round in 0..3 {
+        if round == 1 {
+            append(
+                &mut history,
+                NodePayload::Message(Message::text(Role::User, "Also check dates.")),
+            );
+        }
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::Assistant, "Checking.")),
+        );
+        let projected = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &projected,
+            41,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        let replies = match round {
+            0 => vec![format!(
+                "## Pending work\n{task}\n\nWaiting for the volume."
+            )],
+            1 => {
+                let bytes = (plan.maximum_summary_tokens * 8 / 9) as usize;
+                // The response size check also charges a newline.
+                vec!["s".repeat(bytes - 1), "Dates checked.".to_string()]
+            }
+            _ => vec!["Still waiting.".to_string()],
+        };
+        let mut provider = Scripted::new(
+            replies
+                .into_iter()
+                .map(|text| Ok(SummaryResponse::text(text))),
+        );
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        if round == 1 {
+            assert_eq!(provider.requests.len(), 2);
+            assert_eq!(provider.requests[0].0, provider.requests[1].0);
+            assert_eq!(provider.requests[0].1, provider.requests[1].1);
+            assert!(saved.summary.contains("Dates checked."));
+        }
+        append(&mut history, saved.into_payload());
+        let rebuilt = project_native(&history).unwrap();
+        assert!(rebuilt.checkpoint_summary.unwrap().contains(task));
+    }
+}
+
+#[tokio::test]
 async fn finishing_a_follow_up_keeps_the_original_task_across_compactions() {
     let first = "Check the archive, including its offline copy.";
     let second = "Also update the chart.";

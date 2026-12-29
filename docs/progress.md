@@ -4,6 +4,18 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Apple Terminal, iTerm2 and Ghostty share the Braille frames for the wide
+header and editor Q. The compact two-row header still uses blocks.
+Only the meter selects a continuous track in Apple Terminal and iTerm2.
+The client tests compare the emitted characters over all 48 steps.
+The terminal and font determine dot spacing on screen.
+
+If a recap fits by itself but leaves too little space for pending keys,
+the summarizer can retry the same segment before advancing. A reviewer
+submission that would crowd out those keys leaves the previous checkpoint
+intact. Tests cover a shorter rewrite, reloading the saved summary,
+a cancellation beside a checklist and nested bullets.
+
 Compaction measures the standing instructions and project facts without
 their section separators. A 2,048-byte list can survive another summary
 alongside pending tasks. Indented examples and a separate checklist
@@ -135,9 +147,6 @@ the measured footprint, then tests intermediate sizes while time
 remains. Partial results identify the unchecked range. Retrying tests
 the lower bound again before adopting it. A slow resumed search can
 use up to 45 minutes to get past that first check.
-
-The client selects solid logo frames and a continuous context meter
-for Apple Terminal and iTerm2. Ghostty keeps its existing rendering.
 
 On reconnect the footer uses recent timings once the chat’s current
 model, effort and window are known. The compact model name leaves

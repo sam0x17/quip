@@ -20,7 +20,7 @@ fn detected(pairs: &[(&'static str, &str)]) -> TerminalCapabilities {
 #[test]
 fn solid_glyphs_are_specific_to_apple_terminal_and_iterm() {
     fn solid(pairs: &[(&'static str, &str)]) -> bool {
-        Detector::new(Environment::of(pairs), || None).solid_glyphs
+        Detector::new(Environment::of(pairs), || None).continuous_meter
     }
     for program in ["Apple_Terminal", "iTerm.app", "ITERM2"] {
         assert!(solid(&[("TERM_PROGRAM", program)]));
