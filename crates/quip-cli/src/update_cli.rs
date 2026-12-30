@@ -628,9 +628,26 @@ impl Discovery<'_> {
         let revision = progress
             .during(Phase::Checking, source_update::latest())
             .await?;
-        if installation.revision() == revision
-            || previous.is_some_and(|old| old.revision == revision)
-        {
+        if installation.revision() == revision {
+            // The updater that installed this revision may predate the
+            // tools. Backfill on a later ordinary source check, away from
+            // chat startup and never while refreshing a queued build.
+            if previous.is_none()
+                && self.before.enabled
+                && !self.before.inhibited
+                && (automatic.is_none() || auto_enabled(paths))
+                && self.queue.stamp().ok() == Some(stamp)
+                && matches!(self.queue.has_pending(), Ok(false))
+            {
+                let cancel = quip_models::download::DownloadCancellation::new();
+                let tools = quip_runtime::utilities::provision(&paths.state, &cancel);
+                if progress.during(Phase::Checking, tools).await.is_err() {
+                    progress.write(format!("{}\n", crate::utility_cli::UNAVAILABLE).as_bytes());
+                }
+            }
+            return Ok(None);
+        }
+        if previous.is_some_and(|old| old.revision == revision) {
             return Ok(None);
         }
         progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());

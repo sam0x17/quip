@@ -10,7 +10,9 @@ pub(super) use waits::{
     already_resolved, recover_registered_wait, resolved_by as wait_resolved_by, retire_read_answer,
     standalone_timer, time_out_waits,
 };
-pub(crate) use waits::{condition as wait_condition, retire_read_wait, retire_timer};
+pub(crate) use waits::{
+    condition as wait_condition, retire_read_wait, retire_timer, timer_during_wait,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AgentTurnClaim {
@@ -481,6 +483,15 @@ pub(crate) fn settled_child_wake(c: &Connection, id: RunId) -> Result<bool> {
     ))
 }
 
+fn timer_trigger(trigger: &AgentTurnTrigger) -> bool {
+    matches!(
+        trigger,
+        AgentTurnTrigger::WaitResolved {
+            wait: AgentWait::Timer { .. }
+        }
+    )
+}
+
 fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
     if !schema_available(c)? {
         return Ok(None);
@@ -889,7 +900,17 @@ fn work(
                     agent.state == AgentState::Waiting && agent.reason.as_deref() == Some(reason)
                 })
             };
-            let wake = take_agent_wake(c, limits, id, now)?;
+            let mut wake = take_agent_wake(c, limits, id, now)?;
+            // A report or reply alone cannot start a transferred chat.
+            // If a local timer is due, the same transaction can resolve
+            // the dependency and deliver the mail with that timer.
+            if wake.as_ref().is_some_and(|trigger| !timer_trigger(trigger))
+                && agent.is_none()
+                && crate::legacy_import::is_imported_session(c, id)?
+                && let Some(timer) = wake_timers::claim(c, limits, chat, now)?
+            {
+                wake = Some(timer);
+            }
             if matches!(wake, Some(AgentTurnTrigger::Mailbox { .. })) {
                 // Mail held by a rate limit starts nothing else either: the
                 // reasons below may be the very mail that is held.
@@ -960,7 +981,14 @@ fn work(
             };
             run
         }
-        None => commands::begin_run(c, RunId::new(), id, chat.active_branch, now, false)?,
+        None => {
+            let start = if timer_trigger(&trigger) {
+                commands::RunStart::Timer
+            } else {
+                commands::RunStart::Automatic
+            };
+            commands::begin_run(c, RunId::new(), id, chat.active_branch, now, start)?
+        }
     };
     // This turn is the one a busy answer run owed.
     clear_owed_turn(c, id)?;
@@ -1047,7 +1075,9 @@ pub(crate) fn take_agent_wake(
         if let AgentWait::Timer { timeout_seconds } = wait.condition {
             // A message may have arrived after the deadline but before
             // this claim. It takes precedence over the reminder.
-            if let Some((sequence, mail)) = waits::wake_mail(c, limits, id)? {
+            if let Some((sequence, mail)) = waits::wake_mail(c, limits, id)?
+                && !crate::legacy_import::is_imported_session(c, id)?
+            {
                 return Ok(Some(AgentTurnTrigger::Mailbox {
                     sequence,
                     mail: Some(mail),
@@ -1056,7 +1086,10 @@ pub(crate) fn take_agent_wake(
             if input_queue::has_queued_steering(c, session(c, id)?.active_branch)? {
                 return Ok(None);
             }
-            waits::timer_notice(c, limits, wait, timeout_seconds, now)?;
+            if waits::timer_notice(c, limits, wait, timeout_seconds, now)?.is_none() {
+                // A timer cannot be spent without delivering its ID.
+                return Ok(None);
+            }
         }
         waits::retire(c, id)?;
         return Ok(Some(AgentTurnTrigger::WaitResolved {

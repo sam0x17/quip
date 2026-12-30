@@ -59,6 +59,7 @@ mod source_update;
 mod theme_cli;
 mod trust_cli;
 mod update_cli;
+mod utility_cli;
 
 use chat_flags::ChatFlags;
 use daemon_cli::DaemonAction;
@@ -805,7 +806,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     // The process gate must work without HOME or a daemon connection, and must
     // not start async worker threads before replacing its own process image.
     if matches!(arguments.command, Some(Action::ExecGate)) {
-        quip_tools::exec_shell_gate()?;
+        quip_tools::exec_shell_gate_with_path(utility_cli::shell_path)?;
         return Ok(());
     }
     if matches!(arguments.command, Some(Action::ShellGuard)) {
@@ -1889,7 +1890,10 @@ async fn running_job(
     session_id: Option<SessionId>,
     word: &str,
 ) -> Result<JobId, Box<dyn std::error::Error>> {
-    if let Ok(id) = word.parse() {
+    // KillJob carries only an ID. With --session, check membership even
+    // for a full ID. Keep direct, unscoped lookups independent of ListJobs.
+    let full = word.parse::<JobId>().ok();
+    if let (None, Some(id)) = (session_id, full) {
         return Ok(id);
     }
     let ServerResult::Jobs(jobs) = client
@@ -1901,7 +1905,11 @@ async fn running_job(
     let word = word.to_lowercase();
     let named = jobs
         .iter()
+        .filter(|job| session_id.is_none_or(|session| job.session_id == session))
         .filter(|job| {
+            if let Some(id) = full {
+                return job.id == id;
+            }
             let id = job.id.to_string();
             !word.is_empty() && (id.starts_with(&word) || id.ends_with(&word))
         })
@@ -2161,6 +2169,78 @@ async fn fork_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_job_kills_check_full_ids_and_abbreviations_against_the_chat() {
+        let (_root, paths) = fake_daemon::paths();
+        let session = SessionId::new();
+        let own: JobId = "12345678-0000-0000-0000-0000abcdef01".parse().unwrap();
+        let other: JobId = "87654321-0000-0000-0000-0000abcdef01".parse().unwrap();
+        let job = |id, session_id| JobRecord {
+            id,
+            session_id,
+            run_id: RunId::new(),
+            tool_id: ToolInvocationId::new(),
+            command: "fixture".into(),
+            process: ProcessIdentity {
+                pid: 1,
+                start_identity: "fixture".into(),
+                boot_identity: "fixture".into(),
+                process_group: None,
+            },
+            started_at: 1,
+            timeout_at: JobRecord::NO_TIMEOUT,
+            state: JobState::Running,
+            exit_code: None,
+            output: None,
+            ended_at: None,
+        };
+        // Include a second chat's job with the same suffix to check that
+        // the CLI only resolves jobs belonging to the requested chat.
+        let jobs = vec![job(own, session), job(other, SessionId::new())];
+        let daemon = fake_daemon::serve(&paths, move |action| {
+            assert!(matches!(
+                action,
+                ClientAction::ListJobs { session_id: Some(id) } if *id == session
+            ));
+            Ok(ServerResult::Jobs(jobs.clone()))
+        });
+        let mut client = Client::connect(&paths).await.unwrap();
+        let kill = |word| RunAction::Jobs {
+            session: Some(session),
+            kill: Some(word),
+        };
+        for word in [own.to_string(), own.0.simple().to_string(), own.short()] {
+            assert!(matches!(
+                run_action(kill(word), &mut client).await.unwrap(),
+                Some(ClientAction::KillJob { job_id }) if job_id == own
+            ));
+        }
+        for word in [other.to_string(), "87654321".into()] {
+            let error = run_action(kill(word), &mut client).await.unwrap_err();
+            assert!(error.to_string().contains("no running background job"));
+        }
+        drop(client);
+        assert_eq!(daemon.await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn unscoped_full_job_id_still_needs_no_listing() {
+        let (_root, paths) = fake_daemon::paths();
+        let daemon = fake_daemon::serve(&paths, |_| panic!("unexpected job lookup"));
+        let mut client = Client::connect(&paths).await.unwrap();
+        let id = JobId::new();
+        let command = RunAction::Jobs {
+            session: None,
+            kill: Some(id.to_string()),
+        };
+        assert!(matches!(
+            run_action(command, &mut client).await.unwrap(),
+            Some(ClientAction::KillJob { job_id }) if job_id == id
+        ));
+        drop(client);
+        assert!(daemon.await.unwrap().is_empty());
+    }
 
     #[test]
     fn bare_prompts_show_help_without_changing_explicit_launch_modes() {

@@ -287,18 +287,7 @@ async fn the_terminal_can_cancel_only_the_idle_timer_it_saw() {
     let (mut call, _) = request(&listener).await;
     timer(&mut call, LONG).await;
     yielded(&mut client, &run).await;
-    let ServerResult::MailboxSummary(summary) = ask(
-        &mut client,
-        ClientAction::GetMailboxSummary {
-            gent_secrets: false,
-            session_id: root.id,
-        },
-    )
-    .await
-    else {
-        panic!("expected the chat's pending work");
-    };
-    let timer = summary.timer.unwrap();
+    let timer = timer_summary(&mut client, root.id).await.timer.unwrap();
     assert_eq!(timer, invocations(&mut client, run.id).await[0].id);
     for (invocation, expected) in [
         (ToolInvocationId::new(), false),
@@ -318,7 +307,7 @@ async fn the_terminal_can_cancel_only_the_idle_timer_it_saw() {
     no_late_wake(&fixture, root.id, 0);
 }
 
-async fn scheduled(client: &mut Client, session_id: SessionId) -> Vec<WakeTimer> {
+async fn timer_summary(client: &mut Client, session_id: SessionId) -> MailboxSummary {
     let ServerResult::MailboxSummary(summary) = ask(
         client,
         ClientAction::GetMailboxSummary {
@@ -330,6 +319,11 @@ async fn scheduled(client: &mut Client, session_id: SessionId) -> Vec<WakeTimer>
     else {
         panic!("expected a mailbox summary");
     };
+    *summary
+}
+
+async fn scheduled(client: &mut Client, session_id: SessionId) -> Vec<WakeTimer> {
+    let summary = timer_summary(client, session_id).await;
     assert!(
         summary.timer.is_none(),
         "a scheduled check cannot park the chat"
@@ -445,63 +439,93 @@ async fn a_due_wake_timer_fires_once_after_the_current_turn_finishes() {
     no_late_wake(&fixture, root.id, 1);
 }
 
-/// The short reminder expires behind a long agent_wait. Once it is due,
-/// only clearing the wait or changing branches can make progress here.
-async fn due_behind_wait(
+async fn arm_pair(
     client: &mut Client,
     listener: &TcpListener,
     root: &Session,
-) -> ToolInvocationId {
+    (delay, seconds): (&str, u32),
+    wait_seconds: u32,
+) -> (WakeTimer, ToolInvocationId) {
     let run = start_turn(client, root).await;
     let (mut call, _) = request(listener).await;
-    let args = json!({"action":"schedule","name":"build","prompt":EARLY,"after_seconds":1});
-    reply(&mut call, &tool("once", "wake_timer", args)).await;
+    let mut args = json!({"action":"schedule","name":"build","prompt":EARLY});
+    args[delay] = json!(seconds);
+    reply(&mut call, &tool("schedule", "wake_timer", args)).await;
     let (mut call, _) = request(listener).await;
-    timer(&mut call, LONG).await;
+    let wake = scheduled(client, root.id).await.pop().unwrap();
+    timer(&mut call, wait_seconds).await;
     assert_eq!(
         finished_run(client, run.id).await.state,
         RunState::Completed
     );
-    let ServerResult::MailboxSummary(summary) = ask(
-        client,
-        ClientAction::GetMailboxSummary {
-            gent_secrets: false,
-            session_id: root.id,
-        },
-    )
-    .await
-    else {
-        panic!("expected a mailbox summary");
-    };
-    let due = summary.wake_timers[0].next_at;
-    sleep(Duration::from_millis(
-        due.saturating_sub(quip_runtime::now_ms()),
-    ))
-    .await;
-    root_is_idle(client, listener, root.id).await;
-    assert_eq!(mailbox(client, root.id).await.accepted, 0);
-    summary.timer.expect("expected a blocking agent_wait")
+    let tools = invocations(client, run.id).await;
+    let wait = tools.iter().find(|call| call.name == "agent_wait").unwrap();
+    assert_eq!(
+        wait.outcome.as_ref().unwrap().structured_content["waiting"],
+        true
+    );
+    (wake, wait.id)
 }
 
-async fn finish_released_wake(client: &mut Client, listener: &TcpListener, root: &Session) {
+async fn arm_long_pair(client: &mut Client, listener: &TcpListener, root: &Session) -> WakeTimer {
+    let (wake, wait) = arm_pair(client, listener, root, ("after_seconds", LONG / 2), LONG).await;
+    root_is_idle(client, listener, root.id).await;
+    assert_eq!(timer_summary(client, root.id).await.timer, Some(wait));
+    wake
+}
+
+/// Advance a saved one-shot while another branch or an active goal holds
+/// it. No wall-clock race between scheduling and installing the hold.
+async fn restart_due(
+    fixture: &Fixture,
+    daemon: Daemon,
+    endpoint: &str,
+    wake: &WakeTimer,
+) -> (Daemon, Client) {
+    daemon.stop().await;
+    {
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        assert_eq!(
+            store.send_due_agent_notices(wake.next_at - 1).unwrap(),
+            Some(wake.next_at)
+        );
+        store.send_due_agent_notices(wake.next_at).unwrap();
+    }
+    fixture.start(endpoint).await
+}
+
+async fn finish_released_wake(
+    client: &mut Client,
+    listener: &TcpListener,
+    root: &Session,
+    timer: &WakeTimer,
+) {
     let (call, body) = request(listener).await;
     let wake = active_run(client, root.id).await;
     assert_eq!(wake.branch_id, root.active_branch);
     let notice = newest_mail(client, root.id).await;
-    assert!(notice.item.mail.body.contains(EARLY));
-    assert_model_mail(&body, &notice.item.mail.body, AgentMailOrigin::System);
-    assert!(scheduled(client, root.id).await.is_empty());
+    let text = &notice.item.mail.body;
+    assert!(text.contains(EARLY));
+    assert!(text.contains(&format!("id={}", timer.invocation)));
+    assert_model_mail(&body, text, AgentMailOrigin::System);
+    assert!(timer_summary(client, root.id).await.wake_timers.is_empty());
     acknowledge(client, call, &wake).await;
     root_is_idle(client, listener, root.id).await;
 }
 
 #[tokio::test]
-async fn cancelling_a_blocking_wait_releases_an_already_due_wake_timer() {
+async fn a_scheduled_check_leaves_the_standalone_timer_cancellable() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let root = fixture.session(&mut client).await;
-    let invocation = due_behind_wait(&mut client, &listener, &root).await;
+    let (wake, invocation) =
+        arm_pair(&mut client, &listener, &root, ("after_seconds", 1), LONG).await;
+    finish_released_wake(&mut client, &listener, &root, &wake).await;
+    assert_eq!(
+        timer_summary(&mut client, root.id).await.timer,
+        Some(invocation)
+    );
     let cancel = ClientAction::CancelTimer {
         session_id: root.id,
         invocation,
@@ -510,7 +534,184 @@ async fn cancelling_a_blocking_wait_releases_an_already_due_wake_timer() {
         ask(&mut client, cancel).await,
         ServerResult::TimerCancelled(true)
     ));
-    finish_released_wake(&mut client, &listener, &root).await;
+    daemon.stop().await;
+    no_late_wake(&fixture, root.id, 1);
+}
+
+#[tokio::test]
+async fn matching_recurring_and_standalone_timers_start_separate_turns_after_a_goal() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let spec = goals::create(root.id);
+    let goal = GoalId(spec.id.0);
+    goals::submit(&mut client, &spec).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, &goals::completion(RESULT, &[])).await;
+    let done = goals::await_status(&mut client, root.id, goal, GoalStatusKind::Complete).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+
+    let (wake, wait) = arm_pair(&mut client, &listener, &root, ("every_seconds", 1), 1).await;
+    // Either deadline can win the first claim if both are due on one pass.
+    let mut remaining = std::collections::HashSet::from([wait, wake.invocation]);
+    let mut runs = std::collections::HashSet::new();
+    for sequence in 1..=2 {
+        let (call, body) = request(&listener).await;
+        let run = active_run(&mut client, root.id).await;
+        assert!(runs.insert(run.id));
+        let origin = run_origin(&mut client, run.id).await.unwrap();
+        assert!(origin.started_at.unwrap() >= wake.next_at);
+        assert_eq!(mailbox(&mut client, root.id).await.accepted, sequence);
+        let notice = newest_mail(&mut client, root.id).await;
+        let text = &notice.item.mail.body;
+        assert_model_mail(&body, text, AgentMailOrigin::System);
+        let scheduled = text.contains(&format!("id={}", wake.invocation));
+        assert_ne!(scheduled, text.contains(&format!("id={wait}")));
+        let id = if scheduled { wake.invocation } else { wait };
+        assert!(remaining.remove(&id), "repeated timer {id}");
+        if scheduled {
+            assert!(text.contains(&wake.name));
+            assert!(text.contains(EARLY));
+            let summary = timer_summary(&mut client, root.id).await;
+            let next = &summary.wake_timers[0];
+            assert_eq!(next.invocation, wake.invocation);
+            assert!(next.next_at > wake.next_at);
+            assert_eq!((next.next_at - wake.next_at) % 1000, 0);
+            // Stop the recurrence before acknowledging this turn, even on
+            // a loaded runner where the next tick may already be due.
+            let cancel = ClientAction::CancelWakeTimer {
+                session_id: root.id,
+                invocation: wake.invocation,
+            };
+            assert!(matches!(
+                ask(&mut client, cancel).await,
+                ServerResult::WakeTimerCancelled(true)
+            ));
+        }
+        acknowledge(&mut client, call, &run).await;
+    }
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert_eq!(
+        goals::view(&mut client, root.id, goal).await.record,
+        done.record
+    );
+    daemon.stop().await;
+    no_late_wake(&fixture, root.id, 2);
+}
+
+#[tokio::test]
+async fn locally_scheduled_timers_reach_the_model_after_a_transfer_and_downtime() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let original = fixture.session(&mut client).await;
+    daemon.stop().await;
+    let copy = {
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        let blobs = quip_store::BlobStore::open(fixture.paths.state.join("blobs")).unwrap();
+        let mut bytes = Vec::new();
+        let now = quip_runtime::now_ms();
+        store
+            .export_session_jsonl(original.id, &blobs, &mut bytes, now)
+            .unwrap();
+        let export = quip_store::inspect_session_export(&bytes[..]).unwrap();
+        let (copy, applied) = store
+            .import_session_export(
+                &bytes[..],
+                &blobs,
+                quip_store::SessionImportRequest {
+                    export: &export,
+                    cwd: &original.cwd,
+                    environment: original.environment.unwrap(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(applied);
+        copy
+    };
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (wake, wait) = arm_pair(&mut client, &listener, &copy, ("every_seconds", 300), 300).await;
+    daemon.stop().await;
+    {
+        // Mark both due before restart. No terminal input or polling
+        // may be required for either request to reach the provider.
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        store
+            .send_due_agent_notices(quip_runtime::now_ms() + 780_000)
+            .unwrap();
+    }
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (call, body) = request(&listener).await;
+    let once = active_run(&mut client, copy.id).await;
+    let notice = newest_mail(&mut client, copy.id).await;
+    assert!(notice.item.mail.body.contains(&format!("id={wait}")));
+    assert_model_mail(&body, &notice.item.mail.body, AgentMailOrigin::System);
+    acknowledge(&mut client, call, &once).await;
+    let (call, body) = request(&listener).await;
+    let repeated = active_run(&mut client, copy.id).await;
+    assert_ne!(once.id, repeated.id);
+    let notice = newest_mail(&mut client, copy.id).await;
+    let text = &notice.item.mail.body;
+    assert!(text.contains(&format!("id={}", wake.invocation)));
+    assert!(text.contains(&wake.name) && text.contains(EARLY));
+    assert_model_mail(&body, text, AgentMailOrigin::System);
+    acknowledge(&mut client, call, &repeated).await;
+    root_is_idle(&mut client, &listener, copy.id).await;
+    let pending = scheduled(&mut client, copy.id).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].invocation, wake.invocation);
+    assert!(pending[0].next_at > wake.next_at);
+    assert_eq!(mailbox(&mut client, copy.id).await.accepted, 2);
+    assert_eq!(mailbox(&mut client, original.id).await.accepted, 0);
+    daemon.stop().await;
+}
+
+async fn hold_in_goal(
+    client: &mut Client,
+    listener: &TcpListener,
+    root: &Session,
+) -> (WakeTimer, GoalId) {
+    let wake = arm_long_pair(client, listener, root).await;
+    let spec = goals::create(root.id);
+    let goal = GoalId(spec.id.0);
+    goals::submit(client, &spec).await;
+    let (mut call, _) = request(listener).await;
+    timer(&mut call, LONG).await;
+    goals::await_status(client, root.id, goal, GoalStatusKind::Waiting).await;
+    (wake, goal)
+}
+
+#[tokio::test]
+async fn cancelling_a_blocking_wait_releases_an_already_due_wake_timer() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let (wake, goal) = hold_in_goal(&mut client, &listener, &root).await;
+    let (daemon, mut client) = restart_due(&fixture, daemon, &endpoint, &wake).await;
+    let operation = |command| GoalRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command,
+    };
+    for status in [GoalStatusKind::Waiting, GoalStatusKind::Paused] {
+        let held = goals::await_status(&mut client, root.id, goal, status).await;
+        root_is_idle(&mut client, &listener, root.id).await;
+        assert_eq!(mailbox(&mut client, root.id).await.accepted, 0);
+        let target = GoalTarget {
+            id: goal,
+            revision: held.record.revision,
+        };
+        let command = if status == GoalStatusKind::Waiting {
+            GoalUserCommand::Pause { target }
+        } else {
+            GoalUserCommand::Cancel { target }
+        };
+        goals::submit(&mut client, &operation(command)).await;
+    }
+    finish_released_wake(&mut client, &listener, &root, &wake).await;
     daemon.stop().await;
     no_late_wake(&fixture, root.id, 1);
 }
@@ -523,17 +724,12 @@ async fn restoring_the_last_queued_input_releases_an_already_due_wake_timer() {
         let (listener, endpoint) = listener().await;
         let (daemon, mut client) = fixture.start(&endpoint).await;
         let root = fixture.session(&mut client).await;
-        due_behind_wait(&mut client, &listener, &root).await;
+        let (wake, goal_id) = hold_in_goal(&mut client, &listener, &root).await;
+        let (daemon, mut client) = restart_due(&fixture, daemon, &endpoint, &wake).await;
 
-        // Starting a goal retires the ordinary wait. Cancelling it
-        // leaves its queued follow-up as the only hold on the wake.
+        // Cancelling the goal leaves its queued follow-up as the only hold.
         let session_id = root.id;
         let branch_id = root.active_branch;
-        let spec = goals::create(session_id);
-        let goal_id = GoalId(spec.id.0);
-        goals::submit(&mut client, &spec).await;
-        let (mut call, _) = request(&listener).await;
-        timer(&mut call, LONG).await;
         let waiting =
             goals::await_status(&mut client, session_id, goal_id, GoalStatusKind::Waiting).await;
         let input = QueuedInput {
@@ -582,7 +778,7 @@ async fn restoring_the_last_queued_input_releases_an_already_due_wake_timer() {
             command(ask(&mut client, execute(take)).await).result,
             CommandResult::TakenInputs(vec![input])
         );
-        finish_released_wake(&mut client, &listener, &root).await;
+        finish_released_wake(&mut client, &listener, &root, &wake).await;
         daemon.stop().await;
         no_late_wake(&fixture, session_id, 1);
     }
@@ -596,7 +792,7 @@ async fn returning_to_the_branch_releases_an_already_due_wake_timer() {
         let (listener, endpoint) = listener().await;
         let (daemon, mut client) = fixture.start(&endpoint).await;
         let root = fixture.session(&mut client).await;
-        due_behind_wait(&mut client, &listener, &root).await;
+        let wake = arm_long_pair(&mut client, &listener, &root).await;
         // Leaving the branch retires agent_wait and hides the reminder.
         let other = BranchId::new();
         let fork = Command::ForkBranch {
@@ -614,6 +810,7 @@ async fn returning_to_the_branch_releases_an_already_due_wake_timer() {
         else {
             panic!("expected a branch switch");
         };
+        let (daemon, mut client) = restart_due(&fixture, daemon, &endpoint, &wake).await;
         assert!(scheduled(&mut client, root.id).await.is_empty());
         root_is_idle(&mut client, &listener, root.id).await;
         let back = if via_tree {
@@ -633,7 +830,7 @@ async fn returning_to_the_branch_releases_an_already_due_wake_timer() {
             }
         };
         ask(&mut client, execute(back)).await;
-        finish_released_wake(&mut client, &listener, &root).await;
+        finish_released_wake(&mut client, &listener, &root, &wake).await;
         daemon.stop().await;
         no_late_wake(&fixture, root.id, 1);
     }

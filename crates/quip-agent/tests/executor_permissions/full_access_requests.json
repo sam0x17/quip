@@ -166,7 +166,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "Chat directory, saved $SHELL or /bin/sh. Scope searches. Quote zsh globs and = prefixes, e.g. find . -name '*.yml', echo '===LOG==='. Long jobs: background=true. Final checks: foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit and reports results. For a requested watch in a saved chat set monitor to a short label. Stream or repeat a read-only check with every_seconds starting now (background, timeout 1–1800s, default 300, 120 events). Print one stable line per check. Quip timestamps each. Prefix problems with '! ' from the first check. End turn. Quip shows all readings. Report only changes, problems and a final summary. Use report_each=true only if asked to comment on each. Never sleep or poll to wait. Use wake_timer or agent_wait kind=child or kind=timer if offered.",
+          "description": "Chat cwd, $SHELL or sh. Scope searches to relevant directories. Prefer rg for text and rg --files for paths over recursive grep or broad find. If rg is missing, use scoped grep or find. Quote zsh globs and = prefixes (rg --files -g '*.yml' src, echo '===LOG==='). Long jobs background=true, final checks foreground. No nohup/disown/&. Group ends on exit. Requested watch in saved chat: monitor=label. Stream or repeat read-only via every_seconds from now (1–1800s, default timeout 300s, 120 events). One line/check, prefix problems '! '. End turn. Report changes, problems and final summary. report_each=true only on request. Wait via wake_timer or agent_wait kind=child or kind=timer, never sleep/poll.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -479,7 +479,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "Chat directory, saved $SHELL or /bin/sh. Scope searches. Quote zsh globs and = prefixes, e.g. find . -name '*.yml', echo '===LOG==='. Long jobs: background=true. Final checks: foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit and reports results. For a requested watch in a saved chat set monitor to a short label. Stream or repeat a read-only check with every_seconds starting now (background, timeout 1–1800s, default 300, 120 events). Print one stable line per check. Quip timestamps each. Prefix problems with '! ' from the first check. End turn. Quip shows all readings. Report only changes, problems and a final summary. Use report_each=true only if asked to comment on each. Never sleep or poll to wait. Use wake_timer or agent_wait kind=child or kind=timer if offered.",
+          "description": "Chat cwd, $SHELL or sh. Scope searches to relevant directories. Prefer rg for text and rg --files for paths over recursive grep or broad find. If rg is missing, use scoped grep or find. Quote zsh globs and = prefixes (rg --files -g '*.yml' src, echo '===LOG==='). Long jobs background=true, final checks foreground. No nohup/disown/&. Group ends on exit. Requested watch in saved chat: monitor=label. Stream or repeat read-only via every_seconds from now (1–1800s, default timeout 300s, 120 events). One line/check, prefix problems '! '. End turn. Report changes, problems and final summary. report_each=true only on request. Wait via wake_timer or agent_wait kind=child or kind=timer, never sleep/poll.",
           "parameters": {
             "type": "object",
             "properties": {

@@ -300,6 +300,23 @@ pub(crate) fn validate_context(
     Ok(())
 }
 
+fn only_quiet_status(c: &Connection, id: SessionId, consumption: MailConsumption) -> Result<bool> {
+    let count = consumption.through - consumption.expected_consumed;
+    if count > u64::from(MAX_QUERY_ITEMS) {
+        return Ok(false);
+    }
+    let items = read_context(c, id, consumption.expected_consumed, count as u32)?;
+    // This includes a quiet reminder about a child's unanswered question.
+    // Its sender is the child, so it is not a self-addressed status.
+    Ok(items.len() as u64 == count
+        && items.iter().all(|item| {
+            item.item.mail.kind == MailKind::Status
+                && item.context.as_ref().is_some_and(|context| {
+                    context.quiet && context.origin == AgentMailOrigin::System
+                })
+        }))
+}
+
 /// Bookkeeping for mail that session `id` has just read, in the transaction
 /// that consumes it. An answer wait whose answer it read is over. A child
 /// that read a redirect from its parent starts a new assignment here, so
@@ -317,7 +334,10 @@ pub(crate) fn consumed(
     turns::retire_read_answer(c, id)?;
     // Only a full work turn can supersede a timer. A one-turn answer
     // under a paused ancestor cannot resume the waiting assignment.
-    if consumption.through > consumption.expected_consumed && answer_record(c, run)?.is_none() {
+    if consumption.through > consumption.expected_consumed
+        && answer_record(c, run)?.is_none()
+        && !(turns::timer_during_wait(c, id, run)? && only_quiet_status(c, id, consumption)?)
+    {
         turns::retire_timer(c, id)?;
     }
     let Some(mut child) = find_agent(c, id)? else {

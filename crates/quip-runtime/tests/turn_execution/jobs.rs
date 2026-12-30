@@ -28,6 +28,18 @@ const FREE: &str = "Your working directory is free again.";
 
 const NEWS: &str = "The fixture moved to the second directory.";
 const MORE_NEWS: &str = "The second directory has two fixtures.";
+const JOB_HINT: &str = "[Quip background jobs in this chat: ";
+
+fn check_shell_hint(body: &mut Value, job: &JobRecord) {
+    let messages = text(body);
+    let (_, jobs) = messages.split_once(JOB_HINT).unwrap();
+    let (hint, _) = jobs.split_once(']').unwrap();
+    assert!(hint.starts_with(&format!("1 running ({} shell ", job.id.short())));
+    assert!(hint.contains(" no timeout)"));
+    assert!(!hint.contains("building") && !hint.contains("tail -1"));
+    quip_test_support::http::check_request_clock(body);
+    assert!(!text(body).contains(JOB_HINT));
+}
 
 /// The fixture's configuration with a real shell: `runs` active runs and
 /// `slots` inference slots, no spacing between mail-started turns, and a
@@ -678,7 +690,6 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     use crate::{child_permissions::last_result, memory::wire};
     use quip_test_support::http::check_request_clock;
 
-    const HINT: &str = "[Quip background jobs in this chat: ";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture
@@ -709,8 +720,7 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     let id = job.id.to_string();
     let short_id = &id[id.len() - 8..];
     assert!(advertised(&body, "background_jobs"));
-    assert!(text(&body).contains(&format!("{HINT}1 running ({short_id})")));
-    check_request_clock(&mut body);
+    check_shell_hint(&mut body, &job);
     assert_model_mail(&body, CHANGELOG, AgentMailOrigin::User);
 
     reply(&mut call, &tool("jobs", "background_jobs", json!({}))).await;
@@ -743,7 +753,7 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     let run = start_turn(&mut client, &root).await;
     let (mut call, body) = wire(&listener).await;
     assert!(advertised(&body, "background_jobs"));
-    assert!(!text(&body).contains(HINT));
+    assert!(!text(&body).contains(JOB_HINT));
     let args = json!({"session_id": child.id});
     reply(&mut call, &tool("other", "background_jobs", args)).await;
     let (mut call, _) = requests.root().await;
@@ -760,7 +770,7 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     // The exit wakes the child, which then completes.
     gate.open().await;
     let (mut call, mut body) = wire(&listener).await;
-    assert!(!text(&body).contains(HINT));
+    assert!(!text(&body).contains(JOB_HINT));
     check_request_clock(&mut body);
     let (event, text) = job_notice(&mut client, child.id, &body).await;
     assert!(
@@ -2861,7 +2871,8 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     let (daemon, mut client) = fixture
         .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
         .await;
-    let (call, body) = requests.root().await;
+    let (call, mut body) = crate::memory::wire(&listener).await;
+    check_shell_hint(&mut body, &survives);
     let (event, text) = job_notice(&mut client, root.id, &body).await;
     assert_eq!(event, MailEvent::JobLost { job: lost.id });
     assert_eq!(

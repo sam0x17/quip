@@ -227,7 +227,13 @@ impl Store {
         } else {
             InputAdvance::Empty
         };
-        if matches!(outcome, InputAdvance::Appended | InputAdvance::Mail) && !answering {
+        // A scheduled turn may still be looking for its own notice.
+        // In that case check the mail when it is actually consumed.
+        if !answering
+            && (matches!(outcome, InputAdvance::Appended)
+                || (matches!(outcome, InputAdvance::Mail)
+                    && !agents::turns::timer_during_wait(&tx, lease_session, lease.run_id)?))
+        {
             agents::turns::retire_timer(&tx, lease_session)?;
         }
         crate::txn::commit(tx, "input.advance", self.path.as_deref())?;

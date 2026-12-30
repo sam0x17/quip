@@ -106,7 +106,7 @@ fn timer_without_children_survives_restart_and_wakes_exactly_once() {
     );
     assert_eq!(
         inbox[0].item.mail.body,
-        "Your timer finished after 1 second. Continue the task."
+        format!("Your timer finished after 1 second. Timer id={call}. Continue the task.")
     );
     consume(&mut f, root, branch, claim.run.lease(), 1);
     run_state(&mut f, claim.run.lease(), RunState::Completed);

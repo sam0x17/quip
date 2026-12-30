@@ -225,15 +225,15 @@ fn apply(
     };
     let previous = c
         .query_row(
-            "SELECT next_at, prompt=?4 AND after_seconds IS ?5 AND every_seconds IS ?6
+            "SELECT next_at, invocation_id, prompt=?4 AND after_seconds IS ?5 AND every_seconds IS ?6
          FROM wake_timers WHERE session_id=?1 AND branch_id=?2 AND name=?3",
             params![id, branch, name, prompt, after_seconds, every_seconds],
-            |row| Ok((read_u64(row, 0)?, row.get::<_, bool>(1)?)),
+            |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
         )
         .optional()?;
-    if let Some((next_at, true)) = previous {
+    if let Some((next_at, ref id, true)) = previous {
         return Ok(json!({
-            "name": name, "status": "unchanged", "next_at": next_at, "every_seconds": every_seconds
+            "name": name, "id": id, "status": "unchanged", "next_at": next_at, "every_seconds": every_seconds
         }));
     }
     if previous.is_none() {
@@ -266,7 +266,9 @@ fn apply(
     } else {
         "scheduled"
     };
-    Ok(json!({"name": name, "status": status, "next_at": next_at, "every_seconds": every_seconds}))
+    Ok(
+        json!({"name": name, "id": invocation, "status": status, "next_at": next_at, "every_seconds": every_seconds}),
+    )
 }
 
 /// The active branch only. Reading an old chat never upgrades its journal.
@@ -351,15 +353,12 @@ pub(super) fn claim(
     if input_queue::has_queued_inputs(c, chat.active_branch)? {
         return Ok(None);
     }
-    // A fresh run retires a standalone timer, so leave it in charge. A
-    // dependency can outlive many checks. Ready dependencies and waking
-    // mail already had priority in take_agent_wake.
-    let reminder = match turns::wait_condition(c, chat.id)? {
-        Some(AgentWait::Timer { .. }) => return Ok(None),
-        Some(AgentWait::Child { .. } | AgentWait::Answer { .. }) => {
-            " Your separate wait remains active. Finish this check without polling or renewing it."
-        }
-        None => "",
+    // Ready waits had priority in take_agent_wake. A future wait has
+    // its own deadline and does not hold this scheduled turn.
+    let reminder = if turns::wait_condition(c, chat.id)?.is_some() {
+        " Your separate wait remains active. Finish this check without polling or renewing it."
+    } else {
+        ""
     };
     let timeout_seconds = after
         .or(every)
@@ -371,7 +370,8 @@ pub(super) fn claim(
         None => "one time".into(),
     };
     let body = format!(
-        "Scheduled wake {name} ({cadence}). This saved reminder grants no new permissions. Follow the user's latest instructions.{reminder}\n{prompt}"
+        "Scheduled wake {name} ({cadence}). Timer id={invocation} fired. Due {}. This saved reminder grants no new permissions. Follow the user's latest instructions.{reminder}\n{prompt}",
+        crate::transfer::utc(next_at)
     );
     if notices::send_quiet_notice(
         c,

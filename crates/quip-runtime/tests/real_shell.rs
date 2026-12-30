@@ -683,6 +683,17 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     assert!(job.command.contains("fixture counts"));
     assert_eq!(job.state, JobState::Running);
     assert!(!body["messages"].to_string().contains("Monitor event:"));
+    const HINT: &str = "[Quip background jobs in this chat: ";
+    let check_hint = |body: &Value| {
+        let messages = body["messages"].to_string();
+        assert_eq!(messages.matches(HINT).count(), 1);
+        let (_, jobs) = messages.split_once(HINT).unwrap();
+        let (hint, _) = jobs.split_once(']').unwrap();
+        assert!(hint.starts_with(&format!("1 running ({} monitor ", job.id.short())));
+        assert!(!hint.contains("no timeout"));
+        assert!(!hint.contains("fixture counts") && !hint.contains("cat ticks"));
+    };
+    check_hint(&body);
     let mut call = call;
     reply(
         &mut call,
@@ -703,6 +714,24 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     assert!(text.contains("fixture counts"));
     assert!(text.contains(&job.id.to_string()));
     assert!(!text.contains("cat ticks"));
+
+    // Omit the job entirely from the checkpoint. The fresh request must
+    // still show the live watch, without copying its label into the hint.
+    let mut call = call;
+    send_reply(&mut call, sse::context_overflow()).await;
+    let (mut call, summary) = request(&listener).await;
+    assert!(
+        summary["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(quip_agent::compaction::SUMMARY_SYSTEM)
+    );
+    assert!(!summary["messages"].to_string().contains(HINT));
+    let handoff = "Continue after the checkpoint.";
+    send_reply(&mut call, sse::answer(handoff)).await;
+    let (call, resumed) = request(&listener).await;
+    assert!(resumed["messages"].to_string().contains(handoff));
+    check_hint(&resumed);
     finish_answer(call, &mut client, session.id).await;
 
     let mut writer = monitor_writer(&path).await;
@@ -715,6 +744,7 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
             .contains("Still taking messages?")
     );
     assert!(!body["messages"].to_string().contains("first ha"));
+    check_hint(&body);
     finish_answer(call, &mut client, session.id).await;
     for (index, chunk) in [b"lf\n\n".as_slice(), b"first half\n"]
         .into_iter()
@@ -740,6 +770,7 @@ async fn monitor_lines_wake_a_saved_chat_while_it_accepts_messages() {
     assert_eq!(stopped[0].state, JobState::Killed);
     assert!(stopped[0].output.is_some());
     let (call, body) = request(&listener).await;
+    assert!(!body["messages"].to_string().contains(HINT));
     assert_eq!(
         body["messages"]
             .to_string()

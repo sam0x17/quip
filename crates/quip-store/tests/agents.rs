@@ -23,6 +23,8 @@ mod environment;
 mod external;
 #[path = "agents/goal_clear.rs"]
 mod goal_clear;
+#[path = "agents/imported_timers.rs"]
+mod imported_timers;
 #[path = "agents/jobs.rs"]
 mod jobs;
 #[path = "agents/listing.rs"]

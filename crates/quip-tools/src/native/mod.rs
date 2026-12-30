@@ -18,7 +18,7 @@ mod tool_process;
 pub(crate) use common::*;
 pub use files::{real_path, write_target};
 pub(crate) use gate::encode_exec_gate;
-pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
+pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate, exec_shell_gate_with_path};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
 pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob, private_command};
 pub use shell_guard::run_shell_guard;
@@ -137,6 +137,18 @@ pub trait ProcessObserver: Send + Sync {
 
 pub type JobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Facts safe to put next to a request's clock. Commands, labels and
+/// output can contain secrets or instructions and stay out of this hint.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveJob {
+    pub id: quip_types::JobId,
+    /// Time since launch, including time spent in the foreground.
+    /// Hosts that only report IDs omit elapsed time and both flags.
+    pub elapsed: Option<Duration>,
+    pub monitor: bool,
+    pub no_timeout: bool,
+}
+
 /// Keeps a long `bash` command running in the background after its call
 /// settles, so the call's turn can go on. The runtime decides when a call
 /// should detach and owns the job afterwards.
@@ -160,6 +172,21 @@ pub trait JobHost: Send + Sync {
     /// A missing snapshot must never delay a model request.
     fn active_job_ids(&self) -> Option<Vec<quip_types::JobId>> {
         None
+    }
+
+    /// The same nonblocking snapshot, with more detail when available.
+    fn active_jobs(&self) -> Option<Vec<ActiveJob>> {
+        Some(
+            self.active_job_ids()?
+                .into_iter()
+                .map(|id| ActiveJob {
+                    id,
+                    elapsed: None,
+                    monitor: false,
+                    no_timeout: false,
+                })
+                .collect(),
+        )
     }
 
     /// A one-line preview of a recorded command, filtered before truncation.
@@ -454,7 +481,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Chat directory, saved $SHELL or /bin/sh. Scope searches. Quote zsh globs and = prefixes, e.g. find . -name '*.yml', echo '===LOG==='. Long jobs: background=true. Final checks: foreground. Avoid nohup, disown and trailing &. Quip stops the group on exit and reports results. For a requested watch in a saved chat set monitor to a short label. Stream or repeat a read-only check with every_seconds starting now (background, timeout 1–1800s, default 300, 120 events). Print one stable line per check. Quip timestamps each. Prefix problems with '! ' from the first check. End turn. Quip shows all readings. Report only changes, problems and a final summary. Use report_each=true only if asked to comment on each. Never sleep or poll to wait. Use wake_timer or agent_wait kind=child or kind=timer if offered.",
+            "Chat cwd, $SHELL or sh. Scope searches to relevant directories. Prefer rg for text and rg --files for paths over recursive grep or broad find. If rg is missing, use scoped grep or find. Quote zsh globs and = prefixes (rg --files -g '*.yml' src, echo '===LOG==='). Long jobs background=true, final checks foreground. No nohup/disown/&. Group ends on exit. Requested watch in saved chat: monitor=label. Stream or repeat read-only via every_seconds from now (1–1800s, default timeout 300s, 120 events). One line/check, prefix problems '! '. End turn. Report changes, problems and final summary. report_each=true only on request. Wait via wake_timer or agent_wait kind=child or kind=timer, never sleep/poll.",
             json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"},"monitor":{"type":"string","minLength":1,"maxLength":120},"every_seconds":{"type":"integer","minimum":1,"maximum":1800},"report_each":{"type":"boolean"}}),
             vec!["command"],
         ),

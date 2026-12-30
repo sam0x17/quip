@@ -204,17 +204,12 @@ fn register(
             )));
         }
     }
-    // A scheduled check can run alongside a pending child or answer.
+    // A scheduled check can run alongside any pending wait.
     // It must not replace the chat's only wait row or reset its deadline.
     if let Some(pending) = stored(c, run.session_id)?
         && pending.lease.run_id != run.id
         && let Some(turn) = recorded_turn(c, run.id)?
-        && matches!(
-            turn.trigger,
-            AgentTurnTrigger::WaitResolved {
-                wait: AgentWait::Timer { .. }
-            }
-        )
+        && timer_trigger(&turn.trigger)
     {
         return Err(StoreError::Conflict(
             "Your earlier wait is still registered. Finish this check without another wait.".into(),
@@ -565,6 +560,19 @@ fn answer_read(c: &Connection, id: SessionId, condition: &AgentWait) -> Result<b
     )?)
 }
 
+/// A scheduled turn can read several pages of quiet system notices
+/// before reaching its own prompt. It does not own the earlier wait.
+pub(crate) fn timer_during_wait(c: &Connection, id: SessionId, run: RunId) -> Result<bool> {
+    if schema::version(c)? < schema::TIMER_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    Ok(last_registration(c, id)?.is_some_and(|wait| {
+        !wait.retired
+            && wait.lease.run_id != run
+            && matches!(wait.condition, AgentWait::Timer { .. })
+    }) && recorded_turn(c, run)?.is_some_and(|turn| timer_trigger(&turn.trigger)))
+}
+
 /// A fresh input, a stop or a change in ownership supersedes the one-shot
 /// reminder. Keep the registration for invocation recovery.
 pub(crate) fn retire_timer(c: &Connection, id: SessionId) -> Result<()> {
@@ -708,7 +716,7 @@ pub(super) fn timer_notice(
     wait: &StoredWait,
     seconds: u32,
     now: TimestampMs,
-) -> Result<()> {
+) -> Result<Option<MailId>> {
     let units = if seconds == 1 { "second" } else { "seconds" };
     // The timer has already started a work turn. The notice is input
     // to that turn, never a second reason to wake a stopped chat.
@@ -721,10 +729,12 @@ pub(super) fn timer_notice(
             wait: wait.condition,
         },
         &timeout_key(wait),
-        format!("Your timer finished after {seconds} {units}. Continue the task."),
+        format!(
+            "Your timer finished after {seconds} {units}. Timer id={}. Continue the task.",
+            wait.invocation
+        ),
         now,
-    )?;
-    Ok(())
+    )
 }
 
 /// Mark timers due and notify waiters of delegation timeouts. Returns

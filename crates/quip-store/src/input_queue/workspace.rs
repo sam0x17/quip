@@ -73,8 +73,14 @@ impl Store {
         if !waiting(&tx, chat.active_branch)? || !eligible(&tx, &chat)? {
             return Ok(None);
         }
-        let run =
-            commands::begin_run(&tx, RunId::new(), session_id, chat.active_branch, now, true)?;
+        let run = commands::begin_run(
+            &tx,
+            RunId::new(),
+            session_id,
+            chat.active_branch,
+            now,
+            commands::RunStart::UserMessage,
+        )?;
         deliver(&tx, &run, self.queue_blobs.as_deref(), now)?;
         crate::txn::commit(tx, "input.workspace", self.path.as_deref())?;
         Ok(Some(run))

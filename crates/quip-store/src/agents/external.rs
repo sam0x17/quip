@@ -501,9 +501,8 @@ fn deliver(
     context.external = Some(sender);
     let decided = delivery::decide(c, limits, policy, &mail, &context, now)?;
     let live = commands::live_run(c, id)?;
-    // An imported chat starts a run only for a turn the user starts, which
-    // appends the user's own message to the imported history, so mail that
-    // would wake it waits for that turn instead.
+    // Mail alone cannot start imported history. Queue it for the next
+    // user turn or a timer registered here after resuming the chat.
     let imported = crate::legacy_import::is_imported_session(c, id)?;
     let decision = match decided.decision {
         DeliveryDecision::Wake | DeliveryDecision::Deferred { .. } if imported => {
@@ -569,7 +568,9 @@ fn text(decision: &DeliveryDecision, imported: bool) -> String {
             "Delivered; a rate limit holds the turn it starts until {}.",
             crate::transfer::utc(*until)
         ),
-        DeliveryDecision::Queued if imported => "Delivered; the chat was imported, so mail starts no turn in it: it reads it at the next turn the user starts.".to_owned(),
+        DeliveryDecision::Queued if imported => {
+            "Queued for the next turn in this imported chat. Mail alone cannot start it.".to_owned()
+        }
         DeliveryDecision::Queued | DeliveryDecision::Unknown => {
             "Delivered; the chat reads it at its next turn.".to_owned()
         }

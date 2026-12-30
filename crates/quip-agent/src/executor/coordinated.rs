@@ -4,7 +4,7 @@ use super::{
     Executor, ExecutorError, Future, LoadedContext, NativeProjection, NodePayload, Pin, ToolError,
     ToolResult,
 };
-use quip_tools::native::Cancellation;
+use quip_tools::native::{ActiveJob, Cancellation};
 pub use quip_types::AgentInterruptArgs;
 use quip_types::{
     AGENT_REASON_BYTES, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
@@ -85,6 +85,44 @@ impl AgentRoom {
              parallel now={now} | if this chat idle={waiting} | {total}]"
         )
     }
+}
+
+/// Commands, output and monitor labels never enter the clock suffix.
+fn job_hint(jobs: &mut [ActiveJob]) -> String {
+    // Job IDs date the handoff, which can be long after launch.
+    jobs.sort_unstable_by_key(|job| (std::cmp::Reverse(job.elapsed), job.id));
+    let mut shown = jobs
+        .iter()
+        .take(4)
+        .map(|job| {
+            let id = job.id.short();
+            let Some(elapsed) = job.elapsed else {
+                return id;
+            };
+            let kind = if job.monitor { "monitor" } else { "shell" };
+            let age = quip_types::models::human_duration(elapsed.as_secs());
+            let limit = if job.no_timeout { " no timeout" } else { "" };
+            format!("{id} {kind} {age}{limit}")
+        })
+        .collect::<Vec<_>>();
+    // Fit whole entries in the existing clock budget.
+    while !shown.is_empty() {
+        let more = match jobs.len() - shown.len() {
+            0 => String::new(),
+            n => format!(", +{n} more"),
+        };
+        let body = format!(
+            "{} running ({}{more}). Review background_jobs. \
+             Agent capacity and wake timers are separate.]",
+            jobs.len(),
+            shown.join(", ")
+        );
+        if body.len() <= 160 {
+            return format!("\n[Quip background jobs in this chat: {body}");
+        }
+        shown.pop();
+    }
+    String::new()
 }
 
 // Compaction can be off or already attempted. Even above its trigger,
@@ -552,7 +590,7 @@ impl ModelTool {
                 &["kind"],
             ),
             Self::BackgroundJobs => schema(
-                "This chat’s background commands and monitors by job ID.",
+                "Review jobs before finishing. Keep requested watches. Stop only obsolete jobs you own, never by age alone. The user can run /stop ID.",
                 json!({}),
                 &[],
             ),
@@ -567,7 +605,7 @@ impl ModelTool {
                 &["kind", "body"],
             ),
             Self::WakeTimer => schema(
-                "Run requested checks when closed too. For Gent dashboard refreshes prefer the publishing chat's Gent scheduler when available. Give name, prompt and after_seconds or every_seconds. Update/cancel by name. No polling, sleep or duplicates.",
+                "Schedule by name, prompt and after_seconds or every_seconds. Separate turns even if closed. No duplicates, waits or polling. For Gent dashboard refreshes prefer the publishing chat's Gent scheduler when available.",
                 json!({"action": {"enum":["schedule","list","cancel"]},
                     "name":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
                     "prompt":{"type":"string","minLength":1,"maxLength":4096},
@@ -576,7 +614,7 @@ impl ModelTool {
                 &["action"],
             ),
             Self::Wait => schema(
-                "Wait once. Never poll. Omit timeout_seconds unless there is a deadline. Use kind=timer instead of shell sleep. Input or mail cancels timers. End turn for background jobs.",
+                "Wait once. Omit timeout_seconds unless there is a deadline. Use kind=timer instead of shell sleep. Input or waking mail supersedes it. End turn for jobs.",
                 json!({"kind": {"enum": ["child", "answer", "timer"]}, "agent_id": id(), "correlation_id": id(),
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": AgentWait::MAX_TIMEOUT_SECONDS}}),
                 &["kind"],
@@ -735,6 +773,25 @@ impl Executor {
             });
         }
         String::new()
+    }
+
+    /// Recheck live jobs on each request, including after compaction.
+    pub(super) fn append_job_hint(&self, hint: &mut String, projection: &NativeProjection) {
+        let listing = ModelTool::BackgroundJobs;
+        if listing.available(self)
+            && projection
+                .system
+                .tools
+                .iter()
+                .any(|t| t.name == listing.name())
+            && let Some(mut jobs) = self
+                .tool_context
+                .jobs
+                .as_ref()
+                .and_then(|host| host.active_jobs())
+        {
+            hint.push_str(&job_hint(&mut jobs));
+        }
     }
 
     /// Sample the permissions and the tool selection again before a model
@@ -1400,8 +1457,63 @@ mod tests {
     }
 
     #[test]
+    fn job_hint_shows_oldest_launches_first_and_counts_omissions() {
+        use std::time::Duration;
+
+        let job = |n, seconds| ActiveJob {
+            id: format!("00000000-0000-0000-0000-{n:012}").parse().unwrap(),
+            elapsed: Some(Duration::from_secs(seconds)),
+            monitor: n == 2,
+            no_timeout: n == 5,
+        };
+        let hint = job_hint(&mut [job(1, 0), job(3, 1), job(2, 65), job(4, 59), job(5, 7200)]);
+        assert!(hint.contains(
+            "5 running (00000005 shell 2h 00m no timeout, 00000002 monitor 1m 05s, +3 more)"
+        ));
+        assert!(!hint.contains("00000001"));
+        assert!(hint.contains("background_jobs"));
+        assert!(!hint.contains("--kill"));
+    }
+
+    #[test]
+    fn job_hint_is_bounded_and_optional() {
+        use crate::compaction::{CompactionPolicy, ContextCosts};
+        use std::time::Duration;
+
+        assert!(job_hint(&mut []).is_empty());
+        let mut job = ActiveJob {
+            id: quip_types::JobId::new(),
+            elapsed: None,
+            monitor: false,
+            no_timeout: false,
+        };
+        let legacy = job_hint(&mut [job]);
+        assert!(legacy.contains(&format!("1 running ({})", job.id.short())));
+
+        job.elapsed = Some(Duration::MAX);
+        job.no_timeout = true;
+        let mut hint = job_hint(&mut [job; 256]);
+        assert!(hint.is_ascii() && hint.lines().count() == 2);
+        assert!(hint.split_once(": ").unwrap().1.len() <= 160, "{hint}");
+        let policy = CompactionPolicy::for_capacity(65_536, 4096).unwrap();
+        let mut costs = ContextCosts::default();
+        costs.reserve_request_clock();
+        let available = policy.trigger_tokens() - policy.summary_room() - costs.total();
+        costs.count_system(available - hint.len() as u64 + 1);
+        let before = costs.clone();
+        reserve_hint(&mut costs, policy, &mut hint, None);
+        assert!(hint.is_empty());
+        assert_eq!(costs, before);
+    }
+
+    #[test]
     fn background_jobs_accepts_no_targets_or_commands() {
         let tool = ModelTool::BackgroundJobs;
+        let guidance = tool.definition().description;
+        assert!(guidance.contains("requested watches"));
+        assert!(guidance.contains("never by age alone"));
+        assert!(!guidance.contains("--kill"));
+        assert!(guidance.contains("The user can run /stop ID"));
         assert!(matches!(
             tool.parse(json!({})),
             Ok(CoordinatedCall::BackgroundJobs)
@@ -1409,6 +1521,7 @@ mod tests {
         for args in [
             json!({"session_id":"other"}),
             json!({"pid":123}),
+            json!({"kill":"deadbeef"}),
             json!({"command":"echo ok"}),
         ] {
             assert!(tool.parse(args).is_err());

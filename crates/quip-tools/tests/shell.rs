@@ -369,7 +369,11 @@ fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
     for hint in [
         "$SHELL",
         "zsh",
-        "find . -name '*.yml'",
+        "Prefer rg for text and rg --files for paths",
+        "recursive grep or broad find",
+        "Scope searches to relevant directories",
+        "If rg is missing, use scoped grep or find",
+        "rg --files -g '*.yml' src",
         "echo '===LOG==='",
         "background=true",
         "kind=timer",

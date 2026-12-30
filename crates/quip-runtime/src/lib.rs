@@ -126,6 +126,8 @@ pub mod trust;
 pub mod turn;
 #[cfg(feature = "server")]
 pub mod update_queue;
+#[cfg(feature = "server")]
+pub mod utilities;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;

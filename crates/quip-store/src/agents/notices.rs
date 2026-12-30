@@ -142,8 +142,23 @@ fn send_with_body(
     } else {
         mail::waking_unread(c, to)?
     };
-    if unread >= u64::from(cap) + u64::from(limits.system_headroom) {
-        return Ok(None);
+    let limit = u64::from(cap) + u64::from(limits.system_headroom);
+    if unread >= limit {
+        // Only the turn being claimed can drain a full page of quiet
+        // mail. Reserve one extra quiet slot for its actual timer prompt.
+        // Waking mail has its own allowance and can arrive after the
+        // quiet slots have filled.
+        let timer = quiet
+            && from == to
+            && matches!(
+                event,
+                MailEvent::WaitTimedOut {
+                    wait: AgentWait::Timer { .. }
+                }
+            );
+        if !timer || unread.saturating_sub(mail::waking_unread(c, to)?) > limit {
+            return Ok(None);
+        }
     }
     let (body, attachments) = match body_text {
         Some(given) => given,

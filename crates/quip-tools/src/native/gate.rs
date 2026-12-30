@@ -57,6 +57,15 @@ enum GateRequest {
     Repeat(RepeatRequest),
 }
 
+impl GateRequest {
+    fn path_override(&self, shell_path: impl FnOnce() -> Option<OsString>) -> Option<OsString> {
+        match self {
+            Self::Argv(_) => None,
+            Self::Shell(_) | Self::Repeat(_) => shell_path(),
+        }
+    }
+}
+
 pub(crate) fn encode_exec_gate(
     shell: &Path,
     command: &str,
@@ -202,9 +211,16 @@ fn read_request(stdin: &mut impl Read) -> io::Result<(GateRequest, Stdio)> {
 /// replaces this process. A recurring monitor remains the watched PID and
 /// starts one shell at a time. The caller must exit nonzero on error.
 pub fn exec_shell_gate() -> io::Result<()> {
+    exec_shell_gate_with_path(|| None)
+}
+
+/// Look up the optional PATH only after the grant, for chat shells and
+/// monitors. Direct program launches retain the original environment.
+pub fn exec_shell_gate_with_path(shell_path: impl FnOnce() -> Option<OsString>) -> io::Result<()> {
     let (request, stdin) = read_request(&mut Unbuffered(io::stdin()))?;
+    let path = request.path_override(shell_path);
     let (program, arguments) = match request {
-        GateRequest::Repeat(request) => return repeat(request),
+        GateRequest::Repeat(request) => return repeat(request, path),
         GateRequest::Shell(request) => shell_arguments(request)?,
         GateRequest::Argv(request) if valid_argv(&request) => (
             PathBuf::from(OsString::from_vec(request.program)),
@@ -224,11 +240,14 @@ pub fn exec_shell_gate() -> io::Result<()> {
     let mut command = Command::new(program);
     // Only the approved child sees the change. Its environment was
     // cleared and populated from the chat before starting this helper.
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
     ssh_agent::refresh(&mut command);
     Err(command.args(arguments).stdin(stdin).exec())
 }
 
-fn repeat(request: RepeatRequest) -> io::Result<()> {
+fn repeat(request: RepeatRequest, path: Option<OsString>) -> io::Result<()> {
     if request.version != 5
         || request.check.version != 3
         || !(1..=1800).contains(&request.timeout_seconds)
@@ -250,6 +269,9 @@ fn repeat(request: RepeatRequest) -> io::Result<()> {
     let mut failed = false;
     loop {
         let mut check = Command::new(&program);
+        if let Some(path) = &path {
+            check.env("PATH", path);
+        }
         ssh_agent::refresh(&mut check);
         if Instant::now() >= until || SystemTime::now() >= request.deadline {
             return Ok(());
@@ -304,6 +326,23 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_shell_and_monitor_frames_request_the_tool_search_path() {
+        let shell = Path::new("/bin/sh");
+        let decode = |frame: Vec<u8>| serde_json::from_slice::<GateRequest>(&frame[4..]).unwrap();
+        for frame in [
+            encode_exec_gate(shell, "rg", false).unwrap(),
+            encode_exec_gate(shell, "jq", true).unwrap(),
+            encode_input_gate(shell, "jq").unwrap(),
+            encode_repeat_gate(shell, "rg", 1, Duration::from_secs(10)).unwrap(),
+        ] {
+            let path = decode(frame).path_override(|| Some("/existing:/fallback".into()));
+            assert_eq!(path, Some(OsString::from("/existing:/fallback")));
+        }
+        let direct = decode(encode_argv_gate(shell, &[]).unwrap());
+        assert!(direct.path_override(|| panic!("direct program")).is_none());
+    }
 
     #[test]
     fn private_command_grant_is_distinct_and_leaves_the_whole_body_unread() {
@@ -369,7 +408,7 @@ mod tests {
         assert_eq!(request.timeout_seconds, 1800);
         request.every_seconds = 0;
         assert_eq!(
-            repeat(request).unwrap_err().kind(),
+            repeat(request, None).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

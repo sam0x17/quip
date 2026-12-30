@@ -24,8 +24,8 @@ use super::*;
 use quip_agent::redact::SecretRedactor;
 use quip_store::{JobAdmission, JobEnding, JobLimits, NewJob, Store};
 use quip_tools::{
-    ArtifactSink, BackgroundJob, JOB_TAIL_BYTES, JobEnd, JobFuture, JobHost, Spool, SpooledJob,
-    SpooledOutput,
+    ActiveJob, ArtifactSink, BackgroundJob, JOB_TAIL_BYTES, JobEnd, JobFuture, JobHost, Spool,
+    SpooledJob, SpooledOutput,
     process::{self, Liveness},
 };
 use std::{
@@ -73,10 +73,17 @@ pub(super) struct JobPlace {
     pub(super) shared_writer: Option<Arc<SharedWriter>>,
 }
 
+struct LiveJob {
+    place: JobPlace,
+    started_at: TimestampMs,
+    monitor: bool,
+    no_timeout: bool,
+}
+
 struct Tracked {
     session: SessionId,
     /// `None` for a job whose end is being reported, which holds nothing.
-    place: Option<JobPlace>,
+    live: Option<LiveJob>,
     kill: Cancellation,
     by_user: Arc<AtomicBool>,
     stop_failed: bool,
@@ -189,7 +196,8 @@ impl JobMonitor {
         let jobs = self.jobs.lock().expect("job table");
         jobs.values().any(|job| {
             job.session != session
-                && job.place.as_ref().is_some_and(|place| {
+                && job.live.as_ref().is_some_and(|live| {
+                    let place = &live.place;
                     (place.directory.starts_with(directory)
                         || directory.starts_with(&place.directory))
                         && conflicts(place.shared_writer.as_ref())
@@ -482,6 +490,12 @@ impl JobMonitor {
             Err(_) => Detached::Piped(Box::new(job)),
         };
         let spooled = matches!(job, Detached::Spooled(_));
+        let live = LiveJob {
+            place,
+            started_at,
+            monitor: label.is_some(),
+            no_timeout: timeout_at == JobRecord::NO_TIMEOUT,
+        };
         let events = match (&job, label) {
             (_, None) => None,
             (Detached::Spooled(job), Some(label)) => Some(events::Events::new(
@@ -499,7 +513,7 @@ impl JobMonitor {
                 self.track(
                     id,
                     session,
-                    Some(place),
+                    Some(live),
                     move |_, release, _, jobs| async move {
                         let ending = JobEnding::Exited {
                             exit_code: None,
@@ -519,7 +533,7 @@ impl JobMonitor {
         self.track(
             id,
             session,
-            Some(place),
+            Some(live),
             move |kill, release, by_user, monitor| async move {
                 let handle = tokio::runtime::Handle::current();
                 // A job's whole life runs on a blocking thread: its cleanup
@@ -586,7 +600,12 @@ impl JobMonitor {
         self.track(
             id,
             session,
-            Some(place),
+            Some(LiveJob {
+                place,
+                started_at: job.started_at,
+                monitor: watch,
+                no_timeout: job.timeout_at == JobRecord::NO_TIMEOUT,
+            }),
             move |kill, release, by_user, monitor| async move {
                 let _group = group;
                 let mut spool = None;
@@ -692,7 +711,7 @@ impl JobMonitor {
         self: &Arc<Self>,
         id: JobId,
         session: SessionId,
-        place: Option<JobPlace>,
+        live: Option<LiveJob>,
         watch: F,
     ) where
         F: FnOnce(Cancellation, Cancellation, Arc<AtomicBool>, Arc<Self>) -> Fut,
@@ -715,7 +734,7 @@ impl JobMonitor {
             id,
             Tracked {
                 session,
-                place,
+                live,
                 kill,
                 by_user,
                 stop_failed: false,
@@ -800,7 +819,7 @@ impl JobMonitor {
             // The job holds its directory no longer; the scheduler starts
             // what waited for it, and the turn the notice wakes.
             if let Some(tracked) = self.jobs.lock().expect("job table").get_mut(&id) {
-                tracked.place = None;
+                tracked.live = None;
             }
             self.freed.store(true, Ordering::SeqCst);
             self.slot_freed.send_replace(());
@@ -956,18 +975,32 @@ impl JobHost for RunJobs {
     }
 
     fn active_job_ids(&self) -> Option<Vec<JobId>> {
-        // A job still belongs to this chat while its exit is being recorded.
         let mut ids = self
-            .monitor
-            .jobs
-            .try_lock()
-            .ok()?
-            .iter()
-            .filter(|(_, job)| job.session == self.session && job.place.is_some())
-            .map(|(&id, _)| id)
+            .active_jobs()?
+            .into_iter()
+            .map(|job| job.id)
             .collect::<Vec<_>>();
         ids.sort_unstable();
         Some(ids)
+    }
+
+    fn active_jobs(&self) -> Option<Vec<ActiveJob>> {
+        let now = crate::now_ms();
+        let jobs = self.monitor.jobs.try_lock().ok()?;
+        let active = jobs
+            .iter()
+            .filter(|(_, job)| job.session == self.session)
+            .filter_map(|(&id, job)| {
+                let live = job.live.as_ref()?;
+                Some(ActiveJob {
+                    id,
+                    elapsed: Some(Duration::from_millis(now.saturating_sub(live.started_at))),
+                    monitor: live.monitor,
+                    no_timeout: live.no_timeout,
+                })
+            })
+            .collect::<Vec<_>>();
+        Some(active)
     }
 
     fn command_preview(&self, command: &str) -> String {

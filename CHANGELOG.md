@@ -10,6 +10,16 @@ journal format or the library APIs.
 
 ### Added
 
+- Each named wake and one-shot timer starts a separate turn with its ID.
+  Timers created after resuming a copied chat work there too. Transferring
+  a chat does not copy its active schedules.
+- Chat agents see their oldest running background jobs, elapsed time and
+  which jobs have no timeout. Quip asks them to review unfinished jobs
+  before wrapping up and keep requested watches running.
+- On Apple Silicon and x86_64 Linux, setup and routine checks for updates
+  to an up-to-date Git install can provision missing `rg` and `jq` commands
+  privately for chat shells. Existing commands on PATH take priority.
+  Agents favor scoped searches with ripgrep.
 - Choose Muse Glimmer 1.5 or Mistral 5 Nano Preview in `/model` on Apple
   Silicon or the Linux CUDA candidate. Seven experimental downloads include
   standard and abliterated variants with image input and tool calls.

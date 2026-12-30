@@ -307,6 +307,7 @@ fn scheduled_once_survives_restart_and_intervening_input_without_owning_a_run() 
     let (id, receipt) = apply(&mut f, lease, scheduled("build", false), 10);
     assert_eq!(version(&f), 24);
     assert_eq!(receipt["next_at"], 1010);
+    assert_eq!(receipt["id"], json!(id));
     assert_eq!(timers(&f)[0].invocation, id);
     assert_eq!(f.store.agent_wait(root).unwrap(), None);
     run_state(&mut f, lease, RunState::Completed);
@@ -396,12 +397,13 @@ fn a_claimed_wake_behind_a_full_page_of_quiet_copies_continues_only_its_own_run(
     let child = f.spawn(root);
     let lease = f.run(root, branch);
     apply(&mut f, lease, scheduled("build", false), 10);
+    let wait = timers::arm(&mut f, lease, 120);
     run_state(&mut f, lease, RunState::Completed);
     let copy = || send(root, child.id, MailKind::Update, None, "Review the build.");
     for _ in 0..64 {
         f.operation(AgentActor::User, &copy()).unwrap();
     }
-    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), None);
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), Some(1120));
     let claim = f
         .store
         .claim_agent_turn(root, "fixture-qwen", 1011)
@@ -454,6 +456,7 @@ fn a_claimed_wake_behind_a_full_page_of_quiet_copies_continues_only_its_own_run(
     ));
     f.store.settle_agent_turn(lease.run_id, 1063).unwrap();
     assert!(!candidates(&f).contains(&root));
+    assert!(f.store.cancel_timer(root, wait).unwrap());
 }
 
 #[test]
@@ -542,6 +545,15 @@ fn repeated_ticks_coalesce_and_keep_the_original_cadence_during_mail_and_recover
     assert_ne!(next.run.id, wake.run.id);
     assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 3);
     assert_eq!(timers(&f)[0].next_at, 16010);
+    // The previous tick remains in history. Both notices identify the
+    // same timer and distinguish their own original deadlines.
+    let ticks = f.store.read_agent_inbox(root, 1, 8).unwrap();
+    assert_eq!(ticks.len(), 2);
+    for (tick, due) in ticks.iter().zip(["00:00:01", "00:00:09"]) {
+        let text = &tick.item.mail.body;
+        assert!(text.contains(&format!("id={id}")));
+        assert!(text.contains(&format!("Due 1970-01-01 {due} UTC.")));
+    }
     assert!(f.store.cancel_wake_timer(root, id).unwrap());
     assert_eq!(f.store.active_run(root).unwrap().unwrap().id, next.run.id);
     assert_eq!(f.store.send_due_agent_notices(16010).unwrap(), None);
@@ -555,12 +567,14 @@ fn identical_settings_preserve_due_time_and_stale_cancellation_cannot_hit_a_repl
     let (first, _) = apply(&mut f, lease, original.clone(), 10);
     let (_, same) = apply(&mut f, lease, original, 500);
     assert_eq!(same["status"], "unchanged");
+    assert_eq!(same["id"], json!(first));
     assert_eq!(same["next_at"], 1010);
     let (_, listed) = apply(&mut f, lease, WakeTimerAction::List, 510);
     assert_eq!(listed["timers"], json!(timers(&f)));
     assert_eq!(timers(&f)[0].invocation, first);
     let (second, updated) = apply(&mut f, lease, scheduled("build", false), 600);
     assert_eq!(updated["status"], "replaced");
+    assert_eq!(updated["id"], json!(second));
     assert_eq!(timers(&f)[0].invocation, second);
     assert!(!f.store.cancel_wake_timer(f.root, first).unwrap());
     assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), Some(1600));
@@ -797,7 +811,74 @@ fn a_one_shot_check_preserves_an_unanswered_question_and_its_deadline() {
 }
 
 #[test]
-fn an_unresolved_wait_and_a_paused_turn_hold_the_wake_without_retiring_it() {
+fn two_named_wakes_and_a_separate_wait_each_start_one_turn_across_restart() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let lease = f.run(root, branch);
+    let (repeating, _) = apply(&mut f, lease, scheduled("build", true), 10);
+    let (once, _) = apply(&mut f, lease, scheduled("deploy", false), 10);
+    let wait = timers::arm(&mut f, lease, 20);
+    run_state(&mut f, lease, RunState::Completed);
+    assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), Some(1020));
+
+    // Claim one tick, then restart while it is running. Its notice must
+    // survive without consuming the other wake or changing the wait.
+    let first = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1010)
+        .unwrap()
+        .unwrap();
+    f.reopen();
+    f.store.recover_interrupted(1011).unwrap();
+    for (sequence, name, id) in [(1, "build", repeating), (2, "deploy", once)] {
+        let claim = f
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 1012 + sequence)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.run.id == first.run.id, sequence == 1);
+        assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, sequence);
+        let inbox = f.store.read_agent_inbox(root, sequence - 1, 8).unwrap();
+        assert_eq!(inbox.len(), 1);
+        let body = &inbox[0].item.mail.body;
+        assert!(body.contains(&format!("Scheduled wake {name}")));
+        assert!(body.contains(&format!("id={id}")));
+        assert!(body.contains("Check the build and report progress."));
+        assert!(body.contains("separate wait remains active"));
+        consume(&mut f, root, branch, claim.run.lease(), sequence);
+        run_state(&mut f, claim.run.lease(), RunState::Completed);
+        f.store
+            .settle_agent_turn(claim.run.id, 1015 + sequence)
+            .unwrap();
+        assert_eq!(
+            f.store.registered_agent_wait(lease, wait).unwrap(),
+            Some(true)
+        );
+    }
+    assert_eq!(timers(&f).len(), 1);
+    assert_eq!(timers(&f)[0].invocation, repeating);
+    assert_eq!(timers(&f)[0].next_at, 2010);
+    assert_eq!(f.store.send_due_agent_notices(1019).unwrap(), Some(1020));
+    assert!(!candidates(&f).contains(&root));
+    assert_eq!(f.store.send_due_agent_notices(1020).unwrap(), Some(2010));
+    let last = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 1020)
+        .unwrap()
+        .unwrap();
+    let inbox = f.store.read_agent_inbox(root, 2, 8).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].item.mail.body.contains(&format!("id={wait}")));
+    consume(&mut f, root, branch, last.run.lease(), 3);
+    run_state(&mut f, last.run.lease(), RunState::Completed);
+    f.store.settle_agent_turn(last.run.id, 1021).unwrap();
+    assert!(!candidates(&f).contains(&root));
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 3);
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
+fn cancelling_a_wait_and_pausing_a_turn_leave_the_named_wake_intact() {
     let mut f = Fixture::new();
     let root = f.root;
     let lease = f.run(root, f.branch);
@@ -805,12 +886,6 @@ fn an_unresolved_wait_and_a_paused_turn_hold_the_wake_without_retiring_it() {
     let wait = timers::arm(&mut f, lease, 20);
     run_state(&mut f, lease, RunState::Completed);
     assert_eq!(f.store.send_due_agent_notices(1010).unwrap(), Some(1020));
-    assert!(
-        f.store
-            .claim_agent_turn(root, "fixture-qwen", 1011)
-            .unwrap()
-            .is_none()
-    );
     assert!(f.store.cancel_timer(root, wait).unwrap());
     assert!(candidates(&f).contains(&root));
     let user = f.run(root, f.branch);
@@ -998,4 +1073,95 @@ fn an_ephemeral_store_never_registers_persistent_timers() {
         Err(StoreError::Invalid(_))
     ));
     assert!(timers(&f).is_empty());
+}
+
+#[test]
+fn a_childs_quiet_reminder_during_a_scheduled_check_preserves_the_delay() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let (child, question) = child_awaiting_answer(&mut f);
+    let lease = f.run(root, branch);
+    consume_question(&mut f, lease, question.item.sequence);
+    apply(&mut f, lease, scheduled("build", false), 299_002);
+    let wait = timers::arm(&mut f, lease, 299_100);
+    run_state(&mut f, lease, RunState::Completed);
+
+    f.store.send_due_agent_notices(300_002).unwrap();
+    let claim = f
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 300_002)
+        .unwrap()
+        .unwrap();
+    let inbox = f
+        .store
+        .read_agent_inbox(root, question.item.sequence, 8)
+        .unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox[0].item.mail.from, child.id);
+    let reminder = inbox[0].context.as_ref().unwrap();
+    assert!(reminder.quiet);
+    assert!(matches!(reminder.event, Some(MailEvent::Reminder { .. })));
+    assert!(inbox[1].item.mail.body.contains("Scheduled wake build"));
+    consume(
+        &mut f,
+        root,
+        branch,
+        claim.run.lease(),
+        inbox[1].item.sequence,
+    );
+    run_state(&mut f, claim.run.lease(), RunState::Completed);
+    f.store.settle_agent_turn(claim.run.id, 300_003).unwrap();
+    assert!(f.store.cancel_timer(root, wait).unwrap());
+}
+
+#[test]
+fn a_full_quiet_mailbox_keeps_room_for_the_claimed_timer_id() {
+    for named in [false, true] {
+        let mut f = Fixture::new();
+        let (root, branch) = (f.root, f.branch);
+        let children = [f.spawn(root), f.spawn(root)];
+        let lease = f.run(root, branch);
+        let id = if named {
+            apply(&mut f, lease, scheduled("build", false), 10).0
+        } else {
+            timers::arm(&mut f, lease, 10)
+        };
+        run_state(&mut f, lease, RunState::Completed);
+        let capacity = usize::from(f.policy.max_pending_mail.get())
+            + usize::from(quip_store::MailLimits::default().system_headroom);
+        // The last copy does not fit. Each recipient still has room.
+        for i in 0..=capacity {
+            let copy = send(
+                root,
+                children[i % 2].id,
+                MailKind::Update,
+                None,
+                "Check the build.",
+            );
+            f.operation(AgentActor::User, &copy).unwrap();
+        }
+        let full = capacity as u64;
+        assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, full);
+        f.store.send_due_agent_notices(1010).unwrap();
+        let claim = f
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 1011)
+            .unwrap()
+            .unwrap();
+        let inbox = f.store.read_agent_inbox(root, full, 8).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].item.mail.body.contains(&format!("id={id}")));
+        let lease = claim.run.lease();
+        for through in (64..=full).step_by(64) {
+            consume(&mut f, root, branch, lease, through);
+            assert!(matches!(
+                f.store.advance_input(lease, true, 1012).unwrap(),
+                InputAdvance::Mail
+            ));
+        }
+        consume(&mut f, root, branch, lease, full + 1);
+        run_state(&mut f, lease, RunState::Completed);
+        f.store.settle_agent_turn(claim.run.id, 1013).unwrap();
+        assert!(!candidates(&f).contains(&root));
+    }
 }

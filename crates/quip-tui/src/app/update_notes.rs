@@ -191,6 +191,11 @@ const EDITIONS: &[&[&str]] = &[
         "Both families offer standard and modified weights, images and tools.",
         "The context bar is two columns wider and fills without gaps.",
     ],
+    &[
+        "Timers now wake independently, including timers set after a chat was copied.",
+        "Quip now reminds agents about their oldest running jobs. Use /ps to see yours.",
+        "Setup and updates can install missing rg and jq privately for chat shells.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

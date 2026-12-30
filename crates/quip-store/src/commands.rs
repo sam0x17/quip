@@ -527,7 +527,7 @@ fn apply_with_waiting(
                 ),
                 None => (*expected_revision, false),
             };
-            let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
+            let run = begin_run(c, *id, *session_id, *branch_id, now, RunStart::UserMessage)?;
             if input_queue::workspace::waiting(c, *branch_id)? {
                 // A new prompt can beat the scheduler to a newly free
                 // checkout. Validate its revision before draining older
@@ -579,7 +579,7 @@ fn apply_with_waiting(
             *session_id,
             *branch_id,
             now,
-            false,
+            RunStart::Automatic,
         )?)),
         Command::QueueInput {
             session_id,
@@ -654,7 +654,7 @@ fn apply_with_waiting(
                 *session_id,
                 *branch_id,
                 now,
-                true,
+                RunStart::UserMessage,
             )?))
         }
         Command::RequestRunPause { lease } | Command::RequestRunStopPause { lease } => {
@@ -1083,21 +1083,30 @@ pub(super) fn accept_mail(c: &Connection, mail: &AgentMail, now: TimestampMs) ->
     Ok(item)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunStart {
+    UserMessage,
+    Automatic,
+    /// A timer registered by a local tool on this branch, claimed in this transaction.
+    Timer,
+}
+
 pub(super) fn begin_run(
     c: &Connection,
     id: RunId,
     session_id: SessionId,
     branch_id: BranchId,
     now: TimestampMs,
-    append_user_message: bool,
+    start: RunStart,
 ) -> Result<Run> {
     let session = writable_session(c, session_id)?;
     agents::require_execution(c, session_id, branch_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
     let imported = legacy_import::require_executable(c, &session, &branch)?;
-    if imported && !append_user_message {
-        // Imported tool calls are history. A run must append its own user
-        // turn before the executor can treat a call as pending work.
+    if imported && start == RunStart::Automatic {
+        // Imported calls are history, never pending work. A timer, unlike
+        // ordinary mail, requires a local run on this exact branch after
+        // import. Neither timer registrations nor runs come from an export.
         return Err(StoreError::Conflict(
             "start imported history with a new user turn".into(),
         ));
@@ -1114,7 +1123,7 @@ pub(super) fn begin_run(
     // An unattended wake cannot take a deferred user's place. An
     // answer-only run has its own admission and never drains the queue.
     if input_queue::workspace::waiting(c, branch_id)?
-        && (!append_user_message || goals::has_active_goal(c, session_id)?)
+        && (start != RunStart::UserMessage || goals::has_active_goal(c, session_id)?)
     {
         return Err(StoreError::Conflict(
             "The parent has messages waiting for its working directory.".into(),
@@ -1127,7 +1136,11 @@ pub(super) fn begin_run(
     }
     // A turn of its own replaces the work turn a busy answer run owed it.
     agents::turns::clear_owed_turn(c, session_id)?;
-    agents::turns::retire_timer(c, session_id)?;
+    // A standalone timer retires itself at claim. A named wake can
+    // start its own turn while that separate timer is still counting.
+    if start != RunStart::Timer {
+        agents::turns::retire_timer(c, session_id)?;
+    }
     insert_run(c, id, session_id, branch_id, now)
 }
 

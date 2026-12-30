@@ -904,6 +904,15 @@ async fn run_setup(
     #[cfg(not(target_os = "linux"))]
     settings.managed_omlx_plan(&paths.config, executable)?;
     check_cancelled(token)?;
+    eprintln!("Checking for ripgrep and jq");
+    if quip_runtime::utilities::provision(&paths.state, token)
+        .await
+        .is_err()
+    {
+        check_cancelled(token)?;
+        eprintln!("{}", crate::utility_cli::UNAVAILABLE);
+    }
+    check_cancelled(token)?;
     if let Some(imported) = imported {
         imported.verify_sources(source)?;
     }

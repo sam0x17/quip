@@ -8995,9 +8995,16 @@ messages, closing the terminal and unloading the model leave the schedule
 intact. A due timer waits for its branch to be active and the chat to be
 available. The daemon claims the wake and advances the schedule in one
 transaction. Missed intervals coalesce into one wake, keeping the original
-cadence. A scheduled check can run while a child or answer is pending
-without replacing that wait or renewing its deadline. Waking mail and
-ready dependencies take priority. A standalone delay holds the check.
+cadence. Each timer starts its own turn with a system notice that
+identifies the timer by its invocation ID. A named check also carries
+its original due time, name and saved prompt. It can run during a child
+wait, an answer wait or a standalone delay without changing the deadline.
+Ready waits and waking mail normally take priority. If two timers
+expire together, the second remains due until the first turn ends.
+
+An export carries history only. After you resume a writable copy, timers
+you register there can start turns on their own branch. Queued mail
+can join a locally scheduled turn. Mail alone cannot start the copy.
 A timer grants no permissions. Quip handles new reminders. The native
 Gent connection retains list and removal for older jobs. When moving
 one, verify its removal in the originating chat before scheduling here.
@@ -9019,9 +9026,9 @@ one matching timer.
 For an interruptible delay in a saved chat, call `agent_wait` with
 `{"kind":"timer","timeout_seconds":1200}` to check back in 20 minutes.
 Timers accept 1 to 86,400 seconds. The turn ends and the daemon
-keeps the deadline across restarts. No
-shell or model slot stays occupied. The first message or other event
-that wakes the chat ends this wait early. Reassess the task on wake.
+keeps the deadline across restarts. No shell or model slot stays
+occupied. User input or waking mail can end this delay early.
+A named check leaves the delay intact. Reassess the task on wake.
 A timer says only that time has passed. Verify the result before
 reporting success.
 
