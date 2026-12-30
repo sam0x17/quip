@@ -2,6 +2,7 @@
 //! through summary rewrites. Handoff entries confer no permissions.
 
 use super::{CompactionError, byte_tokens, bytes_within};
+use std::collections::HashSet;
 
 const RULES: &str = "## Standing user instructions";
 const PENDING: &str = "## Pending work";
@@ -397,6 +398,34 @@ pub(super) fn narrative(summary: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+// Keep comparisons against the original indentation. A tab after up to
+// three spaces still indents a Markdown code block.
+fn plain_line(line: &str) -> bool {
+    let text = line.trim_start_matches(' ');
+    line.len() - text.len() < 4 && !text.starts_with(['\t', '>', '`', '~'])
+}
+
+// A summary can copy the surrounding lines of a transcript as new
+// tasks. None of those entries can corroborate a cancellation.
+fn standalone(turn: &str) -> Option<&str> {
+    let mut lines = turn.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    (plain_line(line) && lines.next().is_none()).then(|| line.trim())
+}
+
+// Several standing instructions can arrive together. Check the entire
+// message against just the proposed rules, never the task descriptions.
+pub(super) fn direct_lines<'a>(
+    turn: &'a str,
+    cited: &HashSet<&str>,
+) -> impl Iterator<Item = &'a str> {
+    let lines = turn.lines().filter(|line| !line.trim().is_empty());
+    let direct = lines
+        .clone()
+        .all(|line| plain_line(line) && cited.contains(line.trim()));
+    direct.then_some(lines).into_iter().flatten().map(str::trim)
+}
+
 /// New standing rules, replacements and withdrawals need an exact line
 /// from the native user in the newly covered messages. Historical quotes
 /// cannot bring back a forgotten rule. Work and facts may be summarized.
@@ -419,6 +448,22 @@ pub(super) fn merge_checked(
     {
         return Ok(complete);
     }
+    let cited = next
+        .rules
+        .iter()
+        .map(|(_, value)| value.strip_prefix("RETIRED ").unwrap_or(value))
+        .collect::<HashSet<_>>();
+    let mut direct = HashSet::new();
+    let mut leading = HashSet::new();
+    if !cited.is_empty() {
+        for turn in user_turns {
+            let mut lines = direct_lines(turn, &cited).peekable();
+            // A withdrawal may lead a group of rules, but an embedded
+            // quote must never retire an existing instruction.
+            leading.extend(lines.peek().copied());
+            direct.extend(lines);
+        }
+    }
     next.rules.retain_mut(|entry| {
         if old.rules.contains(entry) {
             return true;
@@ -427,17 +472,11 @@ pub(super) fn merge_checked(
         if withdrawal.is_none() && recovered.contains(entry) {
             return true;
         }
-        let line = withdrawal.unwrap_or(entry.1);
-        if !user_turns
-            .iter()
-            .any(|turn| turn.lines().any(|s| s.trim() == line))
-        {
-            return false;
-        }
-        if withdrawal.is_some() {
+        if let Some(line) = withdrawal {
             entry.1 = "RETIRED";
+            return leading.contains(line);
         }
-        true
+        entry.1 != "RETIRED" && direct.contains(entry.1)
     });
     // The oldest open requests get first claim on space after the rules.
     // A closure applies to just one known key. Preserve its basis in this
@@ -459,7 +498,7 @@ pub(super) fn merge_checked(
             || value.strip_prefix("CANCEL ").is_some_and(|quote| {
                 user_turns
                     .iter()
-                    .any(|turn| turn.lines().any(|line| line.trim() == quote))
+                    .any(|turn| standalone(turn) == Some(quote))
             })
         {
             reports.push((key, prior, value));

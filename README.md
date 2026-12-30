@@ -410,7 +410,7 @@ With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also 
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
-Quip asks the summarizer to list each unfinished request under **Pending work**. A follow-up adds work unless you cancel or replace an earlier request. Quip can carry a listed task across later summaries that omit it, subject to the available space. If the full list is too long, Quip reserves room for task keys first. When a long recap crowds out those keys, Quip can ask for a shorter summary of the same messages. If a status exceeds 320 bytes or would crowd out other tasks, a reminder to check `read_history` can take its place. The summarizer should close a task only after checking the result or when you explicitly cancel or replace it. Quip checks a cancellation against the original wording and keeps reported outcomes for review when space permits. A summary can miss a task or get its status wrong.
+Quip asks the summarizer to list each unfinished request under **Pending work**. A follow-up adds work unless you cancel or replace an earlier request. Quip can carry a listed task across later summaries that omit it, subject to the available space. If the full list is too long, Quip reserves room for task keys first. When a long recap crowds out those keys, Quip can ask for a shorter summary of the same messages. If a status exceeds 320 bytes or would crowd out other tasks, a reminder to check `read_history` can take its place. The summarizer should close a task only after checking the result or when you explicitly cancel or replace it. To remove a task during compaction, Quip checks that your cancellation matches a standalone message. This keeps a line in a pasted transcript from cancelling earlier work. If you mix a cancellation with other instructions, the task may stay on the list. Quip keeps reported outcomes for review when space permits. A summary can miss a task or get its status wrong.
 
 Quip asks the summarizer to keep established project decisions under **Project facts**, including what each integration handles and where to verify it. When space permits, Quip carries these short entries forward if a later summary skips them. A correction replaces the entry for that use, and a retirement removes it. The summary can still be wrong. Quip keeps selected earlier user messages in order. It reserves space for the first short message even when the chat starts with a large paste. The agent can search the saved conversation with `read_history` for earlier results and corrections.
 
@@ -455,6 +455,8 @@ Accepted edits appear on the compaction card or in a short memory note.
 Reviews that leave everything unchanged stay quiet.
 
 The observer gets a final pass on summaries and changes to `MEMORY.md`.
+If a step edits memory and starts a wait, the observer can review the
+edit without restarting the parent.
 It can flag a missing request using your original words. With memory
 editing enabled, it can remove a duplicate, shorten repeated wording or
 drop a fact that a later note in the same section explicitly replaces.

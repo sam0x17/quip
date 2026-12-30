@@ -57,6 +57,13 @@ where
     };
     let active = facts::accepted_rules(split_import_notices(previous).body);
     let mut rules = facts::requested_rules(summary);
+    // An already active instruction can share a message with a lost
+    // one. It still counts toward matching the whole message.
+    let cited = rules
+        .iter()
+        .map(|(_, line)| *line)
+        .filter(|line| *line != "RETIRED" && !line.starts_with("RETIRED "))
+        .collect();
     rules.retain(|(key, line)| {
         *line != "RETIRED"
             && !line.starts_with("RETIRED ")
@@ -72,15 +79,15 @@ where
     let visible: HashSet<_> = plan.projection.message_source_ids().collect();
     let mut evidence = vec![Evidence::Missing; rules.len()];
     let matches = |content: &[ContentBlock]| {
-        let mut found = Vec::new();
-        if let [ContentBlock::Text { text, .. }] = content {
-            for (i, (_, proposed)) in rules.iter().enumerate() {
-                if text.lines().any(|line| line.trim() == *proposed) {
-                    found.push(i);
-                }
-            }
-        }
-        found
+        let [ContentBlock::Text { text, .. }] = content else {
+            return Vec::new();
+        };
+        let direct: HashSet<_> = facts::direct_lines(text, &cited).collect();
+        rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, line))| direct.contains(line).then_some(i))
+            .collect()
     };
     let invalid = || CompactionError::InvalidProjection("cannot verify earlier user instructions");
     let mut edits = HashMap::new();

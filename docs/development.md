@@ -170,6 +170,10 @@ cargo test --all-features -p quip-runtime --test turn_execution observer::
 cargo test --all-features -p quip-runtime --test journal_roundtrip observer
 cargo test --all-features -p quip-runtime --lib observer
 cargo test --all-features -p quip-agent --lib observer
+cargo test --all-features -p quip-agent --test executor observer_releases
+cargo test --all-features -p quip-agent --test bridge a_capped_summary
+cargo test --all-features -p quip-agent --test compaction pasted_withdrawals
+cargo test --all-features -p quip-agent --lib historical_rule_recovery
 cargo test --all-features -p quip-tui --lib observer
 ```
 
@@ -187,6 +191,12 @@ goes first. Both requests share one 45-second deadline. A failed memory
 review leaves the original in place until another edit. User input can
 defer a review. Check that the parent receives the input before a retry,
 including when the observer has already posted advice.
+
+A registered wait skips the progress and final audits. A memory edit in
+that group still gets a review. Confirm that both calls settle once, the
+wait remains registered and no extra parent generation starts. A confirmed
+length stop ends the model reservation even if the reply contains an
+unusable tool fragment. With a broken stream the worker must drain first.
 
 Only the executor can append an observer note to this chat. Imported
 notes cannot claim that origin. An intervention resumes the same lease

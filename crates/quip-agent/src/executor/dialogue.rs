@@ -224,16 +224,7 @@ impl Executor {
                 )
                 .await;
             if let Some(pool) = pool {
-                match &mut generation {
-                    Generation::Complete(_) => pool.end(None),
-                    Generation::Interrupted { partial, error }
-                        if error.kind == ErrorKind::Truncated
-                            && partial.finish_reason == Some(quip_models::FinishReason::Length) =>
-                    {
-                        pool.end(None);
-                    }
-                    Generation::Interrupted { error, .. } => pool_refusal(pool, error),
-                }
+                settle_generation(pool, &mut generation);
             }
             if let Some(secrets) = self.secrets.as_deref() {
                 generation.scrub(secrets);

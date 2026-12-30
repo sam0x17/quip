@@ -77,9 +77,20 @@ impl State {
         true
     }
 
+    pub(super) fn has_memory(&self) -> bool {
+        self.memory.is_some()
+    }
+
     pub(super) fn review_final(&self) -> bool {
         self.enabled && !self.reopened
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Boundary {
+    Next,
+    Answer,
+    Wait,
 }
 
 #[derive(PartialEq, Eq)]
@@ -210,9 +221,10 @@ impl Executor {
         lease: RunLease,
         loaded: &LoadedContext,
         state: &mut State,
-        finishing: bool,
+        boundary: Boundary,
         stop: &Cancellation,
     ) -> Result<Outcome, ExecutorError> {
+        let finishing = boundary != Boundary::Next;
         let projection = &loaded.projection;
         let session = loaded.branch.session_id;
         let settings = self.parent_observer(session).await;
@@ -254,12 +266,12 @@ impl Executor {
         if state.memory.is_none() {
             state.memory = snapshot.take();
         }
-        let audit = if finishing {
-            Some(Purpose::Final)
-        } else if state.since_review >= 3 {
-            Some(Purpose::Progress)
-        } else {
-            None
+        let audit = match boundary {
+            Boundary::Answer => Some(Purpose::Final),
+            Boundary::Next if state.since_review >= 3 => Some(Purpose::Progress),
+            // A successful wait yields to the next wake. Only an outstanding
+            // memory edit needs attention before this run ends.
+            Boundary::Next | Boundary::Wait => None,
         };
         let edit = (changed.is_some() && self.notes_access(session, true).await)
             .then_some(Purpose::Memory);

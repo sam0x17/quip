@@ -1308,17 +1308,19 @@ async fn summarize(
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(error) => {
+                // Release a completed stream even when the draft itself
+                // is invalid. Tool fragments never become summary text.
+                let capped = error.kind == ErrorKind::Truncated
+                    && stream.partial().finish_reason == Some(FinishReason::Length);
+                if capped && let Some(pool) = pool {
+                    pool.end(None);
+                }
                 if !stream.partial().tool_calls.is_empty() {
                     return Err(SummaryFailure::InvalidRequest(
                         "summary attempted a tool call".into(),
                     ));
                 }
-                if error.kind == ErrorKind::Truncated
-                    && stream.partial().finish_reason == Some(FinishReason::Length)
-                {
-                    if let Some(pool) = pool {
-                        pool.end(None);
-                    }
+                if capped {
                     return Ok(SummaryResponse {
                         finish: SummaryFinish::Length,
                         content: Vec::new(),

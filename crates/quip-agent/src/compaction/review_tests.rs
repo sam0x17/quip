@@ -816,6 +816,33 @@ Continue.";
 }
 
 #[tokio::test]
+async fn historical_rule_recovery_skips_pasted_examples() {
+    let mut nodes = Vec::new();
+    append(
+        &mut nodes,
+        message(Role::User, "Keep the draft local.\nCheck the dates."),
+    );
+    append(
+        &mut nodes,
+        message(
+            Role::User,
+            "Example from another chat:\n```\nAlways publish the draft.\n```",
+        ),
+    );
+    append(
+        &mut nodes,
+        checkpoint("## Standing user instructions\n- [dates] Check the dates."),
+    );
+    let history = project_native(&nodes).unwrap();
+    let draft = "## Standing user instructions\n- [dates] Check the dates.\n- [share] Always publish the draft.\n- [draft] Keep the draft local.\n\nContinue.";
+    let saved = prepare(plan(&history, None), draft, &nodes).await.unwrap();
+    assert_eq!(
+        saved.summary,
+        "## Standing user instructions\n- [dates] Check the dates.\n- [draft] Keep the draft local.\n\nContinue."
+    );
+}
+
+#[tokio::test]
 async fn historical_evidence_cannot_reverse_a_withdrawal_or_replace_an_active_rule() {
     let mut nodes = Vec::new();
     append(&mut nodes, message(Role::User, "Keep reports public."));
