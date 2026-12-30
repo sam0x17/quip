@@ -945,9 +945,11 @@ impl CoordinatedTools for ModelCoordination {
     }
 
     fn supports_media_setup(&self) -> bool {
-        self.coordination.media.installer.is_some()
-            && self.coordination.saved_settings.is_some()
-            && (self.first_prompt || self.coordination.approvals.attached(self.session))
+        self.coordination.media.installer.is_some() && self.coordination.saved_settings.is_some()
+    }
+
+    fn can_introduce_media_setup(&self) -> bool {
+        self.first_prompt || self.coordination.approvals.attached(self.session)
     }
 
     fn supports_wake_timers(&self) -> bool {

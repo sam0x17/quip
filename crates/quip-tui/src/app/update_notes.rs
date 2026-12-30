@@ -196,6 +196,7 @@ const EDITIONS: &[&[&str]] = &[
         "Quip now reminds agents about their oldest running jobs. Use /ps to see yours.",
         "Setup and updates can install missing rg and jq privately for chat shells.",
     ],
+    &["Reconnecting no longer changes the media tool and breaks prompt caching."],
 ];
 
 pub(super) fn changelog() -> String {

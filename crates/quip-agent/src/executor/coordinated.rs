@@ -260,6 +260,11 @@ pub trait CoordinatedTools: Send + Sync {
         false
     }
 
+    /// Can this chat introduce the interactive setup tool for the first time?
+    fn can_introduce_media_setup(&self) -> bool {
+        self.supports_media_setup()
+    }
+
     /// Only a daemon serving a persistent root chat can deliver future prompts.
     fn supports_wake_timers(&self) -> bool {
         false
@@ -977,9 +982,21 @@ impl Executor {
             && self.coordinated.is_some()
             && self.tool_enabled("agent_list", permissions, filter)
             && self.tool_enabled("agent_result", permissions, filter);
+        // Print-only chats have no approval screen. Once the tool has
+        // been offered, a lapse in mailbox polling must not invalidate
+        // the cached prefix of an unattended turn. All scope checks and
+        // the installer's approval check still apply.
+        let offer_media = existing
+            .iter()
+            .any(|tool| tool.name == ModelTool::MediaSetup.name())
+            || self
+                .coordinated
+                .as_ref()
+                .is_some_and(|host| host.can_introduce_media_setup());
         self.add_tool_changes(
             ModelTool::ALL
                 .into_iter()
+                .filter(|tool| offer_media || !matches!(tool, ModelTool::MediaSetup))
                 .filter(|tool| tool.available(self))
                 .map(|tool| {
                     tool.scoped_definition(

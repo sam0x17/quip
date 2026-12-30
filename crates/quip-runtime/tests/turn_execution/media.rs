@@ -7,7 +7,33 @@ use quip_runtime::{
 };
 use quip_test_support::mcp::StdioScript;
 
-async fn flow(kind: MediaKind, allow: bool, revoke: bool, fresh: bool) {
+enum Opening {
+    Attached,
+    FirstPrompt,
+    Reconnect,
+}
+
+async fn next_turn(client: &mut Client, chat: &Session) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: chat.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(chat, branch.context_revision))),
+        )
+        .await,
+    ))
+}
+
+async fn flow(kind: MediaKind, allow: bool, revoke: bool, opening: Opening) {
     let fixture = Fixture::new();
     let (provider, endpoint) = listener().await;
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
@@ -65,7 +91,7 @@ async fn flow(kind: MediaKind, allow: bool, revoke: bool, fresh: bool) {
     // Keep the owner connection alive during promotion. As in the TUI,
     // the new session has no mailbox poll before the first model request.
     let mut owner = Client::connect(&fixture.paths).await.unwrap();
-    let (chat, first) = if fresh {
+    let (chat, mut first) = if matches!(opening, Opening::FirstPrompt | Opening::Reconnect) {
         let (chat, first) = first_turn::draft(&fixture, &mut owner).await;
         (chat, Some(first))
     } else {
@@ -75,6 +101,62 @@ async fn flow(kind: MediaKind, allow: bool, revoke: bool, fresh: bool) {
         session_id: chat.id,
         gent_secrets: false,
     };
+    let mut detached_tools = None;
+    if matches!(opening, Opening::Reconnect) {
+        // Open interactively and finish a turn before any mailbox poll.
+        // Without a subscriber the next turn has no way to approve setup.
+        let action = ClientAction::StartFirstTurn(Box::new(first.take().unwrap()));
+        let warm = receipt_run(&command(ask(&mut client, action).await));
+        let (mut stream, initial) = request(&provider).await;
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Ready."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        assert_eq!(
+            finished_run(&mut client, warm.id).await.state,
+            RunState::Completed
+        );
+        let away = next_turn(&mut client, &chat).await;
+        let (mut stream, body) = request(&provider).await;
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "media_setup"),
+            "detaching removed media_setup from the cached prefix"
+        );
+        assert!(
+            initial["tools"] == body["tools"],
+            "detaching changed the prompt's tool definitions"
+        );
+        detached_tools = Some(body["tools"].clone());
+        reply(
+            &mut stream,
+            &tool("away", "media_setup", json!({"kind":kind})),
+        )
+        .await;
+        let (mut stream, response) = request(&provider).await;
+        assert!(
+            response["messages"]
+                .to_string()
+                .contains("Open the saved parent chat in the terminal")
+        );
+        assert!(!fixture.paths.state.join("entered").exists());
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"Waiting for your approval."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        assert_eq!(
+            finished_run(&mut client, away.id).await.state,
+            RunState::Completed
+        );
+    }
     let run = if let Some(first) = first {
         let action = ClientAction::StartFirstTurn(Box::new(first));
         receipt_run(&command(ask(&mut client, action).await))
@@ -82,9 +164,15 @@ async fn flow(kind: MediaKind, allow: bool, revoke: bool, fresh: bool) {
         assert!(
             matches!(ask(&mut client,poll()).await,ServerResult::MailboxSummary(m) if m.media_review.is_none())
         );
-        mcp::start_turn(&mut client, &chat).await
+        next_turn(&mut client, &chat).await
     };
     let (mut stream, body) = request(&provider).await;
+    if let Some(tools) = detached_tools {
+        assert!(
+            tools == body["tools"],
+            "attachment changed the prompt's tool definitions"
+        );
+    }
     let has = |body: &Value, name: &str| {
         body["tools"]
             .as_array()
@@ -196,17 +284,22 @@ async fn flow(kind: MediaKind, allow: bool, revoke: bool, fresh: bool) {
 #[tokio::test]
 async fn local_setup_waits_for_the_terminal_then_advertises_both_generators() {
     for kind in [MediaKind::Image, MediaKind::Music] {
-        flow(kind, true, false, false).await;
+        flow(kind, true, false, Opening::Attached).await;
     }
 }
 #[tokio::test]
 async fn declining_or_revoking_permissions_cannot_install() {
-    flow(MediaKind::Image, false, false, false).await;
-    flow(MediaKind::Music, true, true, false).await;
+    flow(MediaKind::Image, false, false, Opening::Attached).await;
+    flow(MediaKind::Music, true, true, Opening::Attached).await;
 }
 
 #[tokio::test]
 async fn the_first_prompt_can_offer_setup_before_the_new_chat_has_a_mailbox_poll() {
-    flow(MediaKind::Image, true, false, true).await;
-    flow(MediaKind::Music, false, false, true).await;
+    flow(MediaKind::Image, true, false, Opening::FirstPrompt).await;
+    flow(MediaKind::Music, false, false, Opening::FirstPrompt).await;
+}
+
+#[tokio::test]
+async fn reconnect_preserves_the_tool_prefix_without_allowing_unattended_media_setup() {
+    flow(MediaKind::Image, false, false, Opening::Reconnect).await;
 }

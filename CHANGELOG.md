@@ -1400,6 +1400,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Reconnecting to a running chat keeps the same media setup tool in the
+  prompt. The engine can reuse cached history across the reconnect.
+  Installation still requires approval in the terminal.
 - Compaction can retry a long recap before it displaces earlier open tasks.
   A nested example can no longer close another task, and an explicit
   cancellation of a task named `x` can precede a Markdown checklist.
