@@ -1060,7 +1060,7 @@ fn owned_directory(path: &Path) -> Result<(), OmlxError> {
 }
 
 /// [`engine_lease`], waiting for a holder that has stopped to let it go.
-async fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
+pub(in crate::engine) async fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
     generations::settled_lease(
         || engine_lease(parent),
         |error| matches!(error, OmlxError::PreviousEngineAlive),

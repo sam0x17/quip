@@ -1948,7 +1948,13 @@ async fn stop_orphan(engine: &ProbeEngine, state: &Path) -> std::io::Result<()> 
     // lease protects the generation even if we cannot read its PID.
     let root = state.join("managed-omlx");
     let _lease = if engine.generation.starts_with(&root) && root.try_exists()? {
-        Some(crate::engine::omlx::engine_lease(&root).map_err(std::io::Error::other)?)
+        // The process can disappear from the process table just before
+        // its last descriptor closes. Use the same bounded wait as startup.
+        Some(
+            crate::engine::omlx::settled_engine_lease(&root)
+                .await
+                .map_err(std::io::Error::other)?,
+        )
     } else {
         None
     };

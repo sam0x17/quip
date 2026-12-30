@@ -338,6 +338,30 @@ fn discard_keeps_the_dismissal_key_visible() {
 }
 
 #[test]
+fn typing_after_a_large_plain_paste_skips_the_fragment_map() {
+    let mut app = crate::app::tests::attached();
+    let line = format!("{}\n", "x".repeat(63));
+    let size = 1 << 20;
+    app.editor.insert(&line.repeat(size / line.len())).unwrap();
+    app.editor.type_character('z').unwrap();
+    let columns = app.editor_columns(109);
+    let plain = app.draft_view(columns, 12);
+    assert_eq!(plain.source.capacity(), 0);
+    assert!(plain.selected.is_empty());
+    assert_eq!(plain.cursor, (1, 11));
+    let mapped = app
+        .editor
+        .display_with_source(columns.layout, 12, columns.cursor_column());
+    assert_eq!(mapped.lines, plain.lines);
+    assert_eq!(mapped.cursor, plain.cursor);
+    assert_eq!(
+        mapped.source.iter().map(Vec::len).sum::<usize>(),
+        11 * 63 + 1
+    );
+    assert_eq!(mapped.source[11], [(size, 0..1)]);
+}
+
+#[test]
 fn only_live_fragments_are_marked_after_tabs_wide_text_and_wrapping() {
     use crate::editor::Editor;
 
@@ -348,7 +372,7 @@ fn only_live_fragments_are_marked_after_tabs_wide_text_and_wrapping() {
     let mut editor = Editor::new();
     editor.set_text(&draft).unwrap();
     for width in [1, 4, 7, 80] {
-        let view = editor.display(width, 80);
+        let view = editor.display_with_source(width, 80, false);
         let mut marked = String::new();
         for (text, source) in view.lines.into_iter().zip(view.source) {
             let line = highlight(text.clone(), &source, &[(live.clone(), Syntax::Inline)]);

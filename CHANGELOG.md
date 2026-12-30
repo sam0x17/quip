@@ -1073,6 +1073,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- When you type after a large paste, the editor reuses measured character
+  widths and skips the source map unless the draft has protected text.
 - Quip asks agents to put standing preferences first in chat memory, look up
   past decisions and replace outdated notes. When space is tight, Quip drops
   the preview before the file path and guidance.
@@ -1415,6 +1417,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- In a one-column editor, clicking any row of a wrapped tab now places
+  the cursor before the tab.
+- On macOS, recovery after an interrupted probe waits up to a second for
+  oMLX to release the engine lock. If the lock stays held, Quip preserves
+  the probe files and reports that recovery could not finish.
 - Reconnecting to a running chat keeps the same media setup tool in the
   prompt. The engine can reuse cached history across the reconnect.
   Installation still requires approval in the terminal.

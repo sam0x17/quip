@@ -210,6 +210,10 @@ const EDITIONS: &[&[&str]] = &[
         "A new /goal can take over after the current reply or tool group.",
         "Use /goal clear to remove a waiting goal.",
     ],
+    &[
+        "The editor does less work on each keystroke after a large paste.",
+        "On Mac, Quip gives an exiting oMLX probe time to release its lock.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

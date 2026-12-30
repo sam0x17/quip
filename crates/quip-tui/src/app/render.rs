@@ -615,6 +615,24 @@ impl App {
         surface
     }
 
+    fn draft_view(
+        &self,
+        columns: super::preferences::EditorColumns,
+        height: u16,
+    ) -> crate::editor::EditorView {
+        // Only a draft with bindings may need a source map. Check their
+        // validity and expiry later, when applying the decorations.
+        #[cfg(any(test, feature = "native-secrets"))]
+        if self.protected.reserved() {
+            return self.editor.display_with_source(
+                columns.layout,
+                height,
+                columns.cursor_column(),
+            );
+        }
+        columns.view(&self.editor, height)
+    }
+
     fn layout_surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.model_tab = None;
         self.view.job_rows.clear();
@@ -929,7 +947,7 @@ impl App {
             width
         };
         let columns = self.editor_columns(editor_width);
-        let mut view = columns.view(&self.editor, max_visible_lines);
+        let mut view = self.draft_view(columns, max_visible_lines);
         let lines_count = view.lines.len() as u16;
         let working = self.is_working();
         let mut dock = vec![Line::raw("")];
@@ -1098,6 +1116,7 @@ impl App {
         let marks = self.protected.decorations(&self.editor);
         #[cfg(any(test, feature = "native-secrets"))]
         if !marks.is_empty() {
+            debug_assert_eq!(view.source.len(), view.lines.len());
             dock.extend(
                 std::mem::take(&mut view.lines)
                     .into_iter()

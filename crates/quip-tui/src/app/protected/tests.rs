@@ -225,6 +225,40 @@ async fn sealed_paste_shows_syntax_without_mutating_wrapped_labels_or_selection(
 }
 
 #[tokio::test]
+async fn draft_highlighting_tracks_bindings_across_expiry_copy_and_undo() {
+    fn highlighted(app: &mut App, label: &str) -> bool {
+        let lines = app.composed_lines(100, 16);
+        let draft = lines
+            .iter()
+            .find(|line| line.to_string().contains(label))
+            .expect("the label stays visible");
+        draft
+            .spans
+            .iter()
+            .any(|span| span.content == label && span.style.fg == Some(Color::Red))
+    }
+
+    for case in 0..3 {
+        let mut t = Fixture::new(super::super::tests::attached());
+        enter(&mut t, true).await;
+        let label = t.app.editor.text().to_owned();
+        assert!(highlighted(&mut t.app, &label));
+        match case {
+            0 => {
+                let expiry = t.app.protected.field.next_expiry().unwrap();
+                t.app.protected.field.expire(expiry);
+            }
+            1 => t.app.editor = t.app.editor.clone(),
+            _ => {
+                t.app.editor.insert("!").unwrap();
+                t.app.editor.undo();
+            }
+        }
+        assert!(!highlighted(&mut t.app, &label));
+    }
+}
+
+#[tokio::test]
 async fn mixed_paste_is_atomic_and_remapped_typeahead_stays_text() {
     let mut app = super::super::tests::attached();
     app.set_keymap(Keymap::test_bindings(&[(KeyAction::TuiInputSubmit, "z")]));

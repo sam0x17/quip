@@ -19,9 +19,11 @@ pub use config::{
 };
 pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::clean_cache;
+#[cfg(test)]
 pub(super) use managed::engine_lease;
 #[cfg(target_os = "macos")]
 pub use managed::exclude_existing_caches;
+pub(super) use managed::settled_engine_lease;
 pub(crate) use managed::{
     ChildLoad, ManagedInference, ManagedRoute, installed_models, plan_has_peers,
 };

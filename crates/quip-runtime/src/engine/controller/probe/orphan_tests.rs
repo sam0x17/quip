@@ -113,6 +113,32 @@ async fn only_a_directory_inside_a_probe_directory_is_removed() {
 }
 
 #[tokio::test]
+async fn an_exiting_probe_can_release_its_omlx_lease_during_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let path = generation(root.path(), "probe-releasing");
+    let engine = ProbeEngine {
+        pid: u32::MAX,
+        start_time: 0,
+        executable: PathBuf::from("/bin/sh"),
+        generation: path.parent().unwrap().to_owned(),
+    };
+    let lease = crate::engine::omlx::engine_lease(&root.path().join("managed-omlx")).unwrap();
+    let recovery = stop_orphan(&engine, root.path());
+    tokio::pin!(recovery);
+    // Force a contended first attempt, without relying on scheduling or
+    // guessing how long the previous process needs to finish exiting.
+    tokio::select! {
+        biased;
+        result = &mut recovery => panic!("recovery finished with the lease still held: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(path.join("settings.json").exists());
+    drop(lease);
+    recovery.await.unwrap();
+    assert!(!engine.generation.exists());
+}
+
+#[tokio::test]
 async fn a_probe_without_a_matching_process_keeps_its_directory_until_the_omlx_lease_returns() {
     let root = tempfile::tempdir().unwrap();
     let path = generation(root.path(), "probe-held");

@@ -169,7 +169,8 @@ struct EditHistory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EditorView {
     pub lines: Vec<String>,
-    /// Source grapheme byte and the corresponding rendered byte span.
+    /// Source grapheme byte and rendered byte span for protected highlighting.
+    /// Empty unless the caller requested a map.
     #[cfg(any(test, feature = "native-secrets"))]
     pub source: Vec<Vec<(usize, Range<usize>)>>,
     /// Zero-based display coordinates within `lines`, in terminal cells.
@@ -816,7 +817,7 @@ impl Editor {
                 break;
             }
             let grapheme = cache.grapheme(&self.text, position.byte);
-            position.advance(grapheme, width, |_, _| {});
+            position.advance(grapheme, width, |_, _, _| {});
         }
         let Some(selected) = selected else {
             return false;
@@ -1109,7 +1110,7 @@ impl Editor {
     /// Sparse checkpoints make repeated frames and edits near the cursor local;
     /// a cold view starts only a few logical lines before the cursor when possible.
     pub fn display(&self, width: u16, height: u16) -> EditorView {
-        self.view(width, height, false)
+        self.view::<false>(width, height, false)
     }
 
     /// [`Editor::display`] for a caller that keeps one more column after
@@ -1119,10 +1120,26 @@ impl Editor {
     /// a row, and the arrow keys treat it as on that row, as the upstream
     /// `layoutText` and visual line map do.
     pub fn display_with_cursor_column(&self, width: u16, height: u16) -> EditorView {
-        self.view(width, height, true)
+        self.view::<false>(width, height, true)
     }
 
-    fn view(&self, width: u16, height: u16, cursor_column: bool) -> EditorView {
+    /// Include the source of each visible fragment for protected highlighting.
+    #[cfg(any(test, feature = "native-secrets"))]
+    pub(crate) fn display_with_source(
+        &self,
+        width: u16,
+        height: u16,
+        cursor_column: bool,
+    ) -> EditorView {
+        self.view::<true>(width, height, cursor_column)
+    }
+
+    fn view<const MAP_SOURCE: bool>(
+        &self,
+        width: u16,
+        height: u16,
+        cursor_column: bool,
+    ) -> EditorView {
         if width == 0 || height == 0 {
             return EditorView {
                 lines: Vec::new(),
@@ -1145,42 +1162,42 @@ impl Editor {
         let mut lines = Vec::<String>::new();
         #[cfg(any(test, feature = "native-secrets"))]
         let mut source = Vec::new();
-        let mut columns = Vec::<u16>::new();
         let mut selected = Vec::<(u16, Range<u16>)>::new();
         while position.byte < self.text.len() {
             if position.cursor(width).0 >= stop {
                 break;
             }
-            let chosen = selection
-                .as_ref()
-                .is_some_and(|range| range.contains(&position.byte));
-            #[cfg(any(test, feature = "native-secrets"))]
             let byte = position.byte;
-            let grapheme = cache.grapheme(&self.text, position.byte);
-            position.advance(grapheme, width, |row, fragment| {
+            let grapheme = cache.grapheme(&self.text, byte);
+            position.advance(grapheme, width, |row, fragment, cells| {
                 if (start..stop).contains(&row) {
                     let index = row - start;
                     while lines.len() <= index {
                         lines.push(String::new());
                         #[cfg(any(test, feature = "native-secrets"))]
-                        source.push(Vec::new());
-                        columns.push(0);
+                        if MAP_SOURCE {
+                            source.push(Vec::new());
+                        }
                     }
                     #[cfg(any(test, feature = "native-secrets"))]
-                    {
+                    if MAP_SOURCE {
                         let from = lines[index].len();
                         source[index].push((byte, from..from + fragment.len()));
                     }
                     lines[index].push_str(fragment);
-                    let from = columns[index];
-                    columns[index] += fragment.width() as u16;
-                    if chosen && columns[index] > from {
+                    if selection
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&byte))
+                        && !cells.is_empty()
+                    {
                         let row = index as u16;
+                        let from = cells.start as u16;
+                        let end = cells.end as u16;
                         match selected.last_mut() {
                             Some((last, cells)) if *last == row && cells.end == from => {
-                                cells.end = columns[index];
+                                cells.end = end;
                             }
-                            _ => selected.push((row, from..columns[index])),
+                            _ => selected.push((row, from..end)),
                         }
                     }
                 }
@@ -1190,7 +1207,9 @@ impl Editor {
         while lines.len() < (rows.saturating_sub(start)).min(height) {
             lines.push(String::new());
             #[cfg(any(test, feature = "native-secrets"))]
-            source.push(Vec::new());
+            if MAP_SOURCE {
+                source.push(Vec::new());
+            }
         }
         EditorView {
             lines,
@@ -1271,7 +1290,7 @@ impl Editor {
         let mut position = cache.points[checkpoint.saturating_sub(1)];
         while position.byte < self.text.len() && position.cursor(width).0 < row {
             let grapheme = cache.grapheme(&self.text, position.byte);
-            position.advance(grapheme, width, |_, _| {});
+            position.advance(grapheme, width, |_, _, _| {});
         }
         position.byte
     }
@@ -1334,19 +1353,20 @@ impl Editor {
             else {
                 break;
             };
-            if grapheme != "\n" {
-                // A grapheme that did not fit at a row's end is drawn on the next row.
-                for (row, cells) in position.drawn(grapheme, width) {
-                    if row == target {
-                        exact = exact.or(cells.contains(&column).then_some(position.byte));
-                        row_end = row_end.max(cells.end);
+            // Hit the same cells that rendering and selection use, even
+            // when a tab spans more than two narrow rows.
+            let byte = position.byte;
+            position.advance(grapheme, width, |row, _, cells| {
+                if row == target {
+                    if cells.contains(&column) {
+                        exact = Some(byte);
                     }
+                    row_end = row_end.max(cells.end);
                 }
-                if exact.is_some() {
-                    break;
-                }
+            });
+            if exact.is_some() {
+                break;
             }
-            position.advance(grapheme, width, |_, _| {});
         }
         // Below the last row: the end of the text.
         let byte = exact.or(hit).unwrap_or(self.text.len());
@@ -1551,33 +1571,25 @@ impl Position {
         }
     }
 
-    /// The cells where [`Position::advance`] draws `grapheme`: a row and its columns, and a
-    /// second row for a tab that wraps.
-    fn drawn(self, grapheme: &str, width: usize) -> [(usize, Range<usize>); 2] {
-        let (mut row, mut column) = (self.row, self.column);
-        if column == width {
-            row += 1;
-            column = 0;
+    /// Measure a non-tab glyph once. Zero-width clusters need a separate
+    /// dotted circle, which occupies one cell in both rendering and hit testing.
+    fn glyph(grapheme: &str, width: usize) -> (&str, usize) {
+        if grapheme.len() <= MAX_RENDER_GRAPHEME_BYTES {
+            let cells = grapheme.width();
+            if cells <= width {
+                return (grapheme, cells);
+            }
         }
-        if grapheme == "\t" {
-            let spaces = cell_width(grapheme, column);
-            let first = spaces.min(width - column);
-            return [(row, column..column + first), (row + 1, 0..spaces - first)];
-        }
-        let cells = cell_width(grapheme, column);
-        let cells = if grapheme.len() > MAX_RENDER_GRAPHEME_BYTES || cells > width {
-            1
-        } else {
-            cells
-        };
-        if column + cells > width {
-            row += 1;
-            column = 0;
-        }
-        [(row, column..column + cells), (row, column..column)]
+        ("�", 1)
     }
 
-    fn advance(&mut self, grapheme: &str, width: usize, mut write: impl FnMut(usize, &str)) {
+    /// Share measured cells with rendering, selection and mouse hit testing.
+    fn advance(
+        &mut self,
+        grapheme: &str,
+        width: usize,
+        mut write: impl FnMut(usize, &str, Range<usize>),
+    ) {
         self.byte += grapheme.len();
         if grapheme == "\n" {
             self.row += 1;
@@ -1597,26 +1609,22 @@ impl Position {
                     self.row += 1;
                     self.column = 0;
                 }
-                write(self.row, " ");
+                write(self.row, " ", self.column..self.column + 1);
                 self.column += 1;
             }
             return;
         }
-        let cells = cell_width(grapheme, self.column);
-        let (rendered, cells) = if grapheme.len() > MAX_RENDER_GRAPHEME_BYTES || cells > width {
-            ("�", 1)
-        } else {
-            (grapheme, cells)
-        };
-        if self.column + cells > width {
+        let (rendered, cells) = Self::glyph(grapheme, width);
+        if self.column + cells.max(1) > width {
             self.row += 1;
             self.column = 0;
         }
-        if rendered.width() == 0 {
+        if cells == 0 {
             // An isolated combining cluster must not modify a border cell.
-            write(self.row, "◌");
+            write(self.row, "◌", self.column..self.column + 1);
+            self.column += 1;
         }
-        write(self.row, rendered);
+        write(self.row, rendered, self.column..self.column + cells);
         self.column += cells;
     }
 }
@@ -1660,7 +1668,7 @@ impl LayoutCache {
         let mut position = self.points[checkpoint.saturating_sub(1)];
         while position.byte < byte {
             let grapheme = self.grapheme(text, position.byte);
-            position.advance(grapheme, self.width, |_, _| {});
+            position.advance(grapheme, self.width, |_, _, _| {});
             if position
                 .byte
                 .saturating_sub(self.points.last().expect("initialized cache").byte)
@@ -1989,6 +1997,67 @@ mod tests {
         editor.set_text("abcd").unwrap();
         assert_eq!(editor.display(4, 2).cursor, (0, 1));
         assert_eq!(editor.display(4, 2).lines, ["abcd", ""]);
+    }
+
+    #[test]
+    fn mapping_fragments_preserves_lines_cursor_and_selection() {
+        let mut editor = Editor::new();
+        for text in ["", "abcd", "abcd\n\n", "a\t界b\ne\u{301}👩‍💻", "\u{301}\tx"] {
+            editor.set_text(text).unwrap();
+            let end = editor.text().len();
+            for (anchor, cursor) in [(end, end), (0, end), (end, 0)] {
+                editor.select(anchor, cursor);
+                for (width, height) in [(0, 2), (2, 0), (1, 1), (3, 2), (4, 3), (20, 8)] {
+                    for cursor_column in [false, true] {
+                        let plain = if cursor_column {
+                            editor.display_with_cursor_column(width, height)
+                        } else {
+                            editor.display(width, height)
+                        };
+                        let mut mapped = editor.display_with_source(width, height, cursor_column);
+                        assert_eq!(plain.source.capacity(), 0);
+                        assert_eq!(mapped.source.len(), mapped.lines.len());
+                        mapped.source.clear();
+                        assert_eq!(plain, mapped);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_columns_restart_after_a_wrapped_tab_and_blank_row() {
+        let mut editor = Editor::new();
+        editor.set_text("a\t界\n\nxy").unwrap();
+        editor.select(1, editor.text().len());
+        assert_eq!(
+            editor.display(3, 4).selected,
+            [(0, 1..3), (1, 0..3), (3, 0..2)]
+        );
+    }
+
+    #[test]
+    fn a_single_cell_tracks_combining_marks_split_tabs_and_replacements() {
+        let mut editor = Editor::new();
+        editor.set_text("\u{301}\t界").unwrap();
+        editor.select(0, editor.text().len());
+        let view = editor.display_with_source(1, 6, true);
+        assert_eq!(view.lines, ["◌\u{301}", " ", " ", " ", " ", "�"]);
+        assert_eq!(view.cursor, (1, 5));
+        assert_eq!(view.source[0], [(0, 0..3), (0, 3..5)]);
+        for row in &view.source[1..5] {
+            assert_eq!(row.as_slice(), &[(2, 0..1)]);
+        }
+        assert_eq!(view.source[5], [(3, 0..3)]);
+        assert_eq!(
+            view.selected,
+            (0..6).map(|row| (row, 0..1)).collect::<Vec<_>>()
+        );
+        for (row, byte) in [0, 2, 2, 2, 2, 3].into_iter().enumerate() {
+            let hit = editor.click((1, 6, true), row as i32, 0, false);
+            assert_eq!(hit.byte, byte, "row {row}");
+            assert!(!hit.past_end);
+        }
     }
 
     #[test]
