@@ -152,7 +152,7 @@ macro_rules! replies_to_awaited {
 /// completion, failure or cancellation, a pause by Quip (after an unknown
 /// outcome, or because its chat could not run), mail that will not be read,
 /// a wait that timed out, a question nobody would answer, a reminder of one
-/// and monitor output or a job ending need their recipient's attention. See
+/// and monitor output or job notices need their recipient's attention. See
 /// `delivery::chatter_kind`, which must agree.
 macro_rules! chatter_mail {
     () => {
@@ -161,7 +161,7 @@ macro_rules! chatter_mail {
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
                       NOT IN ('completed','failed','cancelled','undelivered','held',
-                              'wait_timed_out','cycle','reminder','monitor','job_exited','job_lost')
+                              'wait_timed_out','cycle','reminder','monitor','job_running','job_exited','job_lost')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '')
                                IN ('system','environment'))))"
@@ -807,6 +807,16 @@ impl Store {
     /// other, and reminders otherwise. Returns when the next notice is due,
     /// for the scheduler's timer. A retry sends nothing twice.
     pub fn send_due_agent_notices(&mut self, now: TimestampMs) -> Result<Option<TimestampMs>> {
+        self.send_due_agent_notices_with_jobs(now, 0)
+    }
+
+    /// Also schedule reminders for detached shell commands. Zero disables
+    /// these reminders without affecting wake timers or job completion mail.
+    pub fn send_due_agent_notices_with_jobs(
+        &mut self,
+        now: TimestampMs,
+        minutes: u16,
+    ) -> Result<Option<TimestampMs>> {
         sql_integer(now)?;
         if !schema_available(&self.connection)? {
             return Ok(None);
@@ -815,7 +825,10 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next = obligations::send_due(&tx, &limits, now)?;
+        let mut next = obligations::send_due(&tx, &limits, now)?;
+        if let Some(due) = jobs::remind(&tx, &limits, now, minutes)? {
+            next = Some(next.map_or(due, |other| other.min(due)));
+        }
         crate::txn::commit(tx, "agent.send_notices", self.path.as_deref())?;
         Ok(next)
     }

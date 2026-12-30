@@ -122,6 +122,184 @@ fn recall_refreshes_a_clean_copy_and_keeps_a_conflicting_edit_private() {
 }
 
 #[test]
+fn observer_edits_replace_both_private_copies_and_advance_the_baseline() {
+    let (_temp, memory, id, path) = fixture();
+    let original = "- Stable\n- Obsolete\n";
+    let revised = "- Stable\n";
+    let copy = memory.session_working(id).unwrap();
+    assert!(copy.refine("", original, || true).is_err());
+    assert!(!path.exists());
+    fs::write(copy.path(), original).unwrap();
+    copy.flush().unwrap();
+    copy.refine(original, revised, || true).unwrap();
+    for file in [copy.path(), &path.join(NOTES)] {
+        assert_eq!(fs::read_to_string(file).unwrap(), revised);
+        assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+    }
+    assert!(copy.refine(original, "stale", || true).is_err());
+    fs::write(copy.path(), "Correction").unwrap();
+    copy.settle(|| true);
+    assert!(copy.refine("Correction", "late", || true).is_err());
+    assert_eq!(memory.read(id).unwrap(), "Correction");
+}
+
+#[test]
+fn observer_edits_preserve_pending_local_changes_and_newer_saved_notes() {
+    let (_temp, memory, id, _) = fixture();
+    memory.save(id, "", "Original").unwrap();
+    let copy = memory.working(id).unwrap();
+    let checks = std::cell::Cell::new(0);
+    let allowed = || {
+        if checks.replace(1) == 1 {
+            fs::write(copy.path(), "Editing").unwrap();
+        }
+        true
+    };
+    assert!(copy.refine("Original", "Proposal", allowed).is_err());
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Editing");
+    assert_eq!(memory.read(id).unwrap(), "Original");
+
+    fs::write(copy.path(), "Original").unwrap();
+    memory.save(id, "Original", "Newer").unwrap();
+    assert!(copy.refine("Original", "Proposal", || true).is_err());
+    assert!(copy.refine("Original", "Newer", || true).is_err());
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Original");
+    copy.settle(|| true);
+    assert_eq!(memory.read(id).unwrap(), "Newer");
+}
+
+// Edit the working file at the permission check between publication and
+// refresh. No timer or watcher scheduling is needed to hit this window.
+fn edit_during_observer_refresh(copy: &Working, saved: &std::path::Path) {
+    copy.refine("Original", "Published", || {
+        if fs::read_to_string(saved).unwrap() == "Published" {
+            fs::write(copy.path(), "Later edit").unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Later edit");
+    assert_eq!(fs::read_to_string(saved).unwrap(), "Published");
+}
+
+#[test]
+fn observer_refresh_preserves_a_later_local_edit_through_settlement_and_reuse() {
+    let (_temp, memory, id, path) = fixture();
+    memory.save(id, "", "Original").unwrap();
+    let copy = memory.session_working(id).unwrap();
+    edit_during_observer_refresh(&copy, &path.join(NOTES));
+    // Recall cannot discard pending local work.
+    assert_eq!(copy.notes().unwrap_err(), CONFLICT);
+    copy.settle(|| true);
+    copy.park();
+    assert_eq!(memory.read(id).unwrap(), "Later edit");
+    let next = memory.session_working(id).unwrap();
+    assert_eq!(next.path(), copy.path());
+    assert_eq!(fs::read_to_string(next.path()).unwrap(), "Later edit");
+}
+
+#[test]
+fn observer_refresh_does_not_advance_past_another_writers_save() {
+    let (_temp, memory, id, path) = fixture();
+    memory.save(id, "", "Original").unwrap();
+    let copy = memory.working(id).unwrap();
+    edit_during_observer_refresh(&copy, &path.join(NOTES));
+    memory.save(id, "Published", "Other writer").unwrap();
+    assert_eq!(copy.flush().unwrap_err(), CONFLICT);
+    assert_eq!(copy.notes().unwrap_err(), CONFLICT);
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Later edit");
+    copy.settle(|| true);
+    assert_eq!(memory.read(id).unwrap(), "Other writer");
+}
+
+#[test]
+fn observer_confirms_a_visible_rename_after_an_ambiguous_write_error() {
+    for durable in [true, false] {
+        let (_temp, memory, id, path) = fixture();
+        memory.save(id, "", "Original").unwrap();
+        let copy = memory.working(id).unwrap();
+        let scope = if durable {
+            path.as_path()
+        } else {
+            copy.path().parent().unwrap()
+        };
+        let fault = FaultPlan::new()
+            .at(
+                "settings.write.after_rename/MEMORY.md",
+                Action::Error(Errno::Enospc),
+            )
+            .scoped(scope)
+            .install();
+        copy.refine("Original", "Published", || true).unwrap();
+        assert_eq!(fault.hits("settings.write.after_rename"), 1);
+        drop(fault);
+        assert_eq!(memory.read(id).unwrap(), "Published");
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Published");
+        assert_eq!(copy.notes().unwrap(), "Published");
+        fs::write(copy.path(), "Later edit").unwrap();
+        copy.flush().unwrap();
+        assert_eq!(memory.read(id).unwrap(), "Later edit");
+    }
+}
+
+#[test]
+fn observer_edits_survive_a_failed_refresh_of_the_disposable_file() {
+    let (_temp, memory, id, _) = fixture();
+    memory.save(id, "", "Original").unwrap();
+    let copy = memory.working(id).unwrap();
+    let fault = FaultPlan::new()
+        .at(
+            "settings.write.before_rename/MEMORY.md",
+            Action::Error(Errno::Enospc),
+        )
+        .scoped(copy.path().parent().unwrap())
+        .install();
+    copy.refine("Original", "Saved", || true).unwrap();
+    assert_eq!(fault.hits("settings.write.before_rename"), 1);
+    drop(fault);
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Original");
+    copy.flush().unwrap();
+    assert_eq!(copy.notes().unwrap(), "Saved");
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Saved");
+}
+
+#[test]
+fn observer_edits_recheck_permission_secrets_and_storage_before_publication() {
+    let (_temp, memory, id, path) = fixture();
+    let (memory, vault) = active_fixture(memory);
+    memory.save(id, "", "Original").unwrap();
+    let copy = memory.working(id).unwrap();
+    let allowed = std::cell::Cell::new(true);
+    assert!(
+        copy.refine("Original", "Denied", || allowed.replace(false))
+            .is_err()
+    );
+    let reference = mark(&vault, "/fixture-value");
+    for invalid in [
+        "Keep /fixture-value",
+        "password=synthetic-fixture",
+        "control\0",
+    ] {
+        assert!(copy.refine("Original", invalid, || true).is_err());
+    }
+    let fault = FaultPlan::new()
+        .at(
+            "settings.write.before_rename/MEMORY.md",
+            Action::Error(Errno::Enospc),
+        )
+        .scoped(&path)
+        .install();
+    assert!(copy.refine("Original", "Unpublished", || true).is_err());
+    assert_eq!(fault.hits("settings.write.before_rename"), 1);
+    drop(fault);
+    assert!(vault.clear(&reference));
+    assert!(copy.refine("Original", "Revoked", || true).is_err());
+    copy.settle(|| true);
+    assert_eq!(fs::read_to_string(copy.path()).unwrap(), "Original");
+    assert_eq!(memory.read(id).unwrap(), "Original");
+}
+
+#[test]
 fn working_copies_detect_conflicts_nonfiles_and_unsafe_updates() {
     let (temp, memory, id, _path) = fixture();
     let first = memory.working(id).unwrap();

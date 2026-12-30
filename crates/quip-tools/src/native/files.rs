@@ -467,6 +467,7 @@ pub(crate) fn edit(
         }
         let Some((start, second)) = first_two(&normalized, &old) else {
             let hint = edit_diagnostics::missing(
+                &path,
                 original,
                 &normalized,
                 &old,

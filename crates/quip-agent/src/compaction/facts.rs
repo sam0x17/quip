@@ -382,6 +382,21 @@ pub(super) fn accepted_rules(summary: &str) -> Vec<Entry<'_>> {
     Handoff::parse(summary).unwrap_or_default().rules
 }
 
+/// Keep the canonical leading sections and any generated reminders or
+/// outcome reports outside the observer's editable text.
+pub(super) fn narrative(summary: &str) -> Option<&str> {
+    let rest = Handoff::parse(summary)?.rest;
+    let end = rest
+        .split_inclusive('\n')
+        .take_while(|line| {
+            !line.starts_with("Reported change for [")
+                && !line.starts_with("Pending list incomplete.")
+        })
+        .map(str::len)
+        .sum::<usize>();
+    Some(&rest[..end])
+}
+
 /// New standing rules, replacements and withdrawals need an exact line
 /// from the native user in the newly covered messages. Historical quotes
 /// cannot bring back a forgotten rule. Work and facts may be summarized.

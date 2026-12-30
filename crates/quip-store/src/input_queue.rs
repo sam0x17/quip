@@ -84,7 +84,8 @@ impl Store {
         let mut statement = self.connection.prepare(&format!(
             "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END,
                     json_extract(record, '$.workspace_session') IS NOT NULL,
-                    json_extract(record, '$.reply_during_tool.text')
+                    json_extract(record, '$.reply_during_tool.text'),
+                    COALESCE(json_extract(record, '$.reply_during_tool.observer_for') = id, 0)
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -100,6 +101,7 @@ impl Store {
                 .transpose()
                 .map_err(|_| StoreError::Corrupt("invalid queued goal ID".into()))?;
             previews.push(QueuedInputPreview {
+                observer_reply: row.get(6)?,
                 reply_during_tool: row.get(5)?,
                 waiting_for_workspace: row.get(4)?,
                 id: Some(id),
@@ -147,9 +149,11 @@ impl Store {
     /// with steering only when both modes are [`QueueMode::All`]. Otherwise,
     /// take the first eligible kind according to its own mode.
     ///
-    /// At a final boundary All flushes the whole eligible batch. Mid-turn
-    /// steering takes the longest prefix whose text and attached text files
-    /// fit `max_batch_bytes`, always at least the first, with images alone.
+    /// An observer question is delivered alone at every boundary. At a
+    /// final boundary All flushes the eligible batch up to the next
+    /// observer question. Mid-turn steering takes the longest prefix whose
+    /// text and attached text files fit `max_batch_bytes`, always at least
+    /// the first, with images alone.
     /// Each input becomes its own user message with its original node ID,
     /// and the queue changes once.
     ///
@@ -243,7 +247,8 @@ impl Store {
 
 /// A fresh prompt replacing a blocked or interrupted chat must follow what the user
 /// already sent, even if the old turn never reached a delivery boundary.
-/// Deliver all branch steering in display order, then ordinary follow-ups.
+/// Deliver the parent's branch steering in display order, then ordinary
+/// follow-ups. Questions for the observer need their own delivery boundary.
 /// Only a follow-up can be reserved for a goal.
 pub(super) fn append_before_prompt(
     c: &Connection,
@@ -272,13 +277,15 @@ pub(super) fn append_before_prompt(
         ),
         [run.branch_id.to_string()],
     )?;
-    if answered || !queued.is_empty() {
-        // A verbatim resubmission already delivers one held-goal message.
-        // Remove it in this batch so the queue changes only once.
-        if let Some(id) = retyped_steering(c, run.session_id, run.branch_id, message)? {
-            queued.retain(|input| input.id != id);
-            remove_input(c, run.branch_id, id)?;
-        }
+    // A verbatim resubmission already delivers one held-goal message.
+    // Remove it in this batch so the queue changes only once.
+    let retyped = retyped_steering(c, run.session_id, run.branch_id, message)?;
+    if let Some(id) = retyped {
+        queued.retain(|input| input.id != id);
+        remove_input(c, run.branch_id, id)?;
+    }
+    before_fresh_prompt(&mut queued, message);
+    if answered || retyped.is_some() || !queued.is_empty() {
         append_inputs(c, run, queued, blobs, now)?;
     }
     Ok(())
@@ -898,7 +905,7 @@ fn batch(
     };
     let mix = delivery.steering == QueueMode::All && delivery.follow_up == QueueMode::All;
     let last_priority = if mix { max_priority } else { head };
-    let inputs: Vec<QueuedInput> = records(
+    let mut inputs: Vec<QueuedInput> = records(
         c,
         &format!(
             "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
@@ -907,6 +914,7 @@ fn batch(
         ),
         params![branch.to_string(), last_priority, limit, recipient],
     )?;
+    one_recipient(&mut inputs);
     if final_response {
         return Ok(inputs);
     }
@@ -922,6 +930,42 @@ fn batch(
         taken += 1;
     }
     Ok(inputs.into_iter().take(taken).collect())
+}
+
+// An addressed question has its own recipient. Leave any later
+// messages for the next delivery, including in all-at-once mode.
+fn one_recipient(inputs: &mut Vec<QueuedInput>) {
+    if let Some(index) = inputs.iter().position(observer_question) {
+        inputs.truncate(index.max(1));
+    }
+}
+
+// BeginTurn appends a new prompt immediately after this batch. The
+// observer sees only a question at the tail. Keep unanswered questions
+// queued for separate delivery, or the whole queue if the new prompt
+// itself asks the observer and can finish without a parent response.
+fn before_fresh_prompt(inputs: &mut Vec<QueuedInput>, message: &Message) {
+    if matches!(message.content.as_slice(),
+        [ContentBlock::Text { text, .. }] if asks_observer(text))
+    {
+        inputs.clear();
+    } else {
+        inputs.retain(|input| !observer_question(input));
+    }
+}
+
+// Use the same text as delivery. A file, stored preview or attachment
+// cannot provide a command. Never inspect the text of a model reply here.
+fn observer_question(input: &QueuedInput) -> bool {
+    input.attachments.is_empty()
+        && matches!(input.expanded.as_ref().unwrap_or(&input.text),
+            QueuedBody::Inline(text) if asks_observer(text))
+}
+
+fn asks_observer(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("/observer ")
+        .is_some_and(|question| !question.trim().is_empty())
 }
 
 /// The bytes of text `input` adds to the context: its text, or its

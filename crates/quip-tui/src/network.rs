@@ -194,6 +194,11 @@ pub(crate) enum Action {
         session_id: SessionId,
         reply: tokio::sync::oneshot::Sender<Result<quip_types::PromptInspection, String>>,
     },
+    ObserverSettings {
+        session_id: SessionId,
+        change: Option<ObserverSettings>,
+        reply: tokio::sync::oneshot::Sender<Result<ObserverSettings, String>>,
+    },
     /// `/reload` for the attached chat: restarts its extensions and reloads
     /// its resources in the daemon. The answer arrives as
     /// [`Update::Reloaded`].
@@ -2204,6 +2209,30 @@ impl Worker {
             .await;
             return Ok(());
         }
+        // An older daemon accepts the ordinary prompt envelope but would
+        // send this question to the parent. Confirm support on the bound
+        // connection first, including for a re-opened queued draft.
+        let addressed = match &action {
+            Action::Submit { session, text, .. } => Some((session.id, text)),
+            Action::QueueInput {
+                session_id, text, ..
+            } => Some((*session_id, text)),
+            _ => None,
+        };
+        if let Some((session_id, text)) = addressed
+            && text.trim_start().starts_with("/observer ")
+            && Box::pin(self.observer_settings(session_id, None))
+                .await
+                .is_err()
+        {
+            self.emit(Update::Error {
+                message: "Couldn’t confirm /observer support in this chat. Question not sent."
+                    .into(),
+                draft: Some(text.clone()),
+            })
+            .await;
+            return Ok(());
+        }
         // The dispatcher includes every command's state machine. Keeping
         // it out of callers also bounds stack use on the minimum compiler.
         match action {
@@ -2219,6 +2248,19 @@ impl Worker {
             }
             Action::InspectSaved { .. } | Action::InspectTurnPreview { .. } => {
                 Box::pin(self.inspect(action)).await
+            }
+            Action::ObserverSettings {
+                session_id,
+                change,
+                reply,
+            } => {
+                // This dialog owns its reply even when a turn receipt is
+                // pending. A cancelled read cannot update a later dialog.
+                if !reply.is_closed() {
+                    let result = Box::pin(self.observer_settings(session_id, change)).await;
+                    let _ = reply.send(result);
+                }
+                Ok(())
             }
             Action::PrepareDraftImage(file, protocol, scope) => {
                 self.prepare_draft_image(file, protocol, scope);
@@ -2292,6 +2334,38 @@ impl Worker {
                 Ok(())
             }
             _ => Box::pin(self.dispatch(action)).await,
+        }
+    }
+
+    async fn observer_settings(
+        &mut self,
+        session_id: SessionId,
+        change: Option<ObserverSettings>,
+    ) -> Result<ObserverSettings, String> {
+        if self.pending_attach.is_some()
+            || self.private_scope.is_some()
+            || self.anonymous.is_some()
+            || self.attached.as_ref().is_none_or(|session| {
+                session.id != session_id || session.parent_id.is_some() || session.archived
+            })
+        {
+            return Err("Open /observer in a saved parent chat.".into());
+        }
+        let action = match change {
+            Some(settings) => ClientAction::SetObserverSettings {
+                session_id,
+                settings,
+            },
+            None => ClientAction::GetObserverSettings { session_id },
+        };
+        match self.ask(action).await {
+            Ok(ServerResult::ObserverSettings(settings))
+                if (1..=50).contains(&settings.context_percent) =>
+            {
+                Ok(settings)
+            }
+            Ok(_) => Err("Unexpected observer settings response.".into()),
+            Err(error) => Err(self.said(&error).await),
         }
     }
 
@@ -2940,6 +3014,7 @@ impl Worker {
             | Action::InspectTurnPreview { .. }
             | Action::InspectSaved { .. }
             | Action::InspectPrompt { .. }
+            | Action::ObserverSettings { .. }
             | Action::AgentActivity { .. }
             | Action::GentDecision { .. }
             | Action::DecideMedia { .. }

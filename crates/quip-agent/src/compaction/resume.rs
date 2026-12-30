@@ -82,6 +82,10 @@ fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
     if let Some(focus) = options.focus {
         hash_chunk(&mut hash, focus);
     }
+    if let Some(observer) = options.observer {
+        hash.update(b"observer");
+        hash_chunk(&mut hash, observer);
+    }
     hash.finalize().into()
 }
 

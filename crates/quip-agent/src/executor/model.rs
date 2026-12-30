@@ -350,7 +350,14 @@ impl Executor {
             .with_secrets(self.secrets.as_deref())
             .with_wait(wait);
         let maximum = plan.maximum_summary_tokens;
+        let settings = if answer.is_none() {
+            self.parent_observer(loaded.branch.session_id).await
+        } else {
+            ObserverSettings::default()
+        };
         let plan = plan
+            .with_observer(settings)
+            .with_observer_journal(self.journal.as_ref(), loaded.branch.session_id)
             .with_blob_store(&self.blobs)
             .with_memory_review(self.memory_migration())
             .with_data_marking(summarizer.marks());

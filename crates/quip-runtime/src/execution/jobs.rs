@@ -19,6 +19,7 @@
 //! stream latency matters.
 
 mod events;
+mod preview;
 
 use super::*;
 use quip_agent::redact::SecretRedactor;
@@ -74,6 +75,7 @@ pub(super) struct JobPlace {
 }
 
 struct LiveJob {
+    preview: Option<Arc<preview::Preview>>,
     place: JobPlace,
     started_at: TimestampMs,
     monitor: bool,
@@ -482,7 +484,7 @@ impl JobMonitor {
         // Spool its output, so that it outlives this daemon; failing that,
         // read its pipe here, as a call does.
         let path = self.spool_path(id);
-        let job = match create_private_dir(&self.spools) {
+        let mut job = match create_private_dir(&self.spools) {
             Ok(()) => match job.spool(&path) {
                 Ok(job) => Detached::Spooled(Box::new(job)),
                 Err((job, _)) => Detached::Piped(Box::new(job)),
@@ -491,6 +493,9 @@ impl JobMonitor {
         };
         let spooled = matches!(job, Detached::Spooled(_));
         let live = LiveJob {
+            preview: label
+                .is_none()
+                .then(|| preview::Preview::new(&mut job, secrets.clone())),
             place,
             started_at,
             monitor: label.is_some(),
@@ -601,6 +606,8 @@ impl JobMonitor {
             id,
             session,
             Some(LiveJob {
+                // Never expose a recovered spool without its launch filter.
+                preview: None,
                 place,
                 started_at: job.started_at,
                 monitor: watch,
@@ -742,6 +749,9 @@ impl JobMonitor {
                 task: Some(task),
             },
         );
+        // Arm the first reminder even when no other work is scheduled.
+        drop(jobs);
+        self.signal.notify_one();
     }
 
     /// Record the job's end and tell its chat, then let the scheduler start

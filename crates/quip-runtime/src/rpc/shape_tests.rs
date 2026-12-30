@@ -534,6 +534,7 @@ fn shell_system_and_context_records_have_their_entry_shapes() {
                 ..SystemPatch::default()
             },
             controller_notes: Some(CheckpointNotes {
+                observer_edit: None,
                 user_turns: Vec::new(),
                 recent_tools: None,
                 pending_replies: String::new(),

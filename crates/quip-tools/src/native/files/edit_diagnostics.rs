@@ -2,10 +2,13 @@
 //! or a replacement range to the caller.
 
 use super::{EditMatch, first_two, normalize_lines};
+use std::path::Path;
 
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_BLOCK: usize = 64 * 1024;
-const SEARCH: &str = "Use grep for a distinctive nearby line to locate the current text";
+const SEARCH: &str = "Check the target path and use grep for a distinctive nearby line. For an insertion, match an existing anchor and keep it in newText";
+
+const SEARCH_PATCH: &str = "Read the patch and check the leading +, - or space on each hunk line. The source context may be absent. If so, insert a new hunk at a unique anchor in the patch";
 
 // The reader counts LF. Unlike CRLF, a lone CR creates a line in the
 // normalized edit buffer that the reader cannot address.
@@ -42,29 +45,56 @@ pub(super) fn ambiguous(original: &str, file: &str, first: usize, second: usize)
 }
 
 pub(super) fn missing(
+    path: &Path,
     original: &str,
     file: &str,
     old: &str,
     new: &str,
     earlier: &[EditMatch],
 ) -> String {
+    let patch = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("patch") || ext.eq_ignore_ascii_case("diff"));
+    let search = if patch { SEARCH_PATCH } else { SEARCH };
     if old.len() > MAX_BLOCK || !can_locate(original) {
-        return SEARCH.into();
+        return search.into();
     }
     if earlier
         .iter()
         .map(|entry| entry.replacement.len())
         .sum::<usize>()
         <= MAX_FILE
-        && let Some(entry) = earlier.iter().find(|entry| entry.replacement == old)
     {
+        let exact = earlier.iter().find(|entry| entry.replacement == old);
+        let generated = exact.or_else(|| {
+            if !distinctive(old) {
+                return None;
+            }
+            earlier.iter().find(|entry| {
+                entry.replacement.len() >= old.len() && entry.replacement.contains(old)
+            })
+        });
+        if let Some(entry) = generated {
+            let relation = if exact.is_some() {
+                "equals"
+            } else {
+                "occurs in"
+            };
+            return format!(
+                "This oldText {relation} edits[{}].newText. Combine dependent changes into one replacement. {}",
+                entry.index,
+                read_near(line(file, entry.start))
+            );
+        }
+    }
+    if patch && let Some(at) = patch_source_line(file, old) {
         return format!(
-            "This oldText equals edits[{}].newText. Combine dependent changes into one replacement. {}",
-            entry.index,
-            read_near(line(file, entry.start))
+            "Possible match at patch line {at} after removing hunk prefixes. Copy the leading +, - or space on each line before indentation. {}",
+            read_near(at)
         );
     }
-    let candidate = block_start(file, old);
+    let candidate = block_start(file, old, false);
     // An occurrence elsewhere must not displace matching oldText context.
     if new.len() <= MAX_BLOCK
         && distinctive(new)
@@ -79,7 +109,29 @@ pub(super) fn missing(
     }
     candidate
         .and_then(|start| mismatch(file, old, start))
-        .unwrap_or_else(|| SEARCH.into())
+        .unwrap_or_else(|| search.into())
+}
+
+// A pasted source block can omit one marker per hunk line. Only give a
+// location when a unique anchor agrees with every unprefixed line.
+fn patch_source_line(file: &str, old: &str) -> Option<usize> {
+    let start = block_start(file, old, true)?;
+    let mut lines = file.split_inclusive('\n');
+    let mut in_hunk = false;
+    for text in lines.by_ref().take(start) {
+        in_hunk = (text.starts_with("@@ -") && text.contains(" @@"))
+            || (in_hunk && text.starts_with(['+', '-', ' ', '\\']));
+    }
+    if !in_hunk {
+        return None;
+    }
+    for wanted in old.split_inclusive('\n') {
+        let payload = lines.next()?.strip_prefix(['+', '-', ' '])?;
+        if payload != wanted && payload.strip_suffix('\n') != Some(wanted) {
+            return None;
+        }
+    }
+    Some(start + 1)
 }
 
 fn distinctive(text: &str) -> bool {
@@ -93,7 +145,7 @@ fn compact(line: &str) -> impl Iterator<Item = u8> + '_ {
 /// Look for a unique line in the requested block, ignoring horizontal
 /// spacing. Check up to three substantial lines, so even a long block
 /// needs only a fixed number of scans. Conflicting locations are unsafe.
-fn block_start(file: &str, old: &str) -> Option<usize> {
+fn block_start(file: &str, old: &str, strip_prefix: bool) -> Option<usize> {
     if file.match_indices('\n').nth(32_768).is_some() {
         return None;
     }
@@ -109,10 +161,14 @@ fn block_start(file: &str, old: &str) -> Option<usize> {
     anchors.sort_unstable_by_key(|(_, text)| std::cmp::Reverse(text.len()));
     let mut start = None;
     for (index, anchor) in anchors.into_iter().take(3) {
-        let mut hits = file
-            .lines()
-            .enumerate()
-            .filter(|(_, text)| compact(text).eq(anchor.iter().copied()));
+        let mut hits = file.lines().enumerate().filter(|&(_, text)| {
+            let payload = if strip_prefix {
+                text.strip_prefix(['+', '-', ' ']).unwrap_or(text)
+            } else {
+                text
+            };
+            compact(payload).eq(anchor.iter().copied())
+        });
         if let Some((at, _)) = hits.next()
             && hits.next().is_none()
         {
@@ -154,12 +210,28 @@ fn mismatch(file: &str, old: &str, start: usize) -> Option<String> {
             changed = true;
             "text differs"
         };
-        first.get_or_insert((index, reason));
+        first.get_or_insert((index, reason, found, wanted));
     }
-    let (index, reason) = first?;
+    let (index, reason, found, wanted) = first?;
     let at = start + index + 1;
+    // Count Unicode scalar values, including tabs, not bytes or screen cells.
+    let column = 1 + found
+        .chars()
+        .zip(wanted.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let detail = match (
+        found.chars().nth(column - 1),
+        wanted.chars().nth(column - 1),
+    ) {
+        (Some('\t'), Some(' ')) => " (file has a tab, oldText a space)",
+        (Some(' '), Some('\t')) => " (file has a space, oldText a tab)",
+        (Some('\n'), Some(_)) => " (file line ends earlier)",
+        (Some(_), Some('\n')) => " (oldText line ends earlier)",
+        _ => "",
+    };
     Some(format!(
-        "Possible match starting on line {}. First difference at file line {at}, oldText line {} ({reason}). {}",
+        "Possible match starting on line {}. First difference at file line {at}, oldText line {}, character {column} ({reason}){detail}. {}",
         start + 1,
         index + 1,
         read_near(at)

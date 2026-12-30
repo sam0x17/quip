@@ -485,6 +485,124 @@ impl Store {
     }
 }
 
+pub(super) fn reminder_key(id: JobId) -> String {
+    format!("job-running:{id}")
+}
+
+/// Run inside the same write transaction that checks waits and timers.
+/// Job endings cannot race this check. Never load command text or output.
+pub(super) fn remind(
+    c: &Connection,
+    limits: &MailLimits,
+    now: TimestampMs,
+    minutes: u16,
+) -> Result<Option<TimestampMs>> {
+    if minutes == 0 || !available(c)? {
+        return Ok(None);
+    }
+    let period = u64::from(minutes) * 60_000;
+    let mut jobs = c.prepare(concat!(
+        "SELECT j.job_id, j.session_id, j.started_at, j.timeout_at
+         FROM tool_jobs j JOIN sessions s ON s.id = j.session_id
+         JOIN tools monitor ON monitor.id = j.tool_id
+            AND monitor.session_id = j.session_id AND monitor.run_id = j.run_id
+         WHERE j.state = 'running' AND j.timeout_at > ?1
+           AND j.timeout_at - j.started_at > ?2 AND s.archived = 0
+           AND (s.parent_id IS NULL OR EXISTS (
+                SELECT 1 FROM agents a WHERE a.id = s.id AND a.branch_id = s.active_branch
+                   AND a.state IN ('pending', 'running', 'waiting')))
+           AND json_extract(monitor.record, '$.name') = 'bash'
+           AND NOT coalesce(",
+        monitor_invocation!(),
+        ", 0)
+         ORDER BY j.started_at, j.job_id"
+    ))?;
+    let active = jobs
+        .query_map(params![sql_integer(now)?, sql_integer(period)?], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                crate::read_u64(row, 2)?,
+                crate::read_u64(row, 3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut next: Option<TimestampMs> = None;
+    for (job, owner, start, timeout) in active {
+        let id = parse_job_id(&job)?;
+        let session: SessionId = owner
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid job session".into()))?;
+        let mut due = start.saturating_add(period);
+        if due <= now {
+            let key = reminder_key(id);
+            let first = notices::derived_id(session, session, &key);
+            let last = c
+                .query_row(
+                    "SELECT a.accepted_at, m.sequence > b.read
+                 FROM agent_mail a JOIN mail m ON m.id = a.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+                 WHERE a.correlation_id = ?1 AND m.recipient = ?2 AND m.sender = ?2
+                   AND json_extract(a.record, '$.origin') = 'system'
+                   AND json_extract(a.record, '$.event.kind') = 'job_running'
+                   AND json_extract(a.record, '$.event.job') = ?3
+                 ORDER BY a.rowid DESC LIMIT 1",
+                    params![first.to_string(), owner, job],
+                    |row| Ok((crate::read_u64(row, 0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?;
+            if let Some((sent, pending)) = last {
+                due = sent.saturating_add(period);
+                if pending && due <= now {
+                    // A model response advances the read cursor and causes
+                    // another scheduler pass. Leave just one reminder queued.
+                    continue;
+                }
+            }
+            if due <= now {
+                if answers::root_user_paused(c, session)?
+                    || answers::paused_ancestor(c, session)?.is_some()
+                    || answers::hold_reason(c, session, true, PausedRootMail::Hold)?.is_some()
+                {
+                    continue;
+                }
+                let key = if last.is_some() {
+                    format!("{key}:{now}")
+                } else {
+                    key
+                };
+                let elapsed_minutes = (now - start) / 60_000;
+                // Reserve system headroom for the eventual exit notification.
+                notices::send_notice(
+                    c,
+                    &MailLimits {
+                        system_headroom: 0,
+                        ..*limits
+                    },
+                    DEFAULT_PENDING_MAIL,
+                    (session, session),
+                    MailEvent::JobRunning {
+                        job: id,
+                        elapsed_minutes,
+                    },
+                    &key,
+                    format!(
+                        "Background job {id} was still running after {elapsed_minutes} min. Check whether you still need it. Use background_jobs if available. Its exit arrives automatically."
+                    ),
+                    now,
+                )?;
+                // On a late tick, send one current observation and resume
+                // the cadence from now. Never replay missed intervals.
+                due = now.saturating_add(period);
+            }
+        }
+        if due < timeout {
+            next = Some(next.map_or(due, |other| other.min(due)));
+        }
+    }
+    Ok(next)
+}
+
 /// None for an ordinary job. Check the recorded invocation, never a
 /// command prefix, output or a label supplied by the caller.
 fn monitor_for_session(c: &Connection, job: &JobRecord) -> Result<Option<bool>> {

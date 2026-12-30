@@ -74,6 +74,29 @@ fn stopped() -> StoreError {
 }
 
 impl Journal for JournalHandle {
+    fn observer_settings(&self, session: SessionId) -> JournalFuture<'_, ObserverSettings> {
+        Box::pin(self.call(move |store| store.observer_settings(session)))
+    }
+
+    fn observer_model_revision(&self, session: SessionId) -> JournalFuture<'_, Revision> {
+        Box::pin(self.call(move |store| Ok(store.chat_model_preferences(session)?.revision)))
+    }
+
+    fn observer_input_pending(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+        finishing: bool,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(self.call(move |store| {
+            if finishing {
+                Ok(!store.queued_inputs(session, branch)?.is_empty())
+            } else {
+                store.has_unanswered_steering(branch)
+            }
+        }))
+    }
+
     fn tool_input_changes(&self, session: SessionId) -> Option<watch::Receiver<EventSequence>> {
         Some(self.watch_commits(session))
     }

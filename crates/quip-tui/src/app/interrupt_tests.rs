@@ -32,6 +32,7 @@ fn previews(app: &mut App) {
         branch,
         vec![
             QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: None,
@@ -40,6 +41,7 @@ fn previews(app: &mut App) {
                 preview: "steer one".into(),
             },
             QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: None,
@@ -874,6 +876,7 @@ fn protected_queue_filters_before_staging_and_never_promotes_the_only_safe_templ
         let previews = [rejected.id, accepted.id, later]
             .into_iter()
             .map(|id| QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(id),

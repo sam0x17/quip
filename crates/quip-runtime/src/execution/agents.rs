@@ -27,9 +27,17 @@ pub(super) const PAGE: u32 = 32;
 /// Gives reads of agent mail the current policy: whether the engine admits
 /// turns and what child mail does to a paused root.
 #[derive(Clone)]
-pub(crate) struct MailViews(Arc<Coordination>);
+pub(crate) struct MailViews(Arc<Coordination>, Arc<jobs::JobMonitor>);
 
 impl MailViews {
+    pub(crate) async fn job_output(
+        &self,
+        session: SessionId,
+        jobs: &mut [quip_types::BackgroundJob],
+    ) {
+        self.1.add_previews(session, jobs).await;
+    }
+
     /// Wake the same scheduler for steering between goal attempts.
     pub(crate) fn signal_handle(&self) -> Arc<Notify> {
         self.0.signal_handle()
@@ -939,6 +947,51 @@ impl CoordinatedTools for ModelCoordination {
         })
     }
 
+    fn observer_memory(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        use quip_agent::executor::Ceiling;
+        Box::pin(async move {
+            let working = self.working.clone()?;
+            let coordination = self.coordination.clone();
+            let review = self.review.is_some();
+            tokio::task::spawn_blocking(move || {
+                let access = match coordination.ceiling() {
+                    Ceiling::Ready(p) | Ceiling::Limited { permissions: p, .. } => p,
+                    Ceiling::Held { .. } => return None,
+                };
+                if access.files == AgentFileAccess::None
+                    || (review && access != AgentPermissions::FULL)
+                {
+                    return None;
+                }
+                working.notes().ok()
+            })
+            .await
+            .ok()?
+        })
+    }
+
+    fn refine_memory(
+        &self,
+        expected: String,
+        revised: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(working) = self.working.clone() else {
+                return false;
+            };
+            let guard = self.clone();
+            tokio::task::spawn_blocking(move || {
+                working
+                    .refine(&expected, &revised, || guard.may_write())
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        })
+    }
+
     fn secret_service(&self) -> Option<&dyn quip_agent::executor::SecretService> {
         let service = self.secret_work.as_ref()?;
         service.available().then_some(service)
@@ -1201,7 +1254,12 @@ impl CoordinatedTools for ModelCoordination {
                             schedule::result_page(store, child, args.latest_answer)
                         })
                         .await
-                        .map_err(|error| refused(Act::Read, &error))?;
+                        .map_err(|error| match error {
+                            StoreError::NotFound { kind: "agent", .. } => {
+                                ToolError::Refused(quip_types::AGENT_RESULT_TARGET_HINT.into())
+                            }
+                            _ => refused(Act::Read, &error),
+                        })?;
                     let report = tokio::task::spawn_blocking(move || {
                         report.read(&blobs, args.offset, args.source)
                     })
@@ -1535,7 +1593,7 @@ impl Supervisor {
     /// What reads of agent mail on client connections take from this
     /// daemon's settings and engine.
     pub(crate) fn mail_views(&self) -> MailViews {
-        MailViews(self.coordination.clone())
+        MailViews(self.coordination.clone(), self.jobs.clone())
     }
 
     /// Abort the session's executing turn, as Esc does.
@@ -1888,6 +1946,45 @@ mod tests {
         shell: false,
         ..AgentPermissions::FULL
     };
+
+    #[tokio::test]
+    async fn observer_memory_respects_the_turn_cap_and_the_separate_review_grant() {
+        use crate::execution::tests::Fixture;
+        for permissions in [NO_SHELL, AgentPermissions::FULL] {
+            let fixture = Fixture::with(|_, config| config.agents.permissions = permissions).await;
+            let run = fixture.begin().await;
+            let session = fixture.journal.get_session(run.session_id).await.unwrap();
+            let supervisor = &fixture.supervisor;
+            let prepared = supervisor.prepare_execution(session).unwrap();
+            let mut tools = supervisor.agent_tools_for(
+                run.session_id,
+                &prepared.tool_context,
+                supervisor.chat_inference_for(&fixture.journal, &prepared.turn),
+                false,
+                None,
+            );
+            let copy = supervisor
+                .coordination
+                .memory
+                .working(run.session_id)
+                .unwrap();
+            std::fs::write(copy.path(), "Original").unwrap();
+            copy.flush().unwrap();
+            tools.working = Some(Arc::new(copy));
+            assert_eq!(tools.observer_memory().await.as_deref(), Some("Original"));
+            assert!(!tools.refine_memory("Original".into(), "Edit".into()).await);
+
+            // A reviewer also has a read-only assignment, with a dedicated
+            // write grant to these notes while the ceiling remains full.
+            tools.review = Some(fixture.journal.get_branch(run.branch_id).await.unwrap());
+            let allowed = permissions == AgentPermissions::FULL;
+            assert_eq!(tools.observer_memory().await.is_some(), allowed);
+            assert_eq!(
+                tools.refine_memory("Original".into(), "Edit".into()).await,
+                allowed
+            );
+        }
+    }
 
     #[test]
     fn spawn_refusals_name_the_most_deliberate_cause() {

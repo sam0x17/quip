@@ -491,6 +491,19 @@ pub struct ExternalExportPrepared {
 /// A hidden reminder to reply to mail delivered in the original chat.
 pub const EXTERNAL_REPLY_KIND: &str = "quip_external_reply";
 
+/// A visible, local suggestion from the chat's observer.
+pub const OBSERVER_KIND: &str = "observer";
+
+/// A visible observer answer that completes this run unless more input arrives.
+/// A pause between saving the answer and checking the queue must not prompt
+/// the tool-capable parent to answer it a second time.
+pub const OBSERVER_FINAL_KIND: &str = "observer_final";
+
+/// The two local observer kinds carry the same untrusted provenance.
+pub fn is_observer_kind(kind: &str) -> bool {
+    matches!(kind, OBSERVER_KIND | OBSERVER_FINAL_KIND)
+}
+
 /// The `CustomMessage` kind of both import-boundary notices.
 pub const IMPORT_BOUNDARY_KIND: &str = "quip.import_boundary";
 
@@ -575,9 +588,12 @@ pub fn is_import_boundary_notice(text: &str) -> bool {
     text == IMPORT_END_NOTICE || is_import_start_notice(text)
 }
 
-/// Reserve Quip's import boundaries and local reply notices.
+/// Reserve Quip's import boundaries, local reply notices and observer notes.
 pub fn foreign_custom_kind(kind: String) -> String {
-    if kind == IMPORT_BOUNDARY_KIND || kind == EXTERNAL_REPLY_KIND {
+    if matches!(
+        kind.as_str(),
+        IMPORT_BOUNDARY_KIND | EXTERNAL_REPLY_KIND | OBSERVER_KIND | OBSERVER_FINAL_KIND
+    ) {
         format!("foreign:{kind}")
     } else {
         kind
@@ -679,6 +695,7 @@ mod tests {
             foreign_custom_kind(EXTERNAL_REPLY_KIND.to_owned()),
             "foreign:quip_external_reply"
         );
+        assert_eq!(foreign_custom_kind("observer".into()), "foreign:observer");
         assert_eq!(foreign_custom_kind("other.note".to_owned()), "other.note");
     }
 

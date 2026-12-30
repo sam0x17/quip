@@ -70,6 +70,8 @@ mod media;
 mod memory;
 #[path = "failure_matrix/memory.rs"]
 mod memory_failures;
+#[path = "turn_execution/observer.rs"]
+mod observer;
 #[path = "turn_execution/permission_goals.rs"]
 mod permission_goals;
 #[path = "turn_execution/permission_notes.rs"]

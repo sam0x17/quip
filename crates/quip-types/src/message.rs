@@ -656,9 +656,21 @@ pub struct CheckpointTools {
     pub text: String,
 }
 
+/// Display-only record of the change accepted in this checkpoint. No
+/// observer-supplied prose or private notes are stored in this field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserverEdit {
+    ShortenedSummary,
+    FlaggedRequest,
+}
+
 /// What Quip adds to a compaction checkpoint beside the model's summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNotes {
+    /// Shown on the timeline only when an edit survives final validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_edit: Option<ObserverEdit>,
     /// Selected original user messages from the summarized prefix, oldest
     /// first. Kept separately so the summarizer can neither invent nor edit
     /// them. Older checkpoints have no such record.

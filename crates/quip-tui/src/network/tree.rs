@@ -316,7 +316,8 @@ impl Worker {
             && let Some(text) = items
                 .iter()
                 .rev()
-                .filter(|item| item.kind == QueuedInputKind::Steering)
+                // Observer notes become custom messages in settled history.
+                .filter(|item| item.kind == QueuedInputKind::Steering && !item.observer_reply)
                 .filter_map(|item| item.reply_during_tool.as_deref())
                 .find(|text| !text.is_empty())
         {

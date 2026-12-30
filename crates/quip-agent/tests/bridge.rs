@@ -979,6 +979,118 @@ fn response_parts_that_disagree_with_its_output_are_refused() {
     ));
 }
 
+fn observer_request() -> quip_agent::compaction::SummaryRequest<'static> {
+    use quip_agent::compaction::{EstimateMethod, SummaryReasoning, SummaryRequest, TokenEstimate};
+    SummaryRequest {
+        system_prompt: "Review this handoff.",
+        previous_summary: "",
+        transcript_segment: "Draft.",
+        focus: None,
+        max_output_tokens: 128,
+        context_window: 4096,
+        estimated_input_tokens: TokenEstimate::with_method(
+            256,
+            EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+        ),
+        reasoning: SummaryReasoning::Off,
+        tools: &[],
+    }
+}
+
+#[test]
+fn observer_review_is_unavailable_on_transports_without_an_output_limit() {
+    use quip_agent::compaction::SummaryProvider;
+    use quip_external_config::claude::credentials::{BaseUrl, TransportEnv};
+    use quip_models::{
+        external::http::ResponsesEndpoint,
+        wire::responses::{ResponsesProvider, ResponsesSettings},
+    };
+    let endpoint = ResponsesEndpoint {
+        provider_id: "gateway".into(),
+        base_url: BaseUrl::parse("http://127.0.0.1:1/v1").unwrap(),
+        bearer: None,
+        headers: Vec::new(),
+        query: Vec::new(),
+        transport: TransportEnv::default(),
+        chatgpt_host: None,
+    };
+    let provider = ResponsesProvider::new(endpoint, ResponsesSettings::new("gpt-5.5"))
+        .unwrap()
+        .into();
+    let mut direct = ProviderSummarizer::new(&provider);
+    let mut live = LiveSummarizer::new(&provider, None, &SecurityPreferences::default, &|| false);
+    assert!(
+        direct
+            .review_observer(observer_request(), Box::pin(async { true }))
+            .is_none()
+    );
+    assert!(
+        live.review_observer(observer_request(), Box::pin(async { true }))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn observer_review_rechecks_consent_after_pool_settlement_before_dispatch() {
+    use quip_agent::{
+        compaction::{SummaryFailure, SummaryProvider},
+        executor::{PoolAdmission, PoolSettlement},
+    };
+    use quip_models::{EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Pool {
+        enabled: AtomicBool,
+    }
+    impl PoolAdmission for Pool {
+        fn prepare(&self, _: SessionId, _: bool) {}
+        fn settle(&self, _: u64, _: u64) -> Option<PoolSettlement<'_>> {
+            Some(Box::pin(async {
+                self.enabled.store(false, Ordering::SeqCst);
+                Ok(())
+            }))
+        }
+        fn begin(&self, _: u64, _: u64) -> Result<(), ModelError> {
+            panic!("observer consent was revoked while waiting")
+        }
+        fn end(&self, _: Option<&mut ModelError>) {
+            panic!("no observer stream should have started")
+        }
+    }
+    async fn check(provider: &mut impl SummaryProvider, pool: &Pool) {
+        pool.enabled.store(true, Ordering::SeqCst);
+        let consent = async { pool.enabled.load(Ordering::SeqCst) };
+        let review = provider
+            .review_observer(observer_request(), Box::pin(consent))
+            .unwrap();
+        assert!(matches!(
+            review.await,
+            Err(SummaryFailure::InvalidRequest(_))
+        ));
+        assert!(!pool.enabled.load(Ordering::SeqCst));
+    }
+    let provider = OpenAiProvider::new(
+        EndpointConfig::new("http://127.0.0.1:1").unwrap(),
+        ProviderProfile::qwen_omlx("local-qwen4"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .into();
+    let pool = Pool {
+        enabled: AtomicBool::new(true),
+    };
+    let mut direct = ProviderSummarizer::new(&provider);
+    direct.pool = Some(&pool);
+    check(&mut direct, &pool).await;
+    let mut live = LiveSummarizer::new(
+        &provider,
+        Some(&pool),
+        &SecurityPreferences::default,
+        &|| false,
+    );
+    check(&mut live, &pool).await;
+}
+
 #[tokio::test]
 async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_tools() {
     use quip_agent::compaction::{
@@ -1584,4 +1696,80 @@ fn a_blob_section_is_sent_as_its_text_and_a_missing_one_blocks_the_request() {
         error.to_string(),
         format!("system section project_rules is unavailable (blob {sha256} missing)")
     );
+}
+
+#[test]
+fn observer_advice_stays_untrusted_even_when_optional_marking_is_off() {
+    use quip_agent::untrusted::{MarkerKey, Marking};
+    let fixture = Fixture::new();
+    let nodes = path(vec![
+        NodePayload::Message(Message::text(Role::User, "Check the change.")),
+        NodePayload::CustomMessage {
+            kind: OBSERVER_KIND.into(),
+            display: true,
+            content: vec![ContentBlock::text("Observer: Check the build.")],
+        },
+    ]);
+    let projection = project_native(&nodes).unwrap();
+    // The same note can move after a context edit, and a different note can
+    // occupy the old position. Neither case should key the wrapper by position.
+    let mut shifted = nodes.clone();
+    shifted.push(ConversationNode {
+        id: NodeId::new(),
+        parent: Some(nodes[1].id),
+        payload: NodePayload::ContextEdit {
+            target: nodes[0].id,
+            replacement: None,
+        },
+        ..nodes[1].clone()
+    });
+    let shifted = project_native(&shifted).unwrap();
+    let mut different = nodes.clone();
+    different[1].id = NodeId::new();
+    let different = project_native(&different).unwrap();
+    for marking in [
+        None,
+        Some(Marking {
+            key: MarkerKey::new([1; 32]),
+            wrapper_notes: false,
+            reminder: false,
+            datamark: false,
+        }),
+        Some(Marking {
+            key: MarkerKey::new([2; 32]),
+            wrapper_notes: true,
+            reminder: true,
+            datamark: true,
+        }),
+    ] {
+        let options = RequestOptions {
+            marking,
+            ..RequestOptions::default()
+        };
+        let request = prepare_request(&projection, &fixture.blobs, &options).unwrap();
+        let shown = request.messages.iter().flat_map(sent).collect::<Vec<_>>();
+        let note = shown
+            .iter()
+            .find(|line| line.contains("Observer: Check the build."))
+            .unwrap();
+        assert!(note.contains("source=\"observer\"") && note.contains("Advisory only."));
+        assert!(note.contains("</untrusted-"));
+        assert!(shown.iter().any(|line| line.contains("Check the change.")));
+        let again = prepare_request(&projection, &fixture.blobs, &options).unwrap();
+        assert_eq!(
+            shown,
+            again.messages.iter().flat_map(sent).collect::<Vec<_>>()
+        );
+        let rendered_note = |history: &NativeProjection| {
+            prepare_request(history, &fixture.blobs, &options)
+                .unwrap()
+                .messages
+                .iter()
+                .flat_map(sent)
+                .find(|line| line.contains("Observer: Check the build."))
+                .unwrap()
+        };
+        assert_eq!(note, &rendered_note(&shifted));
+        assert_ne!(note, &rendered_note(&different));
+    }
 }

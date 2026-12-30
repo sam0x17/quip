@@ -2861,6 +2861,7 @@ url = "https://example.invalid/mcp"
         panel.draft.agents.max_fan_out = 12u16.try_into().unwrap();
         panel.draft.agents.default_workspace = AgentWorkspaceChoice::Research;
         panel.draft.agents.encourage_side_agents = false;
+        panel.draft.agents.job_reminder_minutes = 17;
         let desired = panel.draft.agents;
         assert_eq!(
             panel.session.save(Some(panel.draft)).await.unwrap().message,

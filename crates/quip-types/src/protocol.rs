@@ -804,6 +804,15 @@ pub enum ClientAction {
         session_id: SessionId,
     },
     SetChatModels(ChatModelUpdate),
+    /// Read the observer settings for one saved parent chat.
+    GetObserverSettings {
+        session_id: SessionId,
+    },
+    /// Replace the settings even during a turn. Returns the saved settings.
+    SetObserverSettings {
+        session_id: SessionId,
+        settings: ObserverSettings,
+    },
     /// The daemon's routable models and its default, without a chat.
     ListChatModels,
     /// Resolve one of the chat's external providers again and run its
@@ -1292,6 +1301,7 @@ pub enum ServerResult {
     ExtensionCommand(Box<ExtensionCommandOutcome>),
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
+    ObserverSettings(ObserverSettings),
     ChatModelCatalog(ChatModelCatalog),
     ProviderCheck(Box<ProviderCheckReport>),
     SessionCard(SessionCard),

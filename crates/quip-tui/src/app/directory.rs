@@ -1022,6 +1022,7 @@ mod tests {
                 let queue = Update::InputQueue {
                     branch_id: session.active_branch,
                     items: vec![QueuedInputPreview {
+                        observer_reply: false,
                         reply_during_tool: None,
                         waiting_for_workspace: false,
                         id: Some(if changed {
@@ -1122,6 +1123,7 @@ mod tests {
             app.update(Update::InputQueue {
                 branch_id: session.active_branch,
                 items: vec![QueuedInputPreview {
+                    observer_reply: false,
                     reply_during_tool: None,
                     waiting_for_workspace: false,
                     id: Some(draft.input_id),

@@ -792,6 +792,7 @@ impl App {
         self.search.is_some()
             || self.models.modal.is_some()
             || self.permissions.selector.is_some()
+            || self.input.observer.is_some()
             || self.tree.is_some()
             || self.rename_dialog.is_some()
             || self.delete_dialog.is_some()

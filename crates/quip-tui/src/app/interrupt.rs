@@ -170,6 +170,7 @@ impl App {
             items.insert(
                 index,
                 quip_types::QueuedInputPreview {
+                    observer_reply: false,
                     reply_during_tool: None,
                     waiting_for_workspace,
                     id: Some(input_id),

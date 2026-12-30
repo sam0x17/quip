@@ -67,6 +67,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("agents", ApplyClass::NextUse),
     // Each model request reads the default for chats without an override.
     ("agents.encourage_side_agents", ApplyClass::NextUse),
+    // Recompute the deadline for running jobs on the next scheduler pass.
+    ("agents.job_reminder_minutes", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
     ("agents.mail", ApplyClass::NextUse),
@@ -203,6 +205,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
                 permissions: _,
                 default_workspace: _,
                 encourage_side_agents: _,
+                job_reminder_minutes: _,
                 mail: _,
             },
         model_storage: _,
@@ -549,6 +552,7 @@ spawn = true
 [agents]
 max_depth = 5
 encourage_side_agents = false
+job_reminder_minutes = 0
 
 [agents.mail]
 paused_root = "one_turn"
@@ -659,6 +663,7 @@ untrusted_content = "prompt"
     /// docs/development.md gives them.
     const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
         ("agents.encourage_side_agents", ApplyClass::NextUse),
+        ("agents.job_reminder_minutes", ApplyClass::NextUse),
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),

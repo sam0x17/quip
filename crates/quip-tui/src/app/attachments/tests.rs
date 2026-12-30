@@ -424,6 +424,30 @@ async fn failed_drop_cannot_restore_an_erased_attachment_by_path() {
 }
 
 #[test]
+fn observer_questions_with_files_or_large_pastes_stay_in_the_editor() {
+    use crate::editor::QueuedText;
+    use quip_types::QueuedInputKind;
+    let label = "/data/tmp/note.png";
+    for queued in [None, Some(QueuedText::Literal)] {
+        for (text, hint) in [
+            (format!("/observer Review {label}"), "Remove attachments"),
+            (format!("/observer {}", "x".repeat(256 * 1024)), "Shorten"),
+            (format!("/observer {}", "\"".repeat(132 * 1024)), "Shorten"),
+        ] {
+            let mut app = crate::app::tests::attached();
+            let id = app.session.as_ref().unwrap().id;
+            app.attachments.drafts.insert(id, vec![stored(label, 8)]);
+            app.editor.set_draft(&text, queued).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            assert!(!app.submit(&tx, QueuedInputKind::Steering));
+            assert!(app.status.contains(hint), "{}", app.status);
+            assert_eq!(app.editor.text(), text);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
 fn failed_drop_text_cannot_complete_a_partly_erased_attachment() {
     let mut app = crate::app::tests::attached();
     let id = app.session.as_ref().unwrap().id;

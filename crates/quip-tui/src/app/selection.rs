@@ -1235,6 +1235,7 @@ impl App {
             .is_some_and(|point| self.link_at(column, point).is_some())
             || self.stream_button_at(column, row)
             || self.listing_button(index)
+            || self.job_button(index, column).is_some()
             || (self.view.transcript.contains(&index)
                 && self
                     .transcript

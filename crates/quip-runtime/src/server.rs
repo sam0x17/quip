@@ -1647,6 +1647,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
+                | ClientAction::SetObserverSettings { .. }
                 | ClientAction::RunExtensionCommand(_)
                 | ClientAction::SessionEnvironment(_)
                 | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
@@ -1777,13 +1778,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. } | AgentUserCommand::DecideMedia { .. }))
             || matches!(
                 &request.action,
-                ClientAction::SetChatModels(_) | ClientAction::DecideMemoryMigration { .. }
+                ClientAction::SetChatModels(_)
+                    | ClientAction::SetObserverSettings { .. }
+                    | ClientAction::DecideMemoryMigration { .. }
             ))
             && (tool_connection || quip_tools::is_tool_process(pid))
         {
             Err(protocol(
                 ErrorCode::InvalidRequest,
-                "Only a user terminal can change chat models, start or approve a child through this interface",
+                "Only a user terminal can change chat models or observer settings, start or approve a child, or decide memory migration",
             ))
         } else if let ClientAction::GentSecretDecision {
             session_id,
@@ -2839,6 +2842,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             if gent_poll && let Some(gent) = &gent {
                 summary.gent_secret = gent.poll(session).await;
             }
+            views.job_output(session, &mut summary.jobs).await;
             summary.child_model_review = views.poll_review(session);
             (summary.media_review, summary.media_progress) = views.poll_media(session);
             media_offer = summary.media_review.map(|r| (session, r.id));
@@ -3043,6 +3047,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             _ => None,
         },
         ClientAction::GetChatModels { session_id }
+        | ClientAction::GetObserverSettings { session_id }
+        | ClientAction::SetObserverSettings { session_id, .. }
         | ClientAction::CancelScheduledRetry { session_id }
         | ClientAction::CancelTimer { session_id, .. }
         | ClientAction::CancelWakeTimer { session_id, .. }
@@ -3089,6 +3095,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::AgentCommand(_)
         | ClientAction::ClearAgentList { .. }
         | ClientAction::DecideMemoryMigration { .. }
+        | ClientAction::GetObserverSettings { .. }
+        | ClientAction::SetObserverSettings { .. }
         | ClientAction::GentSecretDecision { .. }
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
@@ -3161,6 +3169,13 @@ fn dispatch(
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
+        ClientAction::GetObserverSettings { session_id } => {
+            ServerResult::ObserverSettings(store.observer_settings(session_id)?)
+        }
+        ClientAction::SetObserverSettings {
+            session_id,
+            settings,
+        } => ServerResult::ObserverSettings(store.set_observer_settings(session_id, settings)?),
         ClientAction::GetQueuedDraft {
             session_id,
             branch_id,

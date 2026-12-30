@@ -426,3 +426,52 @@ fn workspace_messages_take_precedence_over_a_new_goal_or_an_unattended_start() {
     assert_eq!(chat.queued(), ["please wait"]);
     assert!(claim(&mut chat).is_some());
 }
+
+#[test]
+fn workspace_observer_questions_get_separate_delivery_without_another_launch() {
+    for fresh in [false, true] {
+        let mut chat = idle();
+        for text in ["/observer Status?", "work"] {
+            let send = deferred(&chat, text);
+            chat.store.execute(&send, 11).unwrap();
+        }
+        let before = chat.queue_changes();
+        let run = if fresh {
+            let prompt = later(&chat);
+            let CommandResult::Run(run) = chat.store.execute(&prompt, 12).unwrap().result else {
+                unreachable!()
+            };
+            run
+        } else {
+            claim(&mut chat).unwrap()
+        };
+        chat.lease = run.lease();
+        assert_eq!(chat.queue_changes(), before + 1);
+        assert!(!chat.store.has_workspace_inputs(chat.branch_id).unwrap());
+        let texts = |chat: &Running| {
+            chat.delivered()
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        if fresh {
+            assert_eq!(texts(&chat), ["work", "later"]);
+            assert_eq!(chat.queued(), ["/observer Status?"]);
+        } else {
+            assert_eq!(texts(&chat), ["/observer Status?"]);
+            assert_eq!(chat.queued(), ["work"]);
+        }
+        assert!(matches!(
+            chat.store
+                .advance_input_with(chat.lease, InputBoundary::Final, all(u64::MAX), 21)
+                .unwrap(),
+            InputAdvance::Appended
+        ));
+        assert_eq!(
+            texts(&chat).last().unwrap(),
+            if fresh { "/observer Status?" } else { "work" }
+        );
+        assert!(chat.queued().is_empty());
+        assert!(candidates(&chat).is_empty());
+    }
+}

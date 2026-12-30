@@ -577,7 +577,7 @@ fn origin_of(node: &ConversationNode, message: &Message, importing: bool) -> Mes
         NodePayload::UserShell(_) => MessageOrigin::UserShell,
         NodePayload::Compaction { .. } => MessageOrigin::Checkpoint,
         NodePayload::BranchSummary { .. } => MessageOrigin::BranchSummary,
-        NodePayload::CustomMessage { kind, .. } => {
+        NodePayload::CustomMessage { kind, display, .. } => {
             // Inside an import span only the boundary notices are Quip's:
             // an importer copies the rest, including a Codex goal
             // continuation's text, from the file.
@@ -586,6 +586,9 @@ fn origin_of(node: &ConversationNode, message: &Message, importing: bool) -> Mes
             }
             if importing {
                 return MessageOrigin::Imported;
+            }
+            if *display && is_observer_kind(kind) {
+                return MessageOrigin::Observer;
             }
             if is_quip_custom_kind(kind) {
                 MessageOrigin::QuipNotice

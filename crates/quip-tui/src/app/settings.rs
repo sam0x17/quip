@@ -394,6 +394,7 @@ enum Field {
     IdleTimeout,
     OsReserve,
     AgentLimit(agents::Limit),
+    JobReminder,
     Budget(context::Budget),
     Reasoning(context::ReasoningLimit),
 }
@@ -415,6 +416,7 @@ impl Field {
             Self::IdleTimeout => IDLE_TITLE,
             Self::OsReserve => "Memory for the OS and other apps (0–99%)",
             Self::AgentLimit(limit) => return limit.title(),
+            Self::JobReminder => "Background job reminders in minutes (0 turns reminders off)",
             Self::Budget(budget) => budget.title(),
             Self::Reasoning(limit) => limit.title(),
         }
@@ -428,6 +430,7 @@ impl Field {
                 | Self::IdleTimeout
                 | Self::OsReserve
                 | Self::AgentLimit(_)
+                | Self::JobReminder
                 | Self::Budget(_)
                 | Self::Reasoning(_)
         )
@@ -451,6 +454,7 @@ impl Modal {
             Field::AgentLimit(agents::Limit::Root) => "settings-root",
             Field::AgentLimit(agents::Limit::FanOut) => "settings-fanout",
             Field::AgentLimit(agents::Limit::Depth) => "settings-depth",
+            Field::JobReminder => "settings-job-reminder",
             Field::Budget(budget) => budget.title(),
             Field::Reasoning(limit) => limit.title(),
         };
@@ -1280,6 +1284,7 @@ impl Modal {
                     Field::IdleTimeout
                     | Field::OsReserve
                     | Field::AgentLimit(_)
+                    | Field::JobReminder
                     | Field::Budget(_)
                     | Field::Reasoning(_) => "Enter a number on one line.".into(),
                     _ => "Enter a single model alias.".into(),
@@ -1307,7 +1312,7 @@ impl Modal {
             Mode::Agents(agents::Page::Files | agents::Page::Workspace) => {
                 Mode::Agents(agents::Page::Permissions)
             }
-            Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
+            Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_) | Field::JobReminder) => {
                 Mode::Agents(agents::Page::Permissions)
             }
             Mode::Theme(_) => Mode::Appearance,
@@ -1708,7 +1713,9 @@ impl Modal {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Field::ModelAlias => self.model_alias().unwrap_or_default().to_owned(),
-            Field::IdleTimeout | Field::OsReserve | Field::AgentLimit(_) => String::new(),
+            Field::IdleTimeout | Field::OsReserve | Field::AgentLimit(_) | Field::JobReminder => {
+                String::new()
+            }
             Field::Budget(budget) => budget
                 .get(&self.draft.context)
                 .map_or_else(String::new, |tokens| tokens.to_string()),
@@ -1768,6 +1775,18 @@ impl Modal {
                     self.error = Some(error.into());
                     return;
                 }
+            }
+            Field::JobReminder => {
+                let value = value.trim();
+                let Some(minutes) = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                else {
+                    self.error = Some("Enter whole minutes from 0 to 65535.".into());
+                    return;
+                };
+                candidate.agents.job_reminder_minutes = minutes;
             }
             Field::OsReserve => {
                 let value = value.trim();
@@ -2740,6 +2759,7 @@ impl Draft {
             agents.root_fan_out,
             agents.default_workspace,
             agents.encourage_side_agents,
+            agents.job_reminder_minutes,
             agents.mail,
             system_prompt,
             appearance,
@@ -3930,7 +3950,7 @@ mod tests {
         assert!(modal.list_page().unwrap().options[9].starts_with(UNCHECKED));
         modal.key(key(KeyCode::Char(' ')));
         assert_eq!(modal.draft.agents, before);
-        select(&mut modal, 10);
+        select(&mut modal, 11);
         assert!(matches!(modal.mode, Mode::Main));
         assert_eq!(modal.selected, modal.main_index(MainRow::Agents));
     }
@@ -4004,6 +4024,38 @@ mod tests {
             label(None),
             "Children per root chat: Automatic (4) (20 total descendants)"
         );
+    }
+
+    #[test]
+    fn job_reminders_accept_custom_minutes_or_off_and_keep_the_focused_row() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Agents);
+        let before = modal.draft.agents;
+        assert_eq!(
+            modal.list_page().unwrap().options[10],
+            "Background job reminders: Every 30 min"
+        );
+        for invalid in ["0.5", "-1", "65536"] {
+            select(&mut modal, 10);
+            modal.paste(invalid);
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.error.is_some());
+            assert_eq!(modal.draft.agents, before);
+            modal.key(key(KeyCode::Esc));
+            assert_eq!(modal.selected, 10);
+        }
+        for (minutes, label) in [(7, "Every 7 min"), (0, "Off"), (30, "Every 30 min")] {
+            select(&mut modal, 10);
+            modal.paste(&minutes.to_string());
+            modal.key(key(KeyCode::Enter));
+            assert_eq!(modal.selected, 10);
+            assert_eq!(modal.draft.agents.job_reminder_minutes, minutes);
+            assert_eq!(
+                modal.list_page().unwrap().options[10],
+                format!("Background job reminders: {label}")
+            );
+        }
+        assert_eq!(modal.draft.agents, before);
     }
 
     #[test]
@@ -5080,6 +5132,7 @@ mod tests {
         saved.auto_update = !saved.auto_update;
         saved.agents.permissions = quip_types::AgentPermissions::RESEARCH;
         saved.agents.encourage_side_agents = false;
+        saved.agents.job_reminder_minutes = 0;
         saved.system_prompt = "Updated from another terminal".into();
         saved.context.reconstruction_tokens = Some(10_000);
         saved.context.recent_tool_tokens = Some(2_000);
@@ -5116,6 +5169,7 @@ mod tests {
             quip_types::AgentPermissions::RESEARCH
         );
         assert!(!requests[1].agents.encourage_side_agents);
+        assert_eq!(requests[1].agents.job_reminder_minutes, 0);
         assert_eq!(requests[1].system_prompt, host.saved.system_prompt);
         assert_eq!(requests[1].context.reconstruction_tokens, Some(10_000));
         assert_eq!(requests[1].context.recent_tool_tokens, Some(3_000));

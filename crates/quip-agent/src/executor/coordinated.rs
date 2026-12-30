@@ -249,6 +249,21 @@ pub trait CoordinatedTools: Send + Sync {
         self.recalled_memory()
     }
 
+    /// Full filtered notes from the working copy pinned to this turn.
+    fn observer_memory(&self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async { None })
+    }
+
+    /// Apply an observer edit only while both copies still match the notes
+    /// it reviewed and the turn retains permission to change them.
+    fn refine_memory(
+        &self,
+        _expected: String,
+        _revised: String,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
+
     /// Only an attached client with a local, authenticated review path
     /// can provide this. Ordinary coordination never dispatches these calls.
     fn secret_service(&self) -> Option<&dyn super::SecretService> {
@@ -1132,6 +1147,15 @@ impl Executor {
                 ModelTool::BackgroundJobs => "Background jobs are unavailable on this turn.",
                 _ => "Wake timers require an ordinary turn in a saved root chat.",
             }));
+        }
+        // The UI shows eight hex digits for a job. Never expand them into a
+        // target or query a job on behalf of an agent_result call.
+        if matches!(tool, ModelTool::Result)
+            && let Some(id) = arguments.get("agent_id").and_then(Value::as_str)
+            && id.len() == 8
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(refusal(quip_types::AGENT_RESULT_TARGET_HINT));
         }
         let Ok(call) = tool.parse(arguments) else {
             return Ok(refusal(

@@ -290,7 +290,7 @@ pub fn normalize_edit_arguments(mut arguments: Value) -> Value {
 }
 
 /// Guidance shared by live edit refusals and recovered pre-write mismatches.
-pub const EDIT_RETRY_GUIDANCE: &str = "No edits in this call were applied. Use read to check the current file, then retry any changes still needed with exact, unique oldText including whitespace. Match all edits against the same current version.";
+pub const EDIT_RETRY_GUIDANCE: &str = "No edits in this call were applied. Use read on the target file. Copy short, unique oldText exactly, including whitespace. Retry all needed edits against that same pre-edit version.";
 
 /// The structured-content key that marks a refusal decided before the call
 /// started.
@@ -596,6 +596,10 @@ pub struct QueuedInputPreview {
     pub goal_id: Option<GoalId>,
     pub kind: QueuedInputKind,
     pub preview: String,
+    /// The stored observer receipt belongs to this input. Wording alone
+    /// never identifies the speaker, including on older daemons.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observer_reply: bool,
     /// Present once the message was answered during a tool call. An empty
     /// string means a later message in the batch carries their shared reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]

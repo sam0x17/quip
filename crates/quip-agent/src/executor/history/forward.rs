@@ -193,6 +193,9 @@ impl ReviewIndex {
                 }
                 end -= 1;
                 scan.inspected += 1;
+                if !path.edits.contains_key(&node.id) {
+                    scan.add_observer(&node, executor.secrets.as_deref());
+                }
                 if let NodePayload::Message(message) = node.payload
                     && message.role != Role::System
                 {

@@ -124,7 +124,13 @@ impl App {
             if let Some(reply) = &item.reply_during_tool {
                 dialogue.push(Span::styled("\nYou · ", role("accent")));
                 dialogue.push(Span::styled(item.preview.trim(), role("text")));
-                if !reply.is_empty() {
+                if reply.is_empty() {
+                    continue;
+                }
+                if item.observer_reply {
+                    dialogue.push(Span::raw("\n"));
+                    dialogue.push(Span::styled(reply.trim(), role("mdHeading")));
+                } else {
                     dialogue.push(Span::styled("\nQuip · ", role("accent")));
                     dialogue.push(Span::styled(reply.trim(), role("text")));
                 }

@@ -41,6 +41,14 @@ async fn start_with_settings(
     branch: bool,
     settings: Option<Arc<crate::settings::LiveSettings>>,
 ) -> (Fixture, TcpListener, SummaryRequest) {
+    start_with_observer(branch, settings, false).await
+}
+
+async fn start_with_observer(
+    branch: bool,
+    settings: Option<Arc<crate::settings::LiveSettings>>,
+    observer: bool,
+) -> (Fixture, TcpListener, SummaryRequest) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut fixture = Fixture::with(|_, config| {
@@ -127,6 +135,21 @@ async fn start_with_settings(
             instructions: Some("verify".into()),
         })
     };
+    if observer {
+        fixture
+            .journal
+            .call(move |store| {
+                store.set_observer_settings(
+                    session_id,
+                    quip_types::ObserverSettings {
+                        enabled: true,
+                        context_percent: 10,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+    }
     let running = fixture
         .supervisor
         .summary(request.clone(), true, false, None)
@@ -195,6 +218,107 @@ async fn finish(supervisor: &mut Supervisor, request: SummaryRequest) -> ServerR
         .summary(request, false, false, None)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn manual_compaction_applies_one_tool_free_observer_edit_before_publication() {
+    timeout(Duration::from_secs(5), async {
+        for change in [None, Some(false), Some(true)] {
+            review_manual_compaction(change).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn review_manual_compaction(change_during_review: Option<bool>) {
+    let (mut fixture, listener, request) = start_with_observer(false, None, true).await;
+    let session = request.session_id();
+    let (count, _) = receive(&listener, "/v1/tokenize").await;
+    reply(
+        count,
+        "200 OK",
+        "application/json",
+        r#"{"count":3,"tokens":[1,2,3],"max_model_len":65536}"#,
+    )
+    .await;
+    let (first, _) = receive(&listener, CHAT).await;
+    answer(first, "Prior work.", "stop").await;
+    let (second, draft) = receive(&listener, CHAT).await;
+    if change_during_review == Some(false) {
+        fixture
+            .journal
+            .call(move |store| {
+                store.set_observer_settings(session, quip_types::ObserverSettings::default())
+            })
+            .await
+            .unwrap();
+    }
+    answer(second, "Continue the the date audit.", "stop").await;
+    if change_during_review != Some(false) {
+        let (review, body) = receive(&listener, CHAT).await;
+        assert_eq!(body["model"], draft["model"]);
+        assert!(body["tools"].is_null() || body["tools"] == json!([]));
+        assert!(body["max_tokens"].as_u64().unwrap() <= 1024);
+        assert!(body["messages"][0].to_string().contains("observer"));
+        let input = body["messages"][2].to_string();
+        assert!(input.contains("Continue the the date audit."));
+        assert!(input.contains("recent"));
+        assert!(!input.contains("xxxxxxxx"));
+        if change_during_review == Some(true) {
+            fixture
+                .journal
+                .call(move |store| {
+                    store.set_observer_settings(
+                        session,
+                        quip_types::ObserverSettings {
+                            enabled: true,
+                            context_percent: 5,
+                        },
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        answer(
+            review,
+            r#"{"before":"Continue the the date audit.","after":"Continue the date audit."}"#,
+            "stop",
+        )
+        .await;
+    }
+    let status = finish(&mut fixture.supervisor, request.clone()).await;
+    assert!(
+        matches!(
+            status,
+            ServerResult::Compaction(CompactionStatus::Completed(_))
+        ),
+        "{status:?}"
+    );
+    let SummaryRequest::Compaction(done) = request else {
+        unreachable!()
+    };
+    let node = fixture
+        .journal
+        .call(move |store| store.get_session_node(done.session_id, done.summary_node_id))
+        .await
+        .unwrap();
+    let NodePayload::Compaction {
+        summary,
+        controller_notes,
+        ..
+    } = node.payload
+    else {
+        panic!("expected compaction");
+    };
+    let edit = controller_notes.and_then(|notes| notes.observer_edit);
+    if change_during_review.is_some() {
+        assert_eq!(edit, None);
+        assert!(summary.contains("Continue the the date audit."));
+    } else {
+        assert_eq!(edit, Some(quip_types::ObserverEdit::ShortenedSummary));
+        assert!(summary.contains("Continue the date audit."));
+    }
 }
 
 #[tokio::test]

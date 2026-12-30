@@ -4,7 +4,11 @@ use super::*;
 use ratatui::{Terminal, backend::TestBackend};
 
 fn screen(app: &mut App) -> Vec<String> {
-    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    screen_at(app, 100, 40)
+}
+
+fn screen_at(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
     buffer
@@ -51,6 +55,7 @@ fn queue(app: &mut App) {
         branch_id,
         items: vec![
             QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: None,
@@ -59,6 +64,7 @@ fn queue(app: &mut App) {
                 preview: "Check the tests too.".into(),
             },
             QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: None,
@@ -95,11 +101,15 @@ fn quiet_observations_arrive_between_turns_without_hiding_timers_or_the_draft() 
                 id: job,
                 label: "monitor-preview".into(),
                 started_at: 10_501_000,
+                last_line: None,
+                recent_lines: vec![],
             },
             BackgroundJob {
                 id: JobId::new(),
                 label: "cargo test".into(),
                 started_at: 10_501_000,
+                last_line: None,
+                recent_lines: vec![],
             },
         ],
         monitor: Some(MonitorProgress {
@@ -300,6 +310,8 @@ fn pending_area_shows_held_deferred_and_background_lines() {
                 id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
                 label: "cargo test".into(),
                 started_at: now - 45_200,
+                last_line: None,
+                recent_lines: vec![],
             }],
             ..MailboxSummary::default()
         },
@@ -342,6 +354,109 @@ fn pending_area_shows_held_deferred_and_background_lines() {
         );
         row(&screen(&mut app), text);
     }
+}
+
+#[test]
+fn background_job_output_tracks_each_command_and_expands_in_place() {
+    use super::tests::{key, wheel};
+    use crossterm::event::MouseButton;
+    let mut app = super::tests::attached();
+    app.fullscreen = true;
+    app.tools = false;
+    app.editor.set_text("keep this draft").unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut summary = MailboxSummary {
+        running_jobs: 2,
+        jobs: vec![
+            BackgroundJob {
+                id: JobId::new(),
+                label: "cargo build".into(),
+                started_at: 1,
+                last_line: Some("   Compiling crate-b".into()),
+                recent_lines: vec!["Compiling crate-a".into(), "   Compiling crate-b".into()],
+            },
+            BackgroundJob {
+                id: JobId::new(),
+                label: "cargo test".into(),
+                started_at: 2,
+                last_line: Some("two tests passed".into()),
+                recent_lines: vec!["one test passed".into(), "two tests passed".into()],
+            },
+        ],
+        ..Default::default()
+    };
+    mailbox(&mut app, summary.clone());
+    let rows = screen(&mut app);
+    let build = row(&rows, "[+] Background: cargo build");
+    assert_eq!(row(&rows, "↳ Compiling crate-b"), build + 1);
+    assert_eq!(row(&rows, "↳ two tests passed"), build + 3);
+    assert!(!rows.join("\n").contains("crate-a"));
+
+    // Click only the first job. Updates and reordering follow the job ID.
+    for kind in [
+        MouseEventKind::Moved,
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.event(wheel(kind, 1, build as u16), &tx);
+        if kind == MouseEventKind::Moved {
+            assert!(app.hand_pointer());
+        }
+    }
+    let job = &mut summary.jobs[0];
+    job.last_line = Some("Compiling crate-c".into());
+    job.recent_lines.push("Compiling crate-c".into());
+    summary.jobs.reverse();
+    mailbox(&mut app, summary.clone());
+    let rows = screen(&mut app);
+    let build = row(&rows, "[-] Background: cargo build");
+    assert_eq!(row(&rows, "crate-a"), build + 1);
+    assert_eq!(row(&rows, "crate-c"), build + 3);
+    assert!(!rows.join("\n").contains("one test passed"));
+    row(&rows, "[+] Background: cargo test");
+
+    // The existing expand-tools binding controls both jobs.
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+    let rows = screen_at(&mut app, 100, 100);
+    row(&rows, "one test passed");
+    row(&rows, "crate-a");
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+    let rows = screen(&mut app);
+    row(&rows, "↳ Compiling crate-c");
+    assert!(!rows.join("\n").contains("crate-a"));
+    row(&rows, "keep this draft");
+    mailbox(&mut app, MailboxSummary::default());
+    assert!(!screen(&mut app).join("\n").contains("Compiling"));
+}
+
+#[test]
+fn background_job_preview_is_one_safe_row_even_on_a_narrow_terminal() {
+    let mut app = super::tests::attached();
+    app.fullscreen = true;
+    app.tools = false;
+    let preview = format!(
+        "\x1b]52;c;hidden\x07\x1b[31mCompiling\x1b[0m {}",
+        "界".repeat(80)
+    );
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            jobs: vec![BackgroundJob {
+                id: JobId::new(),
+                label: "cargo build".into(),
+                started_at: 1,
+                last_line: Some(preview),
+                recent_lines: vec![],
+            }],
+            ..Default::default()
+        },
+    );
+    let rows = screen_at(&mut app, 36, 40);
+    let header = row(&rows, "Background: cargo build");
+    assert_eq!(row(&rows, "↳ Compiling"), header + 1);
+    assert!(rows[header + 1].ends_with('…'));
+    assert_eq!(rows.iter().filter(|line| line.contains('界')).count(), 1);
+    assert!(!rows.join("\n").contains("hidden"));
 }
 
 #[test]

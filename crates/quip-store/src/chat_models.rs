@@ -54,6 +54,42 @@ impl Store {
         load(&self.connection, id)
     }
 
+    /// Opt-in belongs to the parent chat alone. A missing record means off.
+    pub fn observer_settings(&self, id: SessionId) -> Result<ObserverSettings> {
+        observer_chat(&self.connection, id)?;
+        checked_observer(stored(&self.connection, id)?.observer.unwrap_or_default())
+    }
+
+    /// Independent of the model revision. A running turn can pick up a
+    /// change at its next boundary without invalidating its selected route.
+    pub fn set_observer_settings(
+        &mut self,
+        id: SessionId,
+        settings: ObserverSettings,
+    ) -> Result<ObserverSettings> {
+        let settings = checked_observer(settings)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if observer_chat(&tx, id)?.archived {
+            return Err(StoreError::Invalid("chat is archived".into()));
+        }
+        let state = stored(&tx, id)?;
+        if state.observer.unwrap_or_default() == settings {
+            return Ok(settings);
+        }
+        schema::activate_chat_models(&tx, self.path.as_deref())?;
+        write_record(
+            &tx,
+            id,
+            &state.preferences,
+            state.managed_window,
+            (settings != ObserverSettings::default()).then_some(settings),
+        )?;
+        crate::txn::commit(tx, "chat_models.observer", self.path.as_deref())?;
+        Ok(settings)
+    }
+
     /// Read the routing preference and the previous managed automatic
     /// window in one snapshot. Manual choices already carry their own size.
     pub fn chat_model_preferences_with_window(
@@ -98,6 +134,7 @@ impl Store {
             id,
             &state.preferences,
             Some((model.to_owned(), tokens)),
+            state.observer,
         )?;
         crate::txn::commit(tx, "chat_models.observe", self.path.as_deref())?;
         Ok(None)
@@ -150,6 +187,7 @@ impl Store {
         let Stored {
             preferences: previous,
             managed_window,
+            observer,
         } = stored(&tx, id)?;
         if previous.revision != preferences.revision {
             return Err(StoreError::Conflict("chat model settings changed".into()));
@@ -165,10 +203,30 @@ impl Store {
             preferences,
             now,
             accepted.or(managed_window.filter(|_| keep)),
+            observer,
         )?;
         crate::txn::commit(tx, "chat_models.set", self.path.as_deref())?;
         Ok(saved)
     }
+}
+
+fn observer_chat(c: &Connection, id: SessionId) -> Result<Session> {
+    let chat = session(c, id)?;
+    if chat.parent_id.is_some() || chat.root_id != id {
+        return Err(StoreError::Invalid(
+            "observer settings require a parent chat".into(),
+        ));
+    }
+    Ok(chat)
+}
+
+fn checked_observer(settings: ObserverSettings) -> Result<ObserverSettings> {
+    if !(1..=50).contains(&settings.context_percent) {
+        return Err(StoreError::Invalid(
+            "observer context must be between 1% and 50%".into(),
+        ));
+    }
+    Ok(settings)
 }
 
 fn validate_window(model: &str, tokens: u64) -> Result<()> {
@@ -193,7 +251,7 @@ pub(super) fn save(
     preferences: ChatModelPreferences,
     now: TimestampMs,
 ) -> Result<ChatModelPreferences> {
-    save_with_window(tx, path, id, preferences, now, None)
+    save_with_window(tx, path, id, preferences, now, None, None)
 }
 
 fn save_with_window(
@@ -203,10 +261,11 @@ fn save_with_window(
     mut preferences: ChatModelPreferences,
     now: TimestampMs,
     window: Option<(String, u64)>,
+    observer: Option<ObserverSettings>,
 ) -> Result<ChatModelPreferences> {
     schema::activate_chat_models(tx, path)?;
     preferences.revision = increment(preferences.revision)?;
-    write_record(tx, id, &preferences, window)?;
+    write_record(tx, id, &preferences, window, observer)?;
     emit(
         tx,
         id,
@@ -243,14 +302,14 @@ pub(super) fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences
     Ok(stored(c, id)?.preferences)
 }
 
-// Keep the observation private to this chat. Preferences on the wire,
-// exports, forks and children never inherit another chat's automatic size.
-// Older readers ignore this extra field on the existing JSON record.
+// Preferences on the wire, exports, forks and children never inherit an
+// automatic size or observer consent. Older readers ignore both fields.
 #[derive(Default, serde::Deserialize)]
 struct Stored {
     #[serde(flatten)]
     preferences: ChatModelPreferences,
     managed_window: Option<(String, u64)>,
+    observer: Option<ObserverSettings>,
 }
 
 fn stored(c: &Connection, id: SessionId) -> Result<Stored> {
@@ -272,7 +331,7 @@ fn stored(c: &Connection, id: SessionId) -> Result<Stored> {
 }
 
 fn write(c: &Connection, id: SessionId, preferences: &ChatModelPreferences) -> Result<()> {
-    write_record(c, id, preferences, None)
+    write_record(c, id, preferences, None, None)
 }
 
 fn write_record(
@@ -280,6 +339,7 @@ fn write_record(
     id: SessionId,
     preferences: &ChatModelPreferences,
     managed_window: Option<(String, u64)>,
+    observer: Option<ObserverSettings>,
 ) -> Result<()> {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -287,6 +347,8 @@ fn write_record(
         preferences: &'a ChatModelPreferences,
         #[serde(skip_serializing_if = "Option::is_none")]
         managed_window: Option<(String, u64)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observer: Option<ObserverSettings>,
     }
     c.execute(
         "INSERT INTO chat_model_preferences(session_id, record) VALUES (?1, ?2)
@@ -295,7 +357,8 @@ fn write_record(
             id.to_string(),
             json(&Record {
                 preferences,
-                managed_window
+                managed_window,
+                observer
             })?
         ],
     )?;
@@ -305,6 +368,65 @@ fn write_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_changes_during_a_turn_preserve_the_model_and_automatic_window() {
+        let mut store = Store::in_memory().unwrap();
+        let id = SessionId::new();
+        let branch_id = BranchId::new();
+        for command in [
+            Command::CreateSession {
+                id,
+                branch_id,
+                parent_id: None,
+                cwd: "/project".into(),
+                name: "Observer".into(),
+                environment: None,
+                tools: None,
+            },
+            Command::BeginTurn {
+                id: RunId::new(),
+                session_id: id,
+                branch_id,
+                expected_revision: 0,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "continue"),
+                from_queue: None,
+                supersede: None,
+            },
+        ] {
+            store.execute(&CommandRequest::new(command), 1).unwrap();
+        }
+        let model = "qwen4-standard";
+        store.observe_chat_window(id, 0, model, 32_768).unwrap();
+        let (mut preferences, window) = store.chat_model_preferences_with_window(id).unwrap();
+        let enabled = ObserverSettings {
+            enabled: true,
+            context_percent: 1,
+        };
+        store.set_observer_settings(id, enabled).unwrap();
+        assert_eq!(
+            store.chat_model_preferences_with_window(id).unwrap(),
+            (preferences.clone(), window)
+        );
+        store.observe_chat_window(id, 0, model, 65_536).unwrap();
+        assert_eq!(store.observer_settings(id).unwrap(), enabled);
+        preferences.model = Some(model.into());
+        let saved = store
+            .set_chat_model_preferences(id, preferences, 2)
+            .unwrap();
+        assert_eq!(store.observer_settings(id).unwrap(), enabled);
+        let disabled = ObserverSettings {
+            enabled: false,
+            ..enabled
+        };
+        store.set_observer_settings(id, disabled).unwrap();
+        assert_eq!(store.observer_settings(id).unwrap(), disabled);
+        assert_eq!(
+            store.chat_model_preferences_with_window(id).unwrap(),
+            (saved, Some((model.into(), 65_536)))
+        );
+    }
 
     #[test]
     fn a_selected_model_blocks_removal_only_when_its_chat_has_work() {
@@ -475,6 +597,10 @@ mod tests {
             )
             .unwrap();
         let loaded = store.chat_model_preferences(session_id).unwrap();
+        assert_eq!(
+            store.observer_settings(session_id).unwrap(),
+            ObserverSettings::default()
+        );
         assert_eq!(
             loaded,
             ChatModelPreferences {

@@ -422,6 +422,7 @@ enum EntryKind {
         result: Box<Entry>,
     },
     Diagnostic,
+    Observer,
     Custom {
         collapsed: Option<&'static str>,
     },
@@ -2254,6 +2255,20 @@ impl Entry {
                     rows.mark(first);
                 }
             }
+            EntryKind::Observer => {
+                // The saved prefix is part of the source. Use the same
+                // Markdown and copy mapping as chat, without a second label.
+                rows.blank(base);
+                for section in &self.sections {
+                    let token = if section.body.starts_with("Observer intervention: ") {
+                        "mdCode"
+                    } else {
+                        "mdHeading"
+                    };
+                    let options = MarkdownOptions::chat().text(crate::palette::role(token));
+                    rows.markdown_with(&section.body, width, base, options);
+                }
+            }
             EntryKind::Custom { collapsed } => {
                 let (card, text) = (rows.theme.custom, rows.theme.custom_text);
                 rows.blank(base);
@@ -3465,17 +3480,47 @@ fn entry(node: &ConversationNode) -> Entry {
             }
         }
         NodePayload::SystemPatch(_) | NodePayload::ContextEdit { .. } => {}
-        NodePayload::Compaction { summary, .. } => {
+        NodePayload::Compaction {
+            summary,
+            controller_notes,
+            ..
+        } => {
             kind = EntryKind::Custom {
                 collapsed: Some("Context compacted ("),
             };
-            builder.section("[compaction]", summary, Kind::Markdown, Tone::Default);
+            let label = match controller_notes
+                .as_ref()
+                .and_then(|notes| notes.observer_edit)
+            {
+                Some(quip_types::ObserverEdit::FlaggedRequest) => {
+                    "[compaction] · Observer flagged a possibly unfinished request"
+                }
+                Some(quip_types::ObserverEdit::ShortenedSummary) => {
+                    "[compaction] · Observer removed repeated wording"
+                }
+                None => "[compaction]",
+            };
+            builder.section(label, summary, Kind::Markdown, Tone::Default);
         }
         NodePayload::BranchSummary { summary, .. } => {
             kind = EntryKind::Custom {
                 collapsed: Some("Branch summary ("),
             };
             builder.section("[branch]", summary, Kind::Markdown, Tone::Default);
+        }
+        NodePayload::CustomMessage {
+            kind: custom_kind,
+            content,
+            display: true,
+        } if quip_types::is_observer_kind(custom_kind) => {
+            kind = EntryKind::Observer;
+            for block in content
+                .iter()
+                .take(MAX_BLOCKS)
+                .filter(|block| saved::visible(block))
+            {
+                builder.content(std::slice::from_ref(block), true, Tone::Default, false);
+            }
         }
         NodePayload::CustomMessage {
             kind: custom_kind,
@@ -6273,6 +6318,135 @@ mod tests {
             });
             assert_eq!(heading(&mut transcript).fg, solved);
         });
+    }
+
+    #[test]
+    fn observer_compaction_receipt_stays_on_the_same_card_live_and_on_replay() {
+        use quip_types::{CheckpointNotes, ObserverEdit};
+        for (edit, receipt) in [
+            (
+                Some(ObserverEdit::FlaggedRequest),
+                "Observer flagged a possibly unfinished request",
+            ),
+            (
+                Some(ObserverEdit::ShortenedSummary),
+                "Observer removed repeated wording",
+            ),
+            (None, ""),
+        ] {
+            let nodes = [
+                node(NodePayload::Message(Message::text(Role::User, "Review"))),
+                node(NodePayload::Compaction {
+                    summary: "Check `scope`.".into(),
+                    first_kept: None,
+                    source_revision: 1,
+                    system_checkpoint: SystemPatch::default(),
+                    controller_notes: Some(CheckpointNotes {
+                        observer_edit: edit,
+                        text: "internal notes".into(),
+                        ..Default::default()
+                    }),
+                }),
+            ];
+            for live in [false, true] {
+                let mut transcript = Transcript::new();
+                transcript.set_live(live);
+                if live {
+                    transcript.replace(&nodes[..1]);
+                    transcript.follow(&nodes[..1], &nodes);
+                } else {
+                    transcript.replace(&nodes);
+                }
+                for expanded in [false, true, false] {
+                    transcript.set_visibility(expanded, expanded);
+                    for width in [32, 100] {
+                        let shown = lines(&mut transcript, width);
+                        let text = shown.split_whitespace().collect::<String>();
+                        assert_eq!(text.matches("[compaction]").count(), 1, "{shown}");
+                        assert_eq!(
+                            text.matches("Observer").count(),
+                            usize::from(edit.is_some()),
+                            "{shown}"
+                        );
+                        assert!(text.contains(&receipt.replace(' ', "")), "{shown}");
+                        assert_eq!(text.contains("scope"), expanded, "{shown}");
+                        assert!(!text.contains("internalnotes"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observer_notes_keep_their_own_label_color_and_copy_source_live_and_on_replay() {
+        use crate::palette::role;
+        let mut nodes = vec![node(NodePayload::CustomMessage {
+            kind: "observer".into(),
+            content: vec![ContentBlock::text("hidden")],
+            display: false,
+        })];
+        let cases = [
+            ("Observer: ", "mdHeading"),
+            ("Observer intervention: ", "mdCode"),
+            ("Observer for compaction: ", "mdHeading"),
+            ("Observer for memory: ", "mdHeading"),
+        ];
+        for (prefix, _) in cases {
+            nodes.push(node(NodePayload::CustomMessage {
+                kind: if prefix == "Observer intervention: " {
+                    quip_types::OBSERVER_FINAL_KIND
+                } else {
+                    quip_types::OBSERVER_KIND
+                }
+                .into(),
+                content: vec![
+                    ContentBlock::thinking("private"),
+                    ContentBlock::text(format!("{prefix}Check `scope`.")),
+                ],
+                display: true,
+            }));
+        }
+        for live in [false, true] {
+            let mut transcript = Transcript::new();
+            transcript.set_live(live);
+            transcript.set_visibility(true, true);
+            if live {
+                transcript.replace(&nodes[..1]);
+                transcript.follow(&nodes[..1], &nodes);
+            } else {
+                transcript.replace(&nodes);
+            }
+            let shown = lines(&mut transcript, 80);
+            assert_eq!(shown.matches("Observer").count(), cases.len());
+            for absent in ["[observer]", "private", "hidden"] {
+                assert!(!shown.contains(absent), "{shown}");
+            }
+            for (prefix, token) in cases {
+                let rows = transcript.rows(80);
+                let index = rows
+                    .iter()
+                    .position(|line| line.to_string().contains(prefix))
+                    .unwrap();
+                let span = rows[index]
+                    .spans
+                    .iter()
+                    .find(|s| s.content.contains("Observer"))
+                    .unwrap();
+                assert_eq!(span.style.fg, role(token).fg);
+                let source = &transcript.row_sources()[index];
+                let ranges = source
+                    .pieces
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.source.clone())
+                    .collect();
+                assert_eq!(
+                    source.markdown.as_ref().unwrap().selected(ranges),
+                    Some(format!("{prefix}Check `scope`."))
+                );
+            }
+        }
     }
 
     #[test]

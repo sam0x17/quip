@@ -76,6 +76,38 @@ fn read_exit_and_finish(f: &mut Fixture, lease: RunLease, job: JobId, sequence: 
 }
 
 #[test]
+fn running_job_reminders_share_the_notice_deadline_with_a_registered_wait() {
+    let (mut f, _) = waiting_with_job();
+    // The earlier timer wins. No reminders are due at or after timeout.
+    for minutes in [0, 1, 2] {
+        assert_eq!(
+            f.store
+                .send_due_agent_notices_with_jobs(13, minutes)
+                .unwrap(),
+            Some(DEADLINE)
+        );
+    }
+    assert_eq!(
+        f.store
+            .send_due_agent_notices_with_jobs(DEADLINE, 2)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.store
+            .send_due_agent_notices_with_jobs(DEADLINE, 1)
+            .unwrap(),
+        Some(60_003)
+    );
+    assert_eq!(
+        f.store.send_due_agent_notices_with_jobs(60_003, 1).unwrap(),
+        None
+    );
+    let (root, branch) = (f.root, f.branch);
+    read_and_finish(&mut f, root, branch, 60_004);
+}
+
+#[test]
 fn a_timer_and_a_detached_command_share_one_activity_row() {
     let (mut f, job) = waiting_with_job();
     f.reopen();

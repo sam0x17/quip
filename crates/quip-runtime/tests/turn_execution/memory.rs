@@ -1545,3 +1545,80 @@ async fn check_resumed_receipts() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn parent_observer_reviews_only_the_finished_memory_after_an_approved_walk() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (parent, prompt) = legacy_chat(&fixture, &mut client).await;
+    let settings = ObserverSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        matches!(ask(&mut client, ClientAction::SetObserverSettings {session_id:parent.id,settings}).await,
+        ServerResult::ObserverSettings(saved) if saved == settings)
+    );
+    let ServerResult::MemoryMigrationDecided {
+        agent_id: Some(child),
+    } = ask(
+        &mut client,
+        ClientAction::DecideMemoryMigration {
+            session_id: parent.id,
+            prompt,
+            run: true,
+        },
+    )
+    .await
+    else {
+        panic!("expected an approved review")
+    };
+    let (mut stream, first) = wire(&listener).await;
+    let path = working_path(&first);
+    reply(
+        &mut stream,
+        &tool("walk", "read_history", json!({"limit":10})),
+    )
+    .await;
+    let (mut stream, page) = wire(&listener).await;
+    assert!(page["messages"].to_string().contains("willow-stream"));
+    let stale = "- Build using version one";
+    let current = "- Build using version two now replaces version one";
+    reply(
+        &mut stream,
+        &tool(
+            "write-notes",
+            "write",
+            json!({"path":path,"content":format!("{stale}\n{current}\n")}),
+        ),
+    )
+    .await;
+    let (mut stream, body) = wire(&listener).await;
+    assert!(suffix(&body).contains(current));
+    reply(
+        &mut stream,
+        &tool("submit", "finish_memory_review", json!({"summary":HANDOFF})),
+    )
+    .await;
+    let (mut stream, body) = wire(&listener).await;
+    let text = body["messages"].to_string();
+    assert!(text.contains("Quip observer") && text.contains(current));
+    assert!(!text.contains("willow-stream") && !text.contains("read_history"));
+    assert!(body["tools"].is_null() || body["tools"] == json!([]));
+    let patch = json!({"old":stale,"new":"","evidence":current});
+    agents::say(&mut stream, &format!("EDIT {patch}")).await;
+    let (mut stream, body) = wire(&listener).await;
+    assert!(suffix(&body).contains("Handoff received."));
+    assert_eq!(fs::read_to_string(&path).unwrap().trim_end(), current);
+    agents::say(&mut stream, "Review submitted.").await;
+    agents::child_at(&mut client, child, AgentState::Complete).await;
+    let saved = fixture
+        .paths
+        .state
+        .join("memory")
+        .join(parent.id.to_string())
+        .join("MEMORY.md");
+    assert_eq!(fs::read_to_string(saved).unwrap().trim_end(), current);
+    daemon.stop().await;
+}

@@ -208,6 +208,8 @@ pub enum MessageOrigin {
     Checkpoint,
     BranchSummary,
     QuipNotice,
+    /// A displayed suggestion from the parent chat's observer.
+    Observer,
     /// A custom message whose kind Quip does not write.
     ForeignCustom,
 }
@@ -217,7 +219,11 @@ impl MessageOrigin {
     pub fn is_data(self) -> bool {
         matches!(
             self,
-            Self::ToolResult | Self::UserShell | Self::Imported | Self::ForeignCustom
+            Self::ToolResult
+                | Self::UserShell
+                | Self::Imported
+                | Self::Observer
+                | Self::ForeignCustom
         )
     }
 

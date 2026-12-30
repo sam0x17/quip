@@ -224,6 +224,7 @@ impl App {
                 {
                     self.scroll.hold_start();
                 }
+                self.job_toggles.clear();
                 self.tools = tools;
                 self.startup_expanded = tools;
                 self.transcript.set_visibility(self.thinking, self.tools);

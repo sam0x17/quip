@@ -762,9 +762,17 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         "Arguments do not match the coordinated tool schema."
     );
     reply(&mut call, &tool("mine", "background_jobs", json!({}))).await;
-    let (call, body) = requests.root().await;
+    let (mut call, body) = requests.root().await;
     let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
     assert_eq!(listed, json!({"running_jobs": []}));
+    // A known ID from another session gives no confirmation or output.
+    let args = json!({"agent_id": job.id});
+    reply(&mut call, &tool("foreign", "agent_result", args)).await;
+    let (call, _) = requests.root().await;
+    assert_eq!(
+        known_refusal(&mut client, run.id).await,
+        AGENT_RESULT_TARGET_HINT
+    );
     close(&mut client, root.id, call, "No jobs here.").await;
 
     // The exit wakes the child, which then completes.
@@ -1102,6 +1110,61 @@ async fn a_piped_job_with_a_cleanup_warning_does_not_wait_for_a_spool() {
     close(&mut client, root.id, call, "Noted.").await;
     assert!(jobs(&mut client, None).await.is_empty());
     assert_eq!(fs::read_to_string(path).unwrap(), "unavailable");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn agent_result_redirects_job_ids_without_reading_or_stopping_the_job() {
+    use crate::child_permissions::last_result;
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let gate = Gate::new(&fixture, "gate");
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let args = json!({"command": gate.build(0), "background": true});
+    reply(&mut call, &tool("build", "bash", args)).await;
+    let (mut call, body) = requests.root().await;
+    let calls = invocations(&mut client, run.id).await;
+    let job = detached(&mut client, &calls[0]).await;
+    let receipt = last_result(&body);
+    assert!(receipt.contains("background_jobs"));
+    assert!(receipt.contains("agent_result for child agents"));
+
+    for (name, id) in [
+        ("short", job.id.short()),
+        ("full", job.id.to_string()),
+        ("unknown", JobId::new().to_string()),
+    ] {
+        reply(
+            &mut call,
+            &tool(name, "agent_result", json!({"agent_id": id})),
+        )
+        .await;
+        let (next, body) = requests.root().await;
+        call = next;
+        let hint = known_refusal(&mut client, run.id).await;
+        assert_eq!(hint, AGENT_RESULT_TARGET_HINT);
+        assert!(hint.contains("agent_list") && hint.contains("background_jobs"));
+        assert!(last_result(&body).contains(&hint));
+    }
+    assert_eq!(
+        jobs(&mut client, Some(root.id)).await,
+        std::slice::from_ref(&job)
+    );
+    close(&mut client, root.id, call, "The build continues.").await;
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id)
+    );
+    close(&mut client, root.id, call, "Built.").await;
     daemon.stop().await;
 }
 
@@ -3353,5 +3416,73 @@ async fn long_build_answers(configuration: (usize, usize)) {
     .await;
     assert!(jobs(&mut client, None).await.is_empty());
     assert_no_unknown_effects(&mut client, &[root.id, child]).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn live_job_output_follows_a_build_between_turns_without_waking_the_model() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let other = fixture.session(&mut client).await;
+    let first = Gate::new(&fixture, "first");
+    let last = Gate::new(&fixture, "last");
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let command = format!(
+        "echo started; read go < {}; echo 'Compiling example'; read go < {}; echo done",
+        first.0.display(),
+        last.0.display()
+    );
+    reply(
+        &mut call,
+        &tool(
+            "build",
+            "bash",
+            json!({"command":command,"background":true}),
+        ),
+    )
+    .await;
+    let (call, _) = requests.root().await;
+    let calls = invocations(&mut client, run.id).await;
+    let job = detached(&mut client, &calls[0]).await;
+    close(&mut client, root.id, call, "The build continues.").await;
+    for expected in ["started", "Compiling example"] {
+        let preview = bounded(async {
+            loop {
+                let mut rows = summary(&mut client, root.id).await.jobs;
+                if rows.len() == 1 && rows[0].last_line.as_deref() == Some(expected) {
+                    break rows.remove(0);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!(preview.id, job.id);
+        assert_eq!(preview.recent_lines.last(), preview.last_line.as_ref());
+        assert!(summary(&mut client, other.id).await.jobs.is_empty());
+        if expected == "started" {
+            first.open().await;
+        } else {
+            assert_eq!(preview.recent_lines, ["started", "Compiling example"]);
+        }
+    }
+    last.open().await;
+    let (call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    let MailEvent::JobExited { job: id, tail, .. } = event else {
+        panic!("expected job exit")
+    };
+    assert_eq!(id, job.id);
+    assert!(
+        tail.contains("started\nCompiling example\ndone"),
+        "{tail:?}"
+    );
+    assert!(summary(&mut client, root.id).await.jobs.is_empty());
+    close(&mut client, root.id, call, "Built.").await;
     daemon.stop().await;
 }

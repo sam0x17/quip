@@ -1180,6 +1180,7 @@ fn chat_changes_write_their_records() {
     let mut chat = Chat::new();
     let queue = vec![
         QueuedInputPreview {
+            observer_reply: false,
             reply_during_tool: None,
             waiting_for_workspace: false,
             id: None,
@@ -1188,6 +1189,7 @@ fn chat_changes_write_their_records() {
             preview: "stop".into(),
         },
         QueuedInputPreview {
+            observer_reply: false,
             reply_during_tool: None,
             waiting_for_workspace: false,
             id: None,

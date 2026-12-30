@@ -181,6 +181,23 @@ pub struct Sampling {
     pub top_k: Option<u32>,
 }
 
+/// Opt-in monitoring of one saved parent chat by its current model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserverSettings {
+    pub enabled: bool,
+    /// Maximum share of the selected context window, from 1 through 50.
+    pub context_percent: u8,
+}
+
+impl Default for ObserverSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            context_percent: 10,
+        }
+    }
+}
+
 /// Per-chat overrides. An empty scope lets model cycling use every available model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModelPreferences {

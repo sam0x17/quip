@@ -1112,6 +1112,15 @@ async fn an_http_credential_missing_from_the_snapshot_names_the_variable_and_env
 /// generation nor reconnects may delay an answer until the regular boundary.
 #[tokio::test]
 async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
+    dialogue_while_open(false).await;
+}
+
+#[tokio::test]
+async fn observer_question_between_ordinary_replies_while_a_single_mcp_call_stays_open() {
+    dialogue_while_open(true).await;
+}
+
+async fn dialogue_while_open(observer: bool) {
     let fixture = Fixture::new();
     let (store, _) = initialize(&fixture);
     let script = notes_server()
@@ -1126,6 +1135,17 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
     let (provider, endpoint) = listener().await;
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let session = chat(&fixture, &mut client, "parent").await;
+    let preference = |enabled| ClientAction::SetObserverSettings {
+        session_id: session.id,
+        settings: ObserverSettings {
+            enabled,
+            ..Default::default()
+        },
+    };
+    if observer {
+        assert!(matches!(ask(&mut client, preference(true)).await,
+            ServerResult::ObserverSettings(settings) if settings.enabled));
+    }
     let run = start_turn(&mut client, &session).await;
     let (mut first, _) = request(&provider).await;
     let mut conversation: Vec<&str> = Vec::new();
@@ -1149,7 +1169,11 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
     };
     let pairs = [
         ("Which file did you choose?", "I chose notes.md."),
-        ("And is the action finished?", "It is still running."),
+        if observer {
+            ("/observer Is there a result?", "Observer: No result yet.")
+        } else {
+            ("And is the action finished?", "It is still running.")
+        },
         ("Can I still ask questions?", "Yes, you can."),
     ];
     let mut action = submit(pairs[0].0);
@@ -1162,13 +1186,31 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
     })
     .await;
     for (i, (question, response)) in pairs.into_iter().enumerate() {
-        let (mut stream, pending) = request(&provider).await;
+        let addressed = observer && i == 1;
+        let (mut stream, pending) = if addressed {
+            memory::wire(&provider).await
+        } else {
+            request(&provider).await
+        };
         let shown = pending["messages"].to_string();
-        assert!(
-            pending
-                .get("tools")
-                .is_none_or(|t| t.as_array().unwrap().is_empty())
-        );
+        if addressed {
+            assert!(settings::system(&pending).contains("Quip observer"));
+            assert!(permissions_live::advertised(
+                &pending,
+                "mcp__observer__read_parent_context"
+            ));
+            assert!(!has_tool(&pending));
+            assert!(!shown.contains("In progress. No result yet."));
+        } else {
+            assert!(
+                pending
+                    .get("tools")
+                    .is_none_or(|t| t.as_array().unwrap().is_empty())
+            );
+            if observer && i == 2 {
+                assert!(shown.contains("Advisory only."));
+            }
+        }
         assert!(
             shown.contains(question) && !shown.contains(STORED),
             "{shown}"
@@ -1184,13 +1226,22 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
             let sent = command(ask(&mut client, new.clone()).await);
             next = Some((new, sent));
         }
-        agents::say(&mut stream, response).await;
+        agents::say(
+            &mut stream,
+            if addressed {
+                "REPLY No result yet."
+            } else {
+                response
+            },
+        )
+        .await;
         bounded(async {
             loop {
                 let ServerResult::QueuedInputs(rows) = ask(&mut client, queue.clone()).await else {
                     panic!("expected queue");
                 };
                 if rows.get(i).and_then(|row| row.reply_during_tool.as_deref()) == Some(response) {
+                    assert_eq!(rows[i].observer_reply, addressed);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1202,6 +1253,12 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
         client = bounded(Client::connect(&fixture.paths)).await.unwrap();
         assert_eq!(command(ask(&mut client, action.clone()).await), receipt);
         assert_eq!(notes_calls(&fixture).len(), 1);
+        if addressed {
+            // Turning the observer off after its receipt cannot change the
+            // speaker on replay or cause another observer generation.
+            assert!(matches!(ask(&mut client, preference(false)).await,
+                ServerResult::ObserverSettings(settings) if !settings.enabled));
+        }
         if let Some(sent) = next {
             (action, receipt) = sent;
         } else if let Some((question, _)) = pairs.get(i + 1) {
@@ -1226,8 +1283,20 @@ async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
         matches!(ask(&mut client, queue).await, ServerResult::QueuedInputs(rows) if rows.is_empty())
     );
     assert_eq!(notes_calls(&fixture).len(), 1);
-    assert_eq!(history(&mut client, run.branch_id).await.iter().filter(|node|
+    let nodes = history(&mut client, run.branch_id).await;
+    assert_eq!(nodes.iter().filter(|node|
         matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)
     ).count(), 1);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| matches!(&node.payload,
+                NodePayload::CustomMessage {kind, display:true, content}
+                if kind == OBSERVER_KIND && matches!(content.as_slice(),
+                    [ContentBlock::Text { text, .. }] if text == "Observer: No result yet.")
+            ))
+            .count(),
+        usize::from(observer)
+    );
     daemon.stop().await;
 }

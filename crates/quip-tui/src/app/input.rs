@@ -28,6 +28,7 @@ pub(super) struct Input {
     pub(super) menu: Menu,
     pub(super) queue_picker: Option<super::queued_draft::QueuePicker>,
     pub(super) wake_picker: Option<super::timers::WakePicker>,
+    pub(super) observer: Option<super::observer::Dialog>,
     pub(super) goal_commands: super::goal_commands::Queue,
     pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
@@ -241,6 +242,10 @@ impl App {
         }
         if self.permissions.selector.is_some() && !picker {
             self.permissions_key(key);
+            return false;
+        }
+        if self.input.observer.is_some() && !picker {
+            self.observer_key(key, actions);
             return false;
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
@@ -680,6 +685,7 @@ impl App {
         self.trust_open()
             || self.input.queue_picker.is_some()
             || self.input.wake_picker.is_some()
+            || self.input.observer.is_some()
             || self.media.open()
             || self.migration.review.is_some()
             || self.anonymous.prompt.is_some()

@@ -28,7 +28,6 @@ pub(crate) fn model_review(request: &ChildModelReview) -> [String; 6] {
 /// their `Alt+Up` hint, in the same dim style.
 pub(crate) fn pending(
     summary: &MailboxSummary,
-    now: TimestampMs,
     shows_monitor: impl Fn(MailId) -> bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -90,18 +89,24 @@ pub(crate) fn pending(
     for sent in &summary.sent {
         lines.push(sent_line(sent));
     }
-    for job in &summary.jobs {
-        if summary.monitor.as_ref().is_some_and(|m| m.job == job.id) {
-            continue;
-        }
-        lines.push(format!(
-            "Background: {} (job {}, {})",
-            job.label,
-            crate::agents::short(job.id),
-            elapsed(now.saturating_sub(job.started_at))
-        ));
-    }
     lines
+}
+
+/// Keep monitors on their separate live display.
+pub(crate) fn background_jobs(summary: &MailboxSummary) -> impl Iterator<Item = &BackgroundJob> {
+    summary
+        .jobs
+        .iter()
+        .filter(|job| !summary.monitor.as_ref().is_some_and(|m| m.job == job.id))
+}
+
+pub(crate) fn background_heading(job: &BackgroundJob, now: TimestampMs) -> String {
+    format!(
+        "Background: {} (job {}, {})",
+        job.label,
+        crate::agents::short(job.id),
+        elapsed(now.saturating_sub(job.started_at))
+    )
 }
 
 /// How the terminal names the sender of mail from outside Quip: its label,
@@ -449,7 +454,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0, |_| false),
+            pending(&summary, |_| false),
             [
                 "External · gent:alice (expects a reply): Can you review PR 12?",
                 "External · gent:alice: Can you review PR 12?",
@@ -495,7 +500,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0, |_| false),
+            pending(&summary, |_| false),
             [
                 format!("Agent question (Builder · {id}): Should I keep the old API?"),
                 "↳ /agents reply <answer>".into(),
@@ -505,7 +510,7 @@ mod tests {
         let mut seen = summary.clone();
         seen.questions[0].read = true;
         assert_eq!(
-            pending(&seen, 0, |_| false)[1],
+            pending(&seen, |_| false)[1],
             "↳ /agents reply <answer> · This chat has seen the question and can reply."
         );
         // With more than one, the reply names the agent or the question,
@@ -517,7 +522,7 @@ mod tests {
             ..summary.clone()
         };
         assert_eq!(
-            pending(&two, 0, |_| false)[1..3],
+            pending(&two, |_| false)[1..3],
             [
                 format!(
                     "Agent question (Tester · {}): Which file?",
@@ -531,7 +536,7 @@ mod tests {
             ..two
         };
         assert_eq!(
-            pending(&three, 0, |_| false)[2],
+            pending(&three, |_| false)[2],
             "↳ 3 open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
         );
     }
@@ -593,7 +598,7 @@ mod tests {
             ..MailboxSummary::default()
         };
         assert_eq!(
-            pending(&summary, 0, |_| false),
+            pending(&summary, |_| false),
             [
                 "Quip: Your background command `make` (job 1) failed with exit code 7.",
                 "Held: chat paused. Resume to deliver 1 message.",

@@ -197,6 +197,13 @@ const EDITIONS: &[&[&str]] = &[
         "Setup and updates can install missing rg and jq privately for chat shells.",
     ],
     &["Reconnecting no longer changes the media tool and breaks prompt caching."],
+    &[
+        "Turn on /observer to catch loops and missed tasks in this chat.",
+        "See its advice in the timeline. Ask with /observer <question>.",
+        "Click a background job to expand its live output.",
+        "Change 30-minute job reminders in /settings or turn them off.",
+        "Agents get clearer help with failed edits and background jobs.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -59,7 +59,7 @@ impl Store {
     }
 
     /// After the supervisor admits a turn in this directory, start it
-    /// with every message still waiting. A concurrent edit, new turn or
+    /// with the first batch of waiting messages. A concurrent edit, turn or
     /// branch switch can invalidate the earlier candidate.
     pub fn claim_workspace_inputs(
         &mut self,
@@ -81,7 +81,7 @@ impl Store {
             now,
             commands::RunStart::UserMessage,
         )?;
-        deliver(&tx, &run, self.queue_blobs.as_deref(), now)?;
+        deliver(&tx, &run, None, self.queue_blobs.as_deref(), now)?;
         crate::txn::commit(tx, "input.workspace", self.path.as_deref())?;
         Ok(Some(run))
     }
@@ -195,16 +195,18 @@ pub(crate) fn disarm(c: &Connection, session: SessionId) -> Result<()> {
 /// Only the stopped answer's branch loses its automatic start. The
 /// text, attachments and order stay available after reconnecting.
 pub(crate) fn stop(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
-    if enabled(c)?
-        && c.execute(
-            "UPDATE queued_inputs SET record = json_remove(record, '$.workspace_session')
-         WHERE branch_id = ?1 AND json_extract(record, '$.workspace_session') = ?2",
-            params![run.branch_id.to_string(), run.session_id.to_string()],
-        )? > 0
-    {
+    if enabled(c)? && disarm_branch(c, run)? {
         changed(c, run.session_id, run.branch_id, now)?;
     }
     Ok(())
+}
+
+fn disarm_branch(c: &Connection, run: &Run) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE queued_inputs SET record = json_remove(record, '$.workspace_session')
+         WHERE branch_id = ?1 AND json_extract(record, '$.workspace_session') = ?2",
+        params![run.branch_id.to_string(), run.session_id.to_string()],
+    )? > 0)
 }
 
 pub(crate) fn waiting(c: &Connection, branch: BranchId) -> Result<bool> {
@@ -236,11 +238,26 @@ fn require_own_queue(c: &Connection, session: SessionId, branch: BranchId) -> Re
 pub(crate) fn deliver(
     c: &Connection,
     run: &Run,
+    prompt: Option<&Message>,
     blobs: Option<&BlobStore>,
     now: TimestampMs,
 ) -> Result<()> {
     require_own_queue(c, run.session_id, run.branch_id)?;
     // Every row has the same priority. The standard reader therefore
     // preserves insertion order, including identical prompts with distinct IDs.
-    append_inputs(c, run, read(c, run.branch_id)?, blobs, now)
+    let mut inputs = read(c, run.branch_id)?;
+    let count = inputs.len();
+    if let Some(message) = prompt {
+        before_fresh_prompt(&mut inputs, message);
+    } else {
+        one_recipient(&mut inputs);
+    }
+    let pending = inputs.len() < count;
+    append_inputs(c, run, inputs, blobs, now)?;
+    if pending {
+        // The remaining inputs now belong to this running turn. Do not
+        // leave a second automatic launch armed if the user stops it.
+        disarm_branch(c, run)?;
+    }
+    Ok(())
 }

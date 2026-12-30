@@ -492,9 +492,10 @@ impl Entry {
                 vec![display.expanded(&Item::Card(self.id))]
             }
             EntryKind::Tool { .. } | EntryKind::Shell(_) => vec![display.tools],
-            EntryKind::User | EntryKind::Custom { collapsed: None } | EntryKind::Mail(_) => {
-                Vec::new()
-            }
+            EntryKind::User
+            | EntryKind::Observer
+            | EntryKind::Custom { collapsed: None }
+            | EntryKind::Mail(_) => Vec::new(),
         }
     }
 

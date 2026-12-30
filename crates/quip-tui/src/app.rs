@@ -39,6 +39,7 @@ mod mcp;
 mod media;
 mod memory_migration;
 mod models;
+mod observer;
 mod patches;
 mod permissions;
 mod picker;
@@ -1357,6 +1358,8 @@ struct App {
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
+    /// Individual job toggles relative to the current tool expansion setting.
+    job_toggles: HashSet<JobId>,
     gent: gent::Panel,
     agent_panel: live_agents::Panel,
     preview: Option<TurnPreview>,
@@ -1596,6 +1599,7 @@ impl Default for App {
             started_goal: None,
             agent: None,
             mailbox: None,
+            job_toggles: HashSet::new(),
             gent: Default::default(),
             agent_panel: Default::default(),
             preview: None,
@@ -1818,6 +1822,9 @@ impl App {
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
         self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
+        if self.tools != appearance.expand_tool_output {
+            self.job_toggles.clear();
+        }
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
         self.transcript.set_collapse(appearance.collapse);
@@ -1915,11 +1922,17 @@ impl App {
             .as_ref()
             .is_some_and(|modal| modal.polling(attached))
             || self.loading_remote_gpus()
+            || self
+                .input
+                .observer
+                .as_ref()
+                .is_some_and(observer::Dialog::pending)
             || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         let polled = self.poll_preference_writes(actions)
+            | self.poll_observer()
             | self.poll_permissions(actions)
             | self.poll_remote_gpus();
         let Some(modal) = self.settings.as_mut() else {
@@ -2227,6 +2240,7 @@ impl App {
                 if self.restoring_inputs
                     || self.input.queue_picker.is_some()
                     || self.input.wake_picker.is_some()
+                    || self.input.observer.is_some()
                     || self.media.open()
                     || self.migration.review.is_some()
                     || self.restart.open()
@@ -2388,6 +2402,9 @@ impl App {
         if self.restart.open() {
             return false;
         }
+        if let Some(dialog) = &mut self.input.observer {
+            return dialog.mouse(mouse);
+        }
         if self.media.open() {
             return self.media_mouse(mouse);
         }
@@ -2480,6 +2497,17 @@ impl App {
         self.view.shown.contains(&row).then_some(row)
     }
 
+    fn job_button(&self, row: usize, column: u16) -> Option<JobId> {
+        let id = *self.view.job_rows.get(&row)?;
+        if usize::from(column) >= self.view.document.get(row)?.width() {
+            return None;
+        }
+        // A new mailbox sample may already have retired the displayed job.
+        crate::agent_lines::background_jobs(self.mailbox.as_ref()?)
+            .any(|job| job.id == id)
+            .then_some(id)
+    }
+
     fn listing_button(&self, row: usize) -> bool {
         // Blank lines between expanded sections do not toggle the listing.
         self.view.listing.contains(&row)
@@ -2499,6 +2527,12 @@ impl App {
         let Some(row) = self.clickable_row(column, row) else {
             return false;
         };
+        if let Some(id) = self.job_button(row, column) {
+            if !self.job_toggles.remove(&id) {
+                self.job_toggles.insert(id);
+            }
+            return true;
+        }
         if self.listing_button(row) {
             self.toggle_tool_output();
             return true;
@@ -2553,6 +2587,7 @@ impl App {
             update,
             Update::Attached { .. } | Update::Picker(_) | Update::AnonymousOpened(_)
         ) {
+            self.input.observer = None;
             self.gent.invalidate();
             self.leave_image_frame();
             self.reset_upgrade();
@@ -2717,6 +2752,7 @@ impl App {
                     self.input.goal_pause = None;
                 }
                 self.agent = None;
+                self.job_toggles.clear();
                 self.mailbox = None;
                 self.sync_monitor_readings();
                 self.transcript.set_agent_names(&names);
@@ -2778,6 +2814,16 @@ impl App {
                         self.model = None;
                     }
                     self.observe_messages(&nodes);
+                    // History can arrive a frame before the queue refresh.
+                    // Answered inputs keep their IDs when the tool closes.
+                    if let Some((shown, items)) = &mut self.input_queue
+                        && *shown == branch.id
+                    {
+                        items.retain(|item| {
+                            item.reply_during_tool.is_none()
+                                || !nodes.iter().any(|node| Some(node.id) == item.id)
+                        });
+                    }
                 }
                 self.shells.retain(|record| {
                     record.request.branch_id == branch.id
@@ -3452,6 +3498,11 @@ impl App {
                         != summary.as_ref().map(|m| &m.monitor_readings);
                     self.media
                         .refresh(summary.as_deref().and_then(|m| m.media_review));
+                    self.job_toggles.retain(|id| {
+                        summary
+                            .as_ref()
+                            .is_some_and(|mail| mail.jobs.iter().any(|job| job.id == *id))
+                    });
                     self.mailbox = summary;
                     if readings_changed {
                         self.sync_monitor_readings();
@@ -3713,6 +3764,7 @@ impl App {
             self.started_goal = None;
             self.input.goal_pause = None;
             self.agent = None;
+            self.job_toggles.clear();
             self.mailbox = None;
             self.sync_monitor_readings();
             self.agent_panel = Default::default();
@@ -3722,6 +3774,7 @@ impl App {
             self.input_queue = None;
             self.input.queue_picker = None;
             self.input.wake_picker = None;
+            self.input.observer = None;
             self.media = Default::default();
             self.migration.review = None;
             self.restoring_inputs = false;
@@ -4093,7 +4146,7 @@ impl App {
             && (self.is_working()
                 || self.compaction.is_some()
                 || self.displayed_goal_id().is_some());
-        let text = self.editor.text().to_owned();
+        let mut text = self.editor.text().to_owned();
         let input = text.trim_start();
         let files = self
             .session
@@ -4165,6 +4218,7 @@ impl App {
                 let local = match verb {
                     Some("/close") => input == "/close",
                     Some("/quit") => self.compaction.is_some() && input == "/quit",
+                    Some("/observer") => !self.switching && parts.next().is_none(),
                     Some(
                         "/goal" | "/permissions" | "/settings" | "/effort" | "/thinking"
                         | "/scoped-models" | "/engine",
@@ -4188,7 +4242,26 @@ impl App {
         if input.is_empty() {
             return false;
         }
-        if queued.is_none() && input.starts_with('/') {
+        // Direct and queued questions must reach the same reader. A file
+        // or stored text blob would turn this into ordinary parent input.
+        if let Some(("/observer", question)) = input.split_once(char::is_whitespace)
+            && !question.trim().is_empty()
+            && !UserPrompt::starts_with_attachment(input, &files)
+        {
+            if self.observer_session().is_none() {
+                return false;
+            }
+            if !files.is_empty() {
+                self.status =
+                    "Remove attachments before asking /observer. Your draft is still here.".into();
+                return false;
+            }
+            text = format!("/observer {}", question.trim_start());
+            if !UserPrompt::fits_inline_queue(&text) {
+                self.status = "Shorten the /observer question. Your draft is still here.".into();
+                return false;
+            }
+        } else if queued.is_none() && input.starts_with('/') {
             // Built-ins resolve first, then extension commands, then templates.
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 self.editor.record_history(&text);
@@ -4430,6 +4503,11 @@ impl App {
                 }
             }
             "/settings" => self.open_settings(),
+            "/observer" => {
+                if !self.open_observer(actions) {
+                    return false;
+                }
+            }
             "/trust" => {
                 if !self.open_trust(actions) {
                     return false;
@@ -6569,6 +6647,7 @@ mod tests {
                 app.update(Update::InputQueue {
                     branch_id: branch.id,
                     items: vec![QueuedInputPreview {
+                        observer_reply: false,
                         reply_during_tool: None,
                         waiting_for_workspace: false,
                         id: Some(NodeId::new()),
@@ -7649,6 +7728,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
+        assert!(table.contains("/observer <question>"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
         // The upstream wording for Ctrl+X, which copies a fullscreen selection
         // while copy on select is off.

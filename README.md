@@ -236,6 +236,23 @@ Chat shells and monitors search your saved PATH first, then the verified tool di
 
 Before each model request with room for a reminder and access to `background_jobs`, Quip shows the agent its oldest running jobs, their ages, whether they are shells or monitors, and which have no timeout. The agent can inspect the full list and review obsolete jobs before finishing. Job age alone never stops a command or a requested watch.
 
+Watch a background build in the chat. The line below each **Background**
+entry shows the latest output, such as the package Cargo is compiling.
+Click a job heading to expand up to 12 recent lines. Ctrl+O toggles
+detail across the chat. These live previews stay out of the model prompt.
+If the daemon restarts, Quip withholds previews for reattached commands
+because their original filter is no longer available.
+
+Every 30 minutes, Quip reminds the agent about each shell job that is
+still running. An idle chat wakes for the reminder. A busy chat gets
+it through its usual queue, with at most one unread reminder per job.
+A reminder reports an observation at that time. A later exit takes
+precedence. Quip never stops a job just because it has run a long time.
+In `/settings`, go to **Agent permissions and coordination** and set
+**Background job reminders** in minutes. Enter **0** to turn reminders
+off. Exit notifications still arrive. The interval applies to running
+jobs within a minute. Monitors keep their own schedules.
+
 The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs. You can also ask Quip what’s running. In a saved chat with shell access, it can check the job IDs shown in the footer, a short description and elapsed time. Each agent sees only its own jobs. Agent capacity and wake timers are separate. To leave them running, type `/close` or press Ctrl-D with an empty message box. Return with `quip resume`. To stop just one job, use `/stop <job-id>`. **`/stop` by itself stops every background job in this chat.**
 
 Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
@@ -399,6 +416,43 @@ Existing saved chats get a one-time **Quip update** on their next ordinary step.
 Quip adds the current date, local time and numeric time zone offset to each chat and summary request. It uses the clock on the machine running the chat, including when you use `quip connect`. On macOS, Quip uses your explicit 12-hour or 24-hour preference when set, then the regional format. On Linux, it uses the daemon’s time locale. If the clock format is unavailable it uses 24-hour time. It keeps the original messages intact. When space permits, a checkpoint records its observation time. With full permissions and the read and shell tools enabled, it can also include recent tool results from this chat and a local Git snapshot. Quip checks the working directory or a project beneath it identified by recent successful work. It skips home itself. The snapshot includes short status, up to three dated commits and divergence from the locally cached upstream when available. It does not fetch. It omits submodule changes and can differ from your usual Git status because it skips custom filters and global configuration. Checkout changes alone cannot identify who made them.
 
 In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system prompt and the skills advertised to the model. Quip labels the latest request on this branch or a reconstruction from saved state. Token counts depend on the available tokenizer. If the chat has no prompt yet, send a message and refresh.
+
+### Observer
+
+Open `/observer` in a saved parent chat to turn on a second reader. Use
+the arrows or click the slider to choose its share of the context window
+(1–50%, initially 10%). Press Enter to save. The setting starts off and
+applies only to this chat. Child agents have no observer.
+
+Ask `/observer Which requests are still open?` to get a second opinion.
+Use plain text. If you attach a file, paste more than fits inline, or
+connect to a daemon without observer support, Quip keeps the draft.
+The observer uses the current model in a separate request. Its percentage
+limits the size of that request, including room for the answer. Your main
+chat keeps its whole window. Reviews take extra inference time.
+
+The observer sees a short version of the conversation with tool names and
+counts. It can ask for more parent context and search this chat's memory
+when file access permits. It cannot run a command, expand tool output, see
+hidden reasoning, or start another agent.
+
+If the parent repeats itself or misses a task, the observer can leave a
+visible note. It can also ask the parent to reconsider a final answer.
+Quip waits for the current group of tools to finish and resumes the same
+turn with the note. Running tools keep their results.
+
+Replies and interventions appear under **Observer** in the timeline.
+Accepted edits appear on the compaction card or in a short memory note.
+Reviews that leave everything unchanged stay quiet.
+
+The observer gets a final pass on summaries and changes to `MEMORY.md`.
+It can flag a missing request using your original words. With memory
+editing enabled, it can remove a duplicate, shorten repeated wording or
+drop a fact that a later note in the same section explicitly replaces.
+It can suggest larger rewrites in the timeline. Quip checks each change
+against the saved and working copies and keeps newer edits. If a review
+fails or the selected model cannot limit its reply, Quip keeps the
+original summary or memory edit.
 
 ### Chat memory
 

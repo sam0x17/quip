@@ -39,6 +39,180 @@ fn watch(f: &mut Fixture, session: SessionId, lease: RunLease) -> JobId {
     detached.id
 }
 
+fn detached_shell(f: &mut Fixture, session: SessionId, lease: RunLease, call: &str) -> JobId {
+    let id = started_bash(f, lease, call);
+    let mut shell = job(f, lease, id);
+    shell.session_id = session;
+    shell.timeout_at = JobRecord::NO_TIMEOUT;
+    assert!(f.store.record_job(&shell, JobLimits::default(), 4).unwrap());
+    f.store
+        .execute(
+            &CommandRequest::new(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text(JOB_DETACHED_NOTE)],
+                    is_error: false,
+                    structured_content: serde_json::json!({"status":"detached","job":shell.id}),
+                },
+            }),
+            5,
+        )
+        .unwrap();
+    shell.id
+}
+
+#[test]
+fn running_job_reminders_wake_once_per_interval_across_restarts_and_end_on_exit() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let lease = f.run(root, branch);
+    let id = detached_shell(&mut f, root, lease, "long");
+    run_state(&mut f, lease, RunState::Completed);
+    let period = 30 * 60_000;
+    let first = 3 + period;
+    assert_eq!(
+        f.store
+            .send_due_agent_notices_with_jobs(first - 1, 30)
+            .unwrap(),
+        Some(first)
+    );
+    assert!(!f.store.agent_wake_pending(root).unwrap());
+    for _ in 0..2 {
+        f.reopen();
+        assert_eq!(
+            f.store.send_due_agent_notices_with_jobs(first, 30).unwrap(),
+            Some(first + period)
+        );
+        assert!(f.store.agent_wake_pending(root).unwrap());
+    }
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let context = inbox[0].context.as_ref().unwrap();
+    assert_eq!(context.origin, AgentMailOrigin::System);
+    assert!(!context.quiet);
+    assert_eq!(
+        context.event,
+        Some(MailEvent::JobRunning {
+            job: id,
+            elapsed_minutes: 30
+        })
+    );
+    let mail = &inbox[0].item.mail;
+    assert_eq!(
+        (mail.from, mail.to, mail.kind),
+        (root, root, MailKind::Status)
+    );
+    assert!(mail.body.contains(&id.to_string()) && mail.body.contains("30 min"));
+    assert!(!mail.body.contains("cargo") && mail.attachments.is_empty());
+    read_and_finish(&mut f, root, branch, first + 1);
+    let late = first + 4 * period;
+    f.reopen();
+    assert_eq!(
+        f.store.send_due_agent_notices_with_jobs(late, 30).unwrap(),
+        Some(late + period)
+    );
+    let inbox = f.store.read_agent_inbox(root, 1, 10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(
+        inbox[0].context.as_ref().unwrap().event,
+        Some(MailEvent::JobRunning {
+            job: id,
+            elapsed_minutes: 150
+        })
+    );
+    assert_eq!(
+        f.store
+            .send_due_agent_notices_with_jobs(late + 1, 5)
+            .unwrap(),
+        Some(late + 300_000)
+    );
+    f.store
+        .end_job(
+            id,
+            &JobEnding::Lost {
+                reason: "gone".into(),
+            },
+            late + 2,
+        )
+        .unwrap();
+    f.reopen();
+    assert_eq!(
+        f.store
+            .send_due_agent_notices_with_jobs(late + period, 30)
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 3);
+    assert!(
+        matches!(&f.store.read_agent_inbox(root, 2, 10).unwrap()[0].context.as_ref().unwrap().event, Some(MailEvent::JobLost { job }) if *job == id)
+    );
+    f.store.check_consistency().unwrap();
+}
+
+#[test]
+fn running_job_reminders_queue_one_per_job_on_the_same_busy_run() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let ids = [
+        detached_shell(&mut f, root, lease, "one"),
+        detached_shell(&mut f, root, lease, "two"),
+    ];
+    watch(&mut f, root, lease);
+    assert_eq!(
+        f.store.send_due_agent_notices_with_jobs(60_003, 0).unwrap(),
+        None
+    );
+    assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 0);
+    for tick in [60_003, 120_003, 600_003] {
+        f.store.send_due_agent_notices_with_jobs(tick, 1).unwrap();
+        let cursor = f.store.mailbox_cursor(root).unwrap();
+        assert_eq!((cursor.accepted, cursor.consumed), (2, 0));
+    }
+    let inbox = f.store.read_agent_inbox(root, 0, 10).unwrap();
+    for id in ids {
+        assert!(
+            inbox
+                .iter()
+                .any(|mail| mail.item.mail.body.contains(&id.to_string()))
+        );
+    }
+    assert!(matches!(
+        f.store.advance_input(lease, true, 600_004).unwrap(),
+        InputAdvance::Mail
+    ));
+    let run = f.store.get_run(lease.run_id).unwrap();
+    assert_eq!(run.state, RunState::Running);
+    assert!(!run.pause_requested);
+}
+
+#[test]
+fn running_job_reminders_skip_a_paused_chat_and_a_cancelled_child() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let child = f.spawn(root);
+    let lease = f.run_agent(&child);
+    detached_shell(&mut f, child.id, lease, "stopped");
+    f.store
+        .cancel_active_agents(root, &[(child.id, child.assignment_event)], 12)
+        .unwrap();
+    let lease = f.run(root, f.branch);
+    detached_shell(&mut f, root, lease, "paused");
+    f.store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 15)
+        .unwrap();
+    let before = [root, child.id].map(|id| f.store.mailbox_cursor(id).unwrap().accepted);
+    assert_eq!(
+        f.store.send_due_agent_notices_with_jobs(60_003, 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        [root, child.id].map(|id| f.store.mailbox_cursor(id).unwrap().accepted),
+        before
+    );
+}
+
 fn monitor_deadline() -> JobEnding {
     JobEnding::Exited {
         exit_code: Some(137),

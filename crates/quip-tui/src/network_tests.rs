@@ -536,6 +536,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
                         assert_eq!(requested, branch_id);
                         read_queue = true;
                         ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            observer_reply: false,
                             reply_during_tool: None,
                             waiting_for_workspace: false,
                             id: None,
@@ -2656,9 +2657,12 @@ async fn copy_last_reply_uses_the_latest_visible_tool_reply_on_this_branch() {
         goal_id: None,
         kind: QueuedInputKind::Steering,
         preview: "user text".into(),
+        observer_reply: false,
         reply_during_tool: reply.map(str::to_owned),
     };
     let markdown = "    example()  \n";
+    let mut observer = preview(Some("Observer: Still waiting."));
+    observer.observer_reply = true;
     let mut held = preview(None);
     held.kind = QueuedInputKind::FollowUp;
     worker.input_queue = Some((
@@ -2667,6 +2671,7 @@ async fn copy_last_reply_uses_the_latest_visible_tool_reply_on_this_branch() {
             preview(Some("earlier")),
             preview(Some("")),
             preview(Some(markdown)),
+            observer,
             preview(None),
             held,
         ],
@@ -7800,17 +7805,24 @@ async fn mailbox_summary_is_polled_on_the_tick() {
         let (chat, branch) = session();
         let id = chat.id;
         let summary = MailboxSummary {
+            jobs: vec![BackgroundJob {
+                id: JobId::new(),
+                label: "cargo build".into(),
+                started_at: 1,
+                last_line: Some("Compiling alpha".into()),
+                recent_lines: vec![],
+            }],
             open_questions: 1,
             unread_count: 1,
             ..MailboxSummary::default()
         };
-        let polled = summary.clone();
+        let mut polled = summary.clone();
         let reply_chat = chat.clone();
         let reply_branch = branch.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            for tick in 0..3 {
+            for tick in 0..4 {
                 let request = read_request(&mut stream).await;
                 assert!(matches!(request.action, ClientAction::GetSession { .. }));
                 reply(&mut stream, &request, ServerResult::Session(reply_chat.clone())).await;
@@ -7826,6 +7838,10 @@ async fn mailbox_summary_is_polled_on_the_tick() {
                     "{:?}",
                     request.action
                 );
+                // Only the job output changes. The run and journal stay idle.
+                if tick == 3 {
+                    polled.jobs[0].last_line = Some("Compiling beta".into());
+                }
                 // A failed poll is not fatal.
                 let result = if tick == 2 {
                     Err(ProtocolError {
@@ -7845,7 +7861,7 @@ async fn mailbox_summary_is_polled_on_the_tick() {
         worker.attached = Some(chat);
         worker.branch = Some(branch.clone());
         worker.input_queue = Some((branch.id, Vec::new()));
-        for _ in 0..3 {
+        for _ in 0..4 {
             worker.refresh().await.unwrap();
         }
         // Only a change is sent on.
@@ -7853,6 +7869,11 @@ async fn mailbox_summary_is_polled_on_the_tick() {
             rx.recv().await,
             Some(Update::MailboxSummary { session_id, summary: Some(sent) })
                 if session_id == id && *sent == summary
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::MailboxSummary { session_id, summary: Some(sent) })
+                if session_id == id && sent.jobs[0].last_line.as_deref() == Some("Compiling beta")
         ));
         assert!(rx.try_recv().is_err());
         server.await.unwrap();
@@ -8947,6 +8968,141 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         switch_effort: Default::default(),
         providers: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn observer_questions_require_daemon_support_before_submit_or_queue() {
+    for queue in [false, true] {
+        let (_directory, paths, listener) = fixture();
+        let mut worker = worker(paths);
+        let (chat, branch) = session();
+        worker.attached = Some(chat.clone());
+        let (updates, mut rx) = mpsc::channel(4);
+        worker.updates = updates;
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let read = read_request(&mut stream).await;
+            assert!(matches!(
+                read.action,
+                ClientAction::GetObserverSettings { .. }
+            ));
+            reply(&mut stream, &read, ServerResult::Nodes(Vec::new())).await;
+            assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
+        });
+        let text = "/observer What's left?".to_owned();
+        let action = if queue {
+            Action::QueueInput {
+                session_id: chat.id,
+                branch_id: branch.id,
+                target: QueueTarget::Run(RunLease {
+                    run_id: RunId::new(),
+                    epoch: 1,
+                }),
+                literal: false,
+                kind: QueuedInputKind::Steering,
+                text: text.clone(),
+                attachments: vec![],
+            }
+        } else {
+            Action::Submit {
+                review: None,
+                check_goal: None,
+                session: chat,
+                branch,
+                text: text.clone(),
+                attachments: vec![],
+                supersede: None,
+                from_queue: None,
+            }
+        };
+        worker.handle(action).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Update::Error { draft: Some(s), .. }) if s == text));
+        assert!(worker.pending.is_none());
+        drop(worker);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn observer_settings_use_the_bound_remote_chat_and_leave_receipts_alone() {
+    let (_directory, mut paths, listener) = fixture();
+    paths.remote = true;
+    let mut worker = worker(paths);
+    let (chat, _) = session();
+    let id = chat.id;
+    worker.attached = Some(chat.clone());
+    let settings = ObserverSettings {
+        enabled: true,
+        context_percent: 25,
+    };
+    let server = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let bind = read_request(&mut stream).await;
+        assert!(
+            matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+        );
+        reply(
+            &mut stream,
+            &bind,
+            ServerResult::BoundSession {
+                session: chat,
+                ephemeral: false,
+            },
+        )
+        .await;
+        let read = read_request(&mut stream).await;
+        assert!(matches!(
+            read.action,
+            ClientAction::GetObserverSettings { session_id } if session_id == id
+        ));
+        reply(
+            &mut stream,
+            &read,
+            ServerResult::ObserverSettings(ObserverSettings::default()),
+        )
+        .await;
+        let write = read_request(&mut stream).await;
+        assert!(matches!(
+            write.action,
+            ClientAction::SetObserverSettings { session_id, settings: got }
+                if session_id == id && got == settings
+        ));
+        reply(
+            &mut stream,
+            &write,
+            ServerResult::ObserverSettings(settings),
+        )
+        .await;
+    });
+    let pause = CommandRequest::new(Command::RequestRunPause {
+        lease: RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        },
+    });
+    worker.pending = Some(Pending {
+        action: ClientAction::CancelTurn(Box::new(pause.clone())),
+        after: After::RunControl,
+    });
+    for change in [None, Some(settings)] {
+        let (reply, result) = oneshot::channel();
+        worker
+            .handle(Action::ObserverSettings {
+                session_id: id,
+                change,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap().unwrap(), change.unwrap_or_default());
+    }
+    server.await.unwrap();
+    worker.pending_attach = Some(SessionId::new());
+    assert!(worker.observer_settings(id, None).await.is_err());
+    assert!(matches!(worker.pending, Some(Pending {
+        action: ClientAction::CancelTurn(request),
+        after: After::RunControl,
+    }) if *request == pause));
 }
 
 #[tokio::test]

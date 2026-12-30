@@ -628,6 +628,8 @@ mod tests {
                 id: quip_types::JobId::new(),
                 label: "fixture".into(),
                 started_at: 1,
+                last_line: None,
+                recent_lines: vec![],
             }],
             ..Default::default()
         }));

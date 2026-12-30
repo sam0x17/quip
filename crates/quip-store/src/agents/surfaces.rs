@@ -279,6 +279,8 @@ impl Store {
                     id: job.id,
                     label: preview(&job.command, 48),
                     started_at: job.started_at,
+                    last_line: None,
+                    recent_lines: Vec::new(),
                 })
                 .collect(),
             ..MailboxSummary::default()

@@ -233,7 +233,11 @@ pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
             kind,
             content,
             display,
-        } if kind == IMPORT_BOUNDARY_KIND || kind == EXTERNAL_REPLY_KIND => {
+        } if matches!(
+            kind.as_str(),
+            IMPORT_BOUNDARY_KIND | EXTERNAL_REPLY_KIND | OBSERVER_KIND | OBSERVER_FINAL_KIND
+        ) =>
+        {
             let genuine = kind == IMPORT_BOUNDARY_KIND
                 && matches!(content.as_slice(),
                     [ContentBlock::Text { text, .. }] if is_import_boundary_notice(text));

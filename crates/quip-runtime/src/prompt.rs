@@ -267,6 +267,14 @@ impl UserPrompt {
         Ok(body)
     }
 
+    /// A queued address must stay inline to be recognized before delivery.
+    /// Reserve room in the 1 MiB queue record for both forms, escaped
+    /// labels and metadata.
+    pub fn fits_inline_queue(text: &str) -> bool {
+        const LIMIT: usize = 256 * 1024;
+        text.len() <= LIMIT && serde_json::to_vec(text).is_ok_and(|json| json.len() <= LIMIT)
+    }
+
     /// Freeze both forms separately so an edit recovers the invocation and
     /// delivery never runs a changed template. Upload before queueing.
     pub fn prepare_queued(
@@ -296,9 +304,7 @@ impl UserPrompt {
                     "queued text exceeds the input limit".into(),
                 ));
             }
-            // Reserve room in the ordinary 1 MiB queue record for both
-            // forms, escaped labels and metadata. Bound serialization too.
-            if text.len() <= 256 * 1024 && serde_json::to_vec(text)?.len() <= 256 * 1024 {
+            if Self::fits_inline_queue(text) {
                 return Ok(text.into());
             }
             let source = reference(text.as_bytes(), "text/plain");

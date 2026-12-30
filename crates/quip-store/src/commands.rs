@@ -225,6 +225,14 @@ fn apply_with_waiting(
                     "interrupted assistant history requires its own run lease".into(),
                 ));
             }
+            if let NodePayload::CustomMessage { kind, .. } = payload
+                && is_observer_kind(kind)
+                && lease.is_none()
+            {
+                return Err(StoreError::Invalid(
+                    "observer suggestions require an executor lease".into(),
+                ));
+            }
             unused(c, "nodes", &id.to_string())?;
             user_shell::require_unreserved(c, *id)?;
             validate_node(c, &branch, payload)?;
@@ -261,12 +269,23 @@ fn apply_with_waiting(
                 created_at: now,
             };
             append_node(c, &mut session, &mut branch, &node)?;
-            if let (Some(lease), NodePayload::Message(message)) = (lease, payload)
-                && message.role == Role::Assistant
-                && !message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+            let final_answer = match payload {
+                NodePayload::Message(message) => {
+                    message.role == Role::Assistant
+                        && !message
+                            .content
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+                }
+                NodePayload::CustomMessage {
+                    kind,
+                    display: true,
+                    ..
+                } => kind == OBSERVER_FINAL_KIND,
+                _ => false,
+            };
+            if let Some(lease) = lease
+                && final_answer
             {
                 // Remembered so a resumed executor can tell its own final
                 // response from one that ended an earlier run.
@@ -533,7 +552,7 @@ fn apply_with_waiting(
                 // checkout. Validate its revision before draining older
                 // messages, then append it at the resulting head.
                 revision(branch(c, *branch_id)?.context_revision, expected_revision)?;
-                input_queue::workspace::deliver(c, &run, context.queue_blobs, now)?;
+                input_queue::workspace::deliver(c, &run, Some(message), context.queue_blobs, now)?;
                 expected_revision = branch(c, *branch_id)?.context_revision;
             } else if from_queue.is_none()
                 && (deliver_pending || input_queue::has_answers(c, *branch_id)?)

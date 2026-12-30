@@ -173,7 +173,13 @@ fn send_with_body(
         body,
         attachments,
     };
-    let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
+    // Group progress reminders under the first one. The correlation
+    // index then finds the latest notice without scanning a chat's mail.
+    let correlation = match &event {
+        MailEvent::JobRunning { job, .. } => derived_id(from, to, &jobs::reminder_key(*job)),
+        _ => id,
+    };
+    let mut context = AgentMailContext::new(id, correlation, AgentMailOrigin::System);
     context.quiet = quiet;
     // A report that needs attention ends update-only exchanges on its edge,
     // as any other kind of message does.
@@ -310,6 +316,7 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
         | MailEvent::Cycle { .. }
         | MailEvent::Reminder { .. }
         | MailEvent::Monitor { .. }
+        | MailEvent::JobRunning { .. }
         | MailEvent::JobExited { .. }
         | MailEvent::JobLost { .. } => {
             return Err(StoreError::Invalid(

@@ -274,6 +274,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(draft.input_id),
@@ -334,6 +335,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
                 id: Some(draft.input_id),
@@ -408,6 +410,7 @@ mod tests {
         let session_id = app.session.as_ref().unwrap().id;
         let branch_id = app.branch.as_ref().unwrap().id;
         let preview = QueuedInputPreview {
+            observer_reply: false,
             reply_during_tool: None,
             waiting_for_workspace: false,
             id: Some(draft.input_id),

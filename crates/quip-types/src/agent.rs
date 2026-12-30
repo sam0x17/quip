@@ -724,6 +724,11 @@ pub enum MailEvent {
         job: JobId,
         offset: u64,
     },
+    /// A detached shell command still running at the time of this notice.
+    JobRunning {
+        job: JobId,
+        elapsed_minutes: u64,
+    },
     /// A background command the recipient's `bash` call detached into
     /// ended. `exit_code` is `None` when it could not be observed, as after
     /// a restart. `tail` is a filtered preview, empty after reattachment.
@@ -760,6 +765,7 @@ impl MailEvent {
             self,
             Self::WaitTimedOut { .. }
                 | Self::Monitor { .. }
+                | Self::JobRunning { .. }
                 | Self::JobExited { .. }
                 | Self::JobLost { .. }
         )
@@ -1472,8 +1478,12 @@ pub struct MailDeferral {
 }
 
 /// What a `bash` call that detached into a background job tells its model.
-pub const JOB_DETACHED_NOTE: &str =
-    "Still running in the background. Its exit will be delivered to you automatically.";
+pub const JOB_DETACHED_NOTE: &str = "This is a background job. Its exit arrives automatically. \
+    Use background_jobs if available to check running jobs. Reserve agent_result for child agents.";
+
+/// Avoid disclosing whether an unknown ID belongs to a job in any chat.
+pub const AGENT_RESULT_TARGET_HINT: &str = "Not read. agent_result needs a full child ID from agent_list. \
+    For shell jobs, background_jobs lists running jobs when available. Exit notices arrive automatically.";
 
 /// A tool process that keeps running in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1482,6 +1492,12 @@ pub struct BackgroundJob {
     /// The start of its command.
     pub label: String,
     pub started_at: TimestampMs,
+    /// Live display only. Never included in the stored record or model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_line: Option<String>,
+    /// A bounded output window for the expanded terminal view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_lines: Vec<String>,
 }
 
 /// A `bash` command that detached into a background job.
@@ -1742,6 +1758,10 @@ pub struct AgentSettings {
     /// Show a side-agent capacity hint unless the chat has its own preference.
     #[serde(skip_serializing_if = "crate::preferences::is_true")]
     pub encourage_side_agents: bool,
+    /// Remind a chat while a background shell job is running. Zero disables
+    /// periodic reminders without suppressing the job's exit notice.
+    #[serde(skip_serializing_if = "AgentSettings::default_job_reminder")]
+    pub job_reminder_minutes: u16,
     #[serde(skip_serializing_if = "AgentMailSettings::is_default")]
     pub mail: AgentMailSettings,
 }
@@ -1755,6 +1775,7 @@ impl Default for AgentSettings {
             permissions: AgentPermissions::FULL,
             default_workspace: AgentWorkspaceChoice::Worktree,
             encourage_side_agents: true,
+            job_reminder_minutes: Self::DEFAULT_JOB_REMINDER_MINUTES,
             mail: AgentMailSettings::default(),
         }
     }
@@ -1787,6 +1808,11 @@ pub enum PausedRootMail {
 impl AgentSettings {
     pub const MAX_FAN_OUT: u16 = 64;
     pub const MAX_DEPTH: u16 = 16;
+    pub const DEFAULT_JOB_REMINDER_MINUTES: u16 = 30;
+
+    fn default_job_reminder(minutes: &u16) -> bool {
+        *minutes == Self::DEFAULT_JOB_REMINDER_MINUTES
+    }
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()

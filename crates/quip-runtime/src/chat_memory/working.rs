@@ -65,6 +65,9 @@ struct Baseline {
     // Recall may have filtered a value that was unknown at the last save.
     stored: Stamp,
     shown: Stamp,
+    // The observer published new notes, but the working file may still
+    // contain the previous version. That version is never a pending edit.
+    pending_refresh: bool,
     settled: bool,
 }
 
@@ -134,6 +137,7 @@ impl Memory {
                 folder: Some(folder),
                 stored: saved.original,
                 shown: saved.visible,
+                pending_refresh: false,
                 settled: false,
             }),
             closed: tokio::sync::watch::channel(()).0,
@@ -217,7 +221,7 @@ impl Working {
             return Err(STORAGE.into());
         }
         let mut saved = self.source.load(self.id)?;
-        if saved.original != last.stored || saved.visible != last.shown {
+        if last.pending_refresh || saved.original != last.stored || saved.visible != last.shown {
             // A reviewer and the parent can both be active. Refresh a clean
             // copy before recall, but never discard a pending local edit or
             // advance its baseline past a conflicting save.
@@ -225,7 +229,7 @@ impl Working {
             if local.original != last.shown {
                 return Err(CONFLICT.into());
             }
-            if saved.original == last.stored {
+            if !last.pending_refresh && saved.original == last.stored {
                 // A value may also expire before we can persist the scrub.
                 // Keep the filtered view and only scrub it further.
                 saved.text = local.text;
@@ -236,6 +240,7 @@ impl Working {
             }
             last.stored = saved.original;
             last.shown = saved.visible;
+            last.pending_refresh = false;
         }
         Ok(saved.text)
     }
@@ -246,6 +251,73 @@ impl Working {
             return Err("This turn's memory file is closed.".into());
         }
         self.save_changes(&mut last)
+    }
+
+    /// Publish only against the exact notes the observer saw. Hold the
+    /// watcher's fence and the saved chat's lock across both replacements.
+    pub(crate) fn refine(
+        &self,
+        expected: &str,
+        revised: &str,
+        allowed: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let mut last = self.last.lock().map_err(|_| STORAGE)?;
+        if last.settled || last.folder.is_none() || !allowed() || expected == revised {
+            return Err(CONFLICT.into());
+        }
+        self.source.validate(expected)?;
+        self.source.validate(revised)?;
+        self.source.check_revocations(self.revocations)?;
+        let original = stamp(expected);
+        if last.pending_refresh || last.shown != original || last.stored != original {
+            return Err(CONFLICT.into());
+        }
+        let dir = self.source.directory(self.id, false)?.ok_or(CONFLICT)?;
+        let _lock = dir.try_lock(LOCK).map_err(storage_error)?;
+        let published = stamp(revised);
+        let mut checked = false;
+        let result = dir.write(NOTES, revised.as_bytes(), || {
+            if !allowed()
+                || !self
+                    .sample()
+                    .is_ok_and(|s| s.original == original && s.text == expected)
+                || self.source.stored_stamp(&dir)? != Some(original)
+                || self.source.validate(revised).is_err()
+                || self.source.check_revocations(self.revocations).is_err()
+            {
+                return Err(SettingsError::Conflict);
+            }
+            checked = true;
+            Ok(())
+        });
+        // A failed directory sync can follow a successful rename. Confirm
+        // the exact bytes under the lock, but never accept a failed check
+        // just because another writer already saved the proposed text.
+        let retry_sync = result.is_err();
+        if let Err(error) = result
+            && (!checked
+                || self.source.stored_stamp(&dir).map_err(storage_error)? != Some(published))
+        {
+            return Err(storage_error(error));
+        }
+
+        // A later local edit must compare against this publication even
+        // when the working copy changed before we could refresh it.
+        last.stored = published;
+        last.pending_refresh = true;
+        if retry_sync {
+            dir.descriptor().sync_all().map_err(|_| STORAGE)?;
+        }
+        if allowed()
+            && (self.rewrite(original, revised).is_ok()
+                || self
+                    .sample()
+                    .is_ok_and(|s| s.original == published && s.visible == published))
+        {
+            last.shown = published;
+            last.pending_refresh = false;
+        }
+        Ok(())
     }
 
     fn save_changes(&self, last: &mut Baseline) -> Result<(), String> {
@@ -265,11 +337,18 @@ impl Working {
         if contents.visible != contents.original {
             self.rewrite(contents.original, &contents.text)?;
         }
+        if last.pending_refresh && contents.original == last.shown {
+            // A watcher or final flush saw the stale working file. Keep
+            // any additional filtering local until notes() refreshes it.
+            last.shown = contents.visible;
+            return Ok(());
+        }
         if last.stored != contents.visible || last.shown != contents.original {
             self.source.persist(self.id, last.stored, &contents.text)?;
         }
         last.stored = contents.visible;
         last.shown = contents.visible;
+        last.pending_refresh = false;
         Ok(())
     }
 
@@ -304,6 +383,7 @@ impl Working {
             return;
         };
         if !last.settled
+            || last.pending_refresh
             || !self
                 .sample()
                 .is_ok_and(|s| s.original == last.shown && s.visible == s.original)

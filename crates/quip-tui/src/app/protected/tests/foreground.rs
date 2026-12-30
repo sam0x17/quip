@@ -217,6 +217,7 @@ async fn an_opt_in_requires_an_idle_local_chat_and_an_unbound_shortcut() {
                 .unwrap()
                 .1
                 .push(QueuedInputPreview {
+                    observer_reply: false,
                     reply_during_tool: None,
                     waiting_for_workspace: false,
                     id: Some(NodeId::new()),

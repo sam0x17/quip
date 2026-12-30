@@ -40,6 +40,7 @@ impl Executor {
                 let delivery = self.queue_delivery(boundary_policy);
                 match self.journal.tool_dialogue(lease, tool, delivery).await {
                     Ok(Some(mut dialogue)) => {
+                        let observer = dialogue.asks_observer();
                         let inputs = std::mem::take(&mut dialogue.inputs);
                         // An edit may have withdrawn the prompt while its reply
                         // was streaming. Wait for a different batch in that case.
@@ -49,7 +50,9 @@ impl Executor {
                             }
                             continue;
                         }
-                        let Some(reply) = self.dialogue_reply(lease, branch, dialogue, stop).await
+                        let Some(reply) = self
+                            .dialogue_reply(lease, branch, dialogue, observer, stop)
+                            .await
                         else {
                             // Leave the input for the normal delivery boundary.
                             // Never replay a failed provider request in a loop.
@@ -84,15 +87,39 @@ impl Executor {
         }
     }
 
+    async fn dialogue_context(
+        &self,
+        branch: &Branch,
+        dialogue: ToolDialogue,
+    ) -> Option<LoadedContext> {
+        let mut loaded = self.load_context(branch.id, None).await.ok()?;
+        if loaded.branch.context_revision != branch.context_revision {
+            return None;
+        }
+        project_dialogue(&mut loaded.projection, dialogue)?;
+        Some(loaded)
+    }
+
     async fn dialogue_reply(
         &self,
         lease: RunLease,
         branch: &Branch,
         dialogue: ToolDialogue,
+        observer: bool,
         stop: &Cancellation,
     ) -> Option<Message> {
         let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
         let initial = privacy()?;
+        if observer {
+            // The observer gets its own permit and filtered snapshots. Never
+            // fall back to the ordinary dialogue request for this input.
+            let loaded = self.dialogue_context(branch, dialogue).await?;
+            if privacy() != Some(initial) || stop.is_cancelled() {
+                return None;
+            }
+            let note = Box::pin(self.observer_question(lease, &loaded, stop)).await?;
+            return Some(Message::text(Role::User, note));
+        }
         let router = self.inference_router.as_ref()?;
         let Routing::Ready(route) = router
             .route(branch.session_id, Some(lease.run_id), self.private)
@@ -125,12 +152,7 @@ impl Executor {
                         .1
                 }
             };
-            let mut loaded = self.load_context(branch.id, None).await.ok()?;
-            if loaded.branch.context_revision != branch.context_revision {
-                return None;
-            }
-            let projection = &mut loaded.projection;
-            project_dialogue(projection, dialogue)?;
+            let loaded = self.dialogue_context(branch, dialogue).await?;
             let permissions = self.current_permissions().ok()?;
             let security = self.current_security();
             let blocked = self.images_blocked();
@@ -151,7 +173,7 @@ impl Executor {
             let advisory = self.workspace_advisory();
             let stamp = crate::clock::request_time() + &advisory;
             let mut request = bridge::prepare_turn_request(
-                projection,
+                &loaded.projection,
                 0,
                 &self.blobs,
                 &options,
@@ -271,8 +293,9 @@ fn project_dialogue(projection: &mut NativeProjection, dialogue: ToolDialogue) -
             MessageOrigin::ToolResult,
         );
     }
-    for message in dialogue.exchanges {
+    for (index, message) in dialogue.exchanges.into_iter().enumerate() {
         let origin = match message.role {
+            Role::User if dialogue.observer_replies.contains(&index) => MessageOrigin::Observer,
             Role::User => MessageOrigin::User,
             Role::Assistant => MessageOrigin::Assistant,
             _ => return None,

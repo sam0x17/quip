@@ -1628,6 +1628,54 @@ async fn private_command_withholds_both_streams_after_a_failed_exit() {
     assert!(!sink.attempted.load(Ordering::SeqCst));
 }
 
+#[tokio::test]
+async fn a_pipe_job_tail_keeps_raw_bytes_bounded_without_consuming_the_output() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::once_printed(&mut fixture, Duration::from_millis(10), "ready\n");
+    let command = r#"printf 'ready\n'
+        while [ ! -e more ]; do sleep 0.02; done
+        printf '%09000d' 0
+        printf '\377last\n' >&2
+        while [ ! -e release ]; do sleep 0.02; done
+        printf 'done\n'"#;
+    let result = fixture
+        .call("bash", json!({"command": command, "timeout": 30}))
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["status"], "detached");
+    let path = fixture.root.path().join("occupied");
+    fs::write(&path, b"held").unwrap();
+    let (mut job, error) = jobs.take().spool(&path).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    let snapshot = job.watch_tail();
+    assert_eq!(snapshot(), (b"ready\n".to_vec(), false));
+    let finish = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
+    fs::write(fixture.root.path().join("more"), b"").unwrap();
+    let mut output = b"ready\n".to_vec();
+    output.extend(std::iter::repeat_n(b'0', 9000));
+    output.extend_from_slice(b"\xfflast\n");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !snapshot().0.ends_with(b"\xfflast\n") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live output while the command is still waiting");
+    assert!(!finish.is_finished());
+    assert_eq!(snapshot(), (output[output.len() - 8192..].to_vec(), true));
+    fs::write(fixture.root.path().join("release"), b"").unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit_code, Some(0));
+    output.extend_from_slice(b"done\n");
+    assert_eq!(snapshot(), (output[output.len() - 8192..].to_vec(), true));
+    assert_eq!(fixture.artifacts.bytes(&end.output.unwrap()), output);
+    assert_eq!(fs::read(&path).unwrap(), b"held");
+}
+
 /// A spooled job's output goes to a file through a spooler. A job watched
 /// to its end reports its exit code and the end of all it wrote, standard
 /// error included; a released one keeps writing with no owner.

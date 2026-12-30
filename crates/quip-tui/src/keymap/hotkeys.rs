@@ -122,6 +122,10 @@ impl Keymap {
         let mut out =
             self.shortcut_tables("Clear draft or pause goal. Press twice to pause and exit.");
         out.push_str("\n| `/close` | Exit and leave saved work running |");
+        out.push_str(
+            "\n| `/observer` | Set the observer and its context budget for this saved chat |",
+        );
+        out.push_str("\n| `/observer <question>` | Ask the observer in the parent chat |");
         out.push_str("\n| `Shift+Left/Right` / `Shift+Home/End` | Select draft text |");
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let cut = |modifiers| self.cuts_draft(&KeyEvent::new(KeyCode::Char('x'), modifiers));

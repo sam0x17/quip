@@ -1455,6 +1455,108 @@ async fn refusal(client: &mut Client, action: ClientAction) -> ProtocolError {
     }
 }
 
+#[tokio::test]
+async fn observer_settings_survive_restart_and_are_local_to_one_saved_parent() {
+    async fn read(client: &mut Client, session_id: SessionId) -> ObserverSettings {
+        match ask(client, ClientAction::GetObserverSettings { session_id }).await {
+            ServerResult::ObserverSettings(settings) => settings,
+            other => panic!("expected observer settings, got {other:?}"),
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let root = session(&execute(&mut client, &fixture.create(None)).await);
+    let off = ObserverSettings {
+        enabled: false,
+        context_percent: 10,
+    };
+    assert_eq!(read(&mut client, root.id).await, off);
+    let enable = |session_id, context_percent| ClientAction::SetObserverSettings {
+        session_id,
+        settings: ObserverSettings {
+            enabled: true,
+            context_percent,
+        },
+    };
+    let watermark = last_event(&mut client).await;
+    let on = ObserverSettings {
+        enabled: true,
+        context_percent: 50,
+    };
+    let response = ask(&mut client, enable(root.id, 50)).await;
+    assert!(matches!(response, ServerResult::ObserverSettings(value) if value == on));
+    for percent in [0, 51, u8::MAX] {
+        let error = refusal(&mut client, enable(root.id, percent)).await;
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    assert_eq!(last_event(&mut client).await, watermark);
+    drop(client);
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture.start().await;
+    assert_eq!(read(&mut client, root.id).await, on);
+    let mut forged = append(&root, 0, "");
+    if let Command::AppendNode { payload, .. } = &mut forged.command {
+        *payload = NodePayload::CustomMessage {
+            kind: OBSERVER_KIND.into(),
+            display: true,
+            content: vec![ContentBlock::text("Observer for memory: Example.")],
+        };
+    }
+    let error = refusal(&mut client, ClientAction::Execute(Box::new(forged))).await;
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    execute(&mut client, &append(&root, 0, "first")).await;
+    let copy = SessionId::new();
+    let fork = CommandRequest::new(Command::ForkSession {
+        source_session_id: root.id,
+        expected_revision: root.metadata_revision,
+        expected_context_revision: 1,
+        target: SessionForkTarget::ActiveLeaf,
+        id: copy,
+        branch_id: BranchId::new(),
+        cwd: None,
+        environment: None,
+    });
+    execute(&mut client, &fork).await;
+    assert_eq!(read(&mut client, copy).await, off);
+    let mut create = fixture.create(None);
+    if let Command::CreateSession { parent_id, .. } = &mut create.command {
+        *parent_id = Some(root.id);
+    }
+    let child = session(&execute(&mut client, &create).await);
+    for action in [
+        ClientAction::GetObserverSettings {
+            session_id: child.id,
+        },
+        enable(child.id, 10),
+    ] {
+        let error = refusal(&mut client, action).await;
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: root.id,
+        expected_revision: root.metadata_revision,
+    });
+    execute(&mut client, &archive).await;
+    let error = refusal(&mut client, enable(root.id, 1)).await;
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(read(&mut client, root.id).await, on);
+
+    let temporary = ClientAction::OpenEphemeral {
+        request: Box::new(fixture.create(None)),
+        environment: InlineEnvironment(String::new()),
+    };
+    let ServerResult::Command(opened) = ask(&mut client, temporary).await else {
+        panic!("expected a temporary chat");
+    };
+    let error = refusal(&mut client, enable(session(&opened).id, 10)).await;
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("persistent chat"));
+    drop(client);
+    daemon.stop().await;
+}
+
 /// A journal-only daemon reads a chat's saved selection with the revision a
 /// change expects and the selections of the ancestors that cap it, from the
 /// journal the connection is bound to. A deleted chat is read but not

@@ -89,6 +89,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
     (
+        "observer",
+        "[question] — Configure this chat's observer or ask it a question",
+    ),
+    (
         "timers",
         "[cancel <name>] — View or cancel wake timers in this chat",
     ),
@@ -1694,6 +1698,7 @@ mod tests {
                 "skill:fix-slop",
                 "ps",
                 "resume",
+                "observer",
                 "trust",
                 "close",
                 "jobs",
@@ -1711,6 +1716,7 @@ mod tests {
                 "skill:security-review",
                 "scoped-models",
                 "share",
+                "observer",
                 "close",
                 "resume",
             ]

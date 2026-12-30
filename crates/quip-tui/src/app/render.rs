@@ -172,6 +172,8 @@ pub(super) struct TranscriptView {
     /// one of them that holds text expands or collapses it, as Ctrl+O does.
     pub listing: std::ops::Range<usize>,
     pub stream: Option<super::stream::Controls>,
+    /// Job headers in document coordinates, independent of changing output.
+    pub job_rows: HashMap<usize, quip_types::JobId>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -856,6 +858,20 @@ impl App {
                     .then_some((cursor.0, cursor.1.saturating_add(2))),
             };
         }
+        if let Some(dialog) = &mut self.input.observer {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(dialog.rows(width, height.saturating_sub(5), &self.keymap));
+            dock.push(rule(width, border));
+            dialog.body_origin = i64::from(height) - dock.len() as i64;
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(modal) = &mut self.settings {
             let border = role("border");
             let (body, cursor) = modal.rows_with(
@@ -1350,19 +1366,23 @@ impl App {
                 usize::from(width),
             ));
         }
+        self.view.job_rows.clear();
         if let Some(summary) = &self.mailbox {
-            let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms(), |id| {
-                self.transcript.shows_monitor(id)
-            });
-            if !agent_lines.is_empty() {
+            let agent_lines =
+                crate::agent_lines::pending(summary, |id| self.transcript.shows_monitor(id));
+            let mut jobs = crate::agent_lines::background_jobs(summary).peekable();
+            if !agent_lines.is_empty() || jobs.peek().is_some() {
+                let width = usize::from(width);
                 let dim = role("dim");
                 lines.push(Line::raw(""));
                 lines.extend(agent_lines.iter().map(|line| {
-                    clip_line(
-                        Line::styled(safe_text(line).replace('\n', " "), dim),
-                        usize::from(width),
-                    )
+                    clip_line(Line::styled(safe_text(line).replace('\n', " "), dim), width)
                 }));
+                for job in jobs {
+                    self.view.job_rows.insert(tail_start + lines.len(), job.id);
+                    let expanded = self.tools ^ self.job_toggles.contains(&job.id);
+                    push_job(lines, job, self.clock.now_ms(), expanded, width);
+                }
             }
             if let Some(progress) = &summary.media_progress {
                 lines.extend(super::media::progress(progress, width));
@@ -1408,6 +1428,7 @@ impl App {
             && (self.probe.showing_progress()
                 || (self.probe.modal.is_none() && !self.models.shown()))
             && self.permissions.selector.is_none()
+            && self.input.observer.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
@@ -3546,6 +3567,62 @@ fn pair(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static
     spans.push(Span::raw(" ".repeat(spacing)));
     spans.extend(right.spans);
     Line::from(spans)
+}
+
+/// The preview lives in the pending area. It never becomes transcript history.
+fn push_job(
+    lines: &mut Vec<Line<'static>>,
+    job: &quip_types::BackgroundJob,
+    now: quip_types::TimestampMs,
+    expanded: bool,
+    width: usize,
+) {
+    let heading = crate::agent_lines::background_heading(job, now);
+    let marker = if expanded { "[-] " } else { "[+] " };
+    lines.push(clip_line(
+        Line::from(vec![
+            Span::styled(marker, role("accent")),
+            Span::styled(safe_text(&heading).replace('\n', " "), role("dim")),
+        ]),
+        width,
+    ));
+    // Newer samples carry the last line as part of a short rolling window.
+    // Keep a single-line preview useful with a partially populated sample.
+    let output = if expanded && !job.recent_lines.is_empty() {
+        job.recent_lines.as_slice()
+    } else if let Some(latest) = job.last_line.as_ref().or_else(|| job.recent_lines.last()) {
+        std::slice::from_ref(latest)
+    } else {
+        &[]
+    };
+    let mut count = 0;
+    for text in &output[output.len().saturating_sub(12)..] {
+        let safe = safe_text(text);
+        let Some(line) = safe
+            .lines()
+            .rev()
+            .map(str::trim_end)
+            .find(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let prefix = if expanded { "  │ " } else { "  ↳ " };
+        let preview = if expanded { line } else { line.trim_start() };
+        lines.push(clip_line(
+            Line::from(vec![
+                Span::styled(prefix, role("accent")),
+                Span::styled(truncate(preview, width.saturating_sub(4), "…"), role("dim")),
+            ]),
+            width,
+        ));
+        count += 1;
+    }
+    if expanded && count == 0 {
+        lines.push(clip_line(
+            Line::styled("  │ No output available", role("dim")),
+            width,
+        ));
+    }
 }
 
 fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {

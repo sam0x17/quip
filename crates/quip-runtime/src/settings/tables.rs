@@ -93,7 +93,8 @@ impl AgentTables {
     /// These tables, allowing nothing `limit` does not: the permissions
     /// both allow, the lower fan-out and depth, the research workspace when
     /// either chose it, and side-agent hints and Lightpanda only when both
-    /// enable them. Without a limit they allow nothing. Other settings are
+    /// enable them. A partial read cannot enable or speed up job reminders.
+    /// Without a limit they allow nothing. Other settings are
     /// this read's.
     fn within(mut self, limit: Option<Self>) -> Self {
         let agents = &mut self.agents;
@@ -110,6 +111,12 @@ impl AgentTables {
                 agents.max_depth = agents.max_depth.min(bound.max_depth);
                 agents.permissions = agents.permissions.intersect(bound.permissions);
                 agents.encourage_side_agents &= bound.encourage_side_agents;
+                if agents.job_reminder_minutes != 0 {
+                    agents.job_reminder_minutes = match bound.job_reminder_minutes {
+                        0 => 0,
+                        minutes => agents.job_reminder_minutes.max(minutes),
+                    };
+                }
                 if bound.default_workspace == AgentWorkspaceChoice::Research {
                     agents.default_workspace = AgentWorkspaceChoice::Research;
                 }
@@ -121,6 +128,7 @@ impl AgentTables {
                 agents.root_fan_out = Some(NonZeroU16::MIN);
                 agents.max_depth = NonZeroU16::MIN;
                 agents.encourage_side_agents = false;
+                agents.job_reminder_minutes = 0;
                 let permissions = &mut agents.permissions;
                 permissions.files = AgentFileAccess::None;
                 permissions.shell = false;
@@ -997,6 +1005,20 @@ mod tests {
         store.start_with(started);
         edit(&root, &typo);
         assert_eq!(permissions(&store.load_agents()), AgentPermissions::FULL);
+    }
+
+    #[test]
+    fn job_reminders_do_not_wake_more_often_on_a_partial_settings_read() {
+        let off = format!("{WIDE}job_reminder_minutes = 0\n");
+        let slow = format!("{WIDE}job_reminder_minutes = 90\n");
+        let typo = format!("{WIDE}job_reminder_minute = 5\n");
+        let disable = format!("{off}unknown = true\n");
+        let interval = |read: AgentsRead| tables(&read).agents.job_reminder_minutes;
+        assert_eq!(interval(agents(&typo)), 0);
+        assert_eq!(interval(after(&off, &typo)), 0);
+        assert_eq!(interval(after(&slow, &typo)), 90);
+        assert_eq!(interval(after(&slow, &disable)), 0);
+        assert_eq!(interval(after(&off, WIDE)), 30);
     }
 
     #[test]

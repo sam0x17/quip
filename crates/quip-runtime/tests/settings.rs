@@ -347,6 +347,56 @@ fn document_comments_survive_typed_updates() {
 }
 
 #[test]
+fn job_reminders_default_to_thirty_minutes_and_apply_to_the_next_decision() {
+    use quip_runtime::settings::{AgentsRead, ApplyClass, SettingsChange, apply};
+    use quip_types::AgentSettings;
+
+    const PATH: &str = "agents.job_reminder_minutes";
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let legacy: AgentSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(initial.settings.agents, legacy);
+    assert_eq!(legacy.job_reminder_minutes, 30);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("job_reminder_minutes")
+            .is_none()
+    );
+    for invalid in ["-1", "1.5", "65536", "false"] {
+        assert!(initial.preview_set(PATH, Some(invalid)).is_err());
+    }
+
+    let mut before = initial;
+    for minutes in [0u16, 7, u16::MAX, 30] {
+        let after = store
+            .set(&before.stamp, PATH, Some(&minutes.to_string()))
+            .unwrap();
+        assert_eq!(after.toml.contains("job_reminder_minutes"), minutes != 30);
+        assert!(
+            matches!(store.load_agents(), AgentsRead::Ready { tables, .. }
+            if tables.agents.job_reminder_minutes == minutes)
+        );
+        let saved = serde_json::to_value(after.settings.agents).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AgentSettings>(saved)
+                .unwrap()
+                .job_reminder_minutes,
+            minutes
+        );
+        assert_eq!(
+            apply::changes(&before.settings, &after.settings).unwrap(),
+            [SettingsChange {
+                path: PATH.into(),
+                class: ApplyClass::NextUse
+            }]
+        );
+        before = after;
+    }
+}
+
+#[test]
 fn side_agent_encouragement_defaults_on_and_applies_without_a_restart() {
     use quip_runtime::settings::{AgentsRead, ApplyClass, SettingsChange, apply};
     use quip_types::AgentSettings;

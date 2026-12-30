@@ -1460,6 +1460,7 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
 
 fn queued(text: &str) -> quip_types::QueuedInputPreview {
     quip_types::QueuedInputPreview {
+        observer_reply: false,
         reply_during_tool: None,
         waiting_for_workspace: false,
         id: Some(quip_types::NodeId::new()),
@@ -1467,6 +1468,77 @@ fn queued(text: &str) -> quip_types::QueuedInputPreview {
         kind: QueuedInputKind::FollowUp,
         preview: text.into(),
     }
+}
+
+#[test]
+fn observer_reply_has_one_speaker_while_the_tool_runs_and_as_history_arrives() {
+    use crate::network::Update;
+    use quip_types::{
+        ContentBlock, ConversationNode, Message, NodeId, NodePayload, OBSERVER_KIND, Role,
+    };
+    let mut app = attached();
+    app.run = Some(running(&app));
+    let branch = app.branch.clone().unwrap();
+    let mut question = queued("/observer Ready?");
+    question.kind = QueuedInputKind::Steering;
+    question.observer_reply = true;
+    question.reply_during_tool = Some("Observer: Still waiting.".into());
+    let mut other = queued("Quote that.");
+    other.kind = QueuedInputKind::Steering;
+    other.reply_during_tool = Some("Observer: Quoted.".into());
+    app.update(Update::InputQueue {
+        branch_id: branch.id,
+        items: vec![question.clone(), other],
+    });
+    let shown = document(&mut app);
+    assert_eq!(shown.matches("Observer: Still waiting.").count(), 1);
+    assert!(!shown.contains("Quip · Observer: Still waiting."));
+    assert!(shown.contains("Quip · Observer: Quoted."));
+    let rows = app.inline_document(180, 50);
+    let speaker = rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .find(|span| span.content.contains("Observer:"))
+        .unwrap();
+    assert_eq!(speaker.style.fg, crate::palette::role("mdHeading").fg);
+
+    let id = question.id.unwrap();
+    let node = |id, parent, payload| ConversationNode {
+        id,
+        parent,
+        session_id: branch.session_id,
+        branch_id: branch.id,
+        created_at: 1,
+        step_ms: None,
+        payload,
+    };
+    let nodes = vec![
+        node(
+            id,
+            None,
+            NodePayload::Message(Message::text(Role::User, question.preview)),
+        ),
+        node(
+            NodeId::new(),
+            Some(id),
+            NodePayload::CustomMessage {
+                kind: OBSERVER_KIND.into(),
+                display: true,
+                content: vec![ContentBlock::text("Observer: Still waiting.")],
+            },
+        ),
+    ];
+    app.update(Update::History {
+        branch,
+        nodes,
+        older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    let shown = document(&mut app);
+    assert_eq!(shown.matches("Observer: Still waiting.").count(), 1);
+    assert_eq!(shown.matches("/observer Ready?").count(), 1);
+    assert!(shown.contains("Quip · Observer: Quoted."));
 }
 
 #[test]

@@ -13,6 +13,7 @@ pub mod mcp_instructions;
 mod memory;
 mod model;
 mod notice;
+mod observer;
 mod output;
 mod preview;
 mod quip_paths;
@@ -45,6 +46,9 @@ pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
 pub(crate) use notice::appends_note;
+pub(crate) use observer::feed::{
+    plain as observer_plain, visible_answer as observer_visible_answer,
+};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -107,6 +111,24 @@ pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
 pub trait Journal: Send + Sync {
+    /// A missing chat preference never opts a conversation in.
+    fn observer_settings(&self, _session: SessionId) -> JournalFuture<'_, ObserverSettings> {
+        Box::pin(async { Ok(ObserverSettings::default()) })
+    }
+
+    fn observer_model_revision(&self, _session: SessionId) -> JournalFuture<'_, Revision> {
+        Box::pin(async { Ok(Revision::default()) })
+    }
+
+    fn observer_input_pending(
+        &self,
+        _session: SessionId,
+        _branch: BranchId,
+        _finishing: bool,
+    ) -> JournalFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Subscribe before looking for new steering beside a running tool.
     /// Only daemon-backed journals with atomic dialogue receipts opt in.
     fn tool_input_changes(&self, _session: SessionId) -> Option<watch::Receiver<EventSequence>> {
@@ -853,10 +875,9 @@ impl Executor {
         let mut progress =
             Progress::new(lease, self.observer.clone()).with_secrets(self.secrets.as_ref());
         let execution = || async {
-            match self
-                .execute_inner(lease, cancellation, options, &mut progress)
-                .await
-            {
+            // Keep the turn state out of the nested timing and cancellation
+            // futures on the caller's stack.
+            match Box::pin(self.execute_inner(lease, cancellation, options, &mut progress)).await {
                 // Whichever step met it, a system section that cannot be
                 // read or stored blocks the run by its name and digest.
                 Err(ExecutorError::Section(error)) => self.block(lease, error.to_string()).await,
@@ -976,6 +997,12 @@ impl Executor {
         let mut context_changes = options.context_changes;
         // Volatile evidence belongs to this execution, never the projection.
         let mut fresh = None;
+        let mut observer = observer::State::default();
+        let observe = session.parent_id.is_none()
+            && !self.private
+            && !self.delegated
+            && answer.is_none()
+            && !self.memory_migration();
         // A retry before dispatch can rebuild with additional redactions.
         // Never rebuild that same input after losing one of its values.
         let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
@@ -1201,7 +1228,30 @@ impl Executor {
                         break;
                     }
                 }
+                observer.settled();
                 continue;
+            }
+            // A completed, approved memory walk is the only child activity
+            // that can return an editable document to the parent observer.
+            if prior_tools.review.submitted
+                && prior_tools.review.exhausted
+                && self.can_finish_review()
+                && !observer.reviewed_memory
+            {
+                observer.reviewed_memory = true;
+                if Box::pin(self.finish_observer_memory(lease, session.id, &stop))
+                    .await
+                    .is_some()
+                {
+                    self.observer_note(
+                        lease,
+                        &loaded.branch,
+                        observer::MEMORY_REFINED.into(),
+                        false,
+                    )
+                    .await?;
+                    continue;
+                }
             }
             // A registered wait or a delivered report ends the run like a final response, so queued
             // input and unread mail are checked the same way. A run resumed
@@ -1216,7 +1266,18 @@ impl Executor {
                 }
                 _ => false,
             };
-            if (prior_tools.waiting || at_final_response || reported) && !continuing {
+            let finishing = std::mem::take(&mut observer.finishing);
+            if finishing
+                && !prior_tools.waiting
+                && !reported
+                && Box::pin(self.observe_boundary(lease, loaded, &mut observer, true, &stop))
+                    .await?
+                    == observer::Outcome::Resume
+            {
+                continue;
+            }
+            if (finishing || prior_tools.waiting || at_final_response || reported) && !continuing {
+                observer.answered();
                 match self
                     .final_boundary(lease, self.queue_delivery(boundary_policy))
                     .await?
@@ -1278,6 +1339,35 @@ impl Executor {
                     retry.input_appended();
                     pool_retry = None;
                     continue;
+                }
+            }
+            if observe
+                && (!continuing || observer::State::addressed(&loaded.projection))
+                && observer.due(
+                    &loaded.projection,
+                    !continuing && lease.epoch == 1 && goal_prompt.is_none() && !goal_attempt,
+                )
+            {
+                match Box::pin(self.observe_boundary(lease, loaded, &mut observer, false, &stop))
+                    .await?
+                {
+                    observer::Outcome::Continue => {}
+                    observer::Outcome::Resume => {
+                        steering_checked = false;
+                        continue;
+                    }
+                    observer::Outcome::Answered => {
+                        observer.answered();
+                        match self
+                            .final_boundary(lease, self.queue_delivery(boundary_policy))
+                            .await?
+                        {
+                            FinalBoundary::Steered => steering_checked = true,
+                            FinalBoundary::Mail => continuing = true,
+                            FinalBoundary::Finished(outcome) => return Ok(outcome),
+                        }
+                        continue;
+                    }
                 }
             }
             if answer.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
@@ -2783,6 +2873,13 @@ impl Executor {
                         if stop_after_tool() {
                             return self.pause(lease, "goal stopped after response").await;
                         }
+                        // Drop every reservation for this generation before the
+                        // observer uses the same model. The response is durable.
+                        if observe && observer.review_final() {
+                            observer.finishing = true;
+                            continue;
+                        }
+                        observer.answered();
                         match self
                             .final_boundary(lease, self.queue_delivery(boundary_policy))
                             .await?

@@ -153,8 +153,11 @@ async fn every_invalid_edit_leaves_the_original_unchanged() {
 }
 
 async fn refused_edit(original: &str, edits: serde_json::Value) -> String {
+    refused_edit_at("sensitive-filename", original, edits).await
+}
+
+async fn refused_edit_at(name: &str, original: &str, edits: serde_json::Value) -> String {
     let fixture = Fixture::new();
-    let name = "sensitive-filename";
     let path = fixture.root.path().join(name);
     fs::write(&path, original).unwrap();
     let result = fixture
@@ -194,6 +197,8 @@ async fn edit_points_to_the_first_failed_item_and_current_lines_without_echoing_
         "file line 7",
         "oldText line 2",
         "indentation differs",
+        "character 1",
+        "file has a tab, oldText a space",
         "offset=3 limit=9",
     ] {
         assert!(message.contains(detail), "{message}");
@@ -293,6 +298,108 @@ async fn edit_never_uses_previous_replacements_as_input_or_treats_a_retry_as_suc
     .await;
     assert!(message.contains("file line 3"), "{message}");
     assert!(!message.contains("already occurs"));
+}
+
+#[tokio::test]
+async fn edit_locates_a_changed_character_in_the_second_item_without_revealing_text() {
+    let original = format!(
+        "private_start\n{}private_header\n\tlet α = private_current;\nprivate_footer\n",
+        "\n".repeat(131)
+    );
+    let message = refused_edit(
+        &original,
+        json!([
+            {"oldText":"private_start","newText":"first"},
+            {"oldText":"private_header\n\tlet α = private_wrong;\nprivate_footer","newText":"second"}
+        ]),
+    )
+    .await;
+    for detail in [
+        "Edit 2 of 2",
+        "file line 134, oldText line 2, character 18",
+        "text differs",
+        "offset=130 limit=9",
+        "Retry all needed edits",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn edit_suggests_checking_for_a_missing_patch_hunk_when_source_does_not_match() {
+    let original = "--- a/private_path\n+++ b/private_path\n@@ -1,2 +1,2 @@\n private_first\n-private_second\n+private_third\n";
+    let edits = json!([
+        {"oldText":"private_first","newText":"first"},
+        {"oldText":"private_second","newText":"second"},
+        {"oldText":"private_third","newText":"third"},
+        {"oldText":"fn private_missing() {\n    private_call();\n}","newText":"private_new"},
+        {"oldText":"a","newText":"b"},
+        {"oldText":"c","newText":"d"},
+        {"oldText":"e","newText":"f"},
+        {"oldText":"g","newText":"h"}
+    ]);
+    for name in ["sensitive-filename.patch", "sensitive-filename.DIFF"] {
+        let message = refused_edit_at(name, original, edits.clone()).await;
+        for detail in [
+            "Edit 4 of 8",
+            "edits[3].oldText",
+            "Read the patch",
+            "leading +, - or space",
+            "source context may be absent",
+            "insert a new hunk at a unique anchor",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+        assert!(!message.contains("offset="));
+    }
+    let ordinary = refused_edit(original, edits).await;
+    assert!(ordinary.contains("grep") && !ordinary.contains("hunk"));
+}
+
+#[tokio::test]
+async fn edit_only_locates_unprefixed_source_in_an_unambiguous_patch_hunk() {
+    let hunk = "@@ -2 +2,3 @@\r\n private_first\r\n+    private_second\r\n+private_third\r\n";
+    let edits = json!([
+        {"oldText":"private_first\n    private_second\nprivate_third\n","newText":"private_new"}
+    ]);
+    let name = "sensitive-filename.patch";
+    let message = refused_edit_at(name, hunk, edits.clone()).await;
+    assert!(message.contains("patch line 2"), "{message}");
+    let without_newline = refused_edit_at(
+        name,
+        hunk,
+        json!([
+            {"oldText":"private_first\n    private_second\nprivate_third","newText":"private_new"}
+        ]),
+    )
+    .await;
+    assert!(
+        without_newline.contains("patch line 2"),
+        "{without_newline}"
+    );
+    assert!(message.contains("leading +, - or space"));
+    assert!(message.contains("offset=1 limit=9"));
+    for original in [
+        hunk.repeat(2),
+        hunk.lines().skip(1).collect::<Vec<_>>().join("\n"),
+    ] {
+        let message = refused_edit_at(name, &original, edits.clone()).await;
+        assert!(!message.contains("offset="), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn edit_recognizes_a_later_edit_target_inside_a_larger_replacement() {
+    let message = refused_edit(
+        "one\ntwo\n",
+        json!([
+            {"oldText":"one","newText":"first\r\nprivate_generated\r\nlast"},
+            {"oldText":"private_generated\n","newText":"private_final"}
+        ]),
+    )
+    .await;
+    assert!(message.contains("occurs in edits[0].newText"), "{message}");
+    assert!(message.contains("Combine dependent changes"));
 }
 
 #[tokio::test]

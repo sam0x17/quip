@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), ToolError> {
@@ -108,11 +108,26 @@ impl CaptureBuffer {
     }
 }
 
+const PIPE_TAIL_BYTES: usize = 8192;
+
+struct PipeTail {
+    bytes: VecDeque<u8>,
+    cut_start: bool,
+}
+
+fn append_tail(tail: &mut VecDeque<u8>, bytes: &[u8], limit: usize) {
+    let newest = &bytes[bytes.len().saturating_sub(limit)..];
+    let remove = tail.len().saturating_sub(limit - newest.len());
+    tail.drain(..remove);
+    tail.extend(newest.iter().copied());
+}
+
 /// Stage at most max_artifact_bytes of raw output under the sink's storage policy.
 pub(crate) struct OutputCapture {
     raw: CaptureBuffer,
     artifacts: Arc<dyn ArtifactSink>,
     display: VecDeque<u8>,
+    watched: Option<Arc<Mutex<PipeTail>>>,
     mode: DisplayMode,
     limits: ToolLimits,
     bytes: u64,
@@ -132,6 +147,7 @@ impl OutputCapture {
             },
             artifacts: context.artifacts.clone(),
             display: VecDeque::new(),
+            watched: None,
             mode,
             limits: context.limits.clone(),
             bytes: 0,
@@ -168,26 +184,38 @@ impl OutputCapture {
                 self.display.extend(kept.iter().take(remaining).copied());
             }
             DisplayMode::Tail => {
-                if kept.len() >= self.limits.max_inline_bytes {
-                    self.display.clear();
-                    self.display.extend(
-                        kept[kept.len() - self.limits.max_inline_bytes..]
-                            .iter()
-                            .copied(),
-                    );
-                } else {
-                    let remove = self
-                        .display
-                        .len()
-                        .saturating_add(kept.len())
-                        .saturating_sub(self.limits.max_inline_bytes);
-                    self.display.drain(..remove);
-                    self.display.extend(kept.iter().copied());
+                append_tail(&mut self.display, kept, self.limits.max_inline_bytes);
+                if let Some(watched) = &self.watched {
+                    let mut tail = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                    append_tail(&mut tail.bytes, kept, PIPE_TAIL_BYTES);
+                    tail.cut_start = self.bytes > tail.bytes.len() as u64;
                 }
             }
         }
         self.limited |= count < bytes.len();
         Ok(!self.limited)
+    }
+
+    /// Only pipe-backed background jobs opt into an extra ring. Seed it from
+    /// foreground output once. Copy a complete snapshot only on demand.
+    pub(super) fn watch_tail(
+        &mut self,
+    ) -> impl Fn() -> (Vec<u8>, bool) + Send + Sync + 'static + use<> {
+        debug_assert!(matches!(self.mode, DisplayMode::Tail));
+        let shared = self.watched.get_or_insert_with(|| {
+            let skip = self.display.len().saturating_sub(PIPE_TAIL_BYTES);
+            let mut bytes = VecDeque::with_capacity(PIPE_TAIL_BYTES);
+            bytes.extend(self.display.range(skip..).copied());
+            Arc::new(Mutex::new(PipeTail {
+                cut_start: self.bytes > bytes.len() as u64,
+                bytes,
+            }))
+        });
+        let shared = Arc::clone(shared);
+        move || {
+            let tail = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            (tail.bytes.iter().copied().collect(), tail.cut_start)
+        }
     }
 
     pub(crate) fn captured_bytes(&self) -> u64 {

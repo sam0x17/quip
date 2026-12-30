@@ -20,6 +20,18 @@ journal format or the library APIs.
   to an up-to-date Git install can provision missing `rg` and `jq` commands
   privately for chat shells. Existing commands on PATH take priority.
   Agents favor scoped searches with ripgrep.
+- Use `/observer` to enable a second reader for one parent chat. Choose
+  its context share or ask it a question with `/observer <question>`.
+  It can flag loops and missed requests, resume the parent with advice
+  and review summary and memory edits.
+- Failed edits point to the first differing character when the location
+  is clear. Patch edits explain missing hunks and line prefixes. All edits
+  in a batch still have to match the same file before anything changes.
+- Background commands show their latest output in the chat. Click a job
+  to see recent lines. After 30 minutes Quip also reminds the agent about
+  a running command. Change the interval or switch it off in `/settings`.
+- Shell job receipts explain how to check running jobs. An agent that
+  tries to read a job as a child result gets directions to the right tool.
 - Choose Muse Glimmer 1.5 or Mistral 5 Nano Preview in `/model` on Apple
   Silicon or the Linux CUDA candidate. Seven experimental downloads include
   standard and abliterated variants with image input and tool calls.

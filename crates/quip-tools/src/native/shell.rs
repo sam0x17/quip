@@ -1280,6 +1280,14 @@ impl BackgroundJob {
         self.started.elapsed()
     }
 
+    /// After spooling fails, take a reader before calling [`Self::finish`].
+    /// Each call returns up to 8192 recent raw bytes and whether earlier
+    /// bytes are missing. The reader does not keep the process or pipes open.
+    /// Filter the bytes before showing them, including any partial first line.
+    pub fn watch_tail(&mut self) -> impl Fn() -> (Vec<u8>, bool) + Send + Sync + 'static + use<> {
+        self.running.capture.watch_tail()
+    }
+
     /// Run until the command exits, its timeout or output limit stops it, or
     /// `kill` is cancelled; then stop its process group and report. When
     /// `release` is cancelled first, release the command, as

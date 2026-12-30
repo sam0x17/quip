@@ -160,6 +160,34 @@ images or 32 MiB of images, summarizes everything before its newest message or
 tool group, then retries once. A tool group over the recent tool budget
 is summarized as well.
 
+### Checking the parent chat observer
+
+Run the observer cases against the loopback provider and disposable chat
+store. These tests register no external MCP server.
+
+```sh
+cargo test --all-features -p quip-runtime --test turn_execution observer::
+cargo test --all-features -p quip-runtime --test journal_roundtrip observer
+cargo test --all-features -p quip-runtime --lib observer
+cargo test --all-features -p quip-agent --lib observer
+cargo test --all-features -p quip-tui --lib observer
+```
+
+The observer runs between generations on the selected chat route. It
+takes a fresh reservation and caps each request, including output, at the
+chosen percentage. A small budget may exclude snapshot tools or skip
+the review. An in-process MCP server can return only the current
+conversation and permitted memory snapshots. It takes a literal search
+string and has no filesystem or session selector. Its results are
+untrusted data. No observer call enters the parent's tool dispatcher.
+
+The automatic review runs after three settled tool groups and at the
+end of a response. A separate pass checks changed notes. Only the
+executor can append an observer note to this chat, and imported notes
+cannot claim that origin. An intervention resumes the same lease and may
+reopen a final answer once. Confirm in the loopback tests that a saved
+result stays attached to its original call and no effect repeats.
+
 ### Reconstructing the conversation after compaction
 
 Quip targets one eighth of the chat's effective window for the summary,
@@ -574,6 +602,7 @@ to an apply class:
 | `next_use` | `[reasoning]` | At the next managed Qwen generation, including during a turn |
 | `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | Terminals read these settings at startup. `/settings` applies interface and Show thinking changes in the current terminal. `/reload` reads the theme, `theme_paths`, Show thinking and `[ui]` again, keeping the current layout. Quiet startup affects the resource listing on reload and the header at the next startup |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
+| `next_use` | `agents.job_reminder_minutes` | At the next scheduler check, within a minute for running jobs. Zero disables progress reminders. |
 | `next_use` | `agents.encourage_side_agents` | At the next model request in chats that follow the global default |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when both settings use the same managed engine | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in managed engines](#installed-models-in-managed-engines) |
@@ -827,6 +856,7 @@ a separate file.
 | Inline images | `ui.terminal.show_images`, `ui.terminal.image_width_cells` | **Show images** and **Image width** in **Terminal interface** on supported terminals | `client` |
 | Queue delivery | `steering_mode`, `follow_up_mode` | **Steering mode** and **Follow-up mode** in **Terminal interface** | `next_use` |
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
+| Background job reminders | `agents.job_reminder_minutes` | **Agent permissions and coordination**, 0–65535 minutes, default 30 | `next_use` |
 | Side agent hints | `agents.encourage_side_agents` | **Agent permissions and coordination**, per-chat override in `/model` | `next_use` |
 | Fan-out, depth, workspace | `agents.max_fan_out`, `agents.root_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |

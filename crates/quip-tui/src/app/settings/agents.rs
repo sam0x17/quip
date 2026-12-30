@@ -51,7 +51,7 @@ impl Page {
 
     pub(super) fn len(self) -> usize {
         match self {
-            Self::Permissions => 11,
+            Self::Permissions => 12,
             Self::Files => FILE_ACCESS.len(),
             Self::Workspace => WORKSPACES.len(),
         }
@@ -90,6 +90,10 @@ impl Page {
                     "Encourage use of side agents by default (override per chat in /model)",
                     settings.encourage_side_agents,
                 ),
+                match settings.job_reminder_minutes {
+                    0 => "Background job reminders: Off".into(),
+                    minutes => format!("Background job reminders: Every {minutes} min"),
+                },
                 "Back to settings".into(),
             ],
             Self::Files => FILE_ACCESS
@@ -199,7 +203,8 @@ impl Modal {
                 5 => self.edit(Field::AgentLimit(Limit::Depth)),
                 6 => self.show(Mode::Agents(Page::Workspace)),
                 8 => self.edit(Field::AgentLimit(Limit::Root)),
-                10 => self.show(Mode::Main),
+                10 => self.edit(Field::JobReminder),
+                11 => self.show(Mode::Main),
                 _ => unreachable!(),
             },
             Page::Files => {

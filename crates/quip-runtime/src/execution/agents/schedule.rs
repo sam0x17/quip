@@ -146,11 +146,19 @@ impl Supervisor {
         // Due notices go out first, so the turns they start are claimed in
         // this pass.
         let now = crate::now_ms();
+        let minutes = self.coordination.settings().job_reminder_minutes;
         self.agent_notice_at = self
             .journal
-            .call(move |store| store.send_due_agent_notices(now))
+            .call(move |store| store.send_due_agent_notices_with_jobs(now, minutes))
             .await
             .map_err(runtime_error)?;
+        // A settings edit can shorten or enable reminders for an already
+        // running job. Bound the recheck by the smallest nonzero interval,
+        // without starting a timer for each job or waking idle daemons.
+        if self.coordination.saved_settings.is_some() && self.jobs.has_live_watchers() {
+            let refresh = now.saturating_add(60_000);
+            self.agent_notice_at = Some(self.agent_notice_at.map_or(refresh, |at| at.min(refresh)));
+        }
         self.stop_ineligible_children().await?;
         if self.dispatch_closed() {
             return Ok(());

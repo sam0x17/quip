@@ -180,6 +180,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::Cycle { .. }
                 | MailEvent::Reminder { .. }
                 | MailEvent::Monitor { .. }
+                | MailEvent::JobRunning { .. }
                 | MailEvent::JobExited { .. }
                 | MailEvent::JobLost { .. }
         )
@@ -723,6 +724,10 @@ mod tests {
                 path: vec![session, session],
                 notice: 1,
             }),
+            Some(MailEvent::JobRunning {
+                job: JobId::new(),
+                elapsed_minutes: 30,
+            }),
             Some(MailEvent::Reminder {
                 question: id,
                 asked_at: 1,
@@ -790,6 +795,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 17 * 6 * 4);
+        assert_eq!(checked, 18 * 6 * 4);
     }
 }

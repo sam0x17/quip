@@ -873,9 +873,17 @@ async fn summarize_source(
             };
             let marks = provider.marks();
             let maximum = plan.maximum_summary_tokens;
+            let session = loaded.branch.session_id;
+            let observer = charges
+                .journal
+                .call(move |store| store.observer_settings(session))
+                .await
+                .unwrap_or_default();
             let checkpoint = compaction::prepare_checkpoint(
                 plan.with_blob_store(blobs)
                     .with_instructions(instructions)
+                    .with_observer(observer)
+                    .with_observer_journal(charges.journal, session)
                     .with_data_marking(marks),
                 provider,
                 cancellation,

@@ -19,6 +19,9 @@ impl App {
         if self.input.wake_picker.is_some() {
             return (&self.editor, "wake");
         }
+        if self.input.observer.is_some() {
+            return (&self.editor, "observer");
+        }
         if self.restart.open() {
             return (&self.editor, "restart");
         }
