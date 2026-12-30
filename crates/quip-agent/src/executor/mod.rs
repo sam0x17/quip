@@ -1324,6 +1324,10 @@ impl Executor {
                         .messages
                         .last()
                         .is_some_and(|message| message.role != Role::User)
+                    // Observer notes project as user-role data. A queued
+                    // steering message still belongs in the next request.
+                    || loaded.projection.provenance.last().is_some_and(|source|
+                        source.origin == crate::untrusted::MessageOrigin::Observer)
                 {
                     match perf::timed(perf::Kind::Commit, || {
                         self.journal.advance_input_with(

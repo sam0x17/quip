@@ -222,6 +222,10 @@ const EDITIONS: &[&[&str]] = &[
         "If /goal clear arrives before the queue loads, check the goal and press Enter again.",
         "Connecting to an external model skips an extra status request.",
     ],
+    &[
+        "Observer can flag missed work again when a queued follow-up starts.",
+        "Your message takes priority when Observer is reviewing a memory edit.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

@@ -181,12 +181,18 @@ conversation and permitted memory snapshots. It takes a literal search
 string and has no filesystem or session selector. Its results are
 untrusted data. No observer call enters the parent's tool dispatcher.
 
-The automatic review runs after three settled tool groups and at the
-end of a response. A separate pass checks changed notes. Only the
-executor can append an observer note to this chat, and imported notes
-cannot claim that origin. An intervention resumes the same lease and may
-reopen a final answer once. Confirm in the loopback tests that a saved
-result stays attached to its original call and no effect repeats.
+The automatic review is due after three settled tool groups and at the
+end of a response. If a memory edit is also due, the timeline review
+goes first. Both requests share one 45-second deadline. A failed memory
+review leaves the original in place until another edit. User input can
+defer a review. Check that the parent receives the input before a retry,
+including when the observer has already posted advice.
+
+Only the executor can append an observer note to this chat. Imported
+notes cannot claim that origin. An intervention resumes the same lease
+and may reopen a final answer once. A queued task that starts after that
+answer gets its own allowance. Confirm in the loopback tests that a
+saved result stays attached to its original call and no effect repeats.
 
 ### Reconstructing the conversation after compaction
 

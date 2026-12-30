@@ -443,8 +443,10 @@ counts. It can ask for more parent context and search this chat's memory
 when file access permits. It cannot run a command, expand tool output, see
 hidden reasoning, or start another agent.
 
-If the parent repeats itself or misses a task, the observer can leave a
-visible note. It can also ask the parent to reconsider a final answer.
+Observer checks progress after three groups of tools finish and reviews
+the proposed final answer. If the parent repeats itself or misses a
+task, the observer can leave a visible note or ask the parent to
+revisit its answer.
 Quip waits for the current group of tools to finish and resumes the same
 turn with the note. Running tools keep their results.
 

@@ -86,6 +86,17 @@ async fn a_shell_call_from_the_observer_never_reaches_the_parent_executor() {
     daemon.stop().await;
 }
 
+fn memory_path(first: &Value) -> &str {
+    let content = &first["messages"].as_array().unwrap().last().unwrap()["content"];
+    content
+        .as_str()
+        .or_else(|| content.as_array()?.last()?["text"].as_str())
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("Quip chat memory file: "))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_memory_write_gets_one_edit_pass_before_the_parent_resumes() {
     const OLD: &str = "- Build using version one";
@@ -100,14 +111,7 @@ async fn a_memory_write_gets_one_edit_pass_before_the_parent_resumes() {
     let run = turn(&mut client, &session, "Remember the current build version.").await;
     let (mut stream, first) = wire(&listener).await;
     assert!(advertised(&first, "write"));
-    let content = &first["messages"].as_array().unwrap().last().unwrap()["content"];
-    let path = content
-        .as_str()
-        .or_else(|| content.as_array()?.last()?["text"].as_str())
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("Quip chat memory file: "))
-        .unwrap();
+    let path = memory_path(&first);
     let args = json!({"path":path, "content":format!("{OLD}\n{CURRENT}\n")});
     reply(&mut stream, &tool("save", "write", args)).await;
 
@@ -159,14 +163,7 @@ async fn interrupted_memory_review_yields_to_steering_and_retries_after_the_next
     enable(&mut client, session.id).await;
     let run = turn(&mut client, &session, "Remember the build name.").await;
     let (mut stream, first) = wire(&listener).await;
-    let content = &first["messages"].as_array().unwrap().last().unwrap()["content"];
-    let path = content
-        .as_str()
-        .or_else(|| content.as_array()?.last()?["text"].as_str())
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("Quip chat memory file: "))
-        .unwrap();
+    let path = memory_path(&first);
     let args = json!({"path":path,"content":"- Build name is Copper.\n"});
     reply(&mut stream, &tool("save", "write", args)).await;
     let (_held, review) = wire(&listener).await;
@@ -602,5 +599,349 @@ async fn a_chat_rename_keeps_the_same_observer_review_in_flight() {
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
     assert_eq!(notes(&rows), ["Observer: Check contrast."]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn queued_follow_ups_each_get_a_fresh_final_review_on_the_same_run() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let prompts = [
+        "List the build cost and duration.",
+        "List the test cost and duration.",
+        "List the packaging cost and duration.",
+    ];
+    let run = turn(&mut client, &session, prompts[0]).await;
+    // The same omission can recur on distinct tasks. Exercise both duplicate
+    // suppression and the two-intervention limit across the three answers.
+    for (index, prompt) in prompts.into_iter().enumerate() {
+        let (mut stream, parent) = wire(&listener).await;
+        assert!(advertised(&parent, "read"));
+        assert!(parent["messages"].to_string().contains(prompt));
+        say(&mut stream, "The cost is zero.").await;
+        let (mut stream, review) = wire(&listener).await;
+        check_observer(&review);
+        assert!(review["messages"].to_string().contains(prompt));
+        say(&mut stream, "INTERVENE The duration is missing.").await;
+        let (mut stream, resumed) = wire(&listener).await;
+        assert!(advertised(&resumed, "read"));
+        let messages = resumed["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"].to_string();
+        assert!(last.contains("The duration is missing."));
+        if let Some(next) = prompts.get(index + 1) {
+            let kind = QueuedInputKind::FollowUp;
+            queue_modes::queue(&mut client, &session, &run, kind, next).await;
+        }
+        say(&mut stream, "The duration is unknown.").await;
+    }
+    expect_completion(&mut client, &run, &listener).await;
+    let rows = history(&mut client, run.branch_id).await;
+    assert_eq!(
+        notes(&rows),
+        ["Observer intervention: The duration is missing."; 3]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn paraphrased_plans_reach_the_observer_as_three_groups_without_replaying_six_calls() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    for path in ["events.rs", "queue.rs"] {
+        fs::write(fixture.cwd.join(path), PRIVATE).unwrap();
+    }
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Find the first queue event.").await;
+    let plans = [
+        "The scan stopped. I will trace the first queue event.",
+        "The scan is down. Let me locate the earliest event.",
+        "Scanning has stopped. I will find the first signal in the queue.",
+    ];
+    let read = |index, path: &str| {
+        json!({
+            "index":index, "id":path, "type":"function",
+            "function":{"name":"read","arguments":json!({"path":path}).to_string()}
+        })
+    };
+    let calls = json!({"tool_calls":[read(0,"events.rs"),read(1,"queue.rs")]});
+    let paired_calls = delta(calls, json!("tool_calls")) + "data: [DONE]\n\n";
+    for plan in plans {
+        let (mut stream, parent) = wire(&listener).await;
+        assert!(advertised(&parent, "read"));
+        let response = delta(json!({"content":plan}), Value::Null) + &paired_calls;
+        reply(&mut stream, &response).await;
+    }
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    let input = review["messages"].as_array().unwrap().last().unwrap();
+    let timeline = input["content"].to_string();
+    assert!(!timeline.contains("events.rs"));
+    assert!(!timeline.contains("queue.rs"));
+    assert_eq!(timeline.matches("tools: read ×2").count(), 3);
+    for plan in plans {
+        assert!(timeline.contains(plan));
+    }
+    say(&mut stream, "INTERVENE Use the existing results.").await;
+    let (mut stream, resumed) = wire(&listener).await;
+    assert!(advertised(&resumed, "read"));
+    let messages = resumed["messages"].as_array().unwrap();
+    assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 6);
+    assert!(
+        resumed["messages"]
+            .to_string()
+            .contains("Use the existing results.")
+    );
+    say(&mut stream, "The first event is still unknown.").await;
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    say(&mut stream, "QUIET").await;
+    expect_completion(&mut client, &run, &listener).await;
+    let calls = invocations(&mut client, run.id).await;
+    assert_eq!(calls.len(), 6);
+    for call in calls {
+        assert_eq!(call.name, "read");
+        assert_eq!(call.state, ToolState::Settled);
+        assert!(!call.outcome.unwrap().is_error);
+    }
+    let rows = history(&mut client, run.branch_id).await;
+    assert_eq!(
+        notes(&rows),
+        ["Observer intervention: Use the existing results."]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_memory_review_waits_for_an_edit_and_leaves_progress_and_final_reviews_due() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(
+        &mut client,
+        &session,
+        "Remember the build name, then check it.",
+    )
+    .await;
+    let (mut stream, first) = wire(&listener).await;
+    let path = memory_path(&first);
+    let save = |id, name| {
+        tool(
+            id,
+            "write",
+            json!({"path":path,"content":format!("- Build name is {name}.\n")}),
+        )
+    };
+    reply(&mut stream, &save("save", "Copper")).await;
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    assert!(
+        review["messages"]
+            .to_string()
+            .contains("Build name is Copper.")
+    );
+    // An unsupported call fails the review without granting tool access.
+    reply(&mut stream, &tool("bad", "write", json!({}))).await;
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(advertised(&parent, "read"));
+    reply(&mut stream, &tool("list", "ls", json!({}))).await;
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(advertised(&parent, "read"), "retried the unchanged edit");
+    reply(&mut stream, &save("rename", "Violet")).await;
+
+    // Both the third group and the new memory revision need attention.
+    let (mut stream, progress) = wire(&listener).await;
+    check_observer(&progress);
+    assert!(
+        !progress["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    say(&mut stream, "ADVISE Verify the new name.").await;
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    assert!(
+        review["messages"]
+            .to_string()
+            .contains("Build name is Violet.")
+    );
+    say(&mut stream, "MEMORY Keep the build name.").await;
+
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(advertised(&parent, "read"));
+    let messages = parent["messages"].to_string();
+    assert!(messages.contains("Verify the new name."));
+    assert!(messages.contains("Keep the build name."));
+    say(&mut stream, "The name is Violet.").await;
+    let (mut stream, final_check) = wire(&listener).await;
+    check_observer(&final_check);
+    assert!(
+        !final_check["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    say(&mut stream, "QUIET").await;
+    expect_completion(&mut client, &run, &listener).await;
+    assert_eq!(invocations(&mut client, run.id).await.len(), 3);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_deferred_memory_edit_and_a_final_answer_both_get_reviewed() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Remember the test name.").await;
+    let (mut stream, first) = wire(&listener).await;
+    let args = json!({"path":memory_path(&first),"content":"- Test name is Violet.\n"});
+    reply(&mut stream, &tool("save", "write", args)).await;
+    let (_held, edit) = wire(&listener).await;
+    check_observer(&edit);
+    assert!(
+        edit["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    queue_modes::queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        "What did you save?",
+    )
+    .await;
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(advertised(&parent, "read"));
+    assert!(
+        parent["messages"]
+            .to_string()
+            .contains("What did you save?")
+    );
+    say(&mut stream, "I saved the test name.").await;
+    let (mut stream, audit) = wire(&listener).await;
+    check_observer(&audit);
+    assert!(
+        !audit["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    say(&mut stream, "ADVISE Include the name.").await;
+    let (mut stream, edit) = wire(&listener).await;
+    check_observer(&edit);
+    assert!(
+        edit["messages"]
+            .to_string()
+            .contains("Test name is Violet.")
+    );
+    say(&mut stream, "MEMORY Keep this entry.").await;
+    expect_completion(&mut client, &run, &listener).await;
+    let rows = history(&mut client, run.branch_id).await;
+    assert_eq!(
+        notes(&rows),
+        [
+            "Observer: Include the name.",
+            "Observer for memory: Keep this entry."
+        ]
+    );
+    assert!(
+        matches!(&rows.last().unwrap().payload, NodePayload::CustomMessage {kind, ..} if kind == OBSERVER_FINAL_KIND)
+    );
+    assert_eq!(invocations(&mut client, run.id).await.len(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn steering_after_progress_advice_overtakes_the_pending_memory_review() {
+    Box::pin(steer_during_second_review(false)).await;
+}
+
+#[tokio::test]
+async fn steering_after_final_advice_overtakes_the_pending_memory_review() {
+    Box::pin(steer_during_second_review(true)).await;
+}
+
+async fn steer_during_second_review(finishing: bool) {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Remember the project.").await;
+    if !finishing {
+        for call in ["first", "second"] {
+            let (mut stream, _) = wire(&listener).await;
+            reply(&mut stream, &tool(call, "ls", json!({}))).await;
+        }
+    }
+    let (mut stream, parent) = wire(&listener).await;
+    let args = json!({"path":memory_path(&parent),"content":"- Project Violet.\n"});
+    reply(&mut stream, &tool("save", "write", args)).await;
+    if finishing {
+        let (_held, edit) = wire(&listener).await;
+        check_observer(&edit);
+        queue_modes::queue(
+            &mut client,
+            &session,
+            &run,
+            QueuedInputKind::Steering,
+            "Summarize.",
+        )
+        .await;
+        let (mut stream, parent) = wire(&listener).await;
+        assert!(advertised(&parent, "read"));
+        say(&mut stream, "I saved the project.").await;
+    }
+
+    let (mut stream, audit) = wire(&listener).await;
+    check_observer(&audit);
+    say(&mut stream, "ADVISE Verify the project.").await;
+    let (_held, edit) = wire(&listener).await;
+    check_observer(&edit);
+    assert!(
+        edit["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    let request = "Add the date too.";
+    queue_modes::queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        request,
+    )
+    .await;
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(
+        advertised(&parent, "read"),
+        "review delayed steering at final={finishing}"
+    );
+    let messages = parent["messages"].to_string();
+    assert!(
+        messages.contains(request),
+        "missed steering at final={finishing}"
+    );
+    assert!(messages.contains("Verify the project."));
+    say(&mut stream, "The date is unknown.").await;
+    for editing in [false, true] {
+        let (mut stream, review) = wire(&listener).await;
+        check_observer(&review);
+        assert_eq!(
+            review["messages"]
+                .to_string()
+                .contains("Current memory excerpt"),
+            editing
+        );
+        say(&mut stream, "QUIET").await;
+    }
+    expect_completion(&mut client, &run, &listener).await;
     daemon.stop().await;
 }

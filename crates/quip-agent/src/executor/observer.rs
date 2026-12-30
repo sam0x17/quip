@@ -37,6 +37,11 @@ impl State {
     pub(super) fn answered(&mut self) {
         self.checked = false;
         self.since_review = 0;
+        self.reopened = false;
+        self.nudges = 0;
+        self.last_note = None;
+        // If this answer ended because input interrupted a review, let the
+        // parent see it before trying again after tools or the next answer.
     }
 
     pub(super) fn addressed(projection: &NativeProjection) -> bool {
@@ -90,6 +95,12 @@ enum Purpose {
     Progress,
     Final,
     Memory,
+}
+
+enum ReviewDecision {
+    Deferred,
+    Discarded,
+    Finished(Option<String>),
 }
 
 struct Review<'a> {
@@ -233,146 +244,176 @@ impl Executor {
             return Ok(Outcome::Continue);
         };
         let memory = self.observer_snapshot(session).await;
-        let snapshot = memory.as_deref().map(notes::Snapshot::new);
+        let mut snapshot = memory.as_deref().map(notes::Snapshot::new);
         let changed = snapshot
             .as_ref()
             .zip(state.memory.as_ref())
             .and_then(|(new, old)| new.change(old));
-        // Keep the last reviewed fingerprint until a decision arrives. A
-        // steering message may cancel a review without changing the file.
-        if changed.is_none() && state.memory.is_none() {
-            state.memory = snapshot;
+        // A change of input defers a review. A failed review leaves the
+        // original alone and must not block each later group on the same edit.
+        if state.memory.is_none() {
+            state.memory = snapshot.take();
         }
-        let purpose = if changed.is_some() && self.notes_access(session, true).await {
-            Purpose::Memory
-        } else if finishing {
-            Purpose::Final
+        let audit = if finishing {
+            Some(Purpose::Final)
         } else if state.since_review >= 3 {
-            Purpose::Progress
+            Some(Purpose::Progress)
         } else {
-            return Ok(Outcome::Continue);
+            None
         };
+        let edit = (changed.is_some() && self.notes_access(session, true).await)
+            .then_some(Purpose::Memory);
+        if audit.is_none() && edit.is_none() {
+            return Ok(Outcome::Continue);
+        }
         let Some(feed) = feed::collect(projection, self.secrets.as_deref()) else {
             return Ok(Outcome::Continue);
         };
-        if purpose == Purpose::Progress {
-            state.since_review = 0;
-        }
-        let review = Review {
-            lease,
-            session,
-            settings,
-            purpose,
-            feed: &feed,
-            memory: memory.as_deref(),
-            stop,
-            privacy,
-            changed: changed.unwrap_or_default(),
-        };
-        let mut changes = self.journal.tool_input_changes(session);
-        // Subscribe before testing the durable queue. On any new input
-        // recheck steering before the parent can dispatch another request.
-        let skip = if finishing {
-            Outcome::Continue
-        } else {
-            Outcome::Resume
-        };
-        let pending = || {
-            self.journal
-                .observer_input_pending(session, loaded.branch.id, finishing)
-        };
-        if pending().await.unwrap_or(true) {
-            state.defer_review = true;
-            return Ok(skip);
-        }
-        // The watch signals any chat commit, including a rename. Keep the
-        // same inference stream until the queue or mailbox needs attention.
-        let response = {
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                self.observer_request(&review),
-            );
-            tokio::pin!(response);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return Ok(skip),
-                    open = async {
-                        match &mut changes {
-                            Some(watch) => watch.changed().await.is_ok(),
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if !open || pending().await.unwrap_or(true)
-                            || !self.journal.pending_agent_context(session, 1).await
-                                .is_ok_and(|(cursor, _)| cursor.accepted == cursor.consumed)
-                        {
-                            state.defer_review = true;
-                            return Ok(skip);
-                        }
-                    },
-                    result = &mut response => break result.ok().flatten(),
-                }
+        // An edit cannot replace a due audit. Keep the two prompts separate
+        // and share one time limit. An intervention resumes the parent at a
+        // fresh boundary, where any outstanding edit is still visible.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+        let mut branch = None;
+        for purpose in audit.into_iter().chain(edit) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
-        };
-        if self.parent_observer(session).await != settings
-            || stop.is_cancelled()
-            || ActiveRevision::read(self.secrets.as_deref()) != Some(privacy)
-        {
-            return Ok(Outcome::Continue);
-        }
-        let Some(response) = response else {
-            return Ok(Outcome::Continue);
-        };
-        let text = response.trim();
-        if purpose == Purpose::Memory {
-            state.memory = memory.as_deref().map(notes::Snapshot::new);
-        }
-        let (note, intervene) = if purpose == Purpose::Memory && text.starts_with("EDIT ") {
-            let Some(original) = memory else {
-                return Ok(Outcome::Continue);
+            let review = Review {
+                lease,
+                session,
+                settings,
+                purpose,
+                feed: &feed,
+                memory: memory.as_deref(),
+                stop,
+                privacy,
+                changed: changed.unwrap_or_default(),
             };
-            let Some(revised) = notes::apply(&original, text, self.secrets.as_deref()) else {
-                return Ok(Outcome::Continue);
-            };
-            let digest = notes::Snapshot::new(&revised);
-            let Some(tools) = self.coordinated.as_ref() else {
-                return Ok(Outcome::Continue);
-            };
-            if !self.notes_access(session, true).await
-                || stop.is_cancelled()
-                || !tools.refine_memory(original, revised).await
+            let response = match self
+                .watched_review(&review, loaded.branch.id, finishing, deadline)
+                .await
             {
-                return Ok(Outcome::Continue);
+                ReviewDecision::Deferred => {
+                    state.defer_review = true;
+                    return Ok(if finishing {
+                        Outcome::Continue
+                    } else {
+                        Outcome::Resume
+                    });
+                }
+                ReviewDecision::Discarded => break,
+                ReviewDecision::Finished(response) => response,
+            };
+            match purpose {
+                Purpose::Progress => state.since_review = 0,
+                Purpose::Memory => state.memory = snapshot.take(),
+                _ => {}
             }
-            state.memory = Some(digest);
-            (MEMORY_REFINED.into(), false)
-        } else if let Some(note) = parse(purpose, text) {
-            note
-        } else {
-            return Ok(Outcome::Continue);
-        };
-        if (note != MEMORY_REFINED && state.last_note.as_ref() == Some(&note))
-            || (intervene && state.nudges >= 2)
-        {
-            return Ok(Outcome::Continue);
+            let Some(text) = response.as_deref().map(str::trim) else {
+                continue;
+            };
+            let Some((mut note, intervene)) = self.review_note(&review, state, text).await else {
+                continue;
+            };
+            if (note != MEMORY_REFINED && state.last_note.as_ref() == Some(&note))
+                || (intervene && state.nudges >= 2)
+            {
+                continue;
+            }
+            if let Some(secrets) = self.secrets.as_deref() {
+                secrets.redact_string(&mut note);
+            }
+            let head = branch.as_ref().unwrap_or(&loaded.branch);
+            branch = Some(
+                self.observer_note(lease, head, note.clone(), finishing && !intervene)
+                    .await?,
+            );
+            state.last_note = Some(note);
+            if intervene {
+                state.nudges += 1;
+                state.reopened |= finishing;
+                return Ok(Outcome::Resume);
+            }
         }
-        let mut note = note;
-        if let Some(secrets) = self.secrets.as_deref() {
-            secrets.redact_string(&mut note);
-        }
-        self.observer_note(lease, &loaded.branch, note.clone(), finishing && !intervene)
-            .await?;
-        state.last_note = Some(note);
-        if intervene {
-            state.nudges += 1;
-            state.reopened |= finishing;
-        }
-        Ok(if !finishing || intervene {
+        Ok(if branch.is_some() && !finishing {
             Outcome::Resume
         } else {
             Outcome::Continue
         })
+    }
+
+    async fn watched_review(
+        &self,
+        review: &Review<'_>,
+        branch: BranchId,
+        finishing: bool,
+        deadline: tokio::time::Instant,
+    ) -> ReviewDecision {
+        let Review { session, stop, .. } = *review;
+        let mut changes = self.journal.tool_input_changes(session);
+        // Subscribe before testing the durable queue. On any new input
+        // recheck steering before the parent can dispatch another request.
+        let pending = || {
+            self.journal
+                .observer_input_pending(session, branch, finishing)
+        };
+        if pending().await.unwrap_or(true) {
+            return ReviewDecision::Deferred;
+        }
+        // The watch signals any chat commit, including a rename. Keep the
+        // same inference stream until the queue or mailbox needs attention.
+        let response = tokio::time::timeout_at(deadline, self.observer_request(review));
+        tokio::pin!(response);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return ReviewDecision::Deferred,
+                open = async {
+                    match &mut changes {
+                        Some(watch) => watch.changed().await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !open || pending().await.unwrap_or(true)
+                        || !self.journal.pending_agent_context(session, 1).await
+                            .is_ok_and(|(cursor, _)| cursor.accepted == cursor.consumed)
+                    {
+                        return ReviewDecision::Deferred;
+                    }
+                },
+                result = &mut response => break result.ok().flatten(),
+            }
+        };
+        if self.parent_observer(session).await != review.settings
+            || stop.is_cancelled()
+            || ActiveRevision::read(self.secrets.as_deref()) != Some(review.privacy)
+        {
+            return ReviewDecision::Discarded;
+        }
+        ReviewDecision::Finished(result)
+    }
+
+    async fn review_note(
+        &self,
+        review: &Review<'_>,
+        state: &mut State,
+        text: &str,
+    ) -> Option<(String, bool)> {
+        if review.purpose != Purpose::Memory || !text.starts_with("EDIT ") {
+            return parse(review.purpose, text);
+        }
+        let original = review.memory?;
+        let revised = notes::apply(original, text, self.secrets.as_deref())?;
+        let digest = notes::Snapshot::new(&revised);
+        let tools = self.coordinated.as_ref()?;
+        if !self.notes_access(review.session, true).await
+            || review.stop.is_cancelled()
+            || !tools.refine_memory(original.to_owned(), revised).await
+        {
+            return None;
+        }
+        state.memory = Some(digest);
+        Some((MEMORY_REFINED.into(), false))
     }
 
     pub(super) async fn observer_note(
@@ -381,7 +422,7 @@ impl Executor {
         branch: &Branch,
         note: String,
         complete: bool,
-    ) -> Result<(), ExecutorError> {
+    ) -> Result<Branch, ExecutorError> {
         self.append(
             lease,
             branch,
@@ -396,8 +437,7 @@ impl Executor {
                 content: vec![ContentBlock::text(note)],
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 }
 

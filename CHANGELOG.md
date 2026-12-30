@@ -1417,6 +1417,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Observer can flag missed work again when a queued follow-up starts.
+  A memory edit no longer displaces a progress or final review. Failed
+  reviews wait for the next edit. If your message interrupts a review,
+  the parent gets your message before Observer retries.
 - On reconnect, Quip keeps `/goal clear` in the editor until it can identify
   the goal. Check the target and press Enter again. A clear entered while
   submitting a goal follows the receipt even if the goal has already started.
