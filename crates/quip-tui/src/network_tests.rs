@@ -6466,9 +6466,9 @@ async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
     .unwrap();
 }
 
-fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
+fn capacity_status(backend: EngineBackend, phase: Option<CapacityPhase>) -> ServerResult {
     ServerResult::Capacity(Box::new(CapacityStatus {
-        backend: EngineBackend::Omlx,
+        backend,
         probe_model: None,
         current: None,
         run: phase.map(|phase| CapacityRun {
@@ -6492,6 +6492,25 @@ fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
     }))
 }
 
+fn capacity_lifecycle(paths: &RuntimePaths) -> LifecycleStatus {
+    LifecycleStatus {
+        identity: DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1,
+            state_dir: paths.state.clone(),
+            config_dir: paths.config.clone(),
+            executable: "/quip".into(),
+            service_id: None,
+        },
+        generation: 1,
+        admission_open: true,
+        operation: None,
+        settings: None,
+        goals_paused_at_startup: 0,
+        update_busy: false,
+    }
+}
+
 /// `/probe` and its subcommands are capacity requests over the runtime
 /// client. A started run is followed with status requests until it ends,
 /// each update naming the daemon generation for the banner; a refusal is
@@ -6500,31 +6519,17 @@ fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
 async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
-        let identity = DaemonIdentity {
-            instance_id: CommandId::new(),
-            pid: 1,
-            state_dir: paths.state.clone(),
-            config_dir: paths.config.clone(),
-            executable: "/quip".into(),
-            service_id: None,
-        };
-        let generation = identity.instance_id.to_string();
+        let lifecycle = capacity_lifecycle(&paths);
+        let generation = lifecycle.identity.instance_id.to_string();
+        let backend = EngineBackend::Omlx;
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
             let mut asked = Vec::new();
             for answer in [
-                Ok(capacity_status(Some(CapacityPhase::Pending))),
-                Ok(ServerResult::Lifecycle(LifecycleStatus {
-                    identity,
-                    generation: 1,
-                    admission_open: true,
-                    operation: None,
-                    settings: None,
-                    goals_paused_at_startup: 0,
-                    update_busy: false,
-                })),
-                Ok(capacity_status(Some(CapacityPhase::Applied))),
+                Ok(capacity_status(backend, Some(CapacityPhase::Pending))),
+                Ok(ServerResult::Lifecycle(lifecycle)),
+                Ok(capacity_status(backend, Some(CapacityPhase::Applied))),
                 Err(ProtocolError {
                     code: ErrorCode::Busy,
                     message: "busy: a capacity probe (run r2) is running; wait for it to \
@@ -6764,6 +6769,93 @@ async fn model_refresh_tracks_shared_pool_notices_without_extra_requests() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn background_capacity_reads_only_inspect_managed_engines_and_clear_old_pools() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut worker = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        worker.updates = updates;
+        let id = SessionId::new();
+        let mut initial = launch_chat_models(id, 1);
+        initial.models[0].local = Some(LocalModelInfo::default());
+        worker.chat_model_state = Some(Box::new(initial.clone()));
+        let limited = PoolStatus {
+            waiting_for_idle: false,
+            max_requests: Some(1),
+        };
+
+        for (backend, pool) in [
+            (EngineBackend::None, None),
+            (EngineBackend::LlamaCpp, Some(limited)),
+            (EngineBackend::External, None),
+            (EngineBackend::Omlx, Some(PoolStatus::default())),
+            (EngineBackend::None, None),
+            (EngineBackend::LlamaCpp, None),
+        ] {
+            worker.client = None;
+            let managed = matches!(backend, EngineBackend::LlamaCpp | EngineBackend::Omlx);
+            let lifecycle = managed.then(|| capacity_lifecycle(&worker.paths));
+            let expected = lifecycle
+                .as_ref()
+                .map(|s| s.identity.instance_id.to_string());
+            let server = async {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let check = read_request(&mut stream).await;
+                assert!(matches!(
+                    &check.action,
+                    ClientAction::Capacity(command) if **command == CapacityCommand::Status
+                ));
+                reply(&mut stream, &check, capacity_status(backend, None)).await;
+                if let Some(status) = lifecycle {
+                    let inspect = read_request(&mut stream).await;
+                    assert!(matches!(
+                        inspect.action,
+                        ClientAction::Lifecycle(LifecycleCommand::Inspect)
+                    ));
+                    reply(&mut stream, &inspect, ServerResult::Lifecycle(status)).await;
+                }
+                // On unmanaged engines the model read must be next on this socket.
+                let models = read_request(&mut stream).await;
+                assert!(matches!(
+                    models.action,
+                    ClientAction::GetChatModels { session_id } if session_id == id
+                ));
+                let mut state = initial.clone();
+                state.models[0].local.as_mut().unwrap().pool = pool;
+                reply(&mut stream, &models, ServerResult::ChatModels(state)).await;
+            };
+            let client = async {
+                let clear_pool = worker.capacity.pool.is_some() && !managed;
+                worker.handle(Action::CapacityCheck).await.unwrap();
+                if clear_pool {
+                    assert!(matches!(received.try_recv(), Ok(Update::Pool(None))));
+                }
+                assert!(matches!(
+                    received.try_recv(),
+                    Ok(Update::Capacity { status: Ok(status), generation, requested: false })
+                        if status.backend == backend && generation == expected
+                ));
+                assert!(worker.capacity.pool.is_none());
+                assert!(worker.capacity.pool_notice.is_none());
+                worker.chat_models(id, None, true).await;
+                if pool.is_some() {
+                    assert!(matches!(received.try_recv(), Ok(Update::Pool(next)) if next == pool));
+                }
+                assert_eq!(worker.capacity.pool, pool);
+                assert_eq!(
+                    worker.capacity.pool_notice,
+                    pool.and_then(PoolStatus::notice)
+                );
+                assert!(received.try_recv().is_err());
+            };
+            tokio::join!(client, server);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// A background read, a daemon that keeps refusing it and a new
 /// connection: each answer, a refusal too, counts toward the poll
 /// interval, the updates say the user did not ask, and a new connection,
@@ -6772,25 +6864,9 @@ async fn model_refresh_tracks_shared_pool_notices_without_extra_requests() {
 async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connection() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
-        let identity = DaemonIdentity {
-            instance_id: CommandId::new(),
-            pid: 1,
-            state_dir: paths.state.clone(),
-            config_dir: paths.config.clone(),
-            executable: "/quip".into(),
-            service_id: None,
-        };
-        let lifecycle = move || {
-            Ok(ServerResult::Lifecycle(LifecycleStatus {
-                identity: identity.clone(),
-                generation: 1,
-                admission_open: true,
-                operation: None,
-                settings: None,
-                goals_paused_at_startup: 0,
-                update_busy: false,
-            }))
-        };
+        let status = capacity_lifecycle(&paths);
+        let lifecycle = move || Ok(ServerResult::Lifecycle(status.clone()));
+        let backend = EngineBackend::Omlx;
         let busy = || {
             Err(ProtocolError {
                 code: ErrorCode::Busy,
@@ -6802,12 +6878,12 @@ async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connectio
             let mut asked = Vec::new();
             for answers in [
                 vec![
-                    Ok(capacity_status(Some(CapacityPhase::Measuring))),
+                    Ok(capacity_status(backend, Some(CapacityPhase::Measuring))),
                     lifecycle(),
                     busy(),
                     busy(),
                 ],
-                vec![lifecycle(), Ok(capacity_status(None)), lifecycle()],
+                vec![lifecycle(), Ok(capacity_status(backend, None)), lifecycle()],
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);

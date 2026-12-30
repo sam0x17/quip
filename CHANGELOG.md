@@ -1417,6 +1417,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- On reconnect, Quip keeps `/goal clear` in the editor until it can identify
+  the goal. Check the target and press Enter again. A clear entered while
+  submitting a goal follows the receipt even if the goal has already started.
+- Connecting with an external model or a disabled local engine skips an
+  extra status request and clears any previous slot information.
 - `/goal clear` keeps targeting the waiting goal as it starts, even
   when the chat still shows a previous cancellation. Closing the
   terminal now warns you about unsent or unconfirmed goal changes.

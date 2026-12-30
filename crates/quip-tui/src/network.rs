@@ -1752,9 +1752,9 @@ impl Worker {
 
     /// Send a capacity request, which the user made or which is read in
     /// the background, and report the answer. A refusal is the daemon's
-    /// sentence; the daemon generation is read once per connection for the
-    /// banner. Every answer counts toward the poll interval, so a daemon
-    /// that keeps refusing is asked once a second at most. While the daemon
+    /// sentence. Managed engines need the daemon generation once per
+    /// connection for the banner. Even a refusal counts toward the poll
+    /// interval of at most one request per second. While the daemon
     /// is away, as during an update, a background read reports nothing: the
     /// progress row already says what the service is doing, and a request
     /// the user made says that instead of the connection error.
@@ -1787,7 +1787,17 @@ impl Worker {
                 .run
                 .as_ref()
                 .is_some_and(|run| !run.phase.is_finished());
-            if self.capacity.generation.is_none() {
+            if matches!(
+                status.backend,
+                EngineBackend::External | EngineBackend::None
+            ) {
+                // No banner or shared pool. Without a generation, model
+                // reads won't clear the previous daemon's pool in settings.
+                self.capacity.generation = None;
+                if self.capacity.pool.take().is_some() {
+                    self.emit(Update::Pool(None)).await;
+                }
+            } else if self.capacity.generation.is_none() {
                 let inspected = self
                     .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
                     .await;

@@ -218,6 +218,21 @@ impl App {
                 return true;
             }
         }
+        // A saved chat can show a historical cancellation before its first
+        // mailbox read. Keep an unbound clear editable until the user can
+        // see the target. Never replay it against a later arrival.
+        if matches!(command, Command::Change(None, Change::Cancel))
+            && !self.ephemeral
+            && !self.switching
+            && self.goal_command_branch().is_some()
+            && self.displayed_goal_id().is_none()
+            && !self.goal_start_pending()
+            && self.mailbox.is_none()
+        {
+            self.status =
+                "Checking the goal queue. Draft preserved. Press Enter again when ready.".into();
+            return false;
+        }
         // The daemon can already have accepted this goal while the
         // current ordinary turn still owns the session. Bind the clear
         // to the displayed ID, never to whichever goal starts next.
@@ -329,6 +344,9 @@ impl App {
             };
         }
         let send_now = busy_chat && matches!(command, Command::Queue(_))
+            // The receipt will bind the clear to the new goal. The
+            // previous chat's preview can outlive that handoff.
+            || (starting && matches!(command, Command::Change(_, Change::Cancel)))
             || matches!(command, Command::Change(Some(id), Change::Cancel)
                 if self.displayed_goal_id() != Some(id));
         let wait = self
@@ -658,7 +676,14 @@ mod tests {
 
     #[test]
     fn a_busy_chat_submits_the_objective_and_can_clear_it_before_or_after_acknowledgement() {
-        for timing in ["before", "during", "after", "successor", "unsent"] {
+        for timing in [
+            "before",
+            "during",
+            "after",
+            "successor",
+            "unsent",
+            "promoted",
+        ] {
             let mut app = attached();
             crate::app::tests::prime_patch_subscription(&mut app);
             let (tx, mut rx) = mpsc::channel(4);
@@ -696,11 +721,23 @@ mod tests {
                 matches!(rx.try_recv(),Ok(Action::Goal{action:Command::Queue(spec), ..}) if spec.objective=="the next check")
             );
             assert!(app.queued_goal_previews().next().is_none());
-            if timing == "before" {
+            if matches!(timing, "before" | "promoted") {
                 assert!(app.goal_command(&tx, "clear", "/goal clear"));
                 assert!(rx.try_recv().is_err());
             }
             let id = GoalId::new();
+            if timing == "promoted" {
+                app.worker_update(card(session, id), &tx);
+                app.worker_update(Update::GoalStarted(session, id), &tx);
+                assert!(rx.try_recv().is_err());
+                app.worker_update(Update::GoalNotice("Started".into()), &tx);
+                assert!(matches!(rx.try_recv(),
+                    Ok(Action::Goal { action: Command::Change(Some(target), Change::Cancel), .. }) if target == id
+                ));
+                assert!(rx.try_recv().is_err());
+                assert!(app.queued_goal_previews().next().is_none());
+                continue;
+            }
             app.update(Update::MailboxSummary {
                 session_id: session,
                 summary: Some(Box::new(MailboxSummary {
@@ -1035,6 +1072,49 @@ mod tests {
     }
 
     #[test]
+    fn clear_preserves_the_draft_until_the_first_saved_queue_arrives() {
+        for cancelled in [false, true] {
+            let mut app = attached();
+            crate::app::tests::prime_patch_subscription(&mut app);
+            let (tx, mut rx) = mpsc::channel(4);
+            let session_id = app.session.as_ref().unwrap().id;
+            let waiting = GoalId::new();
+            app.update(Update::Run(Some(running(&app))));
+            app.update(Update::GoalCard {
+                session_id,
+                goal: cancelled.then(|| GoalCard {
+                    id: Some(GoalId::new()),
+                    objective: "Previous goal".into(),
+                    status: GoalStatusKind::Cancelled,
+                    blocked_on: None,
+                }),
+            });
+            app.editor.set_text("/goal clear").unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(app.status.contains("Checking the goal queue"));
+            assert!(!app.editor.is_empty());
+            assert!(!app.pending && app.queued_goal_previews().next().is_none());
+            app.worker_update(
+                Update::MailboxSummary {
+                    session_id,
+                    summary: Some(Box::new(MailboxSummary {
+                        waiting_goal: Some(waiting),
+                        ..Default::default()
+                    })),
+                },
+                &tx,
+            );
+            assert!(rx.try_recv().is_err());
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(app.editor.is_empty());
+            assert!(matches!(rx.try_recv(),
+                Ok(Action::Goal { action: Command::Change(Some(id), Change::Cancel), .. }) if id == waiting
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn repeating_clear_on_a_saved_cancellation_leaves_the_next_goal_alone() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
@@ -1045,6 +1125,10 @@ mod tests {
         };
         goal.as_mut().unwrap().status = GoalStatusKind::Cancelled;
         app.update(Update::GoalCard { session_id, goal });
+        app.update(Update::MailboxSummary {
+            session_id,
+            summary: Some(Box::default()),
+        });
         for command in ["/goal clear".into(), format!("/goal clear {id}")] {
             app.editor.set_text(&command).unwrap();
             app.command(&command, &tx);

@@ -218,6 +218,10 @@ const EDITIONS: &[&[&str]] = &[
         "/goal clear keeps working as a waiting goal starts.",
         "Quip warns you on exit if a goal command is unsent or still awaiting confirmation.",
     ],
+    &[
+        "If /goal clear arrives before the queue loads, check the goal and press Enter again.",
+        "Connecting to an external model skips an extra status request.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
