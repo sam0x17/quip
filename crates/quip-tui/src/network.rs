@@ -3708,6 +3708,29 @@ impl Worker {
                     && error.code == ErrorCode::Conflict
                 {
                     self.goal_refresh = Some(Instant::now());
+                    // A clear can finish while Enter is in flight. Never
+                    // steer the next goal with text intended for the old one.
+                    if matches!(&pending.action, ClientAction::Execute(request)
+                        if matches!(request.command, Command::QueueGoalInput { .. }))
+                        && refusal(&error)
+                            == "the goal or branch changed before the input was queued"
+                    {
+                        // Publish the current branch, run and goal before
+                        // returning the draft. Enter can race the next poll.
+                        let refresh = self.refresh_while_editing().await;
+                        let message = if refresh.is_ok() {
+                            "The goal or branch changed. Check the chat and press Enter to send your draft."
+                        } else {
+                            "The goal or branch changed. Check the chat after reconnecting before sending your draft."
+                        };
+                        self.emit(Update::Error {
+                            message: message.into(),
+                            draft: pending.rejected_draft(),
+                        })
+                        .await;
+                        refresh?;
+                        return Ok(false);
+                    }
                 }
                 let draft = pending.rejected_draft();
                 match environment::unavailable(&error) {
@@ -3907,7 +3930,7 @@ impl Worker {
                         // The receipt has no slot. Only a fresh card for this
                         // exact ID can turn a pending keypress into a pause.
                         self.goal_card = None;
-                        self.refresh_goal_card(request.session_id).await;
+                        self.refresh_mailbox_state(request.session_id, true).await;
                         goals::promoted(request, self.goal_card.as_ref().and_then(Option::as_ref))
                     }
                     _ => None,
@@ -3918,15 +3941,6 @@ impl Worker {
                 }
                 let queued =
                     started.is_none() && matches!(request.command, GoalUserCommand::Queue { .. });
-                if (queued
-                    && self.run.as_ref().is_some_and(|run| {
-                        run.session_id == request.session_id && !run.state.is_terminal()
-                    }))
-                    || matches!(&request.command, GoalUserCommand::Cancel { target }
-                    if self.mailbox.as_ref().and_then(|m| m.waiting_goal) == Some(target.id))
-                {
-                    self.refresh_mailbox(request.session_id).await;
-                }
                 // The notice releases the editor. Refresh the goal first so
                 // the next Enter after a pause chats instead of steering.
                 // A failed read cannot undo the confirmed stop.
@@ -3934,7 +3948,13 @@ impl Worker {
                     request.command,
                     GoalUserCommand::Pause { .. } | GoalUserCommand::Cancel { .. }
                 ) {
-                    self.refresh_goal_card(request.session_id).await;
+                    if matches!(&request.command, GoalUserCommand::Cancel { target }
+                        if self.mailbox.as_ref().and_then(|m| m.waiting_goal) == Some(target.id))
+                    {
+                        self.refresh_mailbox_state(request.session_id, true).await;
+                    } else {
+                        self.refresh_goal_card(request.session_id).await;
+                    }
                     if self.run.is_some()
                         && let Ok(previous) = self.refresh_run_changes().await
                         && self.run != previous

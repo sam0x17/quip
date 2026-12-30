@@ -169,13 +169,14 @@ impl Worker {
     /// and once after each attach even when the chat has no goal, so the
     /// client can tell a chat without a goal from one whose card it has not
     /// read yet. A daemon that serves no cards counts as one without goals.
-    pub(super) async fn refresh_goal_card(&mut self, session_id: SessionId) {
+    /// Return whether the card was resolved, including an unchanged card.
+    pub(super) async fn refresh_goal_card(&mut self, session_id: SessionId) -> bool {
         self.goal_refresh = Some(Instant::now() + GOAL_REFRESH_INTERVAL);
         let goal = match self.ask(ClientAction::GetGoalCard { session_id }).await {
             Ok(ServerResult::GoalCard(goal)) => goal,
             Ok(_) => {
                 self.goal_refresh = None;
-                return;
+                return false;
             }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if matches!(
@@ -186,12 +187,13 @@ impl Worker {
                 self.goal_refresh = None;
                 None
             }
-            Err(_) => return,
+            Err(_) => return false,
         };
         if self.goal_card.as_ref() != Some(&goal) {
             self.goal_card = Some(goal.clone());
             self.emit(Update::GoalCard { session_id, goal }).await;
         }
+        true
     }
 
     pub(super) async fn goal_action(

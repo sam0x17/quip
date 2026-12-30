@@ -336,3 +336,142 @@ async fn wake_timer_poll_and_retry_leave_a_same_name_replacement_intact() {
         server.await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn promotion_publishes_the_running_goal_before_removing_the_waiting_target() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let session_id = chat.id;
+        let waiting = GoalId::new();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for fail in [true, false] {
+                let mail = read_request(&mut stream).await;
+                assert!(matches!(mail.action, ClientAction::GetMailboxSummary { session_id: id, .. } if id == session_id));
+                let summary = MailboxSummary {
+                    unread_count: 1,
+                    ..Default::default()
+                };
+                reply(&mut stream, &mail, ServerResult::MailboxSummary(Box::new(summary))).await;
+                let card = read_request(&mut stream).await;
+                assert!(matches!(card.action, ClientAction::GetGoalCard { session_id: id } if id == session_id));
+                if fail {
+                    reply_result(&mut stream, &card, Err(ProtocolError::new(ErrorCode::Conflict, "retry"))).await;
+                } else {
+                    reply(&mut stream, &card, ServerResult::GoalCard(Some(GoalCard {
+                        id: Some(waiting), objective: "New goal".into(),
+                        status: GoalStatusKind::Running, blocked_on: None,
+                    }))).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (tx, mut rx) = mpsc::channel(8);
+        worker.updates = tx;
+        worker.attached = Some(chat);
+        worker.mailbox = Some(Box::new(MailboxSummary {
+            waiting_goal: Some(waiting),
+            ..Default::default()
+        }));
+        worker.goal_card = Some(Some(GoalCard {
+            id: Some(GoalId::new()), objective: "Older goal".into(),
+            status: GoalStatusKind::Cancelled, blocked_on: None,
+        }));
+        worker.refresh_mailbox(session_id).await;
+        assert!(matches!(drain(&mut rx).as_slice(), [Update::MailboxSummary {summary: Some(mail), ..}]
+            if mail.waiting_goal == Some(waiting) && mail.unread_count == 1));
+        worker.refresh_mailbox(session_id).await;
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::GoalCard {session_id: id, goal: Some(card)},
+            Update::MailboxSummary {summary: Some(mail), ..},
+        ] if *id == session_id && card.id == Some(waiting) && card.status == GoalStatusKind::Running
+            && mail.waiting_goal.is_none() && mail.unread_count == 1));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn unchanged_history_resolves_a_withdrawn_goal_without_extra_card_polls() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let id = chat.id;
+        let waiting = GoalId::new();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for (i, head) in [Some(waiting), Some(waiting), None, None].into_iter().enumerate() {
+                let mail = read_request(&mut stream).await;
+                assert!(matches!(mail.action, ClientAction::GetMailboxSummary {..}));
+                let summary = MailboxSummary { waiting_goal: head, ..Default::default() };
+                reply(&mut stream, &mail, ServerResult::MailboxSummary(Box::new(summary))).await;
+                if i == 2 {
+                    let card = read_request(&mut stream).await;
+                    assert!(matches!(card.action, ClientAction::GetGoalCard {session_id} if session_id == id));
+                    reply(&mut stream, &card, ServerResult::GoalCard(None)).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (tx, mut rx) = mpsc::channel(8);
+        worker.updates = tx;
+        worker.attached = Some(chat);
+        worker.goal_card = Some(None);
+        for _ in 0..4 { worker.refresh_mailbox(id).await; }
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::MailboxSummary {summary: Some(before), ..},
+            Update::MailboxSummary {summary: Some(after), ..},
+        ] if before.waiting_goal == Some(waiting) && after.waiting_goal.is_none()));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn steering_a_just_cleared_goal_returns_the_draft_instead_of_retargeting() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let target = GoalId::new();
+        let denied = ProtocolError::new(
+            ErrorCode::Conflict,
+            "conflict: the goal or branch changed before the input was queued",
+        );
+        let daemon = DirectoryDaemon {
+            chats: vec![(chat.clone(), branch.clone())],
+            failures: vec![(|action| matches!(action, ClientAction::Execute(_)), denied)],
+            ..Default::default()
+        };
+        let mut seen = serve_directory(listener, SharedDaemon::new(daemon.into()));
+        let mut client = worker(paths);
+        let (tx, mut rx) = mpsc::channel(64);
+        client.updates = tx;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        client.goal_card = Some(Some(GoalCard {
+            id: Some(target),
+            objective: "Previous".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        }));
+        client.handle(Action::QueueInput {
+            session_id: chat.id,
+            branch_id: branch.id,
+            literal: false,
+            target: QueueTarget::Goal(target),
+            kind: QueuedInputKind::Steering,
+            text: "Old steering".into(),
+            attachments: Vec::new(),
+        }).await.unwrap();
+        let actions = drain_seen(&mut seen);
+        assert!(matches!(actions.first(), Some(ClientAction::Execute(request))
+            if matches!(request.command, Command::QueueGoalInput { goal_id, .. } if goal_id == target)));
+        assert!(!actions.iter().skip(1).any(|a| matches!(a, ClientAction::Execute(_) | ClientAction::StartTurn(_))));
+        assert!(client.pending.is_none() && client.goal_card == Some(None));
+        let updates = drain(&mut rx);
+        assert!(updates.iter().any(|u| matches!(u, Update::GoalCard {goal: None, ..})));
+        assert!(matches!(updates.last(), Some(Update::Error { message, draft: Some(draft) })
+            if draft=="Old steering" && message.contains("press Enter") && !message.contains("Conflict")));
+    }).await.unwrap();
+}

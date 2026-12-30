@@ -2635,6 +2635,7 @@ impl App {
                     // The daemon accepted this input. Discard the preview
                     // without returning a prompt or command to the editor.
                     self.fresh = Default::default();
+                    self.input.goal_commands.in_flight = None;
                     self.trust = Default::default();
                     self.submitted_queue_source = None;
                     self.forget_deleted_chat(&draft, &safe_text(&message));
@@ -3398,10 +3399,13 @@ impl App {
             // The earlier Accepted already settled this command. A new
             // one can be waiting for its own receipt by now.
             Update::MailDelivery(message) => self.notice(safe_text(&message)),
-            Update::GoalNotice(message) | Update::AgentNotice(message) => {
+            Update::AgentNotice(message) => self.finish_command_notice(&message),
+            Update::GoalNotice(message) => {
+                self.input.goal_commands.in_flight = None;
                 self.finish_command_notice(&message);
             }
             Update::GoalQueued(session_id, id, message) => {
+                self.input.goal_commands.in_flight = None;
                 if let Some(branch) = self
                     .branch
                     .as_ref()
@@ -3414,6 +3418,7 @@ impl App {
                 self.finish_command_notice(&message);
             }
             Update::GoalStarted(session_id, id) => {
+                self.input.goal_commands.in_flight = None;
                 if self
                     .session
                     .as_ref()
@@ -3574,6 +3579,7 @@ impl App {
             }
             Update::Error { message, draft } => {
                 self.prompt_in_transit = None;
+                self.input.goal_commands.in_flight = None;
                 self.directory_resend = None;
                 let draft = self.reject_first().or(draft);
                 let (message, draft) = if draft

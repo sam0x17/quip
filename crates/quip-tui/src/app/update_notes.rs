@@ -214,6 +214,10 @@ const EDITIONS: &[&[&str]] = &[
         "The editor does less work on each keystroke after a large paste.",
         "On Mac, Quip gives an exiting oMLX probe time to release its lock.",
     ],
+    &[
+        "/goal clear keeps working as a waiting goal starts.",
+        "Quip warns you on exit if a goal command is unsent or still awaiting confirmation.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

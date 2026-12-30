@@ -2,7 +2,7 @@
 //! EOF, /close and ordinary exit keys never enter this path. Keep the
 //! worker alive for the exact receipts, but allow a bounded local exit
 //! if the worker or connection stalls.
-use super::{App, Screen, interrupt::GoalPause};
+use super::{App, Screen, goal_commands::Mutation, interrupt::GoalPause};
 use crate::network::{Action, Timer, Update};
 use quip_types::{RunLease, SessionId};
 use std::time::{Duration, Instant};
@@ -194,17 +194,44 @@ impl App {
     /// Compute this before the exit frame clears the close state. Never
     /// put prompt text or attachment names in terminal diagnostics.
     pub(super) fn exit_warning(&self) -> Option<String> {
-        let mut warning = match (self.input.closing, self.unconfirmed_input()) {
-            (true, true) => "Stop and message delivery unconfirmed. Work may still be running. Check the chat and queue before resending.",
-            (true, false) if self.needs_close_slot() => "Stop unconfirmed. The client queue was full. Work may still be running. Reopen the chat to check.",
-            (true, false) => "Stop unconfirmed. Work may still be running. Reopen the chat to check.",
-            (false, true) => "Message delivery unconfirmed. Check the chat and queue before resending.",
-            (false, false) => return None,
-        }.to_owned();
-        if !self.editor.is_empty() {
-            warning.push_str(" Your local draft was discarded.");
+        let goals = &self.input.goal_commands;
+        // A fresh chat stages its first goal locally until the trust and
+        // settings checks finish. It is not a separate pending message.
+        let first_goal = self.fresh.has_first_turn() && goals.in_flight.is_some();
+        let message = self.unconfirmed_input() && !first_goal;
+        let mut warnings = Vec::new();
+        match (self.input.closing, message) {
+            (true, true) => warnings.push("Stop and message delivery unconfirmed. Work may still be running. Check the chat and queue before resending."),
+            (true, false) if self.needs_close_slot() => warnings.push("Stop unconfirmed. The client queue was full. Work may still be running. Reopen the chat to check."),
+            (true, false) => warnings.push("Stop unconfirmed. Work may still be running. Reopen the chat to check."),
+            (false, true) => warnings.push("Message delivery unconfirmed. Check the chat and queue before resending."),
+            (false, false) => {}
         }
-        Some(warning)
+        let staged = first_goal && !self.fresh.submitting;
+        let in_flight = goals.in_flight.filter(|_| !staged);
+        if let Some(change) = in_flight {
+            warnings.push(match change {
+                Mutation::Cancel => "Goal cancellation unconfirmed.",
+                Mutation::Other => "Goal change unconfirmed.",
+            });
+        }
+        let cancel = goals.has_unsent(Mutation::Cancel);
+        if cancel {
+            warnings.push("A queued goal cancellation was not sent.");
+        }
+        if staged || goals.has_unsent(Mutation::Other) {
+            warnings.push("Local goal changes were not sent.");
+        }
+        if cancel || in_flight.is_some() {
+            warnings.push("Check /goal list when you reconnect.");
+        }
+        if warnings.is_empty() {
+            return None;
+        }
+        if !self.editor.is_empty() {
+            warnings.push("Your local draft was discarded.");
+        }
+        Some(warnings.join(" "))
     }
 
     pub(super) fn interrupt_signal(&mut self, actions: &mpsc::Sender<Action>) -> bool {

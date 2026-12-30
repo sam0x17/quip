@@ -1417,6 +1417,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- `/goal clear` keeps targeting the waiting goal as it starts, even
+  when the chat still shows a previous cancellation. Closing the
+  terminal now warns you about unsent or unconfirmed goal changes.
 - In a one-column editor, clicking any row of a wrapped tab now places
   the cursor before the tab.
 - On macOS, recovery after an interrupted probe waits up to a second for

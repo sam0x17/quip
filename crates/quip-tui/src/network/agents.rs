@@ -147,15 +147,38 @@ impl Worker {
     /// Poll the attached chat's agent mail for its pending area on the
     /// tick. A failed poll changes nothing; an ephemeral chat has no mail.
     pub(super) async fn refresh_mailbox(&mut self, session_id: SessionId) {
-        if self.private_scope.is_some() {
-            return;
+        self.refresh_mailbox_state(session_id, false).await;
+    }
+
+    /// The queue and the active card come from separate reads. Sample the
+    /// queue first so a promotion between reads can only show up in both.
+    pub(super) async fn refresh_mailbox_state(&mut self, session_id: SessionId, read_goal: bool) {
+        let mut mail = if self.private_scope.is_none()
+            && let Ok(ServerResult::MailboxSummary(summary)) = self
+                .ask(ClientAction::GetMailboxSummary {
+                    session_id,
+                    gent_secrets: true,
+                })
+                .await
+        {
+            Some(summary)
+        } else {
+            None
+        };
+        let waiting = self.mailbox.as_ref().and_then(|m| m.waiting_goal);
+        let lost_head =
+            waiting.is_some() && mail.as_ref().is_some_and(|m| m.waiting_goal.is_none());
+        // Publish the active card before retiring the waiting ID. Until
+        // then /goal clear can still target exactly the goal the user saw.
+        // A failed card read must not hide unrelated mail or lose that ID.
+        if (read_goal || lost_head)
+            && !self.refresh_goal_card(session_id).await
+            && lost_head
+            && let Some(summary) = &mut mail
+        {
+            summary.waiting_goal = waiting;
         }
-        if let Ok(ServerResult::MailboxSummary(summary)) = self
-            .ask(ClientAction::GetMailboxSummary {
-                session_id,
-                gent_secrets: true,
-            })
-            .await
+        if let Some(summary) = mail
             && self.mailbox.as_ref() != Some(&summary)
         {
             // An unrelated summary change cannot rearm a consumed ticket.

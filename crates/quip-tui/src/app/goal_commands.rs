@@ -13,6 +13,25 @@ pub(super) struct Queue {
     entries: std::collections::VecDeque<Entry>,
     waiting_for_space: bool,
     waiting_for_settings: bool,
+    // The worker owns the command until its receipt. Keep only the kind
+    // needed to warn on disconnect, never a second copy of the objective.
+    pub(super) in_flight: Option<Mutation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mutation {
+    Cancel,
+    Other,
+}
+
+fn mutation(command: &Command) -> Option<Mutation> {
+    match command {
+        Command::Help | Command::Status(_) | Command::List(_) => None,
+        Command::Change(_, Change::Cancel | Change::StopAfterTool { cancel: true, .. }) => {
+            Some(Mutation::Cancel)
+        }
+        _ => Some(Mutation::Other),
+    }
 }
 
 struct Entry {
@@ -53,6 +72,12 @@ impl Entry {
 impl Queue {
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(super) fn has_unsent(&self, kind: Mutation) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| mutation(&entry.command) == Some(kind))
     }
 
     // Keep a single bound across chats. Taking a command from the
@@ -221,10 +246,7 @@ impl App {
             self.finish_command_input(false);
             return true;
         }
-        let read_only = matches!(
-            command,
-            Command::Help | Command::Status(_) | Command::List(_)
-        );
+        let read_only = mutation(&command).is_none();
         if matches!(command, Command::Help) {
             self.status.clear();
             self.scroll.scroll_to_end();
@@ -541,6 +563,7 @@ impl App {
         ) || (matches!(entry.command, Command::Queue(_))
             && self.live_goal().is_none()
             && self.started_goal.is_none());
+        let change = mutation(&entry.command);
         if !self.send(
             actions,
             Action::Goal {
@@ -551,6 +574,7 @@ impl App {
         ) {
             return false;
         }
+        self.input.goal_commands.in_flight = change;
         self.pending = true;
         if starts {
             self.input.goal_pause = Some(GoalPause::Starting { pause: false });
@@ -721,6 +745,156 @@ mod tests {
             assert!(app.queued_goal_previews().next().is_none());
             assert!(app.is_working());
         }
+    }
+
+    #[test]
+    fn detach_distinguishes_a_local_clear_from_one_awaiting_its_receipt() {
+        let mut app = attached();
+        crate::app::tests::prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(4);
+        let session_id = app.session.as_ref().unwrap().id;
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GoalCard {
+            session_id,
+            goal: None,
+        });
+        assert!(app.goal_command(
+            &tx,
+            "queue private-objective",
+            "/goal queue private-objective"
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+        assert!(app.goal_command(&tx, "clear", "/goal clear"));
+        assert!(app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+        assert!(rx.try_recv().is_err());
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("Goal change unconfirmed"));
+        assert!(warning.contains("goal cancellation was not sent"));
+        assert!(!warning.contains("private-objective"));
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            let lines = app.exit_document(100, 32);
+            assert_eq!(
+                lines.last().unwrap().to_string(),
+                format!("quip resume {session_id}")
+            );
+            assert!(lines.iter().all(|line| {
+                let text = line.to_string();
+                !text.contains("/goal clear") && !text.contains("private-objective")
+            }));
+        }
+
+        let id = GoalId::new();
+        app.worker_update(Update::GoalQueued(session_id, id, "Queued".into()), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal { action: Command::Change(Some(target), Change::Cancel), .. }) if target == id
+        ));
+        app.worker_update(Update::Status("Reconnecting…".into()), &tx);
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("Goal cancellation unconfirmed"));
+        assert!(!warning.contains("not sent") && !warning.contains("Goal change unconfirmed"));
+        app.worker_update(Update::GoalNotice("Cancelled".into()), &tx);
+        assert!(app.exit_warning().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_goal_warnings_preserve_stop_and_message_feedback_without_drafts() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session_id = app.session.as_ref().unwrap().id;
+        app.pending = true;
+        app.prompt_in_transit = Some((session_id, "private-message".into()));
+        app.accept_steering(
+            app.branch.as_ref().unwrap().id,
+            quip_types::NodeId::new(),
+            "confirmed-message".into(),
+            false,
+        );
+        assert!(app.goal_command(&tx, "private-goal", "/goal private-goal"));
+        app.editor.set_text("private-draft").unwrap();
+        app.input.closing = true;
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("Stop and message delivery unconfirmed"));
+        assert!(warning.contains("goal changes were not sent"));
+        assert!(warning.contains("local draft was discarded"));
+        assert!(!warning.contains("private-"));
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            let lines = app.exit_document(100, 32);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.to_string().contains("private-"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.to_string().contains("confirmed-message"))
+            );
+            assert_eq!(app.editor.text(), "private-draft");
+            assert_eq!(app.queued_goal_previews().count(), 1);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn read_only_and_refused_goal_commands_leave_no_exit_warning() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        for arg in ["help", "list", "status"] {
+            assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
+            assert!(app.exit_warning().is_none());
+        }
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: Command::List(_),
+                ..
+            })
+        ));
+        app.update(Update::GoalNotice("No goals".into()));
+        app.follow_goal_commands(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: Command::Status(_),
+                ..
+            })
+        ));
+        app.update(Update::GoalNotice("No active goal".into()));
+        assert!(app.goal_command(&tx, "start task", "/goal start task"));
+        assert!(app.exit_warning().is_some());
+        app.update(Update::Error {
+            message: "Refused".into(),
+            draft: Some("/goal start task".into()),
+        });
+        assert!(app.exit_warning().is_none());
+        drop(rx);
+        assert!(!app.goal_command(&tx, "start task", "/goal start task"));
+        assert!(app.exit_warning().is_none());
+    }
+
+    #[test]
+    fn a_first_goal_is_unsent_until_the_first_turn_checks_finish() {
+        let mut app = crate::app::fresh::tests::blank();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(app.goal_command(&tx, "start task", "/goal start task"));
+        let Ok(Action::PrepareFirstTurn { target, .. }) = rx.try_recv() else {
+            panic!("expected a first-turn check");
+        };
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("goal changes were not sent") && !warning.contains("unconfirmed"));
+        app.fresh.submitting = true;
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("Goal change unconfirmed") && !warning.contains("message"));
+        app.update(Update::FirstTurnRefused {
+            target,
+            message: "Refused".into(),
+        });
+        assert!(app.exit_warning().is_none());
     }
 
     #[test]
@@ -1033,6 +1207,9 @@ mod tests {
         );
         let id = GoalId::new();
         app.worker_update(Update::GoalStarted(session, id), &tx);
+        let warning = app.exit_warning().unwrap();
+        assert!(warning.contains("goal cancellation was not sent"));
+        assert!(!warning.contains("unconfirmed"));
         assert!(rx.try_recv().is_err());
         app.worker_update(Update::GoalNotice("Started".into()), &tx);
         assert!(

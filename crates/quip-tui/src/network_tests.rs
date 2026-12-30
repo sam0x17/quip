@@ -1708,6 +1708,9 @@ async fn a_goal_start_notice_identifies_reopened_and_immediately_promoted_work_o
                     command_id:command.id,first_event:10,last_event:11,
                 })).await;
                 if !reopen {
+                    let mail=read_request(&mut stream).await;
+                    assert!(matches!(mail.action,ClientAction::GetMailboxSummary{session_id:owner,..} if owner==session_id));
+                    reply(&mut stream,&mail,ServerResult::MailboxSummary(Box::default())).await;
                     let read=read_request(&mut stream).await;
                     assert!(matches!(read.action,ClientAction::GetGoalCard{session_id:owner} if owner==session_id));
                     reply(&mut stream,&read,ServerResult::GoalCard(Some(GoalCard{

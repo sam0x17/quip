@@ -1662,10 +1662,16 @@ impl App {
         }
         self.input.disarm_close();
         self.lay_out_images_for_exit();
-        // The pending preview belongs to the live editor. Keep the
-        // warning and reconnect hint, never print the draft as history.
+        // Leave the daemon's queue visible. Local drafts, pending sends
+        // and slash commands disappear with this client.
         let pending = self.prompt_in_transit.take();
+        let goals = std::mem::take(&mut self.input.goal_commands);
+        let editor = std::mem::take(&mut self.editor);
+        let menu = std::mem::take(&mut self.input.menu);
         let mut surface = self.surface(width, height).owned(self.view.focus.clone());
+        self.input.menu = menu;
+        self.editor = editor;
+        self.input.goal_commands = goals;
         self.prompt_in_transit = pending;
         if !self.fullscreen {
             // Rows in scrollback keep the highlight they were printed with.
@@ -1675,7 +1681,11 @@ impl App {
         if let Some(session) = &self.session
             && !self.paths.as_ref().is_some_and(|paths| paths.is_remote())
             && self.fresh.id.is_none()
-            && (!self.transcript.is_empty() || self.goal.is_some() || self.unconfirmed_input())
+            && (!self.transcript.is_empty()
+                || self.goal.is_some()
+                || self.started_goal.is_some()
+                || self.unconfirmed_input()
+                || self.input.goal_commands.in_flight.is_some())
         {
             lines.push(Line::styled("To resume this session:", role("dim")));
             lines.push(Line::raw(format!("quip resume {}", session.id)));
