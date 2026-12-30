@@ -202,6 +202,7 @@ impl Store {
         if !schema_available(&snapshot)? {
             return Ok(MailboxSummary {
                 cursor,
+                waiting_goal: goals::waiting_for_chat(&snapshot, id)?,
                 ..MailboxSummary::default()
             });
         }
@@ -271,10 +272,11 @@ impl Store {
             sent,
             timer: turns::standalone_timer(c, id)?,
             wake_timers: wake_timers::list(c, id)?,
+            waiting_goal: goals::waiting_for_chat(c, id)?,
             running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
             jobs: jobs
                 .into_iter()
-                .take(MailboxSummary::LINES)
+                .take(usize::from(JobLimits::default().per_session))
                 .map(|job| BackgroundJob {
                     id: job.id,
                     label: preview(&job.command, 48),

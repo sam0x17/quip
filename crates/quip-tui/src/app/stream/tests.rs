@@ -128,6 +128,74 @@ async fn inspecting_a_long_stream_reveals_its_start_and_both_controls_collapse_i
 }
 
 #[test]
+fn background_job_clicks_follow_the_inspected_prefix_and_bottom_stream_button() {
+    use quip_types::{BackgroundJob, JobId, MailboxSummary};
+
+    // A tall preview inserts a button even before inspection. Inspection
+    // adds a shared prefix, whether or not the second button is needed.
+    for (inspect, height, bottom) in [(false, 26, true), (true, 160, false), (true, 26, true)] {
+        let (mut app, full) = preview();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.tools = false;
+        let mut terminal = Terminal::new(TestBackend::new(72, height)).unwrap();
+        let job = JobId::new();
+        app.update(Update::MailboxSummary {
+            session_id: app.session.as_ref().unwrap().id,
+            summary: Some(Box::new(MailboxSummary {
+                running_jobs: 1,
+                jobs: vec![BackgroundJob {
+                    id: job,
+                    label: "cargo build".into(),
+                    started_at: 1,
+                    last_line: Some("latest package".into()),
+                    recent_lines: vec!["earlier package".into(), "latest package".into()],
+                }],
+                ..Default::default()
+            })),
+        });
+        if inspect {
+            assert!(app.toggle_stream(&tx));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::InspectTurnPreview { .. })
+            ));
+            app.received_stream(Some(full));
+        } else {
+            let mut live = app.preview.clone().unwrap();
+            live.revision += 1;
+            live.text = format!("~~~\nactive\n{}~~~", "line\n".repeat(50));
+            app.update(Update::Preview(live));
+        }
+        redraw(&mut app, &mut terminal);
+        app.scroll.scroll_to_end();
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.view.stream.as_ref().unwrap().bottom, bottom);
+        let header = app
+            .view
+            .document
+            .iter()
+            .position(|line| line.to_string().contains("[+] Background: cargo build"))
+            .unwrap();
+        let y = (header - app.view.shown.start) as u16;
+        for (row, active) in [(y - 1, false), (y + 1, false), (y, true)] {
+            app.event(wheel(MouseEventKind::Moved, 2, row), &tx);
+            assert_eq!(app.hand_pointer(), active);
+        }
+        click(&mut app, header + 1, &tx);
+        assert!(app.job_toggles.is_empty());
+        click(&mut app, header, &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(text(&app).contains("earlier package"));
+        assert_eq!(app.stream.open(), inspect);
+        if inspect {
+            app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+            assert!(!app.stream.open());
+            assert!(app.job_toggles.contains(&job));
+        }
+    }
+}
+
+#[test]
 fn a_visual_row_limit_alone_offers_live_inspection() {
     let (mut app, mut full) = preview();
     let (tx, mut rx) = mpsc::channel(4);

@@ -1731,8 +1731,10 @@ async fn a_goal_start_notice_identifies_reopened_and_immediately_promoted_work_o
             let target=server.await.unwrap();
             if promoted {
                 assert!(updates.iter().any(|u| matches!(u,Update::GoalStarted(owner,id) if *owner==session_id && *id==target)));
+                assert!(matches!(updates.last(),Some(Update::GoalNotice(_))));
+            } else {
+                assert!(matches!(updates.last(),Some(Update::GoalQueued(owner,id,_)) if *owner==session_id && *id==target));
             }
-            assert!(matches!(updates.last(),Some(Update::GoalNotice(_))));
         }
     }).await.unwrap();
 }
@@ -1750,7 +1752,9 @@ fn goal_changed() -> ProtocolError {
 #[tokio::test]
 async fn deferred_goal_stops_keep_the_boundary_and_identity_across_refreshes() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for cancel in [false, true] {
+        // A waiting goal has no visible attempt lease. It can promote
+        // before the first lookup or while retrying a denied command.
+        for (cancel, waiting) in [(false, false), (true, false), (true, true)] {
             let (_directory, paths, listener) = fixture();
             let (chat, _) = session();
             let session_id = chat.id;
@@ -1828,9 +1832,13 @@ async fn deferred_goal_stops_keep_the_boundary_and_identity_across_refreshes() {
                     session_id,
                     action: goal::Action::Change(
                         Some(goal),
-                        goal::Change::StopAfterTool {
-                            lease: seen,
-                            cancel,
+                        if waiting {
+                            goal::Change::Cancel
+                        } else {
+                            goal::Change::StopAfterTool {
+                                lease: seen,
+                                cancel,
+                            }
                         },
                     ),
                     draft: if cancel { "/goal clear" } else { "/goal pause" }.into(),

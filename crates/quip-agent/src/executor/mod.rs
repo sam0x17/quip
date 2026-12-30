@@ -1318,27 +1318,33 @@ impl Executor {
                 // just before a pause or crash. Give it a response first.
                 // A retry after an output cutoff already tried
                 // that prompt. Deliver steering before trying it again.
-                if (std::mem::take(&mut retry_output)
+                if std::mem::take(&mut retry_output)
                     || loaded
                         .projection
                         .messages
                         .last()
-                        .is_some_and(|message| message.role != Role::User))
-                    && matches!(
-                        perf::timed(perf::Kind::Commit, || {
-                            self.journal.advance_input_with(
-                                lease,
-                                InputBoundary::Request,
-                                self.queue_delivery(boundary_policy),
-                            )
-                        })
-                        .await?,
-                        InputAdvance::Appended
-                    )
+                        .is_some_and(|message| message.role != Role::User)
                 {
-                    retry.input_appended();
-                    pool_retry = None;
-                    continue;
+                    match perf::timed(perf::Kind::Commit, || {
+                        self.journal.advance_input_with(
+                            lease,
+                            InputBoundary::Request,
+                            self.queue_delivery(boundary_policy),
+                        )
+                    })
+                    .await?
+                    {
+                        InputAdvance::Appended => {
+                            retry.input_appended();
+                            pool_retry = None;
+                            continue;
+                        }
+                        InputAdvance::Finished(run) => {
+                            self.settle_memory().await;
+                            return Self::completed(*run);
+                        }
+                        InputAdvance::Empty | InputAdvance::Mail => {}
+                    }
                 }
             }
             if observe

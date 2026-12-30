@@ -63,6 +63,22 @@ impl Queue {
             .position(|entry| entry.belongs_to(branch))
     }
 
+    fn remove_unsent_goals(&mut self, branch: &Branch) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !entry.belongs_to(branch)
+                || !matches!(
+                    entry.command,
+                    Command::Create(_) | Command::Queue(_) | Command::CreateAfterChat { .. }
+                )
+        });
+        if self.entries.is_empty() {
+            self.waiting_for_space = false;
+            self.waiting_for_settings = false;
+        }
+        before - self.entries.len()
+    }
+
     pub(super) fn forget(&mut self, session: SessionId) {
         self.entries
             .retain(|entry| entry.session != session && entry.root != session);
@@ -82,6 +98,22 @@ impl Queue {
                 _ => false,
             };
             if entry.wait == Some(lease) && reached {
+                entry.wait = None;
+            }
+        }
+    }
+
+    // Clear pressed during submission belongs to this exact receipt,
+    // even if the goal is still waiting for the chat when it arrives.
+    pub(super) fn queued(&mut self, branch: &Branch, id: GoalId) {
+        for entry in &mut self.entries {
+            if entry.belongs_to(branch)
+                && entry.starting
+                && let Command::Change(target, Change::Cancel) = &mut entry.command
+            {
+                *target = Some(id);
+                entry.implicit = false;
+                entry.starting = false;
                 entry.wait = None;
             }
         }
@@ -122,6 +154,10 @@ impl App {
             .map(|entry| (entry.draft.as_str(), entry.wait.is_some()))
     }
 
+    fn goal_start_pending(&self) -> bool {
+        self.pending && matches!(self.input.goal_pause, Some(GoalPause::Starting { .. }))
+    }
+
     pub(super) fn goal_command(
         &mut self,
         actions: &mpsc::Sender<Action>,
@@ -134,6 +170,39 @@ impl App {
                 self.status = message.into();
                 return false;
             }
+        };
+        let waiting = self.mailbox.as_ref().and_then(|m| m.waiting_goal);
+        // A local start has no daemon ID. Withdraw it before checking a
+        // historical card or waiting for a fresh chat's settings to save.
+        if matches!(command, Command::Change(None, Change::Cancel))
+            && !self.switching
+            && self.started_goal.is_none()
+            && self.live_goal().is_none()
+            && !self.goal_start_pending()
+            && let Some(branch) = self.goal_command_branch().cloned()
+            && let removed @ 1.. = self.input.goal_commands.remove_unsent_goals(&branch)
+        {
+            self.status.clear();
+            self.notice(if removed == 1 {
+                "Removed the unsent goal.".into()
+            } else {
+                format!("Removed {removed} unsent goals.")
+            });
+            if waiting.is_none() {
+                self.finish_command_input(false);
+                return true;
+            }
+        }
+        // The daemon can already have accepted this goal while the
+        // current ordinary turn still owns the session. Bind the clear
+        // to the displayed ID, never to whichever goal starts next.
+        let command = if matches!(command, Command::Change(None, Change::Cancel))
+            && self.displayed_goal_id().is_none()
+            && let Some(id) = waiting
+        {
+            Command::Change(Some(id), Change::Cancel)
+        } else {
+            command
         };
         // A previously cleared goal can be the first card on reconnect.
         // Repeating clear has no receipt and must not target the next goal.
@@ -192,9 +261,7 @@ impl App {
             return false;
         }
         let implicit = matches!(command, Command::Change(None, _));
-        let starting = implicit
-            && self.pending
-            && matches!(self.input.goal_pause, Some(GoalPause::Starting { .. }));
+        let starting = implicit && self.goal_start_pending();
         if let Command::Change(target @ None, _) = &mut command {
             *target = self.displayed_goal_id();
             if target.is_none() && !starting {
@@ -214,9 +281,14 @@ impl App {
                 .filter(|r| !r.state.is_terminal())
                 .map(quip_types::Run::lease);
         }
+        // Ordinary chat steering can keep a turn alive for hours. Hand
+        // the objective to the daemon now so it can start at a boundary
+        // even if the terminal disconnects or misses the idle transition.
+        let busy_chat =
+            self.is_working() && self.live_goal().is_none() && self.can_chat(session, branch);
         // Starting more work while this goal runs means queueing it.
         // Waiting for the entire goal here would also trap a later stop.
-        if self.active_goal()
+        if (self.active_goal() || busy_chat)
             && let Command::Create(spec) = command
         {
             command = Command::Queue(spec);
@@ -234,11 +306,15 @@ impl App {
                 lease: run.lease(),
             };
         }
+        let send_now = busy_chat && matches!(command, Command::Queue(_))
+            || matches!(command, Command::Change(Some(id), Change::Cancel)
+                if self.displayed_goal_id() != Some(id));
         let wait = self
             .preview
             .as_ref()
             .filter(|p| {
                 !read_only
+                    && !send_now
                     && self.is_working()
                     && self.run.as_ref().is_some_and(|run| run.lease() == p.lease)
                     && matches!(
@@ -308,7 +384,7 @@ impl App {
             return false;
         }
         match entry.command {
-            Command::Queue(_) => self.live_goal().is_none(),
+            Command::Queue(_) => false,
             Command::Create(_)
             | Command::CreateAfterChat { .. }
             | Command::Change(_, Change::Replace(_)) => true,
@@ -414,6 +490,16 @@ impl App {
                 self.input.goal_commands.waiting_for_space = true;
                 self.input.goal_commands.entries.insert(index, entry);
                 return;
+            }
+            // Enter may precede the first run update while a normal
+            // prompt is still being acknowledged.
+            if self.is_working()
+                && self.live_goal().is_none()
+                && let (Some(session), Some(branch)) = (&self.session, self.goal_command_branch())
+                && self.can_chat(session, branch)
+                && let Command::Create(spec) = entry.command
+            {
+                entry.command = Command::Queue(spec);
             }
             if self.wait_for_turn(&entry) {
                 if let Command::Change(Some(id), Change::Replace(_)) = &entry.command
@@ -544,6 +630,234 @@ mod tests {
             app.queued_goal_previews().next(),
             Some(("/goal edit revise", true))
         );
+    }
+
+    #[test]
+    fn a_busy_chat_submits_the_objective_and_can_clear_it_before_or_after_acknowledgement() {
+        for timing in ["before", "during", "after", "successor", "unsent"] {
+            let mut app = attached();
+            crate::app::tests::prime_patch_subscription(&mut app);
+            let (tx, mut rx) = mpsc::channel(4);
+            let session = app.session.as_ref().unwrap().id;
+            let run = running(&app);
+            let lease = run.lease();
+            app.update(Update::Run(Some(run)));
+            app.update(Update::GoalCard {
+                session_id: session,
+                goal: None,
+            });
+            app.update(Update::Preview(TurnPreview {
+                steerable: true,
+                settled_tools: Some(0),
+                cache_apart: None,
+                lease,
+                stream_id: "busy".into(),
+                revision: 1,
+                phase: TurnPhase::ExecutingTool,
+                text: String::new(),
+                thinking: String::new(),
+                tools: vec![],
+                usage: Default::default(),
+                truncated: false,
+                notices: vec![],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
+                summarized_bytes: None,
+                prefill: None,
+                wait: None,
+            }));
+            assert!(app.goal_command(&tx, "start the next check", "/goal start the next check"));
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Goal{action:Command::Queue(spec), ..}) if spec.objective=="the next check")
+            );
+            assert!(app.queued_goal_previews().next().is_none());
+            if timing == "before" {
+                assert!(app.goal_command(&tx, "clear", "/goal clear"));
+                assert!(rx.try_recv().is_err());
+            }
+            let id = GoalId::new();
+            app.update(Update::MailboxSummary {
+                session_id: session,
+                summary: Some(Box::new(MailboxSummary {
+                    waiting_goal: Some(id),
+                    ..Default::default()
+                })),
+            });
+            if timing == "during" {
+                assert!(app.goal_command(&tx, "clear", "/goal clear"));
+                assert!(rx.try_recv().is_err());
+            }
+            app.worker_update(Update::GoalQueued(session, id, "Queued".into()), &tx);
+            match timing {
+                "after" => assert!(app.goal_command(&tx, "cancel", "/goal cancel")),
+                "successor" => {
+                    assert!(app.goal_command(&tx, "later", "/goal later"));
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Ok(Action::Goal {
+                            action: Command::Queue(_),
+                            ..
+                        })
+                    ));
+                    assert!(app.goal_command(&tx, "clear", "/goal clear"));
+                    app.worker_update(
+                        Update::GoalQueued(session, GoalId::new(), "Queued".into()),
+                        &tx,
+                    );
+                }
+                "unsent" => {
+                    app.pending = true;
+                    assert!(app.goal_command(&tx, "later", "/goal later"));
+                    assert!(app.goal_command(&tx, "clear", "/goal clear"));
+                    app.worker_update(Update::GoalNotice("Ready".into()), &tx);
+                }
+                _ => {}
+            }
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Goal{action:Command::Change(Some(target),Change::Cancel),..}) if target==id)
+            );
+            assert!(rx.try_recv().is_err());
+            assert!(app.queued_goal_previews().next().is_none());
+            assert!(app.is_working());
+        }
+    }
+
+    #[test]
+    fn clear_only_withdraws_unsent_goals_for_the_displayed_branch() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = app.session.clone().unwrap();
+        let branch = app.branch.clone().unwrap();
+        let mut fork = branch.clone();
+        fork.id = BranchId::new();
+        let mut other = session.clone();
+        other.active_branch = fork.id;
+        let chat = attached();
+        for (shown, current, arg) in [
+            (
+                chat.session.unwrap(),
+                chat.branch.unwrap(),
+                "different chat",
+            ),
+            (other, fork, "other branch"),
+        ] {
+            app.update(attach(shown, current, None));
+            app.pending = true;
+            assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
+        }
+
+        app.update(attach(session, branch.clone(), None));
+        app.update(Update::Run(Some(running(&app))));
+        app.pending = true;
+        app.accept_steering(branch.id, quip_types::NodeId::new(), "keep".into(), false);
+        let messages = app.input_queue.clone();
+        for arg in ["stop the current task", "list", "queue next"] {
+            assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
+        }
+        app.editor.set_text("/goal clear").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.editor.is_empty() && app.pending);
+        assert_eq!(app.input_queue, messages);
+        assert_eq!(
+            app.input
+                .goal_commands
+                .entries
+                .iter()
+                .map(|entry| entry.draft.as_str())
+                .collect::<Vec<_>>(),
+            ["/goal different chat", "/goal other branch", "/goal list"]
+        );
+        assert!(rx.try_recv().is_err());
+        app.update(Update::GoalNotice("Accepted".into()));
+        app.follow_goal_commands(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: Command::List(_),
+                ..
+            })
+        ));
+        assert!(app.queued_goal_previews().next().is_none());
+    }
+
+    #[test]
+    fn cancel_releases_the_first_goal_while_settings_are_saving() {
+        use crate::app::tests::{chat_model_update, model_state, sent_change};
+        let mut app = crate::app::fresh::tests::blank();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        app.pending = true;
+        assert!(app.goal_command(&tx, "queue first", "/goal queue first"));
+        app.command("/effort low", &tx);
+        let change = sent_change(&mut rx);
+        app.update(Update::GoalNotice("No goals".into()));
+        app.follow_goal_commands(&tx);
+        assert!(app.input.goal_commands.waiting_for_settings);
+        assert!(app.goal_command(&tx, "cancel", "/goal cancel"));
+        assert!(app.chat_settings_pending());
+        assert!(!app.defer_for_first_goal() && !app.input.goal_commands.waiting_for_settings);
+        state.preferences.revision += 1;
+        state.display.thinking = "low".into();
+        chat_model_update(&mut app, &state, Some(change));
+        app.follow_goal_commands(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clearing_an_unsent_goal_checks_focus_and_ignores_a_cancelled_card() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = app.session.as_ref().unwrap().id;
+        let id = GoalId::new();
+        app.update(card(session, id));
+        app.goal.as_mut().unwrap().status = GoalStatusKind::Cancelled;
+        let mut run = running(&app);
+        run.state = quip_types::RunState::Paused;
+        app.update(Update::Run(Some(run)));
+        app.pending = true;
+        assert!(app.goal_command(&tx, "first", "/goal first"));
+        app.pending = false;
+        assert!(app.goal_command(&tx, &format!("clear {id}"), &format!("/goal clear {id}")));
+        app.switching = true;
+        assert!(!app.goal_command(&tx, "clear", "/goal clear"));
+        app.switching = false;
+        app.session.as_mut().unwrap().active_branch = BranchId::new();
+        assert!(!app.goal_command(&tx, "clear", "/goal clear"));
+        app.session.as_mut().unwrap().active_branch = app.branch.as_ref().unwrap().id;
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        assert!(app.goal_command(&tx, "clear", "/goal clear"));
+        assert!(app.input.goal_commands.is_empty());
+        app.follow_goal_commands(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_targets_a_starting_or_live_goal_before_unsent_work() {
+        for stage in ["starting", "started", "paused"] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(4);
+            let session = app.session.as_ref().unwrap().id;
+            let id = GoalId::new();
+            assert!(app.goal_command(&tx, "first", "/goal first"));
+            assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+            if stage != "starting" {
+                app.update(Update::GoalStarted(session, id));
+            }
+            if stage == "paused" {
+                app.update(card(session, id));
+                app.goal.as_mut().unwrap().status = GoalStatusKind::Paused;
+            }
+            assert!(app.goal_command(&tx, "queue next", "/goal queue next"));
+            assert!(app.goal_command(&tx, "clear", "/goal clear"));
+            assert_eq!(
+                app.queued_goal_previews().collect::<Vec<_>>(),
+                [("/goal clear", false), ("/goal queue next", false)],
+                "{stage}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

@@ -631,6 +631,7 @@ pub(crate) enum Update {
     GoalNotice(String),
     /// The goal the daemon accepted, before its refreshed card arrives.
     GoalStarted(SessionId, GoalId),
+    GoalQueued(SessionId, GoalId, String),
     TreePage {
         page: Box<SessionTreePage>,
         after: Option<NodeId>,
@@ -882,7 +883,7 @@ enum After {
         uncertain: bool,
         /// Keep the requested boundary even when a refresh finds the
         /// goal between attempts, where the wire command has no lease.
-        stop_after_tool: Option<RunLease>,
+        stop_boundary: goals::StopBoundary,
         /// How often a refused pause or cancel went again at the goal's
         /// new revision.
         refreshes: u32,
@@ -3915,6 +3916,17 @@ impl Worker {
                     self.goal_card = None;
                     self.emit(Update::GoalStarted(request.session_id, id)).await;
                 }
+                let queued =
+                    started.is_none() && matches!(request.command, GoalUserCommand::Queue { .. });
+                if (queued
+                    && self.run.as_ref().is_some_and(|run| {
+                        run.session_id == request.session_id && !run.state.is_terminal()
+                    }))
+                    || matches!(&request.command, GoalUserCommand::Cancel { target }
+                    if self.mailbox.as_ref().and_then(|m| m.waiting_goal) == Some(target.id))
+                {
+                    self.refresh_mailbox(request.session_id).await;
+                }
                 // The notice releases the editor. Refresh the goal first so
                 // the next Enter after a pause chats instead of steering.
                 // A failed read cannot undo the confirmed stop.
@@ -3930,10 +3942,12 @@ impl Worker {
                         self.emit(Update::Run(self.run.clone())).await;
                     }
                 }
-                self.emit(Update::GoalNotice(goals::goal_receipt(
-                    request,
-                    started.is_some(),
-                )))
+                let notice = goals::goal_receipt(request, started.is_some());
+                self.emit(if queued {
+                    Update::GoalQueued(request.session_id, GoalId(request.id.0), notice)
+                } else {
+                    Update::GoalNotice(notice)
+                })
                 .await;
                 if !matches!(request.command, GoalUserCommand::Queue { .. }) {
                     self.goal_refresh = Some(Instant::now());

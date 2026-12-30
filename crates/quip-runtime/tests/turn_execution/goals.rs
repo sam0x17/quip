@@ -259,6 +259,142 @@ async fn a_stopped_chat_turn_can_resume_or_yield_to_the_held_goal_after_restart(
 }
 
 #[tokio::test]
+async fn a_busy_chat_hands_off_to_a_queued_goal_once_unless_cleared() {
+    for (clear, steer, with_tool) in [
+        (false, false, true),
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let session = fixture.session(&mut client).await;
+        let turn = receipt_run(&command(
+            ask(
+                &mut client,
+                ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+            )
+            .await,
+        ));
+        let (mut response, _) = request(&listener).await;
+        let queued = GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: GoalUserCommand::Queue {
+                spec: GoalSpec {
+                    objective: "Review the recorded output.".into(),
+                    criteria: vec!["Include the preserved result.".into()],
+                },
+            },
+        };
+        let id = GoalId(queued.id.0);
+        let first = submit(&mut client, &queued).await;
+        assert_eq!(submit(&mut client, &queued).await, first);
+        let waiting = view(&mut client, session.id, id).await;
+        assert_eq!(waiting.record.slot, GoalSlot::Queued);
+        if clear {
+            let cancel = GoalRequest {
+                id: CommandId::new(),
+                session_id: session.id,
+                command: GoalUserCommand::Cancel {
+                    target: GoalTarget {
+                        id,
+                        revision: waiting.record.revision,
+                    },
+                },
+            };
+            submit(&mut client, &cancel).await;
+            assert_eq!(submit(&mut client, &queued).await, first);
+        }
+        assert_eq!(get_run(&mut client, turn.id).await.state, RunState::Running);
+        const LATER: &str = "Keep the status report concise.";
+        if steer {
+            queue_modes::queue(
+                &mut client,
+                &session,
+                &turn,
+                QueuedInputKind::Steering,
+                LATER,
+            )
+            .await;
+        }
+        const FOLLOW: &str = "Include the output in the report.";
+        if steer && !clear {
+            queue_modes::queue(
+                &mut client,
+                &session,
+                &turn,
+                QueuedInputKind::FollowUp,
+                FOLLOW,
+            )
+            .await;
+        }
+        if with_tool {
+            reply(
+                &mut response,
+                &tool(
+                    "result",
+                    "write",
+                    json!({
+                        "path": "progress.txt", "content": "preserved"
+                    }),
+                ),
+            )
+            .await;
+        } else {
+            say(&mut response, "First response finished.").await;
+        }
+        let (mut next, body) = request(&listener).await;
+        assert_eq!(
+            body["messages"].to_string().matches(LATER).count(),
+            usize::from(steer)
+        );
+        assert_eq!(
+            body["messages"].to_string().matches(FOLLOW).count(),
+            usize::from(steer && !clear)
+        );
+        assert_eq!(
+            invocations(&mut client, turn.id).await.len(),
+            usize::from(with_tool)
+        );
+        assert_eq!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool"),
+            with_tool
+        );
+        assert_eq!(
+            body.to_string().contains("Include the preserved result."),
+            !clear
+        );
+        if clear {
+            assert_eq!(get_run(&mut client, turn.id).await.state, RunState::Running);
+            say(&mut next, "Output saved.").await;
+            assert_eq!(
+                finished_run(&mut client, turn.id).await.state,
+                RunState::Completed
+            );
+            await_status(&mut client, session.id, id, GoalStatusKind::Cancelled).await;
+        } else {
+            assert_eq!(
+                get_run(&mut client, turn.id).await.state,
+                RunState::Completed
+            );
+            say(
+                &mut next,
+                &completion("Included the preserved result.", &[]),
+            )
+            .await;
+            await_status(&mut client, session.id, id, GoalStatusKind::Complete).await;
+        }
+        daemon.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn cancelling_a_held_goal_promotes_its_queue_when_the_user_turn_finishes() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;

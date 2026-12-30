@@ -30,12 +30,7 @@ impl Store {
     }
 
     pub fn goal_revision(&self, id: GoalId, revision: Revision) -> Result<GoalRevision> {
-        one_revision(
-            &self.connection,
-            "SELECT record FROM goal_revisions WHERE goal_id = ?1 AND revision = ?2",
-            params![id.to_string(), sql_integer(revision)?],
-        )?
-        .ok_or_else(|| missing_goal(id))
+        goal_revision(&self.connection, id, revision)
     }
 
     /// All current goals for a session, including queued and historical goals.
@@ -148,6 +143,19 @@ fn missing_goal(id: GoalId) -> StoreError {
         kind: "goal",
         id: id.to_string(),
     }
+}
+
+pub(super) fn goal_revision(
+    c: &Connection,
+    id: GoalId,
+    revision: Revision,
+) -> Result<GoalRevision> {
+    one_revision(
+        c,
+        "SELECT record FROM goal_revisions WHERE goal_id = ?1 AND revision = ?2",
+        params![id.to_string(), sql_integer(revision)?],
+    )?
+    .ok_or_else(|| missing_goal(id))
 }
 
 pub(super) fn get_goal(c: &Connection, id: GoalId) -> Result<GoalRecord> {

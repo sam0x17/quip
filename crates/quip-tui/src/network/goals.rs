@@ -11,6 +11,14 @@ use quip_types::{
 };
 use std::time::Instant;
 
+/// The goal may start an attempt between a mailbox snapshot and a
+/// successful clear. Only the goal ID is known while it is waiting.
+#[derive(Clone, Copy)]
+pub(super) enum StopBoundary {
+    Immediate,
+    AfterTool(Option<RunLease>),
+}
+
 const LIST_LIMIT: u32 = 12;
 /// How many times a pause or cancel goes again to a goal that moved on.
 const STOP_REFRESHES: u32 = 4;
@@ -200,11 +208,17 @@ impl Worker {
             .await;
             return Ok(());
         }
-        let stop_after_tool = match &action {
-            goal::Action::Change(_, goal::Change::StopAfterTool { lease, .. }) => Some(*lease),
-            _ => None,
+        let stop_boundary = match &action {
+            goal::Action::Change(_, goal::Change::StopAfterTool { lease, .. }) => {
+                StopBoundary::AfterTool(Some(*lease))
+            }
+            goal::Action::Change(Some(_), goal::Change::Cancel) => StopBoundary::AfterTool(None),
+            _ => StopBoundary::Immediate,
         };
-        match self.resolve_goal_action(session_id, action).await {
+        match self
+            .resolve_goal_action(session_id, action, stop_boundary)
+            .await
+        {
             Ok(GoalEffect::Show(message)) => self.emit(Update::GoalNotice(message)).await,
             Ok(GoalEffect::ResumeChat(lease)) => {
                 self.pending = Some(Pending {
@@ -228,7 +242,7 @@ impl Worker {
                     after: After::Goal {
                         draft,
                         uncertain: false,
-                        stop_after_tool,
+                        stop_boundary,
                         refreshes: 0,
                     },
                 });
@@ -243,6 +257,7 @@ impl Worker {
         &mut self,
         session_id: SessionId,
         action: goal::Action,
+        stop_boundary: StopBoundary,
     ) -> Result<GoalEffect, TuiError> {
         let command = match action {
             goal::Action::Help => return Ok(GoalEffect::Show(goal::HELP.into())),
@@ -331,10 +346,10 @@ impl Worker {
                             }
                         }
                     },
-                    goal::Change::StopAfterTool { lease, cancel } => {
-                        stop_command(&view, Some(lease), cancel)?
+                    goal::Change::StopAfterTool { cancel, .. } => {
+                        stop_command(&view, stop_boundary, cancel)?
                     }
-                    goal::Change::Cancel => GoalUserCommand::Cancel { target },
+                    goal::Change::Cancel => stop_command(&view, stop_boundary, true)?,
                     goal::Change::Reopen => GoalUserCommand::Reopen { target },
                 }
             }
@@ -426,7 +441,7 @@ impl Worker {
             After::Goal {
                 draft,
                 uncertain,
-                stop_after_tool,
+                stop_boundary,
                 refreshes,
             },
         ) = (&pending.action, &pending.after)
@@ -451,7 +466,7 @@ impl Worker {
         if current.record.revision <= target.revision {
             return None;
         }
-        let command = stop_command(&current, *stop_after_tool, cancel).ok()?;
+        let command = stop_command(&current, *stop_boundary, cancel).ok()?;
         Some(Pending {
             action: ClientAction::GoalCommand(Box::new(GoalRequest {
                 id: request.id,
@@ -461,7 +476,7 @@ impl Worker {
             after: After::Goal {
                 draft: draft.clone(),
                 uncertain: *uncertain,
-                stop_after_tool: *stop_after_tool,
+                stop_boundary: *stop_boundary,
                 refreshes: refreshes + 1,
             },
         })
@@ -497,18 +512,18 @@ impl Worker {
 /// An idle revision can stop directly, as can an explicit interrupt.
 fn stop_command(
     view: &GoalView,
-    after_tool: Option<RunLease>,
+    boundary: StopBoundary,
     cancel: bool,
 ) -> Result<GoalUserCommand, TuiError> {
     let target = GoalTarget {
         id: view.record.id,
         revision: view.record.revision,
     };
-    if let Some(seen) = after_tool
+    if let StopBoundary::AfterTool(seen) = boundary
         && let Some(attempt) = view.record.checkpoint.attempt
     {
         let lease = attempt.lease;
-        if lease.run_id == seen.run_id && lease.epoch < seen.epoch {
+        if seen.is_some_and(|seen| lease.run_id == seen.run_id && lease.epoch < seen.epoch) {
             return Err(turn_changed());
         }
         return Ok(GoalUserCommand::StopAfterTool {

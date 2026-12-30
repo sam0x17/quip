@@ -1275,6 +1275,7 @@ impl App {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let rows = Rows::view(&self.view);
                 self.pressed_link = None;
+                self.pressed_job = None;
                 // Shift+click extends a selection from its anchor, as Codex's does.
                 if mouse.modifiers.contains(KeyModifiers::SHIFT)
                     && self.selection.shift_press(point, &rows)
@@ -1286,6 +1287,7 @@ impl App {
                 // press that selects no word or line can be such a click.
                 if self.selection.by_char() {
                     self.pressed_link = self.link_at(mouse.column, point);
+                    self.pressed_job = self.job_button(point.row, mouse.column);
                     self.press_image(mouse);
                 }
                 Some(true)
@@ -1326,20 +1328,19 @@ impl App {
                 let rows = Rows::view(&self.view);
                 let released = self.selection.release(point, &rows);
                 let link = self.pressed_link.take();
+                let job = self.pressed_job.take();
                 // The upstream order for a click, a left press and release on one cell with no drag
                 // between them: the OSC 8 link under it opens, then the item it hit toggles, and a
                 // click nothing takes drops the selection. A click's selection is a single cell,
                 // which shows nothing, so it is dropped either way.
                 if released? {
-                    match link {
-                        Some(target) => self.open_link(&target, actions),
-                        None => {
-                            if !self.click_image(mouse)
-                                && !self.click_stream(mouse.column, mouse.row, actions)
-                            {
-                                self.click(mouse.column, mouse.row);
-                            }
-                        }
+                    if let Some(target) = link {
+                        self.open_link(&target, actions);
+                    } else if job == self.job_button(point.row, mouse.column)
+                        && !self.click_image(mouse)
+                        && !self.click_stream(mouse.column, mouse.row, actions)
+                    {
+                        self.click(mouse.column, mouse.row);
                     }
                     self.selection.clear();
                 } else if self.preferences.ui.copy_on_select

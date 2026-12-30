@@ -1253,17 +1253,19 @@ fn goal_creation_never_picks_up_an_unseen_pause_or_replaces_a_held_goal() {
     app.update(Update::Run(Some(run.clone())));
     app.editor.set_text("/goal later").unwrap();
     app.key(plain(KeyCode::Enter), &tx);
-    assert!(rx.try_recv().is_err());
-    run.state = RunState::Paused;
-    app.update(Update::Run(Some(run)));
-    app.follow_goal_commands(&tx);
+    // No unseen pause can authorize replacing the chat. A queue
+    // request owns neither the current run nor a later stopped run.
     assert!(matches!(
         rx.try_recv(),
         Ok(Action::Goal {
-            action: GoalAction::Create(_),
+            action: GoalAction::Queue(_),
             ..
         })
     ));
+    run.state = RunState::Paused;
+    app.update(Update::Run(Some(run)));
+    app.follow_goal_commands(&tx);
+    assert!(rx.try_recv().is_err());
 
     for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
         let mut app = goal_chat(status);

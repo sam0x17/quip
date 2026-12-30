@@ -204,6 +204,12 @@ const EDITIONS: &[&[&str]] = &[
         "Change 30-minute job reminders in /settings or turn them off.",
         "Agents get clearer help with failed edits and background jobs.",
     ],
+    &[
+        "See progress for all four background jobs in a chat.",
+        "Job headings stay clickable when you expand a streaming reply.",
+        "A new /goal can take over after the current reply or tool group.",
+        "Use /goal clear to remove a waiting goal.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

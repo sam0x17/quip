@@ -299,7 +299,14 @@ Start a goal in a chat with `/goal` followed by an objective. Quip continues acr
 - The full test suite passes
 ```
 
-You can enter goal commands while Quip is thinking. `/goal pause` and `/goal clear` let the next tool call or final response finish. Clear cancels the selected goal and keeps the chat. A queued goal can then start. To interrupt immediately, press **Ctrl+C**. This pauses the running goal and keeps your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
+You can enter goal commands while Quip is thinking. In an ordinary chat,
+Quip saves a new objective with the daemon and can start it after the
+current reply or tool group finishes. It keeps the results of running
+tools. If the goal is waiting, use `/goal clear` or `/goal cancel` to
+withdraw it without stopping the chat. These commands also remove unsent
+objectives in the current branch when there is no active goal.
+
+During a goal, `/goal pause` and `/goal clear` let the next tool call or final response finish. Clear cancels the selected goal and keeps the chat. A queued goal can then start. To interrupt immediately, press **Ctrl+C**. This pauses the running goal and keeps your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
 
 You can keep chatting while a goal is paused or blocked. Pending steering goes to the next turn that can take it in this chat. When you resume the goal, it sees the conversation since it stopped.
 

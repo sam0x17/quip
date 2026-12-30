@@ -10,7 +10,7 @@ pub(crate) const HELP: &str =
 /goal queue <objective>  Start after the active goal.
 /goal pause [goal-id]  Pause after the next tool or response. Ctrl+C interrupts now.
 /goal resume [work-item]  Continue from the latest chat, including after an interrupted tool call.
-/goal clear [goal-id]  Stop after the next tool or response. Keep the chat and goal history.
+/goal clear [goal-id]  Stop the active goal or clear a waiting goal. Keep the chat and history.
 /goal cancel [goal-id]  Same as /goal clear.
 /goal reopen <goal-id>  Reopen a completed or cancelled goal.";
 

@@ -1504,6 +1504,8 @@ struct App {
     /// The target of the link under the left press in progress, which opens if the press
     /// ends as a click.
     pressed_link: Option<std::sync::Arc<str>>,
+    /// A mailbox refresh can replace a job under a stationary pointer.
+    pressed_job: Option<JobId>,
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
     /// A fullscreen press in the prompt editor and the clicks before it.
@@ -1692,6 +1694,7 @@ impl Default for App {
             printed: Default::default(),
             selection: selection::Selection::default(),
             pressed_link: None,
+            pressed_job: None,
             flashes: Vec::new(),
             composer_pointer: Default::default(),
             copying: Default::default(),
@@ -2498,7 +2501,11 @@ impl App {
     }
 
     fn job_button(&self, row: usize, column: u16) -> Option<JobId> {
-        let id = *self.view.job_rows.get(&row)?;
+        let &(_, id) = self
+            .view
+            .job_rows
+            .iter()
+            .find(|(header, _)| *header == row)?;
         if usize::from(column) >= self.view.document.get(row)?.width() {
             return None;
         }
@@ -2566,6 +2573,13 @@ impl App {
             .map_or(&[][..], |summary| summary.monitor_readings.as_slice());
         self.transcript
             .set_monitor_readings(self.session.as_ref().map(|chat| chat.id), readings);
+    }
+
+    fn finish_command_notice(&mut self, message: &str) {
+        self.pending = false;
+        self.status.clear();
+        self.scroll.scroll_to_end();
+        self.notice(safe_text(message));
     }
 
     fn update(&mut self, update: Update) {
@@ -3385,10 +3399,19 @@ impl App {
             // one can be waiting for its own receipt by now.
             Update::MailDelivery(message) => self.notice(safe_text(&message)),
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
-                self.pending = false;
-                self.status.clear();
-                self.scroll.scroll_to_end();
-                self.notice(safe_text(&message));
+                self.finish_command_notice(&message);
+            }
+            Update::GoalQueued(session_id, id, message) => {
+                if let Some(branch) = self
+                    .branch
+                    .as_ref()
+                    .filter(|branch| branch.session_id == session_id)
+                {
+                    self.input.goal_commands.queued(branch, id);
+                }
+                // Bind an early clear and release the editor together.
+                // A later clear can use the refreshed waiting goal.
+                self.finish_command_notice(&message);
             }
             Update::GoalStarted(session_id, id) => {
                 if self

@@ -31,6 +31,12 @@ pub(crate) fn pending(
     shows_monitor: impl Fn(MailId) -> bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(id) = summary.waiting_goal {
+        lines.push(format!(
+            "Goal {} waiting for the current turn · /goal clear",
+            crate::agents::short(id)
+        ));
+    }
     for question in &summary.questions {
         lines.push(format!(
             "Agent question ({} · {}): {}",

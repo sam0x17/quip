@@ -430,6 +430,82 @@ fn background_job_output_tracks_each_command_and_expands_in_place() {
 }
 
 #[test]
+fn background_job_headers_toggle_independently_through_the_last_job() {
+    use super::tests::{key, wheel};
+    use crossterm::event::MouseButton;
+
+    for count in [3, 4] {
+        let mut app = super::tests::attached();
+        app.fullscreen = true;
+        app.tools = false;
+        let (tx, _rx) = mpsc::channel(8);
+        let mut summary = MailboxSummary {
+            running_jobs: count,
+            jobs: (1..=count)
+                .map(|n| BackgroundJob {
+                    id: JobId::new(),
+                    label: format!("build {n}"),
+                    started_at: 1,
+                    last_line: Some(format!("latest {n}")),
+                    recent_lines: vec![format!("earlier {n}"), format!("latest {n}")],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // A restarted command can look identical between press and release.
+        mailbox(&mut app, summary.clone());
+        let first = row(&screen_at(&mut app, 48, 40), "Background: build 1") as u16;
+        app.event(
+            wheel(MouseEventKind::Down(MouseButton::Left), 8, first),
+            &tx,
+        );
+        summary.jobs[0].id = JobId::new();
+        mailbox(&mut app, summary);
+        let mut rows = screen_at(&mut app, 48, 40);
+        app.event(wheel(MouseEventKind::Up(MouseButton::Left), 8, first), &tx);
+        assert!(app.job_toggles.is_empty());
+        for n in 1..=count {
+            let header = row(&rows, &format!("[+] Background: build {n}"));
+            assert_eq!(row(&rows, &format!("latest {n}")), header + 1);
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.event(wheel(kind, 1, header as u16), &tx);
+            }
+            rows = screen_at(&mut app, 48, 40);
+            for i in 1..=n {
+                let header = row(&rows, &format!("[-] Background: build {i}"));
+                assert_eq!(row(&rows, &format!("earlier {i}")), header + 1);
+                assert_eq!(row(&rows, &format!("latest {i}")), header + 2);
+            }
+            assert_eq!(app.job_toggles.len(), n as usize);
+        }
+
+        // Inline terminals use the keyboard and never expose click targets.
+        app.fullscreen = false;
+        let earlier = format!("earlier {count}");
+        let inline = app.inline_document(48, 40);
+        assert!(
+            inline
+                .iter()
+                .any(|line| line.to_string().contains(&earlier))
+        );
+        assert!(app.view.job_rows.is_empty());
+        for expanded in [true, false] {
+            app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+            let inline = app.inline_document(48, 40);
+            assert_eq!(
+                inline
+                    .iter()
+                    .any(|line| line.to_string().contains(&earlier)),
+                expanded
+            );
+        }
+    }
+}
+
+#[test]
 fn background_job_preview_is_one_safe_row_even_on_a_narrow_terminal() {
     let mut app = super::tests::attached();
     app.fullscreen = true;

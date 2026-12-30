@@ -24,7 +24,8 @@ pub enum InputAdvance {
 /// Where an executor takes queued input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputBoundary {
-    /// Before a model request that follows a tool group: queued steering.
+    /// Before a model request following a tool group. Deliver steering
+    /// or finish a chat that has a goal waiting at this boundary.
     Request,
     /// Interrupt a generating request only if this steering input still
     /// heads the batch. An editor can have taken it since the preview.
@@ -174,15 +175,39 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = commands::executing_run(&tx, lease, false)?;
-        let final_response = boundary == InputBoundary::Final;
+        let answering = agents::answer_record(&tx, run.id)?.is_some();
+        // Check the queued goal inside the same transaction as completion.
+        // Explicit early steering can happen mid-generation and is never a
+        // safe boundary. A goal cancelled before this check has no effect.
+        let handoff = matches!(boundary, InputBoundary::Request | InputBoundary::Final)
+            && !answering
+            && !run.pause_requested
+            && goals::should_yield(&tx, &run)?
+            && supersede::goal_run(&tx, run.id)?.is_none()
+            && !commands::has_unsettled(&tx, run.id)?
+            && !commands::session_has_unknown(&tx, run.session_id)?;
+        let final_response = boundary == InputBoundary::Final || handoff;
         if final_response {
             agents::delivery::count_step(&tx, run.session_id, &branch(&tx, run.branch_id)?)?;
         }
         // An answer run answers its mail and nothing else: queued input waits
         // for the next work turn, and its end restores the run it resumed.
-        let answering = agents::answer_record(&tx, run.id)?.is_some();
         let queued = if run.pause_requested || answering {
             Vec::new()
+        } else if handoff {
+            // As with a new prompt, carry ordinary messages across together.
+            // An unowned follow-up left here could never be delivered to
+            // the goal, which only takes follow-ups addressed to it.
+            batch(
+                &tx,
+                &run,
+                true,
+                QueueDelivery {
+                    steering: QueueMode::All,
+                    follow_up: QueueMode::All,
+                    ..delivery
+                },
+            )?
         } else {
             batch(&tx, &run, final_response, delivery)?
         };
@@ -197,13 +222,24 @@ impl Store {
         // An earlier, already answered batch always stays together, even
         // when the delivery mode has changed since the tool started.
         let answered = !run.pause_requested && !answering && dialogue::append(&tx, &run, now)?;
-        let outcome = if !queued.is_empty() {
+        // Carry the eligible messages into the next goal's history.
+        // Otherwise continuous steering could indefinitely renew this
+        // ordinary turn. A direct observer question still needs its own
+        // request with the question at the tail.
+        let appended = !queued.is_empty() || answered;
+        let needs_observer = queued.iter().any(observer_question);
+        if !queued.is_empty() {
             append_inputs(&tx, &run, queued, self.queue_blobs.as_deref(), now)?;
-            InputAdvance::Appended
         } else if answered {
             changed(&tx, run.session_id, run.branch_id, now)?;
+        }
+        // An observer question can split a batch even in all-at-once
+        // mode. Keep the original recipient until it has been served.
+        let more = handoff && appended && !batch(&tx, &run, true, delivery)?.is_empty();
+        let outcome = if appended && (!handoff || needs_observer || more) {
             InputAdvance::Appended
         } else if final_response
+            && !handoff
             && !run.pause_requested
             && agents::delivery::continuing_mail(&tx, &limits, &run)?
         {
@@ -234,7 +270,7 @@ impl Store {
         // A scheduled turn may still be looking for its own notice.
         // In that case check the mail when it is actually consumed.
         if !answering
-            && (matches!(outcome, InputAdvance::Appended)
+            && (appended
                 || (matches!(outcome, InputAdvance::Mail)
                     && !agents::turns::timer_during_wait(&tx, lease_session, lease.run_id)?))
         {

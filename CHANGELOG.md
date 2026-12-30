@@ -27,8 +27,11 @@ journal format or the library APIs.
 - Failed edits point to the first differing character when the location
   is clear. Patch edits explain missing hunks and line prefixes. All edits
   in a batch still have to match the same file before anything changes.
-- Background commands show their latest output in the chat. Click a job
-  to see recent lines. After 30 minutes Quip also reminds the agent about
+- A busy chat can start a new `/goal` after the current reply or tool
+  group. Use `/goal clear` to withdraw a waiting or unsent goal.
+- All four background commands can show live output in the chat. Click
+  a job for recent lines, even when a streaming reply is expanded.
+  After 30 minutes Quip also reminds the agent about
   a running command. Change the interval or switch it off in `/settings`.
 - Shell job receipts explain how to check running jobs. An agent that
   tries to read a job as a child result gets directions to the right tool.

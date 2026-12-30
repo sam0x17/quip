@@ -1311,7 +1311,11 @@ pub struct MailboxSummary {
     /// the preview limit. Older daemons only report the previews.
     #[serde(default)]
     pub running_jobs: u32,
-    /// Up to [`MailboxSummary::LINES`] of this chat's running jobs.
+    /// The first queued goal while an ordinary chat still owns the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_goal: Option<GoalId>,
+    /// Oldest first, up to the standard per-chat job limit. Monitors
+    /// share that limit with other background commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<BackgroundJob>,
     /// Timing for the oldest scheduled monitor, or the oldest stream.
@@ -1422,7 +1426,7 @@ impl WakeTimerAction {
 }
 
 impl MailboxSummary {
-    /// The most lines of each kind a summary carries.
+    /// The most lines of each kind of mail a summary carries.
     pub const LINES: usize = 2;
     /// The most characters of a message a line previews.
     pub const PREVIEW: usize = 96;

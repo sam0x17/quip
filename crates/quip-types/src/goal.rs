@@ -71,6 +71,11 @@ pub enum GoalRevisionKind {
 pub struct GoalRevision {
     pub goal: GoalRecord,
     pub kind: GoalRevisionKind,
+    /// On creation only, the ordinary chat asked to yield at its next
+    /// safe boundary. A successor queued behind another goal has no claim
+    /// on an unrelated chat, even if its predecessor is later cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<crate::RunId>,
     /// Full controller event, including progress fingerprints and evidence.
     pub detail: Option<BlobRef>,
 }

@@ -374,15 +374,17 @@ mod tests {
         app.update(Update::Preview(preview));
         app.editor.set_text("/goal do the work").unwrap();
         app.command("/goal do the work", &tx);
-        assert!(rx.try_recv().is_err());
-        app.worker_update(Update::Run(None), &tx);
+        // The daemon must have the objective before the reply finishes.
+        // An idle notification can be overtaken by another running turn.
         assert!(matches!(
             rx.try_recv(),
             Ok(Action::Goal {
-                action: crate::goal::Action::Create(_),
+                action: crate::goal::Action::Queue(spec),
                 ..
-            })
+            }) if spec.objective == "do the work"
         ));
+        assert!(app.queued_goal_previews().next().is_none());
+        app.worker_update(Update::Run(None), &tx);
         assert!(rx.try_recv().is_err());
     }
 

@@ -173,7 +173,7 @@ pub(super) struct TranscriptView {
     pub listing: std::ops::Range<usize>,
     pub stream: Option<super::stream::Controls>,
     /// Job headers in document coordinates, independent of changing output.
-    pub job_rows: HashMap<usize, quip_types::JobId>,
+    pub job_rows: Vec<(usize, quip_types::JobId)>,
     /// The document rows on screen.
     pub shown: std::ops::Range<usize>,
     /// The fullscreen frame's width, which the transcript was drawn at.
@@ -602,6 +602,10 @@ impl App {
             {
                 *row += 1;
             }
+            // The repeated stream control sits before every job in the tail.
+            for (row, _) in &mut self.view.job_rows {
+                *row += 1;
+            }
             hit.bottom = true;
         }
         for (line, source) in self.inline_draft_rows(width, available) {
@@ -613,6 +617,7 @@ impl App {
 
     fn layout_surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.model_tab = None;
+        self.view.job_rows.clear();
         self.view.composer = None;
         self.view.composer_dock = None;
         self.view.editor_logo = None;
@@ -1378,8 +1383,14 @@ impl App {
                 lines.extend(agent_lines.iter().map(|line| {
                     clip_line(Line::styled(safe_text(line).replace('\n', " "), dim), width)
                 }));
+                // The inspected prefix belongs to the document but is shared
+                // separately from the mutable tail that contains these rows.
+                let first_tail =
+                    tail_start + document.inspected.as_ref().map_or(0, |rows| rows.len());
                 for job in jobs {
-                    self.view.job_rows.insert(tail_start + lines.len(), job.id);
+                    if self.fullscreen {
+                        self.view.job_rows.push((first_tail + lines.len(), job.id));
+                    }
                     let expanded = self.tools ^ self.job_toggles.contains(&job.id);
                     push_job(lines, job, self.clock.now_ms(), expanded, width);
                 }

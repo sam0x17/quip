@@ -1328,11 +1328,12 @@ fn detach_for_summary(
     job.command = "Monitor · private-label".into();
     job.started_at = started_at;
     job.timeout_at = started_at + 120_000;
-    assert!(
-        f.store
-            .record_job(&job, quip_store::JobLimits::default(), 10)
-            .unwrap()
-    );
+    // Allow the fixture to place a monitor beyond the normal preview window.
+    let limits = quip_store::JobLimits {
+        per_session: 6,
+        ..Default::default()
+    };
+    assert!(f.store.record_job(&job, limits, 10).unwrap());
     settle_wait_call(f, lease, tool);
     job.id
 }
@@ -1366,13 +1367,16 @@ fn monitor_progress_prefers_the_oldest_schedule_even_beyond_the_job_previews() {
         4,
         json!({"command":"private-stream","monitor":"private-label"}),
     );
+    for command in ["build", "test"] {
+        detach_for_summary(&mut f, lease, 4, json!({"command":command}));
+    }
     let schedule = json!({"command":"private-check","monitor":"private-label","every_seconds":60});
     let first = detach_for_summary(&mut f, lease, 5, schedule.clone());
     let second = detach_for_summary(&mut f, lease, 6, schedule);
     run_state(&mut f, lease, RunState::Completed);
     let before = summary(&f);
-    assert_eq!(before.running_jobs, 4);
-    assert_eq!(before.jobs.len(), MailboxSummary::LINES);
+    assert_eq!(before.running_jobs, 6);
+    assert_eq!(before.jobs.len(), 4);
     assert!(!before.jobs.iter().any(|job| job.id == first));
     assert_eq!(before.monitor.unwrap().last_reading_at, None);
     for (job, now) in [(first, 12), (stream, 13)] {
@@ -1412,7 +1416,7 @@ fn monitor_progress_prefers_the_oldest_schedule_even_beyond_the_job_previews() {
     end(&mut f, stream);
     let after = summary(&f);
     assert!(after.monitor.is_none());
-    assert_eq!(after.running_jobs, 1);
+    assert_eq!(after.running_jobs, 3);
     assert_eq!(after.monitor_readings.len(), 2);
 }
 

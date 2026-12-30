@@ -66,7 +66,12 @@ pub(crate) fn apply_at(
                     create(tx, blobs, id, &session, GoalSlot::Active, spec, now)?;
                 }
                 GoalUserCommand::Queue { spec } => {
-                    if tx.active_goal(session.id)?.is_none() {
+                    // Reserve the objective now. The current chat will
+                    // yield after its pending calls settle. An attempt is
+                    // still admitted only after that turn releases the chat.
+                    if tx.active_goal(session.id)?.is_none()
+                        && (session.parent_id.is_some() || !tx.chat_can_yield_to_goal(session.id)?)
+                    {
                         no_active_run(tx, session.id)?;
                     }
                     create(tx, blobs, id, &session, GoalSlot::Queued, spec, now)?;

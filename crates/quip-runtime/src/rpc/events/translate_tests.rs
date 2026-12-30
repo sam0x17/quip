@@ -901,6 +901,7 @@ fn goal(session: &Session, slot: GoalSlot, status: GoalStatusKind) -> GoalRevisi
             },
         },
         kind: GoalRevisionKind::Transition,
+        handoff_from: None,
         detail: None,
     }
 }

@@ -193,6 +193,21 @@ impl GoalTransaction<'_> {
         commands::live_run(self.connection, id)
     }
 
+    /// Does this session have an ordinary running chat that can yield to
+    /// the first queued goal at its next request boundary? A paused turn,
+    /// an answer borrowed from an agent or a stopped goal keeps its owner.
+    pub fn chat_can_yield_to_goal(&self, session: SessionId) -> Result<bool> {
+        let Some(run) = self.active_run(session)? else {
+            return Ok(false);
+        };
+        Ok(matches!(run.state, RunState::Running | RunState::Waiting)
+            && !run.pause_requested
+            && run.branch_id == self.get_session(session)?.active_branch
+            && agents::answer_record(self.connection, run.id)?.is_none()
+            && supersede::goal_run(self.connection, run.id)?.is_none()
+            && !self.session_has_unknown_tool_effects(session)?)
+    }
+
     /// A previous daemon could wake a root for a child report it had
     /// already answered. Only the user's explicit new goal may replace
     /// the paused continuation they saw. A normal prompt, an answer,
@@ -849,9 +864,18 @@ impl GoalTransaction<'_> {
             agents::turns::retire_timer(self.connection, goal.session_id)?;
         }
         self.update_attempt(previous.and_then(|record| record.checkpoint.attempt), &goal)?;
+        let handoff_from = if kind == GoalRevisionKind::Created
+            && goal.slot == GoalSlot::Queued
+            && self.active_goal(goal.session_id)?.is_none()
+        {
+            self.active_run(goal.session_id)?.map(|run| run.id)
+        } else {
+            None
+        };
         let version = GoalRevision {
             goal: goal.clone(),
             kind,
+            handoff_from,
             detail,
         };
         let sequence = emit(
@@ -1171,6 +1195,25 @@ pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool>
 
 pub(super) fn active(c: &Connection, id: SessionId) -> Result<Option<GoalRecord>> {
     active_goal(c, id)
+}
+
+/// A successor behind an existing goal must never end that goal's attempt.
+pub(super) fn waiting_for_chat(c: &Connection, session: SessionId) -> Result<Option<GoalId>> {
+    if let Some(next) = next_queued_goal(c, session)?
+        && active_goal(c, session)?.is_none()
+    {
+        return Ok(Some(next.id));
+    }
+    Ok(None)
+}
+
+/// Check the immutable creation record so editing the objective does
+/// not lose or confer permission to finish the current chat.
+pub(super) fn should_yield(c: &Connection, run: &Run) -> Result<bool> {
+    let Some(next) = waiting_for_chat(c, run.session_id)? else {
+        return Ok(false);
+    };
+    Ok(queries::goal_revision(c, next, 1)?.handoff_from == Some(run.id))
 }
 
 pub(super) fn active_id(c: &Connection, id: SessionId) -> Result<Option<GoalId>> {

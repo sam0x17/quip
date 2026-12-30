@@ -656,25 +656,55 @@ fn lost_job_keeps_surviving_output_without_claiming_an_exit() {
 }
 
 #[test]
+fn every_background_job_slot_has_a_preview_without_expanding_unread_mail() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let lease = f.run(root, f.branch);
+    let commands =
+        ["first", "second", "third"].map(|call| detached_shell(&mut f, root, lease, call));
+    let monitor = watch(&mut f, root, lease);
+    for offset in 1..=3 {
+        assert!(
+            f.store
+                .monitor_event(monitor, offset, "traffic", "ok", 12 + offset)
+                .unwrap()
+        );
+    }
+    let summary = f.store.mailbox_summary(root, VIEW, 16).unwrap();
+    assert_eq!(summary.running_jobs, 4);
+    assert_eq!(summary.jobs.len(), 4);
+    for id in commands.into_iter().chain([monitor]) {
+        assert!(summary.jobs.iter().any(|job| job.id == id));
+    }
+    assert_eq!(summary.monitor.unwrap().job, monitor);
+    assert_eq!(summary.unread.len(), 2);
+    let wire = serde_json::to_vec(&summary).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<MailboxSummary>(&wire).unwrap(),
+        summary
+    );
+}
+
+#[test]
 fn running_count_includes_jobs_beyond_the_summary_preview() {
     let mut fixture = Fixture::new();
     let lease = fixture.run(fixture.root, fixture.branch);
-    for call in ["one", "two", "three"] {
-        let tool = started_bash(&mut fixture, lease, call);
+    let slots = JobLimits::default().per_session;
+    let raised = JobLimits {
+        per_session: slots + 1,
+        ..JobLimits::default()
+    };
+    for index in 0..=slots {
+        let tool = started_bash(&mut fixture, lease, &format!("job-{index}"));
         let detached = job(&fixture, lease, tool);
-        assert!(
-            fixture
-                .store
-                .record_job(&detached, JobLimits::default(), 4)
-                .unwrap()
-        );
+        assert!(fixture.store.record_job(&detached, raised, 4).unwrap());
     }
     let summary = fixture
         .store
         .mailbox_summary(fixture.root, VIEW, 5)
         .unwrap();
-    assert_eq!(summary.jobs.len(), MailboxSummary::LINES);
-    assert_eq!(summary.running_jobs, 3);
+    assert_eq!(summary.jobs.len(), usize::from(slots));
+    assert_eq!(summary.running_jobs, u32::from(raised.per_session));
 }
 
 #[test]
