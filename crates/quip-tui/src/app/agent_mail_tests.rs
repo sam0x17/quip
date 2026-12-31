@@ -140,7 +140,8 @@ fn quiet_observations_arrive_between_turns_without_hiding_timers_or_the_draft() 
     mailbox(&mut app, summary.clone());
     let rows = screen(&mut app).join("\n");
     for expected in [
-        "Monitor event: 02:55Z 7/7 · requests",
+        "02:55:03Z · Monitor ",
+        "7/7 · requests",
         "Monitoring + 1 job · last 12s ago · next in 46s",
         "Background: cargo test",
         "a normal draft",

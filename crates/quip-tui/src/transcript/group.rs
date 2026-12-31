@@ -48,6 +48,14 @@ impl Call {
     }
 }
 
+/// A monitor can span several mail nodes and the undelivered tail.
+/// Retain references in transcript order, without copying command output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Reading {
+    Saved(NodeId, usize),
+    Pending(usize),
+}
+
 /// Something the transcript draws, with what its rows depend on.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Piece {
@@ -92,6 +100,16 @@ pub(super) enum Piece {
         open: bool,
         clickable: bool,
     },
+    /// One contiguous run of the same job, anchored to its first reading
+    /// so that appending a reading retains a click on this run alone.
+    Monitor {
+        job: JobId,
+        first: quip_types::MailId,
+        readings: Vec<Reading>,
+        spaced: bool,
+        open: bool,
+        clickable: bool,
+    },
     /// The notices at a place of an entry: after it, or before one of its
     /// tool calls. They change often and are cheap to draw, so they are
     /// drawn on every assembly.
@@ -129,6 +147,12 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
+            // Pending indices name a replaceable snapshot. Only cache a run
+            // when all its rows come from immutable history.
+            Self::Monitor { readings, .. } => match readings.as_slice() {
+                [.., Reading::Saved(node, item)] => Some(Key::Mail(*node, *item)),
+                _ => None,
+            },
             Self::Notices(..) | Self::Label(_) | Self::Security(_) | Self::Live { .. } => None,
         }
     }
@@ -138,6 +162,11 @@ impl Piece {
     fn draws_any(&self, nodes: &HashSet<NodeId>) -> bool {
         let calls = match self {
             Self::Entry { node, .. } | Self::Mail { node, .. } => return nodes.contains(node),
+            Self::Monitor { readings, .. } => {
+                return readings.iter().any(
+                    |reading| matches!(reading, Reading::Saved(node, _) if nodes.contains(node)),
+                );
+            }
             Self::Box { call, .. } => std::slice::from_ref(call),
             Self::Activity { calls, .. }
             | Self::Change { calls, .. }
@@ -167,6 +196,7 @@ impl Piece {
                 .filter_map(deadline)
                 .min(),
             Self::Mail { .. }
+            | Self::Monitor { .. }
             | Self::Notices(..)
             | Self::Label(_)
             | Self::Security(_)
@@ -177,7 +207,7 @@ impl Piece {
     fn is_row(&self) -> bool {
         match self {
             Self::Activity { .. } | Self::Change { .. } | Self::Agent { .. } => true,
-            Self::Mail { open, .. } => !open,
+            Self::Mail { open, .. } | Self::Monitor { open, .. } => !open,
             _ => false,
         }
     }
@@ -762,6 +792,30 @@ impl Grouping<'_> {
         group.members.push(member);
     }
 
+    fn monitor(&mut self, job: JobId, id: quip_types::MailId, reading: Reading) {
+        self.flush();
+        if let Some(Piece::Monitor {
+            job: previous,
+            readings,
+            ..
+        }) = self.pieces.last_mut()
+            && *previous == job
+        {
+            readings.push(reading);
+            return;
+        }
+        let clickable = self.transcript.collapse.mail;
+        let open = !clickable || self.display.expanded(&Item::Monitor(id));
+        self.push_spaced(|spaced| Piece::Monitor {
+            job,
+            first: id,
+            readings: vec![reading],
+            spaced: spaced && !open,
+            open,
+            clickable,
+        });
+    }
+
     fn push(&mut self, piece: Piece) {
         self.flush();
         self.after_row = piece.is_row();
@@ -938,8 +992,16 @@ impl Transcript {
                     }
                 } else if let EntryKind::Mail(items) = &entry.kind {
                     for (item, mail) in items.iter().enumerate() {
+                        if let Some((job, id)) = mail.monitor_reading() {
+                            grouping.monitor(job, id, Reading::Saved(entry.id, item));
+                            continue;
+                        }
                         let clickable = self.collapse.mail;
-                        let open = !clickable || display.expanded(&mail.target(entry.id, item));
+                        let open = !clickable
+                            || display.expanded(&Item::Mail {
+                                node: entry.id,
+                                item,
+                            });
                         // A card is spaced as custom cards are.
                         grouping.push_spaced(|spaced| Piece::Mail {
                             node: entry.id,
@@ -977,6 +1039,18 @@ impl Transcript {
             }
         }
         grouping.flush();
+        if !self.monitor_readings.is_empty() {
+            // History and the mailbox can update on different frames.
+            // The durable copy wins, including at the join between them.
+            let delivered: HashSet<_> = self.delivered_monitors().collect();
+            for (index, mail) in self.monitor_readings.iter().enumerate() {
+                if let Some((job, id)) = mail.monitor_reading()
+                    && !delivered.contains(&id)
+                {
+                    grouping.monitor(job, id, Reading::Pending(index));
+                }
+            }
+        }
         grouping.pieces
     }
 
@@ -1175,6 +1249,9 @@ impl Transcript {
                 break;
             }
             let rendered = match piece.key() {
+                None if matches!(piece, Piece::Monitor { .. }) => {
+                    self.render_piece(piece, width, &index)
+                }
                 None => {
                     let mut notices = self.new_rows();
                     match piece {
@@ -1282,7 +1359,11 @@ impl Transcript {
                     })
                     .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) | Piece::Security(_) => {
+            Piece::Monitor { .. }
+            | Piece::Entry { .. }
+            | Piece::Notices(..)
+            | Piece::Label(_)
+            | Piece::Security(_) => {
                 return false;
             }
         };
@@ -1377,6 +1458,36 @@ impl Transcript {
                     rows.region(start..end, false, item, *open);
                 }
             }
+            Piece::Monitor {
+                job,
+                first,
+                readings,
+                spaced,
+                open,
+                clickable,
+            } => {
+                let lookup = |reading: &Reading| match reading {
+                    Reading::Saved(node, item) => match &self.entries[index[node]].kind {
+                        EntryKind::Mail(items) => &items[*item],
+                        _ => unreachable!("monitor belongs to a mail entry"),
+                    },
+                    Reading::Pending(item) => &self.monitor_readings[*item],
+                };
+                if *spaced {
+                    rows.blank(Style::default());
+                }
+                let shown = agent::monitor_rows(
+                    &mut rows,
+                    width,
+                    *job,
+                    readings.iter().map(lookup),
+                    *open,
+                    *clickable,
+                );
+                if *clickable {
+                    rows.region(shown, *open, Item::Monitor(*first), *open);
+                }
+            }
             Piece::Mail {
                 node,
                 item,
@@ -1391,7 +1502,10 @@ impl Transcript {
                         _ => None,
                     });
                 if let Some(mail) = mail {
-                    let region = mail.target(*node, *item);
+                    let region = Item::Mail {
+                        node: *node,
+                        item: *item,
+                    };
                     let shown = if *open {
                         agent::mail_card(&mut rows, width, mail, &self.names)
                     } else {
@@ -1567,7 +1681,8 @@ impl Transcript {
                 Piece::Activity { open, .. }
                 | Piece::Change { open, .. }
                 | Piece::Agent { open, .. }
-                | Piece::Mail { open, .. },
+                | Piece::Mail { open, .. }
+                | Piece::Monitor { open, .. },
             ) => !open,
             Some(Piece::Live { .. }) => self.overlay.ends_with_row,
             _ => false,

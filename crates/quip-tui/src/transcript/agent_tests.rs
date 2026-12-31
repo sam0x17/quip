@@ -1718,6 +1718,228 @@ fn reading(chat: &Chat, job: quip_types::JobId, body: &str) -> AgentInboxItem {
     item
 }
 
+fn monitor_batch(chat: &mut Chat, job: quip_types::JobId, offsets: std::ops::Range<u64>) {
+    let mut items = Vec::new();
+    let mut accepted = Vec::new();
+    for n in offsets {
+        let mut item = reading(chat, job, &format!("Monitor event: sample-{n} · traffic"));
+        item.context.as_mut().unwrap().event =
+            Some(quip_types::MailEvent::Monitor { job, offset: n + 1 });
+        accepted.push(quip_types::MailTime {
+            mail: item.item.mail.id,
+            at: 10_500_000 + n * 1000,
+            clock: None,
+        });
+        items.push(item);
+    }
+    chat.push(NodePayload::AgentMail {
+        items,
+        framing: None,
+        envelope: Some(Box::new(MailEnvelope {
+            format: MailEnvelope::FORMAT,
+            staged_at: 10_700_000,
+            accepted,
+            ..MailEnvelope::default()
+        })),
+    });
+}
+
+#[test]
+fn monitor_runs_stop_at_chat_steps_and_expand_independently() {
+    let mut chat = Chat::default();
+    let job = quip_types::JobId::new();
+    chat.user("Check traffic.");
+    monitor_batch(&mut chat, job, 0..2);
+    monitor_batch(&mut chat, job, 2..5);
+    chat.assistant(vec![ContentBlock::text("Traffic looks normal.")]);
+    monitor_batch(&mut chat, job, 5..8);
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let collapsed = text(&mut transcript, 100).join("\n");
+    let first = format!(
+        "[+] 02:55:04Z · Monitor {} · 5 events · sample-4",
+        short(job)
+    );
+    let second = format!(
+        "[+] 02:55:07Z · Monitor {} · 3 events · sample-7",
+        short(job)
+    );
+    let middle = collapsed.find("Traffic looks normal.").unwrap();
+    assert!(collapsed.find(&first).unwrap() < middle);
+    assert!(middle < collapsed.find(&second).unwrap());
+    assert_eq!(collapsed.matches("sample-").count(), 2);
+
+    click(&mut transcript, 100, "5 events");
+    let expanded = text(&mut transcript, 100).join("\n");
+    assert!(expanded.contains(&second));
+    assert!(!expanded.contains("sample-5"));
+    assert_eq!(expanded.matches("sample-").count(), 6);
+    let mut before_chat = expanded.split("Traffic looks normal.").next().unwrap();
+    for n in 0..5 {
+        before_chat = before_chat.split_once(&format!("sample-{n}")).unwrap().1;
+    }
+    click(&mut transcript, 100, "sample-2");
+    assert_eq!(text(&mut transcript, 100).join("\n"), collapsed);
+    click(&mut transcript, 100, "3 events");
+    let other = text(&mut transcript, 100).join("\n");
+    assert!(other.contains(&first));
+    assert_eq!(other.matches("sample-").count(), 4);
+    assert_eq!(other.matches("1970-01-01").count(), 3);
+}
+
+#[test]
+fn adjacent_monitors_with_the_same_label_split_by_job_and_never_rejoin() {
+    let mut chat = Chat::default();
+    let a = quip_types::JobId::new();
+    let b = quip_types::JobId::new();
+    let jobs = [a, a, b, b, a];
+    let items = jobs
+        .into_iter()
+        .map(|job| reading(&chat, job, "Monitor event: stable · my watch"))
+        .collect();
+    chat.push(NodePayload::AgentMail {
+        items,
+        framing: None,
+        envelope: None,
+    });
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let lines = shown(&mut transcript, 90, "[+]");
+    assert_eq!(
+        lines,
+        [
+            format!("[+] Monitor {} · 2 events · stable · my watch", short(a)),
+            format!("[+] Monitor {} · 2 events · stable · my watch", short(b)),
+            format!("[+] Monitor {} · stable · my watch", short(a)),
+        ]
+    );
+    click(&mut transcript, 90, &short(b));
+    let all = text(&mut transcript, 90).join("\n");
+    assert_eq!(all.matches("[-] Monitor").count(), 1);
+    assert_eq!(all.matches("[+] Monitor").count(), 2);
+    assert_eq!(all.matches("stable · my watch").count(), 4);
+    assert!(!all.contains(" UTC "));
+}
+
+#[test]
+fn an_open_monitor_run_grows_without_changing_its_click_target() {
+    let mut chat = Chat::default();
+    let job = quip_types::JobId::new();
+    monitor_batch(&mut chat, job, 0..1);
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    click(&mut transcript, 80, "sample-0");
+    monitor_batch(&mut chat, job, 1..4);
+    transcript.follow(&chat.nodes[..1], &chat.nodes);
+    let open = text(&mut transcript, 52).join("\n");
+    assert_eq!(open.matches("sample-").count(), 4);
+    assert_eq!(open.matches("[-] Monitor").count(), 1);
+    click(&mut transcript, 52, "sample-3");
+    let closed = text(&mut transcript, 52).join("\n");
+    assert_eq!(closed.matches("sample-").count(), 1);
+    assert!(closed.contains("02:55:03Z"));
+    assert!(closed.contains("4 events"));
+    assert!(closed.contains("sample-3"));
+}
+
+#[test]
+fn full_mail_display_preserves_all_monitor_readings_without_a_toggle() {
+    let mut chat = Chat::default();
+    let job = quip_types::JobId::new();
+    monitor_batch(&mut chat, job, 0..5);
+    let mut appearance = Appearance::default();
+    appearance.collapse.mail = false;
+    let mut transcript = chat.transcript(appearance, &AgentNames::new());
+    let all = text(&mut transcript, 80).join("\n");
+    assert_eq!(all.matches("sample-").count(), 5);
+    assert_eq!(all.matches(&short(job)).count(), 1);
+    assert!(all.contains("5 events"));
+    assert_eq!(all.matches("1970-01-01 02:55:").count(), 5);
+    assert!(!all.contains("[+]") && !all.contains("[-]"));
+    assert!(
+        transcript
+            .regions()
+            .iter()
+            .all(|r| !matches!(r.item, Item::Monitor(_)))
+    );
+}
+
+#[test]
+fn a_full_pending_watch_keeps_every_sample_including_same_second_readings() {
+    let mut chat = Chat::default();
+    chat.user("Watch the queue.");
+    let job = quip_types::JobId::new();
+    let pending: Vec<_> = (0..120)
+        .map(|i| quip_types::MonitorReading {
+            id: MailId::new(),
+            job,
+            body: format!("Monitor event: item-{i:03} · queue"),
+            offset: i + 1,
+            accepted_at: 10_503_000 + i,
+        })
+        .collect();
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    transcript.set_monitor_readings(Some(chat.session), &pending[..119]);
+    assert!(
+        text(&mut transcript, 80)
+            .join("\n")
+            .contains("119 events · item-118")
+    );
+    transcript.set_monitor_readings(Some(chat.session), &pending);
+    let folded = text(&mut transcript, 80).join("\n");
+    assert_eq!(folded.matches("item-").count(), 1);
+    assert!(folded.contains("02:55:03Z"));
+    assert!(folded.contains("120 events · item-119"));
+    click(&mut transcript, 80, "[+]");
+    let open = text(&mut transcript, 80).join("\n");
+    let lines: Vec<_> = open.lines().filter(|s| s.contains("item-")).collect();
+    assert_eq!(lines.len(), 120);
+    for (i, line) in lines.iter().enumerate() {
+        assert!(
+            line.ends_with(&format!("02:55:03 UTC · item-{i:03} · queue")),
+            "{line}"
+        );
+    }
+    click(&mut transcript, 80, "item-070");
+    assert_eq!(text(&mut transcript, 80).join("\n"), folded);
+
+    // A whole watch of long readings at a narrow width exceeds the
+    // transcript row limit. Keep the timestamp and start of every event.
+    let mut long = pending;
+    for reading in &mut long {
+        reading.body.push_str(&" x".repeat(1000));
+    }
+    transcript.set_monitor_readings(Some(chat.session), &long);
+    click(&mut transcript, 56, "item-119");
+    let narrow = text(&mut transcript, 56).join("\n");
+    assert!(narrow.contains("120 events"));
+    assert_eq!(narrow.matches("02:55:03 UTC · item-").count(), 120);
+    assert!(narrow.contains('…'));
+    let wide = text(&mut transcript, 120).join("\n");
+    assert_eq!(wide.matches("02:55:03 UTC · item-").count(), 120);
+    assert!(!wide.contains('…'));
+}
+
+#[test]
+fn a_user_reply_separates_delivered_and_pending_readings_of_one_job() {
+    let mut chat = Chat::default();
+    let job = quip_types::JobId::new();
+    monitor_batch(&mut chat, job, 0..2);
+    chat.user("Keep watching.");
+    let next = quip_types::MonitorReading {
+        id: MailId::new(),
+        job,
+        offset: 3,
+        body: "Monitor event: no change · traffic".into(),
+        accepted_at: 10_510_000,
+    };
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    transcript.set_monitor_readings(Some(chat.session), &[next]);
+    let rows = text(&mut transcript, 90).join("\n");
+    assert_eq!(rows.matches("[+]").count(), 2);
+    assert!(rows.find("2 events · sample-1").unwrap() < rows.find("Keep watching.").unwrap());
+    assert!(rows.find("Keep watching.").unwrap() < rows.find("no change").unwrap());
+    click(&mut transcript, 90, "no change");
+    assert!(!text(&mut transcript, 90).join("\n").contains("sample-0"));
+}
+
 #[test]
 fn quiet_monitor_readings_are_clickable_before_delivery_and_remain_open_afterward() {
     let mut chat = Chat::default();
@@ -1743,25 +1965,25 @@ fn quiet_monitor_readings_are_clickable_before_delivery_and_remain_open_afterwar
     let pending = [first.clone(), first.clone(), second.clone()];
     transcript.set_monitor_readings(Some(chat.session), &pending);
     assert_eq!(
-        shown(&mut transcript, 80, "⏺"),
-        [
-            " ⏺ Monitor event: 02:55Z 7/7 · **requests**",
-            " ⏺ Monitor event: 02:56Z 7/7 · **requests**",
-        ]
+        shown(&mut transcript, 80, "[+]"),
+        [format!(
+            "[+] 02:56:03Z · Monitor {} · 2 events · 7/7 · **requests**",
+            short(job)
+        )]
     );
     assert_eq!(transcript.latest_id(), Some(chat.nodes[0].id));
     let renders = transcript.renders();
     transcript.set_monitor_readings(Some(chat.session), &pending);
     transcript.rows(80);
     assert_eq!(transcript.renders(), renders);
-    click(&mut transcript, 80, "02:55Z");
+    click(&mut transcript, 80, "02:56:03Z");
     let open = |transcript: &mut Transcript| {
         let rows = text(transcript, 120).join("\n");
-        assert_eq!(rows.matches("Monitor activity").count(), 1, "{rows}");
+        assert_eq!(rows.matches("[-] Monitor ").count(), 1, "{rows}");
         assert_eq!(rows.matches("7/7 · **requests**").count(), 2, "{rows}");
-        assert!(rows.contains(&format!("Quip status · {}", short(id))));
-        assert!(rows.contains("received 1970-01-01 02:55:03 UTC"));
-        assert!(rows.contains("02:56Z"));
+        assert!(rows.contains(&format!("[-] Monitor {} · 2 events", short(job))));
+        assert!(rows.contains("1970-01-01 02:55:03 UTC"));
+        assert!(rows.contains("1970-01-01 02:56:03 UTC"));
         assert!(!rows.contains("Woken by mail"));
     };
     open(&mut transcript);
@@ -1784,11 +2006,17 @@ fn quiet_monitor_readings_are_clickable_before_delivery_and_remain_open_afterwar
     open(&mut transcript);
     transcript.set_monitor_readings(Some(chat.session), &[second]);
     open(&mut transcript);
-    click(&mut transcript, 120, "Monitor activity");
-    assert_eq!(shown(&mut transcript, 120, "⏺").len(), 2);
+    click(&mut transcript, 120, "[-] Monitor");
+    assert_eq!(shown(&mut transcript, 120, "[+]").len(), 1);
     transcript.set_monitor_readings(None, &[]);
-    let rows = shown(&mut transcript, 120, "⏺");
-    assert_eq!(rows, [" ⏺ Monitor event: 02:55Z 7/7 · **requests**"]);
+    let rows = shown(&mut transcript, 120, "[+]");
+    assert_eq!(
+        rows,
+        [format!(
+            "[+] 02:55:03Z · Monitor {} · 7/7 · **requests**",
+            short(job)
+        )]
+    );
 }
 
 #[test]
@@ -1830,8 +2058,8 @@ fn a_full_monitor_batch_keeps_every_row_and_the_open_reading_on_delivery() {
     click(&mut transcript, 120, "item-63");
     let check = |transcript: &mut Transcript| {
         let rows = text(transcript, 120).join("\n");
-        assert_eq!(rows.matches("Monitor event:").count(), 64);
-        assert_eq!(rows.matches("Monitor activity").count(), 1);
+        assert_eq!(rows.matches("1970-01-01 00:").count(), 64);
+        assert_eq!(rows.matches("[-] Monitor ").count(), 1);
         assert!(rows.contains("tail-63"));
         assert!(rows.contains("00:01:03 UTC"));
         assert!(!rows.contains("Preview truncated"));
@@ -1847,9 +2075,11 @@ fn a_full_monitor_batch_keeps_every_row_and_the_open_reading_on_delivery() {
             ..MailEnvelope::default()
         })),
     });
-    transcript.follow(&chat.nodes[..1], &chat.nodes);
-    check(&mut transcript);
+    // The daemon can consume the pending batch between the client's
+    // history and mailbox reads. The next history frame restores it.
     transcript.set_monitor_readings(Some(chat.session), &[]);
+    assert!(!text(&mut transcript, 120).join("\n").contains("item-63"));
+    transcript.follow(&chat.nodes[..1], &chat.nodes);
     check(&mut transcript);
     assert!(transcript.bytes >= 64 * 2048);
     assert!(transcript.bytes <= MAX_WINDOW_BYTES);
@@ -1881,7 +2111,7 @@ fn exhausted_mail_previews_leave_later_monitor_readings_visible() {
     let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
     let rows = text(&mut transcript, 120).join("\n");
     assert!(!rows.contains("past the ordinary limit"));
-    assert!(rows.contains("Monitor event: recovered"));
+    assert!(rows.contains(" · recovered"));
 }
 
 #[test]
@@ -1911,13 +2141,18 @@ fn monitor_previews_stamp_identical_readings_at_their_own_receipt_minute() {
         })),
     });
     let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let rows = shown(&mut transcript, 80, "[+]");
     assert_eq!(
-        shown(&mut transcript, 80, "⏺"),
-        [
-            " ⏺ Monitor event: 02:55Z 7/7 · requests",
-            " ⏺ Monitor event: 02:56Z 7/7 · requests",
-        ]
+        rows,
+        [format!(
+            "[+] 02:56:03Z · Monitor {} · 2 events · 7/7 · requests",
+            short(job)
+        )]
     );
+    click(&mut transcript, 80, "2 events");
+    let rows = text(&mut transcript, 80).join("\n");
+    assert_eq!(rows.matches("7/7 · requests").count(), 2);
+    assert!(rows.find("02:55:03 UTC").unwrap() < rows.find("02:56:03 UTC").unwrap());
 }
 
 #[test]
@@ -1947,28 +2182,35 @@ fn monitor_readings_wrap_with_their_label_and_expand_as_literal_text() {
     let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
     let wide = text(&mut transcript, 120);
     assert!(!wide.join("\n").contains("Woken by mail"));
-    assert_eq!(shown(&mut transcript, 120, "⏺"), [format!(" ⏺ {body}")]);
+    let preview = format!(
+        "02:55:03Z · Monitor {} · A=23/23 B=7/7 C=4/4 D=1/1 **ok** · requests per minute, 30 min",
+        short(job)
+    );
+    assert_eq!(
+        shown(&mut transcript, 120, "[+]"),
+        [format!("[+] {preview}")]
+    );
     let rows = text(&mut transcript, 56);
-    let first = rows.iter().position(|row| row.contains('⏺')).unwrap();
+    let first = rows.iter().position(|row| row.contains("[+]")).unwrap();
     let sources = transcript.row_sources();
-    assert_eq!(sources[first].start, 3);
+    assert_eq!(sources[first].start, 4);
     assert_eq!(sources[first].wraps, Some(1));
-    assert_eq!(sources[first + 1].start, 3);
+    assert_eq!(sources[first + 1].start, 4);
     assert_eq!(sources[first + 1].wraps, None);
-    let start = rows[first].strip_prefix(" ⏺ ").unwrap();
-    let end = rows[first + 1].strip_prefix("   ").unwrap();
-    assert_eq!(format!("{start} {end}"), body);
+    let start = rows[first].strip_prefix("[+] ").unwrap();
+    let end = rows[first + 1].strip_prefix("    ").unwrap();
+    assert_eq!(format!("{start} {end}"), preview);
     click(&mut transcript, 56, "requests per minute");
-    let card = shown(&mut transcript, 120, "Monitor activity");
+    let card = shown(&mut transcript, 120, "[-] Monitor");
+    assert!(card[0].contains(&short(job)));
     assert_eq!(
         card[1],
         format!(
-            " Quip status · {} · job {} · received 1970-01-01 02:55:03 UTC",
-            short(id),
-            short(job)
+            " 1970-01-01 02:55:03 UTC · {}",
+            body.strip_prefix("Monitor event: ").unwrap()
         )
     );
-    assert_eq!(card[2], format!(" {body}"));
+    assert_eq!(card.len(), 2);
     click(&mut transcript, 120, "**ok**");
     assert_eq!(text(&mut transcript, 120), wide);
 }
@@ -1984,13 +2226,13 @@ fn long_monitor_readings_have_a_bounded_preview_and_clickable_remainder() {
         envelope: None,
     });
     let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
-    let rows = shown(&mut transcript, 64, "⏺");
+    let rows = shown(&mut transcript, 64, "[+]");
     assert_eq!(rows.len(), 4);
     assert!(rows[3].contains("ctrl+o to expand"));
     click(&mut transcript, 64, "ctrl+o to expand");
     let card = text(&mut transcript, 64).join("\n");
     assert!(card.contains("label"));
-    assert!(!card.contains("received"));
+    assert!(!card.contains(" UTC "));
 }
 
 #[test]

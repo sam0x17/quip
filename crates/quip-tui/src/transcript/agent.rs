@@ -657,14 +657,8 @@ impl MailView {
         body
     }
 
-    /// Use the same expansion key before and after a model step consumes
-    /// the observation. A quiet reading does not yet have a history node.
-    pub(super) fn target(&self, node: quip_types::NodeId, item: usize) -> super::Item {
-        if self.monitor.is_some() {
-            super::Item::Monitor(self.id)
-        } else {
-            super::Item::Mail { node, item }
-        }
+    pub(super) fn monitor_reading(&self) -> Option<(JobId, MailId)> {
+        self.monitor.map(|(job, _)| (job, self.id))
     }
 
     pub(super) fn monitor_id(&self) -> Option<MailId> {
@@ -1812,39 +1806,125 @@ fn more(lines: &mut Vec<String>, count: usize, one: &str, many: &str) {
     }
 }
 
-fn monitor_time(at: TimestampMs) -> Option<time::OffsetDateTime> {
-    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).ok()
+// Use each reading's own acceptance time, independent of when a batch
+// reaches the model or any time printed by the command.
+fn monitor_time(mail: &MailView) -> Option<time::OffsetDateTime> {
+    let (_, at) = mail.monitor?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at?) * 1_000_000).ok()
 }
 
-/// Give each observation its own receipt minute even when the model
-/// receives a batch. Leave the original reading intact in the card.
-fn monitor_preview(body: &str, accepted: Option<TimestampMs>) -> String {
-    const PREFIX: &str = "Monitor event: ";
-    if let Some(time) = accepted.and_then(monitor_time)
-        && let Some(reading) = body.strip_prefix(PREFIX)
-    {
-        let minute = format!("{:02}:{:02}Z", time.hour(), time.minute());
-        if reading.split_whitespace().next() != Some(&minute) {
-            return format!("{PREFIX}{minute} {reading}");
-        }
+fn monitor_output(mail: &MailView) -> &str {
+    mail.body
+        .strip_prefix("Monitor event: ")
+        .unwrap_or(&mail.body)
+}
+
+pub(super) fn monitor_rows<'a>(
+    rows: &mut Rows,
+    width: u16,
+    job: JobId,
+    mut readings: impl DoubleEndedIterator<Item = &'a MailView> + ExactSizeIterator,
+    open: bool,
+    clickable: bool,
+) -> std::ops::Range<usize> {
+    let count = readings.len();
+    let mut heading = format!("Monitor {}", short(job));
+    if count > 1 {
+        heading.push_str(&format!(" · {count} events"));
     }
-    body.to_owned()
+    if !open {
+        let start = rows.pushed;
+        if let Some(mail) = readings.next_back() {
+            let mut body = monitor_output(mail);
+            let mut clock = String::new();
+            if let Some(time) = monitor_time(mail) {
+                let (hour, minute, second) = time.to_hms();
+                clock = format!("{hour:02}:{minute:02}:{second:02}Z · ");
+                // Older commands sometimes emitted their own UTC minute.
+                for stamp in [
+                    format!("{hour:02}:{minute:02}Z "),
+                    format!("{hour:02}:{minute:02}:{second:02}Z "),
+                ] {
+                    if let Some(rest) = body.strip_prefix(&stamp) {
+                        body = rest;
+                        break;
+                    }
+                }
+            }
+            monitor_row(rows, width, &clock, &heading, body);
+        }
+        return start..rows.pushed;
+    }
+    let (card, text, label) = (
+        rows.theme.custom,
+        rows.theme.custom_text,
+        rows.theme.custom_label,
+    );
+    rows.blank(crate::palette::role("text"));
+    rows.blank(card);
+    let start = rows.pushed;
+    if clickable {
+        heading.insert_str(0, super::compact::disclosure(true, width));
+    }
+    rows.padded(&heading, width, label, card, true);
+    // Leave room for the bottom padding and transcript omission notice.
+    // On very narrow screens a 120-event watch can otherwise evict its
+    // own header and oldest timestamps. Widening the terminal rewraps it.
+    let budget = super::MAX_ROWS.saturating_sub(rows.pushed + 2);
+    let limit = (budget / count.max(1)).max(2);
+    for mail in readings {
+        let mut reading = rows.nested();
+        let clock = monitor_time(mail).map_or_else(String::new, |time| {
+            let (hour, minute, second) = time.to_hms();
+            format!("{} {hour:02}:{minute:02}:{second:02} UTC · ", time.date())
+        });
+        // Each line gets its own time. Keep user output literal, including
+        // its own timestamps, Markdown and potential links.
+        for (index, line) in monitor_output(mail).split('\n').enumerate() {
+            let stamp = if index == 0 { clock.as_str() } else { "" };
+            reading.styled(
+                &[Span::styled(stamp, label), Span::styled(line, text)],
+                width,
+                card,
+                true,
+            );
+        }
+        if reading.rows.len() > limit {
+            clip_monitor_rows(&mut reading, limit - 1);
+            reading.push_with(Line::styled("…", label), RowSource::SYNTHETIC);
+        }
+        rows.take_rows(reading, 0, 0);
+    }
+    let end = rows.pushed;
+    rows.blank(card);
+    start..end
+}
+
+fn clip_monitor_rows(rows: &mut Rows, limit: usize) {
+    rows.rows.truncate(limit);
+    rows.sources.truncate(limit);
+    if let Some(source) = rows.sources.back_mut() {
+        source.wraps = None;
+    }
 }
 
 /// Keep typical readings and their labels together. A large burst must
 /// still leave room for the chat. A click opens the reading in a card.
-fn monitor_row(rows: &mut Rows, width: u16, body: &str) {
+fn monitor_row(rows: &mut Rows, width: u16, clock: &str, heading: &str, body: &str) {
     const LIMIT: usize = 3;
     let styles = Styles::of(rows);
     let mut wrapped = rows.nested();
-    let (inner, indent) = if width >= 6 {
-        (width - 4, 3)
-    } else {
-        (width, 0)
-    };
+    let mark = super::compact::disclosure(false, width);
+    let indent = mark.len() as u16;
+    let inner = width.saturating_sub(indent + 1).max(1);
     let base = Style::default();
     wrapped.wrap_spans(
-        &[styles.text(body.replace('\n', " "))],
+        &[
+            Span::styled(clock, styles.mark),
+            styles.bold(heading),
+            styles.text(" · "),
+            styles.text(body.replace('\n', " ")),
+        ],
         &[],
         inner,
         base,
@@ -1853,21 +1933,17 @@ fn monitor_row(rows: &mut Rows, width: u16, body: &str) {
     );
     let hidden = wrapped.rows.len().saturating_sub(LIMIT);
     if hidden > 0 {
-        wrapped.rows.truncate(LIMIT);
-        wrapped.sources.truncate(LIMIT);
-        if let Some(source) = wrapped.sources.back_mut() {
-            source.wraps = None;
-        }
+        clip_monitor_rows(&mut wrapped, LIMIT);
     }
     if indent > 0 {
         // Continuations line up with the reading, and selection skips
         // the mark and indentation.
         for (index, line) in wrapped.rows.iter_mut().enumerate() {
             if index == 0 {
-                line.spans.insert(0, styles.mark());
-                line.spans.insert(0, Span::raw(" "));
+                line.spans.insert(0, Span::styled(mark, styles.mark));
             } else {
-                line.spans.insert(0, Span::raw("   "));
+                line.spans
+                    .insert(0, Span::raw(" ".repeat(usize::from(indent))));
             }
         }
     }
@@ -1881,9 +1957,6 @@ fn monitor_row(rows: &mut Rows, width: u16, body: &str) {
 /// a parent's instruction and the user's own message follow theirs with
 /// the body, a question's up to ten lines.
 pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &AgentNames) {
-    if let Some((_, accepted)) = mail.monitor {
-        return monitor_row(rows, width, &monitor_preview(&mail.body, accepted));
-    }
     let styles = Styles::of(rows);
     let who = styles.bold(mail.sender(names));
     let mut lead = vec![styles.mark()];
@@ -1983,12 +2056,7 @@ pub(super) fn mail_card(
     rows.blank(crate::palette::role("text"));
     rows.blank(card);
     let start = rows.pushed;
-    let heading = if mail.monitor.is_some() {
-        "Monitor activity"
-    } else {
-        "Agent activity"
-    };
-    rows.padded(heading, width, label, card, true);
+    rows.padded("Agent activity", width, label, card, true);
     rows.blank(card);
     let from = if mail.note {
         String::new()
@@ -2012,30 +2080,10 @@ pub(super) fn mail_card(
     if mail.sent_from {
         title.push_str(" · sent from a one-turn answer run");
     }
-    if let Some((job, accepted)) = mail.monitor {
-        title.push_str(&format!(" · job {}", short(job)));
-        // Use the envelope's acceptance time in UTC, independent of the
-        // command's own output, delays in delivery and the client's zone.
-        if let Some(time) = accepted.and_then(monitor_time) {
-            title.push_str(&format!(
-                " · received {} {:02}:{:02}:{:02} UTC",
-                time.date(),
-                time.hour(),
-                time.minute(),
-                time.second()
-            ));
-        }
-    }
     rows.padded(&title, width, label, card, true);
     rows.blank(card);
-    if mail.monitor.is_some() {
-        // Keep command output literal, including markup and potential links.
-        rows.padded(mail.body.trim(), width, text, card, true);
-    } else {
-        // A card colors its Markdown text, not its headings, quotes or code.
-        let options = crate::markdown::MarkdownOptions::default().text(text);
-        rows.markdown_with(mail.body.trim(), width, card, options);
-    }
+    let options = crate::markdown::MarkdownOptions::default().text(text);
+    rows.markdown_with(mail.body.trim(), width, card, options);
     let end = rows.pushed;
     rows.blank(card);
     start..end

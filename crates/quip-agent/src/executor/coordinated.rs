@@ -585,7 +585,7 @@ impl ModelTool {
         let mut definition = match self {
             Self::Spawn => schema(
                 &format!(
-                    "{delegation} Never invent work. Never attribute capacity estimates to the user. Name only on request. Omit model, effort and permissions to inherit. Only the user can approve model or effort changes or more context. Switch families only if the user explicitly asks or approves a plan naming one. Report refusals. Context accepts default, full (may queue others) or tokens. Research is read-only with no shell. For edits or commands use worktree (isolated Git checkout) or shared (here). Shell requires files=read_write. Children cannot exceed your permissions. Matching limits follow settings."
+                    "{delegation} Keep work here when asked, even with spare capacity. Never invent work. Never attribute capacity estimates to the user. Name only on request. Omit model, effort and permissions to inherit. Only the user can approve model or effort changes or more context. Switch families only if the user explicitly asks or approves a plan naming one. Report refusals. Omit context for the default shown in capacity estimates. Use full or a larger token count only on user request. Full can exceed your window and make you take turns. Research is read-only with no shell. For edits or commands use worktree (isolated Git checkout) or shared (here). Shell requires files=read_write. Children cannot exceed your permissions. Matching limits follow settings."
                 ),
                 json!({"objective": text(), "name": text(), "model": text(),
                     "effort": {"type": "string", "minLength": 1, "maxLength": AgentSpawnArgs::MAX_EFFORT_CHARS},
@@ -1339,6 +1339,9 @@ mod tests {
         assert!(!child.description.contains("save context"));
         assert!(child.description.contains("explicitly asks"));
         for tool in [root, child] {
+            assert!(tool.description.contains("Keep work here when asked"));
+            assert!(tool.description.contains("Omit context"));
+            assert!(tool.description.contains("can exceed your window"));
             assert!(tool.description.contains("read-only with no shell"));
             assert!(
                 tool.description

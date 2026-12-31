@@ -867,35 +867,12 @@ impl Transcript {
             pending.reverse();
         }
         if self.monitor_readings != pending {
-            self.monitor_readings = pending;
+            // Trim against the previous snapshot. If the mailbox drains
+            // before history catches up, keep this batch's clicks for one
+            // refresh without continuing to display the missing readings.
             self.retain_clicks();
+            self.monitor_readings = pending;
             self.cached_width = None;
-        }
-    }
-
-    fn render_monitor_readings(&self, rows: &mut Rows, width: u16) {
-        if self.monitor_readings.is_empty() {
-            return;
-        }
-        // A history update and the next mailbox snapshot can arrive on
-        // different frames. The durable row always wins that overlap.
-        let delivered: HashSet<_> = self.delivered_monitors().collect();
-        for mail in &self.monitor_readings {
-            let Some(id) = mail.monitor_id().filter(|id| !delivered.contains(id)) else {
-                continue;
-            };
-            let target = Item::Monitor(id);
-            let open = !self.collapse.mail || self.display().expanded(&target);
-            let shown = if open {
-                agent::mail_card(rows, width, mail, &self.names)
-            } else {
-                let start = rows.pushed;
-                agent::mail_row(rows, width, mail, &self.names);
-                start..rows.pushed
-            };
-            if self.collapse.mail {
-                rows.region(shown, open, target, open);
-            }
         }
     }
 
@@ -1865,7 +1842,6 @@ impl Transcript {
             }
             let pieces = self.group();
             self.assemble(&pieces, width, &mut rows);
-            self.render_monitor_readings(&mut rows, width);
             self.cache.last = pieces;
             let mut finished = rows.finish_with_deadlines(width, self.cache.timed.as_mut());
             self.saved

@@ -245,6 +245,10 @@ const EDITIONS: &[&[&str]] = &[
     ],
     &["Opening a chat skips extra input checks and draws the rotating logos one frame at a time."],
     &["In fullscreen, Quip skips redraws for offscreen timestamps until you scroll back."],
+    &[
+        "Consecutive readings from one monitor show the latest result and time.",
+        "Click [+] to see every reading in that group.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

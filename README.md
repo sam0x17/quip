@@ -216,7 +216,7 @@ For a reminder or a recurring check, ask a saved chat to schedule one. For examp
 
 For a short watch, ask a saved chat to “Monitor request counts once a minute for 30 minutes. Show successes and failures for each account.” Quip runs the first check immediately. The chat shows how long ago the latest reading arrived and when the next check is due. You can keep chatting throughout.
 
-Each nonblank output line appears as a **Monitor event** with its UTC receipt time. Expand a reading to see the line and job ID. Quip normally replies when a reading changes or a problem appears, then summarizes the watch at the end. You can also ask for a comment on every reading. A busy chat can respond to several readings together. Use `/ps` to find the monitor and `/stop JOB` to end just that watch.
+Each nonblank output line is one monitor event. Consecutive events from the same job share one row showing the latest reading, UTC receipt time, job ID and event count. Click **[+]** to see the readings in order with individual timestamps. If long lines end in **…**, widen the terminal to see more. A chat step or another monitor starts a new group. Quip normally replies when a reading changes or a problem appears, then summarizes the watch at the end. You can also ask for a comment on every reading. A busy chat can respond to several readings together. Use `/ps` to find the monitor and `/stop JOB` to end just that watch.
 
 Monitors last up to 30 minutes or 120 events. Closing the terminal leaves them running. A daemon restart interrupts them. For checks that need to survive a restart or run for longer, ask for a wake timer. Between turns, `quip status` shows which chats are monitoring, which have a wake scheduled, and which have a wake due.
 
@@ -380,7 +380,7 @@ In `/model`, type to search or use **↑** and **↓** to browse. The checkmark 
 
 To change only the active model’s reasoning level, open `/effort` or set it directly with `/effort high`. To adjust the context window, press **End** from the level list to reach **Context**, then use **←** or **→**. Where **GPU Allocation** is available, **Tab** switches to it from either step without applying your choices.
 
-On a managed model, the picker shows **Chat window** and **Agent window** together when space allows. A child normally uses the parent’s model with its own context size. Pinning 1M for the chat leaves the child’s window unchanged. Use `/agents` to check how many more agents can run.
+On a managed model, the picker shows **Chat window** and **Agent window** together when space allows. A child normally uses the parent’s model with its own context size. The size beside its name is its window limit. A request for `full` can give the child a larger window than the parent, so they may need to take turns. Use `/agents` to check how many more agents can run.
 
 Press **Enter** to save a window change. Quip shows the old and new sizes in the chat. A response already streaming or a tool already running can finish. The next model request uses the new window, even after a tool call in the same turn. Quip also resizes requests still waiting for a slot. A smaller window may trigger compaction.
 

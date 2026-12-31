@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- Consecutive events from one monitor show the latest reading with its UTC
+  timestamp, job ID and event count. Click **[+]** to expand that group.
+  A chat step or a different job separates groups.
+
 - In `/settings`, search for `skills` to manage Claude plugin skills, built-in
   skills and a list of disabled skill names. Changes apply on the next turn.
 - Each named wake and one-shot timer starts a separate turn with its ID.

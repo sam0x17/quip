@@ -4,6 +4,17 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The transcript groups adjacent readings by monitor job. A chat step
+or a different job separates groups. Each group shows the latest reading
+and its UTC receipt time to the second. Opening it shows the original
+lines with individual receipt times. A reading keeps its identity as it
+moves from the pending mailbox to saved history. The grouping changes
+only the display. Older records without a receipt omit the time.
+
+The spawn tool now tells the model to respect requests to keep work in
+the main chat and to use the default agent window for routine work.
+Requesting `full` can exceed the parent’s window and reduce concurrency.
+
 In fullscreen, an idle chat schedules completion time updates for the
 transcript items in view. Scrolling or resizing refreshes elapsed times
 using the original finish timestamps. A partially visible item counts
