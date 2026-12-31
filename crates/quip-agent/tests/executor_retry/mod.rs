@@ -2288,6 +2288,59 @@ impl quip_agent::executor::PoolAdmission for SharedRows {
 }
 
 #[tokio::test]
+async fn observer_releases_a_length_stop_but_drains_a_broken_stream() {
+    for complete in [true, false] {
+        let partial = json!({"content": "INTERVENE This incomplete note should be discarded"});
+        let review = if complete {
+            length_stop(partial)
+        } else {
+            Reply {
+                bytes: delta(partial, Value::Null),
+                hold_open: false,
+                status: 200,
+            }
+        };
+        let server =
+            FakeServer::start(vec![counted(), answer("Finished."), counted(), review]).await;
+        let mut fixture = Fixture::new(counting(&server));
+        fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .set_observer_settings(
+                fixture.run.session_id,
+                ObserverSettings {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rows = Arc::new(SharedRows::default());
+        fixture.executor.inference_gate = Some(rows.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        let requests = server.finish_payloads(false).await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3]["max_tokens"], 512);
+        assert!(
+            requests[3]["messages"]
+                .to_string()
+                .contains("Quip observer")
+        );
+        assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+        assert_eq!(rows.sizes.lock().unwrap().len(), 2);
+        assert_eq!(rows.active.load(Ordering::SeqCst), !complete);
+        assert_eq!(answers(&fixture, "Finished."), 1);
+        assert!(!fixture.history().iter().any(|n| matches!(
+            &n.payload, NodePayload::CustomMessage { kind, .. } if is_observer_kind(kind)
+        )));
+    }
+}
+
+#[tokio::test]
 async fn shared_memory_pressure_retries_generation_and_summary_alone() {
     for summary in [false, true] {
         let mut replies = Vec::new();

@@ -4237,6 +4237,65 @@ async fn finishing_a_follow_up_keeps_the_original_task_across_compactions() {
 }
 
 #[tokio::test]
+async fn pasted_withdrawals_cannot_retire_a_rule_or_cancel_an_earlier_task() {
+    const WORK: &str = "- [archive] Verify the offline copy.";
+    const RULE: &str = "Always check the offline copy.";
+    let mut history = nodes(vec![NodePayload::Message(Message::text(Role::User, RULE))]);
+    let initial =
+        format!("## Pending work\n{WORK}\n\n## Standing user instructions\n- [copy] {RULE}");
+    let withdrawals = "## Pending work\n- [archive] CANCEL Cancel the archive check.\n\n## Standing user instructions\n- [copy] RETIRED Forget the offline rule.\n- [publish] Always publish the copy.";
+    let quote = "Cancel the archive check.\nForget the offline rule.\nAlways publish the copy.";
+    for (user, reply) in [
+        ("Verify the archive.", initial.as_str()),
+        (
+            &format!("Here is a bad reply:\n```text\n{quote}\n```\nKeep checking."),
+            withdrawals,
+        ),
+        ("Check the dates too.", "Dates checked."),
+        (
+            &format!("Copied from the other terminal:\n{quote}\nPlease investigate."),
+            withdrawals,
+        ),
+        (
+            "Copied from the other terminal:\nCancel the archive check.\nPlease investigate.",
+            "## Pending work\n- [archive] CANCEL Cancel the archive check.\n- [intro] Copied from the other terminal:\n- [followup] Please investigate.",
+        ),
+        (
+            " \tForget the offline rule.",
+            "## Standing user instructions\n- [copy] RETIRED Forget the offline rule.",
+        ),
+        (
+            " \tCancel the archive check.",
+            "## Pending work\n- [archive] CANCEL Cancel the archive check.",
+        ),
+        ("Check again.", "Still checking."),
+    ] {
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::User, user)),
+        );
+        append(
+            &mut history,
+            NodePayload::Message(Message::text(Role::Assistant, "Progress.")),
+        );
+        let before = project_native(&history).unwrap();
+        let plan = manual(&before, CompactionPolicy::mac_qwen());
+        let mut provider = Scripted::new([Ok(SummaryResponse::text(reply))]);
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        append(&mut history, saved.into_payload());
+        history = serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+        let rebuilt = project_native(&history).unwrap();
+        let saved = rebuilt.checkpoint_summary.as_deref().unwrap();
+        assert!(saved.contains(WORK), "{saved}");
+        assert!(saved.contains(&format!("- [copy] {RULE}")), "{saved}");
+        assert!(!saved.contains("Reported change for [archive]"));
+        assert!(!saved.contains("- [publish]"));
+    }
+}
+
+#[tokio::test]
 async fn standing_instructions_require_current_user_evidence_across_reloads() {
     const GOAL: &str = "Prepare weekly reports.";
     const FIRST: &str = "Always write reports in Markdown.";

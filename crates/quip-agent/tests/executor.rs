@@ -142,6 +142,10 @@ type ChainFailure = (bool, fn() -> quip_store::StoreError);
 type CommandHook = (fn(&Command) -> bool, Box<dyn FnOnce(&mut Store) + Send>);
 
 impl Journal for MemoryJournal {
+    fn observer_settings(&self, session: SessionId) -> JournalFuture<'_, ObserverSettings> {
+        Box::pin(async move { self.store.lock().unwrap().observer_settings(session) })
+    }
+
     fn advance_input(
         &self,
         lease: RunLease,

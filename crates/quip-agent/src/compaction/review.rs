@@ -66,21 +66,24 @@ where
         return assemble_review_checkpoint(plan, summary, &[]);
     }
 
+    // An already active rule can precede a lost one in the same message,
+    // even if the reviewer only proposes the missing rule.
+    let cited = rules.iter().chain(&active).map(|(_, line)| *line).collect();
     // The normal merge checks the visible prefix. Exclude the entire
     // projection here, in particular the live tail and any kept messages
     // whose original nodes predate the previous checkpoint.
     let visible: HashSet<_> = plan.projection.message_source_ids().collect();
     let mut evidence = vec![Evidence::Missing; rules.len()];
     let matches = |content: &[ContentBlock]| {
-        let mut found = Vec::new();
-        if let [ContentBlock::Text { text, .. }] = content {
-            for (i, (_, proposed)) in rules.iter().enumerate() {
-                if text.lines().any(|line| line.trim() == *proposed) {
-                    found.push(i);
-                }
-            }
-        }
-        found
+        let [ContentBlock::Text { text, .. }] = content else {
+            return Vec::new();
+        };
+        let (direct, _) = facts::direct_rules(text, &cited);
+        rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, line))| direct.contains(line).then_some(i))
+            .collect()
     };
     let invalid = || CompactionError::InvalidProjection("cannot verify earlier user instructions");
     let mut edits = HashMap::new();

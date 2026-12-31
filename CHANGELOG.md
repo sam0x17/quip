@@ -1417,6 +1417,14 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Quip checks the surrounding user message before treating a line as a
+  cancellation or standing instruction during compaction and memory review.
+  This protects open work when you paste an example from another chat.
+- Observer can review an edit to `MEMORY.md` made in the same step as a
+  successful `agent_wait`. The parent stays asleep until its next wake.
+- When the provider confirms a review hit its output limit, Quip discards
+  the partial reply and frees the slot for queued work. A broken connection
+  still requires the worker to finish draining.
 - Observer can flag missed work again when a queued follow-up starts.
   A memory edit no longer displaces a progress or final review. Failed
   reviews wait for the next edit. If your message interrupts a review,

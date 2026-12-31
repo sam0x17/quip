@@ -98,6 +98,63 @@ fn memory_path(first: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn a_memory_write_beside_a_registered_wait_gets_reviewed_without_waking_the_parent() {
+    const OLD: &str = "- Build using version one";
+    const CURRENT: &str = "- Build using version two now replaces version one";
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Remember the version and wait.").await;
+    let (mut stream, first) = wire(&listener).await;
+    let path = memory_path(&first);
+    let args = json!({"path":path, "content":format!("{OLD}\n{CURRENT}\n")});
+    let timer = json!({"kind":"timer","timeout_seconds":3600});
+    let calls = json!({"tool_calls":[
+        {"index":0,"id":"save","type":"function","function":{"name":"write","arguments":args.to_string()}},
+        {"index":1,"id":"wait","type":"function","function":{"name":"agent_wait","arguments":timer.to_string()}}
+    ]});
+    reply(
+        &mut stream,
+        &(delta(calls, json!("tool_calls")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    assert!(
+        review["messages"]
+            .to_string()
+            .contains("Current memory excerpt")
+    );
+    let edit = json!({"old":OLD, "new":"", "evidence":CURRENT});
+    say(&mut stream, &format!("EDIT {edit}")).await;
+    expect_completion(&mut client, &run, &listener).await;
+    let calls = invocations(&mut client, run.id).await;
+    assert_eq!(calls.len(), 2);
+    let wait = calls.iter().find(|c| c.name == "agent_wait").unwrap();
+    assert_eq!(
+        wait.outcome.as_ref().unwrap().structured_content["waiting"],
+        true
+    );
+    assert_eq!(fs::read_to_string(path).unwrap().trim_end(), CURRENT);
+    let nodes = history(&mut client, session.active_branch).await;
+    assert_eq!(
+        notes(&nodes),
+        ["Observer for memory: Condensed MEMORY.md after the latest edit."]
+    );
+    let action = ClientAction::GetMailboxSummary {
+        session_id: session.id,
+        gent_secrets: false,
+    };
+    assert!(matches!(
+        ask(&mut client, action).await,
+        ServerResult::MailboxSummary(summary) if summary.timer == Some(wait.id)
+    ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_memory_write_gets_one_edit_pass_before_the_parent_resumes() {
     const OLD: &str = "- Build using version one";
     const CURRENT: &str = "- Build using version two now replaces version one";

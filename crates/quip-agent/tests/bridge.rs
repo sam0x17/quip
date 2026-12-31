@@ -1092,6 +1092,54 @@ async fn observer_review_rechecks_consent_after_pool_settlement_before_dispatch(
 }
 
 #[tokio::test]
+async fn a_capped_summary_tool_fragment_is_rejected_but_releases_its_slot() {
+    use quip_agent::{
+        compaction::{SummaryFailure, SummaryProvider},
+        executor::PoolAdmission,
+    };
+    use quip_models::{EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Pool(AtomicBool);
+    impl PoolAdmission for Pool {
+        fn prepare(&self, _: SessionId, _: bool) {}
+        fn begin(&self, _: u64, _: u64) -> Result<(), ModelError> {
+            assert!(!self.0.swap(true, Ordering::SeqCst));
+            Ok(())
+        }
+        fn end(&self, error: Option<&mut ModelError>) {
+            assert!(error.is_none());
+            assert!(self.0.swap(false, Ordering::SeqCst));
+        }
+    }
+
+    let fragment = serde_json::json!({"tool_calls":[{"index":0,"id":"draft","type":"function",
+        "function":{"name":"read","arguments":"{"}}]});
+    let event =
+        serde_json::json!({"choices":[{"index":0,"delta":fragment,"finish_reason":"length"}]});
+    let reply =
+        quip_test_support::http::Reply::sse(vec![format!("data: {event}\n\ndata: [DONE]\n\n")]);
+    let server = quip_test_support::provider::FakeProvider::start(vec![reply]).await;
+    let provider = OpenAiProvider::new(
+        EndpointConfig::new(&server.endpoint()).unwrap(),
+        ProviderProfile::qwen_omlx("local-qwen4"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .into();
+    let pool = Pool(AtomicBool::new(false));
+    let mut summary = ProviderSummarizer::new(&provider);
+    summary.pool = Some(&pool);
+    let result = summary
+        .review_observer(observer_request(), Box::pin(async { true }))
+        .unwrap()
+        .await;
+    assert!(matches!(result, Err(SummaryFailure::InvalidRequest(_))));
+    assert_eq!(server.finish().await.len(), 1);
+    assert!(!pool.0.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_tools() {
     use quip_agent::compaction::{
         Cancellation, CompactionPolicy, CompactionReason, FixedContextCosts, plan_compaction,

@@ -226,6 +226,11 @@ const EDITIONS: &[&[&str]] = &[
         "Observer can flag missed work again when a queued follow-up starts.",
         "Your message takes priority when Observer is reviewing a memory edit.",
     ],
+    &[
+        "Compaction checks for pasted examples before dropping a task or changing a rule.",
+        "Observer reviews memory edits even when the same step starts a wait.",
+        "A review that reaches its output limit frees the slot for the next request.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

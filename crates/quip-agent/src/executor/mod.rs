@@ -375,6 +375,22 @@ pub trait PoolAdmission: Send + Sync {
     fn end(&self, error: Option<&mut ModelError>);
 }
 
+/// A validated length stop leaves the worker available even when the
+/// caller must discard the incomplete response. An interrupted transport
+/// still needs to drain, including when it has already sent text.
+fn settle_generation(pool: &dyn PoolAdmission, generation: &mut Generation) {
+    match generation {
+        Generation::Complete(_) => pool.end(None),
+        Generation::Interrupted { partial, error }
+            if error.kind == ErrorKind::Truncated
+                && partial.finish_reason == Some(quip_models::FinishReason::Length) =>
+        {
+            pool.end(None);
+        }
+        Generation::Interrupted { error, .. } => pool_refusal(pool, error),
+    }
+}
+
 /// A terminal capacity refusal ends a stream. A transport loss or a
 /// cancellation instead leaves the reservation for backend drain.
 pub(crate) fn pool_refusal(pool: &dyn PoolAdmission, error: &mut ModelError) {
@@ -1267,10 +1283,15 @@ impl Executor {
                 _ => false,
             };
             let finishing = std::mem::take(&mut observer.finishing);
-            if finishing
-                && !prior_tools.waiting
-                && !reported
-                && Box::pin(self.observe_boundary(lease, loaded, &mut observer, true, &stop))
+            let review = if prior_tools.waiting && !continuing && observer.has_memory() {
+                Some(observer::Boundary::Wait)
+            } else if finishing && !prior_tools.waiting && !reported {
+                Some(observer::Boundary::Answer)
+            } else {
+                None
+            };
+            if let Some(boundary) = review
+                && Box::pin(self.observe_boundary(lease, loaded, &mut observer, boundary, &stop))
                     .await?
                     == observer::Outcome::Resume
             {
@@ -1358,8 +1379,14 @@ impl Executor {
                     !continuing && lease.epoch == 1 && goal_prompt.is_none() && !goal_attempt,
                 )
             {
-                match Box::pin(self.observe_boundary(lease, loaded, &mut observer, false, &stop))
-                    .await?
+                match Box::pin(self.observe_boundary(
+                    lease,
+                    loaded,
+                    &mut observer,
+                    observer::Boundary::Next,
+                    &stop,
+                ))
+                .await?
                 {
                     observer::Outcome::Continue => {}
                     observer::Outcome::Resume => {
@@ -2636,17 +2663,7 @@ impl Executor {
                     Generation::Interrupted { partial, .. } => partial.usage.generation = sample,
                 }
                 if let Some(pool) = pool {
-                    match &mut generation {
-                        Generation::Complete(_) => pool.end(None),
-                        Generation::Interrupted { partial, error }
-                            if error.kind == ErrorKind::Truncated
-                                && partial.finish_reason
-                                    == Some(quip_models::FinishReason::Length) =>
-                        {
-                            pool.end(None);
-                        }
-                        Generation::Interrupted { error, .. } => pool_refusal(pool, error),
-                    }
+                    settle_generation(pool, &mut generation);
                 }
                 if let Some(secrets) = self.secrets.as_deref() {
                     generation.scrub(secrets);
