@@ -334,12 +334,53 @@ mod tests {
         assert!(wide.contains("147.9tok/s combined"), "{wide}");
         assert_eq!(wide.matches("tok/s").count(), 1);
         assert!(!drawn_screen(&mut app, 52, 24).contains("tok/s"));
+        app.pending_context = Some("Compacted · awaiting count");
+        for width in 40..=120 {
+            let screen = drawn_screen(&mut app, width, 24);
+            let stats = screen.lines().last().unwrap();
+            assert_eq!(
+                stats.contains("tok/s"),
+                stats.contains("147.9tok/s combined"),
+                "{width}: {stats}"
+            );
+            if width == 85 {
+                assert!(stats.contains("147.9tok/s combined"), "{stats}");
+            }
+        }
+        app.pending_context = None;
         app.update(Update::MailboxSummary {
             session_id: id,
             summary: None,
         });
         let solo = drawn_screen(&mut app, 180, 24);
         assert!(solo.contains("100.0tok/s") && !solo.contains("combined"));
+    }
+
+    #[test]
+    fn idle_countdown_keeps_usage_counters_before_the_first_speed_sample() {
+        let mut app = attached();
+        let state = installed_state(&app);
+        chat_model_update(&mut app, &state, None);
+        read(&mut app, vec![reply(usage(40, 101, 0, 0))]);
+        app.update(Update::ModelLoad {
+            session_id: state.session_id,
+            model: state.display.model.clone(),
+            load: quip_types::ModelLoad::Idle {
+                remaining_ms: 297_000,
+            },
+            observed: std::time::Instant::now(),
+        });
+        for width in 100..=150 {
+            let screen = drawn_screen(&mut app, width, 24);
+            let stats = screen.lines().last().unwrap();
+            assert!(stats.contains("↑40 ↓101"), "{width}: {stats}");
+            if width >= 119 {
+                assert!(
+                    stats.contains("automatically unloading in"),
+                    "{width}: {stats}"
+                );
+            }
+        }
     }
 
     #[test]

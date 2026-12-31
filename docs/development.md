@@ -352,7 +352,7 @@ turns included, so a saved change applies from the next turn without a
 restart, and a running turn keeps the policy it started with. `/compact`
 reads it when it starts, so it keeps the saved recent tail and gives way to
 the automatic reserve as a turn does. The ceilings `/model` offers, the
-budget a Claude Code or Codex import is fitted to, and the footer's ` (auto)`
+budget a Claude Code or Codex import is fitted to, and the footer's ` (auto-compact)`
 follow the saved settings as well. The chat model state and
 `GetDisplayProfile` report the policy as `context_policy`: whether compaction
 is automatic, the trigger, and for the reserve and the recent tail the tokens
@@ -827,7 +827,7 @@ model** reads `none` or `N configured` and opens the pages that set
 describes. **Resume goals after restart** is
 `[goals].resume_after_restart`. A save of context or thinking settings reports
 `Settings saved. New turns use them.` and reads the daemon's display profile
-again, so the footer's ` (auto)` follows at once; a save of only the goals
+again, so the footer's ` (auto-compact)` follows at once; a save of only the goals
 setting reports `Settings saved. Goal recovery uses it at the next daemon
 start.`
 
@@ -11933,7 +11933,7 @@ keys alone, and **Discard changes and close** does not undo them.
 
 Each change applies at once and is saved at once, one save at a time, and a
 newer change to a key replaces its save that has not started. Automatic
-compaction changes the footer's `(auto)` and the next turn's compaction, Block
+compaction changes the footer's `(auto-compact)` and the next turn's compaction, Block
 images the next model request, Editor padding and Autocomplete rows the editor
 and its menu, and Show thinking the transcript. The double-Escape action and
 the tree filter apply when they are next used. Quiet startup changes the
@@ -14599,7 +14599,7 @@ journal-only daemon at 104x38 and 40x18 in fullscreen and 80x32 in regular
 mode, toggles checkboxes with Space and, in fullscreen, a click, writes
 `auto_update = false` and removes it when the box is checked again, keeps two
 comments, and sees **Show thinking** saved before **Save and apply changes**.
-`immediate` checks the rows that save at once: the footer's ` (auto)` going
+`immediate` checks the rows that save at once: the footer's ` (auto-compact)` going
 and coming back, each **Terminal interface** row written to `[ui]`, the
 editor two columns in and three completion rows once the panel closes, TUI
 mode switching to regular and back with its status, and a level for the

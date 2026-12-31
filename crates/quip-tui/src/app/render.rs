@@ -2029,7 +2029,7 @@ impl App {
                 usage.cache_read as f64 / prompt as f64 * 100.0
             ));
         }
-        let (context, auto) = self.effective_profile().map_or((0, false), |profile| {
+        let (context, auto_compact) = self.effective_profile().map_or((0, false), |profile| {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
@@ -2039,15 +2039,15 @@ impl App {
             context_meter(used, context, self.continuous_meter())
         };
         let reading_model = !self.show_default_model && self.models.state().is_none();
-        let context_stat = if let Some(reason) = self.pending_context {
-            reason.to_owned()
+        let (mut context_stat, show_compaction) = if let Some(reason) = self.pending_context {
+            (reason.to_owned(), false)
         } else if reading_model {
-            "…".to_owned()
+            ("…".to_owned(), false)
         } else if context == 0 {
-            "?/0".to_owned()
+            ("?/0".to_owned(), false)
         } else {
-            let auto = if auto { " (auto)" } else { "" };
-            format!("{:.1}%{auto}", used as f64 / context as f64 * 100.0)
+            let percent = used as f64 / context as f64 * 100.0;
+            (format!("{percent:.1}%"), auto_compact)
         };
         let window = footer_context_window(context);
         let current = self.models.footer_model();
@@ -2094,14 +2094,16 @@ impl App {
             Some(super::models::LoadLabel::Idle(time)) if width > 80 => Some(time.as_str()),
             _ => None,
         };
+        // With a meter, one space follows it and one separates the model.
+        // Without it both spaces separate the model. Count both so the
+        // "combined" qualifier always fits with its rate.
         let mut reserved = prefix.width()
             + counters.width()
             + usize::from(!counters.is_empty())
             + meter.width()
-            + usize::from(!meter.spans.is_empty())
+            + 2
             + context_stat.width()
             + window.width()
-            + 1
             + if window.is_empty() { 0 } else { 3 };
         // Reserve speed alongside the ordinary counters before spending
         // spare columns on the unload timer or the longer model name.
@@ -2110,6 +2112,7 @@ impl App {
             .as_ref()
             .filter(|summary| !summary.active_agents.is_empty())
             .and_then(|summary| summary.combined_milli_tokens_per_second);
+        let model_width = safe_text(&model).width();
         if let Some(speed) = combined
             .map(|milli| format!(" {}tok/s combined", format_rate(milli as f64 / 1000.0)))
             .or_else(|| {
@@ -2117,19 +2120,17 @@ impl App {
                     .rate(self.models.profile())
                     .map(|rate| format!(" {}tok/s", format_rate(rate)))
             })
+            && reserved + model_width + speed.width() <= width
         {
-            let needed = reserved + safe_text(&model).width() + speed.width();
-            if needed <= width {
-                counters.push_str(&speed);
-                reserved += speed.width();
-                if let Some(time) = idle {
-                    let extra = " • ".width() + IDLE_COUNTDOWN.width() + time.width();
-                    if needed + extra <= width {
-                        reserved += extra;
-                    } else {
-                        idle = None;
-                    }
-                }
+            counters.push_str(&speed);
+            reserved += speed.width();
+        }
+        if let Some(time) = idle {
+            let extra = " • ".width() + IDLE_COUNTDOWN.width() + time.width();
+            if reserved + model_width + extra <= width {
+                reserved += extra;
+            } else {
+                idle = None;
             }
         }
         let fits = |name: &str| reserved + safe_text(name).width() <= width;
@@ -2148,12 +2149,19 @@ impl App {
         model = qualified
             .or_else(|| expanded.filter(|name| fits(name)))
             .unwrap_or(model);
+        model = safe_text(&model);
+        // The policy is independent of the window. Give the model and
+        // live counters priority over this optional label.
+        const COMPACTION: &str = " (auto-compact)";
+        if show_compaction && reserved + model.width() + COMPACTION.width() <= width {
+            context_stat.push_str(COMPACTION);
+        }
         model.insert_str(0, prefix);
         let stats = footer_stats(
             &counters,
             meter,
             &context_stat,
-            &safe_text(&model),
+            &model,
             &window,
             idle,
             width,
@@ -3307,11 +3315,6 @@ fn footer_stats(
     let show_meter =
         !meter.spans.is_empty() && meter.width() + 1 + gauge.width() + right_width < width;
     let meter_width = if show_meter { meter.width() + 1 } else { 0 };
-    let gauge = if gauge.width() + window.width() + 2 > width {
-        gauge.strip_suffix(" (auto)").unwrap_or(gauge)
-    } else {
-        gauge
-    };
     let gauge = if gauge.width() + window.width() + 2 <= width {
         gauge
     } else if window.is_empty() {
@@ -3475,13 +3478,67 @@ fn queued_update_tracks_jobs_without_waiting_for_another_service_poll() {
 }
 
 #[test]
+fn footer_compaction_label_is_independent_of_the_window_choice() {
+    use super::tests::{attached, chat_model_update, model_state};
+    let mut app = attached();
+    let mut state = model_state(&app);
+    for (pin, window) in [(Some(524_288), "512K"), (None, "1M")] {
+        for automatic in [true, false] {
+            state.preferences.revision += 1;
+            state.preferences.context_tokens = pin;
+            state.display.context_tokens = pin.unwrap_or(state.context_limit);
+            state.display.automatic_compaction = automatic;
+            chat_model_update(&mut app, &state, None);
+            let stats = app.footer(120)[1].to_string();
+            assert!(stats.ends_with(window), "{stats}");
+            assert_eq!(stats.contains("% (auto-compact)"), automatic, "{stats}");
+            assert!(!stats.contains("(auto)"), "{stats}");
+        }
+    }
+}
+
+#[test]
+fn footer_drops_the_compaction_label_before_the_meter_or_model() {
+    use super::tests::{attached, chat_model_update, model_state};
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.preferences.context_tokens = Some(524_288);
+    state.display.context_tokens = 524_288;
+    chat_model_update(&mut app, &state, None);
+    for width in 0..=180 {
+        let stats = app.footer(width)[1].to_string();
+        assert!(stats.width() <= usize::from(width), "{width}: {stats}");
+        if width >= 4 {
+            assert!(stats.ends_with("512K"), "{width}: {stats}");
+        }
+        if width >= 10 {
+            assert!(stats.contains("0.0%"), "{width}: {stats}");
+        }
+        if stats.contains("auto") {
+            assert!(stats.contains("0.0% (auto-compact)"), "{width}: {stats}");
+            assert!(
+                stats.starts_with('◖') && stats.ends_with("high • 512K"),
+                "{stats}"
+            );
+        }
+    }
+    app.pending_context = Some("Compacted · awaiting count");
+    let pending = app.footer(120)[1].to_string();
+    assert!(pending.starts_with("Compacted · awaiting count"));
+    assert!(
+        !pending.contains("auto") && pending.ends_with("512K"),
+        "{pending}"
+    );
+}
+
+#[test]
 fn context_stays_at_column_zero_as_usage_counters_change() {
     for counters in ["", "↑3", "↑56 ↓10 R162M W12k CH80.0%", "counting… ↑3 ↓2"] {
         let stats = |width| {
             footer_stats(
                 counters,
                 context_meter(1, 2, false),
-                "50.0% (auto)",
+                "50.0%",
                 "Qwen4 • high",
                 "256K",
                 None,
@@ -3489,14 +3546,14 @@ fn context_stays_at_column_zero_as_usage_counters_change() {
             )
             .to_string()
         };
-        let prefix = "◖        ◗ 50.0% (auto)";
+        let prefix = "◖        ◗ 50.0%";
         let wide = stats(80);
         assert!(wide.starts_with(&format!("{prefix} {counters}")), "{wide}");
         assert!(wide.ends_with("Qwen4 • high • 256K"));
         let exact = stats(prefix.width() + 1 + "Qwen4 • high • 256K".width());
         assert_eq!(exact, format!("{prefix} Qwen4 • high • 256K"));
         let narrow = stats(exact.width() - 1);
-        assert!(narrow.starts_with("50.0% (auto) "), "{narrow}");
+        assert!(narrow.starts_with("50.0% "), "{narrow}");
         assert!(!narrow.contains(['◖', '◗']));
     }
 }
@@ -3520,7 +3577,7 @@ fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
                 footer_stats(
                     "↑56 ↓10 R162M W12k CH80.0%",
                     context_meter(1, 2, false),
-                    "50.0% (auto)",
+                    "50.0%",
                     model,
                     "256K",
                     idle,
@@ -3531,7 +3588,7 @@ fn idle_timer_keeps_the_context_meter_and_window_at_narrow_widths() {
             assert!(line.width() <= width);
             let text = line.to_string();
             let suffix = format!("{model} • 256K • automatically unloading in 4:57");
-            let prefix = "◖        ◗ 50.0% (auto)";
+            let prefix = "◖        ◗ 50.0%";
             if width <= 80 || width < prefix.width() + 1 + suffix.width() {
                 assert_eq!(line, stats(None), "{width} {text}");
             } else {
@@ -3576,7 +3633,7 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
         let line = footer_stats(
             "↑56 ↓10",
             context_meter(235, 1000, false),
-            "23.5% (auto)",
+            "23.5%",
             "長いモデル • high",
             "256K",
             None,
@@ -3590,14 +3647,8 @@ fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
         if width >= 11 {
             assert!(text.contains("23.5%"), "{width}: {text}");
         }
-        if width >= 18 {
-            assert!(text.contains("23.5% (auto)"), "{width}: {text}");
-        }
         if text.contains(['◖', '◗', '▊', '░']) || width >= 60 {
-            assert!(
-                text.starts_with("◖        ◗ 23.5% (auto)"),
-                "{width}: {text}"
-            );
+            assert!(text.starts_with("◖        ◗ 23.5%"), "{width}: {text}");
             assert!(
                 text.ends_with("長いモデル • high • 256K"),
                 "{width}: {text}"

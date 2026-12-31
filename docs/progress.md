@@ -4,6 +4,11 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The footer separates the automatic compaction setting from the chat’s
+context choice. A pinned window can show `(auto-compact)`. While the
+chat awaits a new count, a combined generation rate and its qualifier
+appear or disappear together.
+
 `/update` starts an explicit check from the terminal and keeps the
 current turn running. With SSH the same command checks the local
 installation and the attached host over a separate authenticated

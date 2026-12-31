@@ -5424,7 +5424,7 @@ mod tests {
             "Model: qwen-standard · effort low · context 256K"
         );
         let footer = app.inline_document(120, 32).last().unwrap().to_string();
-        assert!(footer.contains("% (auto)"), "{footer}");
+        assert!(footer.contains("% (auto-compact)"), "{footer}");
         assert!(
             footer.trim_end().ends_with("qwen-standard • low • 256K"),
             "{footer}"

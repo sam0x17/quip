@@ -315,15 +315,23 @@ async fn connect_replaces_a_lost_forward_and_stops_on_close() {
     let root = tempfile::tempdir().unwrap();
     let record = root.path().join("attempts");
     // Stand in for the forwarding process. The first attempt exits and
-    // the replacement waits on the private lifetime pipe.
+    // the replacement waits on the private lifetime pipe. Once the test
+    // sees the second attempt it can shut down and remove the directory,
+    // so don't start a helper that might still be reading the file.
     let mut command = Command::new("/bin/sh");
     command
         .kill_on_drop(true)
         .arg("-c")
-        .arg(r#"echo attempt >> "$1"; test "$(wc -l < "$1")" -gt 1 || exit 1; echo QUIP_SSH_READY; exec cat >/dev/null"#)
+        .arg(
+            r#"if test ! -e "$1"; then echo attempt > "$1"; exit 1; fi
+echo attempt >> "$1"
+echo QUIP_SSH_READY
+exec cat >/dev/null"#,
+        )
         .arg("fixture")
         .arg(&record)
-        .stdin(Stdio::piped()).stdout(Stdio::piped());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
     let initial = Forward::start(&mut command).unwrap();
     let (stop, stopped) = oneshot::channel();
     let (_request, requested) = mpsc::channel(1);

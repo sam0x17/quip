@@ -21,4 +21,4 @@
                                                                      │  ⣿⣇ ⢤⣬⡻
 ─────────────────────────────────────────────────────────────────────╯  ⠉⠻⠿⠿⠿⠿⠄
 Tester • /work/fixture/project (main)
-◖        ◗ 0.0% (auto)                                   local-qwen4 • high • 1M
+◖        ◗ 0.0% (auto-compact)                           local-qwen4 • high • 1M

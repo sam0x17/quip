@@ -3560,7 +3560,7 @@ enabled = true
 
     /// The panel reads the running daemon's display profile, and a save of
     /// `[context]` or `[thinking]` returns the profile with it, so the
-    /// footer's ` (auto)` and the context page follow the save at once.
+    /// footer's ` (auto-compact)` and the context page follow the save at once.
     #[tokio::test]
     async fn a_context_save_returns_the_daemons_new_display_profile() {
         use quip_types::ContextClamp;

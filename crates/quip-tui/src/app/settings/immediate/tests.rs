@@ -953,7 +953,7 @@ async fn the_default_project_trust_row_cycles_and_saves_at_once() {
     assert!(trust_reads(&mut sent).is_empty());
 }
 
-/// Automatic compaction changes the footer's `(auto)` at once, and a saved
+/// Automatic compaction changes the footer's `(auto-compact)` at once, and a saved
 /// change reads the chat's model state again.
 #[tokio::test]
 async fn automatic_compaction_changes_the_footer_at_once() {

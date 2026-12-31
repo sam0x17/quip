@@ -991,7 +991,7 @@ journal format or the library APIs.
   would take and the context policy at its own ceiling: whether compaction
   is automatic, the trigger, and the reserve and recent tail in effect and
   as configured. `GetDisplayProfile` reports the daemon's, and the footer's
-  ` (auto)` follows a saved change at once.
+  ` (auto-compact)` follows a saved change at once.
 - `/settings` shows the inference backend, the context policy and its
   budgets, the default thinking level, the thinking level per model, goal
   recovery, MCP servers and extensions.
@@ -1082,6 +1082,9 @@ journal format or the library APIs.
 
 ### Changed
 
+- The footer says `(auto-compact)` when automatic compaction is on.
+  The label gives way to the context size and speed on narrow screens.
+  A combined rate always keeps its `combined` label.
 - Mac performance reports require clear power and thermal readings
   before Quip compares a run with its baseline.
 - When a chat opens, Quip draws the first logo position and prepares
