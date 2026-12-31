@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- In `/settings`, search for `skills` to manage Claude plugin skills, built-in
+  skills and a list of disabled skill names. Changes apply on the next turn.
 - Each named wake and one-shot timer starts a separate turn with its ID.
   Timers created after resuming a copied chat work there too. Transferring
   a chat does not copy its active schedules.
@@ -1417,6 +1419,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Quip keeps the original Markdown when a character is too wide to display
+  in a narrow column. Selecting the replacement cell copies that character.
+- Skill discovery now accepts all 1,024 disabled names allowed in settings.
+  Previously, saving more than 512 could prevent discovery on the next turn.
 - Observer keeps pending work and rules intact across issue numbers,
   indented examples and nested Markdown headings in `MEMORY.md`.
 - Quip reuses the layout of the update box while you type. The dismiss

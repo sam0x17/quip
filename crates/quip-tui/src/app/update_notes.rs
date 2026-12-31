@@ -235,6 +235,10 @@ const EDITIONS: &[&[&str]] = &[
         "Issue numbers and nested headings no longer cut short a protected section in MEMORY.md.",
         "Quip reuses the update box layout while you type.",
     ],
+    &[
+        "Search /settings for skills to manage sources and disable individual skills.",
+        "Copying a narrow message keeps characters that were too wide to display.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

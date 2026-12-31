@@ -868,8 +868,8 @@ a separate file.
 | Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
 | Browser | `lightpanda` | **Lightpanda browsing** | `immediate` |
 | Custom prompt | `system_prompt` | **System prompt additions** | `next_turn` |
-| Skills | `skills.enabled`, `codex`, `claude`, `user`, `project`, `additional_dirs` | **Skill discovery** and the four sources below it, **Additional skill directories** | `next_turn` |
-| Plugin, built-in and disabled skills | `skills.claude_plugins`, `builtin`, `disabled_skills` | none: the file or `quip settings set` | `next_turn` |
+| Skills | `skills.enabled`, `codex`, `claude`, `user`, `project`, `additional_dirs` | **Skill discovery** and the Codex, Claude, user and project sources, **Additional skill directories** | `next_turn` |
+| Plugin, built-in and disabled skills | `skills.claude_plugins`, `builtin`, `disabled_skills` | **Claude plugin skills**, **Built-in skills**, **Disabled skills** | `next_turn` |
 | Context policy | `[context]` | **Context policy** | `next_turn` |
 | Local Qwen safeguards | `[reasoning]` | Thinking budget, llama.cpp loop guard and loop window in **Context policy** | `next_use` |
 | Default thinking level | `thinking.default` | **Default thinking** | `next_turn` |
@@ -10552,8 +10552,12 @@ languages and large blocks keep a plain code style.
 Quip copies Markdown source from the displayed preview. Select a whole
 table to keep its pipes and alignment row, or a whole code block to keep
 its fences, language and indentation. Soft wraps and terminal decorations
-stay out of the clipboard. Quip has no control over a terminal emulator's
-own screen selection.
+stay out of the clipboard. When a character is too wide for its column,
+Quip displays `�`. Selecting that cell copies the original character when
+Quip can trace it to the preview. If the final block reaches the 4,096-row
+limit and the mapping is uncertain, Quip copies the displayed text to avoid
+including unseen content. A terminal emulator’s own selection copies what
+the terminal displays.
 
 In tool output, a copy joins wrapped lines, keeps indentation and omits
 box borders, line numbers, folded text and status labels. A diff keeps
@@ -13004,7 +13008,21 @@ starts, without a daemon restart. The terminal's startup listing counts the
 same skills, and Ctrl+O lists them under `[Skills]` and each skill whose name
 an earlier source took under `[Skill warnings]`.
 
-Quip ships two skills. `conversation-transfer` drives `quip session external
+In `/settings`, search for `skills`. **Claude plugin skills** takes effect
+when **Claude skills** is on. Use **Built-in skills** to turn Quip’s own
+skills on or off. To hide individual skills, open **Disabled skills**
+and enter one exact name per line. Names are case-sensitive. Remove a name
+to allow that skill again if its source is enabled. The list holds up to
+1,024 names of up to 256 bytes each, including skills that are currently
+absent. Disabled names do not take up any of the 512 default catalog slots.
+
+The default limit of 128 non-project skill roots includes additional
+directories, enabled user and tool directories, installed plugin roots,
+explicit paths and the built-in directory. If enabling another source
+exceeds that limit, remove an unused directory or disable another source.
+
+Quip ships three skills. `gent` covers chat registration, messaging, file
+sharing and dashboards. `conversation-transfer` drives `quip session external
 list`, `quip session import --from` and `quip session export --to`
 ([guide](interchange.md)). `theme-authoring` creates, edits and installs
 terminal themes (see [Theme files](#theme-files)) and checks each change with
@@ -13021,7 +13039,7 @@ through a temporary file and a rename, and only when the bytes on disk differ.
 The root is per version, so a file that an earlier build of the same version
 shipped and a later one dropped stays behind unread, and a new version starts
 a new root. Discovery searches that root after every other one, so a skill of
-your own with either name replaces the built-in one without a warning, and
+your own with the same name replaces the built-in one without a warning, and
 the frontmatter keeps to the Agent Skills fields (`name`, `description`,
 `license`, `compatibility`, string `metadata`). As with any skill, only the
 name, description and path enter the system prompt; the theme skill's

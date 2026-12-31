@@ -764,6 +764,34 @@ fn companion_skills_are_absent_from_shared_roots_aliases_and_explicit_files() {
 }
 
 #[test]
+fn disabled_names_do_not_consume_the_active_skill_budget() {
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/hidden", "hide-me");
+    fixture.skill(".codex/skills/visible", "show-me");
+    let mut settings = SkillSettings {
+        disabled_skills: (1..1024).map(|i| format!("missing-{i}")).collect(),
+        ..Default::default()
+    };
+    settings.disabled_skills.push("hide-me".into());
+    for limits in [
+        DiscoveryLimits::default(),
+        DiscoveryLimits {
+            max_skills: 1,
+            ..Default::default()
+        },
+    ] {
+        let catalog = discover(&fixture.paths, &settings, &limits).unwrap();
+        assert_eq!(catalog.skills.len(), 1);
+        assert_eq!(catalog.skills[0].name, "show-me");
+    }
+    settings.disabled_skills.push("extra".into());
+    assert!(matches!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default()),
+        Err(SkillError::Configuration(_))
+    ));
+}
+
+#[test]
 fn companion_skills_never_claim_names_or_count_against_the_skill_limit() {
     let fixture = Fixture::new();
     fixture.raw(

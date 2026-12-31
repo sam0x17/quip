@@ -77,6 +77,36 @@ fn main_search_uses_labels_and_activates_only_matching_rows() {
 }
 
 #[test]
+fn skill_sources_and_exclusions_are_searchable_on_the_prompt_tab() {
+    let (_, mut modal) = fixture(false);
+    for (query, row) in [
+        ("claude plugin", MainRow::ClaudePluginSkills),
+        ("built-in", MainRow::BuiltinSkills),
+        ("disabled skills", MainRow::DisabledSkills),
+    ] {
+        modal.switch_tab(Tab::Tools);
+        modal.paste(query);
+        assert!(!modal.main_rows().contains(&row));
+        modal.switch_tab(Tab::Prompt);
+        modal.paste(query);
+        assert_eq!(modal.main_rows()[0], row);
+        modal.key(key(KeyCode::Enter));
+        if row == MainRow::DisabledSkills {
+            modal.paste("private-name");
+            modal.key(key(KeyCode::Enter));
+            assert_eq!(option(&modal, row), "Disabled skills: 1");
+        }
+        assert_eq!(modal.main_rows()[modal.selected], row);
+    }
+    assert!(!modal.draft.builtin_skills && !modal.draft.claude_plugin_skills);
+    assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
+    assert_eq!(modal.draft.disabled_skills, ["private-name"]);
+    modal.switch_tab(Tab::All);
+    modal.paste("private-name");
+    assert!(modal.main_rows().is_empty());
+}
+
+#[test]
 fn an_empty_search_result_has_no_click_or_keyboard_action() {
     let (host, mut modal) = fixture(false);
     modal.paste("missing\nsetting");

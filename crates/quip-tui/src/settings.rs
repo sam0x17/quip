@@ -41,13 +41,18 @@ pub struct Draft {
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
+    /// Claude plugin discovery also requires Claude skills to be enabled.
+    pub claude_plugin_skills: bool,
     /// The user roots: `~/.quip/skills`, the compatible agent directory's
     /// `skills` and `~/.agents/skills`.
     pub user_skills: bool,
     /// The chat's project roots: `.quip/skills`, the legacy project
     /// directory's `skills` and each `.agents/skills` up to the Git root.
     pub project_skills: bool,
+    pub builtin_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
+    /// Exact names excluded from all sources at discovery.
+    pub disabled_skills: Vec<String>,
     /// `[context]`: automatic compaction and the budgets it keeps.
     /// `auto_compaction` saves at once, outside the draft, so a host saves
     /// the draft without it.

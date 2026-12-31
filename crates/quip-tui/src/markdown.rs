@@ -139,10 +139,16 @@ pub(crate) fn render_cached(
             if let Some(cache) = cache {
                 cache.blocks.clear();
             }
-            wrap(
-                Cells::plain(Span::styled(source, style.patch(options.text))),
-                width,
-            )
+            // A parser limit displays the sanitized source literally.
+            // There is no hidden syntax, but a row limit can still hide
+            // the tail, so only map a complete rendering.
+            let mut cells = Cells::plain(Span::styled(source.clone(), style.patch(options.text)));
+            cells.spell(0, 0..source.len());
+            let mut lines = wrap(cells, width);
+            if !lines.unmapped && lines.len() < MAX_ROWS {
+                copy::Document::attach(text, &source, &[], &mut lines);
+            }
+            lines
         }
     };
     if lines.is_empty() {
@@ -306,9 +312,8 @@ impl<'a> Within<'a> {
 struct Rows {
     lines: Vec<Line<'static>>,
     sources: Vec<RowSource>,
-    /// A grapheme could not fit in a single column. Byte offsets after
-    /// its placeholder need the plain displayed-text fallback.
-    substituted: bool,
+    /// A source span could not be matched to the drawn cells.
+    unmapped: bool,
     /// Top-level blocks whose end or byte offsets are uncertain.
     /// Keep their visible spelling without discarding adjacent Markdown.
     plain_blocks: Vec<PlainBlock>,
@@ -339,13 +344,44 @@ impl Rows {
         self.sources.push(source);
     }
 
+    /// A clipped plain paragraph has no delimiters to reconstruct. Keep
+    /// its source only if the rows cover a contiguous prefix, apart from
+    /// whitespace dropped on a wrap. Stop at the last drawn character.
+    fn visible_prefix(&self, source: &str, node: &Node<'_>) -> Option<usize> {
+        if self.unmapped
+            || !matches!(node.event, Event::Start(Tag::Paragraph))
+            || !node
+                .children
+                .iter()
+                .all(|n| matches!(n.event, Event::Text(_) | Event::SoftBreak))
+        {
+            return None;
+        }
+        let mut end = node.range.start;
+        for piece in self
+            .sources
+            .iter()
+            .flat_map(|row| row.pieces.as_deref().unwrap_or_default())
+        {
+            if !source
+                .get(end..piece.source.start)?
+                .bytes()
+                .all(|b| b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            end = piece.source.end;
+        }
+        (end > node.range.start && end <= node.range.end).then_some(end)
+    }
+
     fn truncate(&mut self, rows: usize) {
         self.lines.truncate(rows);
         self.sources.truncate(rows);
     }
 
     fn append(&mut self, other: &mut Self) {
-        self.substituted |= other.substituted;
+        self.unmapped |= other.unmapped;
         self.lines.append(&mut other.lines);
         self.sources.append(&mut other.sources);
     }
@@ -456,9 +492,17 @@ impl Renderer<'_> {
                     last.rows.end = lines.sources.len();
                 }
                 let end = lines.len() + next.len();
-                if next.substituted || end == MAX_ROWS {
+                if end == MAX_ROWS
+                    && let Some(stop) = next.visible_prefix(self.source, first)
+                {
+                    // Suppress the hidden suffix, which has no screen rows.
+                    lines.plain_blocks.push(PlainBlock {
+                        rows: end..end,
+                        source: stop..self.source.len(),
+                    });
+                } else if next.unmapped || end == MAX_ROWS {
                     // At the row limit, later blocks have no rows at all.
-                    // A substitution affects only the current block.
+                    // A failed mapping affects only the current block.
                     let source_end = if end == MAX_ROWS {
                         self.source.len()
                     } else {
@@ -1375,7 +1419,7 @@ impl Renderer<'_> {
                 .zip(&widths)
                 .map(|(cell, &width)| {
                     let cell = wrap(cell, width);
-                    rows.substituted |= cell.substituted;
+                    rows.unmapped |= cell.unmapped;
                     cell.lines.into_iter().zip(cell.sources)
                 })
                 .collect();
@@ -1590,8 +1634,11 @@ impl Segment {
 }
 
 fn wrap(cells: Cells, width: usize) -> Rows {
-    let mut rows = wrap_cells(&cells, width);
-    cells.attach(&mut rows);
+    let mut substitutions = Vec::new();
+    let mut rows = wrap_cells(&cells, width, &mut substitutions);
+    if cells.attach(&mut rows, &substitutions).is_none() {
+        rows.unmapped = true;
+    }
     rows
 }
 
@@ -1685,7 +1732,15 @@ fn sourced_row(line: Segment, source: RowSource) -> (Line<'static>, RowSource) {
     (line, RowSource { links, ..source })
 }
 
-fn wrap_cells(cells: &Cells, width: usize) -> Rows {
+/// Only replacements made by the wrapper have provenance. A literal
+/// replacement character is ordinary text, even on the same row.
+struct Substitution {
+    row: usize,
+    byte: usize,
+    original_len: usize,
+}
+
+fn wrap_cells(cells: &Cells, width: usize, substitutions: &mut Vec<Substitution>) -> Rows {
     let mut rows = Rows::default();
     let mut first_row = 0;
     let mut dropped = 0;
@@ -1739,7 +1794,7 @@ fn wrap_cells(cells: &Cells, width: usize) -> Rows {
         if token.width <= width {
             token.write(cells, &mut line);
         } else {
-            split_word(&mut rows, &mut line, cells, &token, width);
+            split_word(&mut rows, &mut line, cells, &token, width, substitutions);
             if rows.len() == MAX_ROWS {
                 break;
             }
@@ -1753,15 +1808,18 @@ fn wrap_cells(cells: &Cells, width: usize) -> Rows {
     rows
 }
 
-fn split_word(rows: &mut Rows, line: &mut Segment, cells: &Cells, token: &Token, width: usize) {
+fn split_word(
+    rows: &mut Rows,
+    line: &mut Segment,
+    cells: &Cells,
+    token: &Token,
+    width: usize,
+    substitutions: &mut Vec<Substitution>,
+) {
     for (text, style, link) in token.parts(cells) {
         for grapheme in text.graphemes(true) {
-            let symbol = if grapheme.width() > width {
-                rows.substituted = true;
-                "�"
-            } else {
-                grapheme
-            };
+            let oversized = grapheme.width() > width;
+            let symbol = if oversized { "�" } else { grapheme };
             if line.width + symbol.width() > width {
                 let (row, source) = sourced_row(
                     std::mem::take(line),
@@ -1774,6 +1832,13 @@ fn split_word(rows: &mut Rows, line: &mut Segment, cells: &Cells, token: &Token,
             }
             if rows.len() == MAX_ROWS {
                 return;
+            }
+            if oversized {
+                substitutions.push(Substitution {
+                    row: rows.len(),
+                    byte: line.cells.spelling.bytes,
+                    original_len: grapheme.len(),
+                });
             }
             line.push(symbol, style, link);
         }

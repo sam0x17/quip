@@ -9,6 +9,10 @@ use crate::ThinkingLevel;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{collections::BTreeMap, fmt};
 
+/// Saved exclusions can include skills that are no longer installed.
+pub const MAX_DISABLED_SKILLS: usize = 1024;
+/// Each disabled skill name is matched exactly as stored.
+pub const MAX_DISABLED_SKILL_NAME_BYTES: usize = 256;
 /// The largest `[context]` token override. Larger values are refused rather
 /// than clamped, so a typo cannot silently mean "everything".
 pub const MAX_CONTEXT_OVERRIDE_TOKENS: u64 = 1 << 24;

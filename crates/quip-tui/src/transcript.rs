@@ -2617,14 +2617,13 @@ impl Rows {
     fn plain_preview(&mut self, text: &str, width: u16, style: Style) {
         let first = self.pushed;
         let columns = if width >= 4 { width - 2 } else { width.max(1) };
-        let text = saved::fit_graphemes(text, usize::from(columns));
-        let expanded = text.replace('\t', "    ");
-        self.padded(&expanded, width, style, style, false);
+        let preview = saved::PlainPreview::new(text, usize::from(columns));
+        self.padded(&preview.expanded, width, style, style, false);
         let kept = (self.pushed - first).min(self.rows.len());
         let start = self.rows.len() - kept;
         saved::plain_copy(
-            &text,
-            Some(&expanded),
+            preview,
+            true,
             self.rows
                 .range(start..)
                 .zip(self.sources.range_mut(start..)),

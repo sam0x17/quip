@@ -44,8 +44,10 @@ impl Tab {
                     Model | Instances | Memory | Probe | Gpus | IdleUnload | OsReserve
                     | Backend | Context | Thinking | ModelThinking => Self::Model,
                     Prompt | InspectPrompt | AdvertisedSkills | RefreshPrompt | SkillDiscovery
-                    | CodexSkills | ClaudeSkills | UserSkills | ProjectSkills
-                    | SkillDirectories => Self::Prompt,
+                    | CodexSkills | ClaudeSkills | ClaudePluginSkills | UserSkills
+                    | ProjectSkills | BuiltinSkills | SkillDirectories | DisabledSkills => {
+                        Self::Prompt
+                    }
                     Lightpanda | Agents | Gent | McpServers | Extensions | ResumeGoals => {
                         Self::Tools
                     }

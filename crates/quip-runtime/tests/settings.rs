@@ -1467,6 +1467,19 @@ fn journal_only_configuration_does_not_resolve_an_execution_helper() {
 }
 
 #[test]
+fn every_saved_disabled_name_reaches_skill_discovery() {
+    let mut settings = Settings::default();
+    settings.skills.disabled_skills = (0..1024).map(|i| format!("disabled-{i}")).collect();
+    let saved = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
+    assert_eq!(
+        saved.skills.skill_settings().disabled_skills,
+        settings.skills.disabled_skills
+    );
+    settings.skills.disabled_skills.push("extra".into());
+    assert!(settings.to_toml().is_err());
+}
+
+#[test]
 fn persisted_execution_and_skill_preferences_reach_the_executor() {
     let mut settings = Settings {
         execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {

@@ -938,7 +938,7 @@ pub struct SkillPreferences {
     /// Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub project: bool,
-    /// The skills shipped with Quip (`conversation-transfer` and
+    /// The skills shipped with Quip (`conversation-transfer`, `gent` and
     /// `theme-authoring`). Written only when turned off, so older releases
     /// still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
@@ -1164,7 +1164,9 @@ impl Settings {
                 "Lightpanda idle timeout must be positive",
             ));
         }
-        if self.skills.additional_dirs.len() > 128 || self.skills.disabled_skills.len() > 1024 {
+        if self.skills.additional_dirs.len() > 128
+            || self.skills.disabled_skills.len() > quip_types::MAX_DISABLED_SKILLS
+        {
             return Err(SettingsError::Invalid(
                 "skill preferences exceed their item limit",
             ));
@@ -1183,7 +1185,10 @@ impl Settings {
             }
         }
         for name in &self.skills.disabled_skills {
-            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            if name.is_empty()
+                || name.len() > quip_types::MAX_DISABLED_SKILL_NAME_BYTES
+                || name.chars().any(char::is_control)
+            {
                 return Err(SettingsError::Invalid(
                     "disabled skill names must be nonempty and bounded",
                 ));

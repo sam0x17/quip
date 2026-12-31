@@ -738,9 +738,11 @@ fn raw_markdown_distinguishes_literal_and_display_replacement_characters() {
     assert_eq!(drawn.copy_all(), format!("**before** �\n\n{table}"));
     assert_eq!(drawn.copy_table(), table);
 
-    // A wide grapheme cannot fit in one column. Keep the fallback safe.
+    // Only the screen substitutes the grapheme. Hidden comments stay
+    // out of both copies, even next to the placeholder.
     let narrow = Drawn::new(&[text(Role::User, "**界**<!-- hidden -->x")], 1);
-    assert_eq!(narrow.copy_all(), "�x");
+    assert!(narrow.screen().join("").contains('�'));
+    assert_eq!(narrow.copy_all(), "**界**x");
 }
 
 #[test]
@@ -791,7 +793,7 @@ fn raw_markdown_wide_table_cells_keep_their_graphemes_and_surrounding_formatting
 #[test]
 fn raw_markdown_narrow_table_omits_comments_and_keeps_code_literals() {
     let source = "| A | B |\n|---|---|\n| *界<!--hidden-->* | `<!--literal-->` |";
-    for width in [8, 9, 10, 11, 60] {
+    for width in [1, 8, 9, 10, 11, 60] {
         let drawn = Drawn::new(&[text(Role::Assistant, source)], width);
         let screen = drawn.screen().join("");
         assert!(!screen.contains("hidden"), "{screen}");
@@ -845,6 +847,52 @@ fn raw_markdown_preserves_complete_blocks_before_the_row_limit() {
 }
 
 #[test]
+fn raw_markdown_keeps_wide_characters_inside_a_clipped_literal_paragraph() {
+    let source = format!(
+        "{}A🌳B{}\n\n[missing](https://hidden.example)",
+        "x".repeat(200),
+        "y".repeat(crate::markdown::MAX_ROWS)
+    );
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, &source)], 1);
+        let left = drawn.find("A");
+        let right = drawn.find("B");
+        assert_eq!(drawn.copy(left, right), "A🌳B");
+        assert_eq!(drawn.copy(right, left), "A🌳B");
+        let copied = drawn.copy_all();
+        assert!(!copied.contains("missing") && !copied.contains("hidden.example"));
+        // The transcript can drop the first rows to leave space for its
+        // controls. Only the visible suffix of the rendered prefix belongs.
+        let prefix: String = source.chars().take(crate::markdown::MAX_ROWS).collect();
+        assert!(copied.contains("A🌳B") && prefix.ends_with(&copied));
+        let visible = drawn.screen();
+        for letter in ["x", "y"] {
+            assert_eq!(
+                copied.matches(letter).count(),
+                visible.iter().filter(|line| *line == letter).count()
+            );
+        }
+    }
+}
+
+#[test]
+fn raw_markdown_clipped_soft_break_stops_before_unseen_layout() {
+    let source = format!(
+        "{}W\tV\nA🌳B{}\n\n> :---:",
+        "x".repeat(200),
+        "y".repeat(crate::markdown::MAX_ROWS)
+    );
+    for role in [Role::Assistant, Role::User] {
+        let drawn = Drawn::new(&[text(role, &source)], 1);
+        let first = drawn.find("W");
+        let last = drawn.find("B");
+        assert_eq!(drawn.copy(first, last), "W\tV\nA🌳B");
+        assert_eq!(drawn.copy(last, first), "W\tV\nA🌳B");
+        assert!(!drawn.copy_all().contains(":---:"));
+    }
+}
+
+#[test]
 fn raw_markdown_selection_stops_before_clipped_quote_punctuation() {
     // The rules and their spacing fill the remaining rows. The last
     // quote is entirely off screen. Both contain only layout bytes.
@@ -869,10 +917,104 @@ fn raw_markdown_one_substitution_preserves_independent_blocks() {
     for role in [Role::Assistant, Role::User] {
         let drawn = Drawn::new(&[text(role, source)], 1);
         let copy = drawn.copy_all();
-        assert_eq!(copy, source.replace('界', "�"));
-        assert!(copy.contains('�') && !copy.contains('界'), "{copy}");
+        assert!(drawn.screen().join("").contains('�'));
+        assert_eq!(copy, source);
         assert!(copy.ends_with("*Y*"), "{copy}");
     }
+}
+
+#[test]
+fn raw_markdown_selected_placeholders_keep_only_their_own_source() {
+    let source = "**A👩‍💻B**<!--omit-->\x1b]0;private\x07�C";
+    for role in [Role::User, Role::Assistant] {
+        let drawn = Drawn::new(&[text(role, source)], 1);
+        assert!(drawn.screen().join("").contains("A�B�C"));
+        assert_eq!(drawn.copy_all(), "**A👩‍💻B**�C");
+        for (from, to, expected) in [
+            ("A", "B", "**A👩‍💻B**"),
+            ("A", "�", "A👩‍💻"),
+            ("�", "B", "👩‍💻B"),
+            ("B", "C", "B�C"),
+        ] {
+            let left = drawn.find(from);
+            let right = drawn.find(to);
+            assert_eq!(drawn.copy(left, right), expected);
+            assert_eq!(drawn.copy(right, left), expected);
+        }
+
+        // Deeper than the parser cap, the same selection comes from
+        // the literal fallback. Do not include the unselected prefix.
+        let deep = format!("{}A🌳B", "> ".repeat(40));
+        let fallback = Drawn::new(&[text(role, &deep)], 1);
+        assert_eq!(
+            fallback.copy(fallback.find("A"), fallback.find("B")),
+            "A🌳B"
+        );
+    }
+}
+
+#[test]
+fn raw_markdown_placeholder_sharing_a_row_does_not_shift_later_cells() {
+    // The Khmer symbol plus its combining mark occupies three columns.
+    // Its replacement shares a row with A but has a different byte length.
+    let source = "**A\u{17d8}\u{301}B**\n\n```txt\nD\u{17d8}\u{301}E\n```";
+    let (lines, sources, clipped) =
+        Transcript::new().assistant_preview_rows(source, "", false, None, 2);
+    assert!(!clipped);
+    for drawn in [
+        Drawn::new(&[text(Role::Assistant, source)], 2),
+        Drawn {
+            lines,
+            sources,
+            width: 2,
+        },
+    ] {
+        assert_eq!(drawn.copy_all(), source);
+        let left = drawn.find_end("A�");
+        let right = drawn.find("B");
+        assert_eq!(drawn.copy(left, right), "\u{17d8}\u{301}B");
+        assert_eq!(drawn.copy(right, left), "\u{17d8}\u{301}B");
+    }
+}
+
+#[test]
+fn raw_markdown_clipped_placeholders_keep_the_selected_tab_boundaries() {
+    let body = format!(
+        "gone👩‍💻{}A👩‍💻\tB🌳C\tD",
+        "\t\n".repeat(crate::markdown::MAX_ROWS)
+    );
+    let (lines, sources, clipped) =
+        Transcript::new().assistant_preview_rows(&body, "", false, None, 1);
+    assert!(clipped);
+    let drawn = Drawn {
+        lines,
+        sources,
+        width: 1,
+    };
+    let start = DocPoint::at(drawn.find("B").row - 2, 0);
+    let end = drawn.find("D");
+    assert_eq!(drawn.copy(start, end), "  B🌳C\tD");
+    assert_eq!(drawn.copy(end, start), "  B🌳C\tD");
+    assert_eq!(drawn.copy(drawn.find("A"), end), "A👩‍💻\tB🌳C\tD");
+
+    // With no tabs or trailing spaces a plain preview still needs
+    // the source of a placeholder sharing one of its rows.
+    let body = format!(
+        "{}A\u{17d8}\u{301}BC",
+        "x\n".repeat(crate::markdown::MAX_ROWS)
+    );
+    let (lines, sources, clipped) =
+        Transcript::new().assistant_preview_rows(&body, "", false, None, 2);
+    assert!(clipped);
+    let drawn = Drawn {
+        lines,
+        sources,
+        width: 2,
+    };
+    let start = drawn.find_end("A�");
+    let end = drawn.find("B");
+    assert_eq!(drawn.copy(start, end), "\u{17d8}\u{301}B");
+    assert_eq!(drawn.copy(end, start), "\u{17d8}\u{301}B");
 }
 
 #[test]
@@ -909,15 +1051,10 @@ fn raw_markdown_live_drag_distinguishes_empty_rows_spaces_and_tabs() {
             sources,
             width: width.into(),
         };
-        let expected = match width {
-            1 => tail.replace(['界', '\u{17d8}'], "�"),
-            2 | 4 => tail.replace('\u{17d8}', "�"),
-            _ => tail.to_owned(),
-        };
         let start = drawn.find("A");
         let end = drawn.find_end("D");
-        assert_eq!(drawn.copy(start, end), expected, "width {width}");
-        assert_eq!(drawn.copy(end, start), expected, "width {width}");
+        assert_eq!(drawn.copy(start, end), tail, "width {width}");
+        assert_eq!(drawn.copy(end, start), tail, "width {width}");
     }
 }
 

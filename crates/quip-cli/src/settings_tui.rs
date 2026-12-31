@@ -510,9 +510,12 @@ fn draft(settings: &Settings) -> Draft {
         skills_enabled: settings.skills.enabled,
         codex_skills: settings.skills.codex,
         claude_skills: settings.skills.claude,
+        claude_plugin_skills: settings.skills.claude_plugins,
         user_skills: settings.skills.user,
         project_skills: settings.skills.project,
+        builtin_skills: settings.skills.builtin,
         additional_skill_dirs: settings.skills.additional_dirs.clone(),
+        disabled_skills: settings.skills.disabled_skills.clone(),
         context: settings.context,
         thinking_default: settings.thinking.default,
         reasoning: settings.reasoning,
@@ -921,8 +924,14 @@ impl EditSession {
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
+        settings.skills.claude_plugins = draft.claude_plugin_skills;
         settings.skills.user = draft.user_skills;
         settings.skills.project = draft.project_skills;
+        settings.skills.builtin = draft.builtin_skills;
+        settings
+            .skills
+            .disabled_skills
+            .clone_from(&draft.disabled_skills);
         settings
             .skills
             .additional_dirs
@@ -2940,6 +2949,58 @@ url = "https://example.invalid/mcp"
         assert_eq!(error, SettingsError::Conflict.to_string());
     }
 
+    #[tokio::test]
+    async fn skill_control_saves_round_trip_and_detect_conflicting_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut initial = Settings::default();
+        initial
+            .skills
+            .additional_dirs
+            .push(root.path().join("skills"));
+        initial.skills.claude = false;
+        initial.skills.user = false;
+        let first = store.initialize(initial.clone()).unwrap();
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        let mut stale = SettingsSource.open(&paths).unwrap();
+        assert!(panel.draft.claude_plugin_skills && panel.draft.builtin_skills);
+        panel.draft.claude_plugin_skills = false;
+        panel.draft.builtin_skills = false;
+        panel.draft.disabled_skills = vec!["plugin:review".into(), "one name".into()];
+        // An independent change since the panel opened must survive.
+        initial.prompt_paths.push(root.path().join("prompts"));
+        store.update(&first.stamp, initial.clone()).unwrap();
+        let applied = panel.session.save(Some(panel.draft.clone())).await.unwrap();
+        assert!(applied.retry.is_none());
+        let saved = store.load().unwrap();
+        let mut expected = initial.skills.clone();
+        expected.builtin = false;
+        expected.claude_plugins = false;
+        expected
+            .disabled_skills
+            .clone_from(&panel.draft.disabled_skills);
+        assert_eq!(saved.settings.skills, expected);
+        assert_eq!(saved.settings.prompt_paths, initial.prompt_paths);
+        assert!(saved.toml.contains("builtin = false"));
+        let mut reopened = SettingsSource.open(&paths).unwrap();
+        assert!(reopened.draft == panel.draft);
+        stale.draft.disabled_skills.push("other".into());
+        assert_eq!(
+            stale.session.save(Some(stale.draft)).await.err().unwrap(),
+            SettingsError::Conflict.to_string()
+        );
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+        reopened.draft.builtin_skills = true;
+        reopened.draft.claude_plugin_skills = true;
+        reopened.draft.disabled_skills.clear();
+        reopened.session.save(Some(reopened.draft)).await.unwrap();
+        let restored = store.load().unwrap();
+        assert_eq!(restored.settings.skills, initial.skills);
+        assert!(!restored.toml.contains("builtin ="));
+    }
+
     #[test]
     fn managed_draft_validates_capacity_without_mutating_service_configuration() {
         let root = tempfile::tempdir().unwrap();
@@ -3165,6 +3226,9 @@ url = "https://example.invalid/mcp"
         let mut edit = SettingsSource.open(&paths).unwrap();
         edit.draft.system_prompt = "Use the project style.".into();
         edit.draft.codex_skills = false;
+        edit.draft.claude_plugin_skills = false;
+        edit.draft.builtin_skills = false;
+        edit.draft.disabled_skills.push("review".into());
         assert_eq!(
             edit.session.save(Some(edit.draft)).await.unwrap().message,
             "Settings saved. New turns use them."
@@ -3178,6 +3242,8 @@ url = "https://example.invalid/mcp"
         let (_, status) = connect(&paths).await.unwrap();
         assert_eq!(status.identity.instance_id, daemon.instance);
         let saved = store.load().unwrap();
+        assert!(!saved.settings.skills.claude_plugins && !saved.settings.skills.builtin);
+        assert_eq!(saved.settings.skills.disabled_skills, ["review"]);
         assert_eq!(
             status.settings.unwrap().hot,
             Some(saved.stamp.to_revision())

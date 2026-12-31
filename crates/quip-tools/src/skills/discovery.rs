@@ -175,8 +175,11 @@ pub fn discover_selected(
     if !settings.enabled {
         return Ok(catalog);
     }
+    // Exclusions do not occupy catalog slots. Accept every saved list and
+    // preserve the larger allowance for callers with custom discovery limits.
+    let max_disabled = limits.max_skills.max(quip_types::MAX_DISABLED_SKILLS);
     if settings.additional_dirs.len() > limits.max_roots
-        || settings.disabled_skills.len() > limits.max_skills
+        || settings.disabled_skills.len() > max_disabled
     {
         return Err(SkillError::Configuration(
             "too many configured skill paths or disabled names",

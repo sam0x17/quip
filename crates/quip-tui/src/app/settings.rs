@@ -121,9 +121,12 @@ enum MainRow {
     SkillDiscovery,
     CodexSkills,
     ClaudeSkills,
+    ClaudePluginSkills,
     UserSkills,
     ProjectSkills,
+    BuiltinSkills,
     SkillDirectories,
+    DisabledSkills,
     Context,
     Thinking,
     ModelThinking,
@@ -144,7 +147,7 @@ enum MainRow {
 
 const SEARCH_LIMIT: usize = 4096;
 
-const MAIN_ROWS: [MainRow; 30] = [
+const MAIN_ROWS: [MainRow; 33] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
@@ -158,9 +161,12 @@ const MAIN_ROWS: [MainRow; 30] = [
     MainRow::SkillDiscovery,
     MainRow::CodexSkills,
     MainRow::ClaudeSkills,
+    MainRow::ClaudePluginSkills,
     MainRow::UserSkills,
     MainRow::ProjectSkills,
+    MainRow::BuiltinSkills,
     MainRow::SkillDirectories,
+    MainRow::DisabledSkills,
     MainRow::Context,
     MainRow::Thinking,
     MainRow::ModelThinking,
@@ -390,6 +396,7 @@ enum Mode {
 enum Field {
     Prompt,
     Directories,
+    DisabledSkills,
     ModelAlias,
     IdleTimeout,
     OsReserve,
@@ -405,6 +412,32 @@ struct Edit {
     editor: Editor,
 }
 
+/// Skill discovery compares exact names, including spaces in quoted
+/// frontmatter. Bound allocations before validating the complete draft.
+fn disabled_skill_names(value: &str) -> Result<Vec<String>, String> {
+    use quip_types::{MAX_DISABLED_SKILL_NAME_BYTES, MAX_DISABLED_SKILLS};
+
+    let mut names = Vec::new();
+    for (index, name) in value.lines().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        if names.len() == MAX_DISABLED_SKILLS {
+            return Err(format!(
+                "Enter at most {MAX_DISABLED_SKILLS} disabled skill names."
+            ));
+        }
+        if name.len() > MAX_DISABLED_SKILL_NAME_BYTES || name.chars().any(char::is_control) {
+            return Err(format!(
+                "Line {} needs a name of at most {MAX_DISABLED_SKILL_NAME_BYTES} bytes without control characters.",
+                index + 1
+            ));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
 impl Field {
     fn title(self) -> String {
         match self {
@@ -412,6 +445,9 @@ impl Field {
                 "System instructions appended to Quip's default prompt (empty restores default)"
             }
             Self::Directories => "Additional skill directories, one absolute path per line",
+            Self::DisabledSkills => {
+                "Disabled skills, one exact name per line (leave empty to clear)"
+            }
             Self::ModelAlias => "Model alias served by the external inference backend",
             Self::IdleTimeout => IDLE_TITLE,
             Self::OsReserve => "Memory for the OS and other apps (0–99%)",
@@ -448,6 +484,7 @@ impl Modal {
         let kind = match edit.field {
             Field::Prompt => "settings-prompt",
             Field::Directories => "settings-directories",
+            Field::DisabledSkills => "settings-disabled-skills",
             Field::ModelAlias => "settings-alias",
             Field::IdleTimeout => "settings-timeout",
             Field::OsReserve => "settings-reserve",
@@ -1032,6 +1069,8 @@ impl Modal {
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
                     MainRow::ClaudeSkills => Some(&mut self.draft.claude_skills),
+                    MainRow::ClaudePluginSkills => Some(&mut self.draft.claude_plugin_skills),
+                    MainRow::BuiltinSkills => Some(&mut self.draft.builtin_skills),
                     MainRow::UserSkills => Some(&mut self.draft.user_skills),
                     MainRow::ProjectSkills => Some(&mut self.draft.project_skills),
                     MainRow::ResumeGoals => Some(&mut self.draft.goals.resume_after_restart),
@@ -1118,6 +1157,7 @@ impl Modal {
                 MainRow::Prompt if self.long_prompt() => return Effect::EditPrompt,
                 MainRow::Prompt => self.edit(Field::Prompt),
                 MainRow::SkillDirectories => self.edit(Field::Directories),
+                MainRow::DisabledSkills => self.edit(Field::DisabledSkills),
                 MainRow::Nested(section, index) => {
                     // Opening a search hit lets the user inspect its description
                     // before taking a second action to change the value.
@@ -1139,6 +1179,8 @@ impl Modal {
                 | MainRow::SkillDiscovery
                 | MainRow::CodexSkills
                 | MainRow::ClaudeSkills
+                | MainRow::ClaudePluginSkills
+                | MainRow::BuiltinSkills
                 | MainRow::UserSkills
                 | MainRow::ProjectSkills
                 | MainRow::ResumeGoals
@@ -1279,6 +1321,16 @@ impl Modal {
             self.changed_search();
         }
         if let Mode::Edit(edit) = &mut self.mode {
+            // The editor strips terminal escapes and other controls. Dropping
+            // those bytes in an exact name could disable a different skill.
+            if matches!(edit.field, Field::DisabledSkills)
+                && text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            {
+                self.error = Some("Skill names cannot contain control characters.".into());
+                return;
+            }
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
                     Field::IdleTimeout
@@ -1705,6 +1757,7 @@ impl Modal {
     fn edit(&mut self, field: Field) {
         let value = match field {
             Field::Prompt => self.draft.system_prompt.clone(),
+            Field::DisabledSkills => self.draft.disabled_skills.join("\n"),
             Field::Directories => self
                 .draft
                 .additional_skill_dirs
@@ -1746,6 +1799,13 @@ impl Modal {
         let mut candidate = self.draft.clone();
         match edit.field {
             Field::Prompt => candidate.system_prompt = value.to_owned(),
+            Field::DisabledSkills => match disabled_skill_names(value) {
+                Ok(names) => candidate.disabled_skills = names,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
             Field::Directories => {
                 let mut seen = HashSet::new();
                 candidate.additional_skill_dirs = value
@@ -2038,6 +2098,18 @@ impl Modal {
             MainRow::SkillDiscovery => checkbox("Skill discovery", self.draft.skills_enabled),
             MainRow::CodexSkills => checkbox("Codex skills", self.draft.codex_skills),
             MainRow::ClaudeSkills => checkbox("Claude skills", self.draft.claude_skills),
+            MainRow::ClaudePluginSkills => checkbox(
+                if self.draft.claude_skills {
+                    "Claude plugin skills"
+                } else {
+                    "Claude plugin skills (requires Claude skills)"
+                },
+                self.draft.claude_plugin_skills,
+            ),
+            MainRow::BuiltinSkills => checkbox("Built-in skills", self.draft.builtin_skills),
+            MainRow::DisabledSkills => {
+                format!("Disabled skills: {}", self.draft.disabled_skills.len())
+            }
             MainRow::UserSkills => checkbox("User skills", self.draft.user_skills),
             MainRow::ProjectSkills => checkbox("Project skills", self.draft.project_skills),
             MainRow::SkillDirectories => format!(
@@ -2766,6 +2838,9 @@ impl Draft {
             skills_enabled,
             codex_skills,
             claude_skills,
+            claude_plugin_skills,
+            builtin_skills,
+            disabled_skills,
             user_skills,
             project_skills,
             additional_skill_dirs,
@@ -3431,6 +3506,8 @@ mod tests {
                 skills_enabled: true,
                 codex_skills: true,
                 claude_skills: true,
+                claude_plugin_skills: true,
+                builtin_skills: true,
                 user_skills: true,
                 project_skills: true,
                 ..Draft::default()
@@ -3618,6 +3695,7 @@ mod tests {
             [
                 "[✔]  Codex skills",
                 "[✔]  Claude skills",
+                "[✔]  Claude plugin skills",
                 "[✔]  User skills",
                 "[✔]  Project skills",
             ]
@@ -3851,6 +3929,102 @@ mod tests {
         assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    #[test]
+    fn a_plugin_preference_survives_toggling_claude_skills() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::ClaudeSkills);
+        assert_eq!(
+            option(&modal, MainRow::ClaudePluginSkills),
+            "[✔]  Claude plugin skills (requires Claude skills)"
+        );
+        select_row(&mut modal, MainRow::ClaudePluginSkills);
+        assert!(!modal.draft.claude_plugin_skills && !modal.draft.claude_skills);
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(modal.draft.claude_plugin_skills && !modal.draft.claude_skills);
+        select_row(&mut modal, MainRow::ClaudeSkills);
+        assert_eq!(
+            option(&modal, MainRow::ClaudePluginSkills),
+            "[✔]  Claude plugin skills"
+        );
+    }
+
+    #[test]
+    fn disabled_skill_edits_keep_exact_names_and_support_cancel_and_clear() {
+        let (host, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::DisabledSkills);
+        modal.paste("Case\r\n\r\n one name \r\nCase\n雪\n");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(
+            modal.draft.disabled_skills,
+            ["Case", " one name ", "Case", "雪"]
+        );
+        assert_eq!(
+            option(&modal, MainRow::DisabledSkills),
+            "Disabled skills: 4"
+        );
+        select_row(&mut modal, MainRow::DisabledSkills);
+        let (editor, kind) = modal.input_editor().unwrap();
+        assert_eq!(kind, "settings-disabled-skills");
+        assert_eq!(editor.text(), "Case\n one name \nCase\n雪");
+        modal.paste("changed");
+        modal.key(key(KeyCode::Esc));
+        assert_eq!(modal.draft.disabled_skills.last().unwrap(), "雪");
+        select_row(&mut modal, MainRow::DisabledSkills);
+        let characters = modal.input_editor().unwrap().0.text().chars().count();
+        for _ in 0..characters {
+            modal.key(key(KeyCode::Backspace));
+        }
+        modal.key(key(KeyCode::Enter));
+        assert!(modal.draft == host.initial);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_disabled_skill_names_leave_the_editor_open_and_the_draft_intact() {
+        let (host, mut modal) = fixture(false);
+        for (input, detail) in [
+            (format!("ok\n{}", "é".repeat(129)), "Line 2"),
+            ("one\ttwo".into(), "Line 1"),
+            ("name\n".repeat(1025), "1024"),
+        ] {
+            select_row(&mut modal, MainRow::DisabledSkills);
+            modal.paste(&input);
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.error.as_deref().unwrap().contains(detail));
+            assert_eq!(modal.input_editor().unwrap().0.text(), input);
+            assert!(modal.draft == host.initial);
+            modal.key(key(KeyCode::Esc));
+        }
+        select_row(&mut modal, MainRow::DisabledSkills);
+        modal.paste("re\0view");
+        assert!(modal.error.as_deref().unwrap().contains("control"));
+        assert!(modal.input_editor().unwrap().0.is_empty());
+        modal.key(key(KeyCode::Esc));
+        let boundary = "é".repeat(128);
+        select_row(&mut modal, MainRow::DisabledSkills);
+        modal.paste(&"name\n".repeat(1023));
+        modal.paste(&boundary);
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.disabled_skills.len(), 1024);
+        assert_eq!(modal.draft.disabled_skills[1023], boundary);
+    }
+
+    #[test]
+    fn partial_save_refreshes_only_unchanged_skill_preferences() {
+        let (host, mut modal) = fixture(false);
+        let mut saved = host.initial.clone();
+        saved.builtin_skills = false;
+        saved.claude_plugin_skills = false;
+        saved.disabled_skills = vec!["theirs".into()];
+        modal.draft.disabled_skills = vec!["ours".into()];
+        modal.draft.refresh_unchanged(&modal.original, &saved);
+        assert!(!modal.draft.claude_plugin_skills && !modal.draft.builtin_skills);
+        assert_eq!(modal.draft.disabled_skills, ["ours"]);
+        modal.draft.disabled_skills.clear();
+        modal.draft.refresh_unchanged(&modal.original, &saved);
+        assert!(modal.draft == saved);
     }
 
     #[test]
@@ -5609,9 +5783,12 @@ mod tests {
                 "[✔]  Skill discovery",
                 "[✔]  Codex skills",
                 "[✔]  Claude skills",
+                "[✔]  Claude plugin skills",
                 "[✔]  User skills",
                 "[✔]  Project skills",
+                "[✔]  Built-in skills",
                 "Additional skill directories: 0",
+                "Disabled skills: 0",
                 "Context policy: automatic compaction",
                 "Default thinking: backend default",
                 "Thinking per model: none",

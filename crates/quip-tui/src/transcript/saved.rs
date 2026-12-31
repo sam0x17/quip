@@ -272,13 +272,19 @@ pub(crate) const INSPECTION_ROWS: usize = 32_768;
 /// tail. In both cases, build the copy from just the rows still on screen.
 /// Only restore tabs for which all four display spaces survived clipping.
 pub(super) fn plain_copy<'a>(
-    text: &str,
-    tail: Option<&str>,
+    preview: PlainPreview<'_>,
+    tail: bool,
     rows: impl Iterator<Item = (&'a Line<'static>, &'a mut RowSource)>,
 ) {
     // Copying the drawn rows trims all JavaScript whitespace at line ends,
     // including nonbreaking spaces that belong to the message.
-    if !text.contains('\t')
+    let PlainPreview {
+        text,
+        expanded,
+        fitted_width,
+    } = preview;
+    if fitted_width.is_none()
+        && !text.contains('\t')
         && !text
             .lines()
             .any(|line| line.ends_with(quip_types::fuzzy::is_js_whitespace))
@@ -302,15 +308,25 @@ pub(super) fn plain_copy<'a>(
         };
         pieces.push((row, piece));
     }
-    let offset = if let Some(expanded) = tail {
+    let offset = if tail {
         // Never infer tab positions if the remaining rows have diverged
         // from their terminal-safe source.
         let Some(prefix) = expanded.strip_suffix(&visible) else {
             return;
         };
         prefix.len()
-    } else {
+    } else if expanded.starts_with(&visible) {
         0
+    } else {
+        return;
+    };
+    // The drawing and row pieces use display bytes. Restore just the
+    // retained part of the sanitized source and index the positions
+    // where a replacement changes the byte length.
+    let mut ends = Vec::new();
+    let Some((visible, offset)) = restore_graphemes(text, fitted_width, visible, offset, &mut ends)
+    else {
+        return;
     };
     let tabs = text
         .match_indices('\t')
@@ -318,34 +334,95 @@ pub(super) fn plain_copy<'a>(
         .filter_map(|(i, (at, _))| (at + 3 * i).checked_sub(offset))
         .take_while(|at| at + 4 <= visible.len())
         .collect();
-    let doc = Document::plain(visible, tabs);
+    let doc = Document::plain(visible, tabs, ends);
     for (row, piece) in pieces {
         row.markdown = Some(doc.clone());
         row.pieces = Some(Arc::new([piece]));
     }
 }
 
-/// Match the display's replacement of oversized graphemes before
-/// expanding tabs. Otherwise a single substitution can shift every
-/// subsequent byte offset in the selection.
-pub(super) fn fit_graphemes(text: &str, width: usize) -> std::borrow::Cow<'_, str> {
-    if text.is_ascii() {
-        return text.into();
-    }
-    let mut result = String::new();
-    let mut start = 0;
-    for (index, cluster) in text.grapheme_indices(true) {
-        if cluster.width() > width {
-            result.push_str(&text[start..index]);
-            result.push('�');
-            start = index + cluster.len();
+fn restore_graphemes(
+    text: &str,
+    fitted_width: Option<usize>,
+    visible: String,
+    offset: usize,
+    ends: &mut Vec<(usize, usize)>,
+) -> Option<(String, usize)> {
+    let Some(width) = fitted_width else {
+        return Some((visible, offset));
+    };
+    let mut at = 0;
+    let mut raw_offset = offset;
+    let mut restored = String::new();
+    let mut copied = 0;
+    for cluster in text.graphemes(true) {
+        if at >= offset + visible.len() {
+            break;
+        }
+        if cluster.width() <= width {
+            at += if cluster == "\t" { 4 } else { cluster.len() };
+            continue;
+        }
+        let start = at;
+        at += '�'.len_utf8();
+        if at <= offset {
+            // A clipped prefix may include substitutions before a tab.
+            raw_offset = raw_offset - '�'.len_utf8() + cluster.len();
+            continue;
+        }
+        let from = start.checked_sub(offset)?;
+        let to = at - offset;
+        if visible.get(from..to)? != "�" {
+            return None;
+        }
+        restored.push_str(visible.get(copied..from)?);
+        restored.push_str(cluster);
+        copied = to;
+        if cluster.len() != '�'.len_utf8() {
+            ends.push((to, restored.len()));
         }
     }
-    if start == 0 {
-        return text.into();
+    if copied == 0 {
+        return Some((visible, raw_offset));
     }
-    result.push_str(&text[start..]);
-    result.into()
+    restored.push_str(visible.get(copied..)?);
+    Some((restored, raw_offset))
+}
+
+pub(super) struct PlainPreview<'a> {
+    text: &'a str,
+    pub(super) expanded: String,
+    /// Only rescan graphemes if the wrapper actually substituted one.
+    fitted_width: Option<usize>,
+}
+
+impl<'a> PlainPreview<'a> {
+    /// Match the display's replacement of oversized graphemes before
+    /// expanding tabs. Otherwise a substitution can shift every later tab.
+    pub(super) fn new(text: &'a str, width: usize) -> Self {
+        let mut fitted = String::new();
+        let mut start = 0;
+        if !text.is_ascii() {
+            for (index, cluster) in text.grapheme_indices(true) {
+                if cluster.width() > width {
+                    fitted.push_str(&text[start..index]);
+                    fitted.push('�');
+                    start = index + cluster.len();
+                }
+            }
+        }
+        let shown = if start == 0 {
+            text
+        } else {
+            fitted.push_str(&text[start..]);
+            &fitted
+        };
+        Self {
+            text,
+            expanded: shown.replace('\t', "    "),
+            fitted_width: (start != 0).then_some(width),
+        }
+    }
 }
 
 fn wrap_saved(
@@ -358,11 +435,11 @@ fn wrap_saved(
     let start = lines.len();
     let mut scan = text.len();
     let safe = sanitize_body(text, usize::MAX, &mut scan, true).0;
-    let safe = fit_graphemes(&safe, width);
-    let complete = wrap_safe(&safe.replace('\t', "    "), width, style, lines, sources);
+    let preview = PlainPreview::new(&safe, width);
+    let complete = wrap_safe(&preview.expanded, width, style, lines, sources);
     plain_copy(
-        &safe,
-        None,
+        preview,
+        false,
         lines[start..].iter().zip(&mut sources[start..]),
     );
     complete
@@ -451,6 +528,24 @@ mod tests {
         assert_eq!(lines.len(), INSPECTION_ROWS);
         // The display limit falls halfway through the final tab.
         assert_eq!(copied(&sources), format!("ab\tcd  \ny\n{blanks}x  "));
+    }
+
+    #[test]
+    fn saved_copy_restores_oversized_graphemes_only_before_the_display_limit() {
+        let blanks = "\n".repeat(INSPECTION_ROWS - 9);
+        let input = format!("A🌳\x1b]0;hidden\x07\tB\n{blanks}界C☀️unseen");
+        let mut lines = Vec::new();
+        let mut sources = Vec::new();
+        assert!(!wrap_saved(
+            &input,
+            1,
+            Style::default(),
+            &mut lines,
+            &mut sources
+        ));
+        assert_eq!(lines.len(), INSPECTION_ROWS);
+        assert_eq!(lines[1].to_string(), "�");
+        assert_eq!(copied(&sources), format!("A🌳\tB\n{blanks}界C"));
     }
 
     #[test]

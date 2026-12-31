@@ -15,6 +15,8 @@ pub(super) struct SpanMap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Piece {
     pub(crate) columns: Range<u16>,
+    /// Plain inspections retain display offsets for partial selections.
+    /// Their document translates these back to the sanitized source.
     pub(crate) source: Range<usize>,
 }
 
@@ -131,9 +133,9 @@ impl Cells {
     /// The wrapper splits words at graphemes and drops spaces between rows.
     /// Convert byte ranges to terminal columns while the lines still have no
     /// list markers, quote borders, table padding or outer message margins.
-    pub(super) fn attach(&self, rows: &mut Rows) {
+    pub(super) fn attach(&self, rows: &mut Rows, mut changes: &[Substitution]) -> Option<()> {
         if self.spelling.spans.is_empty() {
-            return;
+            return Some(());
         }
         let mut base = 0;
         let mut breaks = self.spans.iter().flat_map(|span| {
@@ -145,7 +147,7 @@ impl Cells {
         });
         let mut offset = 0;
         let mut next = self.spelling.spans.as_slice();
-        for (line, row) in rows.iter_mut() {
+        for (index, (line, row)) in rows.iter_mut().enumerate() {
             if next.is_empty() {
                 break;
             }
@@ -155,47 +157,34 @@ impl Cells {
                 [span] => Cow::Borrowed(span.content.as_ref()),
                 _ => Cow::Owned(line.to_string()),
             };
-            let end = offset + text.len();
             let mut pieces = Vec::new();
             let mut col = 0;
-            let mut previous = 0;
-            while let Some(part) = next.first().filter(|p| p.shown.start < end) {
-                let start = part.shown.start.max(offset);
-                let stop = part.shown.end.min(end);
-                if start < stop {
-                    let a = start - offset;
-                    let b = stop - offset;
-                    let (Some(left), Some(covered)) = (text.get(previous..a), text.get(a..b))
-                    else {
-                        // A grapheme wider than the available width became a
-                        // replacement character. Keep the visible fallback.
-                        return;
-                    };
-                    col += left.width();
-                    let from = col;
-                    col += covered.width();
-                    previous = b;
-                    let source = if part.source.len() == part.shown.len() {
-                        let base = part.source.start + start - part.shown.start;
-                        Some(base..base + stop - start)
-                    } else {
-                        // A rule or normalized fence has no character-by-character
-                        // mapping. Never assign its entire source to a wrapped part.
-                        (start == part.shown.start && stop == part.shown.end)
-                            .then(|| part.source.clone())
-                    };
-                    if let Some(source) = source {
-                        pieces.push(Piece {
-                            columns: from as u16..col as u16,
-                            source,
-                        });
-                    }
+            let mut at = 0;
+            while let Some(change) = changes.first().filter(|c| c.row == index) {
+                let prefix = text.get(at..change.byte)?;
+                if !text.get(change.byte..)?.starts_with('�') {
+                    return None;
                 }
-                if part.shown.end > end {
-                    break;
-                }
-                next = &next[1..];
+                map_run(&mut next, offset, Run::Literal(prefix), col, &mut pieces)?;
+                offset += prefix.len();
+                col += prefix.width();
+                // This cell represents exactly one original grapheme. Keep
+                // the two literal runs beside it independently selectable.
+                map_run(
+                    &mut next,
+                    offset,
+                    Run::Placeholder(change.original_len),
+                    col,
+                    &mut pieces,
+                )?;
+                offset += change.original_len;
+                col += 1;
+                at = change.byte + '�'.len_utf8();
+                changes = &changes[1..];
             }
+            let rest = text.get(at..)?;
+            map_run(&mut next, offset, Run::Literal(rest), col, &mut pieces)?;
+            let end = offset + rest.len();
             if !pieces.is_empty() {
                 row.pieces = Some(pieces.into());
             }
@@ -204,7 +193,69 @@ impl Cells {
                 None => breaks.next().unwrap_or(end),
             };
         }
+        Some(())
     }
+}
+
+impl SpanMap {
+    fn covered(&self, start: usize, stop: usize) -> Option<Range<usize>> {
+        if self.source.len() == self.shown.len() {
+            let base = self.source.start + start - self.shown.start;
+            Some(base..base + stop - start)
+        } else {
+            // A rule or normalized fence has no character-by-character
+            // mapping. Never assign its entire source to a wrapped part.
+            (start == self.shown.start && stop == self.shown.end).then(|| self.source.clone())
+        }
+    }
+}
+
+enum Run<'a> {
+    Literal(&'a str),
+    Placeholder(usize),
+}
+
+fn map_run(
+    next: &mut &[SpanMap],
+    offset: usize,
+    run: Run<'_>,
+    mut col: usize,
+    pieces: &mut Vec<Piece>,
+) -> Option<()> {
+    let end = offset
+        + match run {
+            Run::Literal(text) => text.len(),
+            Run::Placeholder(bytes) => bytes,
+        };
+    let mut previous = 0;
+    while let Some(part) = next.first().filter(|p| p.shown.start < end) {
+        let start = part.shown.start.max(offset);
+        let stop = part.shown.end.min(end);
+        if start < stop {
+            let columns = match run {
+                Run::Literal(text) => {
+                    let a = start - offset;
+                    let b = stop - offset;
+                    col += text.get(previous..a)?.width();
+                    let from = col;
+                    col += text.get(a..b)?.width();
+                    previous = b;
+                    from as u16..col as u16
+                }
+                Run::Placeholder(_) => col as u16..(col + 1) as u16,
+            };
+            if let Some(source) = part.covered(start, stop) {
+                pieces.push(Piece { columns, source });
+            } else if matches!(run, Run::Placeholder(_)) {
+                return None;
+            }
+        }
+        if part.shown.end > end {
+            break;
+        }
+        *next = &next[1..];
+    }
+    Some(())
 }
 
 /// The source bytes eligible for copying. Most bytes are literal. Some
@@ -229,6 +280,9 @@ pub(crate) struct Document {
     /// only part of the label never adds a URL or half of a delimiter pair.
     inline: Vec<Range<usize>>,
     tabs: Vec<usize>,
+    /// Display and source byte offsets just after each length-changing
+    /// placeholder in a plain inspection. Markdown uses explicit pieces.
+    plain_ends: Vec<(usize, usize)>,
 }
 
 // Rows share this value. Debugging a frame should neither duplicate a
@@ -242,14 +296,19 @@ impl std::fmt::Debug for Document {
 }
 
 impl Document {
-    /// The bounded, terminal-safe text actually displayed by a plain
-    /// preview. Only hard newlines can lie between the selected pieces.
-    pub(crate) fn plain(text: String, tabs: Vec<usize>) -> Arc<Self> {
+    /// The bounded, terminal-safe source represented by a plain preview.
+    /// Only hard newlines can lie between the selected pieces.
+    pub(crate) fn plain(
+        text: String,
+        tabs: Vec<usize>,
+        plain_ends: Vec<(usize, usize)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             text,
             bytes: Vec::new(),
             inline: Vec::new(),
             tabs,
+            plain_ends,
         })
     }
 
@@ -268,6 +327,7 @@ impl Document {
                 .collect(),
             inline: Vec::new(),
             tabs: Vec::new(),
+            plain_ends: Vec::new(),
         };
         // Tabs are expanded before parsing. Only reverse that display change
         // when the input agrees with the sanitized preview byte for byte.
@@ -383,18 +443,36 @@ impl Document {
         }
     }
 
+    /// Row selection slices the displayed text at grapheme boundaries.
+    /// Reject an endpoint inside a placeholder even if the same byte
+    /// offset happens to be a character boundary in the original.
+    fn plain_offset(&self, at: usize) -> Option<usize> {
+        let count = self.plain_ends.partition_point(|&(end, _)| end <= at);
+        if self
+            .plain_ends
+            .get(count)
+            .is_some_and(|&(end, _)| end - at < '�'.len_utf8())
+        {
+            return None;
+        }
+        let (displayed, original) = self.plain_ends[..count].last().copied().unwrap_or_default();
+        original.checked_add(at - displayed)
+    }
+
     /// A drag over unformatted rows is contiguous, apart from their
     /// hard line breaks. Work only on selected text, even when the
     /// expanded inspection is many times larger than the viewport.
     fn selected_plain(&self, ranges: &[Range<usize>]) -> Option<String> {
-        let mut first = ranges.first()?.start;
+        let mut first = self.plain_offset(ranges.first()?.start)?;
         let mut end = first;
         for range in ranges {
-            if !self.text.get(end..range.start)?.bytes().all(|b| b == b'\n') {
+            let from = self.plain_offset(range.start)?;
+            let to = self.plain_offset(range.end)?;
+            if !self.text.get(end..from)?.bytes().all(|b| b == b'\n') {
                 return None;
             }
-            self.text.get(range.clone())?;
-            end = range.end;
+            self.text.get(from..to)?;
+            end = to;
         }
         if self.text.get(first..end)?.trim().is_empty() {
             return None;
