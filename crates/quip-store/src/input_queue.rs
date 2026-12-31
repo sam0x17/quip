@@ -86,7 +86,8 @@ impl Store {
             "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, CASE WHEN priority = 1 THEN {goal} END,
                     json_extract(record, '$.workspace_session') IS NOT NULL,
                     json_extract(record, '$.reply_during_tool.text'),
-                    COALESCE(json_extract(record, '$.reply_during_tool.observer_for') = id, 0)
+                    COALESCE(json_extract(record, '$.reply_during_tool.observer_for') = id, 0),
+                    json_extract(record, '$.attachments')
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -101,7 +102,24 @@ impl Store {
                 .map(|raw| raw.parse())
                 .transpose()
                 .map_err(|_| StoreError::Corrupt("invalid queued goal ID".into()))?;
+            // The label can be beyond the preview or repeated in another
+            // draft. Use this row's verified references without restoring
+            // the body or opening files while polling the queue.
+            let images = if let Some(raw) = row.get::<_, Option<String>>(7)? {
+                #[derive(serde::Deserialize)]
+                struct AttachmentSource {
+                    source: BlobRef,
+                }
+                QueuedInputPreview::recent_images(
+                    serde_json::from_str::<Vec<AttachmentSource>>(&raw)?
+                        .into_iter()
+                        .map(|item| item.source),
+                )
+            } else {
+                Vec::new()
+            };
             previews.push(QueuedInputPreview {
+                images,
                 observer_reply: row.get(6)?,
                 reply_during_tool: row.get(5)?,
                 waiting_for_workspace: row.get(4)?,

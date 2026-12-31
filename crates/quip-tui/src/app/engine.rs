@@ -504,6 +504,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id: run.branch_id,
             items: vec![QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,

@@ -1,6 +1,34 @@
 use quip_types::*;
 use serde_json::json;
 
+#[test]
+fn queued_image_references_leave_text_only_previews_wire_compatible() {
+    let old = json!({"kind": "steering", "preview": "look here"});
+    let mut item: QueuedInputPreview = serde_json::from_value(old.clone()).unwrap();
+    assert!(item.images.is_empty());
+    assert_eq!(serde_json::to_value(&item).unwrap(), old);
+
+    item.id = Some(NodeId::new());
+    item.images.push(BlobRef {
+        sha256: "a".repeat(64),
+        media_type: "image/jpeg".into(),
+        byte_length: 128,
+    });
+    let wire = serde_json::to_value(&item).unwrap();
+    assert_eq!(
+        wire["images"],
+        json!([{
+            "sha256": "a".repeat(64),
+            "media_type": "image/jpeg",
+            "byte_length": 128
+        }])
+    );
+    assert_eq!(
+        serde_json::from_value::<QueuedInputPreview>(wire).unwrap(),
+        item
+    );
+}
+
 /// A daemon from before the `[context]` settings sends four fields, and a
 /// profile without a policy encodes exactly as it did then.
 #[test]

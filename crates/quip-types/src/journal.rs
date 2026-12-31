@@ -596,6 +596,10 @@ pub struct QueuedInputPreview {
     pub goal_id: Option<GoalId>,
     pub kind: QueuedInputKind,
     pub preview: String,
+    /// Up to four recent image attachments in message order. Older
+    /// daemons send only the text preview. The bytes stay in blob storage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<BlobRef>,
     /// The stored observer receipt belongs to this input. Wording alone
     /// never identifies the speaker, including on older daemons.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -604,6 +608,19 @@ pub struct QueuedInputPreview {
     /// string means a later message in the batch carries their shared reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_during_tool: Option<String>,
+}
+
+impl QueuedInputPreview {
+    /// Keep the local receipt and subsequent queue snapshots in the same order.
+    pub fn recent_images(sources: impl DoubleEndedIterator<Item = BlobRef>) -> Vec<BlobRef> {
+        let mut images: Vec<_> = sources
+            .rev()
+            .filter(|source| source.media_type.starts_with("image/"))
+            .take(4)
+            .collect();
+        images.reverse();
+        images
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

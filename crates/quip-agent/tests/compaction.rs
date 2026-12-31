@@ -290,7 +290,7 @@ fn policy_preserves_mac_defaults_and_scales_without_a_context_floor() {
             mac.keep_recent_tokens,
             mac.output_tokens
         ),
-        (1_048_576, 65_536, 16_384, 32_768)
+        (1_048_576, 65_536, 32_768, 32_768)
     );
     assert_eq!(mac.trigger_tokens(), 983_040);
     for capacity in [2, 16, 128, 512, 2_048, 4_096, 32_768, 65_536, 131_072] {
@@ -355,7 +355,7 @@ fn context_overrides_default_to_the_automatic_policy() {
     let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, defaults).unwrap();
     assert_eq!(policy, CompactionPolicy::mac_qwen());
     assert_eq!(policy.trigger_tokens(), 983_040);
-    assert_eq!(budgets(policy), (65_536, None, 16_384, None));
+    assert_eq!(budgets(policy), (65_536, None, 32_768, None));
     assert!(policy.automatic());
     for capacity in [2, 16, 4_096, 32_768, 184_320] {
         assert_eq!(
@@ -393,7 +393,7 @@ fn configured_budgets_are_clamped_to_the_window_and_say_so() {
     assert_eq!(budgets(at(1_048_576, Some(1_000), None)).0, 32_768);
     assert_eq!(at(1_048_576, Some(1_000), None).reserve_clamp, backend);
     let largest = at(1_048_576, Some(1 << 24), None);
-    assert_eq!(budgets(largest), (262_144, backend, 16_384, None));
+    assert_eq!(budgets(largest), (262_144, backend, 32_768, None));
     assert_eq!(largest.trigger_tokens(), 786_432);
     // A recent tail stays between one token and a sixteenth of the window.
     assert_eq!(
@@ -547,7 +547,7 @@ fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() 
     let rebuilt = fitted.with_ceiling(Some(524_288)).unwrap();
     assert_eq!(
         budgets(rebuilt),
-        (131_072, Some(ContextClamp::Backend), 16_384, None)
+        (131_072, Some(ContextClamp::Backend), 32_768, None)
     );
 }
 
@@ -652,7 +652,7 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
             trigger_tokens: 983_040,
             reserve: automatic,
             keep_recent: ContextBudget {
-                tokens: 16_384,
+                tokens: 32_768,
                 ..automatic
             },
             reconstruction: Some(ContextBudget {
@@ -660,7 +660,7 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
                 ..automatic
             }),
             recent_tools: Some(ContextBudget {
-                tokens: 5_000,
+                tokens: 32_768,
                 ..automatic
             }),
             fixed_tokens: None,
@@ -3954,6 +3954,9 @@ async fn a_length_retry_preserves_prior_work_and_uses_the_available_output_budge
                     .contains("DONE plus the verified result, or CANCEL plus the exact user line")
             );
             assert!(request.system_prompt.contains("RETIRED"));
+            assert!(request.system_prompt.contains("ACTIVE"));
+            assert!(request.system_prompt.contains("BLOCKED"));
+            assert!(request.system_prompt.contains("next unfinished step"));
             for quota in ["words", "bytes", "tokens"] {
                 assert!(!request.system_prompt.contains(quota));
             }
@@ -4534,6 +4537,112 @@ async fn the_original_request_survives_a_full_budget_of_short_followups() {
 }
 
 #[test]
+fn automatic_tool_budget_follows_the_chat_window_and_respects_overrides() {
+    let full = CompactionPolicy::mac_qwen();
+    for (window, tail, tools) in [
+        (1_048_576, 32_768, 32_768),
+        (524_288, 32_768, 32_768),
+        (262_144, 16_384, 16_384),
+        (131_072, 8_192, 8_192),
+        (65_536, 4_096, 5_000),
+        (32_768, 2_048, 4_096),
+    ] {
+        let policy = full.with_ceiling(Some(window)).unwrap();
+        assert_eq!(policy.keep_recent_tokens, tail);
+        assert_eq!(policy.view().recent_tools.unwrap().tokens, tools);
+        let limited = policy.with_overrides(ContextOverrides {
+            reconstruction: Some(4_000),
+            recent_tools: Some(4_500),
+            ..Default::default()
+        });
+        assert_eq!(limited.keep_recent_tokens, 2_000);
+        assert_eq!(limited.view().recent_tools.unwrap().tokens, 4_000);
+        assert_eq!(limited.with_overrides(ContextOverrides::default()), policy);
+    }
+}
+
+#[tokio::test]
+async fn a_large_chat_resumes_with_the_last_whole_operation_after_hundreds_of_requests() {
+    let policy = CompactionPolicy::for_capacity(524_288, 32_768).unwrap();
+    let mut messages: Vec<_> = (0..297)
+        .map(|i| Message::text(Role::User, format!("Review item {i}.")))
+        .collect();
+    messages.push(Message::text(Role::Assistant, "x".repeat(384_000)));
+    for (id, update, result) in [
+        ("build", "Check both projects.", "Both builds passed."),
+        (
+            "inspect",
+            "Review both diffs before committing.",
+            "Two modified files.",
+        ),
+    ] {
+        let mut call = Message::text(Role::Assistant, update);
+        call.content
+            .insert(0, ContentBlock::thinking("z".repeat(18_900)));
+        call.content
+            .push(ContentBlock::tool_call(id, "bash", serde_json::json!({})));
+        let mut reply = Message::text(Role::Tool, result);
+        reply.tool_call_id = Some(id.into());
+        messages.extend([call, reply]);
+    }
+    let mut path = nodes(messages.into_iter().map(NodePayload::Message).collect());
+    let history = project_native(&path).unwrap();
+    let recent = path[path.len() - 2].id;
+    let plan = |policy, reason| {
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            reason,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let narrow = policy.with_overrides(ContextOverrides {
+        recent_tools: Some(5_000),
+        ..Default::default()
+    });
+    assert_eq!(plan(narrow, CompactionReason::Threshold).first_kept, None);
+    assert_eq!(
+        plan(policy, CompactionReason::CapacityRecovery).first_kept,
+        None
+    );
+    let next = plan(policy, CompactionReason::Threshold);
+    assert_eq!(next.first_kept, Some(recent));
+    let summary = "## Pending work\n- [survey] BLOCKED Waiting for samples.\n- [patch] ACTIVE Both builds passed. Inspect the diff.";
+    let mut provider = Scripted::new((0..4).map(|_| Ok(SummaryResponse::text(summary))));
+    let saved = prepare_checkpoint(next, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(provider.requests[0].2, 32_768);
+    assert_eq!(saved.user_turns.len(), 297);
+    append(&mut path, saved.into_payload());
+    let rebuilt = project_native(&path).unwrap();
+    assert!(rebuilt.issues.is_empty());
+    assert_eq!(
+        rebuilt.messages[1..],
+        history.messages[history.messages.len() - 2..]
+    );
+    let text = transcript(&rebuilt.messages);
+    assert!(text.contains("[survey] BLOCKED"));
+    assert!(text.contains("[patch] ACTIVE"));
+    assert!(
+        text.find("Review item 296.").unwrap()
+            < text.find("Resume the first unfinished step").unwrap()
+    );
+    assert!(
+        text.find("Resume the first unfinished step").unwrap()
+            < text.find("Review both diffs").unwrap()
+    );
+    assert!(text.contains("Two modified files."));
+    assert!(
+        estimate_messages(&rebuilt.messages).tokens <= policy.view().reconstruction.unwrap().tokens
+    );
+}
+
+#[test]
 fn the_newest_three_calls_share_one_budget_including_reasoning_and_images() {
     let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
     let mut messages = vec![Message::text(Role::User, "Keep the API stable.")];
@@ -4570,7 +4679,7 @@ fn the_newest_three_calls_share_one_budget_including_reasoning_and_images() {
         message_images: vec![0; messages.len()],
         ..Default::default()
     };
-    *costs.message_images.last_mut().unwrap() = 5_001;
+    *costs.message_images.last_mut().unwrap() = policy.view().recent_tools.unwrap().tokens + 1;
     let plan = plan_compaction(
         &history,
         41,
@@ -4644,7 +4753,7 @@ async fn reconstruction_sizes_follow_the_window_without_forcing_summary_growth()
             ..Default::default()
         });
         assert_eq!(policy.view().reconstruction.unwrap().tokens, target);
-        assert_eq!(policy.view().recent_tools.unwrap().tokens, 5_000);
+        assert_eq!(policy.view().recent_tools.unwrap().tokens, 16_384);
         assert_eq!(policy.reserve_tokens, base.reserve_tokens);
         let plan = plan_compaction(
             &history,
@@ -4722,7 +4831,15 @@ async fn a_full_handoff_cannot_erase_short_user_directions_from_the_next_checkpo
 
 #[test]
 fn unread_steering_is_not_a_tool_result_for_the_five_thousand_token_limit() {
-    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let policy = CompactionPolicy::for_capacity_with(
+        262_144,
+        32_768,
+        ContextOverrides {
+            recent_tools: Some(5_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let (mail, _) = mail_batch(&["m".repeat(6_000)]);
     let records = nodes(vec![
         NodePayload::Message(Message::text(Role::Assistant, "a".repeat(192_000))),

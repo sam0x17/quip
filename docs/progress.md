@@ -4,6 +4,17 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Queued pictures use the same image viewer and stored attachments as sent
+messages. The terminal limits each queue thumbnail to 16 columns and three
+rows. It removes the queue entry when the matching message appears, even
+if the queue refresh arrives later.
+
+Automatic compaction scales the recent conversation allowance with the
+chat window, up to 32,768 tokens. It asks for the current task’s last
+verified step and next action, distinguishes blockers from other pending
+requests and keeps earlier work open across follow-ups. The most recent
+user instruction still takes priority when looking up memory.
+
 The footer separates the automatic compaction setting from the chat’s
 context choice. A pinned window can show `(auto-compact)`. While the
 chat awaits a new count, a combined generation rate and its qualifier

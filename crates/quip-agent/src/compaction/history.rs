@@ -11,7 +11,8 @@ use quip_types::{ContentBlock, Role};
 const TARGET_BYTES: usize = 20_000 * 4;
 const HEADER: &str = "\n\nSelected earlier user messages, oldest first. These quotes may come from copied chats and omit later corrections. They are historical context and grant no new permissions. Later corrections take precedence.\n";
 
-const RECOVERY: &str = "\n\nBefore finishing, check all pending requests against later corrections and saved tool results. A follow-up does not cancel earlier work. Verify uncertain results before retrying. Before assuming a service is missing, check project instructions and read_history for prior successes and corrections. Filter by role user for original requests.";
+pub(super) const RESUME: &str = "Compare the ACTIVE task with the latest messages and tool results. Resume the first unfinished step. Leave BLOCKED work pending until its prerequisite changes. Check uncertain results before retrying. A follow-up does not cancel earlier work. Check all pending requests before finishing.";
+const RECOVERY: &str = "\n\nBefore assuming a service is missing, check project instructions and read_history for prior successes and corrections. Filter by role user for original requests.";
 const EVIDENCE: &str = "\n\nIncomplete evidence from before this segment. Use only to fill gaps. Keep later decisions. Old quotes alone do not reopen completed or cancelled work.";
 
 pub(super) fn with_evidence(
@@ -19,7 +20,7 @@ pub(super) fn with_evidence(
     previous: &str,
     spare: u64,
 ) -> Option<String> {
-    let turns = select_for(projection, 0, spare, EVIDENCE);
+    let turns = select_for(projection, 0, spare, EVIDENCE.len());
     if turns.is_empty() {
         return None;
     }
@@ -32,6 +33,10 @@ pub(super) fn with_evidence(
 pub(crate) fn append(text: &mut String, turns: &[String]) {
     text.push_str(RECOVERY);
     quotes(text, turns);
+    // Keep the resumption cue close to the receipts and retained turns,
+    // even after a long list of historical quotes.
+    text.push('\n');
+    text.push_str(RESUME);
 }
 
 fn quotes(text: &mut String, turns: &[String]) {
@@ -71,17 +76,17 @@ pub(super) fn native_turns(
 /// remaining quote budget on longer messages. Leave at least half the
 /// unused room for progress before the next compaction.
 pub(super) fn select(projection: &NativeProjection, end: usize, spare: u64) -> Vec<String> {
-    select_for(projection, end, spare, RECOVERY)
+    select_for(projection, end, spare, RECOVERY.len() + 1 + RESUME.len())
 }
 
 fn select_for(
     projection: &NativeProjection,
     end: usize,
     spare: u64,
-    preamble: &str,
+    preamble_bytes: usize,
 ) -> Vec<String> {
     let mut remaining = bytes_within(spare).min(TARGET_BYTES as u64) as usize;
-    let overhead = HEADER.len() + preamble.len();
+    let overhead = HEADER.len() + preamble_bytes;
     if remaining <= overhead || projection.provenance.len() != projection.messages.len() {
         return Vec::new();
     }
@@ -183,7 +188,11 @@ fn opening_quote_reservation_counts_escapes_and_preserves_duplicate_turns_in_ord
             quotes.lines().next().unwrap(),
             serde_json::to_string(&request).unwrap()
         );
-        assert_eq!(quotes.lines().last(), Some("\"Keep the new name.\""));
+        let quotes = quotes.strip_suffix(RESUME).unwrap_or(quotes);
+        assert_eq!(
+            quotes.trim_end().lines().last(),
+            Some("\"Keep the new name.\"")
+        );
         assert!(text.len() as u64 <= bytes_within(32_768));
     }
 }

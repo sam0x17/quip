@@ -23,7 +23,7 @@ const fn profile(alias: &'static str, resident_gib: u32, mtp_enabled: bool) -> M
         context_tokens: 1_048_576,
         max_output_tokens: 32_768,
         compaction_reserve_tokens: 65_536,
-        recent_tail_tokens: 16_384,
+        recent_tail_tokens: 32_768,
         estimated_resident_memory_gib: resident_gib,
         default_reasoning: ReasoningLevel::High,
         inference_slots: 1,

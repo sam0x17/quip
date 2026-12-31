@@ -2846,15 +2846,10 @@ impl App {
                     }
                     self.observe_messages(&nodes);
                     // History can arrive a frame before the queue refresh.
-                    // Answered inputs keep their IDs when the tool closes.
-                    if let Some((shown, items)) = &mut self.input_queue
-                        && *shown == branch.id
-                    {
-                        items.retain(|item| {
-                            item.reply_during_tool.is_none()
-                                || !nodes.iter().any(|node| Some(node.id) == item.id)
-                        });
-                    }
+                    // Both ordinary and answered inputs keep their IDs on delivery.
+                    self.retain_queued_previews(Some(branch.id), |item| {
+                        !nodes.iter().any(|node| Some(node.id) == item.id)
+                    });
                 }
                 self.shells.retain(|record| {
                     record.request.branch_id == branch.id
@@ -3345,9 +3340,16 @@ impl App {
                     branch_id,
                     input_id,
                     preview,
+                    images,
                 } = update
                 {
-                    self.accept_steering(branch_id, input_id, preview, waiting_for_workspace);
+                    self.accept_steering(
+                        branch_id,
+                        input_id,
+                        preview,
+                        images,
+                        waiting_for_workspace,
+                    );
                 }
                 self.attachments.submitted = None;
                 self.submitted_queue_source = None;
@@ -3364,6 +3366,14 @@ impl App {
             }
             Update::InputQueue { branch_id, items } => {
                 let items = queued_draft::masked_previews(items);
+                // A queue update can arrive between painting and choosing
+                // the next image to fetch or enlarge from that frame.
+                if self.input_queue.as_ref().is_some_and(|(id, old)| {
+                    (*id != branch_id || old != &items)
+                        && old.iter().any(|item| !item.images.is_empty())
+                }) {
+                    self.images.chat_frame = false;
+                }
                 // A changed queue must never turn an existing draft into a new send.
                 // Keep its ID until the draft is explicitly cleared or accepted.
                 if self.branch.as_ref().is_some_and(|b| b.id == branch_id)
@@ -3401,11 +3411,9 @@ impl App {
                 if items.is_empty() {
                     self.status = "No queued messages to restore".into();
                 } else {
-                    if let Some((_, queued)) = &mut self.input_queue {
-                        queued.retain(|preview| {
-                            !items.iter().any(|input| Some(input.id) == preview.id)
-                        });
-                    }
+                    self.retain_queued_previews(None, |preview| {
+                        !items.iter().any(|input| Some(input.id) == preview.id)
+                    });
                     self.restore_queue_text(&items, false);
                 }
             }
@@ -6695,6 +6703,7 @@ mod tests {
                 app.update(Update::InputQueue {
                     branch_id: branch.id,
                     items: vec![QueuedInputPreview {
+                        images: Vec::new(),
                         observer_reply: false,
                         reply_during_tool: None,
                         waiting_for_workspace: false,

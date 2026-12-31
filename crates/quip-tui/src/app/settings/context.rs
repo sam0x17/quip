@@ -90,7 +90,7 @@ impl Budget {
             Self::Reserve => "Tokens kept free for the reply and compaction (empty restores auto)",
             Self::KeepRecent => "Recent tokens kept verbatim when compacting (empty restores auto)",
             Self::Reconstruction => "Target tokens after compaction (empty uses 1/8 of the window)",
-            Self::RecentTools => "Total tokens for the last three tool calls (empty uses 5,000)",
+            Self::RecentTools => "Total tokens for the last three tool calls (empty restores auto)",
         }
     }
 

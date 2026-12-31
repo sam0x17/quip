@@ -555,6 +555,123 @@ fn pasted_and_restored_images_share_the_regular_viewer_with_saved_user_messages(
     assert_eq!(&*app.images.placed[0].key, saved.sha256);
 }
 
+fn queue_picture(app: &mut App, source: BlobRef, reply: Option<&str>) {
+    let branch_id = app.branch.as_ref().unwrap().id;
+    app.update(Update::InputQueue {
+        branch_id,
+        items: vec![quip_types::QueuedInputPreview {
+            id: Some(NodeId::new()),
+            goal_id: None,
+            waiting_for_workspace: false,
+            observer_reply: false,
+            reply_during_tool: reply.map(str::to_owned),
+            kind: quip_types::QueuedInputKind::Steering,
+            preview: "Check [Image 1]".into(),
+            images: vec![source],
+        }],
+    });
+}
+
+#[test]
+fn a_pasted_picture_shrinks_in_the_queue_and_regains_its_timeline_size() {
+    for protocol in [ImageProtocol::Kitty, ImageProtocol::Iterm2] {
+        let mut app = history(&[], 0);
+        app.capabilities.images = Some(protocol);
+        let source = paste_picture(&mut app, "[Image 1]", png(180, 90), false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        redraw(&mut app, &mut terminal);
+        prepare_paste(&mut app, &source, protocol);
+        app.editor.clear();
+        let queued_id = NodeId::new();
+        app.update(Update::SteeringAccepted {
+            branch_id: app.branch.as_ref().unwrap().id,
+            input_id: queued_id,
+            preview: "Check [Image 1]".into(),
+            images: vec![source.clone()],
+            waiting_for_workspace: false,
+        });
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.images.placed.len(), 1);
+        let thumb = app.images.placed[0].clone();
+        assert_eq!(&*thumb.key, source.sha256);
+        assert!(thumb.fit.rows <= 3 && thumb.fit.columns <= 16);
+        assert!(fetched(&mut app).is_none());
+        let (tx, _) = mpsc::channel(2);
+        app.event(open(), &tx);
+        assert!(app.viewing_image());
+        app.event(press(KeyCode::Esc), &tx);
+        assert!(!app.viewing_image());
+
+        // History can reach the client before the empty queue snapshot.
+        let mut user = Message::text(Role::User, "Check [Image 1]");
+        user.content.push(ContentBlock::Image {
+            source: source.clone(),
+        });
+        let mut saved = nodes(&app, vec![user]);
+        saved[0].id = queued_id;
+        show(&mut app, saved);
+        assert!(!app.images.chat_frame);
+        assert!(app.input_queue.as_ref().unwrap().1.is_empty());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.images.placed.len(), 1);
+        let placed = &app.images.placed[0];
+        assert_eq!(&*placed.key, source.sha256);
+        assert!(placed.fit.rows > thumb.fit.rows);
+        assert!(fetched(&mut app).is_none());
+    }
+}
+
+#[test]
+fn queued_pictures_load_from_the_saved_queue_and_obey_terminal_preferences() {
+    let mut app = history(&[], 0);
+    app.fullscreen = false;
+    let bytes = png(180, 90);
+    let source = source(&bytes, 'e');
+    let mut inline = Inline::default();
+    queue_picture(&mut app, source.clone(), None);
+    app.preferences.ui.terminal.show_images = false;
+    let (_, text, images) = draw_regular(&mut app, &mut inline);
+    assert!(
+        text.iter()
+            .any(|line| line.to_string().contains("Check [Image 1]"))
+    );
+    assert_eq!(images.iter().flatten().count(), 0);
+    assert!(fetched(&mut app).is_none());
+
+    app.preferences.ui.terminal.show_images = true;
+    draw_regular(&mut app, &mut inline);
+    let branch_id = app.branch.as_ref().unwrap().id;
+    app.update(Update::InputQueue {
+        branch_id,
+        items: Vec::new(),
+    });
+    assert!(
+        fetched(&mut app).is_none(),
+        "a removed row must not start a read"
+    );
+    queue_picture(&mut app, source.clone(), Some("Reply during tool"));
+    draw_regular(&mut app, &mut inline);
+    assert_eq!(fetched(&mut app).as_ref(), Some(&source));
+    app.supply_picture(
+        source.sha256.clone(),
+        ImageProtocol::Kitty,
+        Ok(Arc::new(
+            prepare("image/png", &bytes, ImageProtocol::Kitty).unwrap(),
+        )),
+    );
+    let (_, lines, images) = draw_regular(&mut app, &mut inline);
+    let position = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line.to_string().contains(text))
+            .unwrap()
+    };
+    let row = images.iter().position(Option::is_some).unwrap();
+    assert!(position("Check [Image 1]") < row && row < position("Reply during tool"));
+    assert!(images[row].as_ref().unwrap().fit.rows <= 3);
+    assert!(fetched(&mut app).is_none());
+}
+
 fn restored_queue_picture() -> (App, BlobRef) {
     let mut app = history(&[], 0);
     let file = quip_runtime::prompt::Attachment::image("[Image 1]".into(), png(60, 25)).unwrap();

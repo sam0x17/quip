@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- Queued messages show small thumbnails of up to four pictures in
+  terminals with Kitty or iTerm2 graphics. Once a message is sent,
+  its pictures appear at the usual size in the timeline.
+
 - Type `/update` to check immediately and switch when work finishes.
   With `quip connect`, the terminal and remote host check independently.
 
@@ -1081,6 +1085,10 @@ journal format or the library APIs.
   `connection_state` and writes `run_wait` records.
 
 ### Changed
+
+- Large chats keep more recent messages and tool results through
+  automatic compaction. Summaries distinguish the current task from
+  blocked work and retain earlier unfinished requests.
 
 - The footer says `(auto-compact)` when automatic compaction is on.
   The label gives way to the context size and speed on narrow screens.

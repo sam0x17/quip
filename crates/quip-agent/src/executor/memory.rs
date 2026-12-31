@@ -149,7 +149,7 @@ pub(super) fn guidance(migration: bool, access: AgentFileAccess) -> &'static str
 pub(super) fn finish_definition() -> ToolDefinition {
     ToolDefinition {
         name: FINISH_REVIEW.into(),
-        description: "After the full overview and MEMORY.md edits, call alone to submit the parent summary (up to 24 KiB). Lead with ## Pending work for unfinished requests, one '- [stable-key] task, status and next check' per line. Follow-ups add work unless cancelled or replaced. Keep intent, rules, decisions and current state. Omit secrets and logs. Report after acceptance.".into(),
+        description: "After the full overview and MEMORY.md edits, call alone to submit the parent summary (up to 24 KiB). Include ## Pending work among the opening sections, one '- [stable-key] task, status and next check' per unfinished request. Prefix the current task with ACTIVE, its last verified result and next unfinished step. Mark stalled tasks BLOCKED with the prerequisite. Follow-ups add work unless cancelled or replaced. Keep intent, rules, decisions and current state. Omit secrets and logs. Report after acceptance.".into(),
         parameters: json!({
             "type": "object",
             "properties": {"summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_BYTES}},
@@ -166,7 +166,7 @@ pub(super) fn size_error(
     let text = args["summary"].as_str()?;
     let bytes = crate::compaction::bytes_within(policy.summary_ceiling());
     (text.len() as u64 > bytes).then(|| format!(
-        "Shorten the handoff to at most {bytes} UTF-8 bytes for this context window. Keep ## Pending work with a separate '- [stable-key] task' line for every unfinished request. Keep decisions, user instructions and next steps."
+        "Shorten the handoff to at most {bytes} UTF-8 bytes for this context window. Keep ## Pending work with a separate '- [stable-key] task' line for every unfinished request. Keep ACTIVE with the last verified result and next step, and BLOCKED with the prerequisite. Keep decisions, user instructions and next steps."
     ))
 }
 
@@ -514,6 +514,32 @@ mod tests {
     }
 
     #[test]
+    fn active_work_guides_recall_until_a_new_direct_request_arrives() {
+        use crate::untrusted::{MessageOrigin, Provenance};
+        use quip_types::{Message, Role};
+
+        let mut projection = crate::context::NativeProjection {
+            checkpoint_summary: Some(
+                "## Pending work\n- [survey] BLOCKED Waiting for samples.\n- [build] ACTIVE Check both projects.".into(),
+            ),
+            checkpoint_user_turns: vec!["Look for samples.".into()],
+            ..Default::default()
+        };
+        let queries = recall_queries(&projection);
+        assert!(queries[0].contains("build"));
+        assert!(!queries[0].contains("survey"));
+        projection
+            .messages
+            .push(Message::text(Role::User, "Hold both builds."));
+        projection
+            .provenance
+            .push(Provenance::new(MessageOrigin::User));
+        let updated = recall_queries(&projection);
+        assert_eq!(updated[0], "Hold both builds.");
+        assert_eq!(updated[1], queries[0]);
+    }
+
+    #[test]
     fn memory_recall_keeps_the_first_pending_key_beside_open_questions() {
         let mut projection = crate::context::NativeProjection {
             checkpoint_summary: Some(format!(
@@ -540,6 +566,8 @@ mod tests {
         for message in [finish_definition().description, refusal] {
             assert!(message.contains("## Pending work"));
             assert!(message.contains("[stable-key]"));
+            assert!(message.contains("ACTIVE"));
+            assert!(message.contains("BLOCKED"));
         }
     }
 

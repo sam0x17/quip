@@ -137,7 +137,7 @@ pub const MAC_QWEN_PROFILE: MacProfile = MacProfile {
     context_tokens: 1_048_576,
     max_output_tokens: 32_768,
     compaction_reserve_tokens: 65_536,
-    recent_tail_tokens: 16_384,
+    recent_tail_tokens: 32_768,
     estimated_resident_memory_gib: 58,
     default_reasoning: ReasoningLevel::High,
     capabilities: ModelCapabilities {
@@ -184,7 +184,7 @@ pub const MAC_CASCADE_PROFILE: MacProfile = MacProfile {
     context_tokens: 1_048_576,
     max_output_tokens: 32_768,
     compaction_reserve_tokens: 65_536,
-    recent_tail_tokens: 16_384,
+    recent_tail_tokens: 32_768,
     // The seven oQ8e weight shards total 31.26 GiB.
     estimated_resident_memory_gib: 32,
     default_reasoning: ReasoningLevel::High,
@@ -365,7 +365,7 @@ mod tests {
             assert_eq!(profile.context_tokens, 1_048_576);
             assert_eq!(profile.max_output_tokens, 32_768);
             assert_eq!(profile.compaction_reserve_tokens, 65_536);
-            assert_eq!(profile.recent_tail_tokens, 16_384);
+            assert_eq!(profile.recent_tail_tokens, 32_768);
             let expected = match entry.family {
                 CASCADE_FAMILY => 32,
                 QWEN4_FAMILY => 58,

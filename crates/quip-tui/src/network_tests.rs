@@ -235,6 +235,13 @@ async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (chat, branch) = session();
+        let mut action = queue("new direction [Image 1]")(chat.clone(), branch.clone());
+        let Action::QueueInput { attachments, .. } = &mut action else {
+            unreachable!()
+        };
+        let file = Attachment::image("[Image 1]".into(), b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap().item;
+        let source = file.source.clone();
+        attachments.push(Attachment::stored(file));
         let mut client = worker(paths);
         let (updates, mut received) = mpsc::channel(8);
         client.updates = updates;
@@ -255,13 +262,13 @@ async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before
             // The refresh request has arrived but has no answer yet.
             let _refresh = read_request(&mut stream).await;
             assert!(matches!(received.recv().await,
-                Some(Update::SteeringAccepted { branch_id, input_id, preview, waiting_for_workspace: false })
-                if branch_id == branch.id && input_id == input.id && preview == "new direction"
+                Some(Update::SteeringAccepted { branch_id, input_id, preview, images, waiting_for_workspace: false })
+                if branch_id == branch.id && input_id == input.id && preview == "new direction [Image 1]" && images == [source.clone()]
             ));
         };
         tokio::select! {
             () = server => {}
-            result = client.handle(queue("new direction")(chat, branch.clone())) => {
+            result = client.handle(action) => {
                 panic!("unexpected completion before the refresh: {result:?}")
             }
         }
@@ -536,6 +543,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
                         assert_eq!(requested, branch_id);
                         read_queue = true;
                         ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            images: Vec::new(),
                             observer_reply: false,
                             reply_during_tool: None,
                             waiting_for_workspace: false,
@@ -2663,6 +2671,7 @@ async fn copy_last_reply_uses_the_latest_visible_tool_reply_on_this_branch() {
         }
     });
     let preview = |reply: Option<&str>| QueuedInputPreview {
+        images: Vec::new(),
         waiting_for_workspace: false,
         id: Some(NodeId::new()),
         goal_id: None,

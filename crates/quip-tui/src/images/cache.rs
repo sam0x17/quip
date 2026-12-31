@@ -49,6 +49,14 @@ impl Cache {
         self.entries.iter().any(|entry| &*entry.key == key)
     }
 
+    /// Measuring off-screen queue rows must not promote them in the cache.
+    pub(crate) fn dimensions(&self, key: &str) -> Option<super::ImageDimensions> {
+        self.entries
+            .iter()
+            .find(|entry| &*entry.key == key)
+            .map(|entry| entry.image.dimensions)
+    }
+
     /// The keys of the images stored.
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| &*entry.key)

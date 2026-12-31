@@ -21,14 +21,19 @@ pub(super) fn masked_previews(mut items: Vec<QueuedInputPreview>) -> Vec<QueuedI
     // Keep the count and IDs. Hiding an entry would change which message
     // the blocked goal appears to own and could turn a list into a single item.
     for item in &mut items {
-        for text in std::iter::once(&mut item.preview).chain(item.reply_during_tool.as_mut()) {
-            if crate::terminal::markers::marked(text) {
-                zeroize::Zeroize::zeroize(text);
-                text.push_str("[Secret input hidden]");
-            }
-        }
+        mask_preview(item);
     }
     items
+}
+
+pub(super) fn mask_preview(item: &mut QueuedInputPreview) {
+    for text in std::iter::once(&mut item.preview).chain(item.reply_during_tool.as_mut()) {
+        if crate::terminal::markers::marked(text) {
+            item.images.clear();
+            zeroize::Zeroize::zeroize(text);
+            text.push_str("[Secret input hidden]");
+        }
+    }
 }
 
 /// Keep the displayed order fixed while the executor or another terminal
@@ -41,6 +46,25 @@ pub(super) struct QueuePicker {
 }
 
 impl App {
+    /// A delivery or restore can remove a thumbnail before the next paint.
+    pub(super) fn retain_queued_previews(
+        &mut self,
+        branch: Option<BranchId>,
+        keep: impl Fn(&QueuedInputPreview) -> bool,
+    ) {
+        if let Some((shown, items)) = &mut self.input_queue
+            && branch.is_none_or(|id| id == *shown)
+        {
+            items.retain(|item| {
+                let retained = keep(item);
+                if !retained && !item.images.is_empty() {
+                    self.images.chat_frame = false;
+                }
+                retained
+            });
+        }
+    }
+
     pub(super) fn editable_queue(&self) -> Option<(SessionId, BranchId, &[QueuedInputPreview])> {
         let session = self.session.as_ref()?;
         let (branch, items) = self.input_queue.as_ref()?;
@@ -274,6 +298,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
@@ -335,6 +360,7 @@ mod tests {
         app.update(Update::InputQueue {
             branch_id,
             items: vec![QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
@@ -410,6 +436,11 @@ mod tests {
         let session_id = app.session.as_ref().unwrap().id;
         let branch_id = app.branch.as_ref().unwrap().id;
         let preview = QueuedInputPreview {
+            images: vec![quip_types::BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 10,
+                media_type: "image/png".into(),
+            }],
             observer_reply: false,
             reply_during_tool: None,
             waiting_for_workspace: false,
@@ -431,6 +462,7 @@ mod tests {
         assert_eq!(displayed.len(), 2);
         assert_eq!(displayed[0].id, Some(draft.input_id));
         assert!(!displayed[0].preview.contains("fixture"));
+        assert!(displayed[0].images.is_empty());
         assert_eq!(displayed[1], second);
         assert!(!app.can_send_draft(branch_id, draft));
         let mut answered = preview.clone();

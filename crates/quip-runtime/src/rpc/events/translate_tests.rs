@@ -1188,6 +1188,11 @@ fn chat_changes_write_their_records() {
             goal_id: None,
             kind: QueuedInputKind::Steering,
             preview: "stop".into(),
+            images: vec![BlobRef {
+                sha256: "a".repeat(64),
+                media_type: "image/png".into(),
+                byte_length: 100,
+            }],
         },
         QueuedInputPreview {
             observer_reply: false,
@@ -1197,6 +1202,7 @@ fn chat_changes_write_their_records() {
             goal_id: None,
             kind: QueuedInputKind::FollowUp,
             preview: "then this".into(),
+            images: Vec::new(),
         },
     ];
     let mut answered = queue[0].clone();

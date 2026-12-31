@@ -380,6 +380,7 @@ mod tests {
         app.input_queue = Some((
             branch.id,
             vec![QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,

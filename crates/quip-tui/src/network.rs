@@ -697,6 +697,7 @@ pub(crate) enum Update {
         branch_id: BranchId,
         input_id: NodeId,
         preview: String,
+        images: Vec<BlobRef>,
     },
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
@@ -3894,10 +3895,16 @@ impl Worker {
             .await;
             return Ok(false);
         }
-        if let ClientAction::Execute(request) = &pending.action
+        let queued = if let ClientAction::Execute(request) = &pending.action
             && let Command::QueueInput { input, .. }
             | Command::QueueWorkspaceInput { input, .. }
             | Command::QueueGoalInput { input, .. } = &request.command
+        {
+            Some((request, input))
+        } else {
+            None
+        };
+        if let Some((request, input)) = queued
             && !matches!(&reply, ServerResult::Command(receipt)
                 if receipt.command_id == request.id
                     && receipt.result == CommandResult::QueuedInput(input.id))
@@ -4120,6 +4127,11 @@ impl Worker {
                 self.input_queue = None;
                 self.emit(match steering {
                     Some(branch_id) => Update::SteeringAccepted {
+                        images: queued.map(|(_, input)| {
+                            QueuedInputPreview::recent_images(
+                                input.attachments.iter().map(|file| file.source.clone()),
+                            )
+                        }).unwrap_or_default(),
                         waiting_for_workspace: matches!(&pending.action, ClientAction::Execute(command)
                             if matches!(command.command, Command::QueueWorkspaceInput { .. })),
                         branch_id,

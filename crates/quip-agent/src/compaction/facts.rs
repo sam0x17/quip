@@ -9,10 +9,51 @@ const PENDING: &str = "## Pending work";
 const FACTS: &str = "## Project facts";
 const MAX_BYTES: usize = 2_048;
 const MAX_ITEMS: usize = 10;
+const MAX_ENTRY_BYTES: usize = 320;
+const MAX_OPEN_BYTES: usize = 1_024;
 // A running list can span many requests. Its overall size still cannot
 // exceed the summary budget. Bound the work of resolving duplicate keys.
 const MAX_TASKS: usize = 64;
 const REMINDER: &str = "Check read_history.";
+
+// These markers rank details and local search terms only. An unmarked
+// entry from an earlier checkpoint remains an ordinary open request.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Active,
+    Open,
+    Blocked,
+}
+
+fn status(value: &str) -> Status {
+    match value.split_whitespace().next() {
+        Some("ACTIVE" | "ACTIVE:") => Status::Active,
+        Some("BLOCKED" | "BLOCKED:") => Status::Blocked,
+        _ => Status::Open,
+    }
+}
+
+fn reminder(value: &str) -> &'static str {
+    match status(value) {
+        Status::Active => "ACTIVE Check read_history.",
+        Status::Open => REMINDER,
+        Status::Blocked => "BLOCKED Check read_history.",
+    }
+}
+
+// Keep the oldest keys, reserving one place for work in progress even
+// when it occurs after the list limit. Never accept a closure on overflow.
+fn insert_pending<'a>(entries: &mut Vec<Entry<'a>>, task: Entry<'a>) -> bool {
+    if entries.len() < MAX_TASKS {
+        entries.push(task);
+        return true;
+    }
+    if status(task.1) == Status::Active && !entries.iter().any(|(_, v)| status(v) == Status::Active)
+    {
+        entries[MAX_TASKS - 1] = task;
+    }
+    false
+}
 
 fn closure(value: &str) -> bool {
     matches!(
@@ -117,21 +158,26 @@ impl<'a> Handoff<'a> {
                 malformed = true;
                 continue;
             };
-            if value.len() > 320 {
+            // Allow more context for open work only. Keep the stricter
+            // limits on withdrawals, completion claims, facts and rules.
+            if value.len() > MAX_ENTRY_BYTES && (!pending || closure(value)) {
+                malformed = true;
+                continue;
+            }
+            if value.len() > MAX_OPEN_BYTES {
                 malformed = true;
                 // A long status can replace an outdated instruction. Keep
-                // only the key and never accept a withdrawal from this list.
-                if !pending || closure(value) {
-                    continue;
-                }
-                value = REMINDER;
+                // its key and status and reject withdrawals from this list.
+                value = reminder(value);
             }
             if let Some((_, prior)) = entries.iter_mut().find(|(k, _)| *k == key) {
                 malformed = true;
-                if pending && !closure(value) && (closure(prior) || *prior == REMINDER) {
+                if pending && !closure(value) && (closure(prior) || *prior == reminder(prior)) {
                     *prior = value;
                 }
-            } else if entries.len() < if pending { MAX_TASKS } else { MAX_ITEMS } {
+            } else if pending {
+                malformed |= !insert_pending(&mut entries, (key, value));
+            } else if entries.len() < MAX_ITEMS {
                 entries.push((key, value));
             } else {
                 malformed = true;
@@ -232,11 +278,11 @@ impl<'a> Handoff<'a> {
                         }
                         if let Some((_, prior)) = result.pending.iter_mut().find(|(k, _)| *k == key)
                         {
-                            if *prior == REMINDER {
+                            if *prior == reminder(prior) {
                                 *prior = value;
                             }
-                        } else if result.pending.len() < MAX_TASKS {
-                            result.pending.push((key, value));
+                        } else {
+                            insert_pending(&mut result.pending, (key, value));
                         }
                     }
                 }
@@ -258,7 +304,8 @@ impl<'a> Handoff<'a> {
         result
     }
 
-    fn render(&self) -> String {
+    fn render(&self, active: Option<&str>) -> String {
+        let active = active.filter(|key| self.pending.iter().any(|task| task.0 == *key));
         let mut out = String::new();
         for (heading, entries) in [
             (RULES, &self.rules),
@@ -273,7 +320,19 @@ impl<'a> Handoff<'a> {
                 if *value == "RETIRED" {
                     continue;
                 }
-                out.push_str(&format!("\n- [{key}] {value}"));
+                out.push_str(&format!("\n- [{key}] "));
+                if heading == PENDING
+                    && active.is_some_and(|current| current != *key)
+                    && status(value) == Status::Active
+                {
+                    // A new focus supersedes a carried marker. Preserve the
+                    // task and never expose a leading DONE or CANCEL as a
+                    // closure on the next pass.
+                    out.push_str("OPEN");
+                    out.push_str(&value.trim_start()["ACTIVE".len()..]);
+                } else {
+                    out.push_str(value);
+                }
             }
             out.push_str("\n\n");
         }
@@ -284,7 +343,23 @@ impl<'a> Handoff<'a> {
 }
 
 fn pending_bytes((key, value): Entry<'_>) -> usize {
-    key.len() + 6 + value.len().min(REMINDER.len())
+    key.len() + 6 + value.len().min(reminder(value).len())
+}
+
+// Check the current key first when reserving space. Other keys compete in
+// their original order. Carry the indexes so we can restore that order.
+fn key_order<'a>(
+    tasks: &[Entry<'a>],
+    active: Option<&str>,
+) -> impl Iterator<Item = (usize, Entry<'a>)> {
+    let preferred = active.and_then(|key| tasks.iter().position(|task| task.0 == key));
+    preferred.into_iter().map(|i| (i, tasks[i])).chain(
+        tasks
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(move |(i, _)| Some(*i) != preferred),
+    )
 }
 
 // Reserve space for the open keys before spending it on status details.
@@ -294,34 +369,36 @@ fn carry_pending<'a>(
     tasks: Vec<Entry<'a>>,
     pending: &mut Vec<Entry<'a>>,
     room: &mut usize,
+    active: Option<&str>,
 ) -> bool {
-    let first = pending.len();
     let mut incomplete = false;
-    for (key, value) in tasks {
-        let heading = if pending.is_empty() {
-            PENDING.len() + 2
-        } else {
-            0
-        };
-        let cost = heading + pending_bytes((key, value));
-        if pending.len() == MAX_TASKS || cost > *room {
+    let mut selected = Vec::new();
+    for (index, task) in key_order(&tasks, active) {
+        let count = pending.len() + selected.len();
+        let heading = if count == 0 { PENDING.len() + 2 } else { 0 };
+        let cost = heading + pending_bytes(task);
+        if count == MAX_TASKS || cost > *room {
             incomplete = true;
             continue;
         }
         *room -= cost;
-        pending.push((key, value));
+        selected.push((index, task));
     }
-    // Prefer details for the earliest outstanding request. Always keep
-    // complete UTF-8 entries, including when a description is very short.
-    for (_, value) in &mut pending[first..] {
-        let extra = value.len().saturating_sub(REMINDER.len());
+    // Give the current task first claim on detail, then other open work
+    // before blockers. Render the selected keys in their original order.
+    selected.sort_by_key(|(_, (key, value))| (active.is_some_and(|k| k != *key), status(value)));
+    for (_, (_, value)) in &mut selected {
+        let short = reminder(value);
+        let extra = value.len().saturating_sub(short.len());
         if extra <= *room {
             *room -= extra;
         } else {
-            *value = REMINDER;
+            *value = short;
             incomplete = true;
         }
     }
+    selected.sort_unstable_by_key(|(index, _)| *index);
+    pending.extend(selected.into_iter().map(|(_, task)| task));
     incomplete
 }
 
@@ -363,13 +440,20 @@ pub(super) fn has_pending(summary: &str) -> bool {
     Handoff::parse(summary).is_some_and(|handoff| !handoff.pending.is_empty())
 }
 
-/// A local memory search hint from the oldest open entry. Keep its key
-/// even when the description had to yield to the handoff budget.
+/// Prefer active work, then the oldest other open request. A blocker can
+/// still guide recall when nothing else is pending.
 pub(crate) fn pending_topic(summary: &str) -> Option<String> {
     let handoff = Handoff::parse(summary)?;
-    let (key, value) = handoff.pending.into_iter().find(|(_, v)| !closure(v))?;
-    Some(if value == REMINDER {
+    let (key, value) = handoff
+        .pending
+        .into_iter()
+        .filter(|(_, value)| !closure(value))
+        .min_by_key(|(_, value)| status(value))?;
+    Some(if value == reminder(value) {
         key.to_owned()
+    } else if value.len() > MAX_ENTRY_BYTES {
+        // Local search keeps the last 64 terms of a long query.
+        format!("{value} {key}")
     } else {
         format!("{key} {value}")
     })
@@ -486,12 +570,16 @@ pub(super) fn merge_checked(
         }
         entry.1 != "RETIRED" && direct.contains(entry.1)
     });
-    // The oldest open requests get first claim on space after the rules.
+    // Save the active task and the oldest open requests after the rules.
     // A closure applies to just one known key. Preserve its basis in this
     // handoff so the next agent can check it against the underlying record.
     let mut tasks = Vec::new();
     let mut reports = Vec::new();
     let mut updates = std::mem::take(&mut next.pending);
+    let active = updates
+        .iter()
+        .find(|(_, value)| status(value) == Status::Active)
+        .map(|(key, _)| *key);
     for (key, prior) in old.pending {
         let Some(index) = updates.iter().position(|(k, _)| *k == key) else {
             tasks.push((key, prior));
@@ -515,6 +603,12 @@ pub(super) fn merge_checked(
         }
     }
     tasks.extend(updates.into_iter().filter(|(_, value)| !closure(value)));
+    let active = active.or_else(|| {
+        tasks
+            .iter()
+            .find(|(_, v)| status(v) == Status::Active)
+            .map(|(key, _)| *key)
+    });
     let cap = usize::try_from(bytes_within(limit)).unwrap_or(usize::MAX);
     // Decide which facts supersede older ones before allocating space.
     // Otherwise a new fact could crowd out a pending request or a skipped
@@ -525,7 +619,7 @@ pub(super) fn merge_checked(
             facts.push(fact);
         }
     }
-    let used = next.render().len();
+    let used = next.render(active).len();
     let mut room = cap.saturating_sub(used);
     // With only withdrawals, the first carried block needs no trailing blank line.
     if used == 0 {
@@ -540,7 +634,7 @@ pub(super) fn merge_checked(
     if !next.rest.is_empty() {
         let available = (room + next.rest.len()) / 2;
         let mut needed = PENDING.len() + 2;
-        for &task in tasks.iter().take(MAX_TASKS) {
+        for (_, task) in key_order(&tasks, active).take(MAX_TASKS) {
             needed += pending_bytes(task);
             if needed > available {
                 break;
@@ -553,7 +647,7 @@ pub(super) fn merge_checked(
             }
         }
     }
-    let mut missing = carry_pending(tasks, &mut next.pending, &mut room) || next.incomplete;
+    let mut missing = carry_pending(tasks, &mut next.pending, &mut room, active) || next.incomplete;
     // Reported outcomes are context, never tool receipts or standing rules.
     // An unverified completion can wait for review. A cancellation
     // matched to the user's own words must never reopen for lack of space.
@@ -566,7 +660,7 @@ pub(super) fn merge_checked(
             outcomes.push_str(&report);
             room -= report.len();
         } else if value.starts_with("DONE ") {
-            missing |= carry_pending(vec![(key, prior)], &mut next.pending, &mut room);
+            missing |= carry_pending(vec![(key, prior)], &mut next.pending, &mut room, active);
         }
     }
     let warning = "\n\nPending list incomplete. Check read_history for earlier requests.";
@@ -580,7 +674,7 @@ pub(super) fn merge_checked(
         room -= warning.len();
     }
     carry(FACTS, facts, &mut next.facts, &mut room);
-    let mut out = next.render();
+    let mut out = next.render(active);
     if out.is_empty() {
         out.push_str(outcomes.trim_start());
     } else {
@@ -1138,13 +1232,99 @@ mod tests {
     }
 
     #[test]
+    fn active_work_keeps_long_details_across_checkpoints_and_guides_recall() {
+        let old = format!("{PENDING}\n- [a] BLOCKED: Waiting for access.\n- [b] Check dates.");
+        let progress = format!(
+            "ACTIVE {}Both builds passed. Review both diffs.",
+            "résumé ".repeat(80)
+        );
+        let update = format!("{PENDING}\n- [review] {progress}");
+        let saved = merge(&old, update, 4096, &[]);
+        let again = merge(&saved, "Check the results.".into(), 4096, &[]);
+        for summary in [&saved, &again] {
+            assert!(summary.starts_with(&format!("{old}\n- [review] {progress}")));
+            assert!(!summary.contains("Pending list incomplete."));
+            assert_eq!(
+                pending_topic(summary).unwrap(),
+                format!("{progress} review")
+            );
+        }
+        let done = format!("{PENDING}\n- [review] DONE Both diffs reviewed.");
+        let saved = merge(&again, done, 4096, &[]);
+        assert_eq!(pending_topic(&saved).unwrap(), "b Check dates.");
+        let done = format!("{PENDING}\n- [b] DONE Checked.");
+        let saved = merge(&saved, done, 4096, &[]);
+        assert_eq!(
+            pending_topic(&saved).unwrap(),
+            "a BLOCKED: Waiting for access."
+        );
+    }
+
+    #[test]
+    fn active_details_get_room_before_an_older_blocker_without_moving_keys() {
+        let old = format!(
+            "{PENDING}\n- [a] BLOCKED Waiting for {}.",
+            "access ".repeat(30)
+        );
+        let task = format!("- [b] ACTIVE {}Review the draft.", "é".repeat(180));
+        let expected = format!("{PENDING}\n- [a] BLOCKED {REMINDER}\n{task}");
+        let limit = super::super::estimate_text(&expected).tokens;
+        let saved = merge(&old, format!("{PENDING}\n{task}"), limit, &[]);
+        assert_eq!(saved, expected);
+        let shorter =
+            format!("{PENDING}\n- [a] BLOCKED {REMINDER}\n- [b] ACTIVE {REMINDER}\n\nNext.");
+        let limit = super::super::estimate_text(&shorter).tokens;
+        let saved = merge(&saved, "Next.".into(), limit, &[]);
+        assert_eq!(saved, shorter);
+        assert_eq!(pending_topic(&saved).unwrap(), "b");
+    }
+
+    #[test]
+    fn a_new_active_task_supersedes_an_omitted_marker_without_closing_the_task() {
+        let old = format!("{PENDING}\n- [first] ACTIVE DONE requires both checks.");
+        let update = format!("{PENDING}\n- [second] ACTIVE: Compare dates.");
+        let backlog = (1..MAX_TASKS)
+            .map(|index| format!("\n- [job-{index}] Keep this job."))
+            .collect::<String>();
+        for (prior, draft) in [
+            (format!("{old}{backlog}"), update.clone()),
+            (
+                String::new(),
+                format!(
+                    "{PENDING}{backlog}\n- [extra] Waiting.\n- [second] ACTIVE: Compare dates."
+                ),
+            ),
+        ] {
+            let saved = merge(&prior, draft, 8192, &[]);
+            assert_eq!(Handoff::parse(&saved).unwrap().pending.len(), MAX_TASKS);
+            assert!(saved.contains("[job-1]"));
+            assert_eq!(
+                pending_topic(&saved).unwrap(),
+                "second ACTIVE: Compare dates."
+            );
+            assert!(saved.contains("Pending list incomplete."));
+        }
+        let limit = super::super::estimate_text(&update).tokens;
+        assert_eq!(merge(&old, update.clone(), limit, &[]), update);
+        let saved = merge(&old, update, 4096, &[]);
+        let again = merge(&saved, "Next.".into(), 4096, &[]);
+        for summary in [&saved, &again] {
+            assert!(summary.contains("- [first] OPEN DONE requires both checks."));
+            assert_eq!(
+                pending_topic(summary).unwrap(),
+                "second ACTIVE: Compare dates."
+            );
+        }
+    }
+
+    #[test]
     fn oversized_pending_descriptions_keep_the_key_and_discard_stale_details() {
         let kept = "- [archive] Check read_history.";
-        let full = "é".repeat(160);
+        let full = "é".repeat(MAX_OPEN_BYTES / 2);
         let boundary = format!("{PENDING}\n- [archive] {full}");
         assert_eq!(merge("", boundary.clone(), 4096, &[]), boundary);
         for prior in ["", "## Pending work\n- [archive] Use the old location."] {
-            for long in [format!("{full}x"), "x".repeat(321)] {
+            for long in [format!("{full}x"), "x".repeat(MAX_OPEN_BYTES + 1)] {
                 let draft = format!("{PENDING}\n- [archive] {long}\n- [chart] Check.");
                 let saved = merge(prior, draft, 4096, &[]);
                 assert!(saved.contains("Pending list incomplete."));
@@ -1175,8 +1355,9 @@ mod tests {
                 format!("{old}\n\nNext.")
             );
         }
+        let status = "x".repeat(MAX_OPEN_BYTES + 1);
         let draft = format!(
-            "{PENDING}\n- [a] {long}\n- [b] DONE Reviewed.\n\n{RULES}\n- [a] {long}\n\n{FACTS}\n- [x] {long}"
+            "{PENDING}\n- [a] {status}\n- [b] DONE Reviewed.\n\n{RULES}\n- [a] {long}\n\n{FACTS}\n- [x] {long}"
         );
         let saved = merge(&old, draft, 4096, &[&long]);
         assert!(accepted_rules(&saved).is_empty());
@@ -1192,7 +1373,7 @@ mod tests {
         for gap in ["\n", "\n\n## Pending work\n"] {
             let draft = format!(
                 "{PENDING}\n- [archive] {}{gap}- [archive] Use the new location.\n- [archive] DONE Finished.",
-                "x".repeat(321)
+                "x".repeat(MAX_OPEN_BYTES + 1)
             );
             let saved = merge(&old, draft, 4096, &[]);
             assert!(saved.contains("Pending list incomplete."));
@@ -1212,7 +1393,7 @@ mod tests {
             ("- [bad key] No access.", ""),
             ("- [c_d] Waiting.", ""),
             (
-                format!("- [c] {}", "x".repeat(321)).as_str(),
+                format!("- [c] {}", "x".repeat(MAX_OPEN_BYTES + 1)).as_str(),
                 "- [c] Check read_history.\n",
             ),
         ] {

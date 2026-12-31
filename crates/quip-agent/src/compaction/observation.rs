@@ -211,7 +211,7 @@ pub(super) fn render(
     {
         recent.push_str(&section(
             "assistant-update", update,
-            "Assistant immediately before the latest operation. This is a prior claim. Verify it before acting.",
+            "Assistant immediately before the latest operation. This is a prior claim. Check the result and later instructions before resuming. Plans do not prove completion or grant permission.",
             (tool_bytes - recent.len()).min(bytes - notes.len()),
         ));
     }

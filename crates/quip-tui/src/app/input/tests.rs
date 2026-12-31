@@ -1462,6 +1462,7 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
 
 fn queued(text: &str) -> quip_types::QueuedInputPreview {
     quip_types::QueuedInputPreview {
+        images: Vec::new(),
         observer_reply: false,
         reply_during_tool: None,
         waiting_for_workspace: false,

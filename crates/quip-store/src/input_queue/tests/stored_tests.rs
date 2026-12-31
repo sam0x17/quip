@@ -27,6 +27,70 @@ fn command(chat: &Running, text: QueuedBody, expanded: Option<QueuedBody>) -> Co
 }
 
 #[test]
+fn queued_images_come_from_each_draft_even_when_labels_and_blobs_are_unavailable() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let text = format!(
+        "{} 0.png 1.jpg 2.gif 3.webp 4.png notes.txt",
+        "x".repeat(300)
+    );
+    let mut request = command(&chat, stored(&blobs, &text), None);
+    let Command::QueueInput { input, .. } = &mut request.command else {
+        unreachable!()
+    };
+    for (label, media) in [
+        ("0.png", "image/png"),
+        ("1.jpg", "image/jpeg"),
+        ("2.gif", "image/gif"),
+        ("3.webp", "image/webp"),
+        ("4.png", "image/png"),
+        ("notes.txt", "text/plain"),
+    ] {
+        input.attachments.push(InputAttachment {
+            label: label.into(),
+            source: blobs.put(label.as_bytes(), media, 32).unwrap(),
+        });
+    }
+    let images = input.attachments[1..5]
+        .iter()
+        .map(|file| file.source.clone())
+        .collect::<Vec<_>>();
+    let original = (input.id, input.clone().into_message().unwrap());
+    chat.store.execute(&request, 3).unwrap();
+    let plain = chat.queue(QueuedInputKind::FollowUp, "4.png");
+    let before = chat.store.last_event_sequence().unwrap();
+    chat.store.set_queue_blobs(Arc::new(BlobStore::in_memory()));
+    assert!(
+        chat.store
+            .queued_inputs(SessionId::new(), chat.branch_id)
+            .is_err()
+    );
+    let previews = chat
+        .store
+        .queued_inputs(chat.session_id, chat.branch_id)
+        .unwrap();
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0].id, Some(original.0));
+    assert_eq!(previews[0].preview, QueuedBody::preview(&text));
+    assert_eq!(previews[0].images, images);
+    assert_eq!(previews[1].id, Some(plain));
+    assert!(previews[1].images.is_empty());
+    assert_eq!(chat.store.last_event_sequence().unwrap(), before);
+
+    chat.store.set_queue_blobs(blobs);
+    assert!(matches!(
+        chat.advance(InputBoundary::Final, all(u64::MAX)),
+        InputAdvance::Appended
+    ));
+    assert_eq!(
+        chat.delivered_messages(),
+        [original, (plain, Message::text(Role::User, "4.png"))]
+    );
+    assert!(chat.queued().is_empty());
+}
+
+#[test]
 fn a_stored_input_checks_the_whole_body_and_refuses_forged_metadata_before_migration() {
     let mut chat = Running::new();
     let blobs = Arc::new(BlobStore::in_memory());

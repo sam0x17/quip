@@ -179,6 +179,43 @@ impl App {
         }
     }
 
+    /// Queue previews use the same stored image and viewer as delivered
+    /// messages. The regular terminal may still hold a printed image that
+    /// has left the cache. A row without a size schedules a visible read.
+    pub(super) fn queued_image(&self, source: &BlobRef, width: u16) -> Option<ImageRow> {
+        let display = self.image_display();
+        let protocol = display.protocol?;
+        let key = &source.sha256;
+        let size = self.images.cache.dimensions(key).or_else(|| {
+            if !display.held_only {
+                return None;
+            }
+            self.images
+                .printed
+                .iter()
+                .find(|((k, _), _)| **k == **key)
+                .map(|(_, row)| row.image.dimensions)
+        });
+        if size.is_none() && self.images.failed.contains_key(key) {
+            return None;
+        }
+        let fit = size.map(|size| {
+            crate::images::fit(
+                size,
+                width.saturating_sub(2).min(display.width_cells).min(16),
+                Some(3),
+                display.cell,
+                protocol == ImageProtocol::Kitty,
+            )
+        });
+        Some(ImageRow {
+            source: Arc::new(source.clone()),
+            draft: false,
+            row: 0,
+            fit,
+        })
+    }
+
     /// Forget the images made ready for another protocol than the terminal's, once
     /// `[ui.terminal]` named another: the terminal's images go, and every image is laid out and
     /// read again for the new protocol.

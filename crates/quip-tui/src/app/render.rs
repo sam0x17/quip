@@ -1379,7 +1379,7 @@ impl App {
                 message,
             ));
         }
-        self.push_queued(lines, width);
+        self.push_queued(lines, &mut sources.tail, width);
         self.push_sending(lines, width);
         if self.show_unsent_hint() {
             let hint = match self.keymap.display(TuiInputSubmit) {

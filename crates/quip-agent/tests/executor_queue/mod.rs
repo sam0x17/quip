@@ -398,7 +398,7 @@ async fn a_batch_follows_the_ceiling_of_the_request_before_it() {
     // The configured policy's tail would hold all three inputs; the
     // ceiling's holds two.
     let configured = fixture.executor.policy;
-    assert_eq!(configured.recent_tail_bytes(), 14_563);
+    assert_eq!(configured.recent_tail_bytes(), 29_127);
     let ceiling = configured.with_ceiling(Some(65_536)).unwrap();
     assert_eq!(ceiling.recent_tail_bytes(), 3_640);
     fixture.executor.queue_modes = Some(Arc::new(|| ALL_STEERING));
@@ -447,8 +447,8 @@ async fn a_resumed_run_delivers_its_follow_ups_in_one_request() {
         follow_up: QueueMode::All,
     }));
     // The batch fits the window but exceeds even the configured recent tail.
-    let texts = ["a", "b", "c"].map(|letter| letter.repeat(5_000));
-    assert!(fixture.executor.policy.recent_tail_bytes() < 15_000);
+    let texts = ["a", "b", "c"].map(|letter| letter.repeat(10_000));
+    assert!(fixture.executor.policy.recent_tail_bytes() < 30_000);
     for text in &texts {
         queue(&fixture, QueuedInputKind::FollowUp, text);
     }

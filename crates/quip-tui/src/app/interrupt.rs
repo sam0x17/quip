@@ -149,6 +149,7 @@ impl App {
         branch_id: BranchId,
         input_id: NodeId,
         preview: String,
+        images: Vec<quip_types::BlobRef>,
         waiting_for_workspace: bool,
     ) {
         if self
@@ -167,18 +168,18 @@ impl App {
         }
         if !items.iter().any(|item| item.id == Some(input_id)) {
             let index = items.partition_point(|item| item.kind == QueuedInputKind::Steering);
-            items.insert(
-                index,
-                quip_types::QueuedInputPreview {
-                    observer_reply: false,
-                    reply_during_tool: None,
-                    waiting_for_workspace,
-                    id: Some(input_id),
-                    kind: QueuedInputKind::Steering,
-                    goal_id: None,
-                    preview,
-                },
-            );
+            let mut item = quip_types::QueuedInputPreview {
+                images,
+                observer_reply: false,
+                reply_during_tool: None,
+                waiting_for_workspace,
+                id: Some(input_id),
+                kind: QueuedInputKind::Steering,
+                goal_id: None,
+                preview,
+            };
+            super::queued_draft::mask_preview(&mut item);
+            items.insert(index, item);
         }
     }
 
@@ -392,14 +393,10 @@ impl App {
         self.restoring_inputs = false;
         // Account for every consumed ID, including discarded entries.
         // Only a complete take after a pause settles unidentified previews.
-        if let Some((branch, previews)) = &mut self.input_queue
-            && paused.is_none_or(|id| id == *branch)
-        {
-            previews.retain(|preview| match preview.id {
-                Some(id) => !items.iter().any(|item| item.id == id),
-                None => paused.is_none(),
-            });
-        }
+        self.retain_queued_previews(paused, |preview| match preview.id {
+            Some(id) => !items.iter().any(|item| item.id == id),
+            None => paused.is_none(),
+        });
         if !safe.is_empty() {
             if let Some(session) = &self.session {
                 self.attachments.restore(
@@ -490,11 +487,7 @@ impl App {
         }
         self.restore_queue_text(&items, true);
         // A pause restores only messages the agent has yet to answer.
-        if let Some((queued, previews)) = &mut self.input_queue
-            && *queued == branch
-        {
-            previews.retain(|item| item.reply_during_tool.is_some());
-        }
+        self.retain_queued_previews(Some(branch), |item| item.reply_during_tool.is_some());
     }
 }
 

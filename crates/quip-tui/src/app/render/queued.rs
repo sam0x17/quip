@@ -90,7 +90,12 @@ impl App {
         ));
     }
 
-    pub(super) fn push_queued(&self, lines: &mut Vec<Line<'static>>, width: u16) {
+    pub(super) fn push_queued(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        sources: &mut Vec<RowSource>,
+        width: u16,
+    ) {
         if width >= 5 {
             for (index, (draft, wait)) in self.queued_goal_previews().enumerate() {
                 if index == 0 {
@@ -124,6 +129,11 @@ impl App {
             if let Some(reply) = &item.reply_during_tool {
                 dialogue.push(Span::styled("\nYou · ", role("accent")));
                 dialogue.push(Span::styled(item.preview.trim(), role("text")));
+                if !item.images.is_empty() && self.image_display().protocol.is_some() {
+                    lines.extend(crate::transcript::text_lines(&dialogue, width));
+                    dialogue.clear();
+                    self.push_queued_images(lines, sources, item, width);
+                }
                 if reply.is_empty() {
                     continue;
                 }
@@ -187,6 +197,7 @@ impl App {
                 last = Some(heading);
             }
             push_preview(lines, item, width);
+            self.push_queued_images(lines, sources, item, width);
         }
         if last.is_none()
             || self.pending
@@ -222,6 +233,38 @@ impl App {
             Line::styled(hint, role("dim")),
             usize::from(width),
         ));
+    }
+
+    fn push_queued_images(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        sources: &mut Vec<RowSource>,
+        input: &QueuedInputPreview,
+        width: u16,
+    ) {
+        for source in &input.images {
+            let Some(image) = self.queued_image(source, width) else {
+                continue;
+            };
+            sources.resize(lines.len(), RowSource::default());
+            for row in 0..image.fit.map_or(1, |fit| fit.rows) {
+                lines.push(if image.fit.is_none() {
+                    clip_line(
+                        Line::styled("    Preparing image…", role("dim")),
+                        width.into(),
+                    )
+                } else {
+                    Line::default()
+                });
+                sources.push(RowSource {
+                    image: Some(crate::row_source::ImageRow {
+                        row,
+                        ..image.clone()
+                    }),
+                    ..RowSource::SYNTHETIC
+                });
+            }
+        }
     }
 }
 

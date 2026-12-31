@@ -55,6 +55,7 @@ fn queue(app: &mut App) {
         branch_id,
         items: vec![
             QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,
@@ -64,6 +65,7 @@ fn queue(app: &mut App) {
                 preview: "Check the tests too.".into(),
             },
             QueuedInputPreview {
+                images: Vec::new(),
                 observer_reply: false,
                 reply_during_tool: None,
                 waiting_for_workspace: false,

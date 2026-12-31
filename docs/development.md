@@ -243,8 +243,13 @@ and receipts, at most 4,096 tokens or a quarter of the target, whichever
 is smaller. The model's hard capacity and compaction trigger still apply.
 The estimate can be conservative, especially for local models.
 
-The most recent three tool calls share 5,000 tokens by default, limited to
-the reconstruction target. Whole tool groups count their arguments, results,
+The automatic recent tail aims for a sixteenth of the window, up to
+32,768 tokens and half the reconstruction target. The last three tool
+calls share a budget of one sixteenth of the window, clamped to
+5,000–32,768 tokens and limited to the reconstruction target. At 512K
+a single large operation can therefore use the entire 32,768-token tail.
+This tool budget also applies when keeping the newest group would
+otherwise exceed the tail target. Whole tool groups count their arguments, results,
 images and any replayed reasoning. Older groups and groups that do not fit
 go into the summary. Quip never splits a parallel call from its results.
 Messages delivered as agent mail have separate retention rules.
@@ -5986,9 +5991,8 @@ the level of its own model, and the provider before the slash does not
 matter; if two providers give one model different levels, the first applies.
 A key is read only inside its object, so a top-level key
 such as `"compaction.enabled"` is an unknown key. The legacy harness's bundled
-compaction budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
-for them a stock installation keeps the automatic budgets and a budget already
-saved in Quip stays; the review lists them as unmapped with the reason
+compaction budgets stay unmapped. A stock installation keeps automatic
+sizing and existing Quip overrides stay in place. The review gives the reason
 `(previous setup's default)`. The file's other keys are listed as unmapped. A
 value Quip cannot take is listed as unmapped with the reason, such as
 `agent.editorPaddingX (out of range)` for a padding of 5; a name Quip does not

@@ -847,6 +847,7 @@ mod tests {
             app.branch.as_ref().unwrap().id,
             quip_types::NodeId::new(),
             "confirmed-message".into(),
+            Vec::new(),
             false,
         );
         assert!(app.goal_command(&tx, "private-goal", "/goal private-goal"));
@@ -961,7 +962,13 @@ mod tests {
         app.update(attach(session, branch.clone(), None));
         app.update(Update::Run(Some(running(&app))));
         app.pending = true;
-        app.accept_steering(branch.id, quip_types::NodeId::new(), "keep".into(), false);
+        app.accept_steering(
+            branch.id,
+            quip_types::NodeId::new(),
+            "keep".into(),
+            Vec::new(),
+            false,
+        );
         let messages = app.input_queue.clone();
         for arg in ["stop the current task", "list", "queue next"] {
             assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
