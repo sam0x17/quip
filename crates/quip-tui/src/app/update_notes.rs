@@ -243,6 +243,7 @@ const EDITIONS: &[&[&str]] = &[
         "Expand a compaction or memory retry notice to see why the model stopped.",
         "A competing Mac probe can no longer overwrite the active capacity check.",
     ],
+    &["Opening a chat skips extra input checks and draws the rotating logos one frame at a time."],
 ];
 
 pub(super) fn changelog() -> String {

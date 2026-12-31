@@ -1075,6 +1075,11 @@ journal format or the library APIs.
 
 ### Changed
 
+- Mac performance reports require clear power and thermal readings
+  before Quip compares a run with its baseline.
+- When a chat opens, Quip draws the first logo position and prepares
+  each later position as it appears. The terminal also skips redundant
+  input checks while processing keys and color replies.
 - When you type after a large paste, the editor reuses measured character
   widths and skips the source map unless the draft has protected text.
 - Quip asks agents to put standing preferences first in chat memory, look up

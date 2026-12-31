@@ -55,13 +55,25 @@ impl Mode {
 
 pub(super) struct Wait {
     pub(super) tick_at: Option<Instant>,
-    pub(super) read_input: bool,
+    input: Input,
 }
 
-// A due tick checks the standard decoder for buffered keys. After an
-// empty poll the tick is immediately ready, so avoid polling the decoder
-// a second time in this same select. If another branch wins, check again
-// next iteration. Leave errors to the normal event reader.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Check,
+    Buffered,
+    Skip,
+}
+
+impl Wait {
+    pub(super) fn read_input(&self) -> bool {
+        self.input != Input::Skip
+    }
+}
+
+// A due tick checks the standard decoder for buffered keys. Reuse that
+// result for this select only. If another branch wins, the decoder still
+// owns the event. Leave errors to the normal event reader.
 fn standard_wait(
     schedule: &mut schedule::Schedule,
     dirty: bool,
@@ -69,16 +81,16 @@ fn standard_wait(
     now: Instant,
     ready: impl FnOnce() -> io::Result<bool>,
 ) -> Wait {
-    let mut read_input = true;
+    let mut input = Input::Check;
     let tick_at = schedule.deadline(dirty, ticking, now, || {
-        let input = ready();
-        read_input = !matches!(input, Ok(false));
-        matches!(input, Ok(true))
+        input = match ready() {
+            Ok(true) => Input::Buffered,
+            Ok(false) => Input::Skip,
+            Err(_) => Input::Check,
+        };
+        input == Input::Buffered
     });
-    Wait {
-        tick_at,
-        read_input,
-    }
+    Wait { tick_at, input }
 }
 
 impl Events {
@@ -86,8 +98,11 @@ impl Events {
         matches!(self, Self::Standard(_))
     }
 
-    pub(super) async fn next(&mut self) -> io::Result<Option<Incoming>> {
+    pub(super) async fn next(&mut self, wait: Wait) -> io::Result<Option<Incoming>> {
         match self {
+            Self::Standard(events) if wait.input == Input::Buffered => {
+                events.read_buffered().map(Incoming::Event).map(Some)
+            }
             Self::Standard(events) => events
                 .next()
                 .await
@@ -138,7 +153,7 @@ impl Events {
                 let tick_at = source.deadline(app, schedule, *dirty, app.ticking())?;
                 Ok(Wait {
                     tick_at,
-                    read_input: true,
+                    input: Input::Check,
                 })
             }
         }
@@ -182,12 +197,49 @@ impl Events {
     }
 }
 
+// Exercise the ordinary read path inside the isolated handoff fixture.
+#[cfg(test)]
+pub(crate) async fn read_after_cancelled_wait(reader: StandardEvents) -> (StandardEvents, Event) {
+    use crate::terminal::events::{INPUT_CHECKS, input_ready};
+    use std::time::Duration;
+
+    let mut events = Events::Standard(reader);
+    let mut schedule = schedule::Schedule::default();
+    // Even a single write can reach the terminal in pieces.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let wait = standard_wait(&mut schedule, true, false, Instant::now(), input_ready);
+        if wait.input == Input::Buffered {
+            // Cancel before the first poll, as when a signal wins.
+            drop(events.next(wait));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        schedule.ticked(Instant::now());
+        tokio::task::yield_now().await;
+    }
+    schedule.ticked(Instant::now());
+    let wait = standard_wait(&mut schedule, true, false, Instant::now(), input_ready);
+    assert_eq!(wait.input, Input::Buffered);
+    let checks = INPUT_CHECKS.get();
+    let Some(Incoming::Event(key)) = events.next(wait).await.unwrap() else {
+        panic!("expected a buffered key");
+    };
+    assert_eq!(INPUT_CHECKS.get(), checks);
+    let Events::Standard(reader) = events else {
+        unreachable!();
+    };
+    (reader, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_a_due_tick_with_an_empty_decoder_skips_the_second_poll() {
+        // An empty decoder skips the reader altogether. A positive
+        // check keeps the reader eligible with a buffered event.
         let mut schedule = schedule::Schedule::default();
         let now = Instant::now();
         let mut polls = 0;
@@ -198,17 +250,17 @@ mod tests {
             })
         };
         let empty = wait(Ok(false));
-        assert!(!empty.read_input);
+        assert!(!empty.read_input());
         assert_eq!(empty.tick_at, Some(now));
         // Another select branch won, then two keys arrived. Keep
         // draining those keys even though the frame is already due.
         for _ in 0..2 {
             let key = wait(Ok(true));
-            assert!(key.read_input);
+            assert!(key.read_input());
             assert_eq!(key.tick_at, None);
         }
         let error = wait(Err(io::ErrorKind::BrokenPipe.into()));
-        assert!(error.read_input);
+        assert_eq!(error.input, Input::Check);
         assert_eq!(error.tick_at, Some(now));
         assert_eq!(polls, 4);
 
@@ -218,14 +270,29 @@ mod tests {
         let held = standard_wait(&mut schedule, true, false, limit, || {
             panic!("hold exhausted")
         });
-        assert!(held.read_input);
+        assert_eq!(held.input, Input::Check);
         assert_eq!(held.tick_at, Some(limit));
         schedule.drew(limit);
         let later = standard_wait(&mut schedule, true, false, limit, || panic!("early poll"));
-        assert!(later.read_input);
+        assert_eq!(later.input, Input::Check);
         assert_eq!(later.tick_at, Some(limit + schedule::THROTTLE));
         let idle = standard_wait(&mut schedule, false, false, limit, || panic!("idle"));
-        assert!(idle.read_input);
+        assert_eq!(idle.input, Input::Check);
         assert_eq!(idle.tick_at, None);
+    }
+
+    #[test]
+    fn a_buffered_event_is_ready_only_for_the_select_that_checked_it() {
+        let mut schedule = schedule::Schedule::default();
+        let now = Instant::now();
+        let first = standard_wait(&mut schedule, true, false, now, || Ok(true));
+        assert_eq!(first.input, Input::Buffered);
+        assert_eq!(first.tick_at, None);
+        // A different branch won and drew a frame. Until the next
+        // deadline there is no readiness proof for a synchronous read.
+        schedule.drew(now);
+        let next = standard_wait(&mut schedule, true, false, now, || panic!("early poll"));
+        assert_eq!(next.input, Input::Check);
+        assert_eq!(next.tick_at, Some(now + schedule::THROTTLE));
     }
 }

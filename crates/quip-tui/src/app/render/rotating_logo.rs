@@ -4,7 +4,11 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
-use std::{array, f32::consts::TAU, sync::LazyLock};
+use std::{
+    array,
+    f32::consts::TAU,
+    sync::{LazyLock, OnceLock},
+};
 
 pub(super) const FRAME_COUNT: usize = 48;
 // Front views of assets/quip-icon.svg. The middle run is the blue tail.
@@ -80,12 +84,22 @@ enum Ink {
 
 type Frame<const R: usize> = [Vec<(Ink, String)>; R];
 
+// A new chat rests on the front view. Project only the angles the
+// terminal actually displays and reuse their runs on subsequent turns.
+struct Rotation<const W: usize, const H: usize, const R: usize> {
+    face: [[Ink; W]; H],
+    cells: Cells,
+    axis: f32,
+    half_depth: f32,
+    frames: [OnceLock<Frame<R>>; FRAME_COUNT],
+}
+
 // The axes bisect the visible dots of each front view.
-static FRAMES: LazyLock<[Frame<5>; FRAME_COUNT]> =
-    LazyLock::new(|| prepare::<26, 20, 5>(FACE, Cells::Braille, 11.5, 2.5));
-static COMPACT_FRAMES: LazyLock<[Frame<2>; FRAME_COUNT]> =
-    LazyLock::new(|| prepare::<14, 4, 2>(COMPACT_FACE, Cells::Quadrants, 6.5, 1.5));
-static FOOTER_FRAMES: LazyLock<[Frame<3>; FRAME_COUNT]> = LazyLock::new(|| {
+static FRAMES: LazyLock<Rotation<26, 20, 5>> =
+    LazyLock::new(|| prepare(FACE, Cells::Braille, 11.5, 2.5));
+static COMPACT_FRAMES: LazyLock<Rotation<14, 4, 2>> =
+    LazyLock::new(|| prepare(COMPACT_FACE, Cells::Quadrants, 6.5, 1.5));
+static FOOTER_FRAMES: LazyLock<Rotation<18, 12, 3>> = LazyLock::new(|| {
     let face = FOOTER_FACE.map(|row| {
         row.map(|dot| match dot {
             b'V' => Ink::Violet,
@@ -93,7 +107,7 @@ static FOOTER_FRAMES: LazyLock<[Frame<3>; FRAME_COUNT]> = LazyLock::new(|| {
             _ => Ink::Empty,
         })
     });
-    rotate(&face, Cells::Braille, 8.5, 1.7)
+    Rotation::new(face, Cells::Braille, 8.5, 1.7)
 });
 
 fn prepare<const W: usize, const H: usize, const R: usize>(
@@ -101,7 +115,7 @@ fn prepare<const W: usize, const H: usize, const R: usize>(
     cells: Cells,
     axis: f32,
     half_depth: f32,
-) -> [Frame<R>; FRAME_COUNT] {
+) -> Rotation<W, H, R> {
     let mut face = [[Ink::Empty; W]; H];
     let masks = cells.masks();
     for (row, runs) in front.into_iter().enumerate() {
@@ -120,22 +134,32 @@ fn prepare<const W: usize, const H: usize, const R: usize>(
             }
         }
     }
-    rotate(&face, cells, axis, half_depth)
+    Rotation::new(face, cells, axis, half_depth)
 }
 
-fn rotate<const W: usize, const H: usize, const R: usize>(
-    face: &[[Ink; W]; H],
-    cells: Cells,
-    axis: f32,
-    half_depth: f32,
-) -> [Frame<R>; FRAME_COUNT] {
-    array::from_fn(|step| {
+impl<const W: usize, const H: usize, const R: usize> Rotation<W, H, R> {
+    fn new(face: [[Ink; W]; H], cells: Cells, axis: f32, half_depth: f32) -> Self {
+        Self {
+            face,
+            cells,
+            axis,
+            half_depth,
+            frames: [const { OnceLock::new() }; FRAME_COUNT],
+        }
+    }
+
+    fn frame(&self, step: usize) -> &Frame<R> {
+        let step = step % FRAME_COUNT;
+        self.frames[step].get_or_init(|| self.rotate(step))
+    }
+
+    fn rotate(&self, step: usize) -> Frame<R> {
         let angle = TAU * step as f32 / FRAME_COUNT as f32;
-        let image = project(face, angle, axis, half_depth);
+        let image = project(&self.face, angle, self.axis, self.half_depth);
         array::from_fn(|row| {
             let mut runs: Vec<(Ink, String)> = Vec::new();
             for column in 0..W / 2 {
-                let (ink, glyph) = encode_cell(&image, column, row, cells);
+                let (ink, glyph) = encode_cell(&image, column, row, self.cells);
                 if let Some((last, text)) = runs.last_mut()
                     && *last == ink
                 {
@@ -146,7 +170,7 @@ fn rotate<const W: usize, const H: usize, const R: usize>(
             }
             runs
         })
-    })
+    }
 }
 
 fn project<const W: usize, const H: usize>(
@@ -266,15 +290,15 @@ fn rim(style: Style) -> Style {
 }
 
 pub(super) fn render_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 5] {
-    styled(&FRAMES[step % FRAME_COUNT], violet, blue)
+    styled(FRAMES.frame(step), violet, blue)
 }
 
 pub(super) fn render_compact_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 2] {
-    styled(&COMPACT_FRAMES[step % FRAME_COUNT], violet, blue)
+    styled(COMPACT_FRAMES.frame(step), violet, blue)
 }
 
 pub(super) fn render_footer_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 3] {
-    styled(&FOOTER_FRAMES[step % FRAME_COUNT], violet, blue)
+    styled(FOOTER_FRAMES.frame(step), violet, blue)
 }
 
 fn styled<const R: usize>(
@@ -305,10 +329,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_a_chat_projects_only_the_visible_angle() {
+        let rotation = prepare::<26, 20, 5>(FACE, Cells::Braille, 11.5, 2.5);
+        let count = || rotation.frames.iter().filter(|f| f.get().is_some()).count();
+        assert_eq!(count(), 0);
+        let front = rotation.frame(0);
+        assert_eq!(count(), 1);
+        assert!(std::ptr::eq(front, rotation.frame(FRAME_COUNT)));
+        assert_eq!(count(), 1);
+        let side = rotation.frame(FRAME_COUNT / 4);
+        assert!(side != front);
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
     fn the_violet_shoulder_stays_violet_at_every_size() {
-        fn check<const R: usize>(frames: &[Frame<R>; FRAME_COUNT], cells: Cells) {
+        fn check<const W: usize, const H: usize, const R: usize>(frames: &Rotation<W, H, R>) {
+            let cells = frames.cells;
             let masks = cells.masks();
-            for (step, frame) in frames.iter().enumerate() {
+            for step in 0..FRAME_COUNT {
+                let frame = frames.frame(step);
                 for (y, runs) in frame.iter().enumerate() {
                     let shoulder = masks
                         .iter()
@@ -325,11 +365,17 @@ mod tests {
                     }
                 }
             }
-            assert!(frames[0].iter().flatten().any(|(ink, _)| *ink == Ink::Blue));
+            assert!(
+                frames
+                    .frame(0)
+                    .iter()
+                    .flatten()
+                    .any(|(ink, _)| *ink == Ink::Blue)
+            );
         }
-        check(&FRAMES, Cells::Braille);
-        check(&COMPACT_FRAMES, Cells::Quadrants);
-        check(&FOOTER_FRAMES, Cells::Braille);
+        check(&FRAMES);
+        check(&COMPACT_FRAMES);
+        check(&FOOTER_FRAMES);
     }
 
     #[test]

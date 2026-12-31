@@ -87,8 +87,8 @@ fn private_handoff_flushes_input_reaps_and_restores() {
         }
         let seen = String::from_utf8_lossy(&output);
         if !armed && seen.contains("<arm-reader>") {
-            // Both keys arrive before the child sees the resize signal.
-            assert_eq!(rustix::io::write(&controller, b"\x1b[21~k").unwrap(), 6);
+            // All three keys arrive before the child sees the resize signal.
+            assert_eq!(rustix::io::write(&controller, b"\x1b[21~kj").unwrap(), 7);
             armed = true;
         }
         if !at_helper && seen.contains("<enter-in-helper>") {
@@ -331,8 +331,11 @@ test "${{10}} ${{11}}" = "--expect-node {}"
     let mut events = Events::new().unwrap();
     eprintln!("<arm-reader>");
     assert!(matches!(events.next().await,Some(Ok(Event::Key(k))) if k.code == KeyCode::F(10)));
-    // No further input should be necessary for the buffered key.
-    assert!(matches!(events.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('k')));
+    // A scheduling check can see the key, lose the select and leave it
+    // queued for the next iteration. Both read paths preserve order.
+    let (mut events, key) = crate::app::read_after_cancelled_wait(events).await;
+    assert!(matches!(key, Event::Key(k) if k.code == KeyCode::Char('k')));
+    assert!(matches!(events.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('j')));
     eprintln!("<got-f10>");
     let mut winsize = termios::tcgetwinsize(&input).unwrap();
     winsize.ws_col = 95;

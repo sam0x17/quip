@@ -10,6 +10,16 @@ Only the meter selects a continuous track in Apple Terminal and iTerm2.
 The client tests compare the emitted characters over all 48 steps.
 The terminal and font determine dot spacing on screen.
 
+Each logo size caches the angles it has displayed. The first draw
+prepares only the visible angle. During a burst of terminal input, the
+foreground reader can use the scheduler's positive decoder check once
+in the same event loop iteration. The private input reader is unchanged.
+
+The performance harness checks the complete Mac power source line,
+the power mode and both thermal and performance notices. Tests cover
+missing fields, malformed limits and mixed power mode rows. These
+parser checks leave the Mac timing run outstanding.
+
 If a recap fits by itself but leaves too little space for pending keys,
 the summarizer can retry the same segment before advancing. A reviewer
 submission that would crowd out those keys leaves the previous checkpoint

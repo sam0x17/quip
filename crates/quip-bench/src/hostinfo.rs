@@ -140,7 +140,7 @@ fn macos(storage: &Path) -> Hardware {
             .and_then(|df| command("/usr/sbin/diskutil", &["info", &df.device]))
             .and_then(|info| parse_diskutil(&info)),
         power: pmset(&["-g", "batt"]).and_then(|text| parse_pmset_batt(&text)),
-        thermal: pmset(&["-g", "therm"]).map(|text| parse_pmset_therm(&text)),
+        thermal: pmset(&["-g", "therm"]).and_then(|text| parse_pmset_therm(&text)),
         low_power_mode: pmset(&["-g"]).and_then(|text| parse_low_power(&text)),
         virtualized: sysctl("kern.hv_vmm_present").map(|present| present == "1"),
         ..Hardware::default()
@@ -452,55 +452,81 @@ fn cpu_class(cpu: &str) -> String {
     words.join("-")
 }
 
-/// `Now drawing from 'AC Power'` → `ac`.
+/// Read the complete power source line from `pmset -g batt`.
 pub fn parse_pmset_batt(text: &str) -> Option<String> {
-    let line = text.lines().find(|line| line.contains("drawing from"))?;
-    let source = line.split('\'').nth(1)?;
-    Some(match source {
-        "AC Power" => "ac".into(),
-        "Battery Power" => "battery".into(),
-        "UPS Power" => "ups".into(),
-        other => other.to_ascii_lowercase(),
-    })
+    let mut sources = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Now drawing from "));
+    let source = sources.next()?;
+    if sources.next().is_some() {
+        return None;
+    }
+    match source {
+        "'AC Power'" => Some("ac".into()),
+        "'Battery Power'" => Some("battery".into()),
+        "'UPS Power'" => Some("ups".into()),
+        _ => None,
+    }
 }
 
-/// `pmset -g therm`: `nominal` while no thermal or performance warning and
-/// no CPU speed limit below 100 has been recorded, `throttled` with a lower
-/// limit, otherwise `warning`.
-pub fn parse_pmset_therm(text: &str) -> String {
+/// A clean report explicitly clears both warning levels and either
+/// reports no CPU power status or gives the CPU speed limit.
+pub fn parse_pmset_therm(text: &str) -> Option<String> {
+    let mut thermal_clear = false;
+    let mut performance_clear = false;
+    let mut cpu_clear = false;
+    let mut warning = false;
+    let mut malformed = false;
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "CPU_Speed_Limit"
-            && value.trim().parse::<u32>().is_ok_and(|limit| limit < 100)
-        {
-            return "throttled".into();
+        let lower = line.trim().to_ascii_lowercase();
+        let line = lower.strip_prefix("note: ").unwrap_or(&lower);
+        match line {
+            "no thermal warning level has been recorded" => thermal_clear = true,
+            "no performance warning level has been recorded" => performance_clear = true,
+            "no cpu power status has been recorded" => cpu_clear = true,
+            _ if line.contains("thermal warning level")
+                || line.contains("performance warning level") =>
+            {
+                warning = true;
+            }
+            _ if line.starts_with("cpu_speed_limit") || line.starts_with("cpu_scheduler_limit") => {
+                let limit = line.split_once('=').and_then(|(key, value)| {
+                    let key = key.trim();
+                    matches!(key, "cpu_speed_limit" | "cpu_scheduler_limit")
+                        .then_some((key, value.trim().parse::<u8>().ok()?))
+                });
+                match limit {
+                    Some((_, 0..=99)) => return Some("throttled".into()),
+                    Some((key, 100)) => cpu_clear |= key == "cpu_speed_limit",
+                    _ => malformed = true,
+                }
+            }
+            _ => {}
         }
     }
-    let warned = text.lines().any(|line| {
-        let line = line.to_ascii_lowercase();
-        (line.contains("thermal warning level") || line.contains("performance warning level"))
-            && !line.contains("no thermal warning level")
-            && !line.contains("no performance warning level")
-    });
-    if warned { "warning" } else { "nominal" }.into()
+    if warning {
+        Some("warning".into())
+    } else {
+        (thermal_clear && performance_clear && cpu_clear && !malformed).then(|| "nominal".into())
+    }
 }
 
-/// `lowpowermode 1`, or `powermode 1` on hosts with several power modes.
+/// `powermode 2` selects High Power Mode. Only `1` enables Low Power Mode.
 pub fn parse_low_power(text: &str) -> Option<bool> {
-    let mut found = None;
+    let mut found = false;
+    let mut malformed = false;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        if let (Some(key @ ("lowpowermode" | "powermode")), Some(value)) =
-            (fields.next(), fields.next())
-        {
-            let low = value == "1";
-            found = Some(found.unwrap_or(false) || low);
-            if key == "lowpowermode" && low {
-                return Some(true);
-            }
+        let Some(key @ ("lowpowermode" | "powermode")) = fields.next() else {
+            continue;
+        };
+        match (key, fields.next(), fields.next()) {
+            (_, Some("1"), None) => return Some(true),
+            (_, Some("0"), None) | ("powermode", Some("2"), None) => found = true,
+            _ => malformed = true,
         }
     }
-    found
+    (found && !malformed).then_some(false)
 }
 
 /// `diskutil info`: `APFS internal SSD`.
@@ -740,19 +766,20 @@ mod tests {
                 "Note: No thermal warning level has been recorded\n\
                  Note: No performance warning level has been recorded\n\
                  Note: No CPU power status has been recorded\n"
-            ),
-            "nominal"
+            )
+            .as_deref(),
+            Some("nominal")
         );
         assert_eq!(
             parse_pmset_therm(
                 "CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 18\nCPU_Speed_Limit \t= 70\n"
-            ),
-            "throttled"
+            )
+            .as_deref(),
+            Some("throttled")
         );
-        assert_eq!(parse_pmset_therm("CPU_Speed_Limit \t= 100\n"), "nominal");
         assert_eq!(
-            parse_pmset_therm("Thermal warning level set to 1.\n"),
-            "warning"
+            parse_pmset_therm("Thermal warning level set to 1.\n").as_deref(),
+            Some("warning")
         );
         let settings =
             " standby              1\n powermode            2\n womp                 1\n";
@@ -764,6 +791,106 @@ mod tests {
             Some(false)
         );
         assert_eq!(parse_low_power(" standby 1\n"), None);
+    }
+
+    #[test]
+    fn missing_or_corrupt_power_modes_cannot_qualify_a_mac_run() {
+        assert_eq!(parse_low_power("lowpowermode 0"), Some(false));
+        for text in [
+            "lowpowermode",
+            "lowpowermode unknown",
+            "powermode 3",
+            "lowpowermode 2",
+            "powermode 0 garbage",
+            "lowpowermode 0\npowermode",
+            "powermode error\nlowpowermode 0",
+        ] {
+            let hardware = Hardware {
+                low_power_mode: parse_low_power(text),
+                ..qualified_mac()
+            };
+            assert_eq!(
+                unqualified_reasons(
+                    Platform::MacOs,
+                    &hardware,
+                    &normal(),
+                    Some(MIN_FREE_DISK_BYTES)
+                ),
+                ["Low Power Mode unknown"],
+                "{text}"
+            );
+        }
+        for text in ["powermode 2\nlowpowermode 1", "lowpowermode 0\npowermode 1"] {
+            assert_eq!(parse_low_power(text), Some(true));
+        }
+    }
+
+    #[test]
+    fn nominal_requires_complete_recognized_thermal_evidence() {
+        let clear = "Note: No thermal warning level has been recorded\n\
+                     Note: No performance warning level has been recorded";
+        for sample in [
+            "",
+            "pmset: unavailable",
+            "Note: No thermal warning level has been recorded",
+            clear,
+            "CPU_Speed_Limit = 100",
+            &format!("{clear}\nCPU_Scheduler_Limit = 100"),
+            &format!("{clear}\nCPU_Speed_Limit = invalid"),
+            &format!("{clear}\nCPU_Speed_Limit = 101"),
+            &format!("{clear}\nCPU_Speed_Limit = 100\nCPU_Scheduler_Limit = ?"),
+        ] {
+            let hardware = Hardware {
+                thermal: parse_pmset_therm(sample),
+                ..qualified_mac()
+            };
+            assert_eq!(
+                unqualified_reasons(
+                    Platform::MacOs,
+                    &hardware,
+                    &normal(),
+                    Some(MIN_FREE_DISK_BYTES)
+                ),
+                ["thermal state unknown"],
+                "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reported_limit_or_warning_overrides_clear_notes() {
+        let clear = "Note: No thermal warning level has been recorded\n\
+                     Note: No performance warning level has been recorded\n\
+                     CPU_Speed_Limit = 100";
+        for (extra, expected) in [
+            ("", "nominal"),
+            ("CPU_Scheduler_Limit = 100", "nominal"),
+            ("CPU_Speed_Limit = 72", "throttled"),
+            ("CPU_Scheduler_Limit = 60", "throttled"),
+            ("Performance warning level set to 1.", "warning"),
+        ] {
+            assert_eq!(
+                parse_pmset_therm(&format!("{clear}\n{extra}")).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_or_unrecognized_power_sources_do_not_count_as_ac() {
+        for text in [
+            "Now drawing from 'AC Power",
+            "Not drawing from 'AC Power'",
+            "Now drawing from 'ac'",
+            "Now drawing from 'AC Power' or 'Battery Power'",
+            "Now drawing from 'AC Power'\nNow drawing from 'Battery Power'",
+        ] {
+            assert_eq!(parse_pmset_batt(text), None, "{text}");
+        }
+        assert_eq!(
+            parse_pmset_batt("Now drawing from 'UPS Power'").as_deref(),
+            Some("ups")
+        );
     }
 
     #[test]

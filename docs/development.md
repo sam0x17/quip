@@ -15406,10 +15406,12 @@ again. A frame or tick that is due waits while the terminal has sent events
 the loop has not handled yet, for at most 16 ms, so keys typed or pasted
 together, which one read of the terminal returns (a paste in a terminal
 without bracketed paste, an input method's text, keys that queued up during
-a stall), share one frame drawn after the last of them. The loop asks with
-crossterm's `event::poll` and a zero timeout, which reads what the terminal
-has sent without waiting and takes no event. The foreground loop reads events
-synchronously after checking readiness. A worker signals readiness without
+a stall), share one frame drawn after the last of them. The loop checks
+crossterm's decoder with the [short positive timeout](#terminal-input).
+When that check finds an event, the foreground reader can take it
+synchronously in the same `select!`. If another branch wins, the event
+stays queued and the next iteration checks again. An empty check leaves
+the due tick ready. A worker signals readiness without
 reading input. Tokio listens for window changes. Quip joins the worker
 before a helper takes the terminal. If the terminal descriptor exceeds
 the platform limit for `select`, the loop checks the decoder every 16 ms. Every

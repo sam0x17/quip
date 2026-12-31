@@ -54,7 +54,14 @@ pub(super) fn poll_input() -> io::Result<bool> {
     Ok(ready)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn input_ready() -> io::Result<bool> {
+    #[cfg(test)]
+    INPUT_CHECKS.set(INPUT_CHECKS.get() + 1);
     nonblocking(poll_input)
 }
 
@@ -70,12 +77,17 @@ impl Events {
         })
     }
 
+    // Only after input_ready returned true, with no intervening reader.
+    pub(crate) fn read_buffered(&mut self) -> io::Result<Event> {
+        event::read()
+    }
+
     pub(crate) async fn next(&mut self) -> Option<io::Result<Event>> {
         loop {
             // Check the decoder first. One kernel read can contain a
             // whole paste, several keys, or just part of an escape sequence.
             match input_ready() {
-                Ok(true) => return Some(event::read()),
+                Ok(true) => return Some(self.read_buffered()),
                 Err(error) => return Some(Err(error)),
                 Ok(false) => (),
             }

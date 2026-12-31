@@ -377,7 +377,11 @@ it is never compared with a baseline, and it cannot become one without
 `--force`.
 
 - AC power.
-- On macOS, Low Power Mode off and `pmset -g therm` nominal.
+- On macOS, Low Power Mode off and `pmset -g therm` nominal. Both
+  warning levels must be clear. The report must show either no recorded
+  CPU power status or a speed limit of 100. Lower speed or scheduler
+  limits disqualify the run. An incomplete power or thermal reading
+  leaves the run unqualified.
 - At least 4 GiB of free disk where the run writes.
 - Memory pressure normal: macOS `kern.memorystatus_vm_pressure_level` 1;
   Linux PSI `memory some avg10` below 1.

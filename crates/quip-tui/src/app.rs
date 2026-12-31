@@ -31,6 +31,8 @@ mod input;
 mod interrupt;
 mod keyboard;
 #[cfg(test)]
+pub(crate) use keyboard::read_after_cancelled_wait;
+#[cfg(test)]
 mod links_tests;
 pub(crate) mod listing;
 mod live_agents;
@@ -575,10 +577,8 @@ async fn run_client(
         let upgrade_at = upgrade.retry_at();
         let gent_at = app.gent.deadline();
         let palette_ready = probe.can_handoff();
-        let keyboard::Wait {
-            tick_at,
-            read_input,
-        } = events.wait(&mut app, &mut schedule, &mut dirty, palette_ready)?;
+        let wait = events.wait(&mut app, &mut schedule, &mut dirty, palette_ready)?;
+        let tick_at = wait.tick_at;
         tokio::select! {
             _ = sleep_until(title_at), if title_at.is_some() => {
                 let (title, next) = app.title_frame();
@@ -750,7 +750,7 @@ async fn run_client(
             }
             // F10 and the final Esc both leave the reader idle for a
             // synchronous check. No asynchronous read may race either one.
-            event = events.next(), if read_input && !app.gent.reader_paused() => match event? {
+            event = events.next(wait), if wait.read_input() && !app.gent.reader_paused() => match event? {
                 #[cfg(any(test, feature = "native-secrets"))]
                 Some(Incoming::Review(change)) => {
                     if let keyboard::Events::Protected(source, resize) = &mut events {
