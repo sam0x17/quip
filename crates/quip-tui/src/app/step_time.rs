@@ -146,7 +146,7 @@ mod tests {
     use super::*;
     use crate::app::{
         render::Clock,
-        tests::{attached, running},
+        tests::{attached, drawn_screen, running},
     };
     use crate::network::{Action, SummaryUpdate, Update};
     use quip_types::{Appearance, ContentBlock, NodeId, PreviewToolCall, RunState};
@@ -464,6 +464,111 @@ mod tests {
         let (old, _) = render(8 * 86_400_000);
         assert!(old.contains("Thinking... (4m 32s, finished on "), "{old}");
         assert!(render(60_000).0.contains("finished 1 minute ago"));
+    }
+
+    fn finish_screen(app: &mut App, now_ms: u64, height: u16) -> String {
+        app.clock = Clock::Fixed {
+            since_start: Duration::from_millis(now_ms),
+            now_ms,
+        };
+        drawn_screen(app, 120, height)
+    }
+
+    #[test]
+    fn fullscreen_wakes_for_the_visible_tool_and_catches_up_when_scrolled_or_resized() {
+        let mut app = attached();
+        app.fullscreen = true;
+        app.apply_appearance(Appearance::default());
+        let mut request = Message::text(Role::Assistant, "Checking.");
+        request.content.push(ContentBlock::tool_call(
+            "first",
+            "bash",
+            serde_json::json!({"command":"echo first"}),
+        ));
+        append(&mut app, NodeId::new(), NodePayload::Message(request), None);
+        let mut result = Message::text(Role::Tool, "first");
+        result.tool_call_id = Some("first".into());
+        append(
+            &mut app,
+            NodeId::new(),
+            NodePayload::Message(result),
+            Some(20),
+        );
+        app.transcript.add_notice("Report line\n".repeat(48), false);
+
+        finish_screen(&mut app, 20_000, 24);
+        // A result whose call is outside this page has no click region.
+        let mut result = Message::text(Role::Tool, "second");
+        result.tool_call_id = Some("separate".into());
+        let branch = app.branch.as_ref().unwrap();
+        app.transcript.append(&ConversationNode {
+            id: NodeId::new(),
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            parent: branch.head,
+            created_at: 20_001,
+            payload: NodePayload::Message(result),
+            step_ms: Some(3000),
+        });
+        // A focus key can arrive before the next frame, even when the
+        // remote finish time is still in the future on this client.
+        app.refresh_transcript();
+        let early = finish_screen(&mut app, 20_000, 24);
+        assert!(!early.contains("finished"), "{early}");
+        assert!(app.transcript.finish_labels_due(20_001));
+        let tail = finish_screen(&mut app, 20_001, 24);
+        assert!(!tail.contains("echo first"), "{tail}");
+        assert!(tail.contains("Tool result separate"), "{tail}");
+        assert!(tail.contains("3s, finished just now"), "{tail}");
+        assert!(!app.transcript.finish_labels_due(60_001));
+        assert!(app.transcript.finish_labels_due(80_001));
+
+        // Moving the viewport alone must update the idle deadline.
+        let draws = app.transcript.renders();
+        app.scroll.scroll_to(app.view.transcript.start, true);
+        finish_screen(&mut app, 20_001, 24);
+        assert_eq!(app.transcript.renders(), draws);
+        assert!(app.transcript.finish_labels_due(60_001));
+        app.scroll.scroll_to_end();
+        finish_screen(&mut app, 20_001, 24);
+        assert!(!app.transcript.finish_labels_due(60_001));
+
+        app.scroll.scroll_to(app.view.transcript.start, true);
+        let head = finish_screen(&mut app, 60_001, 24);
+        assert!(head.contains("echo first"), "{head}");
+        assert!(head.contains("finished 1 minute ago"), "{head}");
+        assert!(!head.contains("Tool result separate"), "{head}");
+        assert!(!app.transcript.finish_labels_due(80_001));
+        assert!(app.transcript.finish_labels_due(120_001));
+
+        let both = finish_screen(&mut app, 80_001, 120);
+        assert_eq!(both.matches("finished 1 minute ago").count(), 2, "{both}");
+        assert!(app.transcript.finish_labels_due(20_001)); // wall clock moved back
+    }
+
+    #[test]
+    fn fullscreen_search_keeps_offscreen_finish_labels_current() {
+        let mut app = attached();
+        app.fullscreen = true;
+        append(&mut app, NodeId::new(), checkpoint(), Some(1000));
+        app.transcript.add_notice("Report line\n".repeat(48), false);
+        let tail = finish_screen(&mut app, 1, 24);
+        assert!(!tail.contains("finished"), "{tail}");
+        assert!(!app.transcript.finish_labels_due(60_001));
+        let mut search = crate::app::search::Search::default();
+        search.paste("1 minute ago");
+        app.search = Some(search);
+        assert!(finish_screen(&mut app, 1, 24).contains("No matches"));
+        assert!(app.transcript.finish_labels_due(60_001));
+        assert!(finish_screen(&mut app, 60_001, 24).contains("1/1"));
+        app.search = None;
+        finish_screen(&mut app, 60_001, 24);
+        assert!(!app.transcript.finish_labels_due(120_001));
+        let all = finish_screen(&mut app, 120_001, 120);
+        assert!(
+            all.contains("[compaction] (1s, finished 2 minutes ago)"),
+            "{all}"
+        );
     }
 
     #[test]

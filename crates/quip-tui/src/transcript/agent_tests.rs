@@ -2335,6 +2335,61 @@ fn drawn_agent_rows_never_change_as_nodes_arrive() {
     );
 }
 
+#[test]
+fn a_spawn_clock_survives_the_live_overlay_and_a_grouped_launch_tree() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.assistant(vec![
+        spawn("s1", "Reviewer", REVIEW),
+        spawn("s2", "Tester", TEST),
+    ])
+    .result(
+        "s1",
+        &agent_record(family.reviewer, SPAWNER, "pending"),
+        false,
+    );
+    chat.nodes[1].step_ms = Some(1000);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    transcript.set_live(true);
+    transcript.refresh_finish_labels(1, 0, 160);
+    transcript.rows(160);
+    let at = transcript.live_row().unwrap();
+    let live = transcript.live_rows(160, &Live { elapsed: &|_| None });
+    let label = live
+        .iter()
+        .position(|line| line.to_string().contains("finished just now"))
+        .unwrap();
+    transcript.finish_viewport(at + label..at + label + 1);
+    assert!(transcript.finish_labels_due(60_001));
+
+    chat.result(
+        "s2",
+        &agent_record(family.tester, SPAWNER, "pending"),
+        false,
+    );
+    chat.nodes[2].created_at = 20_001;
+    chat.nodes[2].step_ms = Some(2000);
+    transcript.append(&chat.nodes[2]);
+    transcript.set_live(false);
+    transcript.refresh_finish_labels(20_001, 0, 160);
+    let tree = text(&mut transcript, 160);
+    assert!(transcript.live_row().is_none());
+    let joined = tree.concat();
+    assert!(joined.contains("2 agents started"));
+    assert_eq!(joined.matches("finished just now").count(), 2);
+    transcript.finish_viewport(0..tree.len());
+    assert!(transcript.finish_labels_due(60_001));
+
+    transcript.refresh_finish_labels(60_001, 0, 160);
+    let older = text(&mut transcript, 160);
+    let joined = older.concat();
+    assert!(joined.contains("1s, finished 1 minute ago"));
+    assert!(joined.contains("2s, finished just now"));
+    transcript.finish_viewport(0..older.len());
+    assert!(!transcript.finish_labels_due(80_000));
+    assert!(transcript.finish_labels_due(80_001));
+}
+
 /// While a later spawn of its message is pending, a settled spawn waits
 /// among the live calls as its launch block, which a click opens into its
 /// box; once every spawn has settled, the tree is drawn once.

@@ -2694,6 +2694,145 @@ fn a_group_exposes_each_time_separately_and_does_not_guess_a_total() {
 }
 
 #[test]
+fn a_folded_group_wakes_only_after_its_individual_times_are_shown() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![read("a", "a.rs"), read("b", "b.rs")])
+        .result("a", "one", false)
+        .result("b", "two", false);
+    chat.nodes[1].step_ms = Some(3000);
+    chat.nodes[2].step_ms = Some(4000);
+    chat.nodes[2].created_at = 10_001;
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.refresh_finish_labels(10_001, 0, 100);
+    let folded = text(&mut transcript, 100);
+    transcript.finish_viewport(0..folded.len());
+    assert!(!folded.iter().any(|line| line.contains("finished")));
+    assert!(!transcript.finish_labels_due(70_001));
+    // A later draw can reuse both the rows and the same empty set of visible times.
+    transcript.refresh_finish_labels(20_001, 0, 100);
+    transcript.finish_viewport(0..folded.len());
+    assert!(!transcript.finish_labels_due(70_001));
+
+    click(&mut transcript, 100, "Read 2 files");
+    transcript.refresh_finish_labels(60_001, 0, 100);
+    let opened = text(&mut transcript, 100);
+    let first = opened
+        .iter()
+        .position(|line| line.contains("3s, finished 1 minute ago"))
+        .unwrap();
+    transcript.finish_viewport(first..first + 1);
+    assert!(!transcript.finish_labels_due(70_001));
+    assert!(transcript.finish_labels_due(120_001));
+    let second = opened
+        .iter()
+        .position(|line| line.contains("4s, finished just now"))
+        .unwrap();
+    transcript.finish_viewport(second..second + 1);
+    assert!(!transcript.finish_labels_due(70_000));
+    assert!(transcript.finish_labels_due(70_001));
+}
+
+#[test]
+fn a_tool_time_on_its_own_row_wakes_when_the_title_is_above_the_viewport() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![bash("a", "echo another line")])
+        .result("a", "one", false);
+    chat.nodes[1].step_ms = Some(1000);
+    let mut transcript = chat.transcript(Appearance::full());
+    transcript.refresh_finish_labels(1, 0, 32);
+    let rows = text(&mut transcript, 32);
+    let label = rows
+        .iter()
+        .position(|line| line.contains("Took 1s, finished just now"))
+        .unwrap();
+    transcript.finish_viewport(label..label + 1);
+    assert!(transcript.finish_labels_due(60_001));
+}
+
+#[test]
+fn an_unchanged_viewport_picks_up_a_new_deadline_after_assembly() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![bash("a", "echo sample")])
+        .result("a", "sample", false);
+    chat.nodes[1].step_ms = Some(1000);
+    chat.nodes[1].created_at = 20_001;
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.refresh_finish_labels(1, 0, 120);
+    let rows = text(&mut transcript, 120);
+    assert!(!rows.concat().contains("finished"));
+    let shown = 0..rows.len();
+    transcript.finish_viewport(shown.clone());
+    assert!(!transcript.finish_labels_due(20_000));
+    assert!(transcript.finish_labels_due(20_001));
+
+    transcript.refresh_finish_labels(20_001, 0, 120);
+    let fresh = text(&mut transcript, 120);
+    assert!(fresh.concat().contains("finished just now"));
+    transcript.finish_viewport(shown.clone());
+    assert!(!transcript.finish_labels_due(80_000));
+    assert!(transcript.finish_labels_due(80_001));
+
+    // The deadline is no longer needed once the label shows a fixed date.
+    transcript.refresh_finish_labels(8 * 86_400_000, 0, 120);
+    transcript.rows(120);
+    transcript.finish_viewport(shown);
+    assert!(transcript.cache.timed.is_none());
+    assert!(!transcript.finish_labels_due(9 * 86_400_000));
+    assert!(transcript.finish_labels_due(20_001));
+}
+
+#[test]
+fn a_label_kept_after_front_clipping_still_wakes_on_its_own_row() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![bash("a", "echo sample")])
+        .result("a", "sample", false);
+    chat.nodes[1].step_ms = Some(1000);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.add_error_before_history("x\n".repeat(MAX_ROWS));
+    transcript.refresh_finish_labels(1, 0, 100);
+    let rows = text(&mut transcript, 100);
+    assert_eq!(rows.len(), MAX_ROWS);
+    assert!(rows[0].contains(ROW_NOTICE));
+    transcript.finish_viewport(0..2);
+    assert!(!transcript.finish_labels_due(60_001));
+    let label = rows
+        .iter()
+        .position(|s| s.contains("finished just now"))
+        .unwrap();
+    transcript.finish_viewport(label..label + 1);
+    assert!(transcript.finish_labels_due(60_001));
+    transcript.refresh_finish_labels(60_001, 0, 100);
+    assert!(text(&mut transcript, 100)[label].contains("finished 1 minute ago"));
+}
+
+#[test]
+fn inspecting_saved_text_keeps_a_shifted_time_current() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![said(&"x".repeat(2 * MAX_ROWS))]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.rows(1);
+    assert!(transcript.begin_saved(chat.nodes[0].id));
+    transcript.finish_saved(Some("short\n".repeat(40)));
+    chat.assistant(vec![bash("a", "echo sample")])
+        .result("a", "sample", false);
+    chat.nodes[2].step_ms = Some(1000);
+    for node in &chat.nodes[1..] {
+        transcript.append(node);
+    }
+    transcript.refresh_finish_labels(1, 0, 100);
+    let rows = text(&mut transcript, 100);
+    assert!(rows.concat().contains("Collapse saved text"));
+    let label = rows
+        .iter()
+        .position(|s| s.contains("finished just now"))
+        .unwrap();
+    transcript.finish_viewport(label..label + 1);
+    assert!(transcript.finish_labels_due(60_001));
+    transcript.refresh_finish_labels(60_001, 0, 100);
+    assert!(text(&mut transcript, 100)[label].contains("finished 1 minute ago"));
+}
+
+#[test]
 fn a_single_recorded_time_is_never_repeated_on_subsequent_blocks() {
     let mut chat = Chat::default();
     chat.assistant(vec![thinking("A"), said("B"), thinking("C"), said("D")]);

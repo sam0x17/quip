@@ -10,7 +10,7 @@ const WEEK: u64 = 7 * DAY;
 #[derive(Default)]
 pub(super) struct Finish {
     pub(super) at: u64,
-    next: Option<u64>,
+    pub(super) next: Option<u64>,
     when: Option<String>,
 }
 
@@ -71,7 +71,10 @@ pub(super) struct Clock {
     last: u64,
     scrollback: usize,
     visible: bool,
-    next: Option<u64>,
+    /// Earliest change anywhere in history, checked at the next draw.
+    pub(super) next: Option<u64>,
+    /// Earliest change that should request a draw on its own.
+    redraw: Option<u64>,
 }
 
 impl Transcript {
@@ -82,11 +85,44 @@ impl Transcript {
     }
 
     pub(crate) fn finish_labels_due(&self, now: u64) -> bool {
-        self.finish_clock.visible && self.age_due(now)
+        self.finish_clock.visible && self.age_due(now, self.finish_clock.redraw)
     }
 
-    fn age_due(&self, now: u64) -> bool {
-        now < self.finish_clock.last || self.finish_clock.next.is_some_and(|next| next <= now)
+    fn age_due(&self, now: u64, deadline: Option<u64>) -> bool {
+        now < self.finish_clock.last || deadline.is_some_and(|next| next <= now)
+    }
+
+    /// The final fullscreen viewport, in transcript rows. An entire piece
+    /// counts if any part of it shows, including a wrapped label or box.
+    /// Keep the global deadline if inspection or live calls may
+    /// have shifted rows since assembly.
+    pub(crate) fn finish_viewport(&mut self, shown: std::ops::Range<usize>) {
+        if shown.is_empty() {
+            self.finish_clock.visible = false;
+            return;
+        }
+        if self.finish_clock.next.is_none()
+            || self.saved.node().is_some()
+            || self.cached_live.is_some()
+        {
+            return;
+        }
+        let Some(timed) = &self.cache.timed else {
+            return;
+        };
+        if let Some((previous, deadline)) = &self.cache.viewport
+            && *previous == shown
+        {
+            self.finish_clock.redraw = *deadline;
+            return;
+        }
+        let first = timed.partition_point(|(rows, _)| rows.end <= shown.start);
+        self.finish_clock.redraw = timed[first..]
+            .iter()
+            .take_while(|(rows, _)| rows.start < shown.end)
+            .map(|(_, at)| *at)
+            .min();
+        self.cache.viewport = Some((shown, self.finish_clock.redraw));
     }
 
     /// Check the bounded history only on a layout change or an age transition.
@@ -96,8 +132,9 @@ impl Transcript {
         self.finish_clock.visible = true;
         if self.cached_width == Some(width)
             && self.finish_clock.scrollback == scrollback
-            && !self.age_due(now)
+            && !self.age_due(now, self.finish_clock.next)
         {
+            self.finish_clock.redraw = self.finish_clock.next;
             return;
         }
         let backwards = now < self.finish_clock.last;
@@ -162,6 +199,7 @@ impl Transcript {
             scrollback,
             visible: true,
             next,
+            redraw: next,
         };
         if !changed.is_empty() {
             self.forget_entries(&changed);

@@ -360,6 +360,14 @@ impl App {
         self.view.prompts = std::mem::take(&mut surface.prompts);
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
+        // Search counts matches in the entire document, even offscreen.
+        if self.fullscreen && self.search.is_none() {
+            let offset = self.view.transcript.start;
+            let start = self.view.shown.start.saturating_sub(offset);
+            let end = self.view.shown.end.min(self.view.transcript.end);
+            self.transcript
+                .finish_viewport(start..end.saturating_sub(offset));
+        }
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);

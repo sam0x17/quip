@@ -1867,7 +1867,7 @@ impl Transcript {
             self.assemble(&pieces, width, &mut rows);
             self.render_monitor_readings(&mut rows, width);
             self.cache.last = pieces;
-            let mut finished = rows.finish_with_marks(width);
+            let mut finished = rows.finish_with_deadlines(width, self.cache.timed.as_mut());
             self.saved
                 .apply(&mut finished, width, self.theme, &self.hints);
             self.cached_rows = Arc::new(finished.rows);
@@ -2795,7 +2795,15 @@ impl Rows {
         self.finish_with_marks(width).rows
     }
 
-    fn finish_with_marks(mut self, width: u16) -> Finished {
+    fn finish_with_marks(self, width: u16) -> Finished {
+        self.finish_with_deadlines(width, None)
+    }
+
+    fn finish_with_deadlines(
+        mut self,
+        width: u16,
+        timed: Option<&mut Vec<(Range<usize>, u64)>>,
+    ) -> Finished {
         let mut dropped = self.pushed - self.rows.len();
         let mut shift = 0;
         if self.omitted {
@@ -2810,6 +2818,17 @@ impl Rows {
             self.rows.push_front(Line::styled(notice, self.theme.dim));
             self.sources.push_front(RowSource::SYNTHETIC);
             shift = 1;
+            // Apply the same clipping and notice offset to the completion
+            // labels as to the click regions, including partially kept boxes.
+            if let Some(timed) = timed {
+                timed.retain_mut(|(rows, _)| {
+                    if rows.end <= dropped {
+                        return false;
+                    }
+                    *rows = rows.start.max(dropped) - dropped + shift..rows.end - dropped + shift;
+                    true
+                });
+            }
         }
         let marks = self
             .marks

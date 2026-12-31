@@ -127,6 +127,12 @@ impl App {
     /// every key so far.
     pub(super) fn refresh_transcript(&mut self) {
         self.transcript.set_live(self.is_working() && !self.older);
+        // Focus may rebuild the rows before the next frame. Include new
+        // completion times in that layout and its viewport deadlines.
+        if self.fullscreen {
+            self.transcript
+                .refresh_finish_labels(self.clock.now_ms(), 0, self.view.width);
+        }
         self.transcript.refresh(self.view.width);
     }
 

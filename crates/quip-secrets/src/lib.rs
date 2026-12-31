@@ -128,7 +128,7 @@ pub fn is_credential_header(name: &str, value: &str) -> bool {
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(scheme))
         })
-        || token_shapes().iter().any(|shape| shape.is_match(value))
+        || token_shapes(value).any(|shape| shape.is_match(value))
 }
 
 /// Whether a value is long enough to match and not a path.
@@ -304,7 +304,7 @@ impl KnownSecrets {
     /// Redacts known values and token shapes, for recorded history.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let known = self.redact_known(text);
-        match redact_patterns(&known, token_shapes()) {
+        match redact_patterns(&known, token_shapes(&known)) {
             Cow::Borrowed(_) => known,
             Cow::Owned(owned) => Cow::Owned(owned),
         }
@@ -529,7 +529,7 @@ impl KnownSecrets {
     }
 }
 
-fn redact_patterns<'a>(text: &'a str, patterns: &[Regex]) -> Cow<'a, str> {
+fn redact_patterns(text: &str, patterns: impl IntoIterator<Item = &'static Regex>) -> Cow<'_, str> {
     let mut current = Cow::Borrowed(text);
     for pattern in patterns {
         if let Cow::Owned(replaced) = pattern.replace_all(&current, REDACTED) {
@@ -539,9 +539,10 @@ fn redact_patterns<'a>(text: &'a str, patterns: &[Regex]) -> Cow<'a, str> {
     current
 }
 
-fn token_shapes() -> &'static [Regex] {
+fn token_shapes(text: &str) -> impl Iterator<Item = &'static Regex> {
     static SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
-    SHAPES.get_or_init(|| {
+    static JWT: OnceLock<Regex> = OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| {
         [
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
             r"sk-ant-[A-Za-z0-9_-]{20,}",
@@ -550,12 +551,20 @@ fn token_shapes() -> &'static [Regex] {
             r"github_pat_[A-Za-z0-9_]{40,}",
             r"AKIA[0-9A-Z]{16}",
             r"xox[abpr]-[A-Za-z0-9-]{10,}",
-            r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("valid token shape"))
         .collect()
-    })
+    });
+    // The repeated Unicode word classes need large search buffers on each
+    // worker. Only build or search this last pattern when its literal prefix
+    // occurs. Earlier replacements insert "<redacted>", which cannot add it.
+    let jwt = text.contains("eyJ").then(|| {
+        JWT.get_or_init(|| {
+            Regex::new(r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}").expect("valid token shape")
+        })
+    });
+    shapes.iter().chain(jwt)
 }
 
 /// The starts of the token shapes, at the end of a text.
@@ -694,6 +703,38 @@ mod tests {
         for text in ["sk-short", "ghp_short", "AKIA1234", "eyJabc.def.ghi"] {
             assert_eq!(secrets.redact(text), text);
         }
+    }
+
+    #[test]
+    fn ordinary_text_skips_the_large_token_matcher_even_after_its_first_use() {
+        let plain = "build and test completed";
+        let with_prefix = token_shapes("before eyJ after").count();
+        assert_eq!(token_shapes(plain).count() + 1, with_prefix);
+        assert_eq!(token_shapes("eyj").count(), token_shapes(plain).count());
+        assert!(matches!(
+            KnownSecrets::default().redact(plain),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn prefixed_tokens_keep_unicode_lengths_and_match_inside_headers_and_text() {
+        let secrets = KnownSecrets::default();
+        let segment = "é_1-文".repeat(2);
+        let token = format!("eyJ{segment}.{segment}.{segment}");
+        let embedded = format!("before{token}, after {token}");
+        assert!(is_credential_header("route", &embedded));
+        assert_eq!(
+            secrets.redact(&embedded),
+            "before<redacted>, after <redacted>"
+        );
+        let short = format!("eyJ{segment}.{segment}.{}", "é".repeat(9));
+        assert_eq!(secrets.redact(&short), short);
+        assert!(!is_credential_header("route", &short));
+
+        let mixed = format!("sk-ant-{} {token}", "a".repeat(24));
+        assert_eq!(secrets.redact_generated(&mixed), "<redacted> <redacted>");
+        assert_eq!(secrets.redact_cut("start eyJabcd"), "start <redacted>");
     }
 
     #[test]

@@ -1424,6 +1424,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- In fullscreen, completion times on earlier pages no longer trigger
+  routine redraws while you read the latest messages. Scrolling back
+  shows the current times.
+- Secret checks skip a large pattern when its required prefix is absent.
+  This saves memory between turns while preserving the same redaction rules.
 - When a model stops partway through a reply and Quip requests compaction
   or schedules a memory retry, the chat shows an expandable notice. If
   recovery fails, the final error stays visible.

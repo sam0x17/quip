@@ -20,6 +20,7 @@ use quip_types::{Collapse, JobId, NodeId, SessionId, ToolState, ToolSummary};
 use ratatui::{style::Style, text::Line};
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -147,6 +148,30 @@ impl Piece {
         calls.iter().any(|call| {
             nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
         })
+    }
+
+    /// Completion labels belong to entries (including unpaired tool
+    /// results) or to the results drawn by a call. A folded activity or
+    /// change group has no combined time. Agent trees time each child.
+    fn next_finish(&self, deadline: impl Fn(NodeId) -> Option<u64>) -> Option<u64> {
+        match self {
+            Self::Entry { node, .. } => deadline(*node),
+            Self::Box { call, .. } => call.result.and_then(deadline),
+            Self::Activity { calls, .. } | Self::Change { calls, .. } => match calls.as_slice() {
+                [call] => call.result.and_then(deadline),
+                _ => None,
+            },
+            Self::Agent { calls, .. } => calls
+                .iter()
+                .filter_map(|call| call.result)
+                .filter_map(deadline)
+                .min(),
+            Self::Mail { .. }
+            | Self::Notices(..)
+            | Self::Label(_)
+            | Self::Security(_)
+            | Self::Live { .. } => None,
+        }
     }
 
     fn is_row(&self) -> bool {
@@ -424,6 +449,11 @@ pub(super) struct Cache {
     /// The pieces of the last `rows` call, in order. They are the window's
     /// pieces until something changes, which clears `cached_width`.
     pub(super) last: Vec<Piece>,
+    /// Only index rows when an age can change. An empty index means the
+    /// pieces hide all times, for example in a folded group.
+    pub(super) timed: Option<Vec<(Range<usize>, u64)>>,
+    /// The last viewport and its deadline for this exact assembly.
+    pub(super) viewport: Option<(Range<usize>, Option<u64>)>,
     /// Pieces drawn, for tests of what a change draws again.
     #[cfg(test)]
     pub(super) drawn: usize,
@@ -1182,12 +1212,25 @@ impl Transcript {
         }
         let mut kept = HashMap::with_capacity(shown.len());
         let mut follows_prompt = false;
+        let mut timed = self.finish_clock.next.map(|_| {
+            let mut timed = self.cache.timed.take().unwrap_or_default();
+            timed.clear();
+            timed
+        });
+        let deadline = |node: NodeId| self.entries[*index.get(&node)?].finish.next;
         for (piece, rendered) in shown.into_iter().rev() {
             if matches!(piece, Piece::Live { .. }) {
                 rows.live = Some(rows.pushed);
                 follows_prompt = false;
             }
+            let start = rows.pushed;
             rows.extend_rendered(&rendered, follows_prompt);
+            if let Some(timed) = &mut timed
+                && start < rows.pushed
+                && let Some(at) = piece.next_finish(deadline)
+            {
+                timed.push((start..rows.pushed, at));
+            }
             if !rendered.rows.is_empty() {
                 follows_prompt = rendered.ends_with_user;
             }
@@ -1196,6 +1239,8 @@ impl Transcript {
             }
         }
         self.cache.pieces = kept;
+        self.cache.timed = timed;
+        self.cache.viewport = None;
     }
 
     /// Forget the rows of the pieces that draw one of `nodes`, whose

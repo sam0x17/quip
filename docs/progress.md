@@ -4,6 +4,25 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+In fullscreen, an idle chat schedules completion time updates for the
+transcript items in view. Scrolling or resizing refreshes elapsed times
+using the original finish timestamps. A partially visible item counts
+as visible. Transcript search, live tool inserts and expanded saved
+text keep the full history check. Regular terminals keep their existing
+scrollback behavior.
+
+In a nine-turn Linux terminal replay with a simulated provider, four
+30-second idle windows emitted no bytes. The same replay on `903664c16`
+drew four frames for offscreen times. A taller window showed all three
+visible times changing on both builds.
+
+The redactor checks for the literal JWT prefix before using its largest
+regular expression. After the ninth turn, median live Rust allocations
+in the daemon were 0.59 MiB, down from 4.63 MiB in the earlier run.
+This measures one synthetic chat without that prefix. Text with the
+prefix still uses the full Unicode matcher. The measurements exclude
+model memory and do not establish a change in overall resident memory.
+
 Apple Terminal, iTerm2 and Ghostty share the Braille frames for the wide
 header and editor Q. The compact two-row header still uses blocks.
 Only the meter selects a continuous track in Apple Terminal and iTerm2.

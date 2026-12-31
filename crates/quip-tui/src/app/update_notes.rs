@@ -244,6 +244,7 @@ const EDITIONS: &[&[&str]] = &[
         "A competing Mac probe can no longer overwrite the active capacity check.",
     ],
     &["Opening a chat skips extra input checks and draws the rotating logos one frame at a time."],
+    &["In fullscreen, Quip skips redraws for offscreen timestamps until you scroll back."],
 ];
 
 pub(super) fn changelog() -> String {
