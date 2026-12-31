@@ -30,7 +30,7 @@ pub(super) fn ordinary(node: &ConversationNode, sections: &[Section]) -> bool {
         || message.content.len() > MAX_BLOCKS
         || sections
             .iter()
-            .any(|s| matches!(s.kind, Kind::Skill(_) | Kind::GoalReport))
+            .any(|s| matches!(s.kind, Kind::Skill(_) | Kind::Disclosure))
     {
         return false;
     }

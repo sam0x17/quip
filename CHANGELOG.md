@@ -1419,6 +1419,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When a model stops partway through a reply and Quip requests compaction
+  or schedules a memory retry, the chat shows an expandable notice. If
+  recovery fails, the final error stays visible.
+- On Mac, a probe that loses a race with another capacity change leaves
+  the saved checks for simultaneous requests intact.
 - Quip keeps the original Markdown when a character is too wide to display
   in a narrow column. Selecting the replacement cell copies that character.
 - Skill discovery now accepts all 1,024 disabled names allowed in settings.

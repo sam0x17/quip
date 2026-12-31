@@ -129,6 +129,19 @@ fn overflow_after(text: &str) -> Reply {
     }
 }
 
+fn prefill_abort(mut bytes: Vec<u8>) -> Reply {
+    bytes.extend_from_slice(b"event: error\ndata: ");
+    bytes.extend_from_slice(
+        br#"{"error":{"code":"prefill_memory_aborted","message":"Memory guard stopped prefill"}}"#,
+    );
+    bytes.extend_from_slice(b"\n\n");
+    Reply {
+        bytes,
+        hold_open: false,
+        status: 200,
+    }
+}
+
 /// Failed attempts kept as history, oldest first.
 fn attempts(fixture: &Fixture) -> Vec<(Vec<ContentBlock>, Value, Option<AttemptFailure>)> {
     fixture
@@ -971,7 +984,8 @@ async fn a_transient_summary_failure_after_capacity_compacts_once_after_the_retr
         let attempts = attempts(&fixture);
         if streamed {
             assert_eq!(attempts.len(), 1, "the overflow is kept once");
-            let (content, _, failure) = &attempts[0];
+            let (content, details, failure) = &attempts[0];
+            assert_eq!(details["capacity_recovery"], true);
             assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
             let failure = failure.as_ref().unwrap();
             assert_eq!((failure.cause, failure.retry_attempt), (None, None));
@@ -1147,7 +1161,8 @@ async fn with_auto_compaction_off_an_overflow_blocks_without_a_summary_or_retry(
         let attempts = attempts(&fixture);
         if streamed {
             assert_eq!(attempts.len(), 1, "the overflow is kept once");
-            let (content, _, failure) = &attempts[0];
+            let (content, details, failure) = &attempts[0];
+            assert!(details.get("capacity_recovery").is_none());
             assert_eq!(content, &[ContentBlock::text("Text before the overflow")]);
             let failure = failure.as_ref().unwrap();
             assert_eq!((failure.cause, failure.retry_attempt), (None, None));
@@ -1156,6 +1171,60 @@ async fn with_auto_compaction_off_an_overflow_blocks_without_a_summary_or_retry(
         }
         assert_eq!(server.finish().await.len(), 1, "no summary request");
     }
+}
+
+#[tokio::test]
+async fn a_pinned_full_context_refusal_never_announces_recovery() {
+    let server = FakeServer::start(vec![
+        local_count(512, FULL_CONTEXT_TOKENS),
+        overflow_after("Partial draft"),
+    ])
+    .await;
+    let fixture = counted_fixture(&server, true, FULL_CONTEXT_TOKENS);
+    assert!(matches!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Blocked { .. }
+    ));
+    assert_eq!(checkpoints(&fixture), 0);
+    let history = attempts(&fixture);
+    assert_eq!(history.len(), 1);
+    assert!(history[0].1.get("capacity_recovery").is_none());
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn only_the_recoverable_prefill_abort_marks_its_partial_attempt() {
+    let abort = || {
+        prefill_abort(delta(
+            json!({"tool_calls":[{"index":0,"id":"discard","type":"function",
+            "function":{"name":"write","arguments":"{"}}]}),
+            Value::Null,
+        ))
+    };
+    let server = FakeServer::start(vec![abort(), answer("The original request."), abort()]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a second refusal must block");
+    };
+    assert!(reason.contains("Memory guard stopped prefill"), "{reason}");
+    assert_eq!(checkpoints(&fixture), 1);
+    assert!(fixture.tools().is_empty());
+    let history = attempts(&fixture);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].1["capacity_recovery"], true);
+    assert!(history[1].1.get("capacity_recovery").is_none());
+    for (_, details, failure) in history {
+        assert_eq!(details["tool_calls"][0]["id"], "discard");
+        assert!(details.get("output_recovery").is_none());
+        assert_eq!(failure.unwrap().message, "Memory guard stopped prefill");
+    }
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1..].iter().all(|request| {
+        !request["messages"]
+            .to_string()
+            .contains("Memory guard stopped prefill")
+    }));
 }
 
 #[tokio::test]
@@ -2401,6 +2470,36 @@ async fn shared_memory_pressure_retries_generation_and_summary_alone() {
             assert_eq!(requests[0], requests[1]);
         }
     }
+}
+
+#[tokio::test]
+async fn a_shared_prefill_abort_records_a_memory_retry_before_an_exclusive_compaction() {
+    let server = FakeServer::start(vec![
+        prefill_abort(Vec::new()),
+        capacity_error(),
+        answer("The original request."),
+        answer("Finished."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let rows = Arc::new(SharedRows::default());
+    fixture.executor.inference_gate = Some(rows.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(*rows.exclusive.lock().unwrap(), [false, true]);
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::Memory), Some(1)))]
+    );
+    assert!(fixture.saved_run().model_retry.is_none());
+    assert_eq!(answers(&fixture, "Finished."), 1);
+    assert_eq!(server.finish().await.len(), 4);
 }
 
 #[tokio::test]

@@ -2779,6 +2779,7 @@ impl App {
                 }
                 self.reset_selection();
                 self.nodes = nodes;
+                self.restore_recovery_block();
                 self.steps = step_time::Steps::default();
                 self.preview = None;
                 self.stream = stream::Inspection::default();

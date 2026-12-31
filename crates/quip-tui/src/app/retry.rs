@@ -90,10 +90,14 @@ fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
 /// request. The engine's own stop is the user's doing and adds no line.
 fn block_end(previous: Option<&Run>, next: &Run) -> Option<String> {
     let previous = previous?;
-    if previous.id != next.id
-        || !matches!(previous.state, RunState::Running | RunState::Waiting)
-        || next.state != RunState::Blocked
-    {
+    if previous.id != next.id || !matches!(previous.state, RunState::Running | RunState::Waiting) {
+        return None;
+    }
+    block_message(next)
+}
+
+fn block_message(next: &Run) -> Option<String> {
+    if next.state != RunState::Blocked {
         return None;
     }
     let reason = super::engine::load_failure(next)
@@ -103,18 +107,34 @@ fn block_end(previous: Option<&Run>, next: &Run) -> Option<String> {
 }
 
 /// Whether `node` is the attempt `run` saved last before it blocked, which
-/// shows its own error: a failed reply that scheduled no retry, or a reply
-/// kept as interrupted output with its reason.
+/// shows its own error. An automatic recovery does not report any failure
+/// of the subsequent request or compaction, even without a retry number.
 fn shows_its_block(node: &ConversationNode, run: RunId) -> bool {
     matches!(
         &node.payload,
         NodePayload::InterruptedAssistant { run_id, failure, .. }
             if *run_id == run
+                && crate::transcript::recovery(node).is_none()
                 && failure.as_ref().is_none_or(|failure| failure.retry_attempt.is_none())
     )
 }
 
 impl App {
+    /// A recovery attempt at the tip has no final error of its own. When
+    /// reopening a blocked chat, include the outcome of that exact run so
+    /// a failed recovery doesn't look like a retry still in progress.
+    pub(super) fn restore_recovery_block(&mut self) {
+        self.retry_end = None;
+        if let (Some(run), Some(node)) = (&self.run, self.nodes.last())
+            && let NodePayload::InterruptedAssistant { run_id, .. } = &node.payload
+            && *run_id == run.id
+            && crate::transcript::recovery(node).is_some()
+            && let Some(message) = block_message(run)
+        {
+            self.transcript.add_error(message);
+        }
+    }
+
     /// A killed daemon may have streamed words that never reached the journal.
     /// Keep the visible text only on this terminal. Never turn provisional
     /// reasoning or a proposed tool call into a saved assistant message.
@@ -166,9 +186,8 @@ impl App {
 
     /// Show the upstream error when the attached run's retries end without an
     /// accepted response, and the run's reason when it blocks with no retry
-    /// and no saved attempt that says why. Only a change this client watches
-    /// counts: attaching to a run that already failed shows nothing, as
-    /// upstream does, whose notice is never saved.
+    /// and no saved attempt that says why. Attach handles an unresolved
+    /// recovery separately in `restore_recovery_block`.
     pub(super) fn observe_retry_end(&mut self, next: Option<&Run>) {
         // Every History the client reads before a run update reaches the
         // transcript first, so a later run update ends the wait.
@@ -280,10 +299,8 @@ impl App {
             )
         });
         match last {
-            Some(last) if end.blocked => {
-                if shows_its_block(last, end.run) {
-                    self.transcript.remove_error(&end.message);
-                }
+            Some(last) if end.blocked && shows_its_block(last, end.run) => {
+                self.transcript.remove_error(&end.message);
             }
             Some(last) => self.transcript.move_error(&end.message, last.id),
             None => {}
@@ -1195,6 +1212,89 @@ mod tests {
             errors(&mut app),
             ["Error: first failure", "Error: summary was empty"]
         );
+    }
+
+    #[test]
+    fn a_recovery_attempt_never_hides_a_later_block_in_either_update_order() {
+        for (marker, empty_output) in [
+            ("output_recovery", true),
+            ("output_recovery", false),
+            ("capacity_recovery", false),
+        ] {
+            for history_first in [true, false] {
+                let mut app = attached();
+                let run = running(&app);
+                let prompt = user_prompt(&app, "Answer it");
+                let mut saved = attempt(&app, &run, "discarded attempt", None);
+                if let NodePayload::InterruptedAssistant {
+                    partial_response,
+                    failure,
+                    ..
+                } = &mut saved.payload
+                {
+                    partial_response[marker] = true.into();
+                    if empty_output {
+                        *failure = None;
+                    }
+                }
+                history(&mut app, std::slice::from_ref(&prompt));
+                app.update(Update::Run(Some(run.clone())));
+                let nodes = [prompt, saved];
+                if history_first {
+                    history(&mut app, &nodes);
+                    assert!(errors(&mut app).is_empty());
+                }
+                app.update(Update::Run(Some(blocked(&run, "summary failed"))));
+                history(&mut app, &nodes);
+                assert_eq!(errors(&mut app), ["Error: summary failed"]);
+                if marker == "capacity_recovery" {
+                    let rows = rows(&mut app);
+                    let recovery = rows
+                        .iter()
+                        .position(|row| row.contains("requested compaction"))
+                        .unwrap();
+                    let block = rows
+                        .iter()
+                        .position(|row| row == "Error: summary failed")
+                        .unwrap();
+                    assert!(recovery < block, "{rows:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_shows_only_the_block_for_the_recovering_run_once() {
+        let existing = attached();
+        let run = running(&existing);
+        let prompt = user_prompt(&existing, "Answer it");
+        let mut saved = attempt(&existing, &run, "discarded attempt", None);
+        if let NodePayload::InterruptedAssistant {
+            partial_response, ..
+        } = &mut saved.payload
+        {
+            partial_response["capacity_recovery"] = true.into();
+        }
+        let mut app = App::default();
+        for (current, count) in [
+            (blocked(&run, "summary failed"), 1),
+            (blocked(&run, "summary failed"), 1),
+            (blocked(&running(&existing), "another request"), 0),
+            (blocked(&run, ENGINE_DISABLED_RUN_REASON), 0),
+            (run.clone(), 0),
+        ] {
+            app.update(Update::Attached {
+                ephemeral: false,
+                session: Box::new(existing.session.clone().unwrap()),
+                branch: existing.branch.clone().unwrap(),
+                nodes: vec![prompt.clone(), saved.clone()],
+                run: Some(current.clone()),
+                summaries: Vec::new(),
+                names: Default::default(),
+            });
+            app.update(Update::Run(Some(current)));
+            assert_eq!(errors(&mut app), vec!["Error: summary failed"; count]);
+        }
     }
 
     #[test]

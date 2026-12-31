@@ -587,7 +587,7 @@ impl<H: ProbeHost> ProbeController<H> {
             let receipt = (**receipt).clone();
             run.candidate = Some(receipt.clone());
             return self
-                .apply(run, request, receipt, replaced_facts, outcome)
+                .apply(run, request, receipt, replaced_facts, measurement, outcome)
                 .await;
         }
 
@@ -808,13 +808,8 @@ impl<H: ProbeHost> ProbeController<H> {
                 .finish(run, ProbePhase::Failed, outcome.detail(reason))
                 .await;
         }
-        if let Err(error) = measurement.save_rows(&self.state_dir, &receipt) {
-            return self
-                .finish(run, ProbePhase::Failed, outcome.record(error))
-                .await;
-        }
         let applied = self
-            .apply(run, request, receipt, replaced_facts, outcome)
+            .apply(run, request, receipt, replaced_facts, measurement, outcome)
             .await;
         if applied.phase == ProbePhase::Applied
             && let (Some(mut miss), Some(current)) = (recheck, applied.receipt.as_ref())
@@ -852,6 +847,7 @@ impl<H: ProbeHost> ProbeController<H> {
         request: &ProbeRequest,
         receipt: CapacityReceipt,
         replaced_facts: Option<&[HostFact]>,
+        measurement: &mut impl Measurement,
         mut outcome: Ended,
     ) -> ProbeOutcome {
         let cancel = &request.cancel;
@@ -864,6 +860,13 @@ impl<H: ProbeHost> ProbeController<H> {
                 return Err(io::Error::other(
                     "the saved measurement changed during the probe",
                 ));
+            }
+            // The Mac rows check chooses its slot from the active receipt.
+            // Hold the same lock through both writes so the slot needed for
+            // rollback cannot change underneath it. Installing a candidate
+            // has no new measurements to publish.
+            if request.mode == ProbeMode::Apply {
+                measurement.save_rows(&self.state_dir, &receipt)?;
             }
             self.advance(run, ProbePhase::Applying)?;
             attempted = true;

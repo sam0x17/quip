@@ -2,6 +2,7 @@
 //! samplers and production, on a manual clock.
 
 mod overlap;
+mod rows;
 mod status;
 
 use super::*;

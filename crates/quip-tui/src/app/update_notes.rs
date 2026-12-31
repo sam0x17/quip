@@ -239,6 +239,10 @@ const EDITIONS: &[&[&str]] = &[
         "Search /settings for skills to manage sources and disable individual skills.",
         "Copying a narrow message keeps characters that were too wide to display.",
     ],
+    &[
+        "Expand a compaction or memory retry notice to see why the model stopped.",
+        "A competing Mac probe can no longer overwrite the active capacity check.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

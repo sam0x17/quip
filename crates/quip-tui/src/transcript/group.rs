@@ -453,7 +453,7 @@ impl Entry {
     }
 
     /// Record which clickable items are open. For assistant messages the
-    /// order is thinking runs, skill cards and the final goal report.
+    /// order is thinking runs, skill cards and the final disclosure.
     fn levels(&self, display: &Display<'_>) -> Vec<bool> {
         match &self.kind {
             EntryKind::User
@@ -481,12 +481,12 @@ impl Entry {
                             section: index,
                         })
                     });
-                let report = self
+                let disclosure = self
                     .sections
                     .iter()
-                    .any(|section| matches!(section.kind, Kind::GoalReport))
+                    .any(|section| matches!(section.kind, Kind::Disclosure))
                     .then(|| display.expanded(&Item::Card(self.id)));
-                thinking.chain(skills).chain(report).collect()
+                thinking.chain(skills).chain(disclosure).collect()
             }
             EntryKind::Custom { collapsed: Some(_) } => {
                 vec![display.expanded(&Item::Card(self.id))]
@@ -505,7 +505,7 @@ impl Entry {
             self.sections.iter().any(|section| match section.kind {
                 Kind::Tool(_) => false,
                 Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                Kind::Skill(_) | Kind::GoalReport | Kind::Saved => true,
+                Kind::Skill(_) | Kind::Disclosure | Kind::Saved => true,
                 Kind::Markdown | Kind::Plain => {
                     !(section.title.is_empty() && section.body.trim().is_empty())
                 }
@@ -529,7 +529,7 @@ impl Entry {
     /// Whether the message holds text a reader sees whatever thinking does.
     fn has_text(&self) -> bool {
         self.sections.iter().any(|section| match section.kind {
-            Kind::Skill(_) | Kind::GoalReport | Kind::Saved => true,
+            Kind::Skill(_) | Kind::Disclosure | Kind::Saved => true,
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }

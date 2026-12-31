@@ -182,7 +182,7 @@ impl Builder {
                 self.limited_section(
                     &label,
                     raw,
-                    Kind::GoalReport,
+                    Kind::Disclosure,
                     Tone::Dim,
                     (
                         self.remaining().saturating_sub(reserved + label.len()),

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Recovery chosen for this discarded output. The next request can still
+/// fail, so this describes only the decision at the time of the attempt.
+pub(super) enum PartialRecovery {
+    Output,
+    Capacity,
+}
+
 // A completed stream can still be rejected or retried as an empty reply.
 // Keep its counters and route, but only accepted replies contribute timing.
 fn interrupted_usage(usage: &TokenUsage) -> TokenUsage {
@@ -125,7 +132,7 @@ impl Executor {
         (partial, model, step_ms): (&PartialResponse, &str, Option<u64>),
         reason: &str,
         failure: Option<AttemptFailure>,
-        recovering_output: bool,
+        recovery: Option<PartialRecovery>,
     ) -> Result<(), ExecutorError> {
         let mut content = Vec::new();
         if !partial.thinking.is_empty() {
@@ -144,8 +151,10 @@ impl Executor {
             calls.push(serde_json::json!({"index":call.index,"id":call.id,"name":call.name,"arguments_blob":source}));
         }
         let mut details = serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)});
-        if recovering_output {
-            details["output_recovery"] = true.into();
+        match recovery {
+            Some(PartialRecovery::Output) => details["output_recovery"] = true.into(),
+            Some(PartialRecovery::Capacity) => details["capacity_recovery"] = true.into(),
+            None => {}
         }
         let payload = NodePayload::InterruptedAssistant {
             run_id: lease.run_id,

@@ -277,7 +277,7 @@ pub(crate) enum Item {
     Thinking { node: NodeId, run: usize },
     /// A skill card: its message and section.
     Skill { node: NodeId, section: usize },
-    /// A compaction, branch summary or goal report.
+    /// A compaction, branch summary, goal report or recovery diagnostic.
     Card(NodeId),
     /// Inspect the visible text of a long saved message.
     Saved { node: NodeId, bottom: bool },
@@ -343,7 +343,8 @@ enum Kind {
     Plain,
     Saved,
     Markdown,
-    GoalReport,
+    /// A single muted line with plain text details available on expansion.
+    Disclosure,
     Reasoning,
     /// The reference agent's skill card, titled with the skill's name.
     Skill(SkillCard),
@@ -2172,7 +2173,7 @@ impl Entry {
                             skill_card(rows, width, section, card, item, expanded);
                             needs_spacer = true;
                         }
-                        Kind::GoalReport => {
+                        Kind::Disclosure => {
                             if needs_spacer {
                                 rows.blank(base);
                             }
@@ -3233,6 +3234,38 @@ fn preview(node: &ConversationNode) -> Entry {
     entry
 }
 
+/// Only a decision recorded by the executor can mark an attempt as
+/// recoverable. Even the same provider diagnostic can end the next attempt.
+pub(crate) enum Recovery<'a> {
+    Output,
+    Capacity(&'a str),
+    MemoryRetry(u32, &'a str),
+}
+
+pub(crate) fn recovery(node: &ConversationNode) -> Option<Recovery<'_>> {
+    let NodePayload::InterruptedAssistant {
+        partial_response,
+        failure,
+        ..
+    } = &node.payload
+    else {
+        return None;
+    };
+    if partial_response["output_recovery"] == true {
+        return Some(Recovery::Output);
+    }
+    let failure = failure.as_ref()?;
+    if partial_response["capacity_recovery"] == true {
+        return Some(Recovery::Capacity(&failure.message));
+    }
+    if let Some(attempt) = failure.retry_attempt
+        && failure.cause == Some(quip_types::TransientCause::Memory)
+    {
+        return Some(Recovery::MemoryRetry(attempt, &failure.message));
+    }
+    None
+}
+
 fn turn_mark(node: &ConversationNode) -> TurnMark {
     match &node.payload {
         NodePayload::Message(message) => match message.role {
@@ -3251,9 +3284,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
         },
         NodePayload::InterruptedAssistant {
             partial_response, ..
-        } if partial_response["output_recovery"] == true
-            || partial_response["kind"] == "tool_uncertainty" =>
-        {
+        } if recovery(node).is_some() || partial_response["kind"] == "tool_uncertainty" => {
             TurnMark::InTurn
         }
         NodePayload::InterruptedAssistant { .. } => TurnMark::Ends,
@@ -3324,6 +3355,27 @@ fn mail_party(envelope: Option<&MailEnvelope>, id: SessionId) -> Option<String> 
 fn entry(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
     let mut kind = EntryKind::Diagnostic;
+    // Describe only what happened. A saved attempt cannot say whether the
+    // retry is still pending or succeeded. Leave its draft and unexecuted
+    // tool fragments in history, out of the answer and the tool boxes.
+    if let Some(recovery) = recovery(node) {
+        match recovery {
+            Recovery::Output => {}
+            Recovery::Capacity(message) => builder.section(
+                "Quip requested compaction to fit the prompt",
+                message,
+                Kind::Disclosure,
+                Tone::Dim,
+            ),
+            Recovery::MemoryRetry(attempt, message) => builder.section(
+                &format!("Memory limit reached · Quip scheduled retry {attempt}"),
+                message,
+                Kind::Disclosure,
+                Tone::Dim,
+            ),
+        }
+        return builder.finish(node.id, kind);
+    }
     let mut model = None;
     match &node.payload {
         NodePayload::Message(message) => match message.role {
@@ -3396,12 +3448,6 @@ fn entry(node: &ConversationNode) -> Entry {
             builder.bytes = card.bytes();
             kind = EntryKind::Shell(card);
         }
-        // Automatic output recovery is part of the same turn. Keep
-        // the discarded attempt available in history without displaying
-        // it as a completed answer or a terminal error.
-        NodePayload::InterruptedAssistant {
-            partial_response, ..
-        } if partial_response["output_recovery"] == true => {}
         NodePayload::InterruptedAssistant {
             content,
             partial_response,
@@ -5016,6 +5062,90 @@ mod tests {
         assert!(trimmed(&mut transcript, 80).is_empty());
         transcript.append(&failed_attempt(Vec::new(), "output limit"));
         assert_eq!(trimmed(&mut transcript, 80), ["", " Error: output limit"]);
+    }
+
+    #[test]
+    fn prompt_recovery_is_one_expandable_diagnostic_on_append_and_replay() {
+        for (scheduled, label) in [
+            (None, "Quip requested compaction to fit the prompt"),
+            (Some(2), "Memory limit reached · Quip scheduled retry 2"),
+        ] {
+            let mut attempt = failed_attempt(
+                vec![ContentBlock::text("discarded answer")],
+                "Guard stopped prefill\x1b[31m",
+            );
+            let NodePayload::InterruptedAssistant {
+                partial_response,
+                failure: Some(failure),
+                ..
+            } = &mut attempt.payload
+            else {
+                unreachable!()
+            };
+            partial_response["tool_calls"] =
+                serde_json::json!([{"name":"write","arguments":"secret fragment"}]);
+            failure.retry_attempt = scheduled;
+            if scheduled.is_some() {
+                failure.cause = Some(quip_types::TransientCause::Memory);
+            } else {
+                failure.cause = None;
+                partial_response["capacity_recovery"] = true.into();
+            }
+            assert!(matches!(turn_mark(&attempt), TurnMark::InTurn));
+            for replay in [false, true] {
+                let mut transcript = Transcript::new();
+                let answer = node(NodePayload::Message(Message::text(
+                    Role::Assistant,
+                    "Finished.",
+                )));
+                if replay {
+                    transcript.replace(&[attempt.clone(), answer]);
+                } else {
+                    transcript.append(&attempt);
+                    transcript.append(&answer);
+                }
+                let folded = lines(&mut transcript, 100);
+                assert_eq!(folded.matches(label).count(), 1, "{folded}");
+                assert!(folded.contains("Finished."));
+                assert!(!folded.contains("Guard stopped prefill"));
+                assert!(transcript.toggle(&Item::Card(attempt.id)));
+                let shown = lines(&mut transcript, 100);
+                assert_eq!(shown.matches("Guard stopped prefill").count(), 1, "{shown}");
+                for unwanted in [
+                    "Error:",
+                    "discarded answer",
+                    "write",
+                    "secret fragment",
+                    "[31m",
+                ] {
+                    assert!(!shown.contains(unwanted), "{shown}");
+                }
+                assert!(transcript.toggle(&Item::Card(attempt.id)));
+                assert_eq!(lines(&mut transcript, 100), folded);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_and_capacity_failures_without_recovery_still_end_the_turn() {
+        for cause in [None, Some(quip_types::TransientCause::Memory)] {
+            let mut attempt = failed_attempt(Vec::new(), "Guard stopped prefill");
+            if let NodePayload::InterruptedAssistant {
+                failure: Some(failure),
+                ..
+            } = &mut attempt.payload
+            {
+                failure.cause = cause;
+                failure.retry_attempt = None;
+            }
+            assert!(matches!(turn_mark(&attempt), TurnMark::Ends));
+            let mut transcript = Transcript::new();
+            transcript.replace(&[attempt]);
+            assert_eq!(
+                trimmed(&mut transcript, 80),
+                ["", " Error: Guard stopped prefill"]
+            );
+        }
     }
 
     #[test]

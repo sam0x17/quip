@@ -49,6 +49,7 @@ pub(crate) use notice::appends_note;
 pub(crate) use observer::feed::{
     plain as observer_plain, visible_answer as observer_visible_answer,
 };
+use output::PartialRecovery;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -2719,7 +2720,8 @@ impl Executor {
                             (partial, model, progress.thinking_ms()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
-                            false,
+                            (!full_context && policy.automatic())
+                                .then_some(PartialRecovery::Capacity),
                         )
                         .await?;
                     }
@@ -2828,7 +2830,7 @@ impl Executor {
                                 (&partial, model, progress.thinking_ms()),
                                 &reason,
                                 None,
-                                recover,
+                                recover.then_some(PartialRecovery::Output),
                             )
                             .await?;
                             if !recover {
@@ -2936,7 +2938,7 @@ impl Executor {
                             (&partial, model, progress.thinking_ms()),
                             &reason,
                             None,
-                            false,
+                            None,
                         )
                         .await?;
                         return if engine_stopped {
@@ -2961,7 +2963,7 @@ impl Executor {
                             (&partial, model, progress.thinking_ms()),
                             &reason,
                             Some(attempt_failure(&error, None)),
-                            true,
+                            Some(PartialRecovery::Output),
                         )
                         .await?;
                         progress.clear_stream();
@@ -3022,7 +3024,7 @@ impl Executor {
                             (partial, model, progress.thinking_ms()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
-                            false,
+                            None,
                         )
                         .await?;
                     }
@@ -3049,7 +3051,7 @@ impl Executor {
                     (partial, model, progress.thinking_ms()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
-                    false,
+                    None,
                 )
                 .await?;
             }

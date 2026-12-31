@@ -1712,6 +1712,13 @@ single-copy limit. A saved layout with stale evidence is unavailable
 until another successful check. To try a layout that has never been
 checked, follow the [concurrency check](#simultaneous-requests-on-a-mac).
 
+Before saving a new concurrency check, Quip locks the capacity receipt
+and verifies that the previous measurement still matches. It keeps the
+lock while writing the check to the inactive slot and updating the receipt.
+This preserves the previous check if the engine fails to start and Quip
+restores the old receipt. A dry run or an installation of a saved candidate
+leaves both slots alone.
+
 These commands require one installed model, one measured resident
 copy and no execution pins for context, copies or SSD offload. A switch
 reuses the existing measurement. The daemon waits up to ten minutes
@@ -3325,8 +3332,16 @@ fit the model either, nor lowers the engine's context cap. It retries the
 request under the retry policy with the cause `memory`, and the retry row
 says `Waiting for memory: the model needs 60.68GB, and 35.73GB is
 available. Retrying (1/2) in 2s...`. When the retries run out, the turn
-blocks with oMLX's sentence, which says what to free. A prompt that the
-memory guard refuses still compacts.
+blocks with oMLX's sentence, which says what to free.
+
+If the memory guard stops a prompt during prefill, Quip can retry a
+shared request on its own. When automatic compaction is available,
+Quip can also shorten the prompt and try again. An interrupted reply
+saved for either recovery shows one expandable notice in the same turn.
+Expand it to read the provider's diagnostic. The notice records the
+decision to recover, so a later failure still gets its own error.
+Quip keeps the discarded draft in saved history and never executes
+its partial tool calls.
 
 Print mode writes the same states as single stderr lines when stderr is a
 terminal, and with `--verbose` when it is not: `quip: Updating Quip to

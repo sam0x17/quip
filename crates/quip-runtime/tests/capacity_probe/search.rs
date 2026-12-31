@@ -684,6 +684,54 @@ fn saved_rows(state: &Path) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_failed_rows_write_preserves_the_previous_receipt_and_row_check() {
+    failed_rows_write("settings.write.before_rename", false).await;
+}
+
+#[tokio::test]
+async fn a_sync_failure_after_rows_rename_keeps_the_previous_check_active() {
+    failed_rows_write("settings.write.after_rename", true).await;
+}
+
+async fn failed_rows_write(point: &'static str, renamed: bool) {
+    use quip_types::fault::{Action, Errno, FaultPlan};
+    let (_root, state) = state();
+    let check = || {
+        probe(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Check::Rows((2, 32_768), None),
+        )
+    };
+    let good = check().await;
+    assert_eq!(good.outcome.phase, ProbePhase::Applied);
+    let before = saved_rows(&state);
+    let failure = FaultPlan::new()
+        .at(
+            &format!("{point}/rows-omlx-qwen4-abliterated-1.json"),
+            Action::Error(Errno::Eio),
+        )
+        .scoped(state.join("capacity"))
+        .install();
+    let failed = check().await;
+    assert_eq!(failure.hits(point), 1);
+    assert_eq!(failed.outcome.phase, ProbePhase::Failed);
+    assert!(failed.outcome.receipt.is_none());
+    assert_eq!(failed.receipt, good.receipt);
+    let slot = |index| state.join(format!("capacity/rows-omlx-qwen4-abliterated-{index}.json"));
+    assert_eq!(std::fs::read(slot(0)).unwrap(), before);
+    assert_eq!(slot(1).try_exists().unwrap(), renamed);
+    let journal = quip_runtime::capacity::read_probe_run(&state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.phase, ProbePhase::Failed);
+    assert_eq!(journal.previous_receipt, good.receipt);
+}
+
+#[tokio::test]
 async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
     let (_root, state) = state();
     let probe = |case| {

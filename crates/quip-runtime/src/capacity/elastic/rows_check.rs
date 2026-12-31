@@ -11,7 +11,7 @@ use super::{CapacityPlan, CopySpec, KvCache, Layout, Memory, Role};
 use crate::{
     capacity::{
         CapacityReceipt, ReceiptLookup,
-        records::{read_record, write_record},
+        records::{RecordBytes, decode_record, read_record_bytes, write_record},
         short_digest,
     },
     engine::{
@@ -244,18 +244,28 @@ fn names(model: &str) -> [String; 2] {
     [format!("rows-{stem}-0.json"), format!("rows-{stem}-1.json")]
 }
 
-fn saved(state: &Path, base: &CapacityReceipt) -> Option<(usize, Record)> {
+// Old or malformed records cannot authorize a plan. Keep I/O errors
+// distinct so a writer never guesses which slot is safe to replace.
+fn matching_records(
+    state: &Path,
+    base: &CapacityReceipt,
+) -> impl Iterator<Item = io::Result<(usize, Record)>> {
     names(&base.profile.model)
-        .iter()
+        .into_iter()
         .enumerate()
-        .find_map(|(index, name)| {
-            let record =
-                read_record::<Record>(&state.join("capacity"), name, MAX_BYTES, |record| {
-                    record.validate(base)
-                })
-                .ok()??;
-            Some((index, record))
+        .filter_map(move |(index, name)| {
+            let bytes = match read_record_bytes(&state.join("capacity"), &name, MAX_BYTES) {
+                Ok(RecordBytes::Read(bytes)) => bytes,
+                Ok(RecordBytes::Missing | RecordBytes::Oversize) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+            let record = decode_record::<Record>(&bytes, |record| record.validate(base)).ok()?;
+            Some(Ok((index, record)))
         })
+}
+
+fn saved(state: &Path, base: &CapacityReceipt) -> Option<(usize, Record)> {
+    matching_records(state, base).find_map(Result::ok)
 }
 
 /// Only offer the exact window and concurrency recorded for this base.
@@ -370,8 +380,19 @@ impl Check {
             receipt: self.rows.receipt(base).map_err(io::Error::other)?,
             check: self.clone(),
         };
-        let prior = crate::capacity::current_receipt(state, &base.profile)
-            .and_then(|receipt| saved(state, &receipt));
+        let prior = match crate::capacity::read_receipt(state, &base.profile) {
+            ReceiptLookup::Matched(receipt)
+            | ReceiptLookup::BelowMinimum(receipt)
+            | ReceiptLookup::Stale { receipt, .. } => {
+                matching_records(state, &receipt).next().transpose()?
+            }
+            ReceiptLookup::Missing => None,
+            ReceiptLookup::Invalid(_) => {
+                return Err(io::Error::other(
+                    "cannot verify the active Mac capacity receipt",
+                ));
+            }
+        };
         let slot = match prior {
             Some((_, previous)) if previous.base_digest == record.base_digest => {
                 if previous == record {
@@ -1357,6 +1378,34 @@ mod tests {
         }
         fs::write(&path, vec![b' '; MAX_BYTES + 1]).unwrap();
         assert!(rows.resolve(state, &lookup, false).is_err());
+    }
+
+    #[test]
+    fn a_row_writer_never_guesses_the_active_slot_after_a_read_error() {
+        let (_root, state) = crate::capacity::tests::state();
+        let base = base();
+        let mut next = base.clone();
+        next.measured_at_ms += 1;
+        let check = check();
+        check.save(&state, &base).unwrap();
+        write_receipt(&state, &base).unwrap();
+        let dir = state.join("capacity");
+        let [active, inactive] = names(&base.profile.model).map(|name| dir.join(name));
+        let before = fs::read(&active).unwrap();
+        for file in [
+            &active,
+            &dir.join(crate::capacity::receipt_name(&base.profile)),
+        ] {
+            // The private reader must refuse even when run as the file owner.
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(check.save(&state, &next).is_err());
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), before);
+            assert!(!inactive.try_exists().unwrap());
+        }
+        check.save(&state, &next).unwrap();
+        assert_eq!(verified_rows(&state, &base), Some(check.rows));
+        assert_eq!(verified_rows(&state, &next), Some(check.rows));
     }
 
     #[test]

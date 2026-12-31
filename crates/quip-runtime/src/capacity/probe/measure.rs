@@ -596,6 +596,7 @@ pub trait Measurement: Send {
     }
 
     /// Bind an optional rows check to the exact receipt about to be applied.
+    /// The controller holds the receipt lock here. Do not acquire it again.
     fn save_rows(
         &self,
         _state: &std::path::Path,
