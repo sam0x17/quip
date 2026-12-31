@@ -4,6 +4,7 @@
 mod allocation;
 mod automatic;
 mod compatibility;
+mod manual;
 mod refresh;
 mod remote;
 #[cfg(test)]
@@ -770,6 +771,11 @@ impl Connection {
         if probed {
             options.bound_socket = Some(endpoint.socket.clone());
         }
+        let mut client = crate::reopen::options(local_paths, drafts);
+        client.manual_update = Some(crate::update_cli::manual::check(
+            local_paths,
+            Some(manual::remote(options, &bridge.control, &endpoint.socket)),
+        ));
         let (notices, status) = compatibility::watch(local_paths, options, &bridge.control);
         let gpu_control = bridge.control.clone();
         let (stop, stopped) = oneshot::channel();
@@ -779,7 +785,6 @@ impl Connection {
             request,
             keybindings_dir: local_paths.config.clone(),
         };
-        let mut client = crate::reopen::options(local_paths, drafts);
         if probed && client.updated_client.is_some() {
             client.remote_refresh = Some(compatibility::verifier(
                 local_paths,

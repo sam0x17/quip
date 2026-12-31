@@ -1591,6 +1591,9 @@ async fn run_chat(
     }
     // Capture the launcher identity before starting any update.
     let mut client = reopen::options(&paths, None);
+    if !flags.offline {
+        client.manual_update = Some(update_cli::manual::check(&paths, None));
+    }
     // This also covers upgrades from builds without companion skills
     // and tools the user installed after Quip.
     companion::refresh(&paths);

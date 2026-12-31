@@ -314,6 +314,30 @@ impl App {
             .then_some(&session.cwd)
     }
 
+    pub(super) fn start_update_check(&mut self) {
+        self.scroll.scroll_to_end();
+        if self.checking_update.is_some() {
+            self.notice("An update check is already running.".into());
+        } else if let Some(check) = &self.manual_update {
+            self.checking_update = Some(check());
+            self.show_update_check();
+            if self.ephemeral || self.fresh.id.is_some() {
+                self.notice(
+                    "An unsaved chat can hold an update until it is saved or closed.".into(),
+                );
+            }
+        } else {
+            self.notice("Open a regular online Quip terminal to check for updates.".into());
+        }
+    }
+
+    pub(super) fn show_update_check(&mut self) {
+        if let Some(check) = &mut self.checking_update {
+            let message = check.borrow_and_update().clone();
+            self.notice(message);
+        }
+    }
+
     fn can_reopen(&self) -> bool {
         !self.gent.busy()
             && !self.anonymous.active()
@@ -330,6 +354,9 @@ impl App {
     // Check again after verifying the executable, as work can arrive then.
     fn ready_to_refresh(&self) -> bool {
         self.can_reopen()
+            // A local install may finish first. Keep the SSH channel open
+            // until the other host has answered, even if already verified.
+            && self.checking_update.is_none()
             && self.session.is_some()
             && !self.input.menu.active()
             && self.screen == Screen::Chat
@@ -1950,6 +1977,78 @@ mod tests {
             ..app
         };
         assert!(!private.can_reopen());
+    }
+
+    #[tokio::test]
+    async fn an_explicit_update_during_a_turn_stays_local_and_preserves_the_receipt() {
+        use crate::app::tests::drawn_screen;
+        let mut app = attached();
+        let (actions, mut received) = mpsc::channel(1);
+        let (tx, rx) = tokio::sync::watch::channel("Checking both installations".to_owned());
+        app.manual_update = Some(Arc::new(move || rx.clone()));
+        app.run = Some(running(&app));
+        app.pending = true;
+        for _ in 0..2 {
+            app.editor.set_text("/update").unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+            assert!(app.editor.text().is_empty());
+            assert!(app.pending && app.is_working());
+            assert!(received.try_recv().is_err());
+        }
+        let screen = drawn_screen(&mut app, 110, 40);
+        assert!(screen.contains("Checking both installations"), "{screen}");
+        assert!(screen.contains("already running"), "{screen}");
+        app.editor.set_text("keep this draft").unwrap();
+        tx.send("Local up to date · Remote updated.".into())
+            .unwrap();
+        app.checking_update
+            .as_mut()
+            .unwrap()
+            .changed()
+            .await
+            .unwrap();
+        app.show_update_check();
+        assert!(drawn_screen(&mut app, 110, 40).contains("Remote updated"));
+        assert_eq!(app.editor.text(), "keep this draft");
+        assert!(app.pending && app.is_working());
+    }
+
+    #[test]
+    fn update_is_reserved_and_only_a_bare_command_starts_the_check() {
+        let mut app = attached();
+        let (actions, mut received) = mpsc::channel(1);
+        assert_eq!(crate::prompt_template_name("/update"), None);
+        app.editor.set_text("/update").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert!(crate::app::tests::drawn_screen(&mut app, 110, 40).contains("online Quip"));
+        app.manual_update = Some(Arc::new(|| panic!("unexpected update")));
+        app.editor.set_text("/update --force").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert!(crate::app::tests::drawn_screen(&mut app, 110, 40).contains("Usage: /update"));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_verified_client_waits_for_an_outstanding_remote_update_receipt() {
+        let mut app = attached();
+        app.paths = Some(ssh_paths());
+        let mut pending = Pending::default();
+        pending.observe(&ssh_update(), &app);
+        let (tx, rx) = tokio::sync::watch::channel("Checking".into());
+        app.checking_update = Some(rx);
+        assert!(pending.resolved().await.is_some());
+        assert!(!pending.may_reopen(&app));
+        drop(tx);
+        assert!(
+            app.checking_update
+                .as_mut()
+                .unwrap()
+                .changed()
+                .await
+                .is_err()
+        );
+        app.checking_update = None;
+        assert!(pending.may_reopen(&app));
     }
 
     #[tokio::test]

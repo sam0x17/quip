@@ -2,6 +2,7 @@
 
 pub(crate) mod activity;
 pub(crate) mod automatic;
+pub(crate) mod manual;
 pub(crate) mod progress;
 pub(crate) mod timing;
 use activity::Phase;
@@ -116,6 +117,33 @@ pub(crate) struct UpdateArgs {
     automatic: bool,
 }
 
+impl UpdateArgs {
+    fn explicit_target(&self) -> bool {
+        self.from_binary.is_some() || self.install_path.is_some()
+    }
+
+    fn wait_between_turns(&self) -> bool {
+        self.wait && !self.explicit_target()
+    }
+}
+
+// Neither the terminal nor its SSH control channel owns the worker.
+// The installation's locks serialize discovery and activation.
+fn worker(paths: &RuntimePaths, executable: &Path) -> tokio::process::Command {
+    use std::process::Stdio;
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--state-dir")
+        .arg(&paths.state)
+        .arg("--config-dir")
+        .arg(&paths.config)
+        .args(["update", "--wait"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    command
+}
+
 fn local_launcher(paths: &RuntimePaths) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or("HOME is unset")?;
     install_entry(&default_install_entry(Path::new(&home))?, &paths.config)
@@ -143,8 +171,7 @@ fn auto_enabled(paths: &RuntimePaths) -> bool {
 /// explicit destination or staged binary must go through the queue.
 fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
     !options.automatic
-        && options.from_binary.is_none()
-        && options.install_path.is_none()
+        && !options.explicit_target()
         && !UpdateQueue::open(paths)
             .ok()
             .flatten()
@@ -287,7 +314,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     }
     // Explicit staging and path overrides must still check their own target.
     // Their approvals cannot be fulfilled by an unrelated update.
-    let explicit = options.from_binary.is_some() || options.install_path.is_some();
+    let explicit = options.explicit_target();
     // The detached automatic worker can wait independently. A plain
     // command in a chat can stage a build but must never join a waiter.
     let chat = !options.automatic && from_own_chat(&paths);
@@ -405,6 +432,7 @@ async fn update(
         progress,
         before: &before,
     };
+    let wait_between_turns = options.wait_between_turns();
     let mut source_check;
     let mut follow = None;
     if let (Some(binary), Some(sha256)) = (options.from_binary, options.sha256) {
@@ -438,16 +466,15 @@ async fn update(
             }
         }
     }
-    // Give the daemon a chance to yield between automatically scheduled
-    // turns only while a live updater can activate a verified candidate.
-    let _waiting_for_turn = (options.automatic && options.wait).then(|| queue.announce_wait());
+    // Ask the daemon to leave a gap between scheduled turns while a
+    // live updater can activate a verified candidate.
+    let _waiting_for_turn = wait_between_turns.then(|| queue.announce_wait());
     let mut waiting = None;
     loop {
         if options.automatic && !auto_enabled(&paths) {
             return Ok(None);
         }
-        let busy_hint =
-            options.automatic && options.wait && discovery.busy(&running_cli, None).await;
+        let busy_hint = wait_between_turns && discovery.busy(&running_cli, None).await;
         let result = if busy_hint {
             Err(ServiceError::Busy("the daemon is working".into()).into())
         } else {

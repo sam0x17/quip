@@ -240,6 +240,7 @@ pub async fn run_native_secrets(
     crate::terminal::foreground::require_local_display().await?;
     // Never reopen this reader via an update or carry a draft across it.
     options.updated_client = None;
+    options.manual_update = None;
     let launch = LaunchMode::Resume {
         session: Some(root),
         initial_prompt: None,
@@ -422,6 +423,7 @@ async fn run_client(
         ephemeral,
         opening_resume,
         update_notes,
+        manual_update: options.manual_update.clone(),
         service_notice: update_status.as_mut().and_then(|rx| {
             rx.borrow_and_update()
                 .clone()
@@ -841,6 +843,15 @@ async fn run_client(
                 if notice != app.service_notice {
                     frames.receive(Cause::Update, dirty);
                     app.update(Update::ServiceNotice(notice));
+                    dirty = true;
+                }
+            }
+            changed = async { app.checking_update.as_mut().expect("an explicit update").changed().await }, if app.checking_update.is_some() => {
+                if changed.is_err() {
+                    app.checking_update = None;
+                } else {
+                    frames.receive(Cause::Update, dirty);
+                    app.show_update_check();
                     dirty = true;
                 }
             }
@@ -1380,6 +1391,8 @@ struct App {
     /// The daemon stopped answering, and what its service is doing.
     connection: Option<network::ConnectionView>,
     /// The footer's note on the user service's update queue.
+    manual_update: Option<crate::UpdateCheck>,
+    checking_update: Option<tokio::sync::watch::Receiver<String>>,
     service_notice: Option<network::ServiceNotice>,
     /// The conservative context ceiling this process last announced, or
     /// found as it attached the chat, so each is said once.
@@ -1614,6 +1627,8 @@ impl Default for App {
             wait_seen: connection::WaitSeen::default(),
             ssh_keybindings: None,
             connection: None,
+            manual_update: None,
+            checking_update: None,
             service_notice: None,
             conservative_context: None,
             probe: probe::Probe::default(),
@@ -4247,6 +4262,7 @@ impl App {
                 let verb = parts.next();
                 let local = match verb {
                     Some("/close") => input == "/close",
+                    Some("/update") => true,
                     Some("/quit") => self.compaction.is_some() && input == "/quit",
                     Some("/observer") => !self.switching && parts.next().is_none(),
                     Some(
@@ -4458,6 +4474,8 @@ impl App {
             {
                 return self.command_error(anonymous::UNAVAILABLE);
             }
+            "/update" if !argument.is_empty() => return self.command_error("Usage: /update"),
+            "/update" => self.start_update_check(),
             "/reload" => {
                 if !self.start_reload(actions) {
                     return false;

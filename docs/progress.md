@@ -4,6 +4,15 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+`/update` starts an explicit check from the terminal and keeps the
+current turn running. With SSH the same command checks the local
+installation and the attached host over a separate authenticated
+channel. The host checks the profile and the client checks the reply ID. A missing
+receipt leaves the result unconfirmed and never repeats the request.
+Both manual and automatic workers can ask scheduled turns to yield
+once a verified update is ready. Temporary chats and background jobs
+can still delay a restart. Offline clients skip explicit checks.
+
 The transcript groups adjacent readings by monitor job. A chat step
 or a different job separates groups. Each group shows the latest reading
 and its UTC receipt time to the second. Opening it shows the original

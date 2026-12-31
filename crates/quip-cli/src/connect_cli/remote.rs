@@ -25,6 +25,9 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
     if let Ok(packet) = serde_json::from_slice::<super::automatic::Packet>(&input) {
         return super::automatic::serve(paths, packet);
     }
+    if let Ok(packet) = serde_json::from_slice::<super::manual::Packet>(&input) {
+        return super::manual::serve(paths, packet).await;
+    }
     if let Ok(probe) = serde_json::from_slice::<super::compatibility::Probe>(&input) {
         return super::compatibility::serve(paths, probe).await;
     }

@@ -179,18 +179,11 @@ fn launch(paths: &RuntimePaths) -> bool {
     else {
         return false;
     };
-    let mut command = tokio::process::Command::new(executable);
-    command
-        .args(["--state-dir"])
-        .arg(&paths.state)
-        .args(["--config-dir"])
-        .arg(&paths.config)
-        .args(["update", "--automatic", "--wait"])
-        .stdin(Stdio::null())
+    let Ok(mut child) = super::worker(paths, &executable)
+        .arg("--automatic")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    let Ok(mut child) = command.spawn() else {
+        .spawn()
+    else {
         return false;
     };
     tokio::spawn(async move {

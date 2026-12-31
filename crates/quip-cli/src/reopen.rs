@@ -414,6 +414,9 @@ pub(super) fn resume() -> Result<()> {
         }
         let launch = drafts.launch().into();
         let mut client = options(&paths, Some(drafts));
+        if !transfer.offline {
+            client.manual_update = Some(crate::update_cli::manual::check(&paths, None));
+        }
         client.source = Some(Arc::new(settings_tui::SettingsSource));
         let outcome = client.open(paths.clone(), launch, Some(mode)).await;
         finish(&paths, None, transfer.offline, outcome)

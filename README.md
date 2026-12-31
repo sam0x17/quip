@@ -150,7 +150,9 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 The Git install checks for updates when you open a terminal chat and every five minutes while it stays open. All terminals share the same check interval. With `quip connect`, each machine uses its own settings. Quip builds in the background and switches between turns once all active work finishes. An untouched blank tab reopens automatically. Edited unsaved chats and temporary chats hold the update until saved or closed.
 
-To update without leaving a saved chat, run `quip update --wait` in a second terminal. The new build takes over once all active turns and background jobs across chats finish. Closing a saved chat leaves its jobs running. Use `/ps` to check this chat or `/jobs` to check across chats. The in-chat `/reload` command refreshes settings and resources in the current build.
+Type `/update` in a saved chat to check now, even with automatic checks off. Keep chatting while Quip builds. With `quip connect`, this requests an update on both machines and reports each result separately. An older host may leave the remote update unconfirmed. Use `quip update --wait` on that host to check directly.
+
+You can also run `quip update --wait` in a second terminal. The new build takes over once all active turns and background jobs across chats finish. Closing a saved chat leaves its jobs running. Use `/ps` to check this chat or `/jobs` to check across chats. The in-chat `/reload` command refreshes settings and resources in the current build.
 
 You can turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 

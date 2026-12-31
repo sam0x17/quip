@@ -264,6 +264,10 @@ pub fn prompt_template_name(input: &str) -> Option<&str> {
 /// Check a replacement from the local installation off the UI thread.
 pub type ClientVerifier = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+/// Start an explicit installation check and report locally generated notices.
+/// The last sender closes when all requested checks have settled.
+pub type UpdateCheck = Arc<dyn Fn() -> tokio::sync::watch::Receiver<String> + Send + Sync>;
+
 /// The launching client's local profile owns dismissals, including over SSH.
 /// Editions advance independently of the package version on source installs.
 pub trait UpdateNotesStore: Send + Sync {
@@ -284,6 +288,8 @@ pub struct ClientOptions {
     pub gpus: Option<Arc<settings::GpuOpen>>,
     /// Local updates and recovery after a protocol refusal on either host.
     pub updated_client: Option<ClientVerifier>,
+    /// Available to ordinary interactive clients launched online.
+    pub manual_update: Option<UpdateCheck>,
     /// Optional replacement of a working SSH client. The caller must also
     /// confirm compatibility with the daemon on this connection.
     pub remote_refresh: Option<ClientVerifier>,

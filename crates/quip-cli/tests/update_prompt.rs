@@ -88,6 +88,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::create(false)
+    }
+
+    fn create(bind_profile: bool) -> Self {
         let root = tempfile::Builder::new()
             .prefix("quip-update-prompt-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -97,9 +101,15 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if bind_profile {
+            let paths =
+                quip_runtime::RuntimePaths::new(state.path(), root.path().join("config")).unwrap();
+            drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+        } else {
+            fs::write(state.path().join("binding.json"), "{}").unwrap();
+        }
         let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
-        fs::write(state.path().join("binding.json"), "{}").unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = proxy.local_addr().unwrap();
         let proxied = Arc::new(Mutex::new(Vec::new()));
@@ -520,6 +530,37 @@ fn quip_update_checks_crates_io_only_when_asked() {
     assert!(fixture.cache()["last_error"].is_string());
     assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
     assert!(fixture.cargo_calls().is_empty());
+}
+
+#[test]
+fn the_connected_update_helper_checks_now_without_selecting_a_chat() {
+    let fixture = Fixture::create(true);
+    let id = quip_types::CommandId::new();
+    let mut child = fixture
+        .command()
+        .arg("__connect")
+        .env("QUIP_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = serde_json::json!({
+        "manual_update_v1": id,
+        "socket": fixture.state.path().canonicalize().unwrap().join("daemon.sock"),
+    });
+    serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    let reply: serde_json::Value =
+        serde_json::from_str(text.strip_prefix("QUIP_MANUAL_UPDATE_1 ").unwrap()).unwrap();
+    // Even with a fresh cache and startup checks disabled the worker
+    // attempts discovery. The proxy drops it, so no build can run.
+    assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+    assert_eq!(reply, serde_json::json!({"id":id, "outcome":"failed"}));
+    assert!(fixture.cargo_calls().is_empty());
+    assert!(matches!(fixture.listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
 #[test]

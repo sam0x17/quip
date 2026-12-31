@@ -67,6 +67,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "reload",
         "Reload keybindings, extensions, skills, prompts, themes, and context files",
     ),
+    ("update", "Check for updates now and apply when idle"),
     ("quit", "Quit Quip"),
     ("close", "Close Quip and leave saved work running"),
     (

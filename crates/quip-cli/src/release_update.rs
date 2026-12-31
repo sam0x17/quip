@@ -33,6 +33,10 @@ fn running_version() -> Option<Version> {
     Version::parse(env!("CARGO_PKG_VERSION")).ok()
 }
 
+pub(crate) fn is_release(executable: &Path) -> bool {
+    running_version().is_some_and(|version| matches!(detect(executable, &version), Ok(Some(_))))
+}
+
 /// Classify the running executable from its Cargo root's tracker.
 fn detect(executable: &Path, current: &Version) -> io::Result<Option<Install>> {
     // macOS reports the path as invoked and Linux the resolved file. Resolve

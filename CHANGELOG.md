@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- Type `/update` to check immediately and switch when work finishes.
+  With `quip connect`, the terminal and remote host check independently.
+
 - Consecutive events from one monitor show the latest reading with its UTC
   timestamp, job ID and event count. Click **[+]** to expand that group.
   A chat step or a different job separates groups.
