@@ -139,6 +139,76 @@ fn update_notes_wait_for_room_and_do_not_take_interrupts() {
 }
 
 #[test]
+fn typing_reuses_update_notes_and_moves_the_dismiss_button_with_the_editor() {
+    let (mut app, mut term) = fullscreen_chat(1, 120, 40);
+    app.update_notes = Notes::load(Arc::new(Profile::default()));
+    redraw(&mut app, &mut term);
+    let first = screen(&term)
+        .iter()
+        .position(|s| s.contains("F8 dismiss"))
+        .unwrap();
+
+    app.editor.set_text("first\nsecond").unwrap();
+    app.set_keymap(Keymap::test_bindings(&[(AppDismissUpdateNotes, "f4")]));
+    redraw(&mut app, &mut term);
+    let rows = screen(&term);
+    let row = rows.iter().position(|s| s.contains("F4 dismiss")).unwrap();
+    let col = rows[row].split_once("F4 dismiss").unwrap().0.width() as u16;
+    assert_eq!(app.update_notes.as_ref().unwrap().wraps, 1);
+    assert_eq!(row + 1, first);
+    assert!(!app.agent_hit_at(col, first as u16));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.event(
+        wheel(MouseEventKind::Down(MouseButton::Left), col, row as u16),
+        &tx,
+    );
+    assert!(app.update_notes.is_none());
+    assert_eq!(app.editor.text(), "first\nsecond");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn resizing_and_recoloring_rewrap_update_notes() {
+    use crate::palette::TestPalette;
+    use ratatui::style::{Color, Style};
+
+    let (mut app, mut term) = fullscreen_chat(1, 120, 40);
+    app.update_notes = Notes::load(Arc::new(Profile::default()));
+    for (width, height, wraps) in [(120, 40, 1), (56, 40, 2), (56, 20, 3)] {
+        term.backend_mut().resize(width, height);
+        redraw(&mut app, &mut term);
+        let rows = screen(&term);
+        let top = rows.iter().position(|s| s.contains("F8 dismiss")).unwrap();
+        let bottom = rows
+            .iter()
+            .position(|s| s.contains("/changelog") && s.ends_with('╯'))
+            .unwrap();
+        assert!(bottom - top < usize::from(height / 3));
+        assert!(rows[top + 1..bottom].iter().all(|s| s.ends_with('│')));
+        assert_eq!(app.update_notes.as_ref().unwrap().wraps, wraps);
+    }
+    let color = Color::Rgb(13, 42, 77);
+    let _palette = TestPalette::Dark.install_with("text", Style::new().fg(color));
+    redraw(&mut app, &mut term);
+    let row = screen(&term)
+        .iter()
+        .position(|s| s.contains("F8 dismiss"))
+        .unwrap() as u16
+        + 1;
+    assert_eq!(app.update_notes.as_ref().unwrap().wraps, 4);
+    assert!((0..56).any(|x| term.backend().buffer()[(x, row)].fg == color));
+}
+
+#[test]
+fn update_notes_do_not_retain_oversized_layouts() {
+    let mut notes = Notes::load(Arc::new(Profile::default())).unwrap();
+    assert!(notes.body(120, 13).is_some());
+    assert!(notes.body.is_some());
+    assert!(notes.body(1024, 17).is_some());
+    assert!(notes.body.is_none());
+}
+
+#[test]
 fn update_notes_click_target_tracks_the_visible_button_beside_the_migration() {
     let (mut app, mut term) = fullscreen_chat(0, 78, 24);
     let (tx, mut rx) = mpsc::channel(4);

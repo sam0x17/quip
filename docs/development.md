@@ -204,6 +204,16 @@ and may reopen a final answer once. A queued task that starts after that
 answer gets its own allowance. Confirm in the loopback tests that a
 saved result stays attached to its original call and no effect repeats.
 
+For memory review, run the tests in `executor::observer::notes`. Both
+lines must belong to the same unprotected section. Try an issue number,
+a heading inside a list and an underlined title spanning several lines.
+Check that a real sibling section allows edits to ordinary notes again.
+
+For the update box, keep the notes open while typing a second line and
+rebinding Dismiss. The body can be reused but the shortcut and click
+target must follow the editor. Resize the terminal and change the theme
+to check that cached rows follow the new width, available room and colors.
+
 ### Reconstructing the conversation after compaction
 
 Quip targets one eighth of the chat's effective window for the summary,

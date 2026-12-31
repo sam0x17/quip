@@ -221,32 +221,71 @@ fn supported(old: &str, new: &str, evidence: &str) -> bool {
         })
 }
 
-fn heading(line: &str, next: &str) -> usize {
-    if line.starts_with('#') {
-        return line.bytes().take_while(|&b| b == b'#').count();
+// Check both rows against Markdown source ranges. A hash in prose, a
+// heading inside a list or quotation, or a code example cannot close a
+// protected section. An underlined title may span several source lines.
+fn same_section(text: &str, old: std::ops::Range<usize>, evidence: std::ops::Range<usize>) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let mut events = Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter();
+    let mut depth = 0usize;
+    let mut preserve = None;
+    let mut found = false;
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) if depth == 0 => {
+                if found {
+                    return false;
+                }
+                let mut title = String::new();
+                for (part, _) in events.by_ref() {
+                    match part {
+                        Event::End(TagEnd::Heading(_)) => break,
+                        Event::Text(s) | Event::Code(s) => title.push_str(&s),
+                        Event::SoftBreak | Event::HardBreak => title.push(' '),
+                        _ => {}
+                    }
+                }
+                if preserve.is_none_or(|parent| level <= parent) {
+                    if protected(&title) || protected(&text[range]) {
+                        preserve = Some(level);
+                    } else if title.chars().any(char::is_alphanumeric) {
+                        preserve = None;
+                    }
+                }
+            }
+            Event::Start(tag) => {
+                let plain = matches!((depth, tag), (0, Tag::Paragraph) | (1, Tag::Item));
+                depth += 1;
+                if !plain
+                    || preserve.is_some()
+                    || (range.start != old.start && range.start != evidence.start)
+                {
+                    continue;
+                }
+                let end = range.start + text[range.clone()].trim_end_matches('\n').len();
+                if range.start == old.start {
+                    // Adjacent plain copies also form a single paragraph.
+                    if end == evidence.end && old.end + 1 == evidence.start {
+                        return true;
+                    }
+                    found = end == old.end;
+                } else {
+                    return found && end == evidence.end;
+                }
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
     }
-    // A setext title is followed by an underline. A horizontal rule
-    // after a blank or list item cannot end a protected section.
-    let underline = next.trim();
-    if line.is_empty() || line.starts_with("- ") || underline.is_empty() {
-        0
-    } else if underline.trim_matches('=').is_empty() {
-        1
-    } else if underline.trim_matches('-').is_empty() {
-        2
-    } else {
-        0
-    }
+    false
 }
 
 // Find exactly one eligible pair in order, including when both rows have
 // identical bytes. The line after a list item can belong to that same item.
 fn target(original: &str, old: &str, evidence: &str) -> Option<usize> {
-    let mut fence: Option<(char, usize)> = None;
-    let mut preserve = None;
     let mut offset = None;
-    let mut proven = false;
-    let mut previous = "";
+    let mut citation = None;
     let mut index = 0;
     let subject = old
         .strip_prefix("- ")
@@ -262,60 +301,37 @@ fn target(original: &str, old: &str, evidence: &str) -> Option<usize> {
         index += row.len();
         let line = row.trim_end_matches('\n');
         let trimmed = line.trim_start();
-        let candidate = line == old || line == evidence;
-        if let Some((marker, width)) = fence {
-            if candidate {
-                return None;
-            }
-            let run = trimmed.trim_end();
-            if line.len() - trimmed.len() <= 3
-                && run.len() >= width
-                && run.trim_start_matches(marker).is_empty()
-            {
-                fence = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let marker = trimmed.chars().next()?;
-            fence = Some((marker, trimmed.chars().take_while(|c| *c == marker).count()));
-            continue;
-        }
-        // Nested fences and HTML blocks can change how the following
-        // Markdown is parsed. Do not infer a section across them.
-        if trimmed.contains("```") || trimmed.contains("~~~") || trimmed.starts_with('<') {
+        // Leave raw HTML alone. Unspaced or overlong heading markers
+        // (e.g. ##TODO) can still introduce instructions in informal notes.
+        let title = trimmed.trim_start_matches('#');
+        if trimmed.starts_with('<')
+            || (title.len() < trimmed.len()
+                && (trimmed.len() - title.len() > 6 || !title.starts_with([' ', '\t']))
+                && protected(trimmed))
+        {
             return None;
         }
-        let next = original[index..].lines().next().unwrap_or_default();
-        let depth = heading(trimmed, next);
-        if depth != 0 {
-            if candidate || (offset.is_some() && !proven) {
+        if line == old || line == evidence {
+            // A separate block directly below a note can qualify it, even
+            // when the parser correctly treats the two as separate blocks.
+            let next = original[index..].lines().next().unwrap_or_default();
+            if !next.is_empty()
+                && !next.starts_with("- ")
+                && !next.starts_with('#')
+                && (line.starts_with("- ") || next != evidence)
+            {
                 return None;
             }
-            if preserve.is_none_or(|level| depth <= level) {
-                preserve = protected(line).then_some(depth);
-            }
-        }
-        if candidate {
-            let following = original[index..].trim_start_matches('\n');
-            let prose = !line.starts_with("- ");
-            let independent =
-                !prose || previous.is_empty() || previous.starts_with('#') || previous == old;
-            let complete = next.is_empty()
-                || next.starts_with("- ")
-                || next.starts_with('#')
-                || (prose && next == evidence);
-            if preserve.is_some()
-                || following.starts_with(char::is_whitespace)
-                || !independent
-                || !complete
+            if original[index..]
+                .trim_start_matches('\n')
+                .starts_with(char::is_whitespace)
             {
                 return None;
             }
             if offset.is_none() && line == old {
                 offset = Some(start);
-            } else if offset.is_some() && !proven && line == evidence {
-                proven = true;
+            } else if offset.is_some() && citation.is_none() && line == evidence {
+                citation = Some(start);
             } else {
                 return None;
             }
@@ -344,9 +360,15 @@ fn target(original: &str, old: &str, evidence: &str) -> Option<usize> {
                 return None;
             }
         }
-        previous = line;
     }
-    offset.filter(|_| proven)
+    let start = offset?;
+    let proof = citation?;
+    same_section(
+        original,
+        start..start + old.len(),
+        proof..proof + evidence.len(),
+    )
+    .then_some(start)
 }
 
 pub(super) fn apply(
@@ -548,6 +570,96 @@ mod tests {
             apply(&duplicate, &edit(plain, "", plain), None).as_deref(),
             Some(plain)
         );
+    }
+
+    #[test]
+    fn ordinary_hash_text_and_nested_headings_cannot_end_pending_work() {
+        for body in [
+            "#123",
+            "#release",
+            "#",
+            "# ###",
+            "\n    # Build notes",
+            "\n\t# Build notes",
+            "- Archives\n  # Build notes",
+            "1. Archives\n   # Build notes",
+            "- Archives\n  Build notes\n  ===",
+            "1. Archives\n---",
+            "* Archives\n---",
+            "> Archives\n---",
+            "Archives\n    ===",
+        ] {
+            let prefix = format!("## Pending work\n{body}\n");
+            for evidence in [OLD, CURRENT] {
+                let text = format!("{prefix}{OLD}\n{evidence}\n");
+                assert!(
+                    apply(&text, &edit(OLD, "", evidence), None).is_none(),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_clear_sibling_or_ancestor_can_reopen_memory_edits() {
+        let proposal = edit(OLD, "", CURRENT);
+        for title in ["## Builds", "#\tBuilds", "Builds\n======", "Builds\n------"] {
+            let prefix = format!("## Rules\n### Targets\n\n{title}\n");
+            let text = format!("{prefix}{OLD}\n{CURRENT}\n");
+            assert_eq!(
+                apply(&text, &proposal, None),
+                Some(format!("{prefix}{CURRENT}\n"))
+            );
+        }
+        for title in [
+            "   ## Pending work",
+            "# [ ]",
+            "Pending work\nfor this project\n==============",
+        ] {
+            let text = format!("{title}\n{OLD}\n{CURRENT}\n");
+            assert!(apply(&text, &proposal, None).is_none(), "{title:?}");
+        }
+    }
+
+    #[test]
+    fn a_hash_in_plain_prose_does_not_prove_independent_notes() {
+        for text in [
+            "#143\nBuild notes\nBuild notes",
+            "Build notes\nBuild notes\n#143",
+        ] {
+            assert!(apply(text, &edit("Build notes", "", "Build notes"), None).is_none());
+        }
+    }
+
+    #[test]
+    fn observer_checks_rendered_titles_and_complete_markdown_blocks() {
+        for prefix in [
+            "# **Pend**ing work",
+            "# Pend&#105;ng work",
+            "# Unfinished work\n\n> # Builds",
+            "# Rules\n\n- Details\n  # Builds",
+            "# Rules\n\n~~~text\n# Builds\n~~~",
+            "##TODO",
+            "####### Pending work",
+            "<details>\n\n# Builds",
+            "## Permissions\n\n# 🔒",
+        ] {
+            let text = format!("{prefix}\n{OLD}\n{CURRENT}\n");
+            assert!(
+                apply(&text, &edit(OLD, "", CURRENT), None).is_none(),
+                "{prefix}"
+            );
+        }
+        for text in [
+            format!("{OLD}\n{CURRENT}\ncontinued during testing"),
+            format!("# Builds\n\n{OLD}\n{CURRENT}\n> Exception for staging"),
+            format!("# Builds\n\n{OLD}\n{CURRENT}\n\n<details>"),
+        ] {
+            assert!(
+                apply(&text, &edit(OLD, "", CURRENT), None).is_none(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -1417,6 +1417,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Observer keeps pending work and rules intact across issue numbers,
+  indented examples and nested Markdown headings in `MEMORY.md`.
+- Quip reuses the layout of the update box while you type. The dismiss
+  button follows the box as the editor grows.
 - Quip checks the surrounding user message before treating a line as a
   cancellation or standing instruction during compaction and memory review.
   This protects open work when you paste an example from another chat.

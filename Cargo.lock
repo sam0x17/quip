@@ -3050,6 +3050,7 @@ dependencies = [
  "base64 0.22.1",
  "objc2",
  "objc2-foundation",
+ "pulldown-cmark",
  "quip-external-config",
  "quip-external-session",
  "quip-models",

@@ -460,6 +460,9 @@ edit without restarting the parent.
 It can flag a missing request using your original words. With memory
 editing enabled, it can remove a duplicate, shorten repeated wording or
 drop a fact that a later note in the same section explicitly replaces.
+Use a heading like `## Pending work` or `## Rules` to protect a section
+and its subsections from automatic edits. Issue numbers such as `#123`
+and headings inside examples or list items leave that protection in place.
 It can suggest larger rewrites in the timeline. Quip checks each change
 against the saved and working copies and keeps newer edits. If a review
 fails or the selected model cannot limit its reply, Quip keeps the

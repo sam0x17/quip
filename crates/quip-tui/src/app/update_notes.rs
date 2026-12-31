@@ -231,6 +231,10 @@ const EDITIONS: &[&[&str]] = &[
         "Observer reviews memory edits even when the same step starts a wait.",
         "A review that reaches its output limit frees the slot for the next request.",
     ],
+    &[
+        "Issue numbers and nested headings no longer cut short a protected section in MEMORY.md.",
+        "Quip reuses the update box layout while you type.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
@@ -250,13 +254,33 @@ pub(super) fn changelog() -> String {
 pub(super) struct Notes {
     store: Arc<dyn UpdateNotesStore>,
     seen: usize,
+    body: Option<Box<Body>>,
+    #[cfg(test)]
+    wraps: usize,
+}
+
+// Only the wrapped changes are stable while typing. The shortcut and
+// its click target belong to the current keymap and dock position.
+#[derive(Clone)]
+struct Body {
+    width: u16,
+    room: usize,
+    palette: u64,
+    rows: Vec<Line<'static>>,
+    footer: &'static str,
 }
 
 impl Notes {
     pub(super) fn load(store: Arc<dyn UpdateNotesStore>) -> Option<Self> {
         let last = store.dismissed_through().unwrap_or_default();
         let seen = usize::try_from(last).ok()?;
-        (seen < EDITIONS.len()).then_some(Self { store, seen })
+        (seen < EDITIONS.len()).then_some(Self {
+            store,
+            seen,
+            body: None,
+            #[cfg(test)]
+            wraps: 0,
+        })
     }
 }
 
@@ -302,9 +326,6 @@ impl App {
         height: u16,
         editor_lines: u16,
     ) {
-        let Some(notes) = &self.update_notes else {
-            return;
-        };
         // Keep the latest exchange in view even after several missed updates.
         let room = usize::from(height.saturating_sub(editor_lines))
             .saturating_sub(dock.len() + 8)
@@ -327,12 +348,58 @@ impl App {
         let Some(fill) = columns.checked_sub(8 + title.width() + action.width()) else {
             return;
         };
-        let border = |s| Span::styled(s, role("border"));
+        let Some(body) = self
+            .update_notes
+            .as_mut()
+            .and_then(|notes| notes.body(width, room))
+        else {
+            return;
+        };
+        let border = role("border");
+        let button = columns - 3 - action.width();
+        self.agent_panel
+            .update_notes_button(dock.len(), button..button + action.width());
+        dock.push(Line::from(vec![
+            Span::styled("╭─ ", border),
+            Span::styled(title, role("accent")),
+            Span::styled(format!(" {} ", "─".repeat(fill)), border),
+            Span::styled(action, role("accent")),
+            Span::styled(" ─╮", border),
+        ]));
+        dock.extend(body.rows);
+        dock.push(Line::from(vec![
+            Span::styled("╰─ ", border),
+            Span::styled(body.footer, role("muted")),
+            Span::styled(
+                format!(" {}╯", "─".repeat(columns - 5 - body.footer.width())),
+                border,
+            ),
+        ]));
+    }
+}
+
+impl Notes {
+    fn body(&mut self, width: u16, room: usize) -> Option<Body> {
+        let palette = crate::palette::generation();
+        if let Some(body) = self.body.as_deref()
+            && body.width == width
+            && body.room == room
+            && body.palette == palette
+        {
+            return Some(body.clone());
+        }
+        self.body = None;
+        #[cfg(test)]
+        {
+            self.wraps += 1;
+        }
+        let columns = usize::from(width);
+        let border = role("border");
         let mut body = Vec::new();
         // Show the newest batch first. Only add an older batch if it fits
         // in full. The complete history is always available in /changelog.
         let mut footer = "/changelog";
-        for changes in EDITIONS[notes.seen..].iter().rev() {
+        for changes in EDITIONS[self.seen..].iter().rev() {
             let start = body.len();
             let mut fits = start;
             for change in *changes {
@@ -340,12 +407,12 @@ impl App {
                 for (idx, mut row) in rows.into_iter().enumerate() {
                     let pad = columns.saturating_sub(4 + row.width());
                     let mut line = Line::from(vec![
-                        border("│".to_owned()),
+                        Span::styled("│", border),
                         Span::styled(if idx == 0 { " •" } else { "  " }, role("accent")),
                     ]);
                     line.spans.append(&mut row.spans);
                     line.push_span(" ".repeat(pad));
-                    line.push_span(border("│".to_owned()));
+                    line.push_span(Span::styled("│", border));
                     body.push(line);
                 }
                 if body.len() + 2 <= room {
@@ -358,7 +425,7 @@ impl App {
                 if start == 0 {
                     // Keep at least one complete item on a short terminal.
                     if fits == 0 {
-                        return;
+                        return None;
                     }
                     body.truncate(fits);
                 } else {
@@ -368,22 +435,19 @@ impl App {
                 break;
             }
         }
-        let button = columns - 3 - action.width();
-        self.agent_panel
-            .update_notes_button(dock.len(), button..button + action.width());
-        dock.push(Line::from(vec![
-            border("╭─ ".to_owned()),
-            Span::styled(title, role("accent")),
-            border(format!(" {} ", "─".repeat(fill))),
-            Span::styled(action, role("accent")),
-            border(" ─╮".to_owned()),
-        ]));
-        dock.extend(body);
-        dock.push(Line::from(vec![
-            border("╰─ ".to_owned()),
-            Span::styled(footer, role("muted")),
-            border(format!(" {}╯", "─".repeat(columns - 5 - footer.width()))),
-        ]));
+        let body = Body {
+            width,
+            room,
+            palette,
+            rows: body,
+            footer,
+        };
+        // As with the visible history, do not retain a large terminal's
+        // padded rows. At most one layout survives until dismissal.
+        if columns.saturating_mul(room) <= 16_384 {
+            self.body = Some(Box::new(body.clone()));
+        }
+        Some(body)
     }
 }
 
