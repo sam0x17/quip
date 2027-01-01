@@ -652,3 +652,252 @@ async fn restart_between_batches(restart_before_summary: bool) {
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn progress_advice_cannot_merge_one_at_a_time_messages_during_memory_review() {
+    Box::pin(steering_order(Tail::Advice)).await;
+}
+
+#[tokio::test]
+async fn resumed_intervention_cannot_advance_past_unanswered_steering() {
+    Box::pin(steering_order(Tail::Intervention)).await;
+}
+
+#[tokio::test]
+async fn resumed_mail_cannot_advance_past_unanswered_steering() {
+    Box::pin(steering_order(Tail::Mail)).await;
+}
+
+#[tokio::test]
+async fn mail_after_capacity_recovery_still_cannot_advance_past_unanswered_steering() {
+    Box::pin(steering_order(Tail::CompactedMail)).await;
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Advice,
+    Intervention,
+    Mail,
+    CompactedMail,
+}
+
+// Keep the HTTP receive buffer out of each arm of the restart fixture.
+fn wire(listener: &TcpListener) -> impl Future<Output = (TcpStream, Value)> {
+    Box::pin(memory::wire(listener))
+}
+
+async fn start_ordered(fixture: &Fixture, endpoint: &str) -> (Daemon, Client, SettingsStore) {
+    let settings = Settings {
+        steering_mode: QueueMode::OneAtATime,
+        ..Settings::default()
+    };
+    let (daemon, client, store, _) = start_saved(fixture, endpoint, settings).await;
+    (daemon, client, store)
+}
+
+const FIRST: &str = "What is the project name?";
+const SECOND: &str = "What is the project date?";
+const REPORT: &str = "The build completed.";
+
+async fn deliver_first(
+    listener: &TcpListener,
+    client: &mut Client,
+    session: &Session,
+    run: &Run,
+    tail: Tail,
+) {
+    use super::agents::say;
+
+    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    if observer_enabled {
+        // The third group triggers a progress review.
+        for id in ["one", "two"] {
+            let (mut stream, _) = wire(listener).await;
+            reply(&mut stream, &tool(id, "ls", json!({}))).await;
+        }
+    }
+    let (mut call, parent) = wire(listener).await;
+    let steering = QueuedInputKind::Steering;
+    queue(client, session, run, steering, FIRST).await;
+    if !observer_enabled {
+        let item = external_mail::letter(session.id, REPORT, false);
+        let receipt = external_mail::accepted(external_mail::deliver(client, &item).await);
+        assert_eq!(receipt.disposition, ExternalDisposition::Queued);
+        assert_eq!(receipt.run_id, Some(run.id));
+    }
+    let action = if matches!(tail, Tail::Advice) {
+        let path = observer::memory_path(&parent);
+        tool(
+            "save",
+            "write",
+            json!({"path":path,"content":"- Project Violet.\n"}),
+        )
+    } else {
+        read_note()
+    };
+    reply(&mut call, &action).await;
+    if observer_enabled {
+        let (mut review, audit) = wire(listener).await;
+        observer::check_observer(&audit);
+        assert!(audit["messages"].to_string().contains(FIRST));
+        assert!(queued(client, session).await.is_empty());
+        let response = match tail {
+            Tail::Advice => "ADVISE Answer the project question.",
+            Tail::Intervention => "INTERVENE Answer the project question.",
+            Tail::Mail | Tail::CompactedMail => unreachable!(),
+        };
+        say(&mut review, response).await;
+    }
+}
+
+async fn answer_in_order(
+    listener: &TcpListener,
+    client: &mut Client,
+    session: &Session,
+    run: &Run,
+    tail: Tail,
+    (mut first, body): (TcpStream, Value),
+) {
+    use super::{agents::say, permissions_live::advertised};
+
+    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    assert!(advertised(&body, "read"));
+    let messages = body["messages"].to_string();
+    assert_eq!(messages.matches(FIRST).count(), 1);
+    if observer_enabled {
+        assert!(messages.contains("Answer the project question."));
+    } else {
+        external_mail::model_mail(&body, REPORT);
+    }
+    assert!(!messages.contains(SECOND), "premature second delivery");
+    assert_eq!(queued(client, session).await, [SECOND]);
+    say(&mut first, "The project is Violet.").await;
+
+    let (mut second, body) = wire(listener).await;
+    assert!(advertised(&body, "read"));
+    let messages = body["messages"].to_string();
+    assert_eq!(messages.matches(SECOND).count(), 1);
+    assert!(messages.contains("The project is Violet."));
+    assert!(queued(client, session).await.is_empty());
+    say(&mut second, "The date is unknown.").await;
+    if observer_enabled {
+        // Only the advice case still has a deferred memory edit to review.
+        let reviews = 1 + usize::from(matches!(tail, Tail::Advice));
+        for _ in 0..reviews {
+            let (mut stream, review) = wire(listener).await;
+            observer::check_observer(&review);
+            say(&mut stream, "QUIET").await;
+        }
+    }
+    observer::expect_completion(client, run, listener).await;
+}
+
+async fn steering_order(tail: Tail) {
+    use super::{agents::say, permissions_live::advertised};
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (mut daemon, mut client, store) = Box::pin(start_ordered(&fixture, &endpoint)).await;
+    let session = fixture.session(&mut client).await;
+    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    if observer_enabled {
+        observer::enable(&mut client, session.id).await;
+    }
+    let run = settings::turn(&mut client, &session, "Check project Violet.").await;
+    Box::pin(deliver_first(&listener, &mut client, &session, &run, tail)).await;
+    let steering = QueuedInputKind::Steering;
+    let first = if matches!(tail, Tail::Advice) {
+        // Advice has been appended. The next question interrupts the memory
+        // review before the parent has had any chance to answer the first.
+        let (_held, review) = wire(&listener).await;
+        observer::check_observer(&review);
+        assert!(
+            review["messages"]
+                .to_string()
+                .contains("Current memory excerpt")
+        );
+        queue(&mut client, &session, &run, steering, SECOND).await;
+        wire(&listener).await
+    } else {
+        // Resume with an unanswered delivery hidden behind a reviewer note
+        // or the synthetic call and result for a mail delivery.
+        let (held, previous) = wire(&listener).await;
+        assert!(advertised(&previous, "read"));
+        let messages = previous["messages"].to_string();
+        assert!(messages.contains(FIRST));
+        if observer_enabled {
+            assert!(messages.contains("Observer intervention: Answer the project question."));
+        } else {
+            external_mail::model_mail(&previous, REPORT);
+        }
+        let held = if matches!(tail, Tail::CompactedMail) {
+            let mut call = held;
+            reject_capacity(&mut call).await;
+            let (mut summary, body) = wire(&listener).await;
+            assert!(settings::summarizes(&body));
+            say(&mut summary, "Checked the note.").await;
+            let (retry, body) = wire(&listener).await;
+            assert!(advertised(&body, "read"));
+            external_mail::model_mail(&body, REPORT);
+            retry
+        } else {
+            held
+        };
+        queue(&mut client, &session, &run, steering, SECOND).await;
+        drop(client);
+        crash(&fixture, daemon).await;
+        drop(held);
+        (daemon, client) = Box::pin(restart_saved(&fixture, &endpoint, &store, &run)).await;
+        wire(&listener).await
+    };
+
+    Box::pin(answer_in_order(
+        &listener,
+        &mut client,
+        &session,
+        &run,
+        tail,
+        first,
+    ))
+    .await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn answered_observer_questions_let_the_next_steering_message_through() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client, _) = Box::pin(start_ordered(&fixture, &endpoint)).await;
+    let session = fixture.session(&mut client).await;
+    observer::enable(&mut client, session.id).await;
+    let run = settings::turn(&mut client, &session, "Check the notes.").await;
+    let (mut call, _) = wire(&listener).await;
+    let next = "What did the note say?";
+    for input in ["/observer Which project?", "/observer Which date?", next] {
+        queue(
+            &mut client,
+            &session,
+            &run,
+            QueuedInputKind::Steering,
+            input,
+        )
+        .await;
+    }
+    reply(&mut call, &read_note()).await;
+    for answer in ["REPLY Violet.", "REPLY Unknown."] {
+        let (mut review, body) = wire(&listener).await;
+        observer::check_observer(&body);
+        agents::say(&mut review, answer).await;
+    }
+    let (mut parent, body) = wire(&listener).await;
+    assert!(permissions_live::advertised(&body, "read"));
+    let messages = body["messages"].to_string();
+    assert_eq!(messages.matches(next).count(), 1);
+    assert!(queued(&mut client, &session).await.is_empty());
+    agents::say(&mut parent, "I read the note.").await;
+    let (mut review, body) = wire(&listener).await;
+    observer::check_observer(&body);
+    agents::say(&mut review, "QUIET").await;
+    Box::pin(observer::expect_completion(&mut client, &run, &listener)).await;
+    daemon.stop().await;
+}

@@ -10862,7 +10862,8 @@ messages and removes them from the queue in one transaction. If it cannot
 read one of them, the whole batch stays queued.
 
 At the end of a turn, the batch includes long messages and attachments.
-Automatic compaction keeps unanswered messages together. If the batch
+Automatic compaction keeps unanswered messages together. It retains a
+screenshot even when mail or a reminder arrives after it. If the batch
 cannot fit alongside a summary, choose a larger context in `/model` or
 use `/compact` to allow summarizing it.
 

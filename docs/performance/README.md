@@ -309,7 +309,10 @@ figures. From the traces it reports:
 
 - B2f, `frame.build` over every frame of the pass and `frame.build.<cause>`
   per cause, with the share of frames over the 16 ms parity target and the
-  median build and draw times;
+  median build and draw times. A fullscreen frame includes image commands
+  and the flush that closes the synchronized update. A failed write produces
+  no completed frame. Timing ends when the terminal accepts the output.
+  Physical display latency is outside this measurement.
 - B4i, `ipc.attach_requests` and `ipc.attach_response_bytes` before
   `attach_done`, and for each later fixture against the first: how much the
   largest response of each action grew during the attach and 2 s after

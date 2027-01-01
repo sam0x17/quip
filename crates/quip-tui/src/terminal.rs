@@ -41,7 +41,7 @@ pub(crate) mod input;
 pub(crate) mod model;
 mod pointer;
 mod readiness;
-mod synchronized;
+pub(crate) mod synchronized;
 mod title;
 
 /// How a copy reached the clipboard.

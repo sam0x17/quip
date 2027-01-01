@@ -5079,3 +5079,108 @@ async fn consecutive_mail_keeps_both_queued_prompts_and_excerpts_only_the_newest
         Err(CompactionError::CeilingTooSmall(_))
     ));
 }
+
+#[tokio::test]
+async fn a_single_screenshot_survives_mail_and_repeated_automatic_compaction() {
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(image_prompt("What changed?", 1)),
+        mail_batch(&["First report".into()]).0,
+        mail_batch(&["x".repeat(48 * 1024 - 8)]).0,
+    ]);
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    for reason in [
+        CompactionReason::Threshold,
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        let before = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            image_costs(&before, 0),
+            LocalEstimator::for_policy(policy),
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(history[1].id));
+        assert_eq!(plan.excerpted_mail, Some(history[3].id));
+        assert_eq!(plan.messages_to_summarize().len(), 1);
+        let retained = plan.estimated_retained_tokens.tokens;
+        append(&mut history, checkpoint(plan).await);
+        let after = project_native(&history).unwrap();
+        assert_eq!(after.messages[1..4], before.messages[1..4]);
+        assert_eq!(
+            estimate_messages(&after.messages[1..]).tokens + SCREENSHOT,
+            retained
+        );
+        assert!(estimate_messages(&after.messages).tokens + SCREENSHOT <= policy.trigger_tokens());
+    }
+}
+
+#[tokio::test]
+async fn a_reply_notice_cannot_displace_an_unanswered_screenshot() {
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(image_prompt("Read this error.", 1)),
+        deferred_notice("Pending reminder"),
+        NodePayload::SystemPatch(SystemPatch::default()),
+    ]);
+    let policy = CompactionPolicy::mac_qwen();
+    for reason in [
+        CompactionReason::CapacityRecovery,
+        CompactionReason::RequestLimit,
+    ] {
+        let before = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            image_costs(&before, 0),
+            LocalEstimator::for_policy(policy),
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(history[1].id));
+        append(&mut history, checkpoint(plan).await);
+        let after = project_native(&history).unwrap();
+        assert_eq!(after.messages[1..], before.messages[1..]);
+        assert_eq!(
+            transcript(&after.messages)
+                .matches("Pending reminder")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn unread_mail_cannot_hide_an_oversized_screenshot_from_capacity_checks() {
+    let history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(image_prompt("Compare these.", 12)),
+        mail_batch(&["Build finished.".into()]).0,
+    ]);
+    let before = project_native(&history).unwrap();
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    for reason in [
+        CompactionReason::Threshold,
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        assert!(matches!(
+            plan_compaction(
+                &before,
+                41,
+                policy,
+                image_costs(&before, 10_000),
+                LocalEstimator::for_policy(policy),
+                reason,
+            ),
+            Err(CompactionError::CeilingTooSmall(_))
+        ));
+    }
+}

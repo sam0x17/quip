@@ -196,7 +196,7 @@ fn anchor(app: &App) -> usize {
 
 /// A chat whose image the client holds, scrolled to show the image's first row at the top of
 /// the view from the next frame.
-fn ready(fill: char) -> (App, BlobRef, Arc<Prepared>, Terminal<TestBackend>) {
+pub(in crate::app) fn ready(fill: char) -> (App, BlobRef, Arc<Prepared>, Terminal<TestBackend>) {
     ready_for(fill, ImageProtocol::Kitty)
 }
 

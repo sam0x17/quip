@@ -1457,6 +1457,14 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Fullscreen performance traces now include image writes and the final
+  terminal flush. Failed writes no longer count as completed frames.
+
+- A job notice or reply reminder no longer pushes an unanswered screenshot
+  into a text summary. In one-at-a-time steering mode, observer notes and
+  incoming mail no longer let the next message through before the first
+  gets a response.
+
 - Quip checks for messages sent during automatic compaction before
   the agent continues, including after a restart at the checkpoint.
   It also checks after resuming a tool whose earlier questions already

@@ -125,7 +125,7 @@ async fn a_shell_call_from_the_observer_never_reaches_the_parent_executor() {
     daemon.stop().await;
 }
 
-fn memory_path(first: &Value) -> &str {
+pub(super) fn memory_path(first: &Value) -> &str {
     let content = &first["messages"].as_array().unwrap().last().unwrap()["content"];
     content
         .as_str()

@@ -10,15 +10,23 @@
 //! frame names it. A frame drawn only because work is under way, with no
 //! event behind it, is a `tick`. The run loop adds one line per event
 //! source, ahead of the code that handles it, and draws through
-//! [`Frames::draw`] and [`Frames::draw_inline`]. Without a trace every
-//! method returns at once, and a frame draws exactly what it drew before.
+//! [`Frames::draw_fullscreen`] and [`Frames::draw_inline`]. Without a trace
+//! the client skips timing and draws the same frame.
 
 use super::App;
 use crate::{TuiError, links::RowLinks, terminal::RowImage, transcript::Transcript};
 use crossterm::event::Event;
 use quip_runtime::perf_trace::{self, Record, Trace};
-use ratatui::{Terminal, backend::Backend, layout::Size, text::Line};
-use std::time::Instant;
+use ratatui::{
+    Terminal,
+    backend::{Backend, CrosstermBackend},
+    layout::Size,
+    text::Line,
+};
+use std::{
+    io::{self, Write},
+    time::Instant,
+};
 
 /// What made a frame due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +165,7 @@ impl Frames {
         }
     }
 
-    /// Records `frame` once it is on the terminal.
+    /// Records `frame` once the terminal write has succeeded.
     pub(super) fn end(&mut self, frame: Frame, transcript: &Transcript, logo_visible: bool) {
         let Some(timing) = frame.timing else {
             return;
@@ -179,8 +187,27 @@ impl Frames {
         }));
     }
 
-    /// Draws the fullscreen view as one frame; `dirty` is whether one was
-    /// due.
+    /// Keep images and the closing flush in the same measured frame as
+    /// the text. A partial update must not count as a completed frame.
+    pub(super) fn draw_fullscreen<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<W>>,
+        app: &mut App,
+        dirty: bool,
+    ) -> io::Result<()> {
+        let mut frame = self.begin(dirty);
+        crate::terminal::synchronized::draw(terminal, |terminal| {
+            frame.draw(terminal, app)?;
+            terminal
+                .backend_mut()
+                .write_all(app.take_image_commands().as_bytes())
+        })?;
+        self.end(frame, &app.transcript, app.animating_logo());
+        Ok(())
+    }
+
+    /// Headless backends complete the frame with the text draw alone.
+    #[cfg(any(test, feature = "bench"))]
     pub(super) fn draw<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -188,7 +215,7 @@ impl Frames {
         dirty: bool,
     ) -> Result<(), B::Error> {
         let mut frame = self.begin(dirty);
-        terminal.draw(|surface| frame.build(|| app.draw(surface)))?;
+        frame.draw(terminal, app)?;
         self.end(frame, &app.transcript, app.animating_logo());
         Ok(())
     }
@@ -232,6 +259,15 @@ struct Timing {
 }
 
 impl Frame {
+    fn draw<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        app: &mut App,
+    ) -> Result<(), B::Error> {
+        terminal.draw(|surface| self.build(|| app.draw(surface)))?;
+        Ok(())
+    }
+
     /// Builds the frame's content; what follows is writing it out.
     pub(super) fn build<T>(&mut self, build: impl FnOnce() -> T) -> T {
         let output = build();
@@ -304,6 +340,100 @@ mod tests {
 
     fn handle() {
         std::thread::sleep(std::time::Duration::from_micros(HANDLING_US));
+    }
+
+    enum Output {
+        DelayFlush,
+        FailFlush,
+        FailImage,
+    }
+
+    struct Screen {
+        output: Output,
+        bytes: Vec<u8>,
+        closed: bool,
+    }
+
+    const BEGIN: &str = "\x1b[?2026h";
+    const END: &str = "\x1b[?2026l";
+    const IMAGE: &str = "\x1b_Ga=t,";
+
+    impl Write for Screen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if matches!(self.output, Output::FailImage)
+                && bytes.windows(IMAGE.len()).any(|w| w == IMAGE.as_bytes())
+            {
+                return Err(io::Error::other("image write"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if !self.closed && self.bytes.ends_with(END.as_bytes()) {
+                self.closed = true;
+                match self.output {
+                    Output::DelayFlush => handle(),
+                    Output::FailFlush => return Err(io::Error::other("closing flush")),
+                    Output::FailImage => {}
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn fullscreen(output: Output) -> (io::Result<()>, Vec<perf_trace::Frame>) {
+        use ratatui::{TerminalOptions, Viewport, layout::Rect};
+
+        let (trace, _directory) = traced();
+        let mut frames = Frames::new(Some(trace));
+        let mut app = crate::app::images::tests::ready('b').0;
+        let mut screen = Screen {
+            output,
+            bytes: Vec::new(),
+            closed: false,
+        };
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(&mut screen),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 40)),
+            },
+        )
+        .unwrap();
+        let result = frames.draw_fullscreen(&mut terminal, &mut app, true);
+        drop(terminal);
+        assert!(screen.closed);
+        let sent = String::from_utf8(screen.bytes).unwrap();
+        assert_eq!(sent.matches(BEGIN).count(), 1);
+        assert_eq!(sent.matches(END).count(), 1);
+        if !matches!(screen.output, Output::FailImage) {
+            let image = sent.find(IMAGE).unwrap();
+            assert!(sent.find(BEGIN).unwrap() < image && image < sent.find(END).unwrap());
+        }
+        (result, recorded(trace))
+    }
+
+    #[test]
+    fn fullscreen_draw_time_includes_the_closing_flush() {
+        let (result, frames) = fullscreen(Output::DelayFlush);
+        result.unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].cause, "resize");
+        assert!(frames[0].draw_us >= HANDLING_US, "{frames:?}");
+    }
+
+    #[test]
+    fn fullscreen_does_not_record_a_frame_when_the_closing_flush_fails() {
+        let (result, frames) = fullscreen(Output::FailFlush);
+        assert_eq!(result.unwrap_err().to_string(), "closing flush");
+        assert!(frames.is_empty(), "{frames:?}");
+    }
+
+    #[test]
+    fn fullscreen_does_not_record_a_frame_when_an_image_write_fails() {
+        let (result, frames) = fullscreen(Output::FailImage);
+        assert_eq!(result.unwrap_err().to_string(), "image write");
+        assert!(frames.is_empty(), "{frames:?}");
     }
 
     #[test]

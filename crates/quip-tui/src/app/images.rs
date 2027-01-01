@@ -774,4 +774,4 @@ fn wanted(sources: &super::render::DocumentView<RowSource>, window: Range<usize>
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

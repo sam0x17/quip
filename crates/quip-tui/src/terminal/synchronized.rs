@@ -12,7 +12,7 @@ use std::io::{self, Write};
 /// each frame, so a terminal that supports it never shows a frame half
 /// drawn; others ignore the brackets. The update ends also when `draw`
 /// fails or panics, so the terminal does not hold the screen waiting for it.
-pub(super) fn draw<W: Write, T>(
+pub(crate) fn draw<W: Write, T>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     draw: impl FnOnce(&mut Terminal<CrosstermBackend<W>>) -> io::Result<T>,
 ) -> io::Result<T> {

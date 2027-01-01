@@ -1999,55 +1999,27 @@ fn role_origin(role: Role) -> MessageOrigin {
     }
 }
 
-/// A queue flush appends consecutive user nodes. An interrupted assistant
-/// contributes no message, but still separates two deliveries. A notice,
-/// mail or failed attempt after the batch does not count as an answer.
+/// Keep queued messages together, including a lone prompt followed
+/// by advice, mail or a notice. Only the parent can see its images.
 fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
-    let mut index = projection.messages.len();
-    let mut first = None;
-    let mut prompts = 0;
-    let mut observer_after_prompt = false;
-    for source in projection.sources.iter().rev() {
-        index -= source.message_count;
-        let origin = projection.provenance.get(index).map(|p| p.origin);
-        // Every mail node contributes a synthetic assistant call and a
-        // mail result. Only the newest has an unread_mail entry.
-        let mail = source.message_count == 2
-            && projection
-                .provenance
-                .get(index + 1)
-                .is_some_and(|p| p.origin == MessageOrigin::Mail);
-        // Advice and job completions can arrive between two steering
-        // deliveries. Look past them, but pin no earlier than the oldest
-        // unanswered user message. An interrupted attempt still separates
-        // two batches.
-        if source.message_count == 1 && origin == Some(MessageOrigin::Observer) {
-            observer_after_prompt |= prompts == 0;
-            continue;
-        }
-        if mail
-            || (prompts == 0
-                && (source.message_count == 0 || origin == Some(MessageOrigin::QuipNotice)))
-        {
-            continue;
-        }
-        if source.message_count != 1
-            || (index == 0 && projection.checkpoint_summary.is_some())
-            || projection.messages[index].role != Role::User
-            || origin.is_some_and(|origin| origin != MessageOrigin::User)
-        {
-            break;
-        }
-        first = Some(index);
-        prompts += 1;
+    let mut prompts = projection.unanswered_users();
+    let last = prompts.next()?;
+    if let Some(first) = prompts.last() {
+        return Some(first);
     }
-    // A trailing observer message would otherwise count as the newest
-    // source and could displace even the unanswered prompt's images.
-    if prompts > 1 || observer_after_prompt {
-        first
-    } else {
-        None
+    if last + 1 == projection.messages.len() {
+        return None;
     }
+    // With no prior history a lone text prompt is the only prefix
+    // available to summarize before keeping unread mail. With older
+    // work, keep the pending question in front of the synthetic tail
+    // so a restart can still tell the parent owes it a response.
+    let advice = projection
+        .provenance
+        .iter()
+        .skip(last + 1)
+        .any(|source| source.origin == MessageOrigin::Observer);
+    (last > 0 || advice || newest_image_prompt(projection, last)).then_some(last)
 }
 
 /// Keep the latest advice until a real parent response. If an intervention

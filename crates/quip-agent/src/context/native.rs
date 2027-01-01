@@ -129,6 +129,44 @@ impl NativeProjection {
         text
     }
 
+    /// Unanswered user messages, newest first. Each mail source includes
+    /// both a synthetic assistant call and a result. Neither answers the
+    /// user. Interruptions can follow a batch but separate two deliveries.
+    pub(crate) fn unanswered_users(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut index = self.messages.len();
+        let mut found = false;
+        let mut sources = self.sources.iter().rev();
+        std::iter::from_fn(move || {
+            for source in sources.by_ref() {
+                index -= source.message_count;
+                let origin = self.provenance.get(index).map(|p| p.origin);
+                let mail = source.message_count == 2
+                    && self
+                        .provenance
+                        .get(index + 1)
+                        .is_some_and(|p| p.origin == MessageOrigin::Mail);
+                if mail
+                    || (source.message_count == 1 && origin == Some(MessageOrigin::Observer))
+                    || (!found
+                        && (source.message_count == 0 || origin == Some(MessageOrigin::QuipNotice)))
+                {
+                    continue;
+                }
+                if source.message_count != 1
+                    || (index == 0 && self.checkpoint_summary.is_some())
+                    || self.messages[index].role != Role::User
+                    || origin.is_some_and(|origin| origin != MessageOrigin::User)
+                {
+                    break;
+                }
+                found = true;
+                return Some(index);
+            }
+            None
+        })
+        .fuse()
+    }
+
     /// A direct question and its observer reply are a separate exchange.
     pub(crate) fn asks_observer_at(&self, index: usize) -> bool {
         self.provenance.get(index) == Some(&Provenance::new(MessageOrigin::User))

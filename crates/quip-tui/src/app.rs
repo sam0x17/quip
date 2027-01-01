@@ -1015,14 +1015,7 @@ async fn run_client(
                             terminal.draw_inline_linked(size.width, size.height, lines, links, images)
                         })
                     } else {
-                        // Images go on after the text, in the frame's synchronized update.
-                        use std::io::Write as _;
-                        Ok(terminal.draw_synchronized(|terminal| {
-                            frames.draw(terminal, app, dirty)?;
-                            terminal
-                                .backend_mut()
-                                .write_all(app.take_image_commands().as_bytes())
-                        })?)
+                        Ok(frames.draw_fullscreen(&mut terminal.terminal, app, dirty)?)
                     }
                 })?;
                 dirty = app.search.as_mut().is_some_and(search::Search::take_pending);

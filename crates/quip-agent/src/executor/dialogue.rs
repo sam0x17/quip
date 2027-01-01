@@ -21,13 +21,15 @@ pub(super) enum QueuedReply {
 }
 
 impl QueuedReply {
+    /// Sample the live modes once and only at an eligible delivery point.
     pub(super) async fn boundary(
         &mut self,
         journal: &dyn Journal,
         loaded: &LoadedContext,
         first_attempt: bool,
         retry_output: bool,
-    ) -> quip_store::Result<Option<InputBoundary>> {
+        delivery: impl FnOnce() -> QueueDelivery,
+    ) -> quip_store::Result<Option<(InputBoundary, QueueDelivery)>> {
         let projection = &loaded.projection;
         let origin = projection.provenance.last().map(|source| source.origin);
         // Output recovery already tried this prompt. An observer note
@@ -39,7 +41,20 @@ impl QueuedReply {
                 .is_some_and(|m| m.role != Role::User)
             || origin == Some(MessageOrigin::Observer)
         {
-            return Ok(Some(InputBoundary::Request));
+            let delivery = delivery();
+            // A review can reopen this boundary before dispatch. On restart
+            // only the projection remembers a question behind advice or mail.
+            // A direct /observer question already has its own responder.
+            if !retry_output
+                && delivery.steering == QueueMode::OneAtATime
+                && matches!(origin, Some(MessageOrigin::Mail | MessageOrigin::Observer))
+                && projection
+                    .unanswered_users()
+                    .any(|index| !projection.asks_observer_at(index))
+            {
+                return Ok(None);
+            }
+            return Ok(Some((InputBoundary::Request, delivery)));
         }
         // A checkpoint can hide either a settled tool group or a single
         // unanswered delivery. Resume the former without advancing past
@@ -59,7 +74,7 @@ impl QueuedReply {
                     NodePayload::Message(Message {
                         role: Role::Tool | Role::Assistant,
                         ..
-                    }) if checkpoint => return Ok(Some(InputBoundary::Recheck)),
+                    }) if checkpoint => return Ok(Some((InputBoundary::Recheck, delivery()))),
                     NodePayload::CustomMessage {
                         kind,
                         display: false,
@@ -67,7 +82,7 @@ impl QueuedReply {
                     } if kind == quip_store::TOOL_DIALOGUE_CONTINUE
                         && (checkpoint || Some(node.id) == tail) =>
                     {
-                        return Ok(Some(InputBoundary::Recheck));
+                        return Ok(Some((InputBoundary::Recheck, delivery())));
                     }
                     // A checkpoint retaining dialogue precedes it in the
                     // projection but follows it in the journal.

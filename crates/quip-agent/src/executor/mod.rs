@@ -1349,21 +1349,18 @@ impl Executor {
             }
             if !steering_checked && answer.is_none() {
                 steering_checked = true;
-                if let Some(boundary) = queued_reply
+                if let Some((boundary, delivery)) = queued_reply
                     .boundary(
                         self.journal.as_ref(),
                         loaded,
                         lease.epoch == 1,
                         std::mem::take(&mut retry_output),
+                        || self.queue_delivery(boundary_policy),
                     )
                     .await?
                 {
                     match perf::timed(perf::Kind::Commit, || {
-                        self.journal.advance_input_with(
-                            lease,
-                            boundary,
-                            self.queue_delivery(boundary_policy),
-                        )
+                        self.journal.advance_input_with(lease, boundary, delivery)
                     })
                     .await?
                     {
