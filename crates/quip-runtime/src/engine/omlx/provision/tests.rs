@@ -15,6 +15,37 @@ fn stage_fixture(root: &Directory) -> CommandId {
 }
 
 #[test]
+fn first_managed_profile_keeps_its_launcher_and_own_measurements_after_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = open_root(&directory.path().join("engine")).unwrap();
+    let first = stage_fixture(&root);
+    let python = generation_path(&root, first).join("venv/bin/python");
+    let identity = "bae87a7e20ef88b70844f5701346db757711d4e840a6ab09281e15eee8146150";
+    publish(&root, identity, first).unwrap();
+    // An update leaves the interpreter selected by the original setup in place.
+    let profile = Release::configured(&python);
+    assert_eq!(profile, Release::Previous);
+    assert!(profile.launcher().contains("_pooled_index_keys"));
+    assert_eq!(configured_identity(&python), ("0.8.5", identity.to_owned()));
+
+    let later = stage_fixture(&root);
+    publish(&root, PREVIOUS_IDENTITY, later).unwrap();
+    publish(&root, &Pins::identity(), stage_fixture(&root)).unwrap();
+    assert_eq!(Release::configured(&python), profile);
+    assert_eq!(configured_identity(&python), ("0.8.5", identity.to_owned()));
+    let later_python = generation_path(&root, later).join("venv/bin/python");
+    assert_eq!(
+        configured_identity(&later_python),
+        ("0.8.5", PREVIOUS_IDENTITY.to_owned())
+    );
+    // A symlink to another verified Python still fails the generation check.
+    fs::remove_file(&python).unwrap();
+    symlink(later_python, &python).unwrap();
+    assert_eq!(Release::configured(&python), Release::Current);
+    assert_eq!(configured_identity(&python).1, Pins::identity());
+}
+
+#[test]
 fn only_the_previous_receipts_own_interpreter_reuses_its_launcher_and_capacity() {
     let directory = tempfile::tempdir().unwrap();
     let root = open_root(&directory.path().join("engine")).unwrap();

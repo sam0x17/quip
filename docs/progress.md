@@ -4,6 +4,11 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+On macOS, both official oMLX 0.8.5 receipts select the compatible
+launcher when the configured Python belongs to the verified generation.
+The original receipt identity stays part of each capacity measurement.
+New setups still provision oMLX 0.8.9.
+
 The chat can page through earlier visible steps on its branch, including
 tool arguments, results and individual monitor readings. A history search
 can match an invocation to its output or narrow readings to one job.

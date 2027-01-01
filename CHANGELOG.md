@@ -1447,6 +1447,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Mac updates recognize both official oMLX 0.8.5 installation receipts.
+  Earlier installs keep their working Python launcher and capacity
+  measurements instead of failing to start with the 0.8.9 launcher.
+
 - On macOS, an interrupted rollback can resume when the previous daemon
   failed to start. A failed restart now appears in the update notice.
   `quip connect` identifies the affected host and keeps the local client

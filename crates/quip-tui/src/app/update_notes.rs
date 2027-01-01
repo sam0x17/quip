@@ -249,6 +249,19 @@ const EDITIONS: &[&[&str]] = &[
         "Consecutive readings from one monitor show the latest result and time.",
         "Click [+] to see every reading in that group.",
     ],
+    &[
+        "Use /update to check both ends of a connected chat.",
+        "The status bar distinguishes a fixed context size from automatic compaction.",
+    ],
+    &[
+        "Queued pictures show small previews in terminals with image support.",
+        "Compaction keeps more recent work and unfinished requests in view.",
+    ],
+    &[
+        "Quip can look up earlier commands, results and monitor readings after compaction.",
+        "An interrupted Mac update can recover the previous service.",
+    ],
+    &["Mac updates keep using the right launcher for early oMLX 0.8.5 installs."],
 ];
 
 pub(super) fn changelog() -> String {

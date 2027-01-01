@@ -36,10 +36,24 @@ const LOCK: &str = "provision.lock";
 const RECEIPT_VERSION: u32 = 1;
 const MAX_RECEIPT: usize = 4096;
 
-/// Existing settings keep the absolute Python path from setup. Recognize
-/// the former generation only by its verified receipt, including the
-/// original launcher digest. Setup always provisions the current release.
+// Both official 0.8.5 environments have the same package pins. A change
+// to the launcher's copyright line changed the digest in later receipts.
 const PREVIOUS_IDENTITY: &str = "b879138a0709b77595eb086334d1999d0addf15447336484ea50a59bada604e1";
+const INITIAL_IDENTITY: &str = "bae87a7e20ef88b70844f5701346db757711d4e840a6ab09281e15eee8146150";
+
+/// Keep the receipt's exact identity for capacity checks. Multiple
+/// generations can coexist under the same environment root.
+fn previous_identity(python: &Path) -> Option<&'static str> {
+    if !python.ends_with("venv/bin/python") {
+        return None;
+    }
+    let directory = Directory::open(python.ancestors().nth(4)?).ok()??;
+    [PREVIOUS_IDENTITY, INITIAL_IDENTITY]
+        .into_iter()
+        .find(|identity| {
+            matches!(read_receipt(&directory, identity), Ok(Some(env)) if env.python() == python)
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Release {
@@ -49,12 +63,7 @@ pub(super) enum Release {
 
 impl Release {
     pub(super) fn configured(python: &Path) -> Self {
-        if python.ends_with("venv/bin/python")
-            && let Some(root) = python.ancestors().nth(4)
-            && let Ok(Some(directory)) = Directory::open(root)
-            && let Ok(Some(previous)) = read_receipt(&directory, PREVIOUS_IDENTITY)
-            && previous.python() == python
-        {
+        if previous_identity(python).is_some() {
             return Self::Previous;
         }
         Self::Current
@@ -88,12 +97,10 @@ impl Release {
 
 /// Bind a capacity measurement to the interpreter that actually serves it.
 pub(crate) fn configured_identity(python: &Path) -> (&'static str, String) {
-    let release = Release::configured(python);
-    let identity = match release {
-        Release::Previous => PREVIOUS_IDENTITY.to_owned(),
-        Release::Current => environment_identity(),
-    };
-    (release.version(), identity)
+    match previous_identity(python) {
+        Some(identity) => (Release::Previous.version(), identity.to_owned()),
+        None => (Release::Current.version(), environment_identity()),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
