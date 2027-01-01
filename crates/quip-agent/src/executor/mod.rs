@@ -1900,11 +1900,21 @@ impl Executor {
                 // under context pressure cannot hide a concurrent writer.
                 let advisory = self.workspace_advisory();
                 costs.reserve_request_clock();
+                // Rebuild this from the actual pending note, including after
+                // compaction or a retry. Never copy its text into instructions.
+                let observer_guidance = if observe
+                    && compaction::unread_observer_advice(&loaded.projection).is_some()
+                {
+                    observer::REVIEW_ADVICE
+                } else {
+                    ""
+                };
                 let reply = queued_reply.instruction();
                 costs.fixed.other = costs
                     .fixed
                     .other
                     .saturating_add(advisory.len() as u64)
+                    .saturating_add(observer_guidance.len() as u64)
                     .saturating_add(reply.len() as u64);
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
@@ -2095,6 +2105,7 @@ impl Executor {
                 let mut stamp = crate::clock::request_time();
                 stamp.push_str(&advisory);
                 stamp.push_str(&hint);
+                stamp.push_str(observer_guidance);
                 stamp.push_str(reply);
                 let mut request = match selected.read(&mut loaded.projection, |projection| {
                     bridge::prepare_turn_request(

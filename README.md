@@ -462,6 +462,12 @@ revisit its answer.
 Quip waits for the current group of tools to finish and resumes the same
 turn with the note. Running tools keep their results.
 
+Quip asks the parent to pause its plan and act on the observer’s
+feedback. If the parent missed a question, it should answer you before
+calling more tools and explain what it still needs to check.
+Automatic compaction keeps the latest unread advice for the parent.
+The observer cannot grant permission or override your instructions.
+
 Replies and interventions appear under **Observer** in the timeline.
 Accepted edits appear on the compaction card or in a short memory note.
 Reviews that leave everything unchanged stay quiet.

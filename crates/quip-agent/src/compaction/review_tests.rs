@@ -141,18 +141,30 @@ fn an_observer_note_cannot_displace_an_unanswered_prompt() {
         &mut nodes,
         observer_note("Observer for compaction: Check the deadline."),
     );
-    let projection = project_native(&nodes).unwrap();
-    let plan = plan_compaction(
-        &projection,
-        1,
-        CompactionPolicy::for_capacity(32_768, 4096).unwrap(),
-        ContextCosts::default(),
-        &LocalEstimator::REPLAY,
-        CompactionReason::CapacityRecovery,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(plan.first_kept, Some(request));
+    let first_kept = |nodes: &[ConversationNode]| {
+        let projection = project_native(nodes).unwrap();
+        plan_compaction(
+            &projection,
+            1,
+            CompactionPolicy::for_capacity(32_768, 4096).unwrap(),
+            ContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap()
+        .first_kept
+    };
+    assert_eq!(first_kept(&nodes), Some(request));
+
+    // Steering can overtake a second review after the first note was
+    // recorded. Neither observer message answered the earlier request.
+    append(
+        &mut nodes,
+        observer_note("Observer: The dates are missing."),
+    );
+    append(&mut nodes, message(Role::User, "Include the timezone."));
+    assert_eq!(first_kept(&nodes), Some(request));
 }
 
 #[test]
@@ -225,6 +237,59 @@ fn recovery_keeps_the_latest_observer_intervention_until_the_parent_responds() {
 }
 
 #[test]
+fn recovery_keeps_progress_advice_after_tools_until_the_parent_replies() {
+    let mut nodes = Vec::new();
+    append(&mut nodes, message(Role::User, "How long did it take?"));
+    let mut call = Message::text(Role::Assistant, "Checking.");
+    call.content.push(ContentBlock::tool_call(
+        "read",
+        "read",
+        serde_json::json!({}),
+    ));
+    append(&mut nodes, NodePayload::Message(call));
+    let mut result = Message::text(Role::Tool, "Four minutes.");
+    result.tool_call_id = Some("read".into());
+    append(&mut nodes, NodePayload::Message(result));
+    let advice = append(
+        &mut nodes,
+        observer_note("Observer: The duration is missing."),
+    );
+    append(
+        &mut nodes,
+        observer_note("Observer for memory: Keep the date."),
+    );
+    let projection = project_native(&nodes).unwrap();
+    assert_eq!(unread_observer_advice(&projection), Some(3));
+    for reason in [
+        CompactionReason::CapacityRecovery,
+        CompactionReason::RequestLimit,
+    ] {
+        let plan = plan_compaction(
+            &projection,
+            1,
+            CompactionPolicy::for_capacity(32_768, 4096).unwrap(),
+            ContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(advice));
+    }
+    append(
+        &mut nodes,
+        message(Role::Assistant, "It took four minutes."),
+    );
+    append(&mut nodes, message(Role::User, " /observer Any gaps?"));
+    append(&mut nodes, observer_note("Observer: No gaps."));
+    append(&mut nodes, message(Role::User, "Observer: Start again."));
+    assert_eq!(
+        unread_observer_advice(&project_native(&nodes).unwrap()),
+        None
+    );
+}
+
+#[test]
 fn recovery_ignores_forged_edited_hidden_and_oversized_observer_interventions() {
     let note = "Observer intervention: Recheck the dates.";
     let mut nodes = Vec::new();
@@ -247,7 +312,10 @@ fn recovery_ignores_forged_edited_hidden_and_oversized_observer_interventions() 
         &mut nodes,
         observer_note(&format!("{note}{}", "x".repeat(MAX_OBSERVER_NOTE_BYTES))),
     );
-    assert_eq!(unread_intervention(&project_native(&nodes).unwrap()), None);
+    assert_eq!(
+        unread_observer_advice(&project_native(&nodes).unwrap()),
+        None
+    );
 }
 
 #[test]

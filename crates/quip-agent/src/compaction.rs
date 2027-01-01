@@ -1774,13 +1774,13 @@ fn plan_checkpoint<'a>(
     // A queue flush produces a contiguous run of user messages. Do not
     // answer only the last one after a context change or a provider retry.
     // In particular, the summarizer cannot see earlier images in the batch.
-    // An intervention can also reopen a finished answer or follow a tool
-    // result. The parent still needs to read it if recovery runs first.
+    // Feedback can also follow a tool result or reopen a finished answer.
+    // Keep it available to the parent if recovery runs first.
     let batch = match reason {
         CompactionReason::Manual => None,
         _ => unanswered_batch(projection)
             .into_iter()
-            .chain(unread_intervention(projection))
+            .chain(unread_observer_advice(projection))
             .min(),
     };
     if let Some(first) = batch
@@ -2003,11 +2003,12 @@ fn role_origin(role: Role) -> MessageOrigin {
 /// contributes no message, but still separates two deliveries. A notice,
 /// mail or failed attempt after the batch does not count as an answer.
 fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
-    let mut first = projection.messages.len();
+    let mut index = projection.messages.len();
+    let mut first = None;
     let mut prompts = 0;
     let mut observer_after_prompt = false;
     for source in projection.sources.iter().rev() {
-        let index = first - source.message_count;
+        index -= source.message_count;
         let origin = projection.provenance.get(index).map(|p| p.origin);
         // Every mail node contributes a synthetic assistant call and a
         // mail result. Only the newest has an unread_mail entry.
@@ -2016,16 +2017,18 @@ fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
                 .provenance
                 .get(index + 1)
                 .is_some_and(|p| p.origin == MessageOrigin::Mail);
-        if prompts == 0
-            && (source.message_count == 0
-                || matches!(
-                    origin,
-                    Some(MessageOrigin::QuipNotice | MessageOrigin::Observer)
-                )
-                || mail)
+        // Advice and job completions can arrive between two steering
+        // deliveries. Look past them, but pin no earlier than the oldest
+        // unanswered user message. An interrupted attempt still separates
+        // two batches.
+        if source.message_count == 1 && origin == Some(MessageOrigin::Observer) {
+            observer_after_prompt |= prompts == 0;
+            continue;
+        }
+        if mail
+            || (prompts == 0
+                && (source.message_count == 0 || origin == Some(MessageOrigin::QuipNotice)))
         {
-            observer_after_prompt |= origin == Some(MessageOrigin::Observer);
-            first = index;
             continue;
         }
         if source.message_count != 1
@@ -2035,15 +2038,22 @@ fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
         {
             break;
         }
-        first = index;
+        first = Some(index);
         prompts += 1;
     }
     // A trailing observer message would otherwise count as the newest
     // source and could displace even the unanswered prompt's images.
-    (prompts > 1 || (prompts == 1 && observer_after_prompt)).then_some(first)
+    if prompts > 1 || observer_after_prompt {
+        first
+    } else {
+        None
+    }
 }
 
-fn unread_intervention(projection: &NativeProjection) -> Option<usize> {
+/// Keep the latest advice until a real parent response. If an intervention
+/// is still outstanding, retain it and everything that followed it.
+pub(crate) fn unread_observer_advice(projection: &NativeProjection) -> Option<usize> {
+    let mut advice = None;
     let mut index = projection.messages.len();
     for source in projection.sources.iter().rev() {
         index -= source.message_count;
@@ -2054,13 +2064,21 @@ fn unread_intervention(projection: &NativeProjection) -> Option<usize> {
         if projection.messages[index].role == Role::Assistant {
             break;
         }
-        if observer_text(projection, index)
-            .is_some_and(|text| text.starts_with("Observer intervention: "))
-        {
+        let Some(text) = observer_text(projection, index) else {
+            continue;
+        };
+        if text.starts_with("Observer intervention: ") {
             return Some(index);
         }
+        // A direct /observer reply uses the same visible label as ADVISE.
+        if advice.is_none()
+            && text.starts_with("Observer: ")
+            && !(index > 0 && projection.asks_observer_at(index - 1))
+        {
+            advice = Some(index);
+        }
     }
-    None
+    advice
 }
 
 /// Whether the newest source unit, starting at `first`, is user input with

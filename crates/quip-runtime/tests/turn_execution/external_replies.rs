@@ -854,9 +854,7 @@ async fn external_mail_that_joins_a_live_answer_run_waits_for_the_full_turn() {
     daemon.stop().await;
 }
 
-/// Reject a generation before it can respond, then summarize without copying
-/// any IDs, bodies or instructions. Only Quip can recover the missing details.
-async fn recover(call: &mut TcpStream, listener: &TcpListener) -> (TcpStream, Value) {
+pub(super) async fn reject_capacity(call: &mut TcpStream) {
     let error = r#"{"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
     let response = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
@@ -864,6 +862,12 @@ async fn recover(call: &mut TcpStream, listener: &TcpListener) -> (TcpStream, Va
     );
     bounded(call.write_all(response.as_bytes())).await.unwrap();
     bounded(call.shutdown()).await.unwrap();
+}
+
+/// Reject a generation before it can respond, then summarize without copying
+/// any IDs, bodies or instructions. Only Quip can recover the missing details.
+async fn recover(call: &mut TcpStream, listener: &TcpListener) -> (TcpStream, Value) {
+    reject_capacity(call).await;
     let (mut summary, body) = request(listener).await;
     assert!(offered(&body).is_empty());
     say(&mut summary, "Earlier work was summarized.").await;

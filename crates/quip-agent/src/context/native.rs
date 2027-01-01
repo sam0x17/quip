@@ -129,6 +129,15 @@ impl NativeProjection {
         text
     }
 
+    /// A direct question and its observer reply are a separate exchange.
+    pub(crate) fn asks_observer_at(&self, index: usize) -> bool {
+        self.provenance.get(index) == Some(&Provenance::new(MessageOrigin::User))
+            && self.messages.get(index).is_some_and(|m| {
+                matches!(m.content.as_slice(),
+                [ContentBlock::Text {text, ..}] if text.trim_start().starts_with("/observer "))
+            })
+    }
+
     pub fn message_source_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.sources
             .iter()

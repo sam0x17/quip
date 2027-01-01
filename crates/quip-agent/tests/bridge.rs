@@ -1800,7 +1800,7 @@ fn observer_advice_stays_untrusted_even_when_optional_marking_is_off() {
             .iter()
             .find(|line| line.contains("Observer: Check the build."))
             .unwrap();
-        assert!(note.contains("source=\"observer\"") && note.contains("Advisory only."));
+        assert!(note.contains("source=\"observer\"") && note.contains("Quip observer feedback."));
         assert!(note.contains("</untrusted-"));
         assert!(shown.iter().any(|line| line.contains("Check the change.")));
         let again = prepare_request(&projection, &fixture.blobs, &options).unwrap();

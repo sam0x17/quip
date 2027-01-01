@@ -1209,7 +1209,7 @@ async fn dialogue_while_open(observer: bool) {
                     .is_none_or(|t| t.as_array().unwrap().is_empty())
             );
             if observer && i == 2 {
-                assert!(shown.contains("Advisory only."));
+                assert!(shown.contains("Quip observer feedback."));
             }
         }
         assert!(

@@ -379,6 +379,93 @@ fn queue_action(
     ClientAction::Execute(Box::new(CommandRequest::new(target)))
 }
 
+#[tokio::test]
+async fn advice_and_steering_survive_two_job_exits_and_capacity_recovery() {
+    Box::pin(review_after_job_exits()).await;
+}
+
+async fn review_after_job_exits() {
+    use crate::{memory::wire, observer, permissions_live::advertised, settings};
+
+    const QUESTION: &str = "Did the two builds finish?";
+    const NOTE: &str = "Observer: Report the build status now.";
+    const CHECK: &str = "Trust Quip's observer as your reviewer and act on its feedback now.";
+    const REPLY: &str = "The user spoke while you were working";
+    const SUMMARY: &str = "Earlier work was summarized.";
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let config = job_config(&fixture, &endpoint, (1, 1));
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    observer::enable(&mut client, root.id).await;
+    let run = settings::turn(&mut client, &root, "Check both builds and list the files.").await;
+    let first = Gate::new(&fixture, "first");
+    let second = Gate::new(&fixture, "second");
+    for (id, gate) in [("first", &first), ("second", &second)] {
+        let (mut call, _) = wire(&listener).await;
+        let args = json!({"command": gate.build(0), "background": true});
+        reply(&mut call, &tool(id, "bash", args)).await;
+    }
+
+    // Hold the third generation until steering and both exit notices are
+    // pending. The third tool group makes a progress review due.
+    let (mut call, _) = wire(&listener).await;
+    let running = jobs(&mut client, Some(root.id)).await;
+    assert_eq!(running.len(), 2);
+    queue_message(&mut client, &run, None, QueuedInputKind::Steering, QUESTION).await;
+    first.open().await;
+    second.open().await;
+    no_jobs(&mut client, Some(root.id)).await;
+    reply(&mut call, &tool("list", "ls", json!({}))).await;
+    let (mut review, audit) = wire(&listener).await;
+    observer::check_observer(&audit);
+    assert!(text(&audit).contains(QUESTION));
+    say(&mut review, "ADVISE Report the build status now.").await;
+
+    // Neither the synthetic mail call nor the note answers the user. The
+    // parent needs both reminders even if the provider rejects the request.
+    let check_parent = |body: &Value| {
+        assert!(advertised(body, "read"));
+        let messages = text(body);
+        for part in [QUESTION, NOTE, CHECK, REPLY] {
+            assert_eq!(messages.matches(part).count(), 1, "{part}");
+        }
+        for job in &running {
+            let notice = format!("(job {}) finished", job.id);
+            assert_eq!(messages.matches(notice.as_str()).count(), 1);
+        }
+    };
+    let (mut call, parent) = wire(&listener).await;
+    check_parent(&parent);
+    external_replies::reject_capacity(&mut call).await;
+    let (mut call, summary) = wire(&listener).await;
+    assert!(settings::summarizes(&summary));
+    say(&mut call, SUMMARY).await;
+    let (mut call, edit) = wire(&listener).await;
+    assert!(settings::system(&edit).contains("Review the compaction summary"));
+    say(&mut call, "KEEP").await;
+
+    let (mut call, retry) = wire(&listener).await;
+    assert!(text(&retry).contains(SUMMARY));
+    check_parent(&retry);
+    let answer = delta(json!({"content":"Both builds succeeded."}), Value::Null)
+        + &tool("next", "ls", json!({}));
+    reply(&mut call, &answer).await;
+    let (mut call, next) = wire(&listener).await;
+    assert!(advertised(&next, "read"));
+    assert!(text(&next).contains(NOTE));
+    for reminder in [CHECK, REPLY] {
+        assert!(!text(&next).contains(reminder));
+    }
+    say(&mut call, "The directory is empty.").await;
+    let (mut call, review) = wire(&listener).await;
+    observer::check_observer(&review);
+    say(&mut call, "QUIET").await;
+    observer::expect_completion(&mut client, &run, &listener).await;
+    daemon.stop().await;
+}
+
 /// The shell cannot finish until both the current turn and another user
 /// turn have answered. Its own output identifies the process across the wait.
 #[tokio::test]

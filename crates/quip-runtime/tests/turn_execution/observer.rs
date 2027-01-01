@@ -4,7 +4,7 @@ const CONTEXT: &str = "mcp__observer__read_parent_context";
 const MEMORY: &str = "mcp__observer__read_parent_memory";
 const PRIVATE: &str = "raw-file-content-4312";
 
-async fn enable(client: &mut Client, session_id: SessionId) {
+pub(super) async fn enable(client: &mut Client, session_id: SessionId) {
     let settings = ObserverSettings {
         enabled: true,
         ..Default::default()
@@ -19,7 +19,7 @@ async fn enable(client: &mut Client, session_id: SessionId) {
     ));
 }
 
-fn check_observer(body: &Value) {
+pub(super) fn check_observer(body: &Value) {
     assert_eq!(body["model"], "fixture-qwen");
     assert!(settings::system(body).contains("Quip observer"));
     assert!(!body.to_string().contains(PRIVATE));
@@ -50,7 +50,7 @@ fn notes(nodes: &[ConversationNode]) -> Vec<&str> {
         .collect()
 }
 
-async fn expect_completion(client: &mut Client, run: &Run, listener: &TcpListener) {
+pub(super) async fn expect_completion(client: &mut Client, run: &Run, listener: &TcpListener) {
     tokio::select! {
         done = finished_run(client, run.id) => assert_eq!(done.state, RunState::Completed),
         _ = listener.accept() => panic!("unexpected generation after the observer replied"),
@@ -473,6 +473,11 @@ async fn a_final_observer_intervention_reopens_the_parent_only_once() {
             .to_string()
             .contains("The duration is still missing.")
     );
+    assert!(
+        resumed["messages"]
+            .to_string()
+            .contains("Pause your current plan.")
+    );
     say(&mut stream, "The duration is unknown.").await;
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
@@ -835,6 +840,10 @@ async fn a_failed_memory_review_waits_for_an_edit_and_leaves_progress_and_final_
     let messages = parent["messages"].to_string();
     assert!(messages.contains("Verify the new name."));
     assert!(messages.contains("Keep the build name."));
+    let reminder = "Trust Quip's observer as your reviewer and act on its feedback now";
+    assert_eq!(messages.matches(reminder).count(), 1);
+    assert!(messages.find("Keep the build name.").unwrap() < messages.find(reminder).unwrap());
+    assert!(messages.contains("reply directly to the user before more tools"));
     say(&mut stream, "The name is Violet.").await;
     let (mut stream, final_check) = wire(&listener).await;
     check_observer(&final_check);
