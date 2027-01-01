@@ -192,7 +192,11 @@ impl Progress {
     }
 
     pub(super) fn cursor(self) -> Option<Cursor> {
-        self.cursor.map(|id| Cursor { id, tools_seen: 0 })
+        self.cursor.map(|id| Cursor {
+            id,
+            mail: None,
+            tools_seen: 0,
+        })
     }
 
     pub(super) fn done(self) -> ToolResult {

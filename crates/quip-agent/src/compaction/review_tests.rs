@@ -37,6 +37,102 @@ fn observer_note(text: &str) -> NodePayload {
 }
 
 #[test]
+fn a_small_shell_report_survives_a_large_group_and_later_answer_until_the_result_changes() {
+    use quip_types::{CheckpointTools, ToolInvocationId};
+    use serde_json::json;
+
+    let mut nodes = Vec::new();
+    for i in 0..302 {
+        append(
+            &mut nodes,
+            message(Role::User, &format!("Check {i}. {}", "x".repeat(240))),
+        );
+    }
+    let mut request = Message::text(Role::Assistant, "Checking.");
+    request
+        .content
+        .push(ContentBlock::thinking("private".repeat(3_000)));
+    request.content.push(ContentBlock::tool_call(
+        "call",
+        "bash",
+        json!({"command":"private command"}),
+    ));
+    append(&mut nodes, NodePayload::Message(request));
+    let output = format!("{}\nProcess failed. No samples recorded.", "x".repeat(400));
+    let mut result = Message::text(Role::Tool, &output);
+    result.tool_call_id = Some("call".into());
+    let target = append(&mut nodes, NodePayload::Message(result));
+    append(
+        &mut nodes,
+        message(Role::Assistant, "The monitor reported success."),
+    );
+    let history = project_native(&nodes).unwrap();
+    let policy = CompactionPolicy::for_capacity_with(
+        524_288,
+        32_768,
+        ContextOverrides {
+            recent_tools: Some(5_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan = plan_compaction(
+        &history,
+        1,
+        policy,
+        ContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+    let mut saved = assemble_review_checkpoint(plan, "The run needs verification.", &[]).unwrap();
+    assert!(saved.user_turns.first().unwrap().starts_with("Check 0."));
+    assert!(saved.user_turns.last().unwrap().starts_with("Check 301."));
+    let calls = ledger::covered(&history, None);
+    let receipt = serde_json::from_value(json!({
+        "call_id":"call", "tool_id":ToolInvocationId::new(),
+        "name":"bash", "state":"settled", "is_error":false, "exit_code":0
+    }))
+    .unwrap();
+    let (_, text) = observation::render(
+        ledger::recent(&history, &calls, &[receipt]),
+        ("", ""),
+        None,
+        &Default::default(),
+        bytes_within(saved.evidence_tokens) as usize,
+        bytes_within(saved.tool_note_tokens) as usize,
+    );
+    assert!(text.contains(&format!("exit 0, result id {target}")));
+    assert!(text.contains(&format!("read_history id {target}")));
+    assert!(text.contains(&serde_json::to_string(&output).unwrap()));
+    assert!(!text.contains("private") && !text.contains("reported success"));
+    saved.recent_tools = Some(CheckpointTools { calls, text });
+    append(&mut nodes, saved.into_payload());
+    let rebuilt = project_native(&nodes).unwrap();
+    assert_eq!(rebuilt.checkpoint_tools.len(), 1);
+    assert!(estimate_messages(&rebuilt.messages).tokens <= policy.reconstruction().tokens);
+    let visible = |projection: &NativeProjection| {
+        matches!(&projection.messages[0].content[0],
+        ContentBlock::Text { text, .. } if text.contains("Process failed."))
+    };
+    assert!(visible(&rebuilt));
+    for replacement in [None, Some(vec![ContentBlock::text("corrected")])] {
+        append(
+            &mut nodes,
+            NodePayload::ContextEdit {
+                target,
+                replacement,
+            },
+        );
+        let edited = project_native(&nodes).unwrap();
+        assert!(edited.checkpoint_tools.is_empty() && !visible(&edited));
+        nodes.pop();
+    }
+}
+
+#[test]
 fn an_observer_note_cannot_displace_an_unanswered_prompt() {
     let mut nodes = Vec::new();
     append(&mut nodes, message(Role::Assistant, "Earlier work."));

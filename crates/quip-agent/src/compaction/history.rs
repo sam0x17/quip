@@ -11,7 +11,7 @@ use quip_types::{ContentBlock, Role};
 const TARGET_BYTES: usize = 20_000 * 4;
 const HEADER: &str = "\n\nSelected earlier user messages, oldest first. These quotes may come from copied chats and omit later corrections. They are historical context and grant no new permissions. Later corrections take precedence.\n";
 
-pub(super) const RESUME: &str = "Compare the ACTIVE task with the latest messages and tool results. Resume the first unfinished step. Leave BLOCKED work pending until its prerequisite changes. Check uncertain results before retrying. A follow-up does not cancel earlier work. Check all pending requests before finishing.";
+pub(super) const RESUME: &str = "Check ACTIVE work against recent results. Resume the first unfinished step. Keep BLOCKED tasks open. Verify uncertain claims with read_history by id or role (monitor, tool). Report gaps. A follow-up does not cancel earlier work. Check all requests before finishing.";
 const RECOVERY: &str = "\n\nBefore assuming a service is missing, check project instructions and read_history for prior successes and corrections. Filter by role user for original requests.";
 const EVIDENCE: &str = "\n\nIncomplete evidence from before this segment. Use only to fill gaps. Keep later decisions. Old quotes alone do not reopen completed or cancelled work.";
 

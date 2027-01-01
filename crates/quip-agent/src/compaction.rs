@@ -1408,9 +1408,13 @@ impl PreparedCheckpoint {
         }
         if let Some(tools) = &mut self.recent_tools {
             secrets.scrub_active(&mut tools.text);
+            let count = tools.calls.len();
             tools.calls.retain(|call| {
                 !secrets.matches_active(&call.call_id) && !secrets.matches_active(&call.name)
             });
+            if count != tools.calls.len() {
+                tools.text.clear();
+            }
         }
         let system = &mut self.system_checkpoint;
         if let Some(text) = &mut system.text {
@@ -1930,6 +1934,20 @@ fn plan_checkpoint<'a>(
     }))
 }
 
+/// Mail uses a synthetic request and result for provider compatibility.
+/// It counts against the full tail, but does not displace a real call.
+fn recent_groups(
+    projection: &NativeProjection,
+) -> impl Iterator<Item = &crate::context::MessageGroup> {
+    projection.tool_groups.iter().rev().filter(|group| {
+        !group.tool_call_ids.is_empty()
+            && !projection
+                .provenance
+                .get(group.start + 1)
+                .is_some_and(|p| p.origin == MessageOrigin::Mail)
+    })
+}
+
 /// Retain only a contiguous suffix of complete groups. Count images and
 /// replayed reasoning with their calls. If some calls need a recap, leave
 /// space for their references inside the same budget.
@@ -1940,21 +1958,7 @@ fn tool_tail(
     budget: u64,
     estimate: impl Fn(std::ops::Range<usize>) -> u64,
 ) -> (usize, u64) {
-    let groups = || {
-        projection
-            .tool_groups
-            .iter()
-            .rev()
-            // Mail uses a synthetic request/result pair for provider
-            // compatibility. It still counts against the full tail.
-            .filter(|g| {
-                !g.tool_call_ids.is_empty()
-                    && !projection
-                        .provenance
-                        .get(g.start + 1)
-                        .is_some_and(|p| p.origin == MessageOrigin::Mail)
-            })
-    };
+    let groups = || recent_groups(projection);
     let wanted = groups()
         .take(RECENT_TOOLS)
         .map(|g| g.tool_call_ids.len())
@@ -2346,11 +2350,22 @@ fn assemble_checkpoint(
         .saturating_sub(plan.estimated_retained_tokens.tokens)
         .saturating_sub(base)
         .max((target / 4).min(4_096));
+    let tool_note_tokens = plan
+        .policy
+        .recent_tools()
+        .tokens
+        .saturating_sub(plan.retained_tool_tokens);
+    let mut reserve = RECEIPT_RESERVE.min(free / 4);
+    // If an entire tool group fell out of the live tail, leave room for
+    // its last shell report before filling the window with older quotes.
+    if ledger::latest_shell(plan.projection).is_some_and(|(index, ..)| index < plan.messages.len())
+    {
+        reserve = reserve.max(2_560.min(tool_note_tokens).min(free / 2));
+    }
     let mut user_turns = history::select(
         plan.projection,
         plan.messages.len(),
-        plan.quote_limit
-            .min(free.saturating_sub(RECEIPT_RESERVE.min(free / 4))),
+        plan.quote_limit.min(free.saturating_sub(reserve)),
     );
     let mut checkpoint_tokens = tokens(&user_turns);
     let checkpoint_limit = plan
@@ -2401,11 +2416,7 @@ fn assemble_checkpoint(
         evidence_tokens: free
             .saturating_sub(checkpoint_tokens.saturating_sub(base))
             .min(checkpoint_limit - checkpoint_tokens),
-        tool_note_tokens: plan
-            .policy
-            .recent_tools()
-            .tokens
-            .saturating_sub(plan.retained_tool_tokens),
+        tool_note_tokens,
         excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,

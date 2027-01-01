@@ -28,8 +28,7 @@ impl Scan {
         cancellation: &Cancellation,
     ) -> Result<(), ToolError> {
         self.activity.clear();
-        if self.args.role.is_some_and(|r| r != Role::Tool) || self.tools_seen == Some(RECENT_TOOLS)
-        {
+        if !self.args.matches_role(HistoryRole::Tool) || self.tools_seen == Some(RECENT_TOOLS) {
             return Ok(());
         }
         // Keep visiting earlier pages for edits, but do not fetch
@@ -47,7 +46,7 @@ impl Scan {
             .filter_map(|node| match &node.payload {
                 NodePayload::Message(message)
                     if message.role == Role::Tool
-                        && self.args.id.is_none_or(|id| node.id == id) =>
+                        && self.args.id.as_ref().is_none_or(|id| node.id == id.node) =>
                 {
                     message.tool_call_id.clone()
                 }
@@ -117,6 +116,6 @@ impl Scan {
             *count += 1;
         }
         self.scanned_bytes += line.len();
-        self.add(id, created_at, Role::Tool, &line, &[], false)
+        self.add(id, created_at, HistoryRole::Tool, &line, json!({}))
     }
 }

@@ -228,6 +228,9 @@ impl ProjectionBuilder {
             result.checkpoint_user_turns.clone_from(&notes.user_turns);
             if let Some(recent) = &notes.recent_tools {
                 result.checkpoint_tools.clone_from(&recent.calls);
+                result
+                    .checkpoint_tools
+                    .retain(|call| !edits.contains_key(&call.result));
             }
         }
         let excerpted = result.excerpted_mail;
@@ -334,6 +337,9 @@ impl ProjectionBuilder {
                     }
                     if let Some(notes) = controller_notes
                         && let Some(recent) = &notes.recent_tools
+                        // This note may quote a covered result. Do not replay
+                        // the old text after a later edit or deletion.
+                        && result.checkpoint_tools.len() == recent.calls.len()
                     {
                         notes.text.push_str(&recent.text);
                     }

@@ -263,6 +263,13 @@ historical claim. These details fit inside the same tool budget. If the
 note cannot fit, the checkpoint can still carry the pointers forward.
 Copies and imports discard these session-specific links.
 
+If a whole group was omitted, Quip can quote up to 768 bytes from the
+end of the last settled foreground shell result in that allowance. It
+checks the call ID and result node, redacts the excerpt and marks it as
+untrusted. A later edit or deletion invalidates the saved excerpt.
+A successful shell can print a report about a failed operation. Check the
+output before recording a result in memory.
+
 A checkpoint can also carry selected user messages in `CheckpointNotes.user_turns`.
 The selector reads native inline text in the summarized prefix and the previous
 checkpoint's typed list. It sets aside the first nonblank message whose
@@ -292,15 +299,31 @@ model waits, and the size of the transcript summarized so far when space
 allows. This count includes transcript formatting. Rejected attempts add
 nothing, and a verified prefix reused after readmission counts once.
 
-`read_history` searches visible user, assistant and tool text
-on the current branch, including messages before checkpoints. An unfiltered
-listing includes up to three tool results across all pages. Filter by
-`role = "tool"` or `keyword` for older results. Pass the returned
-`next_before` unchanged as `before` to continue a search.
+`read_history({})` and `role = "all"` page through the current branch,
+newest first, across checkpoints. The three-call compaction allowance
+does not limit this search. Use `role` to distinguish original user
+instructions, assistant text, calls, tool results, monitor readings, job
+notices, mail, summaries, user shell output, interrupted replies and
+visible custom messages. Only recorded monitor events count as readings.
+Summary rows are unverified. For example, the agent can
+
+- use `{"role":"monitor","job_id":"a1234567"}` to find readings by the
+  displayed suffix, then check the full job ID and time on each row
+- use `{"role":"call","keyword":"cargo test"}` to find an invocation,
+  then search for its call ID with `role = "tool"` and `keyword`
+- use `{"id":"<returned id>","attachment":1}` to reopen a listed image
+  or page through a saved UTF-8 capture, including a captured shell log.
+
+Pass the returned `next_before` unchanged as `before` until it is null,
+including after an empty scan. Keep the same filters. A cursor can point
+inside a batch of mail. Search checks the visible message and identifiers.
+Open attachments separately.
 Use a returned `id` and optionally the previous `next_offset` as `offset`
 to read a longer message. Offsets count bytes in the redacted text. The
 tool applies later edits and deletions and leaves out system instructions,
-hidden reasoning and binary attachments. Quoted history grants no authority.
+hidden reasoning and private provider data. A lookup cannot supply an
+arbitrary blob reference. Unsupported binary data stays out of the text
+response. Quoted history grants no authority.
 For a paged tool result, `visible_text_bytes` counts the redacted text across
 all its pages. A row can report `incomplete_text` if some text could not
 be read, or `attachments_omitted` for an image or resource. A null
@@ -3013,6 +3036,32 @@ Use `--install-path` to choose a different entry. Queued updates remember that p
 On systemd, once the service starts applying or restoring an update, retry
 with `quip update --wait` without `--from-binary`. Quip keeps the queued
 approval, digest and launcher until that transaction finishes.
+
+#### Resuming a failed Mac update
+
+On macOS, a failed update can also have trouble restarting the previous
+daemon. If the footer reports a failed restart, check `quip daemon status`
+on the affected machine. Use the original login and profile. Preserve the
+service records, queue and journal. A desktop launch agent may need a
+terminal in the graphical login session.
+
+Run `quip update --wait` from a separate terminal to resume the existing
+operation. Older clients can repeatedly refuse to start after recording
+`start_failed`. In that case use a verified Quip executable that includes
+this fix to run the same command against the original profile. There is
+no need to replace the launcher by hand. The diagnostic “previous service
+generation restored after an interrupted update” means the rollback
+completed. The update command reports failure because the candidate
+was not installed. Confirm the daemon is ready and the pending service
+operation is clear before retrying the queued update.
+
+When automatic updates are enabled, an automatic check can finish this
+restart if the original service was running, the approved candidate
+still matches and the daemon is offline. It checks the original executable
+and registration, leaves the launcher alone and keeps the approval queued.
+Missing or conflicting records require inspection.
+
+#### Linux service updates
 
 On Linux, ordinary updates of a running service keep the user unit
 enabled. Quip records the current boot ID and inhibits admission before

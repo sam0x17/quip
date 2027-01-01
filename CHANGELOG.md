@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- The agent can search earlier tool calls, results, monitor readings and
+  job notices across compactions with `read_history`. It can reopen saved
+  text captures and images by message ID. When a whole operation no longer
+  fits, compaction can keep a short excerpt of its final shell output.
+
 - Queued messages show small thumbnails of up to four pictures in
   terminals with Kitty or iTerm2 graphics. Once a message is sent,
   its pictures appear at the usual size in the timeline.
@@ -1441,6 +1446,11 @@ journal format or the library APIs.
   `/settings`, which also holds the rows that save at once, or `/appearance`.
 
 ### Fixed
+
+- On macOS, an interrupted rollback can resume when the previous daemon
+  failed to start. A failed restart now appears in the update notice.
+  `quip connect` identifies the affected host and keeps the local client
+  version visible when space permits.
 
 - In fullscreen, completion times on earlier pages no longer trigger
   routine redraws while you read the latest messages. Scrolling back

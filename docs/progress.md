@@ -4,6 +4,14 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+The chat can page through earlier visible steps on its branch, including
+tool arguments, results and individual monitor readings. A history search
+can match an invocation to its output or narrow readings to one job.
+When a large operation drops out of context, Quip can retain an excerpt
+of the latest settled shell result and its history ID alongside the exit
+status. The resumption prompt asks the agent to check uncertain claims
+against original results and report gaps.
+
 Queued pictures use the same image viewer and stored attachments as sent
 messages. The terminal limits each queue thumbnail to 16 columns and three
 rows. It removes the queue entry when the matching message appears, even

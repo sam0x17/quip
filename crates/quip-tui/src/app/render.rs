@@ -1821,11 +1821,16 @@ impl App {
                 + status_label(goal.status).width()
                 + primary.width();
         }
-        let load = if self.service_notice.is_none()
-            && self.connection.is_none()
-            && !self.unconfirmed_input()
-        {
-            self.models.load_label(Instant::now())
+        let load = if self.connection.is_none() && !self.unconfirmed_input() {
+            // Update notices take precedence over model activity. Keep the
+            // running client's version if it fits beside the notice, even
+            // when a connected host is on a different revision.
+            match self.models.load_label(Instant::now()) {
+                Some(_) if self.service_notice.is_some() => {
+                    Some(super::models::LoadLabel::VersionOnly)
+                }
+                label => label,
+            }
         } else {
             None
         };
@@ -3362,6 +3367,9 @@ impl ServiceNotice {
             Self::Building => "building update".into(),
             Self::Installing(Some(revision)) => format!("installing update {revision}"),
             Self::Installing(None) => "installing an update".into(),
+            Self::RollbackStartFailed => {
+                truncate("update recovery · daemon start failed", width, "…")
+            }
             Self::AwaitingActivation => "update awaiting activation".into(),
             Self::Queued(revision) => {
                 let state = if running_jobs {
@@ -3443,6 +3451,54 @@ fn the_build_notice_survives_a_long_project_directory() {
             .to_string()
             .contains("building update")
     );
+}
+
+#[test]
+fn connected_update_keeps_the_client_version_when_space_permits() {
+    use crate::app::{models::tests::installed_state, tests::chat_model_update};
+    use crate::network::Update;
+    let mut app = super::tests::attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.update(Update::ModelLoad {
+        session_id: state.session_id,
+        model: state.display.model.clone(),
+        observed: Instant::now(),
+        load: quip_types::ModelLoad::Active,
+    });
+    let version = client_version(quip_runtime::build_identity());
+    for label in [
+        "Local · installing Quip",
+        "Remote · update recovery · daemon start failed",
+    ] {
+        app.update(Update::ServiceNotice(Some(ServiceNotice::Connection(
+            label.into(),
+        ))));
+        let [wide, _] = app.footer_with_jobs(120, true);
+        assert!(
+            wide.to_string().contains(label) && wide.to_string().ends_with(&version),
+            "{wide}"
+        );
+        let [narrow, _] = app.footer_with_jobs((label.width() + 6) as u16, true);
+        assert!(narrow.to_string().ends_with(label), "{narrow}");
+    }
+}
+
+#[test]
+fn failed_update_restart_replaces_the_install_notice_until_recovery() {
+    use crate::network::Update;
+    let mut app = super::tests::attached();
+    let footer = |app: &App, width| app.footer_with_jobs(width, true)[0].to_string();
+    app.update(Update::ServiceNotice(Some(ServiceNotice::Installing(None))));
+    assert!(footer(&app, 80).contains("installing"));
+    app.update(Update::ServiceNotice(Some(
+        ServiceNotice::RollbackStartFailed,
+    )));
+    assert!(footer(&app, 80).ends_with("update recovery · daemon start failed"));
+    let narrow = footer(&app, 32);
+    assert!(narrow.contains("update recovery") && narrow.width() <= 32);
+    app.update(Update::ServiceNotice(None));
+    assert!(!footer(&app, 80).contains("recovery"));
 }
 
 #[test]

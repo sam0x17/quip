@@ -746,10 +746,11 @@ impl ServiceManager {
             ));
         }
         if update.restart {
-            if self.spec.platform == ServicePlatform::Systemd {
-                self.resume_predecessor(layout, update, &mut manifest)
-                    .await?;
-            }
+            // Both managers can lose the updater after start_failed was
+            // recorded but before the failed activation was drained. A
+            // plain start refuses that record, even on the next retry.
+            self.resume_predecessor(layout, update, &mut manifest)
+                .await?;
             self.start_inner(layout, &mut manifest).await?;
         } else {
             self.restore_policy(layout, &mut manifest, &update.before.current)
@@ -768,6 +769,12 @@ impl ServiceManager {
         manifest: &mut Manifest,
     ) -> ServiceResult<()> {
         let original = &update.before;
+        if self.spec.platform == ServicePlatform::Launchd {
+            let digest = staged_digest(layout, &original.current.executable).ok_or_else(|| {
+                ServiceError::Ownership("missing original service executable digest".into())
+            })?;
+            ownership::verify_staged_executable(layout, digest)?;
+        }
         // The unit stayed enabled while the predecessor stopped. Once the
         // update is rolling back, only the exact, fully stopped state may
         // return to the ordinary start path.

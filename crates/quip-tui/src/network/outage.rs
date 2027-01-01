@@ -29,6 +29,7 @@ pub(crate) enum ServiceNotice {
     Building,
     Queued(Option<String>),
     Installing(Option<String>),
+    RollbackStartFailed,
     AwaitingActivation,
 }
 
@@ -363,6 +364,11 @@ impl Worker {
         self.link.polled = Some(now);
         let notice = match daemon_transition(&self.paths) {
             DaemonTransition::AwaitingActivation => Some(ServiceNotice::AwaitingActivation),
+            DaemonTransition::Updating { .. }
+                if quip_runtime::daemon_state::rollback_start_failed(&self.paths) =>
+            {
+                Some(ServiceNotice::RollbackStartFailed)
+            }
             DaemonTransition::Updating { revision } => Some(ServiceNotice::Installing(revision)),
             _ => queued_update(&self.paths)
                 .map(|queued| ServiceNotice::Queued(queued.revision))

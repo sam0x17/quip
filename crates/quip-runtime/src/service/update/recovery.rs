@@ -10,6 +10,61 @@ fn mismatch() -> ServiceError {
 }
 
 impl ServiceManager {
+    /// A failed launchd restart can leave the *original* service disabled
+    /// halfway through rollback. An automatic check may finish just that
+    /// restart. Never discover, publish, or consume a queued update here.
+    pub async fn resume_failed_launchd_restart(&self) -> ServiceResult<()> {
+        if self.spec.platform != ServicePlatform::Launchd {
+            return Ok(());
+        }
+        let Some(queue) = UpdateQueue::open(&self.spec.paths).map_err(handover::queue_error)?
+        else {
+            return Ok(());
+        };
+        let Some(claim) = queue
+            .claim(|digest| self.staged_update(digest))
+            .map_err(handover::queue_error)?
+        else {
+            return Ok(());
+        };
+        let layout = ownership::paths(&self.spec, false)?;
+        let _lock = ownership::lock(&layout)?;
+        setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
+        self.verify_cutover(&layout).await?;
+        let Some(update) = ownership::read_update(&layout)? else {
+            return Ok(());
+        };
+        let owner = required(&layout)?;
+        if update.phase != Phase::Restoring
+            || !update.restart
+            || update.candidate.executable != claim.candidate().executable
+            || !update.is_original(&owner)
+            || owner.shutdown_ticket.is_some()
+        {
+            return Ok(());
+        }
+        update.validate(self, &layout)?;
+        // A retry can itself be interrupted while unloading the failed
+        // job, immediately after unload, or just before enabling it.
+        // resume_predecessor checks the entire owner at each of these cuts.
+        match owner.pending.as_deref() {
+            Some("start_failed" | "stopping" | "starting") => {}
+            None if !owner.current.enabled && owner.current.inhibited => {}
+            _ => return Ok(()),
+        }
+        // No automatic shutdown. A live or ambiguous process needs the
+        // normal, explicit update path and its lifecycle checks.
+        let view = self.inspect_manager(&layout, Some(&owner)).await?;
+        view.check_session(&owner.current)?;
+        if !matches!(view.state, ManagerState::Stopped | ManagerState::Unloaded)
+            || self.live(&layout, Some(&owner)).await?.is_some()
+        {
+            return Ok(());
+        }
+        self.restore_update(&layout, &update).await
+    }
+
     /// A scheduled retry is safe to inhibit only when systemd has no
     /// process or job and the exact candidate still owns the unit.
     pub(in crate::service) async fn failed_activation_view(

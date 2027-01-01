@@ -5,7 +5,7 @@ use super::{Options, Result, STARTUP_TIMEOUT, Selection, automatic, refresh, soc
 use crate::update_cli::automatic::{self as updates, Status, Watch};
 use quip_runtime::{
     Client, RuntimePaths,
-    daemon_state::{is_connection_dropped, is_daemon_absent},
+    daemon_state::{is_connection_dropped, is_daemon_absent, rollback_start_failed},
 };
 use quip_types::{
     ClientAction, ClientRequest, CommandId, ErrorCode, PROTOCOL_VERSION, ServerResult,
@@ -23,6 +23,7 @@ use tokio::{
 };
 
 const RECORD: &str = "QUIP_CONNECT_PROBE_1 ";
+const FAILED_RESTART: &str = "QUIP_CONNECT_FAILED_RESTART_1 ";
 const WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -47,10 +48,16 @@ struct Report {
     // Keep the original, strict probe record readable by older clients.
     #[serde(skip)]
     build: Option<String>,
+    #[serde(skip)]
+    failed_restart: bool,
 }
 
 pub(super) async fn serve(paths: &RuntimePaths, probe: Probe) -> Result<()> {
     let report = inspect(paths, probe).await?;
+    // Older clients still need the build hint next to the final record.
+    if report.failed_restart {
+        println!("{FAILED_RESTART}{}", report.id);
+    }
     if let Some(build) = &report.build {
         println!("{}{} {build}", refresh::BUILD, report.id);
     }
@@ -102,17 +109,19 @@ async fn inspect(paths: &RuntimePaths, probe: Probe) -> Result<Report> {
         }
         Err(error) => return Err(super::remote::connection_error(paths, &error).into()),
     };
+    let status = if daemon.is_none() {
+        Status::Installing
+    } else {
+        updates::status(paths)
+    };
     Ok(Report {
         id: probe.probe_connect_v1,
         build: refresh::local_build().map(str::to_owned),
+        failed_restart: failed_restart(paths, status),
         socket,
         version: NonZeroU32::new(PROTOCOL_VERSION).expect("nonzero Quip protocol"),
         daemon,
-        status: if daemon.is_none() {
-            Status::Installing
-        } else {
-            updates::status(paths)
-        },
+        status,
     })
 }
 
@@ -127,7 +136,17 @@ fn parse(bytes: &[u8], id: CommandId) -> Result<Report> {
         return Err("Unexpected remote Quip protocol reply.".into());
     }
     socket_name(&report.socket)?;
-    report.build = refresh::build_hint(lines.next(), id);
+    let hint = lines.next();
+    report.build = refresh::build_hint(hint, id);
+    let prior = if report.build.is_some() {
+        lines.next()
+    } else {
+        hint
+    };
+    // Presentation only. The strict status remains Installing on both sides
+    // for compatibility checks, update scheduling and replacement safety.
+    report.failed_restart = report.status == Status::Installing
+        && prior.is_some_and(|line| line == format!("{FAILED_RESTART}{id}"));
     Ok(report)
 }
 
@@ -167,11 +186,16 @@ impl Report {
     }
 }
 
-fn phase(status: Status) -> &'static str {
+fn failed_restart(paths: &RuntimePaths, status: Status) -> bool {
+    status == Status::Installing && rollback_start_failed(paths)
+}
+
+fn phase(status: Status, failed_restart: bool) -> &'static str {
     match status {
         Status::Automatic => "waiting for the automatic update",
         Status::Building => "building Quip",
         Status::Queued => "update queued, waiting for idle",
+        Status::Installing if failed_restart => "update recovery · daemon start failed",
         Status::Installing => "installing Quip",
         Status::AwaitingActivation => "waiting for operator activation",
         Status::Disabled => "automatic updates are disabled",
@@ -214,7 +238,7 @@ pub(super) async fn negotiate(
                 requested = true;
                 updates::remote_changed(local);
             }
-            Some(status)
+            Some((status, failed_restart(local, status)))
         },
     )
     .await
@@ -227,7 +251,7 @@ async fn wait(
     expected: Option<PathBuf>,
     mut inspect: impl AsyncFnMut(Option<PathBuf>) -> Result<Report>,
     mut check: impl AsyncFnMut(PathBuf) -> Result<Duration>,
-    mut waiting_local: impl FnMut() -> Option<Status>,
+    mut waiting_local: impl FnMut() -> Option<(Status, bool)>,
 ) -> Result<Decision> {
     let started = Instant::now();
     let mut socket = expected;
@@ -252,23 +276,23 @@ async fn wait(
             return Err("The remote Quip installation changed during login.".into());
         }
         let need = report.need();
-        let (machine, status) = match need {
+        let (machine, status, failed_restart) = match need {
             Need::Ready => return Ok(Decision::Open(socket)),
             Need::Local => {
-                let Some(status) = waiting_local() else {
+                let Some((status, failed_restart)) = waiting_local() else {
                     return Ok(Decision::Replace);
                 };
-                ("Local Quip", status)
+                ("Local Quip", status, failed_restart)
             }
-            Need::Remote => ("Remote Quip", report.status),
+            Need::Remote => ("Remote Quip", report.status, report.failed_restart),
         };
+        let label = phase(status, failed_restart);
         if matches!(
             status,
             Status::Pinned | Status::Disabled | Status::Unmanaged | Status::AwaitingActivation
         ) {
             return Err(format!(
-                "{machine} is incompatible and {}. Install compatible versions on both machines.",
-                phase(status)
+                "{machine} is incompatible and {label}. Install compatible versions on both machines."
             )
             .into());
         }
@@ -276,18 +300,17 @@ async fn wait(
         if elapsed >= WAIT_LIMIT {
             return Err(format!("{machine} is still incompatible after {} minutes. Check the update with `quip doctor` on that machine.", WAIT_LIMIT.as_secs() / 60).into());
         }
-        if last != Some((machine, status)) || reported.elapsed() >= Duration::from_secs(30) {
+        if last != Some((machine, label)) || reported.elapsed() >= Duration::from_secs(30) {
             let cancel = if has_draft {
                 "Draft retained. Ctrl+C to discard and close."
             } else {
                 "Ctrl+C to cancel."
             };
             eprintln!(
-                "{machine} · {} · {}s elapsed · {cancel}",
-                phase(status),
+                "{machine} · {label} · {}s elapsed · {cancel}",
                 elapsed.as_secs()
             );
-            last = Some((machine, status));
+            last = Some((machine, label));
             reported = Instant::now();
         }
         if need == Need::Remote
@@ -353,16 +376,12 @@ pub(super) async fn select(
     Ok(endpoint)
 }
 
-fn notice(local: Option<Status>, remote: Option<Status>) -> Option<String> {
+fn notice(local: Option<&str>, remote: Option<&str>) -> Option<String> {
     match (local, remote) {
         (None, None) => None,
-        (Some(here), None) => Some(format!("Local · {}", phase(here))),
-        (None, Some(there)) => Some(format!("Remote · {}", phase(there))),
-        (Some(here), Some(there)) => Some(format!(
-            "Local · {} · Remote · {}",
-            phase(here),
-            phase(there)
-        )),
+        (Some(here), None) => Some(format!("Local · {here}")),
+        (None, Some(there)) => Some(format!("Remote · {there}")),
+        (Some(here), Some(there)) => Some(format!("Local · {here} · Remote · {there}")),
     }
 }
 
@@ -444,7 +463,7 @@ pub(super) fn watch(
                         | Status::Installing
                         | Status::AwaitingActivation
                 )
-                .then_some(report.status)
+                .then_some(phase(report.status, report.failed_restart))
             });
             let needs_local = report.as_ref().is_some_and(|r| r.need() == Need::Local);
             let changed = report.as_ref().is_some_and(|r| {
@@ -453,15 +472,18 @@ pub(super) fn watch(
                     && changes.observe(r.build.as_deref(), needs_local, refresh::local_build())
             });
             let here = local.clone();
-            let Ok((phase, checked)) = tokio::task::spawn_blocking(move || {
-                let phase = if needs_local || changed {
+            let Ok((status, local_label, checked)) = tokio::task::spawn_blocking(move || {
+                let status = if needs_local || changed {
                     Some(updates::status(&here))
                 } else {
                     updates::activity(&here)
                 };
                 let checked =
-                    changed && phase == Some(Status::Automatic) && updates::remote_changed(&here);
-                (phase, checked)
+                    changed && status == Some(Status::Automatic) && updates::remote_changed(&here);
+                let label = status
+                    .filter(|s| needs_local || *s != Status::Automatic)
+                    .map(|s| phase(s, failed_restart(&here, s)));
+                (status, label, checked)
             })
             .await
             else {
@@ -469,19 +491,16 @@ pub(super) fn watch(
             };
             if changed
                 && !matches!(
-                    phase,
+                    status,
                     Some(Status::Building | Status::Queued | Status::Installing)
                 )
             {
-                changes.attempted(!checked && phase == Some(Status::Automatic));
+                changes.attempted(!checked && status == Some(Status::Automatic));
             }
             let next = if checked {
                 Some("Remote Quip updated · checking for a local update…".into())
             } else {
-                notice(
-                    phase.filter(|s| needs_local || *s != Status::Automatic),
-                    remote,
-                )
+                notice(local_label, remote)
             };
             delay = if next.is_some() {
                 RETRY
@@ -511,6 +530,7 @@ mod tests {
         Report {
             id: CommandId::new(),
             build: None,
+            failed_restart: false,
             socket: "/remote/daemon.sock".into(),
             version,
             daemon: Some(version),
@@ -689,6 +709,61 @@ mod tests {
         assert!(!observed.ready_for_refresh());
     }
 
+    #[tokio::test]
+    async fn a_failed_restart_hint_labels_the_right_host_without_permitting_refresh() {
+        let (_root, paths) = fake_daemon::paths();
+        let service = paths.config.join("service");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(
+            service.join("update.json"),
+            r#"{"phase":"restoring","restart":true,"before":{"generation":4}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            service.join("owner.json"),
+            r#"{"generation":4,"pending":"start_failed","current":{"enabled":false,"inhibited":true}}"#,
+        )
+        .unwrap();
+        let daemon = fake_daemon::serve(&paths, |action| {
+            assert!(matches!(action, ClientAction::GetDisplayProfile));
+            Ok(ServerResult::DisplayProfile(None))
+        });
+        let id = CommandId::new();
+        let probe = Probe {
+            probe_connect_v1: id,
+            socket: Some(paths.socket()),
+        };
+        let reply = inspect(&paths, probe).await.unwrap();
+        assert_eq!(daemon.await.unwrap().len(), 1);
+        assert_eq!(reply.need(), Need::Ready);
+        assert!(reply.failed_restart);
+        let record = format!("{RECORD}{}\n", serde_json::to_string(&reply).unwrap());
+        let old = parse(record.as_bytes(), id).unwrap();
+        assert_eq!(old.status, Status::Installing);
+        assert!(!old.failed_restart && !old.ready_for_refresh());
+        let wrong = format!("{FAILED_RESTART}{}\n{record}", CommandId::new());
+        assert!(!parse(wrong.as_bytes(), id).unwrap().failed_restart);
+        for build in [
+            String::new(),
+            format!("{}{id} {}\n", refresh::BUILD, "a".repeat(40)),
+        ] {
+            let wire = format!("{FAILED_RESTART}{id}\n{build}{record}");
+            let parsed = parse(wire.as_bytes(), id).unwrap();
+            assert_eq!(parsed.build.is_some(), !build.is_empty());
+            assert!(parsed.failed_restart && !parsed.ready_for_refresh());
+            let failure = phase(parsed.status, parsed.failed_restart);
+            let normal = phase(Status::Installing, false);
+            assert_eq!(
+                notice(Some(normal), Some(failure)).unwrap(),
+                "Local · installing Quip · Remote · update recovery · daemon start failed"
+            );
+            assert_eq!(
+                notice(Some(failure), None).unwrap(),
+                "Local · update recovery · daemon start failed"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_handoff_never_switches_installations_or_retries_as_a_legacy_selection() {
         let expected = PathBuf::from("/original/daemon.sock");
@@ -782,7 +857,7 @@ mod tests {
             None,
             async |_| Ok(report(PROTOCOL_VERSION + 1, Status::Pinned)),
             async |_| panic!("remote must not change"),
-            || statuses.next().unwrap(),
+            || statuses.next().unwrap().map(|s| (s, false)),
         )
         .await
         .unwrap();
@@ -804,12 +879,12 @@ mod tests {
                 None,
                 async |_| Ok(report(version, status)),
                 async |_| panic!("no update allowed"),
-                || Some(status),
+                || Some((status, false)),
             )
             .await
             .unwrap_err()
             .to_string();
-            assert!(error.contains(machine) && error.contains(phase(status)));
+            assert!(error.contains(machine) && error.contains(phase(status, false)));
             assert_eq!(started.elapsed(), Duration::ZERO);
         }
         let started = Instant::now();
@@ -868,7 +943,11 @@ mod tests {
 
     #[test]
     fn notices_use_local_labels_and_clear_after_the_update() {
-        let text = notice(Some(Status::Building), Some(Status::Queued)).unwrap();
+        let text = notice(
+            Some(phase(Status::Building, false)),
+            Some(phase(Status::Queued, false)),
+        )
+        .unwrap();
         assert!(text.contains("Local · building") && text.contains("Remote · update queued"));
         assert_eq!(notice(None, None), None);
     }

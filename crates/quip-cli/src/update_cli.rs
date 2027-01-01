@@ -422,7 +422,13 @@ async fn update(
     if !before.installed {
         return Err("install a Quip user service before updating".into());
     }
-    if options.automatic && (!before.enabled || before.inhibited || !auto_enabled(&paths)) {
+    if options.automatic && !auto_enabled(&paths) {
+        return Ok(None);
+    }
+    if options.automatic && (!before.enabled || before.inhibited) {
+        if before.pending.is_some() {
+            running_cli.resume_failed_launchd_restart().await?;
+        }
         return Ok(None);
     }
     let discovery = Discovery {

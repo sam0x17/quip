@@ -1258,6 +1258,207 @@ async fn a_lost_journal_blocks_rollback_before_an_older_daemon_can_start() {
 }
 
 #[tokio::test]
+async fn launchd_resumes_a_failed_restart_without_publishing_the_candidate() {
+    for automatic in [false, true] {
+        let fixture = Fixture::new(true).await;
+        let layout = &fixture.daemon.layout;
+        let mut update = fixture.pending_update();
+        update.phase = Phase::Restoring;
+        let queue = crate::update_queue::UpdateQueue::open(&fixture.manager.spec.paths)
+            .unwrap()
+            .unwrap();
+        let approved = queue
+            .stage(None, &ownership::hash(CANDIDATE), |sha| {
+                fixture.manager.staged_update(sha)
+            })
+            .unwrap();
+        ownership::save_update(layout, &update).unwrap();
+        {
+            let mut state = fixture.daemon.state.lock().unwrap();
+            state.daemon = None;
+            state.fail_predecessor = true;
+            state.fail_disable_once = true;
+        }
+        // Exercise the actual failed activation, including the durable
+        // inhibition before launchctl had a chance to disable the job.
+        let error = fixture.manager.update().await.unwrap_err();
+        assert!(
+            error.to_string().contains("activation rollback incomplete"),
+            "{error}"
+        );
+        let owner = fixture.manifest();
+        assert_eq!(owner.pending.as_deref(), Some("start_failed"));
+        assert_eq!(
+            owner.operation_before.as_ref(),
+            Some(&update.before.current)
+        );
+        assert!(!owner.current.enabled && owner.current.inhibited);
+        assert!(ownership::read_update(layout).unwrap().is_some());
+        {
+            let mut state = fixture.daemon.state.lock().unwrap();
+            state.fail_predecessor = false;
+            state.failed_process_polls = 0;
+            state.enabled = !automatic;
+            state.actions.clear();
+        }
+        if automatic {
+            fixture.daemon.state.lock().unwrap().fail_disable_once = true;
+            assert!(
+                fixture
+                    .manager
+                    .resume_failed_launchd_restart()
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.manifest().pending.as_deref(), Some("stopping"));
+            fixture
+                .manager
+                .resume_failed_launchd_restart()
+                .await
+                .unwrap();
+        } else {
+            let error = fixture.manager.update().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("previous service generation restored"),
+                "{error}"
+            );
+        }
+        assert_eq!(fixture.manifest(), update.before);
+        assert!(ownership::read_update(layout).unwrap().is_none());
+        assert_eq!(
+            queue.pending_approval().unwrap(),
+            Some((approved.id, approved.sha256))
+        );
+        let state = fixture.daemon.state.lock().unwrap();
+        assert!(state.enabled && state.daemon.is_some());
+        assert_eq!(
+            state
+                .actions
+                .iter()
+                .filter(|a| matches!(a, Action::Start(_)))
+                .collect::<Vec<_>>(),
+            [&Action::Start(BEFORE.to_vec())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn launchd_rechecks_the_old_binary_after_an_interrupted_unload_or_enable() {
+    for starting in [false, true] {
+        let fixture = Fixture::new(true).await;
+        let layout = &fixture.daemon.layout;
+        let mut update = fixture.pending_update();
+        update.phase = Phase::Restoring;
+        let queue = crate::update_queue::UpdateQueue::open(&fixture.manager.spec.paths)
+            .unwrap()
+            .unwrap();
+        queue
+            .stage(None, &ownership::hash(CANDIDATE), |sha| {
+                fixture.manager.staged_update(sha)
+            })
+            .unwrap();
+        ownership::save_update(layout, &update).unwrap();
+        let mut owner = update.before.clone();
+        if starting {
+            owner.pending = Some("starting".into());
+            owner.operation_before = Some(owner.current.clone());
+        } else {
+            owner.current.enabled = false;
+            owner.current.inhibited = true;
+        }
+        ownership::save(layout, &owner).unwrap();
+        {
+            let mut state = fixture.daemon.state.lock().unwrap();
+            state.daemon = None;
+            state.enabled = false;
+            state.loaded = None;
+        }
+        let exe = &owner.current.executable;
+        fs::write(exe, b"changed").unwrap();
+        assert!(
+            fixture
+                .manager
+                .resume_failed_launchd_restart()
+                .await
+                .is_err()
+        );
+        assert!(fixture.manager.update().await.is_err());
+        assert_eq!(fixture.manifest(), owner);
+        assert!(fixture.daemon.state.lock().unwrap().actions.is_empty());
+        fs::write(exe, BEFORE).unwrap();
+        fixture
+            .manager
+            .resume_failed_launchd_restart()
+            .await
+            .unwrap();
+        assert_eq!(fixture.manifest(), update.before);
+        assert!(ownership::read_update(layout).unwrap().is_none());
+        assert!(queue.has_pending().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn launchd_recovery_requires_the_original_rollback_and_queue() {
+    let fixture = Fixture::new(true).await;
+    let layout = &fixture.daemon.layout;
+    let mut update = fixture.pending_update();
+    update.phase = Phase::Restoring;
+    let mut owner = update.before.clone();
+    owner.operation_before = Some(owner.current.clone());
+    owner.current.enabled = false;
+    owner.current.inhibited = true;
+    owner.pending = Some("start_failed".into());
+    ownership::save(layout, &owner).unwrap();
+    let queue = crate::update_queue::UpdateQueue::open(&fixture.manager.spec.paths)
+        .unwrap()
+        .unwrap();
+    queue
+        .stage(None, &ownership::hash(CANDIDATE), |sha| {
+            fixture.manager.staged_update(sha)
+        })
+        .unwrap();
+    // A failed standalone start has no update authorizing a restart.
+    fixture.daemon.state.lock().unwrap().daemon = None;
+    fixture
+        .manager
+        .resume_failed_launchd_restart()
+        .await
+        .unwrap();
+    assert_eq!(fixture.manifest(), owner);
+    ownership::save_update(layout, &update).unwrap();
+    // The stored generation matches, but its history has changed.
+    owner.previous = Some(update.candidate.clone());
+    ownership::save(layout, &owner).unwrap();
+    assert!(
+        fixture
+            .manager
+            .resume_failed_launchd_restart()
+            .await
+            .is_err()
+    );
+    assert!(fixture.manager.update().await.is_err());
+    assert_eq!(fixture.manifest(), owner);
+    owner.previous = None;
+    ownership::save(layout, &owner).unwrap();
+    queue
+        .claim(|sha| fixture.manager.staged_update(sha))
+        .unwrap()
+        .unwrap()
+        .complete()
+        .unwrap();
+    fixture
+        .manager
+        .resume_failed_launchd_restart()
+        .await
+        .unwrap();
+    assert_eq!(fixture.manifest(), owner);
+    assert!(fixture.daemon.state.lock().unwrap().actions.is_empty());
+    assert!(ownership::read_update(layout).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn interrupted_predecessor_restart_preserves_the_original_policy_across_retries() {
     for phase in [
         Some("start_failed"),

@@ -18,28 +18,47 @@ pub(super) struct Report {
     pub brief: String,
 }
 
-pub(super) async fn observe(
+#[derive(Default)]
+pub(super) struct Recent<'a> {
+    pub details: String,
+    pub output: Option<(NodeId, &'a str)>,
+    pub update: Option<&'a str>,
+}
+
+pub(super) async fn observe<'a>(
     journal: &dyn Journal,
     session: SessionId,
-    projection: &NativeProjection,
+    projection: &'a NativeProjection,
     cwd: &Path,
     covered: &[CheckpointTool],
-) -> (String, Report, Option<PathBuf>) {
-    let recent = calls(projection);
-    if recent.is_empty() && covered.is_empty() {
+) -> (Recent<'a>, Report, Option<PathBuf>) {
+    let actions = calls(projection);
+    if actions.is_empty() && covered.is_empty() {
         return Default::default();
     }
     let ids = covered
         .iter()
         .map(|call| call.call_id.clone())
-        .chain(recent.iter().map(|call| call.id.to_owned()))
+        .chain(actions.iter().map(|call| call.id.to_owned()))
         .collect();
     let receipts = journal
         .checkpoint_tools(session, ids)
         .await
         .unwrap_or_default();
-    let (ledger, project) = describe(&recent, &receipts, cwd);
-    (outcomes(covered, &receipts), ledger, project)
+    let (ledger, project) = describe(&actions, &receipts, cwd);
+    (recent(projection, covered, &receipts), ledger, project)
+}
+
+pub(super) fn recent<'a>(
+    projection: &'a NativeProjection,
+    covered: &[CheckpointTool],
+    receipts: &[ToolSummary],
+) -> Recent<'a> {
+    Recent {
+        details: outcomes(covered, receipts),
+        output: shell_report(projection, covered, receipts),
+        update: last_update(projection, covered),
+    }
 }
 
 struct Call<'a> {
@@ -157,10 +176,64 @@ pub(super) fn covered(
     saved
 }
 
+/// The newest operation may have a follow-up answer. Never search past a
+/// newer call, even one we cannot show. Only use a whole native text block.
+pub(super) fn latest_shell(projection: &NativeProjection) -> Option<(usize, &str, &str)> {
+    let group = super::recent_groups(projection).next()?;
+    let index = group.end_exclusive.checked_sub(1)?;
+    let id = group.tool_call_ids.last()?;
+    let request = projection.messages.get(group.start)?;
+    let result = projection.messages.get(index)?;
+    if !group.complete
+        || request.role != Role::Assistant
+        || result.role != Role::Tool
+        || projection.provenance.get(group.start)
+            != Some(&Provenance::new(MessageOrigin::Assistant))
+        || projection.provenance.get(index) != Some(&Provenance::new(MessageOrigin::ToolResult))
+        || result.tool_call_id.as_ref() != Some(id)
+        || !request.content.iter().any(|block| {
+            matches!(block,
+                ContentBlock::ToolCall { call_id, name, .. } if call_id == id && name == "bash"
+            )
+        })
+    {
+        return None;
+    }
+    match result.content.as_slice() {
+        [ContentBlock::Text { text, item: None }] if !text.is_empty() => Some((index, id, text)),
+        _ => None,
+    }
+}
+
+/// Match the exact result omitted from this checkpoint, never a pointer
+/// inherited from the previous one or a provisional background response.
+fn shell_report<'a>(
+    projection: &'a NativeProjection,
+    covered: &[CheckpointTool],
+    receipts: &[ToolSummary],
+) -> Option<(NodeId, &'a str)> {
+    let newest = covered.first()?;
+    let (index, id, text) = latest_shell(projection)?;
+    if newest.name != "bash"
+        || newest.call_id != id
+        || projection.message_source_ids().nth(index)? != newest.result
+    {
+        return None;
+    }
+    let row = receipts
+        .iter()
+        .find(|row| row.call_id == id && row.name == "bash")?;
+    (row.state == ToolState::Settled
+        && !row.uncertain
+        && row.job.is_none()
+        && row.exit_code.is_some())
+    .then_some((newest.result, text))
+}
+
 /// Keep the visible statement immediately before a final, summarized
 /// operation. Never quote hidden reasoning, tool arguments or a partial
 /// update. Older plans can have been superseded by later messages.
-pub(super) fn last_update<'a>(
+fn last_update<'a>(
     projection: &'a NativeProjection,
     covered: &[CheckpointTool],
 ) -> Option<&'a str> {
@@ -554,8 +627,14 @@ mod tests {
         let details = outcomes(&covered(&projection, None), &receipts);
         let claim = "Saved it. ".repeat(30);
         let secrets = crate::redact::SecretRedactor::default();
-        let show =
-            |budget, update, ledger| render(&details, update, ledger, None, &secrets, budget, 4096);
+        let show = |budget, update, ledger| {
+            let evidence = Recent {
+                details: details.clone(),
+                update,
+                output: None,
+            };
+            render(evidence, ledger, None, &secrets, budget, 4096)
+        };
         let totals = "Recent tool results in this session — successful edits 0, successful writes 0, 0 shell calls with exit code 0, errors or refusals 1, unconfirmed 0.";
         let (prior, links) = show(4096, None, (totals, ""));
         let (_, with_update) = show(4096, Some(&claim), (totals, ""));
@@ -616,6 +695,46 @@ mod tests {
             describe(&calls(&projection), &receipts, cwd).1,
             Some(cwd.join("repo/src"))
         );
+    }
+
+    #[test]
+    fn delivered_mail_keeps_the_last_shell_report_but_a_real_call_displaces_it() {
+        let (mut projection, rows) = sample(&[("bash", "status"), ("agent_mail_read", "")]);
+        let report =
+            |p: &NativeProjection| shell_report(p, &covered(p, None), &rows).map(|(id, _)| id);
+        assert_eq!(report(&projection), None);
+        projection.provenance[3] = Provenance::new(MessageOrigin::Mail);
+        let result = projection.message_source_ids().nth(1).unwrap();
+        assert_eq!(report(&projection), Some(result));
+        projection.provenance[3] = Provenance::new(MessageOrigin::Imported);
+        assert_eq!(report(&projection), None);
+    }
+
+    #[test]
+    fn the_last_shell_report_requires_a_fresh_visible_result_and_settled_receipt() {
+        let (mut projection, mut rows) = sample(&[("bash", "first"), ("bash", "last")]);
+        let links = covered(&projection, None);
+        assert_eq!(
+            shell_report(&projection, &links, &rows),
+            Some((links[0].result, "private command output"))
+        );
+        assert!(shell_report(&projection, &links[1..], &rows).is_none());
+        assert!(shell_report(&projection, &links, &rows[..1]).is_none());
+        rows[1].job = Some(JobId::new());
+        assert!(shell_report(&projection, &links, &rows).is_none());
+        rows[1].job = None;
+        rows[1].uncertain = true;
+        assert!(shell_report(&projection, &links, &rows).is_none());
+        rows[1].uncertain = false;
+        projection.provenance[3].edited_by = Some(NodeId::new());
+        assert!(shell_report(&projection, &links, &rows).is_none());
+        projection.provenance[3] = Provenance::new(MessageOrigin::Imported);
+        assert!(shell_report(&projection, &links, &rows).is_none());
+        projection.provenance[3] = Provenance::new(MessageOrigin::ToolResult);
+        projection.messages[3]
+            .content
+            .push(ContentBlock::thinking("hidden"));
+        assert!(shell_report(&projection, &links, &rows).is_none());
     }
 
     #[test]

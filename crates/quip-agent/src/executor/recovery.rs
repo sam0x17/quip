@@ -37,9 +37,10 @@ impl Receipts {
         }
         write!(hint, "\n[Quip] This run since compaction (confirmed edit/write changes to MEMORY.md={notes}, \
             other files={files}, foreground commands exiting zero={shells}). \
-            Earlier actions are excluded. Plans, notes and exit codes alone cannot confirm completion. \
-            Before saving or reporting success, verify files, commits and remote refs. Use only verified hashes. \
-            Correct unsupported notes. Check uncertain effects before retrying. Continue unfinished work.").unwrap();
+            Earlier actions are excluded. Exit codes alone cannot confirm completion. \
+            Check original results in read_history before retrying, saving or reporting disputed claims. \
+            Verify files, commits and remote refs. Use only verified hashes. Correct unsupported notes. \
+            Leave unknown outcomes open. Continue unfinished work.").unwrap();
     }
 }
 

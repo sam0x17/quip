@@ -193,6 +193,33 @@ pub fn daemon_transition(paths: &RuntimePaths) -> DaemonTransition {
     }
 }
 
+/// Display hint only. The service recorded a failed restart of the previous
+/// generation during rollback. Recovery can itself be in progress, so keep
+/// the ordinary update waits and never infer failure from elapsed time.
+pub fn rollback_start_failed(paths: &RuntimePaths) -> bool {
+    if paths.is_remote() {
+        return false;
+    }
+    let service = paths.config.join("service");
+    let Some(owner) = read_record(&service.join("owner.json")) else {
+        return false;
+    };
+    if owner["pending"] != "start_failed"
+        || owner["current"]["enabled"].as_bool() != Some(false)
+        || owner["current"]["inhibited"].as_bool() != Some(true)
+    {
+        return false;
+    }
+    let Some(generation) = owner["generation"].as_u64() else {
+        return false;
+    };
+    read_record(&service.join("update.json")).is_some_and(|update| {
+        update["phase"] == "restoring"
+            && update["restart"].as_bool() == Some(true)
+            && update["before"]["generation"].as_u64() == Some(generation)
+    })
+}
+
 pub(crate) const BUILD_NOTICE: &str = "source-update-building.lock";
 
 /// A best-effort local footer indicator. This file has no part in
@@ -598,6 +625,35 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_a_failed_rollback_restart_changes_the_update_notice() {
+        let (_root, paths) = directories();
+        let marker = paths.config.join("service/update.json");
+        let write = |phase: &str, generation: u64| {
+            fs::write(
+                &marker,
+                json!({"phase":phase, "restart":true, "before":{"generation":generation}})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        write("restoring", 4);
+        owner(&paths, json!("starting"), true, false);
+        assert!(!rollback_start_failed(&paths));
+        owner(&paths, json!("start_failed"), false, true);
+        assert!(rollback_start_failed(&paths));
+        assert_eq!(
+            daemon_transition(&paths),
+            DaemonTransition::Updating { revision: None }
+        );
+        write("restoring", 3);
+        assert!(!rollback_start_failed(&paths));
+        write("applying", 4);
+        assert!(!rollback_start_failed(&paths));
+        fs::remove_file(marker).unwrap();
+        assert!(!rollback_start_failed(&paths));
     }
 
     #[test]
