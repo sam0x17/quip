@@ -5,9 +5,10 @@
 //! the levels or efforts of one model, saved under its full ID. Each choice
 //! saves at once and returns to the first page.
 
-use super::{Effect, ListPage, Modal, Mode};
-use crate::{app::models::level_description, transcript::safe_text};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use super::{Editor, Effect, ListPage, Modal, Mode, SEARCH_LIMIT};
+use crate::app::{input, models::level_description};
+use crate::{keymap::Action::TuiEditorDeleteCharBackward, transcript::safe_text};
+use crossterm::event::KeyEvent;
 use quip_runtime::model_select::locale_compare;
 use quip_types::{ChatModel, ChatModelState, ReasoningLevel};
 
@@ -82,7 +83,7 @@ impl Model {
 /// page's filter.
 pub(super) struct Models {
     models: Vec<Model>,
-    filter: String,
+    pub(super) filter: Editor,
 }
 
 impl Models {
@@ -122,17 +123,21 @@ impl Models {
         });
         Self {
             models,
-            filter: String::new(),
+            filter: Editor::new(),
         }
     }
 
     /// The positions of the models the filter keeps, best match first, or
     /// every model in order without a filter.
     fn shown(&self) -> Vec<usize> {
-        quip_types::fuzzy::fuzzy_filter((0..self.models.len()).collect(), &self.filter, |&index| {
-            let model = &self.models[index];
-            format!("{} [{}]", model.label, model.provider)
-        })
+        quip_types::fuzzy::fuzzy_filter(
+            (0..self.models.len()).collect(),
+            self.filter.text(),
+            |&index| {
+                let model = &self.models[index];
+                format!("{} [{}]", model.label, model.provider)
+            },
+        )
     }
 
     /// The first page's rows: the models the filter keeps, then the row
@@ -199,25 +204,27 @@ impl Modal {
         matches!(self.mode, Mode::Models) && !self.level_models().is_empty()
     }
 
+    pub(super) fn changed_model_filter(&mut self) {
+        self.selected = 0;
+        // A click before the next draw still refers to the previous model list.
+        self.hit_rows.clear();
+    }
+
     /// Typing and Backspace edit the filter and select the first match.
     pub(super) fn models_key(&mut self, key: KeyEvent, keys: &crate::keymap::Keymap) -> bool {
         let Some(models) = self.levels.as_mut() else {
             return false;
         };
-        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
-        if models.models.is_empty() {
+        let action = keys
+            .matches(TuiEditorDeleteCharBackward, &key)
+            .then_some(TuiEditorDeleteCharBackward);
+        if models.models.is_empty() || (action.is_none() && input::printable(key).is_none()) {
             return false;
         }
-        match key.code {
-            _ if keys.matches(crate::keymap::Action::TuiEditorDeleteCharBackward, &key) => {
-                models.filter.pop();
-                self.selected = 0;
-            }
-            KeyCode::Char(character) if plain && !character.is_control() => {
-                models.filter.push(character);
-                self.selected = 0;
-            }
-            _ => return false,
+        let before = models.filter.revision;
+        input::edit_bounded(&mut models.filter, key, action, SEARCH_LIMIT);
+        if models.filter.revision != before {
+            self.changed_model_filter();
         }
         true
     }
@@ -246,7 +253,7 @@ impl Modal {
             let filter = self
                 .levels
                 .as_ref()
-                .map_or("", |models| models.filter.as_str());
+                .map_or("", |models| models.filter.text());
             vec![
                 "A model's level replaces the default thinking level for chats on that model."
                     .to_owned(),

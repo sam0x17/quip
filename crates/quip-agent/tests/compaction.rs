@@ -4162,10 +4162,39 @@ async fn project_facts_survive_omissions_and_follow_corrections_across_reloads()
 
 #[tokio::test]
 async fn a_full_recap_retries_the_same_segment_before_losing_earlier_work() {
-    let task = "- [archive] Verify the offline copy.";
+    full_recap_retry(
+        "Check the offline archive.",
+        "## Pending work\n- [archive] Verify the offline copy.",
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_recap_retries_before_losing_a_standing_rule_without_open_tasks() {
+    full_recap_retry(
+        "Keep all files private.",
+        "## Standing user instructions\n- [files] Keep all files private.",
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_recap_preserves_the_next_step_when_only_its_task_name_would_fit() {
+    // Enough room for the task name and a pointer to history, but the
+    // actual next step would be lost without a more concise recap.
+    full_recap_retry(
+        "Check both builds, then compare releases.",
+        "## Pending work\n- [builds] ACTIVE Both builds passed. Compare the two release artifacts before deploying.",
+        64,
+    ).await;
+}
+
+async fn full_recap_retry(prompt: &str, section: &str, spare: usize) {
     let mut history = nodes(vec![NodePayload::Message(Message::text(
         Role::User,
-        "Check the offline archive.",
+        prompt,
     ))]);
     for round in 0..3 {
         if round == 1 {
@@ -4190,13 +4219,11 @@ async fn a_full_recap_retries_the_same_segment_before_losing_earlier_work() {
         .unwrap()
         .unwrap();
         let replies = match round {
-            0 => vec![format!(
-                "## Pending work\n{task}\n\nWaiting for the volume."
-            )],
+            0 => vec![format!("{section}\n\nWaiting for the volume.")],
             1 => {
                 let bytes = (plan.maximum_summary_tokens * 8 / 9) as usize;
                 // The response size check also charges a newline.
-                vec!["s".repeat(bytes - 1), "Dates checked.".to_string()]
+                vec!["s".repeat(bytes - spare), "Dates checked.".to_string()]
             }
             _ => vec!["Still waiting.".to_string()],
         };
@@ -4216,7 +4243,7 @@ async fn a_full_recap_retries_the_same_segment_before_losing_earlier_work() {
         }
         append(&mut history, saved.into_payload());
         let rebuilt = project_native(&history).unwrap();
-        assert!(rebuilt.checkpoint_summary.unwrap().contains(task));
+        assert!(rebuilt.checkpoint_summary.unwrap().contains(section));
     }
 }
 

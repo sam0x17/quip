@@ -402,6 +402,32 @@ fn carry_pending<'a>(
     incomplete
 }
 
+// A long recap can displace a standing instruction or reduce the next
+// step to a bare task name. Try a shorter recap if it would save more
+// of the section. Use the real selection order and count only entries
+// still in force after corrections and withdrawals. When the window
+// shrinks, reserve at most half the remaining budget for each section.
+// A short recap can leave more space and never needs a retry.
+fn reserve_section<T>(
+    room: &mut usize,
+    prose: usize,
+    limit: u64,
+    fill: impl FnOnce(&mut usize) -> T,
+) -> Result<T, CompactionError> {
+    let available = (*room).max((*room + prose) / 2);
+    let mut free = available;
+    let result = fill(&mut free);
+    let needed = available - free;
+    if needed > *room {
+        return Err(CompactionError::SummaryTooLarge {
+            tokens: byte_tokens(bytes_within(limit) + (needed - *room) as u64),
+            limit,
+        });
+    }
+    *room -= needed;
+    Ok(result)
+}
+
 fn carry<'a>(heading: &str, prior: Vec<Entry<'a>>, entries: &mut Vec<Entry<'a>>, room: &mut usize) {
     // Withdrawals block the old key but consume no space in the new list.
     let mut retired = Vec::new();
@@ -625,29 +651,13 @@ pub(super) fn merge_checked(
     if used == 0 {
         room = room.saturating_add(2);
     }
-    carry(RULES, old.rules, &mut next.rules, &mut room);
-    // A reply can fit by itself but displace tasks the summarizer
-    // omitted. Ask for a shorter recap when that can save more keys.
-    // If the window shrinks, demanding space for every key could
-    // require an empty recap. Limit the reservation to half the space
-    // after rules. The ordinary merge can use all remaining space.
-    if !next.rest.is_empty() {
-        let available = (room + next.rest.len()) / 2;
-        let mut needed = PENDING.len() + 2;
-        for (_, task) in key_order(&tasks, active).take(MAX_TASKS) {
-            needed += pending_bytes(task);
-            if needed > available {
-                break;
-            }
-            if needed > room {
-                return Err(CompactionError::SummaryTooLarge {
-                    tokens: byte_tokens((cap + (needed - room)) as u64),
-                    limit,
-                });
-            }
-        }
-    }
-    let mut missing = carry_pending(tasks, &mut next.pending, &mut room, active) || next.incomplete;
+    let prose = next.rest.len();
+    reserve_section(&mut room, prose, limit, |free| {
+        carry(RULES, old.rules, &mut next.rules, free)
+    })?;
+    let mut missing = reserve_section(&mut room, prose, limit, |free| {
+        carry_pending(tasks, &mut next.pending, free, active)
+    })? || next.incomplete;
     // Reported outcomes are context, never tool receipts or standing rules.
     // An unverified completion can wait for review. A cancellation
     // matched to the user's own words must never reopen for lack of space.
@@ -703,6 +713,26 @@ mod tests {
 
     fn merge(previous: &str, complete: String, limit: u64, user_turns: &[&str]) -> String {
         merge_checked(previous, complete, limit, user_turns, &[]).unwrap()
+    }
+
+    #[test]
+    fn recap_reservations_respect_corrections_withdrawals_and_smaller_windows() {
+        let old = format!("{RULES}\n- [share] Keep all project files private.");
+        let rule = "Share the final report with Alex.";
+        let new = format!("{RULES}\n- [share] {rule}");
+        let limit = 512;
+        let cap = bytes_within(limit) as usize;
+        let draft = format!("{new}\n\n{}", "s".repeat(cap - new.len() - 2));
+        assert_eq!(merge(&old, draft.clone(), limit, &[rule]), draft);
+        let withdrawal = "Remove the sharing rule.";
+        let cancel = format!("{RULES}\n- [share] RETIRED {withdrawal}");
+        let recap = "s".repeat(cap - cancel.len() - 2);
+        assert_eq!(
+            merge(&old, format!("{cancel}\n\n{recap}"), limit, &[withdrawal]),
+            recap
+        );
+        // A previous rule can be larger than the entire new window.
+        assert_eq!(merge(&old, "Next.".into(), 40, &[]), "Next.");
     }
 
     #[test]

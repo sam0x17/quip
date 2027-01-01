@@ -43,12 +43,27 @@ impl App {
         if self.interrupt_blocked() {
             return String::new();
         }
-        self.keymap.hints.instruction(AppInterrupt, "cancel")
+        // Manual summaries take priority over the editor's paste key.
+        if self.compaction.is_some() || self.branch_summary_working() {
+            return self.keymap.hints.instruction(AppInterrupt, "cancel");
+        }
+        match self.chat_interrupt() {
+            "" => String::new(),
+            key => format!(" ({key} to cancel)"),
+        }
     }
 
     pub(super) const STEER_NOW: &str = "interrupt and send now";
 
-    pub(super) fn turn_interrupt_hint(&self) -> &str {
+    fn chat_hints(&self) -> &crate::keymap::ChatHints {
+        self.keymap.chat_hints(
+            self.fullscreen,
+            self.connection.is_some() && self.ssh_keybindings.is_some(),
+            self.switching,
+        )
+    }
+
+    fn chat_interrupt(&self) -> &str {
         if self.tree.is_some()
             || self.saved.open()
             || self.stream.open()
@@ -56,7 +71,11 @@ impl App {
         {
             return "";
         }
-        match self.keymap.text(AppInterrupt) {
+        &self.chat_hints().interrupt
+    }
+
+    pub(super) fn turn_interrupt_hint(&self) -> &str {
+        match self.chat_interrupt() {
             "escape" => "esc",
             other => other,
         }
@@ -88,7 +107,7 @@ impl App {
             };
             controls = format!("{interrupt} to {action}");
         }
-        let exit = self.keymap.text(AppExit);
+        let exit = &self.chat_hints().exit;
         if !self.anonymous.active()
             && self.editor.is_empty()
             && self.attachments.is_empty()

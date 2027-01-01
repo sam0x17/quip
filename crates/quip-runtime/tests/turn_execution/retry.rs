@@ -404,28 +404,71 @@ async fn restart_interrupts_a_scheduled_retry_without_a_request_and_resume_clear
 
 #[tokio::test]
 async fn resume_after_a_checkpoint_delivers_queued_steering_before_the_follow_up() {
-    Box::pin(resume_after_checkpoint(false)).await;
+    Box::pin(resume_after_checkpoint(CheckpointCase::Automatic)).await;
 }
 
 #[tokio::test]
 async fn resume_after_a_capacity_checkpoint_skips_the_partial_attempt_before_it() {
-    Box::pin(resume_after_checkpoint(true)).await;
+    Box::pin(resume_after_checkpoint(CheckpointCase::Partial)).await;
 }
 
-async fn resume_after_checkpoint(partial: bool) {
+#[tokio::test]
+async fn consecutive_checkpoints_keep_earlier_work_and_deliver_new_steering_on_resume() {
+    Box::pin(resume_after_checkpoint(CheckpointCase::Repeated)).await;
+}
+
+#[tokio::test]
+async fn a_permission_note_on_a_settled_result_does_not_delay_steering_after_compaction() {
+    Box::pin(resume_after_checkpoint(CheckpointCase::Permission)).await;
+}
+
+#[tokio::test]
+async fn a_permission_notice_after_a_checkpoint_still_delivers_steering_on_resume() {
+    for compact_again in [false, true] {
+        Box::pin(resume_after_checkpoint(CheckpointCase::Notice {
+            compact_again,
+        }))
+        .await;
+    }
+}
+
+enum CheckpointCase {
+    Automatic,
+    Partial,
+    Repeated,
+    Permission,
+    Notice { compact_again: bool },
+}
+
+async fn resume_after_checkpoint(case: CheckpointCase) {
     const QUESTION: &str = "What did the listing show?";
     const LATER: &str = "Check the docs after this turn.";
     const DRAFT: &str = "Discarded partial answer.";
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    let (daemon, mut client, _store) = settings::context_daemon(&fixture, &endpoint).await;
+    let edited = matches!(case, CheckpointCase::Permission);
+    let notice = matches!(case, CheckpointCase::Notice { .. });
+    let (mut daemon, mut client, store) = if edited || notice {
+        let store = permissions_live::saved(&fixture, endpoint.clone(), AgentPermissions::FULL);
+        let (daemon, client) = Box::pin(permissions_live::start(&fixture, &store)).await;
+        (daemon, client, store)
+    } else {
+        settings::context_daemon(&fixture, &endpoint).await
+    };
     let session = fixture.session(&mut client).await;
-    let run = settings::turn(&mut client, &session, "List the files.").await;
-    let (mut call, _) = request(&listener).await;
+    let prompt = "Keep the files private.\nList the files and report the count.";
+    let run = settings::turn(&mut client, &session, prompt).await;
+    let (mut call, _) = Box::pin(request(&listener)).await;
     let list = tool("list", "ls", json!({}));
-    if partial {
+    if edited {
+        permissions_live::set_permissions(&store, permissions_live::NO_SHELL);
         reply(&mut call, &list).await;
-        let (mut attempt, _) = request(&listener).await;
+        let (mut attempt, request) = Box::pin(request(&listener)).await;
+        assert!(!permissions_live::advertised(&request, "bash"));
+        reject_capacity(&mut attempt).await;
+    } else if !matches!(case, CheckpointCase::Automatic) {
+        reply(&mut call, &list).await;
+        let (mut attempt, _) = Box::pin(request(&listener)).await;
         let draft = delta(json!({"content": DRAFT}), Value::Null);
         let error = r#"data: {"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
         reply(&mut attempt, &(draft + error + "\n\n")).await;
@@ -433,14 +476,19 @@ async fn resume_after_checkpoint(partial: bool) {
         let long = delta(json!({"content":settings::long_answer()}), Value::Null);
         reply(&mut call, &(long + &list)).await;
     }
-    let (mut summary, body) = request(&listener).await;
+    let (mut summary, body) = Box::pin(request(&listener)).await;
     assert!(settings::summarizes(&body));
     assert!(!body["messages"].to_string().contains(DRAFT));
-    agents::say(&mut summary, "Directory listing complete.").await;
+    const RULE: &str = "- [privacy] Keep the files private.";
+    const WORK: &str = "- [count] Report the file count.";
+    let recap = format!(
+        "## Standing user instructions\n{RULE}\n\n## Pending work\n{WORK}\n\nDirectory listing complete."
+    );
+    agents::say(&mut summary, &recap).await;
 
     // Hold the first parent request open. The checkpoint is the only
     // projected message, and neither queued input has reached the model.
-    let (held, body) = request(&listener).await;
+    let (mut held, body) = Box::pin(request(&listener)).await;
     assert!(
         body["messages"]
             .to_string()
@@ -457,7 +505,13 @@ async fn resume_after_checkpoint(partial: bool) {
     let tools = invocations(&mut client, run.id).await;
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].state, ToolState::Settled);
-    if partial {
+    if edited {
+        assert!(nodes.iter().any(|node| matches!(
+            node.payload,
+            NodePayload::ContextEdit { target, replacement: Some(_) }
+                if Some(target) == tools[0].result_node_id
+        )));
+    } else if !matches!(case, CheckpointCase::Automatic) {
         // History records this failure between the settled tool and the
         // checkpoint. It is neither an answer nor a new queue delivery.
         let diagnostic = &nodes[nodes.len() - 2];
@@ -469,21 +523,88 @@ async fn resume_after_checkpoint(partial: bool) {
                     && content.as_slice() == [ContentBlock::text(DRAFT)]
         ));
     }
+    // A permission change after the checkpoint has to go in a
+    // standalone note. The next restart can also put the note behind
+    // another checkpoint. Later recaps omit the rule and the task.
+    let repeats = match case {
+        // Ten checkpoints cross a history page during recovery.
+        CheckpointCase::Repeated => 9,
+        CheckpointCase::Notice { compact_again } => usize::from(compact_again),
+        _ => 0,
+    };
+    if notice {
+        permissions_live::set_permissions(&store, permissions_live::NO_SHELL);
+    }
+    for _ in 0..repeats.max(usize::from(notice)) {
+        drop(client);
+        crash(&fixture, daemon).await;
+        drop(held);
+        (daemon, client) = if notice {
+            Box::pin(permissions_live::start(&fixture, &store)).await
+        } else {
+            fixture.start(&endpoint).await
+        };
+        resume_interrupted(&mut client, &run).await;
+        let (mut attempt, body) = Box::pin(memory::wire(&listener)).await;
+        if notice {
+            assert!(!permissions_live::advertised(&body, "bash"));
+            assert!(
+                body["messages"]
+                    .to_string()
+                    .contains("[Quip] Agent permissions changed.")
+            );
+            let nodes = history(&mut client, session.active_branch).await;
+            assert!(matches!(&nodes.last().unwrap().payload,
+                NodePayload::CustomMessage { kind, display: false, .. } if kind == "quip_permissions"
+            ));
+            if repeats == 0 {
+                held = attempt;
+                break;
+            }
+        }
+        reject_capacity(&mut attempt).await;
+        let (mut summary, body) = Box::pin(memory::wire(&listener)).await;
+        assert!(settings::summarizes(&body));
+        agents::say(&mut summary, "Directory listing complete.").await;
+        let (next, body) = Box::pin(memory::wire(&listener)).await;
+        let wire = body["messages"].to_string();
+        assert!(wire.contains(RULE));
+        assert!(wire.contains(WORK));
+        held = next;
+    }
+    let nodes = history(&mut client, session.active_branch).await;
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| matches!(n.payload, NodePayload::Compaction { .. }))
+            .count(),
+        repeats + 1
+    );
+    let current = get_run(&mut client, run.id).await;
     for (kind, text) in [
         (QueuedInputKind::Steering, QUESTION),
         (QueuedInputKind::FollowUp, LATER),
     ] {
-        queue_modes::queue(&mut client, &session, &run, kind, text).await;
+        queue_modes::queue(&mut client, &session, &current, kind, text).await;
     }
     drop(client);
     crash(&fixture, daemon).await;
     drop(held);
 
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (daemon, mut client) = if edited || notice {
+        Box::pin(permissions_live::start(&fixture, &store)).await
+    } else {
+        fixture.start(&endpoint).await
+    };
     resume_interrupted(&mut client, &run).await;
-    let (mut parent, body) = memory::wire(&listener).await;
+    let (mut parent, body) = Box::pin(memory::wire(&listener)).await;
+    if edited || notice {
+        assert!(!permissions_live::advertised(&body, "bash"));
+    }
     let wire = body["messages"].to_string();
     assert!(wire.contains("Directory listing complete."));
+    assert!(wire.contains(RULE));
+    assert!(wire.contains(WORK));
     assert!(!wire.contains(DRAFT));
     assert_eq!(wire.matches(QUESTION).count(), 1);
     assert_eq!(
@@ -493,7 +614,7 @@ async fn resume_after_checkpoint(partial: bool) {
     );
     assert!(!wire.contains(LATER));
     agents::say(&mut parent, "No files.").await;
-    let (mut follow_up, body) = request(&listener).await;
+    let (mut follow_up, body) = Box::pin(request(&listener)).await;
     let wire = body["messages"].to_string();
     assert_eq!(wire.matches(QUESTION).count(), 1);
     assert_eq!(wire.matches(LATER).count(), 1);

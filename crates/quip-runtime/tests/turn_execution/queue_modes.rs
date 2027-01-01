@@ -673,12 +673,31 @@ async fn mail_after_capacity_recovery_still_cannot_advance_past_unanswered_steer
     Box::pin(steering_order(Tail::CompactedMail)).await;
 }
 
+#[tokio::test]
+async fn mail_staged_after_a_checkpoint_cannot_hide_an_unanswered_question_on_restart() {
+    Box::pin(steering_order(Tail::LateMail)).await;
+}
+
 #[derive(Clone, Copy)]
 enum Tail {
     Advice,
     Intervention,
     Mail,
     CompactedMail,
+    LateMail,
+}
+
+impl Tail {
+    fn observer_enabled(self) -> bool {
+        matches!(self, Self::Advice | Self::Intervention)
+    }
+}
+
+async fn send_report(client: &mut Client, session: &Session, run: &Run) {
+    let item = external_mail::letter(session.id, REPORT, false);
+    let receipt = external_mail::accepted(external_mail::deliver(client, &item).await);
+    assert_eq!(receipt.disposition, ExternalDisposition::Queued);
+    assert_eq!(receipt.run_id, Some(run.id));
 }
 
 // Keep the HTTP receive buffer out of each arm of the restart fixture.
@@ -708,7 +727,7 @@ async fn deliver_first(
 ) {
     use super::agents::say;
 
-    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    let observer_enabled = tail.observer_enabled();
     if observer_enabled {
         // The third group triggers a progress review.
         for id in ["one", "two"] {
@@ -719,11 +738,8 @@ async fn deliver_first(
     let (mut call, parent) = wire(listener).await;
     let steering = QueuedInputKind::Steering;
     queue(client, session, run, steering, FIRST).await;
-    if !observer_enabled {
-        let item = external_mail::letter(session.id, REPORT, false);
-        let receipt = external_mail::accepted(external_mail::deliver(client, &item).await);
-        assert_eq!(receipt.disposition, ExternalDisposition::Queued);
-        assert_eq!(receipt.run_id, Some(run.id));
+    if matches!(tail, Tail::Mail | Tail::CompactedMail) {
+        send_report(client, session, run).await;
     }
     let action = if matches!(tail, Tail::Advice) {
         let path = observer::memory_path(&parent);
@@ -744,7 +760,7 @@ async fn deliver_first(
         let response = match tail {
             Tail::Advice => "ADVISE Answer the project question.",
             Tail::Intervention => "INTERVENE Answer the project question.",
-            Tail::Mail | Tail::CompactedMail => unreachable!(),
+            Tail::Mail | Tail::CompactedMail | Tail::LateMail => unreachable!(),
         };
         say(&mut review, response).await;
     }
@@ -760,7 +776,7 @@ async fn answer_in_order(
 ) {
     use super::{agents::say, permissions_live::advertised};
 
-    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    let observer_enabled = tail.observer_enabled();
     assert!(advertised(&body, "read"));
     let messages = body["messages"].to_string();
     assert_eq!(messages.matches(FIRST).count(), 1);
@@ -799,7 +815,7 @@ async fn steering_order(tail: Tail) {
     let (listener, endpoint) = listener().await;
     let (mut daemon, mut client, store) = Box::pin(start_ordered(&fixture, &endpoint)).await;
     let session = fixture.session(&mut client).await;
-    let observer_enabled = !matches!(tail, Tail::Mail | Tail::CompactedMail);
+    let observer_enabled = tail.observer_enabled();
     if observer_enabled {
         observer::enable(&mut client, session.id).await;
     }
@@ -827,10 +843,10 @@ async fn steering_order(tail: Tail) {
         assert!(messages.contains(FIRST));
         if observer_enabled {
             assert!(messages.contains("Observer intervention: Answer the project question."));
-        } else {
+        } else if !matches!(tail, Tail::LateMail) {
             external_mail::model_mail(&previous, REPORT);
         }
-        let held = if matches!(tail, Tail::CompactedMail) {
+        let held = if matches!(tail, Tail::CompactedMail | Tail::LateMail) {
             let mut call = held;
             reject_capacity(&mut call).await;
             let (mut summary, body) = wire(&listener).await;
@@ -838,12 +854,39 @@ async fn steering_order(tail: Tail) {
             say(&mut summary, "Checked the note.").await;
             let (retry, body) = wire(&listener).await;
             assert!(advertised(&body, "read"));
-            external_mail::model_mail(&body, REPORT);
-            retry
+            if matches!(tail, Tail::LateMail) {
+                // The first question has already been folded into the
+                // checkpoint. Stage mail on resume, then restart again
+                // before the parent can answer either one.
+                send_report(&mut client, &session, &run).await;
+                drop(client);
+                crash(&fixture, daemon).await;
+                drop(retry);
+                (daemon, client) = Box::pin(restart_saved(&fixture, &endpoint, &store, &run)).await;
+                let (staged, body) = wire(&listener).await;
+                external_mail::model_mail(&body, REPORT);
+                let nodes = history(&mut client, session.active_branch).await;
+                assert!(matches!(
+                    &nodes[nodes.len() - 2].payload,
+                    NodePayload::Compaction {
+                        first_kept: None,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    nodes.last().unwrap().payload,
+                    NodePayload::AgentMail { .. }
+                ));
+                staged
+            } else {
+                external_mail::model_mail(&body, REPORT);
+                retry
+            }
         } else {
             held
         };
-        queue(&mut client, &session, &run, steering, SECOND).await;
+        let current = get_run(&mut client, run.id).await;
+        queue(&mut client, &session, &current, steering, SECOND).await;
         drop(client);
         crash(&fixture, daemon).await;
         drop(held);

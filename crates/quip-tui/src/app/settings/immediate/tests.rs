@@ -1,14 +1,14 @@
 use super::super::super::tests::{
     attached, chat_model_update, claude_state, key, model_state, on_claude, sent_change,
 };
-use super::super::{MainRow, Modal, Mode};
+use super::super::{MainRow, Modal, Mode, SEARCH_LIMIT};
 use super::*;
 use crate::network::trust::Read;
 use crate::settings::{
     Draft, PreferenceFuture, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Snapshot,
     Source,
 };
-use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use quip_runtime::RuntimePaths;
 use quip_types::ChatModelChange;
 use ratatui::style::Style;
@@ -1514,6 +1514,75 @@ async fn the_models_page_filters_and_pages_through_the_models() {
     press(&mut app, KeyCode::Enter, &actions);
     assert!(matches!(modal(&app).mode, Mode::Models));
     assert_eq!(context(&app)[2], "Type to filter the models.");
+}
+
+#[tokio::test]
+async fn editing_the_model_filter_invalidates_clicks_until_the_next_draw() {
+    let (mut app, host) = levels_open(None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.editor.set_text("keep draft").unwrap();
+    for paste in [false, true] {
+        press(&mut app, KeyCode::Down, &actions);
+        let row = screen(&mut app, 100)
+            .iter()
+            .position(|line| line.contains("qwen-abliterated"))
+            .unwrap() as u16;
+        assert!(modal(&app).clickable_at(4, row));
+        if paste {
+            app.event(Event::Paste("std\nlocal".into()), &actions);
+        } else {
+            for ch in "std".chars() {
+                press(&mut app, KeyCode::Char(ch), &actions);
+            }
+        }
+        assert_eq!(modal(&app).selected, 0);
+        assert_eq!(
+            options(&app),
+            ["qwen-standard [local]: default", "Back to settings"]
+        );
+        // The previous first row now points at another model.
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &actions,
+        );
+        assert!(matches!(modal(&app).mode, Mode::Models));
+        let query = if paste { "std local" } else { "std" };
+        assert_eq!(modal(&app).input_editor().unwrap().0.text(), query);
+        screen(&mut app, 100);
+        press(&mut app, KeyCode::Enter, &actions);
+        assert!(matches!(modal(&app).mode, Mode::ModelLevel(2)));
+        app.event(Event::Paste("ignore".into()), &actions);
+        press(&mut app, KeyCode::Esc, &actions);
+        assert_eq!(modal(&app).input_editor().unwrap().0.text(), query);
+        screen(&mut app, 100);
+        for _ in 0..query.len() {
+            press(&mut app, KeyCode::Backspace, &actions);
+        }
+        assert!(modal(&app).hit_rows.is_empty());
+    }
+    assert_eq!(app.editor.text(), "keep draft");
+    assert!(!app.preference_writes.saving());
+    assert!(host.writes().is_empty() && messages.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_model_filter_rejects_oversized_pastes_and_keys_without_truncation() {
+    let (mut app, _) = levels_open(None);
+    let (actions, _) = mpsc::channel(4);
+    let prefix = "a".repeat(SEARCH_LIMIT - 2);
+    app.event(Event::Paste(prefix.clone()), &actions);
+    app.event(Event::Paste("x界".into()), &actions);
+    press(&mut app, KeyCode::Char('界'), &actions);
+    assert_eq!(modal(&app).input_editor().unwrap().0.text(), prefix);
+    app.event(Event::Paste("xy".into()), &actions);
+    let query = modal(&app).input_editor().unwrap().0.text();
+    assert_eq!(query.len(), SEARCH_LIMIT);
+    assert!(query.ends_with("xy"));
 }
 
 #[tokio::test]

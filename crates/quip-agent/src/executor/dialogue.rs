@@ -1,7 +1,7 @@
 //! A running tool keeps its original owner and journal lease. A question
 //! can use the idle model without splitting a tool group in saved history.
 use super::*;
-use crate::context::NodeContribution;
+use crate::context::{NodeContribution, Unanswered};
 use crate::untrusted::{MessageOrigin, Provenance};
 use quip_store::ToolDialogue;
 
@@ -18,6 +18,76 @@ pub(super) enum QueuedReply {
     CheckedEmpty,
     Delivered,
     Due,
+}
+
+enum Delivery {
+    Settled,
+    Unanswered,
+    Other,
+}
+
+// Look through consecutive checkpoints and diagnostics to the last real
+// delivery. A checkpoint follows its retained messages in the journal,
+// even though the parent sees those messages after the summary.
+async fn last_delivery(
+    journal: &dyn Journal,
+    loaded: &LoadedContext,
+    checkpoint: Option<NodeId>,
+) -> quip_store::Result<Delivery> {
+    // A single read usually suffices. For a longer chain, follow verified
+    // parents in small pages instead of walking from the head each time.
+    let mut covered = checkpoint.is_some();
+    let mut prior = journal.read_branch(loaded.branch.id, checkpoint, 1).await?;
+    while let Some(last) = prior.last() {
+        for node in &prior {
+            match &node.payload {
+                NodePayload::Message(message) if covered => {
+                    return Ok(match message.role {
+                        Role::Tool | Role::Assistant => Delivery::Settled,
+                        Role::User => Delivery::Unanswered,
+                        Role::System => Delivery::Other,
+                    });
+                }
+                NodePayload::CustomMessage {
+                    kind,
+                    display: false,
+                    ..
+                } if kind == quip_store::TOOL_DIALOGUE_CONTINUE
+                    && (covered
+                        || Some(node.id) == loaded.projection.message_source_ids().last()) =>
+                {
+                    return Ok(Delivery::Settled);
+                }
+                // After compaction there may be no retained tool result
+                // to edit. A standalone permission note changes the tools
+                // on offer, never who is owed the next reply.
+                NodePayload::CustomMessage {
+                    kind,
+                    display: false,
+                    ..
+                } if kind == PERMISSIONS_NOTE => covered = true,
+                // Mail has a synthetic call and result, neither a parent reply.
+                NodePayload::AgentMail { .. } if covered => {}
+                NodePayload::Compaction { first_kept, .. } if covered || first_kept.is_some() => {}
+                // A permission change can append a replacement tool result.
+                // Replacing content leaves its original role and delivery intact.
+                NodePayload::ContextEdit {
+                    replacement: Some(_),
+                    ..
+                }
+                | NodePayload::InterruptedAssistant { .. }
+                | NodePayload::SystemPatch(_) => {}
+                _ => return Ok(Delivery::Other),
+            }
+        }
+        let Some(parent) = last.parent else {
+            break;
+        };
+        prior = journal
+            .history_page(&loaded.branch, Some(last.id), parent, 8)
+            .await?;
+    }
+    Ok(Delivery::Other)
 }
 
 impl QueuedReply {
@@ -43,16 +113,26 @@ impl QueuedReply {
         {
             let delivery = delivery();
             // A review can reopen this boundary before dispatch. On restart
-            // only the projection remembers a question behind advice or mail.
+            // a question behind advice or mail may already be summarized.
             // A direct /observer question already has its own responder.
             if !retry_output
                 && delivery.steering == QueueMode::OneAtATime
                 && matches!(origin, Some(MessageOrigin::Mail | MessageOrigin::Observer))
-                && projection
-                    .unanswered_users()
-                    .any(|index| !projection.asks_observer_at(index))
             {
-                return Ok(None);
+                for item in projection.unanswered_tail() {
+                    match item {
+                        Unanswered::User(index) if projection.asks_observer_at(index) => {}
+                        Unanswered::User(_) => return Ok(None),
+                        Unanswered::Checkpoint(id) => {
+                            if matches!(
+                                last_delivery(journal, loaded, Some(id)).await?,
+                                Delivery::Unanswered
+                            ) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
             }
             return Ok(Some((InputBoundary::Request, delivery)));
         }
@@ -61,44 +141,14 @@ impl QueuedReply {
         // the latter, even in one-at-a-time mode.
         let checkpoint = origin == Some(MessageOrigin::Checkpoint);
         if checkpoint || (!first_attempt && origin == Some(MessageOrigin::QuipNotice)) {
-            // The continuation after dialogue during a tool can be the
-            // last message itself, or just behind the checkpoint.
-            let tail = projection.message_source_ids().last();
-            let mut before = if checkpoint { tail } else { None };
-            loop {
-                let prior = journal.read_branch(loaded.branch.id, before, 1).await?;
-                let Some(node) = prior.first() else {
-                    break;
-                };
-                match &node.payload {
-                    NodePayload::Message(Message {
-                        role: Role::Tool | Role::Assistant,
-                        ..
-                    }) if checkpoint => return Ok(Some((InputBoundary::Recheck, delivery()))),
-                    NodePayload::CustomMessage {
-                        kind,
-                        display: false,
-                        ..
-                    } if kind == quip_store::TOOL_DIALOGUE_CONTINUE
-                        && (checkpoint || Some(node.id) == tail) =>
-                    {
-                        return Ok(Some((InputBoundary::Recheck, delivery())));
-                    }
-                    // A checkpoint retaining dialogue precedes it in the
-                    // projection but follows it in the journal.
-                    NodePayload::Compaction {
-                        first_kept: Some(_),
-                        ..
-                    } if !checkpoint => before = Some(node.id),
-                    // Diagnostics and system patches did not reach the model
-                    // as a new message. Look at the preceding delivery.
-                    NodePayload::InterruptedAssistant { .. } | NodePayload::SystemPatch(_) => {
-                        before = Some(node.id);
-                    }
-                    _ => break,
-                }
-            }
-            return Ok(None);
+            let id = projection
+                .message_source_ids()
+                .last()
+                .filter(|_| checkpoint);
+            return Ok(
+                matches!(last_delivery(journal, loaded, id).await?, Delivery::Settled)
+                    .then(|| (InputBoundary::Recheck, delivery())),
+            );
         }
         // On resume even an empty queue may follow an unanswered delivery.
         // Only a fresh prompt can safely take later arrivals during recovery.

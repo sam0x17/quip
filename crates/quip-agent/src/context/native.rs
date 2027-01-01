@@ -104,6 +104,13 @@ pub struct UnreadMail {
     pub excerpt: Option<Message>,
 }
 
+/// A checkpoint can conceal a delivery. Only the journal knows whether
+/// it was followed by an answer, so keep it distinct from a real prompt.
+pub(crate) enum Unanswered {
+    User(usize),
+    Checkpoint(NodeId),
+}
+
 impl NativeProjection {
     /// A final open tool group can be completed by a later result. Any
     /// other issue requires rebuilding all diagnostics from the journal.
@@ -132,10 +139,17 @@ impl NativeProjection {
         text
     }
 
+    pub(crate) fn unanswered_users(&self) -> impl Iterator<Item = usize> + '_ {
+        self.unanswered_tail().map_while(|item| match item {
+            Unanswered::User(index) => Some(index),
+            Unanswered::Checkpoint(_) => None,
+        })
+    }
+
     /// Unanswered user messages, newest first. Each mail source includes
     /// both a synthetic assistant call and a result. Neither answers the
     /// user. Stops and output cutoffs separate deliveries.
-    pub(crate) fn unanswered_users(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn unanswered_tail(&self) -> impl Iterator<Item = Unanswered> + '_ {
         let mut index = self.messages.len();
         let mut found = false;
         let mut sources = self.sources.iter().enumerate().rev();
@@ -171,15 +185,17 @@ impl NativeProjection {
                 {
                     continue;
                 }
+                if index == 0 && self.checkpoint_summary.is_some() {
+                    return Some(Unanswered::Checkpoint(source.node_id));
+                }
                 if source.message_count != 1
-                    || (index == 0 && self.checkpoint_summary.is_some())
                     || self.messages[index].role != Role::User
                     || origin.is_some_and(|origin| origin != MessageOrigin::User)
                 {
                     break;
                 }
                 found = true;
-                return Some(index);
+                return Some(Unanswered::User(index));
             }
             None
         })

@@ -19,7 +19,9 @@ use crate::capacity::{
     probe::{
         Abort, Answer, Clock, GuardRejection, MacContract, MacSample, MacWatch, OracleError,
         TimeBudget,
-        contract::{GATE_WINDOW, MAC_ABORT_FREE_PERCENT, mac_probe_with_reserve},
+        contract::{
+            GATE_WINDOW, MAC_ABORT_FREE_PERCENT, gate_window_complete, mac_probe_with_reserve,
+        },
         mac_start_gate,
         search::{
             MAC_CALIBRATION_TOKENS, MAC_DECODE_FLOOR, MAC_EXTRA_CALIBRATION_TOKENS, MacResult,
@@ -136,6 +138,15 @@ fn abort_reason(abort: &Abort) -> &'static str {
         Abort::Footprint { .. } => "Memory limit reached",
         _ => "Check interrupted",
     }
+}
+
+/// Keep the shortest suffix that covers the entire quiet window. With
+/// real sampler jitter the first reading can fall just before the cutoff.
+pub(super) fn retry_window(samples: &[MacSample]) -> &[MacSample] {
+    let start = (0..samples.len())
+        .rfind(|&i| gate_window_complete(&samples[i..]))
+        .unwrap_or_default();
+    &samples[start..]
 }
 
 /// What may follow a request. The search is cloned for timing only.
@@ -446,12 +457,7 @@ where
             .collect(MAC_RETRY_WAIT)
             .await
             .ok_or_else(|| End::interrupted(&cx.cancel))?;
-        let end = samples.last().map(|sample| sample.at).unwrap_or_default();
-        let recent: Vec<MacSample> = samples
-            .into_iter()
-            .filter(|sample| end.saturating_sub(sample.at) <= GATE_WINDOW)
-            .collect();
-        mac_start_gate(&recent).map_err(|refusal| {
+        mac_start_gate(retry_window(&samples)).map_err(|refusal| {
             End::Deferred(
                 super::DeferReason::MemoryPressure,
                 format!("{refusal}. Close memory-heavy apps and run `quip probe`."),
@@ -500,21 +506,25 @@ where
             };
             session.observe_prompt(cx.recorder.prompt_observer());
             let budget_bytes = self.state.budget_bytes;
-            let (stepped, ordinary) = if self.state.checking.is_some() {
+            // A low free level can coincide with the load exceeding its
+            // own budget. Check the peak before blaming another workload.
+            let (stepped, ordinary, peak) = if self.state.checking.is_some() {
                 let staged = mac_budget_with_reserve(
                     self.inputs.memory_bytes,
                     self.inputs.os_reserve_percent,
                 );
                 let mut watch = RowWatch::new(initial, budget_bytes, staged);
                 let result = stepper.step(&mut watch, session.load()).await;
+                let peak = watch.peak_bytes();
                 if let Stepped::Done(Ok(loaded)) = &result {
                     self.state.row_load = Some(watch.loaded(loaded.guard_ceiling_bytes)?);
                 }
-                (result, None)
+                (result, None, Some(peak))
             } else {
                 let mut watch = MacWatch::new(MacContract { budget_bytes }, initial);
                 let result = stepper.step(&mut watch, session.load()).await;
-                (result, Some(watch.summary()))
+                let summary = watch.summary();
+                (result, Some(summary), summary.peak.map(|peak| peak.bytes))
             };
             let mut step = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
             step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
@@ -552,7 +562,7 @@ where
                     if self.state.checking.is_none() {
                         self.state.steps.push(step);
                     }
-                    let kind = classify_abort(&abort, None, self.state.budget_bytes);
+                    let kind = classify_abort(&abort, peak, budget_bytes);
                     if kind == AbortKind::Foreign && !retried {
                         retried = true;
                         self.wait_for_quiet(stepper, cx, &abort).await?;

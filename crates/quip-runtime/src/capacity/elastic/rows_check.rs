@@ -483,6 +483,10 @@ impl RowWatch {
         watch
     }
 
+    pub(crate) fn peak_bytes(&self) -> u64 {
+        self.high.bytes
+    }
+
     pub(crate) fn loaded(self, guard_bytes: Option<u64>) -> Result<RowLoad, End> {
         // The load oracle reports the lowest guard reading across warmup.
         // Check even peaks which have subsided by the time it returns.
@@ -561,12 +565,17 @@ impl StepWatch for RowWatch {
     type Sample = MacSample;
 
     fn current_abort(&mut self) -> Option<Abort> {
-        StepWatch::current_abort(&mut self.step).or_else(|| self.baseline_abort.clone())
+        self.baseline_abort
+            .clone()
+            .or_else(|| StepWatch::current_abort(&mut self.step))
     }
 
     fn observe(&mut self, sample: MacSample) -> Option<Abort> {
         let abort = self.check(&sample);
-        self.step.observe(sample).or(abort)
+        let step_abort = self.step.observe(sample);
+        // A missing reading must still fail the check when the same
+        // sample shows low free memory and could otherwise cause a retry.
+        abort.or(step_abort)
     }
 
     fn cancelled(&mut self, at: Duration) {
@@ -1815,6 +1824,14 @@ mod tests {
 
     #[test]
     fn one_unreadable_sample_blocks_rows_even_at_a_batch_boundary() {
+        // An unreadable baseline must not qualify for a pressure retry.
+        let mut initial = reading();
+        initial.free_percent = Some(11);
+        initial.footprint = None;
+        assert_eq!(
+            test_watch(initial).current_abort(),
+            Some(Abort::Unreadable(Reading::Footprint))
+        );
         for fault in 0..8 {
             let mut bad = reading();
             match fault {

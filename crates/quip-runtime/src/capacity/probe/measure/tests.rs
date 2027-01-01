@@ -197,6 +197,8 @@ struct MacWorld {
     first_stop: Option<std::time::Instant>,
     rows: Option<(u8, u64)>,
     start_fault: Option<(usize, MacStartFault)>,
+    /// A low free level on this load and its reported peak, if readable.
+    load_pressure: Option<(usize, Option<u64>)>,
     refuse_stop_at: Option<usize>,
 }
 
@@ -234,13 +236,25 @@ impl Sampler for MacSampler {
     fn sample(&mut self) -> MacSample {
         let mut world = lock(&self.0);
         world.clock.advance(Duration::from_millis(250));
-        let footprint = world.running.map(|_| {
+        let mut footprint = world.running.map(|_| {
             let current = world.pending.take().unwrap_or(world.current);
             ProcessFootprint {
                 current_bytes: current,
                 lifetime_max_bytes: Some(world.lifetime),
             }
         });
+        let mut free_percent = world.script.free_percent;
+        if world.loaded
+            && let Some((load, peak)) = world.load_pressure
+            && load == world.loads
+        {
+            world.load_pressure = None;
+            free_percent = 11;
+            footprint = peak.map(|bytes| ProcessFootprint {
+                current_bytes: world.current,
+                lifetime_max_bytes: Some(bytes),
+            });
+        }
         let neighbor = if std::mem::take(&mut world.neighbor_loading) {
             Neighbor::Running {
                 loaded_models: 0,
@@ -252,7 +266,7 @@ impl Sampler for MacSampler {
         };
         MacSample {
             at: world.clock.now(),
-            free_percent: Some(world.script.free_percent),
+            free_percent: Some(free_percent),
             swap_used_bytes: Some(0),
             engine: world.running.map(|_| MAC_PID),
             footprint,
@@ -471,6 +485,7 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
         first_stop: None,
         rows: None,
         start_fault: None,
+        load_pressure: None,
         refuse_stop_at: None,
     }));
     let measurement = MacMeasurement::new(
@@ -2440,6 +2455,84 @@ async fn a_mac_pass_well_inside_the_budget_steps_up_once_while_time_allows() {
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
     assert_eq!(validations(&probe.world), [581_632]);
+}
+
+#[test]
+fn the_mac_retry_window_keeps_the_reading_at_or_just_before_the_cutoff() {
+    use crate::capacity::probe::mac_start_gate;
+
+    for interval in [250, 251] {
+        let mut samples: Vec<_> = (0..=120)
+            .map(|i| MacSample {
+                at: Duration::from_millis(i * interval),
+                free_percent: Some(80),
+                swap_used_bytes: Some(0),
+                engine: None,
+                footprint: None,
+                neighbor: Neighbor::Absent,
+            })
+            .collect();
+        // Forty intervals cover 10 or 10.04 seconds. Older pressure
+        // has cleared, but pressure at the boundary must prevent a retry.
+        samples[79].free_percent = Some(49);
+        assert!(mac_start_gate(mac::retry_window(&samples)).is_ok());
+        samples[80].free_percent = Some(49);
+        let refusal = mac_start_gate(mac::retry_window(&samples)).unwrap_err();
+        assert_eq!(refusal.failures, [GateFailure::FreeMemory { percent: 49 }]);
+    }
+}
+
+#[tokio::test]
+async fn low_free_memory_cannot_retry_an_unsafe_mac_load() {
+    let script = MacScript::default();
+    let over = Some(script.budget() + MIB);
+    // Load 1 measures ordinary capacity. Load 2 checks the fixed rows,
+    // which also require an uninterrupted series of footprint readings.
+    for (load, peak) in [(1, over), (2, over), (2, None)] {
+        let (_root, state) = state();
+        let target = mac_target(InstancePolicy::Pinned(1), None);
+        let previous = previous_receipt(&state, &target);
+        let mut probe = mac_probe(script.clone(), target.instances, false);
+        {
+            let mut world = lock(&probe.world);
+            world.rows = (load == 2).then_some((2, 32_768));
+            world.load_pressure = Some((load, peak));
+        }
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-unsafe-load", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        let world = lock(&probe.world);
+        assert!(world.load_pressure.is_none());
+        assert_eq!(world.starts.len(), load);
+        assert!(world.running.is_none());
+    }
+}
+
+#[tokio::test]
+async fn low_free_memory_retries_a_mac_load_within_budget_after_a_quiet_window() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Pinned(1), None);
+    let script = MacScript::default();
+    let budget = script.budget();
+    let mut probe = mac_probe(script, target.instances, false);
+    lock(&probe.world).load_pressure = Some((1, Some(budget)));
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-safe-load", target),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(lock(&probe.world).loads, 2);
 }
 
 #[tokio::test]

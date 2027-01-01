@@ -274,9 +274,11 @@ const EDITIONS: &[&[&str]] = &[
         "Quip checks for new messages after waiting for a busy model or compacting history.",
         "The status bar shows when interrupting will send a queued message right away.",
         "A job notice no longer displaces your screenshot during automatic compaction.",
-        "One-at-a-time messages stay separate across observer reviews and mail.",
+        "One-at-a-time messages stay separate across reviews, mail and restarts.",
+        "Quip can ask for a shorter recap to keep standing instructions in view.",
+        "Paste a model name to filter Thinking per model in Settings.",
         "Linux clients can stay connected when a container hides their process group.",
-        "On Mac, concurrency checks now track memory pressure from the start of model loading.",
+        "On Mac, probes check peak memory during model loading before retrying.",
     ],
 ];
 

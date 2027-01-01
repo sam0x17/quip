@@ -1457,8 +1457,24 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Resuming after several compactions checks for your next message even
+  when permissions changed before or after the last recap. In one-at-a-time
+  mode, mail that arrives after compaction leaves the second question
+  queued until the first gets a response.
+
+- Quip can ask for a shorter recap to preserve the next step of an
+  unfinished task. It also protects standing instructions after work finishes.
+
+- In Settings, you can paste a model name into the Thinking per model
+  filter. Changing the filter clears click targets from the previous list.
+
+- The Mac memory probe accepts a full quiet interval when readings fall
+  between clock ticks. It checks the peak memory used during a model load
+  before retrying after a low-memory warning.
+
 - The working status and queue now agree on when Esc will interrupt
-  the current response and send a queued message immediately.
+  the current response and send a queued message immediately. When
+  shortcuts overlap, the hints show which keys can interrupt or detach.
 
 - Fullscreen performance traces now include image writes and the final
   terminal flush. Failed writes no longer count as completed frames.

@@ -33,6 +33,14 @@ pub(crate) struct Keymap {
     platform: Platform,
     bindings: Vec<Binding>,
     pub(crate) hints: Hints,
+    // One pair per combination of fullscreen, SSH login and chat switch.
+    chat_hints: Arc<[OnceLock<ChatHints>; 8]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ChatHints {
+    pub(crate) interrupt: String,
+    pub(crate) exit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +104,7 @@ impl Keymap {
             platform,
             bindings,
             hints,
+            chat_hints: Arc::default(),
         }
     }
 
@@ -156,6 +165,53 @@ impl Keymap {
                 KeyCode::Char('j') if event.modifiers.is_empty() => Some(Action::TuiSelectDown),
                 KeyCode::Char('k') if event.modifiers.is_empty() => Some(Action::TuiSelectUp),
                 _ => None,
+            }
+        })
+    }
+
+    /// Only advertise keys that reach their action in the chat editor
+    /// with the menu closed. Manual compaction has its own dispatch order.
+    pub(crate) fn chat_hints(&self, fullscreen: bool, ssh: bool, switching: bool) -> &ChatHints {
+        use Action::*;
+        use actions::Context;
+        let index =
+            usize::from(fullscreen) | (usize::from(ssh) << 1) | (usize::from(switching) << 2);
+        self.chat_hints[index].get_or_init(|| {
+            let label = |target| {
+                let claimed = order::CHAT
+                    .iter()
+                    .copied()
+                    .take_while(|&action| action != target)
+                    .filter(|&action| match action {
+                        AppSshLogin => ssh,
+                        AppSuspend | AppInterrupt => true,
+                        TuiAltScreenSearch => fullscreen,
+                        _ if switching => false,
+                        _ => match action.info().context {
+                            Context::Select => false,
+                            Context::AltScreen => fullscreen,
+                            _ => true,
+                        },
+                    })
+                    .flat_map(|action| self.keys(action))
+                    .chain(std::iter::once(&*DEBUG_KEY))
+                    .flat_map(|key| key.presses(&self.platform))
+                    .collect::<key::PressSet>();
+                let keys = self
+                    .keys(target)
+                    .iter()
+                    .filter(|key| {
+                        key.presses(&self.platform)
+                            .next()
+                            .is_some_and(|press| !claimed.contains(press))
+                    })
+                    .map(KeyId::raw)
+                    .collect::<Vec<_>>();
+                key::format_key_text(&keys.join("/"), self.platform.darwin, false)
+            };
+            ChatHints {
+                interrupt: label(AppInterrupt),
+                exit: label(AppExit),
             }
         })
     }

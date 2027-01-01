@@ -1030,6 +1030,75 @@ fn interrupt_hints_agree_with_the_action_for_the_first_queued_message() {
 }
 
 #[test]
+fn interrupt_hints_skip_keys_claimed_by_clipboard_paste() {
+    use super::super::tests::drawn_screen;
+    use crate::keymap::{
+        Action::{AppClipboardPasteImage, AppInterrupt},
+        Keymap,
+    };
+
+    let (mut app, _, _) = streaming();
+    let (tx, mut rx) = mpsc::channel(2);
+    let bind =
+        |keys| Keymap::test_bindings(&[(AppInterrupt, keys), (AppClipboardPasteImage, "f3")]);
+    app.set_keymap(bind("f3"));
+    app.preview.as_mut().unwrap().phase = TurnPhase::Compacting;
+    let screen = drawn_screen(&mut app, 120, 32);
+    assert!(screen.contains("Auto-compacting"), "{screen}");
+    assert!(!screen.contains("f3 to cancel"), "{screen}");
+    app.set_keymap(bind("f3 f4"));
+    assert!(drawn_screen(&mut app, 120, 32).contains("f4 to cancel"));
+    app.preview.as_mut().unwrap().phase = TurnPhase::Generating;
+    app.set_keymap(bind("f3"));
+    assert!(!drawn_screen(&mut app, 120, 32).contains("send now"));
+    assert!(!app.turn_label("Working", None, 120).contains("interrupt"));
+    app.key(key(KeyCode::F(3), KeyModifiers::NONE), &tx);
+    assert!(app.attachments.paste.take().is_some());
+    assert!(rx.try_recv().is_err());
+
+    app.set_keymap(bind("f3 f4"));
+    let hint = "f4 to interrupt and send now";
+    let screen = drawn_screen(&mut app, 120, 32);
+    assert!(screen.contains(&format!("(press {hint})")), "{screen}");
+    assert!(app.turn_label("Working", None, 120).contains(hint));
+    app.key(key(KeyCode::F(4), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
+}
+
+#[test]
+fn interrupt_hints_follow_legacy_aliases_and_active_viewport_keys() {
+    use crate::keymap::{
+        Action::{AppClipboardPasteImage, AppInterrupt},
+        Keymap,
+    };
+
+    let (mut app, _, _) = streaming();
+    let hint = |app: &App| app.turn_label("Working", None, 120);
+    app.set_keymap(Keymap::test_bindings(&[(AppClipboardPasteImage, "ctrl+[")]));
+    assert!(!hint(&app).contains("interrupt"));
+    app.set_keymap(Keymap::test_bindings(&[(AppInterrupt, "pageUp")]));
+    app.fullscreen = false;
+    assert!(hint(&app).contains("pageUp to interrupt and send now"));
+    app.fullscreen = true;
+    assert!(!hint(&app).contains("interrupt"));
+
+    // Interrupt also wins over detach when both are bound to Ctrl+D.
+    app.set_keymap(Keymap::test_bindings(&[(AppInterrupt, "ctrl+d")]));
+    let label = hint(&app);
+    assert!(
+        label.contains("ctrl+d to interrupt and send now"),
+        "{label}"
+    );
+    assert!(
+        !label.contains("close") && !label.contains("detach"),
+        "{label}"
+    );
+    let (tx, mut rx) = mpsc::channel(2);
+    assert!(!app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
+}
+
+#[test]
 fn inspecting_live_output_hides_the_send_now_hint_until_escape_closes_it() {
     use super::super::tests::drawn_screen;
 

@@ -18,11 +18,11 @@ mod system;
 pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
 pub use mail::{owed_reply_notice, whole_mail};
-pub(crate) use native::is_quip_custom_kind;
 pub use native::{
     MailBody, NativeProjection, NodeContribution, ProjectionBuilder, ReplyNotices, UnreadMail,
     project_native,
 };
+pub(crate) use native::{Unanswered, is_quip_custom_kind};
 pub use notices::ImportNotice;
 pub use system::{
     CUSTOM_PROMPT_SECTION, DEFAULT_SYSTEM_PROMPT, SYSTEM_OVERRIDE_SECTION, SectionCache,

@@ -478,6 +478,9 @@ impl Modal {
         if matches!(self.mode, Mode::Main) && self.result.is_none() {
             return Some((&self.search, "settings-search"));
         }
+        if self.filters_models() && self.result.is_none() {
+            return Some((&self.levels.as_ref()?.filter, "settings-model-filter"));
+        }
         let Mode::Edit(edit) = &self.mode else {
             return None;
         };
@@ -1309,16 +1312,19 @@ impl Modal {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if matches!(self.mode, Mode::Main)
-            && self.result.is_none()
-            && !text.is_empty()
-            && self.search.text().len().saturating_add(text.len()) <= SEARCH_LIMIT
-            && self
-                .search
-                .insert(&text.replace(char::is_control, " "))
-                .is_ok()
-        {
+        let paste = |filter: &mut Editor| {
+            !text.is_empty()
+                && filter.text().len().saturating_add(text.len()) <= SEARCH_LIMIT
+                && filter.insert(&text.replace(char::is_control, " ")).is_ok()
+        };
+        if self.result.is_none() && matches!(self.mode, Mode::Main) && paste(&mut self.search) {
             self.changed_search();
+        } else if self.result.is_none()
+            && self.filters_models()
+            && let Some(models) = &mut self.levels
+            && paste(&mut models.filter)
+        {
+            self.changed_model_filter();
         }
         if let Mode::Edit(edit) = &mut self.mode {
             // The editor strips terminal escapes and other controls. Dropping
