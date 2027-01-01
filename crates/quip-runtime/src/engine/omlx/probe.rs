@@ -228,12 +228,23 @@ impl OmlxOracle {
 
     /// Fixed rows are measured after warmup on a dedicated, single-model
     /// generation. Other rows in the batch may still be answering.
-    async fn check_row_status(&self) -> Result<(), OracleError> {
+    async fn check_row_status(&self) -> Result<super::OmlxStatus, OracleError> {
         let status = self.status().await?;
         if status.discovered_models != 1 || status.loaded_models != 1 || status.loading_models != 0
         {
             return Err(OracleError::Backend(
                 "expected one resident model during the Mac rows check".into(),
+            ));
+        }
+        Ok(status)
+    }
+
+    // No prompt is in flight during inventory. The backend may still
+    // have cache writes pending even when its request counters are zero.
+    async fn check_idle_row_model(&self) -> Result<(), OracleError> {
+        if !self.check_row_status().await?.is_idle() {
+            return Err(OracleError::Backend(
+                "unexpected requests during the Mac rows inventory".into(),
             ));
         }
         Ok(())
@@ -252,12 +263,12 @@ impl OmlxOracle {
                 "the Mac rows check targets a different process or model".into(),
             ));
         }
-        self.check_row_status().await?;
+        self.check_idle_row_model().await?;
         self.control
             .check_only_alias(alias)
             .await
             .map_err(|error| OracleError::Backend(error.to_string()))?;
-        self.check_row_status().await
+        self.check_idle_row_model().await
     }
 
     /// Reuse the ordinary post-answer status request so the timed burst

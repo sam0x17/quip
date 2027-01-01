@@ -55,6 +55,8 @@ pub enum RowCase {
     ExtraAlias,
     DuplicateAlias,
     ChangedDiscovery,
+    ActiveAt(usize),
+    QueuedAt(usize),
 }
 
 /// Starts after the row engine's warmup, before prompt sizing.
@@ -64,6 +66,7 @@ pub struct RowCheck {
     pub chats: usize,
     pub token_counts: usize,
     pub inventory_at: Vec<usize>,
+    pub status_reads: usize,
 }
 
 pub struct Script {
@@ -237,10 +240,20 @@ impl FakeOmlx {
                     let changed = script.row_check.as_ref().is_some_and(|check| {
                         check.chats == 1 && matches!(check.case, Some(RowCase::ChangedDiscovery))
                     });
+                    let mut active = script.active;
+                    let mut waiting = 0;
+                    if let Some(check) = &mut script.row_check {
+                        check.status_reads += 1;
+                        match check.case {
+                            Some(RowCase::ActiveAt(n)) if check.status_reads == n => active = 1,
+                            Some(RowCase::QueuedAt(n)) if check.status_reads == n => waiting = 1,
+                            _ => {}
+                        }
+                    }
                     json!({
                         "status": "ok", "version": quip_runtime::engine::omlx::OMLX_VERSION, "models_discovered": if changed { 2 } else { 1 },
                         "models_loaded": u8::from(script.loaded), "models_loading": 0,
-                        "active_requests": script.active, "waiting_requests": 0,
+                        "active_requests": active, "waiting_requests": waiting,
                         "model_memory_used": if script.loaded { script.resident_bytes } else { 0 },
                     })
                 });

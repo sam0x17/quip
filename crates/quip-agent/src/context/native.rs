@@ -74,6 +74,9 @@ pub struct NativeProjection {
 pub struct ReplyNotices {
     pub(crate) positions: Vec<usize>,
     answered: usize,
+    // Source positions of interrupted attempts. Like pending notices,
+    // these are reconstructed locally and never added to the prompt.
+    interruptions: Vec<usize>,
 }
 
 /// A body in an agent mail message's text that is data.
@@ -131,13 +134,27 @@ impl NativeProjection {
 
     /// Unanswered user messages, newest first. Each mail source includes
     /// both a synthetic assistant call and a result. Neither answers the
-    /// user. Interruptions can follow a batch but separate two deliveries.
+    /// user. Stops and output cutoffs separate deliveries.
     pub(crate) fn unanswered_users(&self) -> impl Iterator<Item = usize> + '_ {
         let mut index = self.messages.len();
         let mut found = false;
-        let mut sources = self.sources.iter().rev();
+        let mut sources = self.sources.iter().enumerate().rev();
         std::iter::from_fn(move || {
-            for source in sources.by_ref() {
+            for (position, source) in sources.by_ref() {
+                // A settings patch or context edit can come between the
+                // initial prompt and steering before either reaches the model.
+                if source.message_count == 0 {
+                    if found
+                        && self
+                            .reply_notices
+                            .interruptions
+                            .binary_search(&position)
+                            .is_ok()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 index -= source.message_count;
                 let origin = self.provenance.get(index).map(|p| p.origin);
                 let mail = source.message_count == 2
@@ -146,9 +163,11 @@ impl NativeProjection {
                         .get(index + 1)
                         .is_some_and(|p| p.origin == MessageOrigin::Mail);
                 if mail
-                    || (source.message_count == 1 && origin == Some(MessageOrigin::Observer))
-                    || (!found
-                        && (source.message_count == 0 || origin == Some(MessageOrigin::QuipNotice)))
+                    || (source.message_count == 1
+                        && matches!(
+                            origin,
+                            Some(MessageOrigin::Observer | MessageOrigin::QuipNotice)
+                        ))
                 {
                     continue;
                 }
@@ -340,7 +359,26 @@ impl ProjectionBuilder {
                     })
                 }
                 NodePayload::UserShell(result) => user_shell_message(result),
-                NodePayload::InterruptedAssistant { .. } | NodePayload::ImportedMetadata(_) => None,
+                // Backoff and capacity recovery retry the same prompt.
+                // Their diagnostics cannot separate an unanswered image
+                // from steering received before the retry.
+                NodePayload::InterruptedAssistant {
+                    failure: Some(failure),
+                    partial_response,
+                    ..
+                } if failure.retry_attempt.is_some()
+                    || partial_response["capacity_recovery"] == true =>
+                {
+                    None
+                }
+                NodePayload::InterruptedAssistant { .. } => {
+                    result
+                        .reply_notices
+                        .interruptions
+                        .push(result.sources.len());
+                    None
+                }
+                NodePayload::ImportedMetadata(_) => None,
                 NodePayload::SystemPatch(patch) => {
                     if patch.announces_coordination_update() {
                         update_read = false;

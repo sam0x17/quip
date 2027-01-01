@@ -27,7 +27,7 @@ pub enum InputBoundary {
     /// Before a model request following a tool group. Deliver steering
     /// or finish a chat that has a goal waiting at this boundary.
     Request,
-    /// Recheck for steering after compaction or on resuming a settled
+    /// Recheck for steering after a wait or on resuming a settled
     /// tool group. Follow-ups and goal handoffs wait for their usual turn.
     Recheck,
     /// Interrupt a generating request only if this steering input still

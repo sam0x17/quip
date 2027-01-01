@@ -19,6 +19,7 @@ enum Step {
     Narrow(Arc<AtomicBool>),
     Resize(tokio::sync::watch::Sender<()>),
     Wait,
+    Hold(Arc<Notify>, Arc<Notify>),
 }
 
 #[derive(Default)]
@@ -50,6 +51,11 @@ impl Script {
                 let _guard = DropFlag(&self.dropped);
                 edit.send_replace(());
                 std::future::pending().await
+            }
+            Step::Hold(entered, release) => {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
             }
             Step::Wait => {
                 let _guard = DropFlag(&self.dropped);
@@ -300,6 +306,48 @@ async fn boundary_pause_cancels_a_queued_reply_or_summary() {
         assert_eq!(checkpoints(&fixture), 0);
         assert_eq!(server.finish().await.len(), usize::from(summary));
     }
+}
+
+#[tokio::test]
+async fn steering_during_pool_settlement_rebuilds_before_starting_generation() {
+    const NOW: &str = "What have you checked so far?";
+    const LATER: &str = "After this turn, update the notes.";
+    let server = FakeServer::start(vec![answer("The directory."), answer("Updated.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let rows = variable([
+        Step::Hold(entered.clone(), release.clone()),
+        Step::Admit,
+        Step::Admit,
+    ]);
+    fixture.executor.inference_gate = Some(rows.clone());
+    let steer = async {
+        entered.notified().await;
+        queue_execution::queue(&fixture, QueuedInputKind::FollowUp, LATER);
+        queue_execution::queue(&fixture, QueuedInputKind::Steering, NOW);
+        release.notify_one();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run(&fixture, Cancellation::new()), steer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let requests = server.finish_payloads(false).await;
+    assert_eq!(requests.len(), 2);
+    let first = requests[0]["messages"].to_string();
+    assert_eq!(first.matches(NOW).count(), 1);
+    assert!(first.contains("The user spoke while you were working"));
+    assert!(!first.contains(LATER));
+    let last = requests[1]["messages"].to_string();
+    assert_eq!(last.matches(NOW).count(), 1);
+    assert_eq!(last.matches(LATER).count(), 1);
+    assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+    let measured = charges(&rows);
+    assert_eq!(measured.len(), 3);
+    assert!(measured[1].0 > measured[0].0);
+    assert_eq!(*rows.sizes.lock().unwrap(), measured[1..]);
 }
 
 #[tokio::test]

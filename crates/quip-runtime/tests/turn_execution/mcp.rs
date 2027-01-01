@@ -1121,6 +1121,11 @@ async fn observer_question_between_ordinary_replies_while_a_single_mcp_call_stay
 }
 
 #[tokio::test]
+async fn steering_interrupts_a_progress_review_after_answered_tool_dialogue() {
+    Box::pin(dialogue_while_open(Dialogue::Review)).await;
+}
+
+#[tokio::test]
 async fn steering_during_compaction_after_tool_dialogue_reaches_the_retry() {
     Box::pin(dialogue_while_open(Dialogue::Compact)).await;
 }
@@ -1144,6 +1149,7 @@ async fn steering_reaches_a_resumed_checkpoint_that_kept_tool_dialogue() {
 enum Dialogue {
     Parent,
     Observer,
+    Review,
     Compact,
     Resume,
     ResumeBefore,
@@ -1152,6 +1158,7 @@ enum Dialogue {
 
 async fn dialogue_while_open(case: Dialogue) {
     let observer = matches!(case, Dialogue::Observer);
+    let review = matches!(case, Dialogue::Review);
     let fixture = Fixture::new();
     let (store, _) = initialize(&fixture);
     let script = notes_server()
@@ -1173,11 +1180,18 @@ async fn dialogue_while_open(case: Dialogue) {
             ..Default::default()
         },
     };
-    if observer {
+    if observer || review {
         assert!(matches!(ask(&mut client, preference(true)).await,
             ServerResult::ObserverSettings(settings) if settings.enabled));
     }
     let run = start_turn(&mut client, &session).await;
+    if review {
+        // The slow call will settle the third group and trigger a review.
+        for id in ["one", "two"] {
+            let (mut stream, _) = request(&provider).await;
+            reply(&mut stream, &tool(id, "ls", json!({}))).await;
+        }
+    }
     let (mut first, _) = request(&provider).await;
     let mut conversation: Vec<&str> = Vec::new();
     let queue = ClientAction::GetQueuedInputs {
@@ -1307,11 +1321,23 @@ async fn dialogue_while_open(case: Dialogue) {
     }
     fs::write(fixture.cwd.join("release"), b"go").unwrap();
     let (mut stream, mut body) = memory::wire(&provider).await;
+    if review {
+        // All prior questions have replies. Keep the reviewer waiting and
+        // send new steering while the latest message is a continuation notice.
+        let _held = stream;
+        observer::check_observer(&body);
+        let question = "Did the note get saved?";
+        command(ask(&mut client, submit(question)).await);
+        (stream, body) = memory::wire(&provider).await;
+        assert_eq!(body["messages"].to_string().matches(question).count(), 1);
+    }
     if !matches!(case, Dialogue::Retained) {
-        assert!(
-            !body
+        assert_eq!(
+            body["messages"]
                 .to_string()
-                .contains("The user spoke while you were working")
+                .matches("The user spoke while you were working")
+                .count(),
+            usize::from(review)
         );
         quip_test_support::http::check_request_clock(&mut body);
         assert!(has_tool(&body));
@@ -1321,7 +1347,7 @@ async fn dialogue_while_open(case: Dialogue) {
             assert_eq!(shown.matches(sent).count(), 1, "{shown}");
         }
     }
-    if !matches!(case, Dialogue::Parent | Dialogue::Observer) {
+    if !review && !matches!(case, Dialogue::Parent | Dialogue::Observer) {
         // All three questions already have answers. A new question belongs
         // in the first parent request after compaction or restart.
         let question = "Did the note get saved?";
@@ -1372,6 +1398,11 @@ async fn dialogue_while_open(case: Dialogue) {
         );
     }
     agents::say(&mut stream, "The command finished.").await;
+    if review {
+        let (mut stream, body) = memory::wire(&provider).await;
+        observer::check_observer(&body);
+        agents::say(&mut stream, "QUIET").await;
+    }
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
@@ -1381,9 +1412,10 @@ async fn dialogue_while_open(case: Dialogue) {
     );
     assert_eq!(notes_calls(&fixture).len(), 1);
     let nodes = history(&mut client, run.branch_id).await;
-    assert_eq!(nodes.iter().filter(|node|
-        matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)
-    ).count(), 1);
+    let results = nodes.iter().filter(
+        |node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool),
+    );
+    assert_eq!(results.count(), if review { 3 } else { 1 });
     assert_eq!(
         nodes
             .iter()

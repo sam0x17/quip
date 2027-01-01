@@ -1713,8 +1713,12 @@ Quip monitors the second engine from just before it loads the model
 through the final inventory check. Swap growth over 1 GiB across this
 interval fails the check, even if each batch stays within the limit.
 Quip requires complete readings of free memory, swap use and the
-engine’s memory footprint. If the check fails, Quip keeps the
-previous limits.
+engine’s memory footprint. Before and after the timed batches,
+Quip checks that the engine reports no active or waiting requests
+on either side of the model list read. Other requests in the batch
+can still be running when an individual reply finishes. These counts
+cannot confirm that cache writes have finished. If the check fails,
+Quip keeps the previous limits.
 
 For a 128K or 256K plan, the concurrency check ends with one full
 request alongside 64K requests in the remaining slots. Each chat keeps
@@ -10818,8 +10822,17 @@ Available commands also include `/settings`, `/permissions`, `/model`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
 turn after its blockers are resolved.
-During an active turn, Enter and Tab deliver plain text as soon as generation
-ends. Completion menus, slash commands and shell input keep their normal
+During an active turn, Enter and Tab queue plain text for the next
+eligible model request. After a tool group, Quip delivers steering
+before the next request. When no queued message awaits a reply,
+Quip checks again after waiting for the model, compacting history,
+preparing the prompt and reserving space in a shared pool. New input
+at these checks causes Quip to rebuild the request. Messages that
+arrive after the last check can wait until the next delivery.
+Quip asks the agent to answer before taking another action. The model
+can still return a tool call without an answer.
+
+Completion menus, slash commands and shell input keep their normal
 Tab behavior. Esc with steering pending can interrupt generation to send it
 immediately. This targets the displayed stream and first steering message.
 A stale request cannot interrupt a later stream. Alt+Enter explicitly

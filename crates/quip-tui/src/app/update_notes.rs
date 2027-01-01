@@ -271,7 +271,7 @@ const EDITIONS: &[&[&str]] = &[
         "If /compact blocks a message, Quip keeps your draft and shows when to retry.",
     ],
     &[
-        "Quip checks for new messages after automatic compaction, before work resumes.",
+        "Quip checks for new messages after waiting for a busy model or compacting history.",
         "A job notice no longer displaces your screenshot during automatic compaction.",
         "One-at-a-time messages stay separate across observer reviews and mail.",
         "Linux clients can stay connected when a container hides their process group.",

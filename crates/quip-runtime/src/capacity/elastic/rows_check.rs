@@ -633,7 +633,7 @@ impl Rows {
         let inventory = || async {
             oracle.check_row_model(sampled_pid, alias).await.map_err(|_| {
                 End::Failed(
-                    "The Mac rows check could not confirm the probe process and its single model. The previous limits stay in place.".into(),
+                    "The Mac rows check could not confirm an idle probe process with one matching model. The previous limits stay in place.".into(),
                 )
             })
         };

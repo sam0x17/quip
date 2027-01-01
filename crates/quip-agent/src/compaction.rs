@@ -2004,7 +2004,22 @@ fn role_origin(role: Role) -> MessageOrigin {
 fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
     let mut prompts = projection.unanswered_users();
     let last = prompts.next()?;
-    if let Some(first) = prompts.last() {
+    // A deferred reply separates deliveries. Older text can go into
+    // the summary, but a screenshot needs its original batch because
+    // the summarizer sees only a placeholder.
+    let notices = &projection.reply_notices.positions;
+    let mut boundary = notices.partition_point(|&i| i < last);
+    let mut first = last;
+    for index in prompts {
+        if boundary > 0 && index < notices[boundary - 1] {
+            if !has_user_image(&projection.messages[index]) {
+                continue;
+            }
+            boundary = notices.partition_point(|&i| i < index);
+        }
+        first = index;
+    }
+    if first != last {
         return Some(first);
     }
     if last + 1 == projection.messages.len() {
@@ -2057,13 +2072,15 @@ pub(crate) fn unread_observer_advice(projection: &NativeProjection) -> Option<us
 /// images rather than a tool group or the projected checkpoint summary.
 fn newest_image_prompt(projection: &NativeProjection, first: usize) -> bool {
     (first > 0 || projection.checkpoint_summary.is_none())
-        && projection.messages[first..].iter().any(|message| {
-            message.role == Role::User
-                && message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Image { .. }))
-        })
+        && projection.messages[first..].iter().any(has_user_image)
+}
+
+fn has_user_image(message: &Message) -> bool {
+    message.role == Role::User
+        && message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image { .. }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

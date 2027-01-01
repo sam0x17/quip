@@ -124,6 +124,49 @@ async fn count(stream: &mut TcpStream, tokens: u64) {
     bounded(stream.shutdown()).await.unwrap();
 }
 
+#[tokio::test]
+async fn steering_while_counting_tokens_is_counted_before_the_first_generation() {
+    let (listener, _) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = counting_daemon(&fixture, &listener, "Test instructions.").await;
+    let session = fixture.session(&mut client).await;
+    let run = turn(&mut client, &session, "Review the project.").await;
+    let question = "Which directory are you in?";
+    let (mut pending, body) = request(&listener).await;
+    assert!(body.get("add_generation_prompt").is_some() && !counts_system(&body));
+    assert!(!body["messages"].to_string().contains(question));
+    queue_modes::queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        question,
+    )
+    .await;
+    count(&mut pending, SMALL_SYSTEM_TOKENS).await;
+    for counting in [true, false] {
+        let (mut stream, body) = memory::wire(&listener).await;
+        assert_eq!(body.get("add_generation_prompt").is_some(), counting);
+        let wire = body["messages"].to_string();
+        assert_eq!(wire.matches(question).count(), 1);
+        assert_eq!(
+            wire.matches("The user spoke while you were working")
+                .count(),
+            1
+        );
+        if counting {
+            count(&mut stream, SMALL_SYSTEM_TOKENS + 100).await;
+        } else {
+            agents::say(&mut stream, "The project directory.").await;
+        }
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
 /// A first turn counts a large system prompt once. From then on the chat's
 /// choices and budgets and the daemon's display use the count: a ceiling
 /// the estimate ruled out becomes a choice, and later turns and `/compact`

@@ -2376,6 +2376,17 @@ async fn a_live_redirect_replaces_the_delegated_task_before_the_next_request() {
 /// accepted while its request waits behind another session is in that request.
 #[tokio::test]
 async fn mail_accepted_while_queued_for_the_permit_is_in_that_request() {
+    waiting_parent(false).await;
+}
+
+#[tokio::test]
+async fn steering_accepted_while_waiting_for_the_model_precedes_mail_in_that_request() {
+    waiting_parent(true).await;
+}
+
+async fn waiting_parent(steer: bool) {
+    const NOW: &str = "Which fixture is the child reading?";
+    const LATER: &str = "Afterward, check the other fixture.";
     const NOTE: &str = "Use the fixture value from the second file.";
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
@@ -2416,20 +2427,44 @@ async fn mail_accepted_while_queued_for_the_permit_is_in_that_request() {
         }
     })
     .await;
+    if steer {
+        for (kind, text) in [
+            (QueuedInputKind::FollowUp, LATER),
+            (QueuedInputKind::Steering, NOW),
+        ] {
+            queue_modes::queue(&mut client, &parent, &run, kind, text).await;
+        }
+    }
     user_mail(&mut client, (child.id, parent.id), MailKind::Update, NOTE).await;
     say(&mut child_call, RESULT).await;
-    let (mut call, mut body) = request(&listener).await;
+    let (mut call, mut body) = memory::wire(&listener).await;
     assert!(!from_child(&body));
     assert!(body["messages"].to_string().contains("Write output.txt"));
+    if steer {
+        let wire = body["messages"].to_string();
+        assert_eq!(wire.matches(NOW).count(), 1);
+        assert_eq!(
+            wire.matches("The user spoke while you were working")
+                .count(),
+            1
+        );
+        assert!(!wire.contains(LATER));
+        assert!(wire.find(NOW).unwrap() < wire.find(NOTE).unwrap());
+    }
+    quip_test_support::http::check_request_clock(&mut body);
     assert_model_mail(&body, NOTE, AgentMailOrigin::User);
     // The child's completion reaches the parent as status mail, in this
     // request or in the next.
+    let mut followed_up = !steer;
     loop {
+        if body["messages"].to_string().contains(LATER) {
+            followed_up = true;
+        }
         let reported = body["messages"]
             .to_string()
             .contains("completed its assignment");
         say(&mut call, "Noted the child's update.").await;
-        if reported {
+        if reported && followed_up {
             break;
         }
         (call, body) = request(&listener).await;

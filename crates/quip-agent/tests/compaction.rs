@@ -2967,6 +2967,54 @@ fn deferred_reply_must_fit_beside_the_newest_image_and_minimal_summary() {
     assert!(roomier.maximum_summary_tokens >= policy.summary_initial_output_tokens);
 }
 
+#[tokio::test]
+async fn earlier_text_can_be_summarized_without_splitting_a_pending_image_batch() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "Old work.".repeat(1000))),
+        deferred_notice("Earlier reminder"),
+        NodePayload::Message(Message::text(Role::User, "Review the error.")),
+        NodePayload::Message(image_prompt("The error.", 1)),
+        NodePayload::Message(Message::text(Role::User, "Include the fix.")),
+        deferred_notice("Later reminder"),
+        NodePayload::Message(Message::text(Role::User, "Any progress?")),
+    ]);
+    for reason in [
+        CompactionReason::CapacityRecovery,
+        CompactionReason::RequestLimit,
+    ] {
+        let before = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            image_costs(&before, 0),
+            LocalEstimator::for_policy(policy),
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(history[2].id));
+        let cost = plan.estimated_retained_tokens.tokens;
+        append(&mut history, checkpoint(plan).await);
+        let after = project_native(&history).unwrap();
+        assert_eq!(
+            estimate_messages(&after.messages[1..]).tokens + SCREENSHOT,
+            cost
+        );
+        let visible = transcript(&after.messages);
+        for text in [
+            "Earlier reminder",
+            "Later reminder",
+            "Review the error.",
+            "Include the fix.",
+            "Any progress?",
+        ] {
+            assert_eq!(visible.matches(text).count(), 1);
+        }
+    }
+}
+
 #[test]
 fn request_limit_compaction_keeps_the_newest_unread_mail() {
     let (unread, _) = mail_batch(&["The child found the failing test.".into()]);
@@ -5153,6 +5201,127 @@ async fn a_reply_notice_cannot_displace_an_unanswered_screenshot() {
                 .matches("Pending reminder")
                 .count(),
             1
+        );
+    }
+}
+
+#[tokio::test]
+async fn steering_after_a_patch_or_notice_keeps_the_unseen_screenshot() {
+    for gap in [
+        NodePayload::SystemPatch(SystemPatch::default()),
+        deferred_notice("Pending reminder"),
+    ] {
+        keep_screenshot_across(gap).await;
+    }
+}
+
+fn interrupted_prompt(
+    failure: Option<AttemptFailure>,
+    content: Vec<ContentBlock>,
+    details: serde_json::Value,
+) -> NodePayload {
+    NodePayload::InterruptedAssistant {
+        run_id: RunId::new(),
+        content,
+        model: None,
+        usage: None,
+        reason: "Interrupted.".into(),
+        partial_response: details,
+        failure,
+    }
+}
+
+#[tokio::test]
+async fn steering_during_retry_backoff_keeps_the_unseen_screenshot() {
+    keep_screenshot_across(interrupted_prompt(
+        Some(AttemptFailure {
+            retry_attempt: Some(1),
+            ..Default::default()
+        }),
+        vec![],
+        serde_json::json!({"tool_calls":[],"finish_reason":"None"}),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn steering_after_capacity_recovery_keeps_the_pending_screenshot() {
+    keep_screenshot_across(interrupted_prompt(
+        Some(AttemptFailure::default()),
+        vec![ContentBlock::thinking("Discarded draft.")],
+        serde_json::json!({"capacity_recovery":true}),
+    ))
+    .await;
+}
+
+#[test]
+fn stopped_or_cutoff_attempts_still_separate_screenshots_from_new_input() {
+    let policy = CompactionPolicy::mac_qwen();
+    for gap in [
+        interrupted_prompt(None, vec![], serde_json::Value::Null),
+        interrupted_prompt(
+            Some(AttemptFailure::default()),
+            vec![],
+            serde_json::Value::Null,
+        ),
+        interrupted_prompt(
+            Some(AttemptFailure::default()),
+            vec![ContentBlock::text("Partial answer")],
+            serde_json::json!({"output_recovery":true}),
+        ),
+    ] {
+        let before = project_native(&nodes(vec![
+            NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+            NodePayload::Message(image_prompt("Read the error.", 1)),
+            gap,
+            NodePayload::Message(Message::text(Role::User, "New work.")),
+        ]))
+        .unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            image_costs(&before, 0),
+            LocalEstimator::for_policy(policy),
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, None);
+    }
+}
+
+async fn keep_screenshot_across(gap: NodePayload) {
+    let policy = CompactionPolicy::mac_qwen();
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "Earlier work.")),
+        NodePayload::Message(image_prompt("Read the error.", 1)),
+        gap,
+        NodePayload::Message(Message::text(Role::User, "What caused it?")),
+    ]);
+    for reason in [
+        CompactionReason::CapacityRecovery,
+        CompactionReason::RequestLimit,
+    ] {
+        let before = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &before,
+            41,
+            policy,
+            image_costs(&before, 0),
+            LocalEstimator::for_policy(policy),
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.first_kept, Some(history[1].id));
+        let retained = plan.estimated_retained_tokens.tokens;
+        append(&mut history, checkpoint(plan).await);
+        let after = project_native(&history).unwrap();
+        assert_eq!(after.messages[1..], before.messages[1..]);
+        assert_eq!(
+            estimate_messages(&after.messages[1..]).tokens + SCREENSHOT,
+            retained
         );
     }
 }

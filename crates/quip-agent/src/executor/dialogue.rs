@@ -13,7 +13,7 @@ const REPLY_FIRST: &str = "\n[Quip] The user spoke while you were working. Befor
 /// before mail or a notice can follow it, then keep it through retries.
 pub(super) enum QueuedReply {
     None,
-    /// No new input needs a reply. A long compaction can recheck the
+    /// No new input needs a reply. After a wait we can recheck the
     /// queue without splitting a batch or bypassing one-at-a-time.
     CheckedEmpty,
     Delivered,
@@ -111,6 +111,35 @@ impl QueuedReply {
             *self = Self::CheckedEmpty;
         }
         Ok(None)
+    }
+
+    /// Only reopen an empty boundary. A batch already awaiting its reply
+    /// keeps its place even when another message arrives during a long wait.
+    /// Check for new steering before sampling the live delivery settings.
+    pub(super) async fn recheck(
+        &mut self,
+        executor: &Executor,
+        run: &Run,
+        policy: Option<CompactionPolicy>,
+    ) -> quip_store::Result<bool> {
+        if !matches!(self, Self::CheckedEmpty)
+            || executor.journal.steering_queue_empty(run.branch_id).await?
+        {
+            return Ok(false);
+        }
+        let advanced = perf::timed(perf::Kind::Commit, || {
+            executor.journal.advance_input_with(
+                run.lease(),
+                InputBoundary::Recheck,
+                executor.queue_delivery(policy),
+            )
+        })
+        .await?;
+        if matches!(advanced, InputAdvance::Appended) {
+            *self = Self::Delivered;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn inspect(&mut self, projection: &NativeProjection) {

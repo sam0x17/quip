@@ -836,6 +836,58 @@ async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
     }
 }
 
+async fn check_rows_inventory(case: fn(usize) -> RowCase) {
+    let (_root, state) = state();
+    let at = |read| {
+        probe(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Check::Rows((2, 32_768), Some(case(read))),
+        )
+    };
+    // Two status reads around each model list, with five replies between
+    // them. At the fourth read another row in the full batch may be busy.
+    let good = at(4).await;
+    assert_eq!(
+        good.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        good.outcome
+    );
+    assert_eq!(good.row_check.unwrap().status_reads, 9);
+    let before = saved_rows(&state);
+
+    for (read, sent, inventory) in [
+        (1, 0, vec![]),
+        (2, 0, vec![0]),
+        (8, 5, vec![0]),
+        (9, 5, vec![0, 5]),
+    ] {
+        let failed = at(read).await;
+        assert_eq!(failed.outcome.phase, ProbePhase::Failed, "read {read}");
+        let check = failed.row_check.unwrap();
+        assert_eq!(check.status_reads, read);
+        assert_eq!(check.inventory_at, inventory);
+        assert_eq!(check.chats, sent);
+        assert_eq!(check.token_counts == 0, sent == 0);
+        assert_eq!(failed.receipt, good.receipt);
+        assert_eq!(saved_rows(&state), before);
+    }
+}
+
+#[tokio::test]
+async fn rows_inventory_rejects_active_requests_around_either_model_list() {
+    check_rows_inventory(RowCase::ActiveAt).await;
+}
+
+#[tokio::test]
+async fn rows_inventory_rejects_queued_requests_around_either_model_list() {
+    check_rows_inventory(RowCase::QueuedAt).await;
+}
+
 async fn check_rows_warmup(case: Warmup) {
     let (_root, state) = state();
     let probe = |case| {

@@ -1465,18 +1465,21 @@ journal format or the library APIs.
   incoming mail no longer let the next message through before the first
   gets a response.
 
-- Quip checks for messages sent during automatic compaction before
-  the agent continues, including after a restart at the checkpoint.
-  It also checks after resuming a tool whose earlier questions already
-  received replies. Explicit follow-ups still wait for the end of the turn.
+- Quip checks for new messages after waiting for a busy model,
+  preparing a request or compacting history. A message sent during
+  those waits can now reach the agent before it takes another step.
+  Quip also checks when resuming from a checkpoint or after a tool
+  whose earlier questions already received replies. Explicit follow-ups
+  still wait for the end of the turn.
 
 - Linux clients in a PID namespace can stay connected when the kernel
   cannot identify their process group. In that case Ctrl+Z suspends only
   the client. User-only actions still require a verified client.
 
 - On a Mac, the concurrency check now counts swap growth during model
-  loading. If a required memory reading is missing during that check,
-  Quip keeps the previous limits.
+  loading. Quip keeps the previous limits if a required memory reading
+  is missing or the engine reports other requests during the model
+  inventory checks.
 
 - If you press Enter before `/compact` finishes, Quip keeps your draft
   and reminds you to send it again when the chat is ready.

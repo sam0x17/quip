@@ -177,6 +177,22 @@ struct Placed {
     text: String,
 }
 
+impl Placed {
+    // Steering or mail can follow an unsent note while the model waits.
+    // Only revise the exact message we wrote if it survived compaction.
+    fn present(&self, projection: &NativeProjection) -> bool {
+        projection
+            .message_source_ids()
+            .zip(&projection.messages)
+            .any(|(id, message)| {
+                id == self.node
+                    && matches!(message.content.split_last(),
+                        Some((ContentBlock::Text { text, .. }, original))
+                            if text == &self.text && original == self.original.as_deref().unwrap_or_default())
+            })
+    }
+}
+
 impl Notice {
     /// Record the current behavior in the normal first system patch of a
     /// saved chat. Only a chat with prior work needs an explanation. The
@@ -556,14 +572,14 @@ impl Executor {
             .filter(|change| !change.is_empty())
             .map(|change| change.note());
         if let Some(placed) = notice.placed.take()
-            && Tail::of(&loaded.projection).node() == Some(placed.node)
+            && placed.present(&loaded.projection)
         {
             if note.as_ref() == Some(&placed.text) {
                 notice.placed = Some(placed);
                 return Ok(());
             }
             // They changed again since it was put there: take it back.
-            self.edit_tail(lease, loaded, placed.node, placed.original)
+            self.edit_notice(lease, loaded, placed.node, placed.original)
                 .await?;
         }
         let Some(text) = note else {
@@ -573,7 +589,7 @@ impl Executor {
             Tail::Result { node, content } => {
                 let mut edited = content.clone();
                 edited.push(ContentBlock::text(text.clone()));
-                self.edit_tail(lease, loaded, node, Some(edited)).await?;
+                self.edit_notice(lease, loaded, node, Some(edited)).await?;
                 notice.placed = Some(Placed {
                     node,
                     original: Some(content),
@@ -602,9 +618,9 @@ impl Executor {
         Ok(())
     }
 
-    /// Replaces the content of `node` at the end of the context, or removes
-    /// it with `None`, and loads the context again.
-    async fn edit_tail(
+    /// Replace the notice or restore the original content, then reload.
+    /// A standalone notice is removed with `None`.
+    async fn edit_notice(
         &self,
         lease: RunLease,
         loaded: &mut LoadedContext,

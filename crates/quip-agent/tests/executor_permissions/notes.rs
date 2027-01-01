@@ -653,6 +653,76 @@ async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_
     );
 }
 
+#[tokio::test]
+async fn steering_during_counting_retracts_an_unsent_permission_notice_after_revocation() {
+    let mut model = ScriptedModel::start(true).await;
+    let (fixture, ceiling) = research_chat(&model);
+    run_turn(&fixture, async {
+        let (stream, _) = model.next().await;
+        count(stream).await;
+        let (stream, _) = model.next().await;
+        ceiling.set(AgentPermissions::FULL);
+        let calls = [("look", "ls", json!({}))];
+        respond(stream, "text/event-stream", &calls_reply(None, &calls)).await;
+        let (stream, pending) = model.next().await;
+        assert!(is_count(&pending));
+        assert!(pending["messages"].to_string().contains(WIDENED));
+        let question = "What did you find?";
+        queue_execution::queue(&fixture, QueuedInputKind::Steering, question);
+        ceiling.set(AgentPermissions::RESEARCH);
+        count(stream).await;
+        for counting in [true, false] {
+            let (stream, request) = model.next().await;
+            assert_eq!(is_count(&request), counting);
+            let wire = request["messages"].to_string();
+            assert_eq!(wire.matches(question).count(), 1);
+            assert!(!wire.contains(WIDENED));
+            assert!(!tool_names(&request).contains("bash"));
+            assert_eq!(messages(&request)[3]["content"], "blobs/");
+            if counting {
+                count(stream).await;
+            } else {
+                say(stream, "Just the storage directory.").await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn steering_during_counting_keeps_one_unchanged_permission_notice() {
+    let mut model = ScriptedModel::start(true).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    fixture.executor.permissions = Some(AgentPermissions::FULL);
+    let _ceiling = Ceiling::install(&mut fixture, NO_SHELL);
+    for (role, text) in [(Role::Assistant, "Ready."), (Role::User, "Go on.")] {
+        fixture.append(NodePayload::Message(Message::text(role, text)));
+    }
+    run_turn(&fixture, async {
+        let (stream, pending) = model.next().await;
+        assert!(is_count(&pending));
+        assert!(pending["messages"].to_string().contains(NARROWED));
+        let question = "Can you run commands?";
+        queue_execution::queue(&fixture, QueuedInputKind::Steering, question);
+        count(stream).await;
+        for counting in [true, false] {
+            let (stream, request) = model.next().await;
+            assert_eq!(is_count(&request), counting);
+            let wire = request["messages"].to_string();
+            assert_eq!(wire.matches(question).count(), 1);
+            assert_eq!(wire.matches(NARROWED).count(), 1);
+            assert!(!tool_names(&request).contains("bash"));
+            if counting {
+                count(stream).await;
+            } else {
+                say(stream, "Shell access is off.").await;
+            }
+        }
+    })
+    .await;
+    assert_eq!(notes_and_edits(&fixture).0.len(), 1);
+}
+
 /// Resumes the fixture's paused run, as the user does after a pause and the
 /// daemon after a restart, and returns its new lease.
 fn resume(fixture: &Fixture) -> RunLease {

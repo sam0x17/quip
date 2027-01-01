@@ -740,6 +740,15 @@ impl ExternalTools for Racing {
 /// waits, and the one after the fix has the browser's tools.
 #[tokio::test]
 async fn settings_that_break_between_the_checks_after_admission_remove_no_tool() {
+    steering_during_readmission(false).await;
+}
+
+#[tokio::test]
+async fn steering_while_waiting_for_repaired_settings_reaches_the_unmetered_request() {
+    steering_during_readmission(true).await;
+}
+
+async fn steering_during_readmission(steer: bool) {
     let mut model = ScriptedModel::start(false).await;
     let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
     let observer = recorder(&mut fixture);
@@ -766,8 +775,16 @@ async fn settings_that_break_between_the_checks_after_admission_remove_no_tool()
             .flat_map(|patch| patch.tools_removed)
             .collect();
         assert!(removed.is_empty(), "{removed:?}");
+        let question = "What changed while the settings were unavailable?";
+        if steer {
+            queue_execution::queue(&fixture, QueuedInputKind::Steering, question);
+        }
         ceiling.set(AgentPermissions::FULL);
         let (stream, request) = model.next().await;
+        assert_eq!(
+            request["messages"].to_string().matches(question).count(),
+            usize::from(steer)
+        );
         say(stream, "Done.").await;
         request
     };

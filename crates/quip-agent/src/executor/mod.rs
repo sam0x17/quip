@@ -171,7 +171,7 @@ pub trait Journal: Send + Sync {
     ) {
     }
 
-    /// Whether a compaction of an unanswered prompt may look for new
+    /// Whether a wait on an unanswered prompt may look for new
     /// steering. Without a snapshot, preserve the pending prompt's place.
     fn steering_queue_empty(&self, _branch: BranchId) -> JournalFuture<'_, bool> {
         Box::pin(async { Ok(false) })
@@ -1619,9 +1619,15 @@ impl Executor {
                 drop(permit);
                 continue 'request;
             }
-            // Mail is staged here, after admission, so a message accepted
-            // while this request waited for the engine is part of it. Queued
-            // steering was appended before routing and stays ahead of the mail.
+            // A review, model load or slot wait can take minutes. Deliver
+            // steering before staging mail and rebuild the whole request,
+            // including its observer routing, attachments and token budget.
+            if queued_reply.recheck(self, &run, boundary_policy).await? {
+                retry.input_appended();
+                pool_retry = None;
+                continue 'request;
+            }
+            // Mail accepted during admission goes into this request too.
             let window = route
                 .as_ref()
                 .and_then(|route| route.context_tokens)
@@ -1731,22 +1737,7 @@ impl Executor {
             let attempt = loop {
                 if std::mem::take(&mut reload_checkpoint) {
                     retry.recovered_capacity = true;
-                    // A summary can take minutes. Recheck an empty queue
-                    // before the parent can start another tool group.
-                    if matches!(queued_reply, QueuedReply::CheckedEmpty)
-                        && matches!(
-                            perf::timed(perf::Kind::Commit, || {
-                                self.journal.advance_input_with(
-                                    lease,
-                                    InputBoundary::Recheck,
-                                    self.queue_delivery(boundary_policy),
-                                )
-                            })
-                            .await?,
-                            InputAdvance::Appended
-                        )
-                    {
-                        queued_reply = QueuedReply::Delivered;
+                    if queued_reply.recheck(self, &run, boundary_policy).await? {
                         retry.input_appended();
                         pool_retry = None;
                         continue 'request;
@@ -2424,6 +2415,14 @@ impl Executor {
                         }
                     }
                 }
+                // Preparing even an uncounted request can include a long
+                // wait for settings or readmission. Check for steering
+                // before the final permission and privacy checks.
+                if queued_reply.recheck(self, &run, boundary_policy).await? {
+                    retry.input_appended();
+                    pool_retry = None;
+                    continue 'request;
+                }
                 if privacy_changed() {
                     continue 'request;
                 }
@@ -2573,7 +2572,13 @@ impl Executor {
                             });
                         }
                         // The measured request can have waited behind other
-                        // turns. Rebuild it if its tools or settings changed.
+                        // turns. New input needs a new reservation. Check it
+                        // before the final permission and privacy reads.
+                        if queued_reply.recheck(self, &run, boundary_policy).await? {
+                            retry.input_appended();
+                            pool_retry = None;
+                            continue 'request;
+                        }
                         if needs_refresh().await
                             || !self
                                 .still_prepared(
