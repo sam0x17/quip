@@ -70,7 +70,7 @@ use crate::{
     bridge::{self, LiveSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
-        FixedContextCosts, SystemTokenCache,
+        FixedContextCosts, ObserverFeedback, SystemTokenCache,
     },
     context::{
         CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
@@ -1919,10 +1919,15 @@ impl Executor {
                 costs.reserve_request_clock();
                 // Rebuild this from the actual pending note, including after
                 // compaction or a retry. Never copy its text into instructions.
-                let observer_guidance = if observe
-                    && compaction::unread_observer_advice(&loaded.projection).is_some()
-                {
-                    observer::REVIEW_ADVICE
+                let observer_guidance = if observe {
+                    match compaction::pending_observer_feedback(&loaded.projection) {
+                        Some((_, ObserverFeedback::Intervention)) => observer::INTERVENTION_ADVICE,
+                        Some((_, ObserverFeedback::Advice)) => observer::REVIEW_ADVICE,
+                        None if compaction::follow_up_intervention(&loaded.projection) => {
+                            observer::FOLLOW_UP
+                        }
+                        None => "",
+                    }
                 } else {
                     ""
                 };

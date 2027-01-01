@@ -1091,9 +1091,11 @@ journal format or the library APIs.
 
 ### Changed
 
-- Quip asks the parent to act on observer feedback and
-  answer missed questions before using more tools. Automatic compaction
-  keeps unread advice even if it arrived just after a tool result.
+- Observer sees recent tool outcomes, including failed edits. Quip asks
+  the parent to apply advice as it works, pause for interventions and
+  answer missed questions before using more tools. After an intervention,
+  the parent gets one reminder to act on the next tool result. Automatic
+  compaction keeps unread advice even if it arrived just after a tool result.
 
 - When you send a message during a task, Quip asks the agent to answer
   you before its next tool call. If something needs checking, the agent

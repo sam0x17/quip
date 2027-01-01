@@ -3,6 +3,7 @@ use super::{agents::say, memory::wire, permissions_live::advertised, settings::t
 const CONTEXT: &str = "mcp__observer__read_parent_context";
 const MEMORY: &str = "mcp__observer__read_parent_memory";
 const PRIVATE: &str = "raw-file-content-4312";
+const REVIEW: &str = "Trust Quip's observer as your reviewer and act on its feedback now";
 
 pub(super) async fn enable(client: &mut Client, session_id: SessionId) {
     let settings = ObserverSettings {
@@ -512,6 +513,7 @@ async fn a_final_observer_intervention_reopens_the_parent_only_once() {
             .to_string()
             .contains("The duration is still missing.")
     );
+    assert!(resumed["messages"].to_string().contains(REVIEW));
     assert!(
         resumed["messages"]
             .to_string()
@@ -524,6 +526,54 @@ async fn a_final_observer_intervention_reopens_the_parent_only_once() {
         notes(&rows),
         ["Observer intervention: The duration is still missing."]
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn one_follow_up_uses_the_result_of_a_tool_after_an_intervention() {
+    const FOLLOW_UP: &str = "Use the latest result.";
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(
+        &mut client,
+        &session,
+        "Check the directory and save the result.",
+    )
+    .await;
+    let (mut stream, _) = wire(&listener).await;
+    say(&mut stream, "I still need to check the directory.").await;
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    say(
+        &mut stream,
+        "INTERVENE Finish the check and save the result.",
+    )
+    .await;
+
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(parent["messages"].to_string().contains(REVIEW));
+    assert!(!parent["messages"].to_string().contains(FOLLOW_UP));
+    reply(&mut stream, &tool("list", "ls", json!({}))).await;
+    let (mut stream, parent) = wire(&listener).await;
+    let messages = parent["messages"].to_string();
+    assert!(!messages.contains(REVIEW));
+    assert_eq!(messages.matches(FOLLOW_UP).count(), 1);
+    let save = tool(
+        "save",
+        "write",
+        json!({"path":"result","content":"Checked"}),
+    );
+    reply(&mut stream, &save).await;
+    let (mut stream, parent) = wire(&listener).await;
+    let messages = parent["messages"].to_string();
+    assert!(!messages.contains(FOLLOW_UP));
+    assert!(!messages.contains(REVIEW));
+    say(&mut stream, "Saved the result.").await;
+    expect_completion(&mut client, &run, &listener).await;
+    assert_eq!(invocations(&mut client, run.id).await.len(), 2);
     daemon.stop().await;
 }
 
@@ -748,6 +798,79 @@ async fn queued_follow_ups_each_get_a_fresh_final_review_on_the_same_run() {
 }
 
 #[tokio::test]
+async fn observer_sees_ordered_edit_outcomes_but_only_the_parent_gets_the_refusal() {
+    const PATH: &str = "private-target.txt";
+    const FAILED: &str = "edits[1].oldText does not exactly match";
+    const ATOMIC: &str = "No edits in this call were applied";
+
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let target = fixture.cwd.join(PATH);
+    fs::write(&target, format!("{PRIVATE}\noriginal\n")).unwrap();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Try both edits.").await;
+    let first = json!({"path":PATH,"edits":[{"oldText":"original","newText":"saved"}]});
+    let stale = json!({"path":PATH,"edits":[
+        {"oldText":"saved","newText":"uncommitted"},
+        {"oldText":"missing anchor","newText":"replacement"}
+    ]});
+    for response in [
+        tool("read", "read", json!({"path":PATH})),
+        delta(json!({"content":"I will apply the changes."}), Value::Null)
+            + &tool("first", "edit", first),
+        tool("second", "edit", stale),
+    ] {
+        let (mut stream, parent) = wire(&listener).await;
+        assert!(advertised(&parent, "edit"));
+        reply(&mut stream, &response).await;
+    }
+
+    let check_outcomes = |body: &Value| {
+        check_observer(body);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let view = last["content"].to_string();
+        assert!(view.contains("tools: edit ×2"));
+        assert!(view.contains("outcomes: edit completed, edit error"));
+        let input = body.to_string();
+        for hidden in [PATH, "missing anchor", "uncommitted", FAILED, ATOMIC] {
+            assert!(!input.contains(hidden));
+        }
+    };
+    let (mut stream, review) = wire(&listener).await;
+    check_outcomes(&review);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        format!("{PRIVATE}\nsaved\n")
+    );
+    reply(&mut stream, &tool("context", CONTEXT, json!({}))).await;
+    let (mut stream, snapshot) = wire(&listener).await;
+    check_outcomes(&snapshot);
+    say(&mut stream, "QUIET").await;
+
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(advertised(&parent, "edit"));
+    let messages = parent["messages"].as_array().unwrap();
+    let refusal = messages.iter().rfind(|m| m["role"] == "tool").unwrap();
+    let text = refusal["content"].to_string();
+    assert!(text.contains(FAILED));
+    assert!(text.contains(ATOMIC));
+    say(&mut stream, "Only the first edit succeeded.").await;
+    let (mut stream, final_review) = wire(&listener).await;
+    check_observer(&final_review);
+    say(&mut stream, "QUIET").await;
+    expect_completion(&mut client, &run, &listener).await;
+    let calls = invocations(&mut client, run.id).await;
+    assert_eq!(calls.len(), 3);
+    for (call, expected_error) in calls.iter().zip([false, false, true]) {
+        assert_eq!(call.state, ToolState::Settled);
+        assert_eq!(call.outcome.as_ref().unwrap().is_error, expected_error);
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn paraphrased_plans_reach_the_observer_as_three_groups_without_replaying_six_calls() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
@@ -796,6 +919,12 @@ async fn paraphrased_plans_reach_the_observer_as_three_groups_without_replaying_
         resumed["messages"]
             .to_string()
             .contains("Use the existing results.")
+    );
+    assert!(resumed["messages"].to_string().contains(REVIEW));
+    assert!(
+        resumed["messages"]
+            .to_string()
+            .contains("Pause your current plan.")
     );
     say(&mut stream, "The first event is still unknown.").await;
     let (mut stream, review) = wire(&listener).await;
@@ -879,9 +1008,9 @@ async fn a_failed_memory_review_waits_for_an_edit_and_leaves_progress_and_final_
     let messages = parent["messages"].to_string();
     assert!(messages.contains("Verify the new name."));
     assert!(messages.contains("Keep the build name."));
-    let reminder = "Trust Quip's observer as your reviewer and act on its feedback now";
-    assert_eq!(messages.matches(reminder).count(), 1);
-    assert!(messages.find("Keep the build name.").unwrap() < messages.find(reminder).unwrap());
+    assert_eq!(messages.matches(REVIEW).count(), 1);
+    assert!(!messages.contains("Pause your current plan."));
+    assert!(messages.find("Keep the build name.").unwrap() < messages.find(REVIEW).unwrap());
     assert!(messages.contains("reply directly to the user before more tools"));
     say(&mut stream, "The name is Violet.").await;
     let (mut stream, final_check) = wire(&listener).await;

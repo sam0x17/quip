@@ -32,6 +32,7 @@ mod facts;
 pub(crate) use facts::pending_topic;
 pub(crate) mod history;
 mod ledger;
+pub(crate) use ledger::native_tool_keys;
 mod review;
 pub use review::prepare_review_checkpoint;
 
@@ -2037,9 +2038,48 @@ fn unanswered_batch(projection: &NativeProjection) -> Option<usize> {
     (last > 0 || advice || newest_image_prompt(projection, last)).then_some(last)
 }
 
+// One follow-up after the parent uses a tool in response to an intervention.
+// Only use adjacent native history. A new user message takes priority and
+// this hint never pins another group in the compaction tail.
+pub(crate) fn follow_up_intervention(projection: &NativeProjection) -> bool {
+    let Some(group) = projection.tool_groups.last() else {
+        return false;
+    };
+    group.complete
+        && group.end_exclusive == projection.messages.len()
+        && !group.tool_call_ids.is_empty()
+        && projection.provenance.get(group.start)
+            == Some(&Provenance::new(MessageOrigin::Assistant))
+        && projection
+            .provenance
+            .get(group.start + 1..group.end_exclusive)
+            .is_some_and(|results| {
+                !results.is_empty()
+                    && results
+                        .iter()
+                        .all(|p| *p == Provenance::new(MessageOrigin::ToolResult))
+            })
+        && group
+            .start
+            .checked_sub(1)
+            .and_then(|index| observer_text(projection, index))
+            .is_some_and(|text| text.starts_with("Observer intervention: "))
+}
+
+pub(crate) enum ObserverFeedback {
+    Advice,
+    Intervention,
+}
+
 /// Keep the latest advice until a real parent response. If an intervention
 /// is still outstanding, retain it and everything that followed it.
-pub(crate) fn unread_observer_advice(projection: &NativeProjection) -> Option<usize> {
+fn unread_observer_advice(projection: &NativeProjection) -> Option<usize> {
+    pending_observer_feedback(projection).map(|(index, _)| index)
+}
+
+pub(crate) fn pending_observer_feedback(
+    projection: &NativeProjection,
+) -> Option<(usize, ObserverFeedback)> {
     let mut advice = None;
     let mut index = projection.messages.len();
     for source in projection.sources.iter().rev() {
@@ -2055,14 +2095,14 @@ pub(crate) fn unread_observer_advice(projection: &NativeProjection) -> Option<us
             continue;
         };
         if text.starts_with("Observer intervention: ") {
-            return Some(index);
+            return Some((index, ObserverFeedback::Intervention));
         }
         // A direct /observer reply uses the same visible label as ADVISE.
         if advice.is_none()
             && text.starts_with("Observer: ")
             && !(index > 0 && projection.asks_observer_at(index - 1))
         {
-            advice = Some(index);
+            advice = Some((index, ObserverFeedback::Advice));
         }
     }
     advice

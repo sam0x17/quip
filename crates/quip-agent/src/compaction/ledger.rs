@@ -62,6 +62,7 @@ pub(super) fn recent<'a>(
 }
 
 struct Call<'a> {
+    request: usize,
     id: &'a str,
     name: &'a str,
     argument: &'a str,
@@ -73,6 +74,17 @@ struct Call<'a> {
 /// In particular, imported assistant calls can have native-looking names.
 fn calls(projection: &NativeProjection) -> Vec<Call<'_>> {
     native_calls(projection, MAX_CALLS, true)
+}
+
+/// Keys for looking up tool receipts in the observer's native projection.
+/// Do not expose any of the ledger's argument or result details.
+pub(crate) fn native_tool_keys(
+    projection: &NativeProjection,
+    limit: usize,
+) -> impl Iterator<Item = (usize, &str, &str)> {
+    native_calls(projection, limit, false)
+        .into_iter()
+        .map(|call| (call.request, call.id, call.name))
 }
 
 fn native_calls(projection: &NativeProjection, limit: usize, actions_only: bool) -> Vec<Call<'_>> {
@@ -123,6 +135,7 @@ fn native_calls(projection: &NativeProjection, limit: usize, actions_only: bool)
                 continue;
             };
             recent.push(Call {
+                request: group.start,
                 id: call_id,
                 name,
                 argument: argument.unwrap_or_default(),

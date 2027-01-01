@@ -208,6 +208,11 @@ fn recovery_keeps_the_latest_observer_intervention_until_the_parent_responds() {
             &mut nodes,
             observer_note("Observer intervention: Recheck the second date."),
         );
+        append(&mut nodes, observer_note("Observer: Include the year."));
+        assert!(matches!(
+            pending_observer_feedback(&project_native(&nodes).unwrap()),
+            Some((_, ObserverFeedback::Intervention))
+        ));
         assert_eq!(
             first_kept(&nodes, CompactionReason::CapacityRecovery),
             Some(note)
@@ -233,6 +238,37 @@ fn recovery_keeps_the_latest_observer_intervention_until_the_parent_responds() {
         );
         append(&mut nodes, message(Role::Assistant, "Both verified."));
         assert_eq!(first_kept(&nodes, CompactionReason::CapacityRecovery), None);
+    }
+}
+
+#[test]
+fn only_a_native_intervention_followed_by_a_tool_group_gets_a_follow_up() {
+    let text = "Observer intervention: Check the file.";
+    for (note, expected) in [
+        (observer_note(text), true),
+        (message(Role::User, text), false),
+        (observer_note("Observer: Check the file."), false),
+    ] {
+        let mut nodes = Vec::new();
+        append(&mut nodes, message(Role::User, "Look at the file."));
+        append(&mut nodes, note);
+        let mut call = Message::text(Role::Assistant, "Checking.");
+        call.content
+            .push(ContentBlock::tool_call("a", "read", serde_json::json!({})));
+        append(&mut nodes, NodePayload::Message(call));
+        let mut result = Message::text(Role::Tool, "Found.");
+        result.tool_call_id = Some("a".into());
+        append(&mut nodes, NodePayload::Message(result));
+        let mut projection = project_native(&nodes).unwrap();
+        assert_eq!(follow_up_intervention(&projection), expected);
+        assert_eq!(unread_observer_advice(&projection), None);
+        let result = projection.provenance.len() - 1;
+        projection.provenance[result].edited_by = Some(NodeId::new());
+        assert!(!follow_up_intervention(&projection));
+        projection.provenance[result] = Provenance::new(MessageOrigin::Mail);
+        assert!(!follow_up_intervention(&projection));
+        append(&mut nodes, message(Role::User, "Stop here."));
+        assert!(!follow_up_intervention(&project_native(&nodes).unwrap()));
     }
 }
 

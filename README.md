@@ -452,8 +452,9 @@ The observer uses the current model in a separate request. Its percentage
 limits the size of that request, including room for the answer. Your main
 chat keeps its whole window. Reviews take extra inference time.
 
-The observer sees a short version of the conversation with tool names and
-counts. It can ask for more parent context and search this chat's memory
+The observer sees a short version of the conversation with tool names,
+counts and recent outcomes. It can tell when an edit returned an error.
+It can ask for more parent context and search this chat's memory
 when file access permits. It cannot run a command, expand tool output, see
 hidden reasoning, or start another agent.
 
@@ -464,9 +465,11 @@ revisit its answer.
 Quip waits for the current group of tools to finish and resumes the same
 turn with the note. Running tools keep their results.
 
-Quip asks the parent to pause its plan and act on the observer’s
-feedback. If the parent missed a question, it should answer you before
-calling more tools and explain what it still needs to check.
+Quip asks the parent to apply advice as it works. An intervention asks
+it to pause and change course. If it calls a tool first, Quip reminds it
+once to use the result to address any remaining concern. If the parent
+missed a question, it should answer you before calling more tools and
+explain what it still needs to check.
 Automatic compaction keeps the latest unread advice for the parent.
 The observer cannot grant permission or override your instructions.
 

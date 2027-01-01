@@ -3,15 +3,74 @@
 
 use crate::{
     context::NativeProjection,
+    executor::{Executor, LoadedContext},
     redact::SecretRedactor,
     secrets::KnownSecrets,
     untrusted::{MessageOrigin, Provenance},
 };
-use quip_types::{ContentBlock, Role};
-use std::collections::BTreeMap;
+use quip_tools::native::Cancellation;
+use quip_types::{ContentBlock, Role, ToolState, ToolSummary};
+use std::{collections::BTreeMap, time::Duration};
 
 const CONTEXT_BYTES: usize = 1024 * 1024;
 const TURN_BYTES: usize = 2048;
+const RECENT_CALLS: usize = 8;
+
+// An ID is a lookup key, never a label. Bind the answer to this request
+// in the projection so it cannot annotate another group with the same ID.
+type Key<'a> = (usize, &'a str, &'a str);
+
+fn visible_name(name: &str) -> bool {
+    name != "quip_agent_mail"
+        && !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Only complete native groups can have outcomes. Dialogue can append a
+/// temporary placeholder for a pending tool without closing its group.
+fn recent(projection: &NativeProjection, start: usize) -> Vec<Key<'_>> {
+    crate::compaction::native_tool_keys(projection, RECENT_CALLS)
+        .filter(|&(index, id, name)| {
+            index >= start && !id.is_empty() && id.len() <= 256 && visible_name(name)
+        })
+        .collect()
+}
+
+fn outcome(row: &ToolSummary) -> &'static str {
+    if row.state != ToolState::Settled || row.uncertain {
+        return "unconfirmed";
+    }
+    if row.job.is_some() {
+        return "background";
+    }
+    match row.is_error {
+        Some(true) => "error",
+        Some(false) if row.name != "bash" || row.exit_code == Some(0) => "completed",
+        Some(false) if row.exit_code.is_some() => "error",
+        _ => "unconfirmed",
+    }
+}
+
+#[derive(Default)]
+struct Calls {
+    counts: BTreeMap<String, usize>,
+    outcomes: Vec<String>,
+}
+
+impl Calls {
+    fn record(&mut self, name: String, status: Option<&str>) {
+        if let Some(status) = status {
+            self.outcomes.push(format!("{name} {status}"));
+        } else if self.outcomes.last().is_none_or(|s| s != "…") {
+            // Keep gaps explicit if this series extends beyond the sample.
+            self.outcomes.push("…".into());
+        }
+        *self.counts.entry(name).or_default() += 1;
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Feed {
@@ -44,20 +103,26 @@ impl Feed {
         line
     }
 
-    fn flush(&mut self, calls: &mut BTreeMap<String, usize>) {
-        if !calls.is_empty() {
-            let counts = std::mem::take(calls)
+    fn flush(&mut self, calls: &mut Calls) {
+        if !calls.counts.is_empty() {
+            let Calls { counts, outcomes } = std::mem::take(calls);
+            let counts = counts
                 .into_iter()
                 .map(|(name, count)| format!("{name} ×{count}"))
                 .collect::<Vec<_>>();
             self.push("tools", &counts.join(", "));
+            if outcomes.iter().any(|s| s != "…") {
+                self.push("outcomes", &outcomes.join(", "));
+            }
         }
     }
 
     fn assistant(
         &mut self,
+        index: usize,
         content: &[ContentBlock],
-        calls: &mut BTreeMap<String, usize>,
+        calls: &mut Calls,
+        statuses: &BTreeMap<Key<'_>, &'static str>,
         redact: &impl Fn(&str) -> String,
     ) {
         // Redact adjacent text together in case a value spans blocks.
@@ -73,17 +138,13 @@ impl Feed {
                 self.flush(calls);
                 self.push("assistant", visible_answer(&redact(&text)));
             }
-            if let Some(ContentBlock::ToolCall { name, .. }) = part.last()
+            if let Some(ContentBlock::ToolCall { call_id, name, .. }) = part.last()
                 && name != "quip_agent_mail"
             {
-                let name = redact(name);
-                if !name.is_empty()
-                    && name.len() <= 128
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                {
-                    *calls.entry(name).or_default() += 1;
+                let label = redact(name);
+                if visible_name(&label) {
+                    let key = (index, call_id.as_str(), name.as_str());
+                    calls.record(label, statuses.get(&key).copied());
                 }
             }
         }
@@ -110,10 +171,7 @@ pub(crate) fn visible_answer(text: &str) -> &str {
     text
 }
 
-pub(super) fn collect(
-    projection: &NativeProjection,
-    secrets: Option<&SecretRedactor>,
-) -> Option<Feed> {
+fn native_start(projection: &NativeProjection) -> Option<usize> {
     // Imported assistants can have ordinary assistant provenance. Only use
     // the native conversation following the last closed import.
     if projection.messages.len() != projection.provenance.len()
@@ -121,11 +179,66 @@ pub(super) fn collect(
     {
         return None;
     }
-    let start = match projection.import_ends.last() {
-        Some(Some(i)) if *i < projection.messages.len() => i + 1,
-        Some(Some(_)) => return None,
-        _ => 0,
+    match projection.import_ends.last() {
+        Some(Some(i)) if *i < projection.messages.len() => Some(i + 1),
+        Some(Some(_)) => None,
+        _ => Some(0),
+    }
+}
+
+pub(super) async fn collect(
+    executor: &Executor,
+    loaded: &LoadedContext,
+    stop: &Cancellation,
+    enabled: bool,
+) -> Option<Feed> {
+    let projection = &loaded.projection;
+    let start = native_start(projection)?;
+    let keys = if enabled {
+        recent(projection, start)
+    } else {
+        Vec::new()
     };
+    // The review is optional. A delayed journal must not hold up the
+    // parent. Missing receipts never fall back to tool or assistant text.
+    let receipts = if !keys.is_empty() {
+        let ids = keys.iter().map(|&(_, id, _)| id.to_owned()).collect();
+        let query = executor
+            .journal
+            .checkpoint_tools(loaded.branch.session_id, ids);
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            rows = tokio::time::timeout(Duration::from_millis(500), query) => {
+                rows.ok().and_then(Result::ok).unwrap_or_default()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    render(
+        projection,
+        executor.secrets.as_deref(),
+        start,
+        keys,
+        &receipts,
+    )
+}
+
+fn render(
+    projection: &NativeProjection,
+    secrets: Option<&SecretRedactor>,
+    start: usize,
+    keys: Vec<Key<'_>>,
+    receipts: &[ToolSummary],
+) -> Option<Feed> {
+    let statuses = keys
+        .into_iter()
+        .map(|key @ (_, id, name)| {
+            let row = receipts.iter().find(|r| r.call_id == id && r.name == name);
+            (key, row.map_or("unconfirmed", outcome))
+        })
+        .collect();
     let patterns = KnownSecrets::default();
     let redact = |text: &str| {
         let filtered = secrets.map_or_else(|| text.into(), |s| s.redact(text));
@@ -147,7 +260,7 @@ pub(super) fn collect(
         }
     }
 
-    let mut calls = BTreeMap::new();
+    let mut calls = Calls::default();
     for (index, (message, source)) in projection
         .messages
         .iter()
@@ -178,7 +291,7 @@ pub(super) fn collect(
         } else if *source == Provenance::new(MessageOrigin::Assistant)
             && message.role == Role::Assistant
         {
-            feed.assistant(&message.content, &mut calls, &redact);
+            feed.assistant(index, &message.content, &mut calls, &statuses, &redact);
         }
     }
     feed.flush(&mut calls);
@@ -213,6 +326,16 @@ fn clip(line: &str, bytes: usize) -> String {
         return line.to_owned();
     }
     let (speaker, body) = line.split_once(": ").expect("labelled line");
+    if speaker == "outcomes" {
+        // Never splice one call's name to another call's status.
+        for (index, _) in body.match_indices(", ") {
+            let suffix = &body[index..];
+            if "outcomes: …".len() + suffix.len() <= bytes {
+                return format!("outcomes: …{suffix}");
+            }
+        }
+        return String::new();
+    }
     let Some(room) = bytes.checked_sub(speaker.len() + ": …\n".len()) else {
         return String::new();
     };
@@ -262,9 +385,143 @@ mod tests {
     use quip_types::{Message, NodeId};
     use serde_json::json;
 
+    fn collect(projection: &NativeProjection, secrets: Option<&SecretRedactor>) -> Option<Feed> {
+        let start = native_start(projection)?;
+        render(projection, secrets, start, recent(projection, start), &[])
+    }
+
     fn add(projection: &mut NativeProjection, origin: MessageOrigin, message: Message) {
         projection.messages.push(message);
         projection.provenance.push(Provenance::new(origin));
+    }
+
+    fn group(p: &mut NativeProjection, names: &[&str]) -> Vec<ToolSummary> {
+        let start = p.messages.len();
+        let mut request = Message::text(Role::Assistant, "");
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        for name in names {
+            let id = format!("private_id_{start}_{}", ids.len());
+            request.content.push(ContentBlock::tool_call(
+                &id,
+                *name,
+                json!({"path":"private.rs","edits":[{"oldText":"private"},{}]}),
+            ));
+            rows.push(
+                serde_json::from_value(json!({
+                    "call_id":id, "tool_id":quip_types::ToolInvocationId::new(),
+                    "name":name, "state":"settled", "is_error":false
+                }))
+                .unwrap(),
+            );
+            ids.push(id);
+        }
+        add(p, MessageOrigin::Assistant, request);
+        for id in &ids {
+            let mut result = Message::text(Role::Tool, "private output: edit completed");
+            result.tool_call_id = Some(id.clone());
+            add(p, MessageOrigin::ToolResult, result);
+        }
+        p.tool_groups.push(crate::context::MessageGroup {
+            start,
+            end_exclusive: p.messages.len(),
+            tool_call_ids: ids,
+            complete: true,
+        });
+        rows
+    }
+
+    fn with_receipts(p: &NativeProjection, rows: &[ToolSummary]) -> Feed {
+        let start = native_start(p).unwrap();
+        render(p, None, start, recent(p, start), rows).unwrap()
+    }
+
+    #[test]
+    fn outcomes_follow_call_order_and_never_copy_arguments_ids_or_results() {
+        let mut p = NativeProjection::default();
+        let mut rows = group(&mut p, &["edit", "edit"]);
+        rows[1].is_error = Some(true);
+        rows.reverse();
+        add(
+            &mut p,
+            MessageOrigin::User,
+            Message::text(Role::User, "/observer Ready?"),
+        );
+        let feed = with_receipts(&p, &rows);
+        assert_eq!(feed.question.as_deref(), Some("Ready?"));
+        let expected =
+            "tools: edit ×2\noutcomes: edit completed, edit error\nuser: /observer Ready?\n";
+        assert_eq!(feed.context, expected);
+        assert_eq!(feed.timeline(usize::MAX), expected);
+    }
+
+    #[test]
+    fn missing_mismatched_uncertain_and_background_results_never_claim_success() {
+        let mut p = NativeProjection::default();
+        let mut rows = group(
+            &mut p,
+            &[
+                "edit", "write", "read", "bash", "bash", "bash", "bash", "edit",
+            ],
+        );
+        rows[0].uncertain = true;
+        rows[1].state = ToolState::Started;
+        rows[2].name = "private".into();
+        rows[3].job = Some(quip_types::JobId::new());
+        rows[4].exit_code = Some(1);
+        rows[6].exit_code = Some(0);
+        rows.pop();
+        let feed = with_receipts(&p, &rows);
+        assert_eq!(
+            feed.context.lines().last(),
+            Some(
+                "outcomes: edit unconfirmed, write unconfirmed, read unconfirmed, bash background, bash error, bash unconfirmed, bash completed, edit unconfirmed"
+            )
+        );
+        assert!(!collect(&p, None).unwrap().context.contains("completed"));
+    }
+
+    #[test]
+    fn imports_edits_mail_and_incomplete_groups_supply_no_receipts() {
+        let mut p = NativeProjection::default();
+        let mut rows = group(&mut p, &["edit"]);
+        p.import_ends.push(Some(1));
+        rows.extend(group(&mut p, &["edit"]));
+        p.provenance[2].edited_by = Some(NodeId::new());
+        rows.extend(group(&mut p, &["edit"]));
+        p.provenance[5].edited_by = Some(NodeId::new());
+        rows.extend(group(&mut p, &["quip_agent_mail", "bad\nname"]));
+        rows.extend(group(&mut p, &["read"]));
+        *p.provenance.last_mut().unwrap() = Provenance::new(MessageOrigin::Mail);
+        rows.extend(group(&mut p, &["edit"]));
+        p.tool_groups.last_mut().unwrap().complete = false;
+        assert!(recent(&p, native_start(&p).unwrap()).is_empty());
+        let feed = with_receipts(&p, &rows);
+        assert_eq!(feed.context, "tools: edit ×2, read ×1\n");
+    }
+
+    #[test]
+    fn only_recent_outcomes_are_added_to_collapsed_counts() {
+        let mut p = NativeProjection::default();
+        let mut rows = group(&mut p, &["read"; RECENT_CALLS + 2]);
+        rows.last_mut().unwrap().is_error = Some(true);
+        assert_eq!(recent(&p, 0).len(), RECENT_CALLS);
+        let feed = with_receipts(&p, &rows);
+        assert!(
+            feed.context
+                .starts_with(&format!("tools: read ×{}\noutcomes: …, ", RECENT_CALLS + 2))
+        );
+        assert_eq!(
+            feed.context.matches("read completed").count(),
+            RECENT_CALLS - 1
+        );
+        assert!(feed.context.ends_with("read error\n"));
+        let line = "outcomes: read completed, edit error\n";
+        for bytes in 0..line.len() {
+            let short = window(line, bytes);
+            assert!(short.is_empty() || short == "outcomes: …, edit error\n");
+            assert!(short.len() <= bytes);
+        }
     }
 
     #[test]

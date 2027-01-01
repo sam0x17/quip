@@ -192,6 +192,13 @@ review leaves the original in place until another edit. User input can
 defer a review. Check that the parent receives the input before a retry,
 including when the observer has already posted advice.
 
+Check the timeline and context snapshot with two consecutive edits.
+If the second fails, both views should show the outcomes in order.
+Only the parent gets the detailed error. Ordinary advice should leave
+the current plan in place. An intervention asks for a course change.
+If the next step is a tool group, check for one follow-up on its result.
+New user input takes priority.
+
 A registered wait skips the progress and final audits. A memory edit in
 that group still gets a review. Confirm that both calls settle once, the
 wait remains registered and no extra parent generation starts. A confirmed
