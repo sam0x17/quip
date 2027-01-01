@@ -1459,11 +1459,16 @@ journal format or the library APIs.
 
 - Quip checks for messages sent during automatic compaction before
   the agent continues, including after a restart at the checkpoint.
-  Explicit follow-ups still wait for the end of the turn.
+  It also checks after resuming a tool whose earlier questions already
+  received replies. Explicit follow-ups still wait for the end of the turn.
 
 - Linux clients in a PID namespace can stay connected when the kernel
   cannot identify their process group. In that case Ctrl+Z suspends only
   the client. User-only actions still require a verified client.
+
+- On a Mac, the concurrency check now counts swap growth during model
+  loading. If a required memory reading is missing during that check,
+  Quip keeps the previous limits.
 
 - If you press Enter before `/compact` finishes, Quip keeps your draft
   and reminds you to send it again when the chat is ready.

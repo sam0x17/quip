@@ -17,7 +17,9 @@ use quip_runtime::{
             Clock, EngineSpec, MacMeasurement, MacProbeInputs, MacSample, ManualClock, OracleError,
             ProbeCancel, ProbeController, ProbeEngines, ProbeHost, ProbeMode, ProbeOutcome,
             ProbeRequest, ProbeSampler, ProbeTrigger, ProductionError, RecallSession, Sampler,
-            StartedEngine, Watched, mac_probe_budget,
+            StartedEngine, Watched,
+            contract::MAC_SWAP_GROWTH_BYTES,
+            mac_probe_budget,
             sample::Neighbor,
             search::{step_down, step_up},
         },
@@ -108,6 +110,14 @@ impl ProbeEngines for Engines {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Warmup {
+    MissingBaseline,
+    MissingFinalFootprint,
+    Swap(u64),
+    Neighbor,
+}
+
 /// The host at 85% free with a footprint of the fake's resident memory
 /// plus 64 KiB for each token of an admitted request, which the first
 /// sample after it catches.
@@ -119,12 +129,18 @@ struct Footprints {
     /// Requests above this many tokens use more than any budget.
     runaway_above: Option<u64>,
     per_token_above_calibration: u64,
+    warmup: Option<Warmup>,
 }
 
 impl Sampler for Footprints {
     type Sample = MacSample;
 
     fn interval(&self) -> Duration {
+        // For these cases sample exactly the start and end of the dedicated
+        // load. The step always takes a final reading when the request ends.
+        if self.warmup.is_some() && self.server.with(|s| s.rows > 0 && s.row_check.is_none()) {
+            return Duration::from_secs(3600);
+        }
         Duration::from_millis(1)
     }
 
@@ -153,7 +169,7 @@ impl Sampler for Footprints {
             .max()
             .unwrap_or(base);
         self.lifetime = self.lifetime.max(peak);
-        MacSample {
+        let mut sample = MacSample {
             at: self.clock.now(),
             free_percent: Some(85),
             swap_used_bytes: Some(0),
@@ -164,7 +180,34 @@ impl Sampler for Footprints {
                 lifetime_max_bytes: Some(self.lifetime),
             }),
             neighbor: Neighbor::Absent,
+        };
+        if let Some(case) = self.warmup {
+            // The ordinary engine tolerates a single missed swap reading.
+            if self.seen == 1 && !admitted.is_empty() {
+                sample.swap_used_bytes = None;
+            }
+            self.server.with(|s| {
+                if s.rows == 0 {
+                    return;
+                }
+                match (case, s.row_check.is_some()) {
+                    (Warmup::MissingBaseline, false) if !loaded => sample.swap_used_bytes = None,
+                    (Warmup::MissingFinalFootprint, false) if loaded => sample.footprint = None,
+                    (Warmup::Swap(total), checking) if loaded => {
+                        sample.swap_used_bytes = Some(if checking { total } else { total / 2 });
+                    }
+                    (Warmup::Neighbor, true) => {
+                        sample.neighbor = Neighbor::Running {
+                            loaded_models: 1,
+                            loading_models: 0,
+                            requests: 0,
+                        };
+                    }
+                    _ => {}
+                }
+            });
         }
+        sample
     }
 }
 
@@ -228,6 +271,7 @@ struct Probed {
     outcome: ProbeOutcome,
     admitted: Vec<u64>,
     row_check: Option<RowCheck>,
+    peak_active_rows: u8,
     receipt: Option<CapacityReceipt>,
     validations: Vec<(Option<u64>, ProbeStepOutcome)>,
 }
@@ -235,6 +279,7 @@ struct Probed {
 enum Check {
     Sizing(ProbeTrigger),
     Rows((u8, u64), Option<RowCase>),
+    Warmup(Warmup),
 }
 
 /// Probe the fake server with 58 GiB resident and the guard's `limit`.
@@ -246,9 +291,10 @@ async fn probe(
     per_token_above_calibration: u64,
     check: Check,
 ) -> Probed {
-    let (trigger, rows, row_case) = match check {
-        Check::Sizing(trigger) => (trigger, None, None),
-        Check::Rows(rows, case) => (ProbeTrigger::Explicit, Some(rows), case),
+    let (trigger, rows, row_case, warmup) = match check {
+        Check::Sizing(trigger) => (trigger, None, None, None),
+        Check::Rows(rows, case) => (ProbeTrigger::Explicit, Some(rows), case, None),
+        Check::Warmup(case) => (ProbeTrigger::Explicit, Some((2, 32_768)), None, Some(case)),
     };
     let server = FakeOmlx::start(Script {
         resident_bytes: 58 * GIB,
@@ -272,6 +318,7 @@ async fn probe(
             lifetime: UNLOADED,
             runaway_above,
             per_token_above_calibration,
+            warmup,
         },
         clock,
         MacProbeInputs {
@@ -339,6 +386,7 @@ async fn probe(
         outcome,
         admitted: server.with(|script| script.admitted.clone()),
         row_check,
+        peak_active_rows: server.with(|s| s.peak_active),
         receipt,
         validations,
     }
@@ -786,6 +834,81 @@ async fn a_rows_recheck_requires_the_sampled_process_and_one_matching_model() {
         assert_eq!(failed.receipt, good.receipt, "{case:?}");
         assert_eq!(saved_rows(&state), before, "{case:?}");
     }
+}
+
+async fn check_rows_warmup(case: Warmup) {
+    let (_root, state) = state();
+    let probe = |case| {
+        probe(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Check::Warmup(case),
+        )
+    };
+
+    // Half the permitted growth during load and half at prompt sizing.
+    // The ordinary load also had its one missing reading.
+    let good = probe(Warmup::Swap(MAC_SWAP_GROWTH_BYTES)).await;
+    assert_eq!(
+        good.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        good.outcome
+    );
+    assert_eq!(good.row_check.unwrap().inventory_at, [0, 5]);
+    let before = saved_rows(&state);
+    let failed = probe(case).await;
+    assert_eq!(
+        failed.outcome.phase,
+        ProbePhase::Failed,
+        "{case:?} {:?}",
+        failed.outcome
+    );
+    // The ordinary search can reuse calibrations between runs. Count only
+    // the dedicated engine's activity to check whether its warmup ran.
+    assert_eq!(
+        failed.peak_active_rows,
+        u8::from(!matches!(case, Warmup::MissingBaseline)),
+        "only a valid initial sample can start the row warmup ({case:?})"
+    );
+    match case {
+        Warmup::MissingBaseline | Warmup::MissingFinalFootprint => {
+            let detail = failed.outcome.detail.unwrap();
+            assert!(detail.contains("during model loading"), "{detail}");
+            assert!(!detail.contains("in a row"), "{detail}");
+            assert!(failed.row_check.is_none(), "load advanced to prompt sizing");
+        }
+        Warmup::Swap(_) | Warmup::Neighbor => {
+            let check = failed.row_check.unwrap();
+            assert!(check.inventory_at.is_empty());
+            assert_eq!((check.token_counts, check.chats), (0, 0));
+        }
+    }
+    assert_eq!(failed.receipt, good.receipt);
+    assert_eq!(saved_rows(&state), before);
+}
+
+#[tokio::test]
+async fn rows_warmup_requires_a_complete_baseline_before_dispatch() {
+    check_rows_warmup(Warmup::MissingBaseline).await;
+}
+
+#[tokio::test]
+async fn rows_warmup_rejects_a_missing_final_footprint() {
+    check_rows_warmup(Warmup::MissingFinalFootprint).await;
+}
+
+#[tokio::test]
+async fn rows_warmup_counts_swap_growth_through_prompt_sizing() {
+    check_rows_warmup(Warmup::Swap(MAC_SWAP_GROWTH_BYTES + 1)).await;
+}
+
+#[tokio::test]
+async fn rows_warmup_detects_a_neighbor_loaded_just_before_prompt_sizing() {
+    check_rows_warmup(Warmup::Neighbor).await;
 }
 
 #[tokio::test]

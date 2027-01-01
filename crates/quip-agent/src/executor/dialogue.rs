@@ -13,8 +13,8 @@ const REPLY_FIRST: &str = "\n[Quip] The user spoke while you were working. Befor
 /// before mail or a notice can follow it, then keep it through retries.
 pub(super) enum QueuedReply {
     None,
-    /// The last request boundary took no input. A long compaction can
-    /// recheck it without splitting a batch or bypassing one-at-a-time.
+    /// No new input needs a reply. A long compaction can recheck the
+    /// queue without splitting a batch or bypassing one-at-a-time.
     CheckedEmpty,
     Delivered,
     Due,
@@ -44,10 +44,14 @@ impl QueuedReply {
         // A checkpoint can hide either a settled tool group or a single
         // unanswered delivery. Resume the former without advancing past
         // the latter, even in one-at-a-time mode.
-        if origin == Some(MessageOrigin::Checkpoint) {
-            let mut before = projection.message_source_ids().last();
-            while let Some(id) = before {
-                let prior = journal.read_branch(loaded.branch.id, Some(id), 1).await?;
+        let checkpoint = origin == Some(MessageOrigin::Checkpoint);
+        if checkpoint || (!first_attempt && origin == Some(MessageOrigin::QuipNotice)) {
+            // The continuation after dialogue during a tool can be the
+            // last message itself, or just behind the checkpoint.
+            let tail = projection.message_source_ids().last();
+            let mut before = if checkpoint { tail } else { None };
+            loop {
+                let prior = journal.read_branch(loaded.branch.id, before, 1).await?;
                 let Some(node) = prior.first() else {
                     break;
                 };
@@ -55,7 +59,22 @@ impl QueuedReply {
                     NodePayload::Message(Message {
                         role: Role::Tool | Role::Assistant,
                         ..
-                    }) => return Ok(Some(InputBoundary::AfterCompaction)),
+                    }) if checkpoint => return Ok(Some(InputBoundary::Recheck)),
+                    NodePayload::CustomMessage {
+                        kind,
+                        display: false,
+                        ..
+                    } if kind == quip_store::TOOL_DIALOGUE_CONTINUE
+                        && (checkpoint || Some(node.id) == tail) =>
+                    {
+                        return Ok(Some(InputBoundary::Recheck));
+                    }
+                    // A checkpoint retaining dialogue precedes it in the
+                    // projection but follows it in the journal.
+                    NodePayload::Compaction {
+                        first_kept: Some(_),
+                        ..
+                    } if !checkpoint => before = Some(node.id),
                     // Diagnostics and system patches did not reach the model
                     // as a new message. Look at the preceding delivery.
                     NodePayload::InterruptedAssistant { .. } | NodePayload::SystemPatch(_) => {
@@ -91,6 +110,12 @@ impl QueuedReply {
                 && !observer::State::addressed(projection)
             {
                 Self::Due
+            } else if projection.provenance.last()
+                == Some(&Provenance::new(MessageOrigin::QuipNotice))
+            {
+                // Only an already answered batch ends in a notice at
+                // delivery. Any additional input would have followed it.
+                Self::CheckedEmpty
             } else {
                 Self::None
             };

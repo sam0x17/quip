@@ -1112,15 +1112,46 @@ async fn an_http_credential_missing_from_the_snapshot_names_the_variable_and_env
 /// generation nor reconnects may delay an answer until the regular boundary.
 #[tokio::test]
 async fn dialogue_reaches_the_parent_while_a_single_mcp_call_stays_open() {
-    dialogue_while_open(false).await;
+    Box::pin(dialogue_while_open(Dialogue::Parent)).await;
 }
 
 #[tokio::test]
 async fn observer_question_between_ordinary_replies_while_a_single_mcp_call_stays_open() {
-    dialogue_while_open(true).await;
+    Box::pin(dialogue_while_open(Dialogue::Observer)).await;
 }
 
-async fn dialogue_while_open(observer: bool) {
+#[tokio::test]
+async fn steering_during_compaction_after_tool_dialogue_reaches_the_retry() {
+    Box::pin(dialogue_while_open(Dialogue::Compact)).await;
+}
+
+#[tokio::test]
+async fn steering_after_a_tool_dialogue_checkpoint_reaches_the_resumed_request() {
+    Box::pin(dialogue_while_open(Dialogue::Resume)).await;
+}
+
+#[tokio::test]
+async fn steering_after_tool_dialogue_reaches_the_resumed_request_before_compaction() {
+    Box::pin(dialogue_while_open(Dialogue::ResumeBefore)).await;
+}
+
+#[tokio::test]
+async fn steering_reaches_a_resumed_checkpoint_that_kept_tool_dialogue() {
+    Box::pin(dialogue_while_open(Dialogue::Retained)).await;
+}
+
+#[derive(Clone, Copy)]
+enum Dialogue {
+    Parent,
+    Observer,
+    Compact,
+    Resume,
+    ResumeBefore,
+    Retained,
+}
+
+async fn dialogue_while_open(case: Dialogue) {
+    let observer = matches!(case, Dialogue::Observer);
     let fixture = Fixture::new();
     let (store, _) = initialize(&fixture);
     let script = notes_server()
@@ -1133,7 +1164,7 @@ async fn dialogue_while_open(observer: bool) {
         );
     add_server(&fixture, &store, "notes", &script);
     let (provider, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (mut daemon, mut client) = fixture.start(&endpoint).await;
     let session = chat(&fixture, &mut client, "parent").await;
     let preference = |enabled| ClientAction::SetObserverSettings {
         session_id: session.id,
@@ -1178,7 +1209,14 @@ async fn dialogue_while_open(observer: bool) {
     ];
     let mut action = submit(pairs[0].0);
     let mut receipt = command(ask(&mut client, action.clone()).await);
-    reply(&mut first, &tool("saved", NOTE_TOOL, json!({}))).await;
+    let call = tool("saved", NOTE_TOOL, json!({}));
+    if matches!(case, Dialogue::Retained) {
+        // Trigger an ordinary checkpoint which keeps the recent dialogue.
+        let long = delta(json!({"content":settings::long_answer()}), Value::Null);
+        reply(&mut first, &(long + &call)).await;
+    } else {
+        reply(&mut first, &call).await;
+    }
     bounded(async {
         while notes_calls(&fixture).is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1268,18 +1306,70 @@ async fn dialogue_while_open(observer: bool) {
         }
     }
     fs::write(fixture.cwd.join("release"), b"go").unwrap();
-    let (mut stream, mut normal) = memory::wire(&provider).await;
-    assert!(
-        !normal
-            .to_string()
-            .contains("The user spoke while you were working")
-    );
-    quip_test_support::http::check_request_clock(&mut normal);
-    assert!(has_tool(&normal));
-    assert!(model_saw(&normal, STORED));
-    let shown = normal["messages"].to_string();
-    for sent in conversation {
-        assert_eq!(shown.matches(sent).count(), 1, "{shown}");
+    let (mut stream, mut body) = memory::wire(&provider).await;
+    if !matches!(case, Dialogue::Retained) {
+        assert!(
+            !body
+                .to_string()
+                .contains("The user spoke while you were working")
+        );
+        quip_test_support::http::check_request_clock(&mut body);
+        assert!(has_tool(&body));
+        assert!(model_saw(&body, STORED));
+        let shown = body["messages"].to_string();
+        for sent in conversation {
+            assert_eq!(shown.matches(sent).count(), 1, "{shown}");
+        }
+    }
+    if !matches!(case, Dialogue::Parent | Dialogue::Observer) {
+        // All three questions already have answers. A new question belongs
+        // in the first parent request after compaction or restart.
+        let question = "Did the note get saved?";
+        if matches!(case, Dialogue::Compact | Dialogue::Resume) {
+            reject_capacity(&mut stream).await;
+            (stream, body) = request(&provider).await;
+        }
+        if !matches!(case, Dialogue::ResumeBefore) {
+            assert!(settings::summarizes(&body));
+            if matches!(case, Dialogue::Compact) {
+                command(ask(&mut client, submit(question)).await);
+            }
+            agents::say(&mut stream, "The note was saved.").await;
+            (stream, body) = memory::wire(&provider).await;
+        }
+        if matches!(case, Dialogue::Retained) {
+            let nodes = history(&mut client, run.branch_id).await;
+            assert!(matches!(
+                nodes.last().unwrap().payload,
+                NodePayload::Compaction {
+                    first_kept: Some(_),
+                    ..
+                }
+            ));
+            assert!(body["messages"].to_string().contains(pairs[2].1));
+        }
+        if !matches!(case, Dialogue::Compact) {
+            assert!(!body["messages"].to_string().contains(question));
+            command(ask(&mut client, submit(question)).await);
+            drop(client);
+            crash(&fixture, daemon).await;
+            drop(stream);
+            (daemon, client) = fixture.start(&endpoint).await;
+            retry::resume_interrupted(&mut client, &run).await;
+            (stream, body) = memory::wire(&provider).await;
+        }
+        let wire = body["messages"].to_string();
+        if matches!(case, Dialogue::ResumeBefore) {
+            assert!(model_saw(&body, STORED));
+        } else {
+            assert!(wire.contains("The note was saved."));
+        }
+        assert_eq!(wire.matches(question).count(), 1);
+        assert_eq!(
+            wire.matches("The user spoke while you were working")
+                .count(),
+            1
+        );
     }
     agents::say(&mut stream, "The command finished.").await;
     assert_eq!(

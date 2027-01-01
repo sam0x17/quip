@@ -441,20 +441,22 @@ fn sized_for(window: u64, counted: u64) -> bool {
         })
 }
 
-/// The dedicated rows process has its own peak and dynamic memory
-/// guard. Only the host budget comes from ordinary calibration.
+/// One dedicated process from its first load sample through final
+/// inventory. The ordinary probe contributes only the host budget.
 pub(crate) struct RowLoad {
     pub(crate) resident_bytes: u64,
-    pub(crate) guard: RowGuard,
-    pub(crate) staged_bytes: u64,
-    pub(crate) budget_bytes: u64,
-    pub(crate) peak: Peak,
+    watch: Box<RowWatch>,
 }
 
-/// Each batch still has its own peak and resource limits. Keep the
-/// first reading as well so a rising swap count or a new neighbour
-/// cannot hide at the boundary between batches.
-struct RowWatch {
+impl RowLoad {
+    pub(crate) fn guard(&self) -> &RowGuard {
+        &self.watch.guard
+    }
+}
+
+/// Keep one pressure baseline and high-water mark across warmup and
+/// every batch. The individual step peaks still belong to their batch.
+pub(crate) struct RowWatch {
     initial: MacSample,
     guard: RowGuard,
     high: Peak,
@@ -464,20 +466,41 @@ struct RowWatch {
 }
 
 impl RowWatch {
-    fn new(load: &RowLoad, initial: MacSample) -> Self {
-        let contract = MacContract {
-            budget_bytes: load.budget_bytes,
-        };
+    pub(crate) fn new(initial: MacSample, budget_bytes: u64, staged_bytes: u64) -> Self {
+        let contract = MacContract { budget_bytes };
         let mut watch = Self {
             step: MacWatch::new(contract, initial.clone()),
             initial: initial.clone(),
-            guard: load.guard.clone(),
-            high: load.peak,
+            guard: RowGuard::new(staged_bytes, staged_bytes),
+            high: Peak {
+                bytes: 0,
+                source: PeakSource::Sampled,
+            },
             contract,
             baseline_abort: None,
         };
         watch.baseline_abort = watch.check(&initial);
         watch
+    }
+
+    pub(crate) fn loaded(self, guard_bytes: Option<u64>) -> Result<RowLoad, End> {
+        // The load oracle reports the lowest guard reading across warmup.
+        // Check even peaks which have subsided by the time it returns.
+        self.guard.observe(guard_bytes).map_err(|_| End::Failed(
+            "The Mac rows probe could not verify the memory guard. The previous limits stay in place.".into()
+        ))?;
+        if self.high.bytes > self.limit() {
+            return Err(End::Failed(
+                "The Mac rows load exceeded its memory guard or probe budget. The previous limits stay in place.".into()
+            ));
+        }
+        // The strict watch verified every reading, including the final
+        // one, so this cannot fall back to a footprint from before load.
+        let resident_bytes = self.step.summary().footprint.ok_or_else(failed)?.end;
+        Ok(RowLoad {
+            resident_bytes,
+            watch: Box::new(self),
+        })
     }
 
     fn next_batch(&mut self, sample: MacSample) {
@@ -582,7 +605,7 @@ impl Rows {
         (mut oracle, mut spec): (OmlxOracle, RecallSpec),
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
-        load: &RowLoad,
+        load: &mut RowLoad,
         previous_steps: u32,
         base_context: u64,
     ) -> Result<MeasuredRows, End> {
@@ -598,9 +621,10 @@ impl Rows {
         progress(cx, 1, "Preparing independent Mac row prompts".into());
         // Size all prompts before the first batch so another full request
         // can follow the burst without a token-counting round trip.
-        let budget_bytes = load.budget_bytes;
-        oracle.row_guard = Some(load.guard.clone());
-        let mut watch = RowWatch::new(load, stepper.sample().await);
+        let watch = load.watch.as_mut();
+        let budget_bytes = watch.contract.budget_bytes;
+        oracle.row_guard = Some(watch.guard.clone());
+        watch.next_batch(stepper.sample().await);
         let sampled_pid = watch.initial.engine;
         let alias = quip_models::catalog::catalog_entry(&cx.profile.model)
             .ok_or_else(failed)?
@@ -613,7 +637,7 @@ impl Rows {
                 )
             })
         };
-        let ((mut prompts, mixed), _) = guarded(stepper, &mut watch, async {
+        let ((mut prompts, mixed), _) = guarded(stepper, watch, async {
             inventory().await?;
             let calibration = Calibration::measure(oracle.provider(), &spec)
                 .await
@@ -662,7 +686,7 @@ impl Rows {
             half,
             self.window,
             stepper,
-            &mut watch,
+            watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -672,7 +696,7 @@ impl Rows {
             prompts,
             self.window,
             stepper,
-            &mut watch,
+            watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -686,7 +710,7 @@ impl Rows {
             after_burst,
             self.window,
             stepper,
-            &mut watch,
+            watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -696,7 +720,7 @@ impl Rows {
             sequential,
             self.window,
             stepper,
-            &mut watch,
+            watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -714,7 +738,7 @@ impl Rows {
                 &oracle,
                 mixed,
                 stepper,
-                &mut watch,
+                watch,
                 cx.recorder.prompt_observer(),
             )
             .await?;
@@ -728,7 +752,7 @@ impl Rows {
         // Keep the last inventory read outside all timed batches, under
         // the same deadline and original resource and process checks.
         watch.next_batch(stepper.sample().await);
-        guarded(stepper, &mut watch, inventory()).await?;
+        guarded(stepper, watch, inventory()).await?;
         let mut check = Check {
             rows: self,
             mixed,
@@ -1772,19 +1796,9 @@ mod tests {
     }
 
     fn test_watch(initial: MacSample) -> RowWatch {
-        RowWatch::new(
-            &RowLoad {
-                resident_bytes: 600,
-                guard: RowGuard::new(900, 850),
-                staged_bytes: 900,
-                budget_bytes: 800,
-                peak: Peak {
-                    bytes: 600,
-                    source: PeakSource::Sampled,
-                },
-            },
-            initial,
-        )
+        let watch = RowWatch::new(initial, 800, 900);
+        watch.guard.observe(Some(850)).unwrap();
+        watch
     }
 
     fn reading() -> MacSample {
@@ -1826,6 +1840,30 @@ mod tests {
             rows.next_batch(bad);
             assert!(rows.current_abort().is_some(), "fault {fault}");
         }
+    }
+
+    #[test]
+    fn rows_keep_the_load_peak_when_the_warmup_guard_arrives_late() {
+        let load = || {
+            let mut watch = RowWatch::new(reading(), 800, 900);
+            assert_eq!(watch.current_abort(), None);
+            let mut spike = reading();
+            spike.footprint.as_mut().unwrap().lifetime_max_bytes = None;
+            spike.footprint.as_mut().unwrap().current_bytes = 750;
+            assert_eq!(watch.observe(spike), None);
+            assert_eq!(watch.observe(reading()), None);
+            watch
+        };
+        assert!(load().loaded(Some(749)).is_err());
+        let mut loaded = load().loaded(Some(750)).unwrap();
+        assert_eq!(loaded.resident_bytes, 600);
+        loaded.watch.next_batch(reading());
+        assert_eq!(loaded.watch.current_abort(), None);
+        loaded.guard().observe(Some(740)).unwrap();
+        assert!(matches!(
+            loaded.watch.observe(reading()),
+            Some(Abort::Footprint { bytes: 750, .. })
+        ));
     }
 
     #[test]

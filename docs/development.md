@@ -1709,6 +1709,13 @@ visible text during a common interval. Quip also checks that the last
 text from each request arrives within a two-second span and that the
 streams finish within a two-second span.
 
+Quip monitors the second engine from just before it loads the model
+through the final inventory check. Swap growth over 1 GiB across this
+interval fails the check, even if each batch stays within the limit.
+Quip requires complete readings of free memory, swap use and the
+engine’s memory footprint. If the check fails, Quip keeps the
+previous limits.
+
 For a 128K or 256K plan, the concurrency check ends with one full
 request alongside 64K requests in the remaining slots. Each chat keeps
 the configured window. Previously checked fixed plans stay valid.
@@ -2218,10 +2225,10 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   a disconnect on both.
 - Samplers that read the host while a probe measures. A Mac sample, every
   250 ms, has the free level (`kern.memorystatus_level`), swap use, the
-  probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
-  status of another local oMLX backend, such as the legacy Qwen harness's,
-  through a reader
-  the probe supplies. A Linux sample, every second, has each used GPU's
+  probe engine's footprint and lifetime peak from `proc_pid_rusage`.
+  A sampler with a separate status reader can also track another local
+  oMLX backend. The managed daemon uses the system readings alone.
+  A Linux sample, every second, has each used GPU's
   free memory, utilization and compute processes from one `nvidia-smi`
   query of each kind, split
   into the probe router's process group and every other process,
@@ -2233,8 +2240,8 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   value that cannot be read is left out of the sample. Samples hold numbers,
   PIDs and command names only.
 - Start gates over at least three samples spanning 10 seconds. A Mac probe
-  needs at least 50% of memory free with the model unloaded, the other
-  backend idle or absent, and swap grown by at most 64 MiB. A Linux probe
+  needs at least 50% of memory free with the model unloaded, swap growth
+  of at most 64 MiB and any monitored backend idle or absent. A Linux probe
   needs no other compute process and utilization under 10% on every GPU it
   uses, at least
   16 GiB of `MemAvailable` and memory pressure `some avg10` under 5 in every
@@ -2337,7 +2344,7 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   from an earlier run or the probe changed the number of loaded instances,
   Quip tests the calibration sizes again, largest first. Only a pass at
   the final count in this run can set the fallback. If all fail, the
-  previous limits stand. When another backend loads a model,
+  previous limits stand. When a monitored backend loads a model,
   or free memory falls under 12% while the probe's own peak stayed within
   `B`, the probe stops its engine, waits 30 seconds and retries the step
   once if the start gate passes over the last 10 seconds; otherwise the run

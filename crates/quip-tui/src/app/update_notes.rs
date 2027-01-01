@@ -273,6 +273,7 @@ const EDITIONS: &[&[&str]] = &[
     &[
         "Quip checks for new messages after automatic compaction, before work resumes.",
         "Linux clients can stay connected when a container hides their process group.",
+        "On Mac, concurrency checks now track memory pressure from the start of model loading.",
     ],
 ];
 

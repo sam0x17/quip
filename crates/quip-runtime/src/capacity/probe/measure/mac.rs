@@ -10,7 +10,7 @@ use super::{
 use crate::capacity::{
     CalibrationPoint, InstancePolicy, MemoryModel, ProbeAlternative, ProbeConditions,
     ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
-    elastic::rows_check::RowLoad,
+    elastic::rows_check::{RowLoad, RowWatch},
     grouped,
     plan::{
         GIB, InstanceCost, InstancePlan, MacInstanceInputs, instance_context,
@@ -493,61 +493,40 @@ where
                 };
                 self.update_progress(cx, detail.into(), None, estimate);
             }
-            let mut watch = MacWatch::new(
-                MacContract {
-                    budget_bytes: self.state.budget_bytes,
-                },
-                stepper.sample().await,
-            );
+            let initial = stepper.sample().await;
             let started = self.clock.now();
             let Some(session) = self.state.session.as_mut() else {
                 continue;
             };
             session.observe_prompt(cx.recorder.prompt_observer());
-            let stepped = stepper.step(&mut watch, session.load()).await;
+            let budget_bytes = self.state.budget_bytes;
+            let (stepped, ordinary) = if self.state.checking.is_some() {
+                let staged = mac_budget_with_reserve(
+                    self.inputs.memory_bytes,
+                    self.inputs.os_reserve_percent,
+                );
+                let mut watch = RowWatch::new(initial, budget_bytes, staged);
+                let result = stepper.step(&mut watch, session.load()).await;
+                if let Stepped::Done(Ok(loaded)) = &result {
+                    self.state.row_load = Some(watch.loaded(loaded.guard_ceiling_bytes)?);
+                }
+                (result, None)
+            } else {
+                let mut watch = MacWatch::new(MacContract { budget_bytes }, initial);
+                let result = stepper.step(&mut watch, session.load()).await;
+                (result, Some(watch.summary()))
+            };
             let mut step = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
             step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
             match stepped {
                 Stepped::Done(Ok(loaded)) => {
-                    let resident = watch.summary().footprint.map(|footprint| footprint.end);
-                    let Some(resident) = resident else {
-                        return Err(End::Failed(
-                            "the probe engine's memory footprint could not be read".into(),
-                        ));
-                    };
-                    if self.state.checking.is_some() {
-                        // This is a different process. Its guard can move with
-                        // other workloads, but cannot exceed the staged ceiling.
-                        // The sampler separately enforces the probe budget.
-                        let ceiling = mac_budget_with_reserve(
-                            self.inputs.memory_bytes,
-                            self.inputs.os_reserve_percent,
-                        );
-                        let Some(guard_bytes) = loaded
-                            .guard_ceiling_bytes
-                            .filter(|limit| (1..=ceiling).contains(limit))
+                    if let Some(summary) = ordinary {
+                        let Some(resident) = summary.footprint.map(|footprint| footprint.end)
                         else {
                             return Err(End::Failed(
-                                "The Mac rows probe could not verify the memory guard. The previous limits stay in place.".into()
+                                "the probe engine's memory footprint could not be read".into(),
                             ));
                         };
-                        let limit = guard_bytes.min(self.state.budget_bytes);
-                        let Some(peak) = watch
-                            .peak()
-                            .filter(|peak| resident > 0 && resident.max(peak.bytes) <= limit)
-                        else {
-                            return Err(End::Failed(
-                                "The Mac rows load exceeded its memory guard or probe budget. The previous limits stay in place.".into()
-                            ));
-                        };
-                        self.state.row_load = Some(RowLoad {
-                            resident_bytes: resident,
-                            guard: crate::engine::omlx::RowGuard::new(ceiling, guard_bytes),
-                            staged_bytes: ceiling,
-                            budget_bytes: self.state.budget_bytes,
-                            peak,
-                        });
-                    } else {
                         // Keep the ordinary validation as the last step of
                         // its report, with that engine's own load readings.
                         step.resident_bytes = Some(resident);
@@ -580,6 +559,15 @@ where
                         continue;
                     }
                     self.stop_engine(cx).await?;
+                    // The ordinary abort description assumes consecutive misses.
+                    // A dedicated row check stops on the first missing reading.
+                    if self.state.checking.is_some()
+                        && let Abort::Unreadable(reading) = &abort
+                    {
+                        return Err(End::Failed(format!(
+                            "The Mac concurrency check could not verify {reading} during model loading. The previous limits stay in place."
+                        )));
+                    }
                     match kind {
                         AbortKind::Foreign => return Err(Self::memory_pressure(&abort)),
                         AbortKind::Contract => {
@@ -1273,7 +1261,7 @@ where
                     client,
                     &stepper,
                     cx,
-                    self.state.row_load.as_ref().ok_or_else(|| {
+                    self.state.row_load.as_mut().ok_or_else(|| {
                         End::Failed("The Mac rows probe did not measure the model load.".into())
                     })?,
                     Self::STEPS,
@@ -1533,8 +1521,8 @@ where
             report,
             base,
             load.resident_bytes,
-            load.guard.minimum(),
-            load.staged_bytes,
+            load.guard().minimum(),
+            load.guard().staged(),
         )
     }
 

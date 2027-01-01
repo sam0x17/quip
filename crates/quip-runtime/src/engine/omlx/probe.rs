@@ -64,6 +64,10 @@ impl RowGuard {
         Ok(())
     }
 
+    pub(crate) fn staged(&self) -> u64 {
+        self.staged
+    }
+
     pub(crate) fn minimum(&self) -> u64 {
         self.lowest.load(Ordering::Relaxed)
     }

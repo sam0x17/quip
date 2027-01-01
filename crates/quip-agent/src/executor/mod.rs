@@ -1741,7 +1741,7 @@ impl Executor {
                             perf::timed(perf::Kind::Commit, || {
                                 self.journal.advance_input_with(
                                     lease,
-                                    InputBoundary::AfterCompaction,
+                                    InputBoundary::Recheck,
                                     self.queue_delivery(boundary_policy),
                                 )
                             })
