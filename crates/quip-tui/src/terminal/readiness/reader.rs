@@ -2,10 +2,11 @@
 //! raw mode. Never change the flags on the user's original descriptor.
 
 use super::Readiness;
+use crate::terminal::foreground::client_group;
 use rustix::{
     fs::{Mode, OFlags, fcntl_getfl, fstat, open},
     io::{Errno, read},
-    process::{Pid, getpgrp},
+    process::Pid,
     termios::{
         InputModes, SpecialCodeIndex, Termios, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, ttyname,
     },
@@ -253,7 +254,7 @@ fn verify_mode(fd: &impl AsFd) -> io::Result<Option<Pid>> {
     // Embedded PTYs can lack a controlling group. Rustix translates a
     // group of zero to OPNOTSUPP. A change after opening is always fatal.
     match tcgetpgrp(fd) {
-        Ok(group) if group == getpgrp() => Ok(Some(group)),
+        Ok(group) if Some(group) == client_group() => Ok(Some(group)),
         Err(Errno::NOTTY | Errno::OPNOTSUPP) => Ok(None),
         Err(e) => Err(e.into()),
         Ok(_) => Err(io::Error::other(

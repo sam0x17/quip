@@ -401,3 +401,118 @@ async fn restart_interrupts_a_scheduled_retry_without_a_request_and_resume_clear
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn resume_after_a_checkpoint_delivers_queued_steering_before_the_follow_up() {
+    Box::pin(resume_after_checkpoint(false)).await;
+}
+
+#[tokio::test]
+async fn resume_after_a_capacity_checkpoint_skips_the_partial_attempt_before_it() {
+    Box::pin(resume_after_checkpoint(true)).await;
+}
+
+async fn resume_after_checkpoint(partial: bool) {
+    const QUESTION: &str = "What did the listing show?";
+    const LATER: &str = "Check the docs after this turn.";
+    const DRAFT: &str = "Discarded partial answer.";
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, _store) = settings::context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "List the files.").await;
+    let (mut call, _) = request(&listener).await;
+    let list = tool("list", "ls", json!({}));
+    if partial {
+        reply(&mut call, &list).await;
+        let (mut attempt, _) = request(&listener).await;
+        let draft = delta(json!({"content": DRAFT}), Value::Null);
+        let error = r#"data: {"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
+        reply(&mut attempt, &(draft + error + "\n\n")).await;
+    } else {
+        let long = delta(json!({"content":settings::long_answer()}), Value::Null);
+        reply(&mut call, &(long + &list)).await;
+    }
+    let (mut summary, body) = request(&listener).await;
+    assert!(settings::summarizes(&body));
+    assert!(!body["messages"].to_string().contains(DRAFT));
+    agents::say(&mut summary, "Directory listing complete.").await;
+
+    // Hold the first parent request open. The checkpoint is the only
+    // projected message, and neither queued input has reached the model.
+    let (held, body) = request(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("Directory listing complete.")
+    );
+    let nodes = history(&mut client, session.active_branch).await;
+    assert!(matches!(
+        nodes.last().unwrap().payload,
+        NodePayload::Compaction {
+            first_kept: None,
+            ..
+        }
+    ));
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    if partial {
+        // History records this failure between the settled tool and the
+        // checkpoint. It is neither an answer nor a new queue delivery.
+        let diagnostic = &nodes[nodes.len() - 2];
+        assert_eq!(diagnostic.parent, tools[0].result_node_id);
+        assert!(matches!(
+            &diagnostic.payload,
+            NodePayload::InterruptedAssistant { content, partial_response, .. }
+                if partial_response["capacity_recovery"] == true
+                    && content.as_slice() == [ContentBlock::text(DRAFT)]
+        ));
+    }
+    for (kind, text) in [
+        (QueuedInputKind::Steering, QUESTION),
+        (QueuedInputKind::FollowUp, LATER),
+    ] {
+        queue_modes::queue(&mut client, &session, &run, kind, text).await;
+    }
+    drop(client);
+    crash(&fixture, daemon).await;
+    drop(held);
+
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    resume_interrupted(&mut client, &run).await;
+    let (mut parent, body) = memory::wire(&listener).await;
+    let wire = body["messages"].to_string();
+    assert!(wire.contains("Directory listing complete."));
+    assert!(!wire.contains(DRAFT));
+    assert_eq!(wire.matches(QUESTION).count(), 1);
+    assert_eq!(
+        wire.matches("The user spoke while you were working")
+            .count(),
+        1
+    );
+    assert!(!wire.contains(LATER));
+    agents::say(&mut parent, "No files.").await;
+    let (mut follow_up, body) = request(&listener).await;
+    let wire = body["messages"].to_string();
+    assert_eq!(wire.matches(QUESTION).count(), 1);
+    assert_eq!(wire.matches(LATER).count(), 1);
+    agents::say(&mut follow_up, "Reviewed.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(invocations(&mut client, run.id).await, tools);
+    drop(client);
+    daemon.stop().await;
+}
+
+pub(super) async fn resume_interrupted(client: &mut Client, run: &Run) {
+    let interrupted = get_run(client, run.id).await;
+    assert_eq!(interrupted.state, RunState::Interrupted);
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id: run.id,
+        expected_epoch: interrupted.epoch,
+    });
+    command(ask(client, ClientAction::ResumeTurn(Box::new(resume))).await);
+}

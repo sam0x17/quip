@@ -200,6 +200,10 @@ impl Journal for JournalHandle {
         })
     }
 
+    fn steering_queue_empty(&self, branch: BranchId) -> JournalFuture<'_, bool> {
+        Box::pin(self.call(move |store| Ok(!store.has_queued_steering(branch)?)))
+    }
+
     fn advance_input(
         &self,
         lease: RunLease,

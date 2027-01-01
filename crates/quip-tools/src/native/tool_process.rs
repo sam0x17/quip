@@ -1,9 +1,9 @@
 //! Process-group membership for user-only decisions. This is an
 //! additional provenance check for local clients, not a sandbox.
 
-use super::spawning;
+use super::{process::process_group, spawning};
 use quip_types::ProcessIdentity;
-use rustix::process::{Pid, getpgid};
+use rustix::process::Pid;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, PoisonError},
@@ -55,7 +55,7 @@ pub fn is_tool_process(pid: Option<i32>) -> bool {
     // Newly spawned servers can connect before spawn() returns. Wait for
     // their registration even if the environment marker is missing.
     spawning::exclusive(|| {
-        let Ok(group) = getpgid(Some(pid)) else {
+        let Ok(group) = process_group(pid) else {
             return true;
         };
         let Ok(groups) = GROUPS.lock() else {
@@ -81,7 +81,14 @@ mod tests {
         for pid in [None, Some(-1), Some(0), Some(i32::MAX)] {
             assert!(is_tool_process(pid));
         }
-        assert!(!is_tool_process(Some(std::process::id() as i32)));
+        #[cfg(target_os = "linux")]
+        let unidentified = nix::unistd::getpgrp().as_raw() == 0;
+        #[cfg(target_os = "macos")]
+        let unidentified = false;
+        assert_eq!(
+            is_tool_process(Some(std::process::id() as i32)),
+            unidentified
+        );
     }
 
     #[tokio::test]

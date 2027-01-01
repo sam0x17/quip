@@ -1,6 +1,6 @@
 //! Foreground display and client identity shared by both terminal readers.
 //! The caller supplies its own display and any extra layout requirements.
-use rustix::{process::getpgrp, termios};
+use rustix::{process::Pid, termios};
 use std::{io, os::fd::AsFd};
 
 #[path = "gent/tmux.rs"]
@@ -15,13 +15,21 @@ mod native;
 #[cfg(any(test, feature = "native-secrets"))]
 pub(crate) use native::Native;
 
+/// A Linux PID namespace can hide our process group. Keep zero out of
+/// positive IDs and never treat an unknown group as the terminal owner.
+pub(super) fn client_group() -> Option<Pid> {
+    Pid::from_raw(nix::unistd::getpgrp().as_raw().max(0))
+}
+
 fn unavailable() -> io::Error {
     io::Error::other("Private entry is unavailable on this terminal")
 }
 
 pub(super) fn display(input: &impl AsFd, output: &impl AsFd) -> io::Result<String> {
     let name = termios::ttyname(input, Vec::new())?;
-    if termios::tcgetpgrp(input)? != getpgrp() || termios::ttyname(output, Vec::new())? != name {
+    if Some(termios::tcgetpgrp(input)?) != client_group()
+        || termios::ttyname(output, Vec::new())? != name
+    {
         return Err(unavailable());
     }
     name.into_string().map_err(|_| unavailable())

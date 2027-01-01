@@ -13,11 +13,72 @@ const REPLY_FIRST: &str = "\n[Quip] The user spoke while you were working. Befor
 /// before mail or a notice can follow it, then keep it through retries.
 pub(super) enum QueuedReply {
     None,
+    /// The last request boundary took no input. A long compaction can
+    /// recheck it without splitting a batch or bypassing one-at-a-time.
+    CheckedEmpty,
     Delivered,
     Due,
 }
 
 impl QueuedReply {
+    pub(super) async fn boundary(
+        &mut self,
+        journal: &dyn Journal,
+        loaded: &LoadedContext,
+        first_attempt: bool,
+        retry_output: bool,
+    ) -> quip_store::Result<Option<InputBoundary>> {
+        let projection = &loaded.projection;
+        let origin = projection.provenance.last().map(|source| source.origin);
+        // Output recovery already tried this prompt. An observer note
+        // projects as user-role data but does not need a turn of its own.
+        if retry_output
+            || projection
+                .messages
+                .last()
+                .is_some_and(|m| m.role != Role::User)
+            || origin == Some(MessageOrigin::Observer)
+        {
+            return Ok(Some(InputBoundary::Request));
+        }
+        // A checkpoint can hide either a settled tool group or a single
+        // unanswered delivery. Resume the former without advancing past
+        // the latter, even in one-at-a-time mode.
+        if origin == Some(MessageOrigin::Checkpoint) {
+            let mut before = projection.message_source_ids().last();
+            while let Some(id) = before {
+                let prior = journal.read_branch(loaded.branch.id, Some(id), 1).await?;
+                let Some(node) = prior.first() else {
+                    break;
+                };
+                match &node.payload {
+                    NodePayload::Message(Message {
+                        role: Role::Tool | Role::Assistant,
+                        ..
+                    }) => return Ok(Some(InputBoundary::AfterCompaction)),
+                    // Diagnostics and system patches did not reach the model
+                    // as a new message. Look at the preceding delivery.
+                    NodePayload::InterruptedAssistant { .. } | NodePayload::SystemPatch(_) => {
+                        before = Some(node.id);
+                    }
+                    _ => break,
+                }
+            }
+            return Ok(None);
+        }
+        // On resume even an empty queue may follow an unanswered delivery.
+        // Only a fresh prompt can safely take later arrivals during recovery.
+        if first_attempt
+            && matches!(self, Self::None)
+            && origin == Some(MessageOrigin::User)
+            && !observer::State::addressed(projection)
+            && journal.steering_queue_empty(loaded.branch.id).await?
+        {
+            *self = Self::CheckedEmpty;
+        }
+        Ok(None)
+    }
+
     pub(super) fn inspect(&mut self, projection: &NativeProjection) {
         if matches!(self, Self::Delivered) {
             // Dialogue already answered during a tool ends in a continuation

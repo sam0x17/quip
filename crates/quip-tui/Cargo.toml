@@ -39,7 +39,7 @@ shell-words = "1.1.1"
 toml_edit = { version = "0.23", default-features = false, features = ["parse"] }
 time = { workspace = true, features = ["local-offset"] }
 tempfile.workspace = true
-nix = { version = "0.30.1", default-features = false, features = ["poll"] }
+nix = { version = "0.30.1", default-features = false, features = ["poll", "process"] }
 rustix = { workspace = true, features = ["fs", "termios"] }
 # Decodes JPEG, GIF and WebP tool-result images and encodes them as PNG for the kitty graphics
 # protocol, which takes PNG only.

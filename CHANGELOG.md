@@ -1457,6 +1457,14 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Quip checks for messages sent during automatic compaction before
+  the agent continues, including after a restart at the checkpoint.
+  Explicit follow-ups still wait for the end of the turn.
+
+- Linux clients in a PID namespace can stay connected when the kernel
+  cannot identify their process group. In that case Ctrl+Z suspends only
+  the client. User-only actions still require a verified client.
+
 - If you press Enter before `/compact` finishes, Quip keeps your draft
   and reminds you to send it again when the chat is ready.
 

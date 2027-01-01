@@ -494,6 +494,35 @@ fn tool(id: &str, name: &str, arguments: Value) -> String {
     ) + "data: [DONE]\n\n"
 }
 
+/// Stops the daemon as `kill -9` would: its task ends where it is, with no
+/// shutdown, and the next daemon finds the journal as the crash left it.
+async fn crash(fixture: &Fixture, mut daemon: Daemon) {
+    let task = daemon.task.take().unwrap();
+    task.abort();
+    let _ = task.await;
+    drop(daemon);
+    bounded(async {
+        loop {
+            if let Ok(guard) = quip_runtime::StateGuard::acquire(&fixture.paths) {
+                drop(guard);
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+async fn reject_capacity(call: &mut TcpStream) {
+    let error = r#"{"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+        error.len()
+    );
+    bounded(call.write_all(response.as_bytes())).await.unwrap();
+    bounded(call.shutdown()).await.unwrap();
+}
+
 async fn reply(stream: &mut TcpStream, body: &str) {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

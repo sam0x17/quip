@@ -57,6 +57,45 @@ pub(super) async fn expect_completion(client: &mut Client, run: &Run, listener: 
     }
 }
 
+/// Run both in a normal session and in a PID namespace whose inherited
+/// group is invisible. In either case the same socket can still read settings.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn observer_changes_require_a_visible_client_process_group() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session_id = fixture.session(&mut client).await.id;
+    let settings = ObserverSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    let change = bounded(client.request(ClientAction::SetObserverSettings {
+        session_id,
+        settings,
+    }))
+    .await;
+    let expected = if nix::unistd::getpgrp().as_raw() == 0 {
+        assert!(matches!(
+            change,
+            Err(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message,
+                ..
+            })) if message.contains("Only a user terminal")
+        ));
+        ObserverSettings::default()
+    } else {
+        assert!(matches!(change, Ok(ServerResult::ObserverSettings(saved)) if saved == settings));
+        settings
+    };
+    assert!(matches!(
+        ask(&mut client, ClientAction::GetObserverSettings { session_id }).await,
+        ServerResult::ObserverSettings(saved) if saved == expected
+    ));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_shell_call_from_the_observer_never_reaches_the_parent_executor() {
     let (listener, endpoint) = listener().await;

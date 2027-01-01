@@ -89,7 +89,7 @@ fn foreground_display_helper() -> io::Result<()> {
     // Without NOCTTY, this private PTY becomes our controlling terminal.
     let input = reopen(OFlags::RDONLY)?;
     let output = reopen(OFlags::WRONLY)?;
-    assert_eq!(tcgetpgrp(&input)?, getpgrp());
+    assert_eq!(Some(tcgetpgrp(&input)?), client_group());
     resize(&terminal, 80, 24)?;
     assert!(embedded.verify_display(&output, 80, 24).is_err());
     drop(embedded);
@@ -126,7 +126,7 @@ fn foreground_display_helper() -> io::Result<()> {
 
     reader.source.as_mut().unwrap().group = Some(Pid::INIT);
     assert!(reader.verify_display(&output, 80, 24).is_err());
-    reader.source.as_mut().unwrap().group = Some(getpgrp());
+    reader.source.as_mut().unwrap().group = client_group();
     reader.verify_display(&output, 80, 24)?;
     reader.source.as_mut().unwrap().ready.receiver.close();
     assert!(reader.verify_display(&output, 80, 24).is_err());
@@ -293,7 +293,7 @@ async fn invalidation_bad_consume_and_loss_of_the_initial_group_wipe_the_tail() 
     // Simulate a previously controlling tty without changing real job control.
     let active = reader.source.as_mut().unwrap();
     assert!(active.group.is_none());
-    active.group = Some(getpgrp());
+    active.group = Some(Pid::INIT);
     assert!(reader.fill().is_err());
     permanently_closed(&mut reader).await;
     Ok(())

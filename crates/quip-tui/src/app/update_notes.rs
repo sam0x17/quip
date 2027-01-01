@@ -270,6 +270,10 @@ const EDITIONS: &[&[&str]] = &[
         "Observer can ask the agent to pause and answer a missed question.",
         "If /compact blocks a message, Quip keeps your draft and shows when to retry.",
     ],
+    &[
+        "Quip checks for new messages after automatic compaction, before work resumes.",
+        "Linux clients can stay connected when a container hides their process group.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

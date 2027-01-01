@@ -438,7 +438,7 @@ async fn review_after_job_exits() {
     };
     let (mut call, parent) = wire(&listener).await;
     check_parent(&parent);
-    external_replies::reject_capacity(&mut call).await;
+    reject_capacity(&mut call).await;
     let (mut call, summary) = wire(&listener).await;
     assert!(settings::summarizes(&summary));
     say(&mut call, SUMMARY).await;

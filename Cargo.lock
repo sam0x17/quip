@@ -3331,6 +3331,7 @@ dependencies = [
  "globset",
  "ignore",
  "libproc",
+ "nix",
  "quip-test-support",
  "quip-types",
  "regex",

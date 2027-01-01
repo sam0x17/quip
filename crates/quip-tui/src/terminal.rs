@@ -702,23 +702,25 @@ impl TerminalGuard {
 /// The caller releases terminal input and restores the screen before stopping.
 /// A background continuation must leave the tty available to the foreground job.
 pub(crate) async fn stop_job() -> io::Result<()> {
-    use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group, kill_process};
+    use rustix::process::{Signal, getpid, kill_current_process_group, kill_process};
     use tokio::signal::unix::{SignalKind, signal};
     let mut resumed = signal(SignalKind::from_raw(Signal::CONT.as_raw()))?;
-    let group = getpgrp();
     let pid = getpid();
     loop {
         // With shell job control, the client leads the foreground job and its
         // external editor belongs to that job too. In embedded PTYs the caller
         // can share our group, so only stop ourselves in that case.
-        if group == pid {
+        if foreground::client_group() == Some(pid) {
             kill_current_process_group(Signal::STOP)?;
         } else {
             kill_process(pid, Signal::STOP)?;
         }
         resumed.recv().await;
         match rustix::termios::tcgetpgrp(io::stdin()) {
-            Ok(owner) if owner != group => continue,
+            Ok(owner) if Some(owner) != foreground::client_group() => continue,
+            Err(rustix::io::Errno::OPNOTSUPP) if foreground::client_group().is_none() => {
+                return Ok(());
+            }
             Err(error) if error != rustix::io::Errno::NOTTY => return Err(error.into()),
             _ => return Ok(()),
         }
@@ -1011,6 +1013,17 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_visible_group_can_lead_the_terminal_job() {
+        let raw = nix::unistd::getpgrp().as_raw();
+        let group = foreground::client_group();
+        if raw == 0 {
+            assert!(group.is_none());
+        } else {
+            assert_eq!(group.unwrap().as_raw_pid(), raw);
+        }
+    }
 
     #[test]
     fn tmux_with_its_mouse_off_keeps_the_terminal_selection() {

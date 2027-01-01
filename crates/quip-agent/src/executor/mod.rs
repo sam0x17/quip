@@ -170,6 +170,13 @@ pub trait Journal: Send + Sync {
         _revoked: Option<&Cancellation>,
     ) {
     }
+
+    /// Whether a compaction of an unanswered prompt may look for new
+    /// steering. Without a snapshot, preserve the pending prompt's place.
+    fn steering_queue_empty(&self, _branch: BranchId) -> JournalFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Take one queued input at `boundary`, or end the run there, as
     /// [`quip_store::Store::advance_input_at`] does.
     fn advance_input(
@@ -1342,25 +1349,19 @@ impl Executor {
             }
             if !steering_checked && answer.is_none() {
                 steering_checked = true;
-                // A user message at the tail may be a queued message appended
-                // just before a pause or crash. Give it a response first.
-                // A retry after an output cutoff already tried
-                // that prompt. Deliver steering before trying it again.
-                if std::mem::take(&mut retry_output)
-                    || loaded
-                        .projection
-                        .messages
-                        .last()
-                        .is_some_and(|message| message.role != Role::User)
-                    // Observer notes project as user-role data. A queued
-                    // steering message still belongs in the next request.
-                    || loaded.projection.provenance.last().is_some_and(|source|
-                        source.origin == crate::untrusted::MessageOrigin::Observer)
+                if let Some(boundary) = queued_reply
+                    .boundary(
+                        self.journal.as_ref(),
+                        loaded,
+                        lease.epoch == 1,
+                        std::mem::take(&mut retry_output),
+                    )
+                    .await?
                 {
                     match perf::timed(perf::Kind::Commit, || {
                         self.journal.advance_input_with(
                             lease,
-                            InputBoundary::Request,
+                            boundary,
                             self.queue_delivery(boundary_policy),
                         )
                     })
@@ -1375,6 +1376,9 @@ impl Executor {
                         InputAdvance::Finished(run) => {
                             self.settle_memory().await;
                             return Self::completed(*run);
+                        }
+                        InputAdvance::Empty if matches!(queued_reply, QueuedReply::None) => {
+                            queued_reply = QueuedReply::CheckedEmpty;
                         }
                         InputAdvance::Empty | InputAdvance::Mail => {}
                     }
@@ -1726,7 +1730,32 @@ impl Executor {
             let mut review = None;
             let mut allow_review =
                 answer.is_none() && !goal_attempt && provider.preserves_tool_argument_json();
+            let mut reload_checkpoint = false;
             let attempt = loop {
+                if std::mem::take(&mut reload_checkpoint) {
+                    retry.recovered_capacity = true;
+                    // A summary can take minutes. Recheck an empty queue
+                    // before the parent can start another tool group.
+                    if matches!(queued_reply, QueuedReply::CheckedEmpty)
+                        && matches!(
+                            perf::timed(perf::Kind::Commit, || {
+                                self.journal.advance_input_with(
+                                    lease,
+                                    InputBoundary::AfterCompaction,
+                                    self.queue_delivery(boundary_policy),
+                                )
+                            })
+                            .await?,
+                            InputAdvance::Appended
+                        )
+                    {
+                        queued_reply = QueuedReply::Delivered;
+                        retry.input_appended();
+                        pool_retry = None;
+                        continue 'request;
+                    }
+                    self.reload_context(loaded).await?;
+                }
                 // A summary already in flight can finish and commit. Route
                 // the next request again before using its resulting context.
                 if resized() || privacy_changed() {
@@ -1993,8 +2022,7 @@ impl Executor {
                         .await
                     {
                         Ok(Compacted::Committed) => {
-                            retry.recovered_capacity = true;
-                            self.reload_context(loaded).await?;
+                            reload_checkpoint = true;
                             continue;
                         }
                         // Nothing to remove under this route's ceiling: send
@@ -2163,8 +2191,7 @@ impl Executor {
                                 .await
                             {
                                 Ok(Compacted::Committed) => {
-                                    retry.recovered_capacity = true;
-                                    self.reload_context(loaded).await?;
+                                    reload_checkpoint = true;
                                     continue;
                                 }
                                 // Nothing to remove: the request blocks below.
@@ -2353,8 +2380,7 @@ impl Executor {
                                 .await
                             {
                                 Ok(Compacted::Committed) => {
-                                    retry.recovered_capacity = true;
-                                    self.reload_context(loaded).await?;
+                                    reload_checkpoint = true;
                                     continue;
                                 }
                                 Ok(Compacted::Skipped) => {}
@@ -2462,8 +2488,7 @@ impl Executor {
                         .await
                     {
                         Ok(Compacted::Committed) => {
-                            retry.recovered_capacity = true;
-                            self.reload_context(loaded).await?;
+                            reload_checkpoint = true;
                             continue;
                         }
                         Ok(Compacted::Skipped) => retry.recovered_capacity = true,
@@ -2779,8 +2804,7 @@ impl Executor {
                         .await
                     {
                         Ok(Compacted::Committed) => {
-                            retry.recovered_capacity = true;
-                            self.reload_context(loaded).await?;
+                            reload_checkpoint = true;
                             continue;
                         }
                         Ok(Compacted::Skipped) => {

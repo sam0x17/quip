@@ -11,6 +11,16 @@ async fn start_saved(
     fs::write(fixture.cwd.join("note.txt"), "contents of the saved note\n").unwrap();
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let startup = store.initialize(saved).unwrap();
+    let (daemon, client) = start_snapshot(fixture, endpoint, &store, &startup).await;
+    (daemon, client, store, startup)
+}
+
+async fn start_snapshot(
+    fixture: &Fixture,
+    endpoint: &str,
+    store: &SettingsStore,
+    startup: &SettingsSnapshot,
+) -> (Daemon, Client) {
     let mut config = ExecutionConfig::qwen(
         endpoint,
         "fixture-qwen",
@@ -20,7 +30,7 @@ async fn start_saved(
     )
     .unwrap();
     config.max_active_runs = 1;
-    let (daemon, client) = fixture
+    fixture
         .start_options(ServeOptions {
             execution: Some(config),
             settings: Some(SettingsBaseline::new(
@@ -30,8 +40,7 @@ async fn start_saved(
             )),
             ..ServeOptions::default()
         })
-        .await;
-    (daemon, client, store, startup)
+        .await
 }
 
 pub(super) async fn queue(
@@ -420,5 +429,226 @@ async fn a_final_reply_flushes_all_pending_messages_in_one_request_by_default() 
         RunState::Completed
     );
     drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn steering_queued_during_automatic_compaction_reaches_the_next_request() {
+    Box::pin(steer_during_compaction(false)).await;
+}
+
+#[tokio::test]
+async fn steering_queued_during_capacity_recovery_reaches_the_retry() {
+    Box::pin(steer_during_compaction(true)).await;
+}
+
+async fn steer_during_compaction(capacity: bool) {
+    const QUESTION: &str = "What did the directory listing show?";
+    const LATER: &str = "Review the documentation after this turn.";
+    const REMINDER: &str = "The user spoke while you were working";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client, _store) = settings::context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "List the files.").await;
+    let (mut call, _) = request(&listener).await;
+    let list = tool("look", "ls", json!({}));
+    if capacity {
+        reply(&mut call, &list).await;
+        let (mut refused, _) = request(&listener).await;
+        reject_capacity(&mut refused).await;
+    } else {
+        let long = delta(json!({"content":settings::long_answer()}), Value::Null);
+        reply(&mut call, &(long + &list)).await;
+    }
+    let (mut summary, body) = request(&listener).await;
+    assert!(settings::summarizes(&body));
+    // The last tool settled and the queue was empty when this summary began.
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        QUESTION,
+    )
+    .await;
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::FollowUp,
+        LATER,
+    )
+    .await;
+    assert_eq!(queued(&mut client, &session).await, [QUESTION, LATER]);
+    agents::say(&mut summary, "The listing completed.").await;
+
+    let (mut parent, body) = memory::wire(&listener).await;
+    let wire = body["messages"].to_string();
+    assert!(wire.contains("The listing completed."));
+    assert_eq!(wire.matches(QUESTION).count(), 1);
+    assert_eq!(wire.matches(REMINDER).count(), 1);
+    assert!(!wire.contains(LATER));
+    assert_eq!(queued(&mut client, &session).await, [LATER]);
+    assert_eq!(get_run(&mut client, run.id).await.lease(), run.lease());
+    agents::say(&mut parent, "No files.").await;
+    let (mut follow_up, body) = request(&listener).await;
+    assert_eq!(delivered(&body), [LATER]);
+    agents::say(&mut follow_up, "Reviewed.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(queued(&mut client, &session).await.is_empty());
+    assert_eq!(invocations(&mut client, run.id).await.len(), 1);
+    let nodes = history(&mut client, session.active_branch).await;
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        serde_json::to_string(&nodes)
+            .unwrap()
+            .matches(QUESTION)
+            .count(),
+        1
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn steering_queued_while_compacting_a_fresh_prompt_is_delivered_before_its_retry() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client, _store) = settings::context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "Review the directory.").await;
+    let (mut first, _) = request(&listener).await;
+    reject_capacity(&mut first).await;
+    let (mut summary, body) = request(&listener).await;
+    assert!(settings::summarizes(&body));
+    let question = "Which directory are you checking?";
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        question,
+    )
+    .await;
+    agents::say(&mut summary, "Review the directory.").await;
+
+    let (mut parent, body) = memory::wire(&listener).await;
+    let wire = body["messages"].to_string();
+    assert_eq!(wire.matches(question).count(), 1);
+    assert!(wire.contains("The user spoke while you were working"));
+    assert!(queued(&mut client, &session).await.is_empty());
+    agents::say(&mut parent, "The working directory.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn compaction_cannot_take_a_second_one_at_a_time_batch() {
+    Box::pin(restart_between_batches(false)).await;
+}
+
+#[tokio::test]
+async fn recovery_of_an_unanswered_batch_after_restart_cannot_take_a_new_batch() {
+    Box::pin(restart_between_batches(true)).await;
+}
+
+async fn restart_saved(
+    fixture: &Fixture,
+    endpoint: &str,
+    store: &SettingsStore,
+    run: &Run,
+) -> (Daemon, Client) {
+    let snapshot = store.load().unwrap();
+    assert_eq!(snapshot.settings.steering_mode, QueueMode::OneAtATime);
+    let (daemon, mut client) = start_snapshot(fixture, endpoint, store, &snapshot).await;
+    retry::resume_interrupted(&mut client, run).await;
+    (daemon, client)
+}
+
+async fn restart_between_batches(restart_before_summary: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let settings = Settings {
+        steering_mode: QueueMode::OneAtATime,
+        ..Settings::default()
+    };
+    let (mut daemon, mut client, store, _) = start_saved(&fixture, &endpoint, settings).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "List the files.").await;
+    let (mut call, _) = request(&listener).await;
+    let steering = QueuedInputKind::Steering;
+    queue(&mut client, &session, &run, steering, "first batch").await;
+    if !restart_before_summary {
+        queue(&mut client, &session, &run, steering, "second batch").await;
+    }
+    reply(&mut call, &tool("list", "ls", json!({}))).await;
+    let (mut refused, body) = request(&listener).await;
+    assert_eq!(delivered(&body), ["first batch"]);
+    if restart_before_summary {
+        drop(client);
+        crash(&fixture, daemon).await;
+        drop(refused);
+        (daemon, client) = restart_saved(&fixture, &endpoint, &store, &run).await;
+        let (resumed, body) = request(&listener).await;
+        assert_eq!(delivered(&body), ["first batch"]);
+        assert!(queued(&mut client, &session).await.is_empty());
+        refused = resumed;
+    }
+    reject_capacity(&mut refused).await;
+    let (mut summary, body) = request(&listener).await;
+    assert!(settings::summarizes(&body));
+    if restart_before_summary {
+        let current = get_run(&mut client, run.id).await;
+        queue(&mut client, &session, &current, steering, "second batch").await;
+    }
+    agents::say(&mut summary, "The listing completed.").await;
+    let (mut parent, body) = memory::wire(&listener).await;
+    let wire = body["messages"].to_string();
+    if !restart_before_summary {
+        assert!(wire.contains("The user spoke while you were working"));
+    }
+    assert!(wire.contains("first batch"));
+    assert!(!wire.contains("second batch"));
+    assert_eq!(queued(&mut client, &session).await, ["second batch"]);
+    // A checkpoint can hide the first delivery. It still needs a response.
+    let nodes = history(&mut client, session.active_branch).await;
+    assert!(matches!(
+        nodes.last().unwrap().payload,
+        NodePayload::Compaction {
+            first_kept: None,
+            ..
+        }
+    ));
+    if !restart_before_summary {
+        drop(client);
+        crash(&fixture, daemon).await;
+        drop(parent);
+        (daemon, client) = restart_saved(&fixture, &endpoint, &store, &run).await;
+        let (resumed, body) = request(&listener).await;
+        assert!(body["messages"].to_string().contains("first batch"));
+        assert!(!body["messages"].to_string().contains("second batch"));
+        assert_eq!(queued(&mut client, &session).await, ["second batch"]);
+        parent = resumed;
+    }
+    agents::say(&mut parent, "First response.").await;
+    let (mut second, body) = request(&listener).await;
+    assert_eq!(delivered(&body), ["second batch"]);
+    agents::say(&mut second, "Second response.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
     daemon.stop().await;
 }

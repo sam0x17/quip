@@ -195,7 +195,7 @@ pub fn job_liveness(recorded: &ProcessIdentity) -> Liveness {
     let Some(leader) = valid_pid(group) else {
         return Liveness::Unknown("the recorded process group is invalid".into());
     };
-    match rustix::process::getpgid(Some(leader)) {
+    match process_group(leader) {
         Ok(current) if current != leader => state, // PID reused outside the group
         Err(rustix::io::Errno::SRCH) => state,
         Err(error) => Liveness::Unknown(error.to_string()),
@@ -261,7 +261,7 @@ pub fn kill_group(recorded: &ProcessIdentity) -> io::Result<bool> {
     if group != pid {
         // After a guarded job detaches, its original group is reserved
         // only while it has members. A command can leave that group.
-        match rustix::process::getpgid(Some(pid)) {
+        match process_group(pid) {
             Ok(current) if current == group => {}
             Ok(_) | Err(rustix::io::Errno::SRCH) => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -272,6 +272,31 @@ pub fn kill_group(recorded: &ProcessIdentity) -> io::Result<bool> {
         Err(rustix::io::Errno::SRCH) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// A Linux client can inherit a group whose leader is outside the PID
+/// namespace. The kernel returns zero in that case, even for a live peer.
+/// Keep the signed result until we can represent it as a positive ID.
+#[cfg(target_os = "linux")]
+pub(super) fn process_group(pid: Pid) -> rustix::io::Result<Pid> {
+    use nix::unistd::{Pid as RawPid, getpgid};
+    checked_group(getpgid(Some(RawPid::from_raw(pid.as_raw_pid()))))
+}
+
+#[cfg(target_os = "linux")]
+fn checked_group(result: nix::Result<nix::unistd::Pid>) -> rustix::io::Result<Pid> {
+    use rustix::io::Errno;
+    let group = result.map_err(|err| match err {
+        nix::errno::Errno::UnknownErrno => Errno::IO,
+        _ => Errno::from_raw_os_error(err as i32),
+    })?;
+    // An unobservable group is inconclusive. Only ESRCH means the PID is gone.
+    Pid::from_raw(group.as_raw().max(0)).ok_or(Errno::INVAL)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn process_group(pid: Pid) -> rustix::io::Result<Pid> {
+    rustix::process::getpgid(Some(pid))
 }
 
 fn valid_pid(pid: u32) -> Option<Pid> {
@@ -441,5 +466,37 @@ pub(super) fn platform_identity(pid: i32) -> io::Result<(String, String)> {
     match probe(pid)? {
         Probe::Live(start) => Ok((start, current_boot()?)),
         _ => Err(io::Error::other("process start identity is unavailable")),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use nix::unistd::Pid as RawPid;
+    use rustix::io::Errno;
+
+    #[test]
+    fn an_unmapped_group_is_neither_a_signal_target_nor_a_missing_process() {
+        for id in [0, -1] {
+            assert_eq!(checked_group(Ok(RawPid::from_raw(id))), Err(Errno::INVAL));
+        }
+        assert_eq!(
+            checked_group(Err(nix::errno::Errno::UnknownErrno)),
+            Err(Errno::IO)
+        );
+        assert_eq!(
+            checked_group(Err(nix::errno::Errno::ESRCH)),
+            Err(Errno::SRCH)
+        );
+        assert_eq!(
+            checked_group(Err(nix::errno::Errno::EPERM)),
+            Err(Errno::PERM)
+        );
+        assert_eq!(
+            checked_group(Ok(RawPid::from_raw(17)))
+                .unwrap()
+                .as_raw_pid(),
+            17
+        );
     }
 }

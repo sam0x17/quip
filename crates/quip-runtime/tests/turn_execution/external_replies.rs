@@ -129,25 +129,6 @@ async fn quiet(listener: &TcpListener) {
     );
 }
 
-/// Stops the daemon as `kill -9` would: its task ends where it is, with no
-/// shutdown, and the next daemon finds the journal as the crash left it.
-async fn crash(fixture: &Fixture, mut daemon: Daemon) {
-    let task = daemon.task.take().unwrap();
-    task.abort();
-    let _ = task.await;
-    drop(daemon);
-    bounded(async {
-        loop {
-            if let Ok(guard) = quip_runtime::StateGuard::acquire(&fixture.paths) {
-                drop(guard);
-                break;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-}
-
 /// The chat's history nodes that ask for an owed reply.
 async fn note_nodes(client: &mut Client, session: &Session) -> usize {
     history(client, session.active_branch)
@@ -852,16 +833,6 @@ async fn external_mail_that_joins_a_live_answer_run_waits_for_the_full_turn() {
     assert_eq!(note_nodes(&mut client, &root).await, 1);
     quiet(&listener).await;
     daemon.stop().await;
-}
-
-pub(super) async fn reject_capacity(call: &mut TcpStream) {
-    let error = r#"{"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
-    let response = format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
-        error.len()
-    );
-    bounded(call.write_all(response.as_bytes())).await.unwrap();
-    bounded(call.shutdown()).await.unwrap();
 }
 
 /// Reject a generation before it can respond, then summarize without copying
