@@ -444,8 +444,16 @@ async fn mail_reaches_the_request_after_the_current_tool_group() {
             .unwrap(),
         TurnOutcome::Completed
     );
-    let requests = server.finish().await;
+    let mut requests = server.finish_payloads(false).await;
     assert_eq!(requests.len(), 3);
+    for request in &mut requests {
+        assert!(
+            !request
+                .to_string()
+                .contains("The user spoke while you were working")
+        );
+        quip_test_support::http::check_request_clock(request);
+    }
     let first = "Question 0 asked";
     let second = "Question 1 asked";
     assert_eq!(position(&requests[0], first), None);
@@ -509,8 +517,16 @@ async fn steering_and_mail_share_a_request_in_order() {
             .unwrap(),
         TurnOutcome::Completed
     );
-    let requests = server.finish().await;
+    let mut requests = server.finish_payloads(false).await;
     assert_eq!(requests.len(), 2);
+    let wire = requests[1]["messages"].to_string();
+    let reminder = "Before any tool call or progress update, reply briefly to them in the chat";
+    assert_eq!(wire.matches(reminder).count(), 1);
+    assert!(wire.find(MAIL).unwrap() < wire.find(reminder).unwrap());
+    assert!(wire.contains("check it first and report back promptly"));
+    for request in &mut requests {
+        quip_test_support::http::check_request_clock(request);
+    }
     let messages = requests[1]["messages"].as_array().unwrap();
     let steer = position(&requests[1], STEER).unwrap();
     let mail = position(&requests[1], MAIL).unwrap();

@@ -36,6 +36,7 @@ pub use coordinated::{
     AgentTargetArgs, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
     MAIL_READ_LIMIT, NOT_RUN, coordinated_tool_definitions,
 };
+use dialogue::QueuedReply;
 use fixed::{FixedCount, FixedPrompt};
 pub use fixed::{SystemCount, measure_system_costs, measure_system_costs_with_pool};
 pub use history::{forward::ReviewIndex, review::ReviewPages};
@@ -975,6 +976,7 @@ impl Executor {
         };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        let mut queued_reply = QueuedReply::None;
         let mut steering = options.steering.filter(|_| answer.is_none());
         if steering.is_some() {
             progress.enable_steering();
@@ -1044,6 +1046,7 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
+            queued_reply.inspect(&loaded.projection);
             self.begin_notice(&mut notice, loaded).await?;
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
@@ -1304,7 +1307,10 @@ impl Executor {
                     .final_boundary(lease, self.queue_delivery(boundary_policy))
                     .await?
                 {
-                    FinalBoundary::Steered => steering_checked = true,
+                    FinalBoundary::Steered => {
+                        steering_checked = true;
+                        queued_reply = QueuedReply::Delivered;
+                    }
                     FinalBoundary::Mail => continuing = true,
                     FinalBoundary::Finished(outcome) => return Ok(outcome),
                 }
@@ -1361,6 +1367,7 @@ impl Executor {
                     .await?
                     {
                         InputAdvance::Appended => {
+                            queued_reply = QueuedReply::Delivered;
                             retry.input_appended();
                             pool_retry = None;
                             continue;
@@ -1400,7 +1407,10 @@ impl Executor {
                             .final_boundary(lease, self.queue_delivery(boundary_policy))
                             .await?
                         {
-                            FinalBoundary::Steered => steering_checked = true,
+                            FinalBoundary::Steered => {
+                                steering_checked = true;
+                                queued_reply = QueuedReply::Delivered;
+                            }
                             FinalBoundary::Mail => continuing = true,
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
                         }
@@ -1890,7 +1900,12 @@ impl Executor {
                 // under context pressure cannot hide a concurrent writer.
                 let advisory = self.workspace_advisory();
                 costs.reserve_request_clock();
-                costs.fixed.other = costs.fixed.other.saturating_add(advisory.len() as u64);
+                let reply = queued_reply.instruction();
+                costs.fixed.other = costs
+                    .fixed
+                    .other
+                    .saturating_add(advisory.len() as u64)
+                    .saturating_add(reply.len() as u64);
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
                 } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
@@ -2080,6 +2095,7 @@ impl Executor {
                 let mut stamp = crate::clock::request_time();
                 stamp.push_str(&advisory);
                 stamp.push_str(&hint);
+                stamp.push_str(reply);
                 let mut request = match selected.read(&mut loaded.projection, |projection| {
                     bridge::prepare_turn_request(
                         projection,
@@ -2650,6 +2666,7 @@ impl Executor {
                     progress.clear_stream();
                     progress.phase(TurnPhase::WaitingForModel);
                     steering_checked = true;
+                    queued_reply = QueuedReply::Delivered;
                     continue 'request;
                 };
                 progress.end_generation();
@@ -2896,6 +2913,7 @@ impl Executor {
                     empty_reply = false;
                     thinking_only = false;
                     steering_checked = false;
+                    queued_reply = QueuedReply::None;
                     continuing = false;
                     continuation_staged = false;
                     if !has_tools {
@@ -2913,7 +2931,10 @@ impl Executor {
                             .final_boundary(lease, self.queue_delivery(boundary_policy))
                             .await?
                         {
-                            FinalBoundary::Steered => steering_checked = true,
+                            FinalBoundary::Steered => {
+                                steering_checked = true;
+                                queued_reply = QueuedReply::Delivered;
+                            }
                             FinalBoundary::Mail => continuing = true,
                             FinalBoundary::Finished(outcome) => return Ok(outcome),
                         }

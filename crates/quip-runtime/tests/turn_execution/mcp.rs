@@ -1193,6 +1193,7 @@ async fn dialogue_while_open(observer: bool) {
             request(&provider).await
         };
         let shown = pending["messages"].to_string();
+        assert_eq!(shown.contains("Reply directly to the user now"), !addressed);
         if addressed {
             assert!(settings::system(&pending).contains("Quip observer"));
             assert!(permissions_live::advertised(
@@ -1267,7 +1268,13 @@ async fn dialogue_while_open(observer: bool) {
         }
     }
     fs::write(fixture.cwd.join("release"), b"go").unwrap();
-    let (mut stream, normal) = request(&provider).await;
+    let (mut stream, mut normal) = memory::wire(&provider).await;
+    assert!(
+        !normal
+            .to_string()
+            .contains("The user spoke while you were working")
+    );
+    quip_test_support::http::check_request_clock(&mut normal);
     assert!(has_tool(&normal));
     assert!(model_saw(&normal, STORED));
     let shown = normal["messages"].to_string();

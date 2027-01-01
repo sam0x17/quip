@@ -5,7 +5,44 @@ use crate::context::NodeContribution;
 use crate::untrusted::{MessageOrigin, Provenance};
 use quip_store::ToolDialogue;
 
-const GUIDANCE: &str = "[Quip] A tool is still running. Answer the new user messages now in plain conversation. The tool has no result yet. You cannot start actions in this reply. The original turn will continue with the actual result and these messages.";
+const GUIDANCE: &str = "[Quip] A tool is still running. Reply directly to the user now. Answer each new question with what you know and acknowledge any changes. Say what still needs checking. The tool has no result yet. You cannot start actions in this reply. The original turn will continue with the actual result and these messages.";
+
+const REPLY_FIRST: &str = "\n[Quip] The user spoke while you were working. Before any tool call or progress update, reply briefly to them in the chat. Answer their questions and acknowledge changes. If unsure, say what you still need to check, check it first and report back promptly. Then continue unfinished work unless cancelled or replaced.";
+
+/// Only a live queue delivery can arm this reminder. Inspect its tail
+/// before mail or a notice can follow it, then keep it through retries.
+pub(super) enum QueuedReply {
+    None,
+    Delivered,
+    Due,
+}
+
+impl QueuedReply {
+    pub(super) fn inspect(&mut self, projection: &NativeProjection) {
+        if matches!(self, Self::Delivered) {
+            // Dialogue already answered during a tool ends in a continuation
+            // notice. An explicit observer question has its own responder.
+            *self = if projection.provenance.last() == Some(&Provenance::new(MessageOrigin::User))
+                && projection
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == Role::User)
+                && !observer::State::addressed(projection)
+            {
+                Self::Due
+            } else {
+                Self::None
+            };
+        }
+    }
+
+    pub(super) fn instruction(&self) -> &'static str {
+        match self {
+            Self::Due => REPLY_FIRST,
+            _ => "",
+        }
+    }
+}
 
 impl Executor {
     /// The caller races this listener against the original worker. Dropping

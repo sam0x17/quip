@@ -1091,6 +1091,12 @@ journal format or the library APIs.
 
 ### Changed
 
+- When you send a message during a task, Quip asks the agent to answer
+  you before its next tool call. If something needs checking, the agent
+  should say what's still uncertain and report back after checking.
+  If you ask for an answer before starting a task, the default prompt
+  now tells the agent to give it as soon as the necessary checks finish.
+
 - Large chats keep more recent messages and tool results through
   automatic compaction. Summaries distinguish the current task from
   blocked work and retain earlier unfinished requests.

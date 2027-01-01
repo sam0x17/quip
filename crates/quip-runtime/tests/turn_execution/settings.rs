@@ -129,6 +129,8 @@ async fn saved_prompt_and_skills_apply_at_the_next_turn_without_a_restart() {
     let second = turn(&mut client, &session, "second").await;
     let (mut stream, body) = request(&listener).await;
     assert!(system(&body).contains("Treat follow-ups as additions"));
+    assert!(system(&body).contains("If asked to answer first, make only essential checks"));
+    assert!(!system(&body).contains("The user spoke while you were working"));
     assert!(system(&body).contains("prompt-after-save"));
     assert!(!system(&body).contains("prompt-at-startup"));
     assert!(body.to_string().contains("live-settings-skill"));

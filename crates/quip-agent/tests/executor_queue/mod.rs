@@ -173,8 +173,21 @@ async fn immediate_steering_replaces_only_the_unaccepted_stream_and_never_dispat
     );
     assert!(fixture.tools().is_empty());
     assert!(!fixture.root.path().join("abandoned.txt").exists());
-    let requests = server.finish().await;
+    let mut requests = server.finish_payloads(false).await;
     assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("Before any tool call or progress update")
+    );
+    assert!(
+        requests[2]
+            .to_string()
+            .contains("Before any tool call or progress update")
+    );
+    for request in &mut requests {
+        quip_test_support::http::check_request_clock(request);
+    }
     assert!(!requests[1].to_string().contains("unfinished answer"));
     assert!(!requests[1].to_string().contains("abandoned.txt"));
     assert_eq!(trailing_user_texts(&requests[1]).last().unwrap(), "now");
@@ -268,6 +281,50 @@ async fn immediate_steering_can_compact_the_changed_request_once() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn queued_messages_get_one_reply_reminder_before_work_continues() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-note", "read", json!({"path": "note.txt"})),
+        tool_reply("read-other", "read", json!({"path": "other.txt"})),
+        answer("Both checked."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    for name in ["note.txt", "other.txt"] {
+        std::fs::write(fixture.root.path().join(name), "note").unwrap();
+    }
+    queue(
+        &fixture,
+        QueuedInputKind::Steering,
+        "Keep both files private.",
+    );
+    queue(&fixture, QueuedInputKind::Steering, "Can you confirm?");
+    let result = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(result, TurnOutcome::Completed);
+
+    let reminder = "The user spoke while you were working";
+    let mut requests = server.finish_payloads(false).await;
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter_mut().enumerate() {
+        let wire = request["messages"].to_string();
+        assert_eq!(wire.matches(reminder).count(), usize::from(index == 1));
+        quip_test_support::http::check_request_clock(request);
+    }
+    assert_eq!(
+        trailing_user_texts(&requests[1]),
+        ["Keep both files private.", "Can you confirm?"]
+    );
+    assert!(
+        !serde_json::to_string(&fixture.history())
+            .unwrap()
+            .contains(reminder)
+    );
 }
 
 /// Steering queued during a turn arrives together after its tool group, each

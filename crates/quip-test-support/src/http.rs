@@ -1256,6 +1256,16 @@ pub fn check_request_clock(body: &mut Value) {
         let Some((message, stamp)) = text.rsplit_once("[Quip current time ") else {
             return false;
         };
+        let stamp = if let Some((clock, reply)) =
+            stamp.split_once("\n[Quip] The user spoke while you were working. ")
+        {
+            assert!(reply.starts_with("Before any tool call or progress update, "));
+            assert!(reply.ends_with("unless cancelled or replaced."));
+            assert!(reply.len() < 360 && !reply.contains('\n'));
+            clock
+        } else {
+            stamp
+        };
         let stamp = if let Some((stamp, notes)) = stamp.split_once("\nQuip chat memory file: ") {
             let (path, description) = notes.split_once('\n').unwrap();
             assert!(path.starts_with('/') && path.ends_with("/MEMORY.md"));

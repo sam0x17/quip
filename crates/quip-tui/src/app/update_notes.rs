@@ -262,6 +262,10 @@ const EDITIONS: &[&[&str]] = &[
         "An interrupted Mac update can recover the previous service.",
     ],
     &["Mac updates keep using the right launcher for early oMLX 0.8.5 installs."],
+    &[
+        "During a task, Quip asks the agent to answer you before its next tool call.",
+        "The default prompt tells the agent to give requested answers before other work.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {
