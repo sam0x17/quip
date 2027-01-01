@@ -132,8 +132,14 @@ impl App {
             use super::{models::grouped, probe::clock};
             let age = self.clock.now_ms().saturating_sub(input.updated_at) / 1000;
             let progress = |label: &str| self.turn_label(label, None, width);
+            // Once the label is as short as it can get, omit an overlong
+            // shortcut so the action is never cut off.
+            let fallback = |label: &str| {
+                let line = progress(label);
+                if fits(&line) { line } else { label.to_owned() }
+            };
             if input.processed == input.total {
-                return Some(progress("Prompt read · waiting for reply"));
+                return Some(fallback("Prompt read · waiting for reply"));
             }
             let percent = u128::from(input.processed) * 100 / u128::from(input.total);
             let timing = if age >= 15 {
@@ -159,7 +165,7 @@ impl App {
             if fits(&compact) {
                 return Some(compact);
             }
-            return Some(progress(&format!("Prompt {percent}%{timing}")));
+            return Some(fallback(&format!("Prompt {percent}%{timing}")));
         }
         let wait = preview.wait?;
         let elapsed = self

@@ -46,8 +46,14 @@ impl App {
         self.keymap.hints.instruction(AppInterrupt, "cancel")
     }
 
+    pub(super) const STEER_NOW: &str = "interrupt and send now";
+
     pub(super) fn turn_interrupt_hint(&self) -> &str {
-        if self.tree.is_some() || self.interrupt_blocked() {
+        if self.tree.is_some()
+            || self.saved.open()
+            || self.stream.open()
+            || self.interrupt_blocked()
+        {
             return "";
         }
         match self.keymap.text(AppInterrupt) {
@@ -75,7 +81,12 @@ impl App {
         let interrupt = self.turn_interrupt_hint();
         let mut controls = String::new();
         if !interrupt.is_empty() {
-            controls = format!("{interrupt} to interrupt");
+            let action = if self.can_steer_now() {
+                Self::STEER_NOW
+            } else {
+                "interrupt"
+            };
+            controls = format!("{interrupt} to {action}");
         }
         let exit = self.keymap.text(AppExit);
         if !self.anonymous.active()

@@ -272,6 +272,7 @@ const EDITIONS: &[&[&str]] = &[
     ],
     &[
         "Quip checks for new messages after waiting for a busy model or compacting history.",
+        "The status bar shows when interrupting will send a queued message right away.",
         "A job notice no longer displaces your screenshot during automatic compaction.",
         "One-at-a-time messages stay separate across observer reviews and mail.",
         "Linux clients can stay connected when a container hides their process group.",

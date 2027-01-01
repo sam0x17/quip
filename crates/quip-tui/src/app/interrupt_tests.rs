@@ -992,6 +992,63 @@ fn search_then_completion_take_escape_before_immediate_steering() {
 }
 
 #[test]
+fn interrupt_hints_agree_with_the_action_for_the_first_queued_message() {
+    use super::super::tests::drawn_screen;
+    use crate::keymap::{Action::AppInterrupt, Keymap};
+
+    for key in ["esc", "f3"] {
+        let (mut app, _, _) = streaming();
+        if key != "esc" {
+            app.set_keymap(Keymap::test_bindings(&[(AppInterrupt, key)]));
+        }
+        let hint = format!("{key} to interrupt and send now");
+        for width in [80, 120] {
+            let screen = drawn_screen(&mut app, width, 32);
+            assert!(screen.contains(&format!("(press {hint})")), "{screen}");
+            assert!(app.turn_label("Working", Some("0s"), width).contains(&hint));
+        }
+        assert_eq!(app.turn_label("Working", Some("0s"), 30), "Working (0s)");
+        app.preview.as_mut().unwrap().prefill = Some(quip_types::PreviewPrefill {
+            processed: 1,
+            total: 1,
+            eta_seconds: None,
+            updated_at: 0,
+        });
+        assert_eq!(
+            app.wait_progress(56).unwrap(),
+            "Prompt read · waiting for reply"
+        );
+        assert!(app.wait_progress(80).unwrap().contains(&hint));
+        app.input_queue.as_mut().unwrap().1[0].waiting_for_workspace = true;
+        let screen = drawn_screen(&mut app, 120, 32);
+        assert!(!screen.contains("send now"), "{screen}");
+        assert!(
+            app.turn_label("Working", Some("0s"), 80)
+                .contains(&format!("{key} to interrupt"))
+        );
+    }
+}
+
+#[test]
+fn inspecting_live_output_hides_the_send_now_hint_until_escape_closes_it() {
+    use super::super::tests::drawn_screen;
+
+    let (mut app, _, _) = streaming();
+    let (tx, mut rx) = mpsc::channel(2);
+    app.preview.as_mut().unwrap().truncated = true;
+    assert!(app.toggle_stream(&tx));
+    let Action::InspectTurnPreview { reply, .. } = rx.try_recv().unwrap() else {
+        panic!("expected preview request");
+    };
+    assert!(!drawn_screen(&mut app, 120, 32).contains("esc to interrupt"));
+    escape(&mut app, &tx);
+    assert!(reply.is_closed() && rx.try_recv().is_err());
+    assert!(drawn_screen(&mut app, 120, 32).contains("esc to interrupt and send now"));
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
+}
+
+#[test]
 fn focused_agents_take_escape_before_immediate_steering() {
     let (mut app, _, _) = streaming();
     let (tx, mut rx) = mpsc::channel(2);
@@ -1002,7 +1059,7 @@ fn focused_agents_take_escape_before_immediate_steering() {
     escape(&mut app, &tx);
     assert!(rx.try_recv().is_err());
     let screen = super::super::tests::drawn_screen(&mut app, 120, 32);
-    assert!(screen.contains("esc to interrupt and send immediately"));
+    assert!(screen.contains("esc to interrupt and send now"));
     escape(&mut app, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
 }
@@ -1022,7 +1079,7 @@ fn attachment_read_takes_escape_before_immediate_steering() {
     assert!(!app.attachments.reading);
     assert!(rx.try_recv().is_err());
     let screen = drawn_screen(&mut app, 120, 32);
-    assert!(screen.contains("esc to interrupt and send immediately"));
+    assert!(screen.contains("esc to interrupt and send now"));
     assert!(screen.contains("edit all queued messages"));
     escape(&mut app, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));

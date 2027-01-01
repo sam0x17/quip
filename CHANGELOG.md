@@ -1457,6 +1457,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The working status and queue now agree on when Esc will interrupt
+  the current response and send a queued message immediately.
+
 - Fullscreen performance traces now include image writes and the final
   terminal flush. Failed writes no longer count as completed frames.
 

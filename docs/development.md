@@ -10,7 +10,7 @@ comments and file names, such as `UPSTREAM-LICENSE`, call it upstream.
 
 ## Grouping changes
 
-Hosted Linux CI takes about 50 minutes per push. Collect several ready
+A full hosted Linux run takes about 50 minutes. Collect several ready
 features and fixes into one candidate. Keep the tests and review notes for
 each change, run focused checks during development, then review the combined
 diff and run the precommit checks below. Push the reviewed candidate once.
@@ -14269,12 +14269,23 @@ re-exports it as `quip_agent::secrets` for imports and exports.
 ## CI and packaging
 
 [Checks](../.github/workflows/checks.yml) runs on Ubuntu 24.04 x86_64 with
-the latest stable Rust for every push and pull request. Manual runs can
-also check Rust 1.89.0 or macOS 15 ARM64. CI verifies the runner architecture, builds
+the latest stable Rust. Every pull request and candidate push runs the
+full suite. Manual runs can also check Rust 1.89.0 or macOS 15 ARM64.
+
+On a normal fast-forward to `main`, each Linux job can reuse the successful
+`work/w2-*` push for the exact commit and workflow in this repository. The
+candidate must have started in the preceding 24 hours and finished before
+the push. Both hosted jobs must have passed, including the workspace tests
+and smoke scenarios. The job summary links to the original run and its
+smoke report. Missing or ambiguous evidence, forced pushes and reruns
+trigger fresh checks. Run `python3 -IB scripts/test_ci_candidate.py` to
+test the verification logic offline.
+
+CI verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, builds the TUI in isolation with its
 normal/build/development dependency boundary enforced, and runs the reference
-name check. It also runs the `quip-types` tests without fault injection and
+name check. It also runs the `quip-types` fault tests without fault injection and
 checks that no ordinary build enables it (see
 [Fault injection](#fault-injection)). On Linux it mounts a 64 KiB tmpfs and
 checks that writing a Claude Code or Codex session file there reports the full
@@ -16019,8 +16030,9 @@ with the feature, replacing what `cargo build -p quip-cli` left there.
 `quip --version` prints `quip <version> (<commit>) (fault-injection)` when the
 feature is on. Before you install that binary, stage it with `quip update --from-binary`
 or run it as a development daemon, check that its version has no such suffix,
-or rebuild it with `cargo build -p quip-cli --locked`. CI runs `cargo test -p
-quip-types` without the feature and checks that the normal dependency trees of
+or rebuild it with `cargo build -p quip-cli --locked`. CI runs
+`cargo test -p quip-types --test fault --locked` without the feature and
+checks that the normal dependency trees of
 `quip-cli` and the workspace build `quip-types` without it.
 
 `quip_types::fault::KNOWN_POINTS` is the [catalog of injection

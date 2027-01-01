@@ -15,6 +15,7 @@ on:
         default: false
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -54,32 +55,52 @@ jobs:
         env:
           EXPECTED_ARCHITECTURE: ${{ matrix.platform.architecture }}
         run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
+      - name: Test candidate verification
+        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == 'stable'
+        run: python3 -IB scripts/test_ci_candidate.py
+      # Each existing job checks the candidate independently. A missing
+      # result or a failed lookup leaves the full suite enabled.
+      - &verify_candidate
+        name: Verify checks on the candidate commit
+        id: candidate
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.run_attempt == '1' && !github.event.created && !github.event.deleted && !github.event.forced
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/ci_candidate.py
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: &run_full steps.candidate.outcome != 'success' || steps.candidate.outputs.verified != 'true'
         with:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - name: Formatting
-        if: matrix.toolchain == 'stable'
+        if: &run_stable (steps.candidate.outcome != 'success' || steps.candidate.outputs.verified != 'true') && matrix.toolchain == 'stable'
         run: cargo fmt --all --check
       - name: Clippy
-        if: matrix.toolchain == 'stable'
+        if: *run_stable
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Workspace check
+        if: *run_full
         run: cargo check --workspace --all-targets --all-features --locked
       - name: Workspace tests
+        if: *run_full
         env:
           # quip-perf's live test runs the workspace's quip, which this step
           # builds; fail rather than skip if it is ever missing.
           QUIP_PERF_REQUIRE_QUIP: "1"
         run: cargo test --workspace --all-targets --all-features --locked
       - name: Documentation tests
+        if: *run_full
         run: cargo test --workspace --doc --all-features --locked
       - name: Rustdoc
-        if: matrix.toolchain == 'stable'
+        if: *run_stable
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
       - name: Session file writes on a full file system
+        if: *run_full
         run: |
           case "$(uname -s)" in
             Linux)
@@ -94,14 +115,19 @@ jobs:
             *) exit 1 ;;
           esac
       - name: Runtime client-only check
+        if: *run_full
         run: cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check
+        if: *run_full
         run: cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
       - name: Tools check without the SDK
+        if: *run_full
         run: cargo check -p quip-tools --no-default-features --all-targets --locked
       - name: External config tests without credentials
+        if: *run_full
         run: cargo test -p quip-external-config --no-default-features --locked
       - name: Example extension SDK-only build and dependency boundary
+        if: *run_full
         run: |
           cargo build -p quip-hello-extension --locked
           python3 - <<'PY'
@@ -135,6 +161,7 @@ jobs:
           print("quip-hello-extension: SDK-only dependency boundary passed")
           PY
       - name: TUI isolated build and dependency boundary
+        if: *run_full
         run: |
           cargo build -p quip-tui --all-targets --locked
           python3 - <<'PY'
@@ -172,6 +199,7 @@ jobs:
           print("quip-tui: client-only dependency boundary passed")
           PY
       - name: Check dependency boundaries
+        if: *run_full
         run: |
           python3 - <<'PY'
           import subprocess
@@ -246,10 +274,11 @@ jobs:
           print(f"daemon: {len(daemon)} source files never reach the Pirate Face fallback")
           PY
       - name: Fault injection stays out of ordinary builds
+        if: *run_full
         run: |
-          # Without --all-features this builds quip-types alone, without the
-          # feature, and runs its feature-off tests.
-          cargo test -p quip-types --locked
+          # The workspace suite enables fault injection. Only this target
+          # needs a second pass with the feature off.
+          cargo test -p quip-types --test fault --locked
           python3 - <<'PY'
           import subprocess
 
@@ -270,6 +299,7 @@ jobs:
               print(f"{' '.join(scope)}: quip-types is built without fault-injection")
           PY
       - name: Every Rust source file belongs to a target
+        if: *run_full
         run: |
           # A file that no target or `mod` declaration loads is never compiled,
           # so its tests stop running without an error. A merge that keeps a
@@ -372,9 +402,10 @@ jobs:
           print("every Rust source file belongs to a target")
           PY
       - name: Check the reference name
+        if: *run_full
         run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
-        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == 'stable'
+        if: (steps.candidate.outcome != 'success' || steps.candidate.outputs.verified != 'true') && matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == 'stable'
         run: |
           python3 - <<'PY'
           import json
@@ -520,23 +551,28 @@ jobs:
         env:
           EXPECTED_ARCHITECTURE: ${{ matrix.platform.architecture }}
         run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
+      - *verify_candidate
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: *run_full
         with:
           toolchain: stable
       # The measured quip is built from quip-cli alone, so it carries none of
       # the harness's features; the harness has its own target directory.
       - name: Build quip
+        if: *run_full
         run: cargo build -p quip-cli --locked
       - name: Build quip-perf
+        if: *run_full
         run: cargo build -p quip-bench --locked --target-dir target/perf
       # Gates the deterministic checks only: predicates reached, terminals
       # restored, clean exits and completed turns. Timings are recorded.
       - name: Smoke scenarios
+        if: *run_full
         run: >-
           target/perf/debug/quip-perf smoke --check --quip-bin target/debug/quip
           --out "$RUNNER_TEMP/quip-perf"
       - name: Upload the smoke report
-        if: always()
+        if: always() && (steps.candidate.outcome != 'success' || steps.candidate.outputs.verified != 'true')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-smoke-${{ matrix.platform.runner }}

@@ -183,7 +183,7 @@ impl App {
                     && !key.is_empty()
                     && self.can_steer_now()
                 {
-                    format!(" (press {key} to interrupt and send immediately)")
+                    format!(" (press {key} to {})", Self::STEER_NOW)
                 } else {
                     String::new()
                 };
