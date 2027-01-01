@@ -10,13 +10,21 @@ pub(super) struct State {
     pub(super) moved_from: Option<SessionId>,
     pub(super) opening: Option<SessionId>,
     entered: Option<String>,
-    // An attempted send before a saved chat attached. A hint only.
-    unsent: Option<(SessionId, u64)>,
+    unsent: Option<UnsentDraft>,
     early_save: Option<EarlySave>,
     first: Option<(SessionId, Box<Action>)>,
     first_branch: Option<BranchId>,
     pub(super) submitting: bool,
     shell: Option<(String, CancellationToken)>,
+}
+
+/// A retry hint only. Opening a saved chat has stricter cancellation
+/// rules than waiting for a command in an already attached chat.
+#[derive(Clone, Copy)]
+struct UnsentDraft {
+    session: SessionId,
+    revision: u64,
+    opening: bool,
 }
 
 /// A question during the draft's trust check permanently cancels an
@@ -102,7 +110,7 @@ impl App {
                 && self.editor.queued.is_none()
                 && self.attachments.is_empty()
             {
-                self.fresh.unsent = Some((id, self.editor.revision));
+                self.remember_unsent(id);
                 self.status = "Draft not sent. Wait for the chat to open.".into();
             } else {
                 self.status = "Attach or create a chat before sending a prompt.".into();
@@ -113,19 +121,32 @@ impl App {
         }
     }
 
+    pub(super) fn remember_unsent(&mut self, session: SessionId) {
+        self.fresh.unsent = Some(UnsentDraft {
+            session,
+            revision: self.editor.revision,
+            opening: self.session.is_none(),
+        });
+    }
+
     pub(super) fn show_unsent_hint(&self) -> bool {
-        self.fresh.unsent.is_some_and(|(id, revision)| {
-            self.session.as_ref().is_some_and(|chat| chat.id == id)
-                && !self.ephemeral
-                && self.editor.revision == revision
+        self.fresh.unsent.is_some_and(|draft| {
+            self.session
+                .as_ref()
+                .is_some_and(|chat| chat.id == draft.session)
+                && !(draft.opening && self.ephemeral)
+                && self.editor.revision == draft.revision
                 && !self.pending
+                && self.compaction.is_none()
                 && self.screen == Screen::Chat
                 && !self.dialog_open()
         })
     }
 
     pub(super) fn cancel_early_enter(&mut self) {
-        self.fresh.unsent = None;
+        if self.fresh.unsent.is_some_and(|draft| draft.opening) {
+            self.fresh.unsent = None;
+        }
         if self.fresh.entered.take().is_some() && self.status == OPENING {
             self.status.clear();
         }
@@ -152,11 +173,11 @@ impl App {
     /// refusal, trust question or change of target ends the opportunity
     /// even if a retry later attaches the very same chat.
     pub(super) fn opening_enter(&mut self, update: &Update) -> Option<String> {
-        if let Some((target, _)) = self.fresh.unsent {
+        if let Some(draft) = self.fresh.unsent {
             match update {
                 Update::Attached {
                     session, ephemeral, ..
-                } if *ephemeral || session.id != target => {
+                } if session.id != draft.session || (*ephemeral && draft.opening) => {
                     self.fresh.unsent = None;
                 }
                 Update::Picker(_) | Update::AnonymousOpened(_) | Update::Error { .. } => {
@@ -502,6 +523,7 @@ impl App {
 pub(super) mod tests {
     use super::*;
     use crate::app::tests::{attached, chat_model_update, key, model_state, sent_change};
+    use crate::network::SummaryUpdate;
     use quip_runtime::prompt::Attachment;
 
     fn binding(id: SessionId, ephemeral: bool) -> Update {
@@ -697,6 +719,78 @@ pub(super) mod tests {
             app.worker_update(binding(id, false), &tx);
             assert!(!app.show_unsent_hint(), "{event}");
             assert!(next_action(&mut rx).is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_compaction_retry_survives_cursor_motion_in_saved_and_ephemeral_chats() {
+        for ephemeral in [false, true] {
+            let mut app = App::default();
+            bind(&mut app, SessionId::new(), ephemeral);
+            let (tx, mut rx) = mpsc::channel(4);
+            assert!(app.start_compaction("", &tx));
+            let Action::Compact(request) = rx.try_recv().unwrap() else {
+                panic!("expected a compaction request");
+            };
+            enter(&mut app, "Check this", &tx);
+            app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+            app.update_compaction(request.id, SummaryUpdate::Interrupted);
+            assert!(app.show_unsent_hint());
+            assert_eq!(app.editor.text(), "Check this");
+            assert!(next_action(&mut rx).is_none());
+        }
+    }
+
+    #[test]
+    fn a_compaction_retry_hint_expires_on_edits_or_chat_changes() {
+        for switch in [false, true] {
+            let mut app = attached();
+            let id = app.session.as_ref().unwrap().id;
+            let (tx, mut rx) = mpsc::channel(16);
+            assert!(app.start_compaction("", &tx));
+            let Action::Compact(request) = rx.try_recv().unwrap() else {
+                panic!("expected a compaction request");
+            };
+            enter(&mut app, "Only here", &tx);
+            assert!(app.fresh.unsent.is_some());
+            if switch {
+                app.worker_update(binding(SessionId::new(), false), &tx);
+                app.worker_update(binding(id, false), &tx);
+            } else {
+                app.editor.set_text("New draft").unwrap();
+            }
+            app.update_compaction(request.id, SummaryUpdate::Finished("Context compacted"));
+            assert!(!app.show_unsent_hint());
+            assert!(next_action(&mut rx).is_none());
+        }
+    }
+
+    #[test]
+    fn compaction_only_suggests_retrying_plain_prompt_submissions() {
+        let borrowed = QueuedText::Borrowed(QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        });
+        for (draft, modifiers, source) in [
+            ("  ", KeyModifiers::NONE, None),
+            (" /rename Before", KeyModifiers::NONE, None),
+            (" !", KeyModifiers::NONE, None),
+            ("Later", KeyModifiers::ALT, None),
+            ("Queued", KeyModifiers::NONE, Some(borrowed)),
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(4);
+            assert!(app.start_compaction("", &tx));
+            let Action::Compact(request) = rx.try_recv().unwrap() else {
+                panic!("expected a compaction request");
+            };
+            app.editor.set_draft(draft, source).unwrap();
+            app.key(key(KeyCode::Enter, modifiers), &tx);
+            app.update_compaction(request.id, SummaryUpdate::Finished("Context compacted"));
+            assert_eq!(app.editor.text(), draft);
+            assert_eq!(app.editor.queued, source);
+            assert!(!app.show_unsent_hint(), "{draft}");
+            assert!(rx.try_recv().is_err(), "{draft}");
         }
     }
 

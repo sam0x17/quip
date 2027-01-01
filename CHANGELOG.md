@@ -1457,6 +1457,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- If you press Enter before `/compact` finishes, Quip keeps your draft
+  and reminds you to send it again when the chat is ready.
+
 - Mac updates recognize both official oMLX 0.8.5 installation receipts.
   Earlier installs keep their working Python launcher and capacity
   measurements instead of failing to start with the 0.8.9 launcher.

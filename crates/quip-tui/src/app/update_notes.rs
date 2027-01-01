@@ -266,6 +266,10 @@ const EDITIONS: &[&[&str]] = &[
         "During a task, Quip asks the agent to answer you before its next tool call.",
         "The default prompt tells the agent to give requested answers before other work.",
     ],
+    &[
+        "Observer can ask the agent to pause and answer a missed question.",
+        "If /compact blocks a message, Quip keeps your draft and shows when to retry.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

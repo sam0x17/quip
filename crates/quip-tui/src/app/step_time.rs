@@ -710,6 +710,53 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_the_checkpoint_needs_a_visible_retry_after_the_compaction_receipt() {
+        use crate::app::tests::{key, prime_patch_subscription};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(app.start_compaction("", &tx));
+        let Action::Compact(request) = rx.try_recv().unwrap() else {
+            panic!("expected a compaction request");
+        };
+        append(&mut app, request.summary_node_id, checkpoint(), None);
+        assert!(screen(&mut app).contains("[compaction]"));
+        prime_patch_subscription(&mut app);
+
+        let draft = "  Check λ again  ";
+        app.editor.set_text(draft).unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), draft);
+        assert!(rx.try_recv().is_err());
+        app.update(Update::Compaction {
+            id: quip_types::CommandId::new(),
+            state: SummaryUpdate::Finished("Context compacted"),
+        });
+        assert!(app.pending && !app.show_unsent_hint());
+
+        app.worker_update(
+            Update::Compaction {
+                id: request.id,
+                state: SummaryUpdate::Finished("Context compacted"),
+            },
+            &tx,
+        );
+        app.worker_update(Update::Status("Connected".into()), &tx);
+        let shown = drawn_screen(&mut app, 82, 24);
+        assert!(
+            shown.contains("Draft not sent. Press Enter again."),
+            "{shown}"
+        );
+        assert_eq!(app.editor.text(), draft);
+        assert!(rx.try_recv().is_err());
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, .. }) if text == draft));
+        assert!(!app.show_unsent_hint());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn compaction_elapsed_time_belongs_to_just_one_stream_and_lease() {
         let (_, mut preview) = start();
         let mut steps = Steps::default();

@@ -28,6 +28,11 @@ verified step and next action, distinguishes blockers from other pending
 requests and keeps earlier work open across follow-ups. The most recent
 user instruction still takes priority when looking up memory.
 
+A manual `/compact` can display its checkpoint before the terminal receives
+confirmation. If you try to send a message in that interval, the editor
+keeps the draft and shows a retry hint once the command settles. Editing
+the draft or changing chats clears the hint.
+
 The footer separates the automatic compaction setting from the chat’s
 context choice. A pinned window can show `(auto-compact)`. While the
 chat awaits a new count, a combined generation rate and its qualifier

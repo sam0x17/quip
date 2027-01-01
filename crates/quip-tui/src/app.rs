@@ -4289,6 +4289,16 @@ impl App {
             if let Some(quit) = self.reload_while_pending(&text, actions) {
                 return quit;
             }
+            // The new checkpoint can appear before the /compact receipt
+            // clears this status. Keep a retry hint for a plain prompt.
+            if self.compaction.is_some()
+                && kind == QueuedInputKind::Steering
+                && !input.is_empty()
+                && !input.starts_with(['/', '!'])
+                && let Some(session) = &self.session
+            {
+                self.remember_unsent(session.id);
+            }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }

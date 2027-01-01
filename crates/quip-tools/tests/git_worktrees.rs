@@ -90,8 +90,8 @@ impl Repo {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+fn git_output(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
         .current_dir(cwd)
         .args(args)
         .env_clear()
@@ -99,7 +99,11 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .env("HOME", "/nonexistent")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = git_output(cwd, args);
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -314,6 +318,47 @@ async fn reports_divergence_without_touching_the_parent_or_autostashing() {
     );
     assert!(!repo.parent.join(".git/MERGE_HEAD").exists());
     assert_eq!(repo.fixture.observer.processes.lock().unwrap().len(), 1);
+
+    // Follow the recovery advice in the child. The original integration
+    // request must stay pinned to the old result even after resolution.
+    let merge = git_output(&repo.child, &["merge", "--no-edit", "main"]);
+    assert_eq!(merge.status.code(), Some(1));
+    assert_eq!(
+        git(&repo.child, &["rev-parse", "MERGE_HEAD"]),
+        args.target_commit
+    );
+    assert_eq!(
+        git(&repo.child, &["status", "--porcelain"]),
+        "UU tracked.txt"
+    );
+    let resolved = "parent work\nchild work\n";
+    commit_file(&repo.child, "tracked.txt", resolved);
+    let error = repo
+        .fixture
+        .tools
+        .git_integrate(args.clone(), &repo.fixture.context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("recorded commit"));
+    assert_eq!(head(&repo.parent), args.target_commit);
+    let result = repo
+        .fixture
+        .tools
+        .git_integrate(
+            repo.integrate_args(&tree),
+            &repo.fixture.context,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(result.structured_content["status"], "integrated");
+    assert_eq!(head(&repo.parent), head(&repo.child));
+    assert_eq!(
+        fs::read_to_string(repo.parent.join("tracked.txt")).unwrap(),
+        resolved
+    );
+    assert!(git(&repo.parent, &["stash", "list"]).is_empty());
 }
 
 #[tokio::test]
