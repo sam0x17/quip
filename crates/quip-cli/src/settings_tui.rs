@@ -6,6 +6,7 @@ mod live;
 mod live_tests;
 mod machine;
 mod plans;
+pub(crate) mod prepare;
 
 use live::{Rest, Saved, Unapplied};
 use machine::Machine;
@@ -54,6 +55,15 @@ static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<
     std::sync::Mutex::new(None);
 
 impl Source for SettingsSource {
+    fn prepare_model(&self, paths: &RuntimePaths, model: String) -> Option<PreferenceFuture> {
+        let paths = paths.clone();
+        Some(Box::pin(async move {
+            prepare::model(&paths, &model, None, || Ok(()))
+                .await
+                .map_err(str::to_owned)
+        }))
+    }
+
     fn terminal_download(&self) -> Option<&dyn quip_tui::settings::TerminalDownload> {
         Some(self)
     }
@@ -182,6 +192,16 @@ impl Source for SettingsSource {
     }
 
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Self::open_stamped(paths).map(|(view, _)| view)
+    }
+}
+
+impl SettingsSource {
+    /// Retain the session for Connect so it can return the exact revision
+    /// the editor opened or wrote, even when a save only partly succeeded.
+    pub(crate) fn open_stamped(
+        paths: &RuntimePaths,
+    ) -> Result<(Snapshot, Arc<EditSession>), String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         let (stamp, original) = match store.load() {
             Ok(snapshot) => (Some(snapshot.stamp), snapshot.settings),
@@ -246,24 +266,29 @@ impl Source for SettingsSource {
             default_project_trust: original.default_project_trust,
         };
         let overview = overview(&original, target.map(|t| t.fallback));
-        Ok(Snapshot {
-            draft,
-            models,
+        let theme_paths = original.theme_paths.clone();
+        let session = Arc::new(EditSession::new(
+            paths.clone(),
+            store,
+            stamp,
+            original,
             max_instances,
-            theme_paths: original.theme_paths.clone(),
-            instance_report,
-            memory,
-            hardware_probe,
-            preferences,
-            overview,
-            session: Arc::new(EditSession::new(
-                paths.clone(),
-                store,
-                stamp,
-                original,
+        ));
+        Ok((
+            Snapshot {
+                draft,
+                models,
                 max_instances,
-            )),
-        })
+                theme_paths,
+                instance_report,
+                memory,
+                hardware_probe,
+                preferences,
+                overview,
+                session: session.clone(),
+            },
+            session,
+        ))
     }
 }
 
@@ -524,7 +549,7 @@ fn draft(settings: &Settings) -> Draft {
     }
 }
 
-struct EditSession {
+pub(crate) struct EditSession {
     paths: RuntimePaths,
     store: SettingsStore,
     /// The saved revision this session edits and the settings it holds. A
@@ -666,6 +691,14 @@ impl EditSession {
         self.baseline
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn stamp(&self) -> Option<SettingsStamp> {
+        self.baseline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
             .clone()
     }
 

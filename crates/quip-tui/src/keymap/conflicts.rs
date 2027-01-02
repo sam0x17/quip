@@ -99,6 +99,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiSelectCancel,
             AppThinkingSave,
             AppModelsSave,
+            AppModelsDownload,
             // The search `Input`.
             TuiEditorUndo,
             TuiInputSubmit,
@@ -163,7 +164,7 @@ pub(crate) const SURFACES: &[Surface] = &[
     },
     Surface {
         name: "settings",
-        contexts: &[Context::App, Context::Select],
+        contexts: &[Context::App, Context::Select, Context::ModelSelector],
         order: &[
             AppSuspend,
             TuiSelectUp,
@@ -172,6 +173,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiSelectPageDown,
             TuiSelectConfirm,
             TuiSelectCancel,
+            AppModelsDownload,
         ],
     },
 ];
@@ -508,6 +510,16 @@ mod tests {
     #[test]
     fn a_user_key_that_loses_a_press_names_the_winner() {
         assert_eq!(
+            conflicts(&keymap(
+                Platform::default(),
+                &[(AppModelsDownload, &["up"])]
+            )),
+            [
+                "up: app.models.download and tui.select.up both apply in the model selector; \
+                 tui.select.up runs first"
+            ]
+        );
+        assert_eq!(
             conflicts(&keymap(Platform::default(), &[(TuiEditorUndo, &["f8"])])),
             [
                 "f8: tui.editor.undo and app.update.dismiss both apply in the chat editor; \
@@ -558,6 +570,7 @@ mod tests {
             (AppSessionToggleSort, "ctrl+l"),
             // ctrl+t is app.thinking.toggle in the chat editor.
             (AppModelsEnableAll, "ctrl+t"),
+            (AppSessionNew, "d"),
             (AppTreeEditLabel, "ctrl+g"),
         ] {
             assert_eq!(

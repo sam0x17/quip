@@ -500,7 +500,11 @@ async fn a_verified_result_refreshes_inventory_without_rewriting_the_service_job
         matches!(messages.try_recv(), Ok(Action::ReadChatModels(session)) if session == state.session_id)
     );
     assert!(messages.try_recv().is_err());
-    assert!(!screen(&app, 110).contains("Switch this chat"));
+    let verified = screen(&app, 110);
+    assert!(
+        verified.contains("Switch this chat") && verified.contains(" ▸ Done"),
+        "{verified}"
+    );
     chat_model_update(&mut app, &state, None);
     update(
         &mut app,

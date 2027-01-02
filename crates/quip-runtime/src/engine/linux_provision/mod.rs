@@ -285,6 +285,137 @@ impl Build {
     }
 }
 
+/// A verified b13805 receipt that is invisible to ordinary engine starts.
+/// The service transaction publishes it after draining the old daemon and
+/// withdraws only this exact receipt if startup or recovery fails.
+#[derive(Serialize, Deserialize)]
+pub struct StagedUpgrade([u8; 32]);
+
+impl StagedUpgrade {
+    fn name() -> String {
+        format!("staged-{}.json", Build::B13805.environment_identity())
+    }
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
+    }
+
+    pub async fn prepare(
+        state: &Path,
+        cancellation: &DownloadCancellation,
+    ) -> Result<Self, ProvisionError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(ProvisionError::UnsupportedHost);
+        }
+        let path = state.join(ENVIRONMENTS);
+        let env = install_receipt(Build::B13805, &path, Self::name(), cancellation, |_| {}).await?;
+        env.check_host_libraries().await?;
+        let root = Self::root(state)?;
+        let data = Self::staged(&root)?;
+        if verify_receipt(&root, &Pins::load(Build::B13805)?, &data)? != env {
+            return Err(SettingsError::Conflict.into());
+        }
+        Ok(Self(Self::digest(&data)))
+    }
+
+    fn root(state: &Path) -> Result<Directory, ProvisionError> {
+        Directory::open(&state.join(ENVIRONMENTS))?
+            .ok_or(ProvisionError::Invalid("missing CUDA store"))
+    }
+
+    fn staged(root: &Directory) -> Result<Vec<u8>, ProvisionError> {
+        root.read(&Self::name(), RECEIPT_LIMIT)?
+            .ok_or(ProvisionError::Invalid("missing staged CUDA receipt"))
+    }
+
+    /// The original generation must remain usable if this switch fails.
+    pub(crate) fn check(&self, state: &Path) -> Result<(), ProvisionError> {
+        let root = Self::root(state)?;
+        if Build::B13085.installed(root.path())?.is_none()
+            || root
+                .read(&Build::B13805.receipt_name(), RECEIPT_LIMIT)?
+                .is_some()
+        {
+            return Err(SettingsError::Conflict.into());
+        }
+        let data = Self::staged(&root)?;
+        if Self::digest(&data) != self.0 {
+            return Err(SettingsError::Conflict.into());
+        }
+        verify_receipt(&root, &Pins::load(Build::B13805)?, &data)?;
+        Ok(())
+    }
+
+    pub(crate) fn publish(&self, state: &Path) -> Result<(), ProvisionError> {
+        let root = Self::root(state)?;
+        let _lock = operation_lock(&root)?;
+        self.check(state)?;
+        let name = Build::B13805.receipt_name();
+        let data = Self::staged(&root)?;
+        root.write(&name, &data, || {
+            if Self::digest(&data) != self.0 || root.read(&name, RECEIPT_LIMIT)?.is_some() {
+                return Err(SettingsError::Conflict);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    // Rollback only needs proof that the receipt belongs to this operation.
+    // A missing or damaged member must not strand the prior installation.
+    fn published(&self, state: &Path) -> Result<Option<(Directory, Vec<u8>)>, ProvisionError> {
+        let root = Self::root(state)?;
+        let Some(data) = root.read(&Build::B13805.receipt_name(), RECEIPT_LIMIT)? else {
+            return Ok(None);
+        };
+        if Self::digest(&data) != self.0 {
+            return Err(SettingsError::Conflict.into());
+        }
+        Ok(Some((root, data)))
+    }
+
+    pub(crate) fn active(&self, state: &Path) -> Result<bool, ProvisionError> {
+        Ok(self.published(state)?.is_some())
+    }
+
+    pub(crate) fn ready(&self, state: &Path) -> Result<bool, ProvisionError> {
+        let Some((root, data)) = self.published(state)? else {
+            return Ok(false);
+        };
+        Ok(verify_receipt(&root, &Pins::load(Build::B13805)?, &data).is_ok())
+    }
+
+    pub(crate) fn withdraw(&self, state: &Path) -> Result<(), ProvisionError> {
+        let root = Self::root(state)?;
+        let _lock = operation_lock(&root)?;
+        let name = Build::B13805.receipt_name();
+        if root.read(&name, RECEIPT_LIMIT)?.is_some() {
+            root.remove(&name, || match root.read(&name, RECEIPT_LIMIT)? {
+                Some(data) if Self::digest(&data) == self.0 => Ok(()),
+                _ => Err(SettingsError::Conflict),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn staged_fixture(state: &Path) -> StagedUpgrade {
+    let path = state.join(ENVIRONMENTS);
+    sparse_installed_fixture(&path);
+    sparse_build_fixture(&path, Build::B13805);
+    fs::rename(
+        path.join(Build::B13805.receipt_name()),
+        path.join(StagedUpgrade::name()),
+    )
+    .unwrap();
+    let root = StagedUpgrade::root(state).unwrap();
+    StagedUpgrade(StagedUpgrade::digest(
+        &StagedUpgrade::staged(&root).unwrap(),
+    ))
+}
+
 /// Identity of the original deployment for checks tied to that build.
 pub fn environment_identity() -> String {
     Build::B13085.environment_identity()
@@ -419,6 +550,16 @@ async fn install(
     build: Build,
     path: &Path,
     cancel: &DownloadCancellation,
+    progress: impl FnMut(ProvisionProgress),
+) -> Result<LinuxEnvironment, ProvisionError> {
+    install_receipt(build, path, build.receipt_name(), cancel, progress).await
+}
+
+async fn install_receipt(
+    build: Build,
+    path: &Path,
+    name: String,
+    cancel: &DownloadCancellation,
     mut progress: impl FnMut(ProvisionProgress),
 ) -> Result<LinuxEnvironment, ProvisionError> {
     validate_root(path)?;
@@ -427,7 +568,6 @@ async fn install(
     let _lock = operation_lock(&root)?;
     let pins = Pins::load(build)?;
     let identity = build.environment_identity();
-    let name = build.receipt_name();
     let previous = root.read(&name, RECEIPT_LIMIT)?;
     if let Some(environment) = previous
         .as_deref()

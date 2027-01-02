@@ -1,10 +1,10 @@
 //! `/model`'s install screens (model-install MIA6a: design section 6.2 as
 //! the revision for main has it).
 //!
-//! Over SSH, inventory and job progress are read-only. Install or
-//! manage the files in a terminal on the model host.
+//! Local and connected pickers use the daemon's download jobs. Over SSH
+//! no recovery action can copy a command or transfer files to the client.
 //!
-//! Locally, Enter on an Available row, or `/model install ID`, opens "Install
+//! Enter on an Available row, or `/model install ID`, opens "Install
 //! model": the model's name and ID, the repository and commit its files
 //! come from, what is left to download and what is already here, the free
 //! disk space after the install, the license when the catalog names one and,
@@ -130,6 +130,13 @@ pub(in crate::app) struct Installs {
     pending_resumes: std::collections::HashSet<ModelJobId>,
 }
 
+/// Track an individual settings choice across backgrounding and receipts.
+#[derive(Clone, Copy)]
+pub(in crate::app) enum SettingsDownload {
+    Request(CommandId),
+    Job(ModelJobId),
+}
+
 enum EarlyResult {
     Refreshed,
     Announced,
@@ -143,8 +150,7 @@ enum Background {
 /// What `/model`'s list shows of the jobs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PanelView {
-    /// Connected clients can change the chat, but file and default
-    /// controls belong to the host running the model.
+    /// Connected clients use only the service for downloads.
     pub(super) remote: bool,
     /// The service may take installs: it has not said it cannot.
     pub(super) installs: bool,
@@ -166,8 +172,8 @@ fn matches_job(job: &ModelJob, model: &str, facts: &InstallFacts) -> bool {
 
 impl PanelView {
     fn matches(&self, job: &ModelJob, model: &CatalogModel) -> bool {
-        // Remote progress and failure states are informational. The
-        // terminal cannot compare or act on remote destination paths.
+        // Remote controls address the daemon's job ID. The terminal
+        // cannot compare or act on remote destination paths.
         if self.remote {
             job.model == model.id
         } else {
@@ -184,9 +190,19 @@ impl PanelView {
     }
 }
 
-/// An install screen over `/model`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Local,
+    Remote,
+    /// The settings picker supplied only a model ID. Its screen can never
+    /// retry against a path or use a terminal command, even if the draft closes.
+    Settings,
+}
+
+/// An install screen over `/model` or `/settings`.
 pub(in crate::app) struct Screen {
     row: CatalogRow,
+    origin: Origin,
     view: View,
     selected: usize,
     /// The job the screen follows, as last read.
@@ -392,7 +408,7 @@ impl Installs {
             .collect();
         PanelView {
             remote,
-            installs: !remote && self.supported(),
+            installs: self.supported(),
             jobs: self
                 .jobs
                 .iter()
@@ -455,7 +471,7 @@ impl Installs {
     /// Open the screen on `row`: its job's progress when one runs, else,
     /// with `failed`, the result of its newest job when that failed, else
     /// the confirmation.
-    fn open(&mut self, row: CatalogRow, failed: bool) {
+    fn open(&mut self, row: CatalogRow, failed: bool, origin: Origin) {
         let running_job = row.job.clone().or_else(|| {
             self.jobs
                 .iter()
@@ -477,6 +493,7 @@ impl Installs {
         };
         self.screen = Some(Screen {
             row,
+            origin,
             view,
             selected: 0,
             stopping: job
@@ -493,6 +510,46 @@ impl Installs {
             note: None,
             note_clears: false,
         });
+    }
+
+    fn start_download(&mut self) {
+        if let Some(screen) = &mut self.screen
+            && screen.view == View::Confirm
+        {
+            screen.install(&mut self.outbox);
+        }
+    }
+
+    /// Only the matching receipt confirms verification. An unanswered
+    /// request or active job remains pending even after its screen closes.
+    pub(in crate::app) fn settings_download_result(
+        &self,
+        model: &str,
+        download: SettingsDownload,
+    ) -> Option<bool> {
+        match download {
+            SettingsDownload::Request(id) => {
+                let pending = self
+                    .waiting
+                    .iter()
+                    .chain(
+                        self.screen
+                            .iter()
+                            .filter_map(|screen| screen.request.as_ref()),
+                    )
+                    .any(|request| request.command_id == id && request.model == model);
+                (!pending).then_some(false)
+            }
+            SettingsDownload::Job(id) => match self
+                .jobs
+                .iter()
+                .find(|job| job.id == id && job.model == model)
+            {
+                Some(job) if running(job.phase) => None,
+                Some(job) => Some(job.phase == ModelJobPhase::Installed),
+                None => Some(false),
+            },
+        }
     }
 
     fn update(&mut self, update: ModelJobsUpdate) -> Option<Said> {
@@ -580,6 +637,11 @@ impl Installs {
                     .is_some_and(|request| rejected.contains(&request.command_id))
                 {
                     let screen = self.screen.take()?;
+                    if screen.origin == Origin::Settings {
+                        return Some(Said::Status(
+                            "Update Quip on the model host to download from /settings.".into(),
+                        ));
+                    }
                     return Some(Said::Older(Box::new(screen.row), state));
                 }
                 (!waiting.is_empty()).then(|| {
@@ -765,7 +827,10 @@ impl Screen {
             View::Progress => self.progress_choices().to_vec(),
             View::Stop => vec![Choice::Yes, Choice::No, Choice::Background],
             View::Missing => vec![Choice::Done],
-            View::Result(_) if installed.terminal == TerminalAction::Superseded => {
+            View::Result(_)
+                if self.origin == Origin::Settings
+                    || installed.terminal == TerminalAction::Superseded =>
+            {
                 vec![Choice::Done]
             }
             View::Result(_) => {
@@ -797,7 +862,9 @@ impl Screen {
                         if installed.terminal == TerminalAction::Download {
                             choices.push(Choice::DownloadHere);
                         }
-                        choices.push(Choice::CopyDownload);
+                        if self.origin == Origin::Local && !self.row.download.is_empty() {
+                            choices.push(Choice::CopyDownload);
+                        }
                     }
                     Some(job)
                         if installed.terminal != TerminalAction::ReviewDestination
@@ -948,6 +1015,14 @@ impl Screen {
     fn choose(&mut self, choice: Choice, outbox: &mut VecDeque<Action>) -> Effect {
         let row = &self.row;
         match choice {
+            Choice::TryAgain if self.origin == Origin::Remote => {
+                // Remote paths are opaque. Review a new service install by ID
+                // instead of sending back a path that wasn't reviewed.
+                self.job = None;
+                self.view = View::Confirm;
+                self.selected = 0;
+                self.note = None;
+            }
             Choice::Install | Choice::TryAgain => self.install(outbox),
             Choice::Back | Choice::Done => return Effect::Close,
             Choice::Stop => {
@@ -1196,6 +1271,21 @@ impl Screen {
             .total_bytes
             .saturating_sub(facts.present_bytes.unwrap_or(0));
         let disk = match (&place, facts.free_bytes) {
+            (_, free) if self.origin == Origin::Remote => {
+                let place = "on the remote host";
+                match free {
+                    Some(free)
+                        if remaining > 0 && free < remaining.saturating_add(facts.margin_bytes) =>
+                    {
+                        (
+                            format!("{} free {place}, insufficient space", human_bytes(free)),
+                            role("warning"),
+                        )
+                    }
+                    Some(free) => (format!("{} free {place}", human_bytes(free)), muted),
+                    None => (format!("unknown {place}"), muted),
+                }
+            }
             (Some(place), Some(free)) => {
                 let needed = remaining.saturating_add(facts.margin_bytes);
                 if remaining > 0 && free < needed {
@@ -1360,6 +1450,9 @@ impl Screen {
             {
                 Some(self.review_destination())
             }
+            ModelJobPhase::NeedsTerminal if self.origin == Origin::Remote => Some(
+                "Try again reviews a new download on the remote host. For terminal recovery, run Quip on that host.".into()
+            ),
             ModelJobPhase::NeedsTerminal if installed.terminal == TerminalAction::Download => Some(
                 "Try again uses the service. Download in this terminal keeps the partial files \
                  and can use Pirate Face if enabled. A privacy notice and five-second countdown \
@@ -1489,11 +1582,75 @@ fn short_duration(seconds: u64) -> String {
 }
 
 impl App {
+    /// The explicit download shortcut skips Enter's review. A repeated
+    /// request for an active install simply reopens its progress.
+    pub(super) fn download_catalog_row(&mut self, row: CatalogRow, actions: &mpsc::Sender<Action>) {
+        self.enter_catalog_row(row, false);
+        self.models.installs.start_download();
+        self.send_install_requests(actions);
+    }
+
+    /// The settings editor already has the selected catalog ID from the
+    /// host. Don't defer the key while a new inventory loads, as its answer
+    /// could arrive after the user left the editor.
+    pub(in crate::app) fn download_settings_model(
+        &mut self,
+        model: &'static str,
+        actions: &mpsc::Sender<Action>,
+    ) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let installs = &mut self.models.installs;
+        if installs.screen.is_some() {
+            return;
+        }
+        if !installs.supported() {
+            self.status = "Update Quip on the model host to download from /settings.".into();
+            return;
+        }
+        let row = CatalogRow {
+            id: model.to_owned(),
+            name: model.to_owned(),
+            size: String::new(),
+            state: CatalogModelState::NotDownloaded,
+            download: String::new(),
+            setup: String::new(),
+            switch: ModelSwitch::Settings,
+            install: InstallFacts::default(),
+            installs: true,
+            job: installs
+                .jobs
+                .iter()
+                .find(|job| job.model == model && running(job.phase))
+                .cloned(),
+            failed: None,
+        };
+        installs.open(row, false, Origin::Settings);
+        self.status.clear();
+        installs.start_download();
+        if let Some(download) = installs.screen.as_ref().and_then(|screen| {
+            screen
+                .request
+                .as_ref()
+                .map(|request| SettingsDownload::Request(request.command_id))
+                .or_else(|| screen.job.as_ref().map(|job| SettingsDownload::Job(job.id)))
+        }) {
+            settings.downloading.insert(model, download);
+        }
+        self.send_install_requests(actions);
+        self.refresh_settings_download();
+    }
+
     /// Enter on a curated row of `/model`: a running job's progress, a
     /// failed job's result, an install's confirmation, or, for a model this
     /// service cannot install, what installs or switches to it, with the
     /// command copied.
     pub(super) fn catalog_enter(&mut self, actions: &mpsc::Sender<Action>, row: CatalogRow) {
+        if row.can_prepare() {
+            self.prepare_chat_model(row.id, actions);
+            return;
+        }
         self.enter_catalog_row(row, true);
         self.send_install_requests(actions);
     }
@@ -1501,14 +1658,17 @@ impl App {
     /// Open the screen for `row`, with `failed` its failed job's result
     /// rather than the confirmation.
     fn enter_catalog_row(&mut self, row: CatalogRow, failed: bool) {
-        if self.remote_model_host() {
-            self.catalog_notice(row, None);
-        } else if row.job.is_some() || row.installable()
+        if row.job.is_some() || row.installable()
             // A refusal can arrive while a different request is still
             // in the outbox. Keep that request available to reopen or stop.
             || self.models.installs.waiting.iter().any(|r| r.model == row.id)
         {
-            self.models.installs.open(row, failed);
+            let origin = if self.remote_model_host() {
+                Origin::Remote
+            } else {
+                Origin::Local
+            };
+            self.models.installs.open(row, failed, origin);
             self.status.clear();
         } else if !self.models.installs.supported() && row.install_state() {
             self.catalog_notice(row, Some(older_service_note()));
@@ -1540,10 +1700,6 @@ impl App {
     ) {
         if id.is_empty() || id.contains(char::is_whitespace) {
             self.status = "Usage: /model install ID".into();
-            return;
-        }
-        if self.remote_model_host() {
-            self.status = "Start Quip on the remote host to use /model install ID.".into();
             return;
         }
         self.models.installs.pending_open = Some(id.to_owned());
@@ -1611,6 +1767,9 @@ impl App {
         let Some(job) = &screen.job else {
             return TerminalAction::CopyOnly;
         };
+        if screen.origin == Origin::Settings {
+            return TerminalAction::ReviewDestination;
+        }
         // A second terminal can finish the install and remove it while
         // this result is open. Never retry a superseded job from here.
         if self
@@ -1622,6 +1781,10 @@ impl App {
             .is_some_and(|latest| latest.id != job.id && latest.created_at >= job.created_at)
         {
             return TerminalAction::Superseded;
+        }
+        if screen.origin == Origin::Remote {
+            // The only retry offered here is a fresh service confirmation.
+            return TerminalAction::CopyOnly;
         }
         let Some(Some(crate::settings::ModelCatalog::Managed(catalog))) =
             &self.models.catalog.latest
@@ -1658,6 +1821,17 @@ impl App {
             };
         };
         let mut result = Installed::default();
+        if self
+            .models
+            .installs
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.origin == Origin::Settings)
+        {
+            // Done returns to the same settings draft, where the user can
+            // select the verified model without losing any other edits.
+            return result;
+        }
         if let Some(state) = self.models.state()
             && let Some(model) = state
                 .models
@@ -1669,9 +1843,29 @@ impl App {
             if let Some(context) = &model.context {
                 result.context = Some((context.default, local.receipt));
             }
+        } else if self
+            .models
+            .state()
+            .is_some_and(|state| state.display.model != id)
+            && self.models.catalog.reading.is_none()
+            && let Some(Some(crate::settings::ModelCatalog::Managed(catalog))) =
+                &self.models.catalog.latest
+            && matches!(
+                catalog.switch,
+                ModelSwitch::SettingsNextTurn | ModelSwitch::Settings
+            )
+            && catalog.models.iter().any(|row| {
+                row.id == id && !row.install.configured && row.state == CatalogModelState::Installed
+            })
+        {
+            result.switch_chat = true;
+            result.probe_hint = Some(
+                "Switch this chat prepares the host engine if needed. The default stays unchanged.",
+            );
         }
         // A download can outlive a default change or a service restart.
-        if self.models.catalog.reading.is_none()
+        if !self.remote_model_host()
+            && self.models.catalog.reading.is_none()
             && let Some(Some(crate::settings::ModelCatalog::Managed(catalog))) =
                 &self.models.catalog.latest
             && let Some(model) = catalog.models.iter().find(|model| model.id == id)
@@ -1700,6 +1894,14 @@ impl App {
 
     /// A key while an install screen shows.
     pub(in crate::app) fn install_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        if self.models.preparing.is_some() {
+            if self.keymap.matches(TuiSelectCancel, &key) || self.keymap.matches(AppClear, &key) {
+                self.models.preparing = None;
+                self.status =
+                    "Chat switch cancelled. Host preparation may finish in the background.".into();
+            }
+            return;
+        }
         let installed = self.install_result();
         let installs = &mut self.models.installs;
         let Some(screen) = &mut installs.screen else {
@@ -1727,6 +1929,7 @@ impl App {
             Effect::Stay => {}
             Effect::DownloadHere => {
                 if let Some(paths) = &self.paths
+                    && !paths.is_remote()
                     && let Some(destination) = screen
                         .job
                         .as_ref()
@@ -1790,6 +1993,8 @@ impl App {
             Effect::SwitchChat(model) => {
                 if self.chat_change_pending() {
                     self.status = "Waiting for the current command receipt.".into();
+                } else if !self.models.serves(&model) {
+                    self.prepare_chat_model(model, actions);
                 } else {
                     self.set_chat_model(actions, ChatModelChange::Model(model));
                     if self.models.saving {
@@ -1836,6 +2041,9 @@ impl App {
         width: u16,
         height: u16,
     ) -> Option<(Vec<Line<'static>>, bool)> {
+        if let Some(preparation) = &self.models.preparing {
+            return Some((preparation.rows(width, &self.keymap), false));
+        }
         let installs = &self.models.installs;
         let screen = installs.screen.as_ref()?;
         if let Some(transfer) = &screen.transfer {
@@ -1855,7 +2063,19 @@ impl App {
 
     /// Report a background job that we saw running or whose install
     /// command this terminal sent, even if the first reply is its result.
-    pub(in crate::app) fn model_jobs_update(&mut self, update: ModelJobsUpdate) {
+    pub(in crate::app) fn model_jobs_update(&mut self, mut update: ModelJobsUpdate) {
+        if self.remote_model_host() {
+            remote_job_update(&mut update);
+        }
+        if let ModelJobsUpdate::InstallJob(command, job) = &update
+            && let Some(download) = self
+                .settings
+                .as_mut()
+                .and_then(|settings| settings.downloading.get_mut(job.model.as_str()))
+            && matches!(download, SettingsDownload::Request(id) if *id == *command)
+        {
+            *download = SettingsDownload::Job(job.id);
+        }
         let installs = &mut self.models.installs;
         let was_installed = installs.installed_result().is_some();
         let mut before: Vec<_> = installs
@@ -1883,7 +2103,9 @@ impl App {
         // without announcing a historical job as a new completion.
         // A pending /model install also needs a fresh catalog, even if
         // its first read started before the install finished.
-        let needs_catalog = self.models.modal.is_some() || installs.pending_open.is_some();
+        let needs_catalog = self.models.modal.is_some()
+            || self.settings.is_some()
+            || installs.pending_open.is_some();
         let newly_installed = needs_catalog
             && matches!(&update, ModelJobsUpdate::Jobs(jobs) if jobs.iter().any(|job| {
                 job.phase == ModelJobPhase::Installed
@@ -1981,6 +2203,7 @@ impl App {
             self.install_notice(&notice);
         }
         self.refresh_panel_installs();
+        self.refresh_settings_download();
     }
 
     /// Say how something the user started ended, as a transcript notice,
@@ -2067,6 +2290,51 @@ impl App {
     }
 }
 
+/// Remote job messages can include file paths and terminal commands. Build
+/// descriptions from the structured progress, without using either locally.
+fn remote_job_update(update: &mut ModelJobsUpdate) {
+    fn redact(job: &mut ModelJob) {
+        job.destination = None;
+        job.next_step = None;
+        let model = safe_text(&job.model);
+        job.message = match job.phase {
+            ModelJobPhase::Installed => format!("{model} is installed on the remote host."),
+            ModelJobPhase::Cancelled => format!("Stopped installing {model} on the remote host."),
+            ModelJobPhase::Failed
+                if job
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.kind == ModelFailureKind::DiskSpace) =>
+            {
+                format!("Not enough space for {model} on the remote host.")
+            }
+            ModelJobPhase::Failed | ModelJobPhase::NeedsTerminal => format!(
+                "The install of {model} stopped. Check `quip model jobs` on the remote host."
+            ),
+            _ => format!("{model} is {} on the remote host.", job.short_state()),
+        };
+    }
+    match update {
+        ModelJobsUpdate::Jobs(jobs) => jobs.iter_mut().for_each(redact),
+        ModelJobsUpdate::Job(job) | ModelJobsUpdate::InstallJob(_, job) => redact(job),
+        ModelJobsUpdate::Older { state, .. } => *state = "Update Quip on the remote host.".into(),
+        ModelJobsUpdate::InstallFailed { reason, .. } => {
+            *reason =
+                "Remote install could not be confirmed. Check /model on the remote host.".into()
+        }
+        ModelJobsUpdate::ResumeFailed { reason, .. } => {
+            *reason = "Could not confirm that the remote install resumed. Check /model.".into()
+        }
+        ModelJobsUpdate::CancelFailed { reason, .. } => {
+            *reason = "Could not confirm that the remote install stopped. Check /model.".into()
+        }
+        ModelJobsUpdate::Away(Some(message)) => {
+            *message = "Reconnecting to the remote Quip service…".into();
+        }
+        ModelJobsUpdate::Away(None) => {}
+    }
+}
+
 /// Job messages and next steps can name paths and commands on the host.
 /// A connected client should not direct the user to run them locally.
 fn remote_ended_notice(job: &ModelJob) -> Option<String> {
@@ -2122,6 +2390,26 @@ fn ended_notice(job: &ModelJob, download: &str) -> Option<String> {
 }
 
 impl CatalogRow {
+    pub(super) fn remote_install_detail(&self) -> String {
+        if let Some(job) = &self.job {
+            return format!(
+                "{} is {} on the remote host.",
+                self.id,
+                Self::job_state(job)
+            );
+        }
+        if self.shown_failure().is_some() {
+            return self.remote_detail();
+        }
+        if self.state == CatalogModelState::Unverified {
+            return format!("The remote Quip service will verify {}.", self.name);
+        }
+        format!(
+            "The remote Quip service downloads {} ({}) from Hugging Face and verifies it on the host.",
+            self.name, self.size
+        )
+    }
+
     /// Advice for a model the connected daemon does not serve. The host
     /// catalog carries no paths or commands for the client to use.
     pub(super) fn remote_detail(&self) -> String {
@@ -2145,9 +2433,7 @@ impl CatalogRow {
             (State::Installed, ModelSwitch::Setup) | (State::EarlierInstall, _) => {
                 format!("Run `quip setup` on the remote host to configure {id}.")
             }
-            (State::Installed, _) => {
-                format!("{id} is downloaded. Check the default model in Quip on the remote host.")
-            }
+            (State::Installed, _) => self.prepare_detail(true),
             (_, ModelSwitch::Setup) => {
                 format!("Run `quip setup` on the remote host to download and configure {id}.")
             }

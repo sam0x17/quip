@@ -352,7 +352,9 @@ impl Modal {
                 },
             })
             .collect();
-        let context = if entry.default_effort.is_some() {
+        let context = if self.remote_host.is_some() {
+            "Saves the remote model default at once. This chat keeps any explicit choice."
+        } else if entry.default_effort.is_some() {
             "An effort for this chat's model also becomes the chat's effort."
         } else {
             "A level for this chat's model also becomes the chat's level."

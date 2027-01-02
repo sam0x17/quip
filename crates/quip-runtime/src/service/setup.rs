@@ -2,6 +2,7 @@
 
 use super::legacy::{LegacySnapshot, PORT};
 use super::*;
+use crate::engine::linux_provision::StagedUpgrade;
 use crate::settings::{
     ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
     SetupSettings,
@@ -21,6 +22,8 @@ pub(super) struct PendingSetup {
     restoring: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy: Option<LegacySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_upgrade: Option<StagedUpgrade>,
 }
 
 pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
@@ -65,7 +68,7 @@ impl ServiceManager {
         expected: Option<&SettingsStamp>,
         desired: Settings,
     ) -> ServiceResult<ServiceStatus> {
-        self.activate_prepared(expected, desired, None, None)
+        self.activate_prepared(expected, desired, None, None, None)
             .await
             .map(|(status, _)| status)
     }
@@ -78,7 +81,7 @@ impl ServiceManager {
         desired: Settings,
     ) -> ServiceResult<(ServiceStatus, Option<Linger>)> {
         let (status, first_install) = self
-            .activate_prepared(expected, desired, None, None)
+            .activate_prepared(expected, desired, None, None, None)
             .await?;
         Ok((status, self.install_linger(first_install).await))
     }
@@ -92,9 +95,34 @@ impl ServiceManager {
         desired: Settings,
         daemon: &DaemonIdentity,
     ) -> ServiceResult<ServiceStatus> {
-        self.activate_prepared(Some(expected), desired, Some(daemon), None)
+        self.activate_prepared(Some(expected), desired, Some(daemon), None, None)
             .await
             .map(|(status, _)| status)
+    }
+
+    /// Replace the pinned CUDA server while keeping the exact saved
+    /// document. Only the new daemon can have read the staged receipt.
+    pub async fn activate_linux_upgrade(
+        &self,
+        current: &crate::SettingsSnapshot,
+        daemon: &DaemonIdentity,
+        upgrade: StagedUpgrade,
+    ) -> ServiceResult<ServiceStatus> {
+        if !matches!(
+            current.settings.execution,
+            ExecutionSettings::ManagedLlamaCpp(_)
+        ) {
+            return Err(ServiceError::Invalid("expected managed llama.cpp".into()));
+        }
+        self.activate_prepared(
+            Some(&current.stamp),
+            current.settings.clone(),
+            Some(daemon),
+            None,
+            Some(upgrade),
+        )
+        .await
+        .map(|(status, _)| status)
     }
 
     /// Activate managed oMLX on the legacy port after parking the verified
@@ -111,7 +139,7 @@ impl ServiceManager {
             ));
         };
         managed.port = Some(PORT);
-        self.activate_prepared(expected, desired, None, Some(source_runtime))
+        self.activate_prepared(expected, desired, None, Some(source_runtime), None)
             .await
             .map(|(status, _)| status)
     }
@@ -122,6 +150,7 @@ impl ServiceManager {
         mut desired: Settings,
         expected_daemon: Option<&DaemonIdentity>,
         source_runtime: Option<&Path>,
+        linux_upgrade: Option<StagedUpgrade>,
     ) -> ServiceResult<(ServiceStatus, bool)> {
         desired.validate().map_err(settings_error)?;
         let layout = ownership::paths(&self.spec, true)?;
@@ -149,6 +178,14 @@ impl ServiceManager {
         let prepared = settings
             .prepare(expected, desired)
             .map_err(settings_error)?;
+        if let Some(upgrade) = &linux_upgrade {
+            if !settings.applied(&prepared).map_err(settings_error)? {
+                return Err(settings_error(SettingsError::Conflict));
+            }
+            upgrade
+                .check(&layout.identity.state)
+                .map_err(upgrade_error)?;
+        }
         let before = ownership::read(&layout)?;
         let baseline = if let Some(manifest) = &before {
             if manifest.pending.is_some() {
@@ -185,6 +222,7 @@ impl ServiceManager {
             settings: prepared,
             restoring: false,
             legacy,
+            linux_upgrade,
         };
         if pending.legacy.is_none()
             && target_is_ready(&layout, &baseline, &store, &settings, &pending)?
@@ -204,6 +242,11 @@ impl ServiceManager {
                 setup_step(&layout, "setup.activate", "legacy_parked").await?;
             }
             settings.apply(&pending.settings).map_err(settings_error)?;
+            if let Some(upgrade) = &pending.linux_upgrade {
+                upgrade
+                    .publish(&layout.identity.state)
+                    .map_err(upgrade_error)?;
+            }
             setup_step(&layout, "setup.activate", "settings_applied").await?;
             self.install_inner(&layout).await?;
             setup_step(&layout, "setup.activate", "installed").await?;
@@ -260,6 +303,7 @@ impl ServiceManager {
         // restored registration, document and live daemon to agree before
         // finishing without another drain and restart.
         if pending.restoring
+            && !pending.upgrade_active(layout)?
             && pending.daemon_before.is_some()
             && let Some(prior) = &manifest
             && pending.before.as_ref() == Some(prior)
@@ -320,6 +364,7 @@ impl ServiceManager {
         // intact. Do not stop that process a second time as part of rollback.
         if let (Some(before), Some(current)) = (&pending.daemon_before, &manifest)
             && current.pending.is_none()
+            && !pending.upgrade_active(layout)?
             && self
                 .live(layout, Some(current))
                 .await?
@@ -340,6 +385,11 @@ impl ServiceManager {
             self.stop_with_transition_wait(layout, current).await?;
         }
         setup_step(layout, "setup.restore", "stopped").await?;
+        if let Some(upgrade) = &pending.linux_upgrade {
+            upgrade
+                .withdraw(&layout.identity.state)
+                .map_err(upgrade_error)?;
+        }
         settings
             .restore(&pending.settings)
             .map_err(settings_error)?;
@@ -381,6 +431,14 @@ impl ServiceManager {
 }
 
 impl PendingSetup {
+    fn upgrade_active(&self, layout: &Layout) -> ServiceResult<bool> {
+        self.linux_upgrade.as_ref().map_or(Ok(false), |upgrade| {
+            upgrade
+                .active(&layout.identity.state)
+                .map_err(upgrade_error)
+        })
+    }
+
     fn validate(
         &self,
         manager: &ServiceManager,
@@ -442,6 +500,17 @@ fn target_is_ready(
     let Some(daemon) = &service.daemon else {
         return Ok(false);
     };
+    if let Some(upgrade) = &pending.linux_upgrade
+        && (pending
+            .daemon_before
+            .as_ref()
+            .is_none_or(|old| old.instance_id == daemon.instance_id)
+            || !upgrade
+                .ready(&layout.identity.state)
+                .map_err(upgrade_error)?)
+    {
+        return Ok(false);
+    }
     if service.executable.as_ref() != Some(&pending.executable)
         || service.inhibited
         || !settings
@@ -479,4 +548,8 @@ pub(super) fn settings_error(error: SettingsError) -> ServiceError {
         }
         error => ServiceError::Invalid(error.to_string()),
     }
+}
+
+fn upgrade_error(error: crate::engine::linux_provision::ProvisionError) -> ServiceError {
+    ServiceError::Invalid(format!("CUDA upgrade receipt check failed: {error}"))
 }

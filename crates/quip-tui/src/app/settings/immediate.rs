@@ -1,7 +1,6 @@
-//! The `/settings` rows that save at once instead of with the draft: each
-//! change applies in this terminal at once and is saved on one ordered
-//! queue, which Ctrl+T's choice of whether thinking shows uses too. The
-//! queue is the only writer of each of these settings.
+//! The `/settings` rows that save at once share one ordered queue.
+//! Local edits apply in this terminal and Ctrl+T uses the same queue.
+//! Connect edits the host defaults and keeps this terminal's preferences.
 
 use super::super::{Action, App};
 use crate::{
@@ -266,6 +265,26 @@ impl Target {
             Self::Level(model) => format!("{LEVELS_PATH}.{}", quoted(model)),
         }
     }
+}
+
+/// Limit Connect's single-key writes to paths the settings editor generates.
+/// Reconstructing the key also rejects extra segments, comments and aliases.
+pub fn is_immediate_preference(path: &str) -> bool {
+    if Setting::ALL.iter().any(|setting| setting.path() == path) {
+        return true;
+    }
+    let Some(leaf) = path
+        .strip_prefix(LEVELS_PATH)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Ok(keys) = toml_edit::Key::parse(leaf) else {
+        return false;
+    };
+    matches!(keys.as_slice(), [model] if !model.get().trim().is_empty()
+        && !model.get().contains(char::is_control)
+        && quoted(model.get()) == leaf)
 }
 
 /// A TOML basic string, so a model ID with dots or quotes names one key.
@@ -559,6 +578,9 @@ impl Queue {
 #[derive(Default)]
 pub(in crate::app) struct PreferenceWrites {
     queue: Queue,
+    /// A host editor owns the revision for its writes even after the panel
+    /// closes. A new panel waits until the queue has drained.
+    remote: Option<std::sync::Arc<dyn crate::settings::Session>>,
     /// The layout the TUI mode row switched to, for the event loop.
     layout: Option<TerminalMode>,
     /// The chat's level a refused save restores, with its model, once the
@@ -606,9 +628,17 @@ impl App {
         let Some(modal) = &mut self.settings else {
             return;
         };
-        modal.interface = Interface::new(self.capabilities.images.is_some(), &self.keymap);
+        let remote = modal.remote_host.is_some();
+        modal.interface =
+            Interface::new(remote || self.capabilities.images.is_some(), &self.keymap);
         let queue = &mut self.preference_writes.queue;
         let mut saved = modal.shown.saved();
+        if remote {
+            modal.interface.show_thinking = "Saves the remote host's default at once.".into();
+            queue.saved = saved;
+            modal.sync_preferences();
+            return;
+        }
         let shown = &mut modal.shown;
         shown.show(
             &Target::Setting(Setting::HideThinking),
@@ -642,7 +672,9 @@ impl App {
         };
         let value = modal.shown.value(setting).to_owned();
         let target = Target::Setting(setting);
-        if setting == Setting::TuiMode {
+        if modal.remote_host.is_some() {
+            self.preference_writes.remote = Some(modal.session.clone());
+        } else if setting == Setting::TuiMode {
             // A layout switch would lose another overlay, so the row keeps
             // the layout.
             if overlay {
@@ -652,15 +684,18 @@ impl App {
             }
             self.status = format!("TUI mode: {value}");
         }
-        self.apply_preference(&target, Some(&value));
+        if self.preference_writes.remote.is_none() {
+            self.apply_preference(&target, Some(&value));
+        }
         self.preference_writes
             .queue
             .change(target, Some(previous), Some(value));
         self.start_preference_write();
     }
 
-    /// Saves a level chosen for a model, or clears it. A level for the
-    /// chat's model applies to the chat at once, and clearing it gives the
+    /// Saves a level chosen for a model, or clears it. Connect only changes
+    /// the host default. Locally the choice also applies to the chat when
+    /// the selected model is in use, and clearing it gives the
     /// chat the default level; for a Claude or Codex model the level is an
     /// effort, which applies as `ChatModelChange::Effort`, and clearing it
     /// gives the model's default effort. The chat's level before the first
@@ -672,6 +707,16 @@ impl App {
         previous: Option<String>,
         actions: &mpsc::Sender<Action>,
     ) {
+        if let Some(modal) = &self.settings
+            && modal.remote_host.is_some()
+        {
+            self.preference_writes.remote = Some(modal.session.clone());
+            self.preference_writes
+                .queue
+                .change(Target::Level(model), previous, level);
+            self.start_preference_write();
+            return;
+        }
         let chat = self.models.state().and_then(|state| {
             let chat_model = state
                 .models
@@ -777,7 +822,9 @@ impl App {
     /// and creates none, since a new file would hold every default; the
     /// choice still holds here.
     pub(in crate::app) fn save_hide_thinking(&mut self, hide: bool) {
-        if self.paths.is_none() || self.settings_source.is_none() {
+        if self.paths.as_ref().is_none_or(|paths| paths.is_remote())
+            || self.settings_source.is_none()
+        {
             return;
         }
         self.preference_writes
@@ -876,6 +923,9 @@ impl App {
     fn start_preference_write(&mut self) {
         self.start_next_write();
         let busy = self.preference_writes.queue.outstanding().next().is_some();
+        if !busy {
+            self.preference_writes.remote = None;
+        }
         self.preference_writes
             .busy
             .send_if_modified(|was| std::mem::replace(was, busy) != busy);
@@ -892,6 +942,24 @@ impl App {
         let expected = queue.saved.get(&write.target).cloned().flatten();
         let (sender, result) = oneshot::channel();
         match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), _) if paths.is_remote() => {
+                let save = self.preference_writes.remote.as_ref().and_then(|session| {
+                    session.replace_preference(
+                        &write.target.path(),
+                        expected.as_deref(),
+                        write.value.as_deref(),
+                    )
+                });
+                if let Some(save) = save {
+                    tokio::spawn(async move {
+                        let _ = sender.send(save.await);
+                    });
+                } else {
+                    let _ = sender.send(Err(PreferenceRefusal::Failed(
+                        "Remote setting unavailable.".into(),
+                    )));
+                }
+            }
             (Some(paths), Some(source)) if write.quiet => {
                 let save =
                     source.set_preference(paths, &write.target.path(), write.value.as_deref());
@@ -980,6 +1048,7 @@ impl App {
         outcome: Result<(), PreferenceRefusal>,
         actions: &mpsc::Sender<Action>,
     ) {
+        let remote = self.preference_writes.remote.is_some();
         let queue = &mut self.preference_writes.queue;
         let Some(Running {
             write, keep_local, ..
@@ -1009,12 +1078,14 @@ impl App {
                 }
                 // Before the next save starts, so the panel's session finds
                 // this save alone.
-                if let Some(modal) = &self.settings {
+                if let Some(modal) = &self.settings
+                    && modal.remote_host.is_some() == remote
+                {
                     modal.note_preference(&write.target.path());
                 }
                 // `/reload` applies the saved Show thinking choice only when
                 // it changed since this terminal applied or saved it.
-                if write.target == Target::Setting(Setting::HideThinking) {
+                if !remote && write.target == Target::Setting(Setting::HideThinking) {
                     let default = quip_types::Appearance::default().hide_thinking;
                     let saved = write
                         .value
@@ -1058,15 +1129,19 @@ impl App {
                     }
                     Target::Setting(_) => None,
                 };
-                if let Some(modal) = &mut self.settings {
+                if let Some(modal) = &mut self.settings
+                    && modal.remote_host.is_some() == remote
+                {
                     modal.shown.show(&write.target, restore.as_deref());
                     modal.sync_preferences();
                 }
-                if write.target == Target::Setting(Setting::TuiMode) {
+                if !remote && write.target == Target::Setting(Setting::TuiMode) {
                     // Only fullscreen has a search to lose.
                     self.search = None;
                 }
-                self.apply_preference(&write.target, restore.as_deref());
+                if !remote {
+                    self.apply_preference(&write.target, restore.as_deref());
+                }
                 self.status = match refusal {
                     PreferenceRefusal::Changed => CHANGED_ELSEWHERE.into(),
                     PreferenceRefusal::Failed(reason) => {

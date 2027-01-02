@@ -253,7 +253,7 @@ impl Modal {
             ],
             note: match self.selected {
                 RECONSTRUCTION => Some(
-                    "The summary, quoted requests and recent messages share this target. Required history can exceed it.".into(),
+                    "Auto targets 1/8 of the window for history. Required messages can exceed it. The system prompt and tools use additional space.".into(),
                 ),
                 RECENT_TOOLS => Some(
                     "The last three calls share this limit. Larger results stay available in saved history.".into(),

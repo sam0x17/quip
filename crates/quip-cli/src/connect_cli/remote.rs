@@ -8,17 +8,35 @@ use quip_types::{
 };
 use std::{io::Read, path::Path};
 
-pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
+// Settings alone allow a larger packet for the system prompt. A distinct
+// prefix keeps malformed requests and older hosts out of chat selection.
+pub(super) fn read_packet(mut reader: impl Read) -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take((HANDSHAKE_BYTES + 1) as u64)
+    let marker = super::settings::RECORD.as_bytes();
+    reader
+        .by_ref()
+        .take(marker.len() as u64)
         .read_to_end(&mut input)?;
-    if input.len() > HANDSHAKE_BYTES {
-        return Err("SSH chat selection exceeds the input limit".into());
+    let limit = if input == marker {
+        super::settings::MAX_PACKET
+    } else {
+        HANDSHAKE_BYTES
+    };
+    reader
+        .take((limit + 1 - input.len()) as u64)
+        .read_to_end(&mut input)?;
+    if input.len() > limit {
+        return Err("SSH request exceeds the input limit".into());
     }
-    // A settings operation never resolves or opens a chat. Older hosts
-    // reject this envelope because Selection denies unknown fields.
+    Ok(input)
+}
+
+pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
+    let input = read_packet(std::io::stdin().lock())?;
+    if let Some(body) = input.strip_prefix(super::settings::RECORD.as_bytes()) {
+        let packet = serde_json::from_slice(body)?;
+        return super::settings::serve(paths, packet).await;
+    }
     if let Ok(packet) = serde_json::from_slice::<super::allocation::Packet>(&input) {
         return super::allocation::serve(paths, packet).await;
     }

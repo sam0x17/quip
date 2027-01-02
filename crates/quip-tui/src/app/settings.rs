@@ -6,6 +6,8 @@ mod info;
 mod levels;
 mod plans;
 mod prompt;
+mod remote;
+pub(super) use remote::RemoteRead;
 mod search;
 mod tabs;
 use tabs::Tab;
@@ -75,6 +77,7 @@ impl FixedRows {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Effect {
     Stay,
+    Download(&'static str),
     Close,
     /// Open the hardware probe's plan, as `/probe` does.
     Probe,
@@ -301,6 +304,7 @@ impl AppearanceRow {
 
 pub(super) struct Modal {
     pub(super) allocation: bool,
+    pub(super) remote_host: Option<String>,
     tab: Tab,
     search: Editor,
     tab_hits: Vec<(usize, std::ops::Range<usize>, Tab)>,
@@ -309,6 +313,8 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     read_plans: Option<Arc<crate::settings::ReadPlans>>,
     models: Vec<ModelSummary>,
+    pub(super) downloading:
+        std::collections::HashMap<&'static str, super::models::install::SettingsDownload>,
     max_instances: Option<u32>,
     instance_report: Option<InstanceReport>,
     memory: Option<MemoryChoices>,
@@ -528,6 +534,7 @@ impl Modal {
         } = snapshot;
         Ok(Self {
             allocation: false,
+            remote_host: None,
             path: paths.config.join("settings.toml"),
             shown: Shown::new(&preferences, draft.appearance.hide_thinking),
             interface: Default::default(),
@@ -540,6 +547,7 @@ impl Modal {
             original: draft.clone(),
             draft,
             models,
+            downloading: Default::default(),
             max_instances,
             instance_report,
             memory,
@@ -714,6 +722,9 @@ impl Modal {
     /// so opening the panel neither undoes `--use-theme` nor applies a hand edit; the Theme
     /// row notes the difference.
     pub(super) fn theme_preview(&self) -> Option<String> {
+        if self.remote_host.is_some() {
+            return None;
+        }
         if let Mode::Theme(menu) = &self.mode
             && let Some(preview) = menu.preview()
         {
@@ -738,6 +749,9 @@ impl Modal {
     fn theme_label(&self) -> String {
         let setting = self.theme_setting();
         let mut label = format!("Theme: {}", joined_lines(setting));
+        if self.remote_host.is_some() {
+            return label;
+        }
         let run = self
             .themes
             .run_theme
@@ -911,10 +925,10 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
-            Mode::ReplaceRows(_) => PLAN_CHOICES.len(),
+            Mode::ReplaceRows(_) => self.plan_choices().len(),
             Mode::CheckRows => CHECK_PLAN_CHOICES.len(),
             Mode::Plans(ref panel) => panel.page().options.len(),
-            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) => self.change_choices().len(),
             Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
                 .memory
@@ -974,6 +988,16 @@ impl Modal {
             }
             self.back();
             return Effect::Stay;
+        }
+        if action.is_none()
+            && keymap.matches(crate::keymap::Action::AppModelsDownload, &key)
+            && let Some(model) = self.download_choice()
+        {
+            return if key.kind == crossterm::event::KeyEventKind::Press {
+                Effect::Download(model)
+            } else {
+                Effect::Stay
+            };
         }
         if self.allocation
             && action.is_none()
@@ -1125,6 +1149,12 @@ impl Modal {
                     "No inference model is available.",
                 )),
                 MainRow::Model => self.show(Mode::Model),
+                MainRow::Instances | MainRow::Memory | MainRow::Gpus
+                    if self.remote_capacity_changed() =>
+                {
+                    self.error =
+                        Some("Save and reopen /settings to refresh capacity on the host.".into());
+                }
                 MainRow::Instances => self.open_instance_picker(),
                 MainRow::Memory => self.open_memory_picker(),
                 // The probe measures the saved settings, and opening its
@@ -1190,9 +1220,8 @@ impl Modal {
                 | MainRow::AutoUpdate
                 | MainRow::AutoRetry => unreachable!(),
             },
-            // A model that is not installed is not served: `/model`
-            // installs it. The saved model stays choosable whatever its
-            // files say, so a draft can go back to it.
+            // Only verified files can become the new default. Always let
+            // the draft return to the original model.
             Mode::Model
                 if self.draft.managed_omlx.is_some()
                     && !self.models[self.selected].installed
@@ -1200,7 +1229,7 @@ impl Modal {
                         != Some(self.models[self.selected].id) =>
             {
                 self.error = Some(format!(
-                    "{} is not installed. Install it from /model, then choose it here.",
+                    "{} needs a download before you can select it.",
                     self.models[self.selected].name
                 ));
             }
@@ -1612,6 +1641,22 @@ impl Modal {
         }
     }
 
+    fn plan_choices(&self) -> &'static [&'static str] {
+        if self.remote_host.is_some() {
+            &PLAN_CHOICES[..2]
+        } else {
+            &PLAN_CHOICES
+        }
+    }
+
+    fn change_choices(&self) -> &'static [&'static str] {
+        if self.remote_host.is_some() {
+            &["Apply", "Cancel"]
+        } else {
+            &INSTANCE_CHANGE_CHOICES
+        }
+    }
+
     fn confirm_replacement(&mut self) {
         let Mode::ReplaceRows(candidate) = &self.mode else {
             return;
@@ -1634,7 +1679,7 @@ impl Modal {
         };
         let candidate = (**candidate).clone();
         match self.selected {
-            choice @ (0 | 1) => {
+            choice @ (0 | 1) if choice == 0 || self.remote_host.is_none() => {
                 self.draft = candidate;
                 self.show(Mode::Main);
                 self.start_save(choice == 1);
@@ -1751,7 +1796,7 @@ impl Modal {
         };
         let candidate = (**candidate).clone();
         match self.selected {
-            choice @ (0 | 1) => {
+            choice @ (0 | 1) if choice == 0 || self.remote_host.is_none() => {
                 self.draft = candidate;
                 self.show(Mode::Main);
                 self.start_save(choice == 1);
@@ -1914,12 +1959,22 @@ impl Modal {
             if mac.automatic && candidate.fixed_rows.is_none() {
                 candidate.managed_omlx.as_mut().unwrap().instances = capacity.automatic;
             }
-        } else if changed_model && candidate.managed_omlx.is_some() {
+        } else if changed_model && candidate.managed_omlx.is_some() && self.remote_host.is_none() {
             self.memory = self.session.model_memory(&candidate);
             self.instance_report = None;
         }
         self.draft = candidate;
         self.back();
+    }
+
+    // Remote estimates belong to the model and reserve the host read.
+    // A fresh snapshot after saving supplies the new limits.
+    fn remote_capacity_changed(&self) -> bool {
+        self.remote_host.is_some()
+            && self.draft.managed_omlx.is_some()
+            && (self.draft.model_alias != self.original.model_alias
+                || self.draft.managed_omlx.map(|m| m.os_reserve_percent)
+                    != self.original.managed_omlx.map(|m| m.os_reserve_percent))
     }
 
     fn running_model(&self) -> Option<&str> {
@@ -1952,6 +2007,16 @@ impl Modal {
         self.models.len() + usize::from(self.edit_external_alias())
     }
 
+    fn download_choice(&self) -> Option<&'static str> {
+        if !matches!(self.mode, Mode::Model) || self.draft.managed_omlx.is_none() {
+            return None;
+        }
+        self.models
+            .get(self.selected)
+            .filter(|m| !m.installed)
+            .map(|m| m.id)
+    }
+
     fn model_options(&self) -> Vec<String> {
         let mut options: Vec<_> = self
             .models
@@ -1965,7 +2030,7 @@ impl Modal {
                 } else if self.draft.model_alias.as_deref() == Some(entry.id) {
                     " (selected)"
                 } else if !entry.installed {
-                    " · Install it from /model"
+                    " · Not downloaded"
                 } else {
                     ""
                 };
@@ -2007,6 +2072,16 @@ impl Modal {
                 format!("External model: {model}{active}")
             }
             MainRow::Model => "Model: none".into(),
+            MainRow::Instances | MainRow::Memory | MainRow::Gpus
+                if self.remote_capacity_changed() =>
+            {
+                let name = match row {
+                    MainRow::Instances => "Model copies",
+                    MainRow::Memory => MEMORY_TITLE,
+                    _ => "GPU memory limits",
+                };
+                format!("{name} · save and reopen to refresh")
+            }
             MainRow::Instances
                 if self.overview.backend.mode == crate::settings::BackendMode::ManagedLlamaCpp =>
             {
@@ -2143,6 +2218,7 @@ impl Modal {
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
             MainRow::AutoRetry => checkbox("Automatic model retry", self.draft.auto_retry),
             MainRow::Save if dirty => "Save and apply changes".into(),
+            MainRow::Save if self.remote_host.is_some() => "Apply saved host settings".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
             MainRow::Close if dirty => "Discard changes and close".into(),
             MainRow::Close => "Close".into(),
@@ -2220,7 +2296,11 @@ impl Modal {
                          matching measurement, Quip uses the fallback context."
                             .into(),
                     ],
-                    options: PLAN_CHOICES.iter().map(|choice| (*choice).into()).collect(),
+                    options: self
+                        .plan_choices()
+                        .iter()
+                        .map(|choice| (*choice).into())
+                        .collect(),
                     note: None,
                 }
             }
@@ -2252,7 +2332,11 @@ impl Modal {
                     })
                     .into_iter()
                     .collect(),
-                options: change_choices(),
+                options: self
+                    .change_choices()
+                    .iter()
+                    .map(|choice| (*choice).into())
+                    .collect(),
                 note: None,
             },
             Mode::Gpus => {
@@ -2291,7 +2375,11 @@ impl Modal {
                     })
                     .into_iter()
                     .collect(),
-                options: change_choices(),
+                options: self
+                    .change_choices()
+                    .iter()
+                    .map(|choice| (*choice).into())
+                    .collect(),
                 note: None,
             },
             Mode::Agents(agent_page) => {
@@ -2381,7 +2469,11 @@ impl Modal {
                 options.push("Back to settings".into());
                 ListPage {
                     title: "Terminal interface".into(),
-                    context: vec!["Each change applies and saves at once.".into()],
+                    context: vec![if self.remote_host.is_some() {
+                        "Each change saves the remote host's default at once.".into()
+                    } else {
+                        "Each change applies and saves at once.".into()
+                    }],
                     options,
                     note: self.preference_note(),
                 }
@@ -2435,23 +2527,31 @@ impl Modal {
         };
         self.hit_rows.clear();
         self.tab_hits.clear();
-        let mut rows = vec![Line::raw("")];
+        let heading = self.remote_host.as_ref().map_or_else(
+            || Line::raw(""),
+            |host| {
+                let label = super::dialog::truncate(&format!(" Remote · {host}"), width.into());
+                Line::styled(label, accent)
+            },
+        );
+        let mut rows = vec![heading];
         let mut cursor = None;
         if let Some(save) = &self.result {
             let model = self.draft.model_alias.as_deref().unwrap_or_default();
             let progress = save.progress.borrow();
-            return (
-                progress_rows(
-                    &progress,
-                    model,
-                    (width, height),
-                    (accent, muted),
-                    cancel,
-                    self.error.as_deref(),
-                )
-                .0,
-                None,
+            let (mut progress, _) = progress_rows(
+                &progress,
+                model,
+                (width, height),
+                (accent, muted),
+                cancel,
+                self.error.as_deref(),
             );
+            if self.remote_host.is_some() && progress.first().is_some_and(|line| line.width() == 0)
+            {
+                progress[0] = rows.remove(0);
+            }
+            return (progress, None);
         } else {
             match &self.mode {
                 Mode::Main
@@ -2551,6 +2651,18 @@ impl Modal {
                                     } else {
                                         "select"
                                     },
+                                ),
+                                (short_cancel, escape),
+                            ],
+                            muted,
+                        )
+                    } else if self.download_choice().is_some() {
+                        hint(
+                            &[
+                                (&navigation, "move"),
+                                (
+                                    keys.text(crate::keymap::Action::AppModelsDownload),
+                                    "to download",
                                 ),
                                 (short_cancel, escape),
                             ],
@@ -2899,14 +3011,6 @@ fn automatic_label(report: &InstanceReport) -> String {
     }
 }
 
-/// The choices of a change that invalidates the capacity measurement.
-fn change_choices() -> Vec<String> {
-    INSTANCE_CHANGE_CHOICES
-        .iter()
-        .map(|choice| (*choice).to_owned())
-        .collect()
-}
-
 /// `1 instance` or `2 instances`.
 fn instance_count(count: u32) -> String {
     format!("{count} instance{}", if count == 1 { "" } else { "s" })
@@ -3238,6 +3342,27 @@ fn padded_text(text: String, style: Style) -> Line<'static> {
 }
 
 impl super::App {
+    /// A completed download makes the choice selectable. Preserve unrelated
+    /// draft edits and leave the default unchanged until an explicit save.
+    pub(super) fn refresh_settings_download(&mut self) -> bool {
+        let Some(modal) = &mut self.settings else {
+            return false;
+        };
+        let mut changed = false;
+        modal.downloading.retain(|id, download| {
+            let Some(verified) = self.models.installs.settings_download_result(id, *download)
+            else {
+                return true;
+            };
+            if verified && let Some(model) = modal.models.iter_mut().find(|model| model.id == *id) {
+                model.installed = true;
+                changed = true;
+            }
+            false
+        });
+        changed
+    }
+
     /// Carries out what a key or click in the settings panel asks.
     pub(super) fn settings_effect(
         &mut self,
@@ -3247,6 +3372,7 @@ impl super::App {
         match effect {
             Effect::Stay => {}
             Effect::Close => self.settings = None,
+            Effect::Download(model) => self.download_settings_model(model, actions),
             Effect::Probe => {
                 self.settings = None;
                 self.open_probe_plan(actions);
@@ -3835,7 +3961,7 @@ mod tests {
             modal.model_options(),
             [
                 "Qwen4 35B A3B Uncensored (8-bit) (saved)",
-                "Qwen4 35B A3B Standard (8-bit) · Install it from /model",
+                "Qwen4 35B A3B Standard (8-bit) · Not downloaded",
             ]
         );
         select(&mut modal, 1);
@@ -3846,10 +3972,7 @@ mod tests {
         );
         assert_eq!(
             modal.error.as_deref(),
-            Some(
-                "Qwen4 35B A3B Standard (8-bit) is not installed. Install it from /model, then \
-                 choose it here."
-            )
+            Some("Qwen4 35B A3B Standard (8-bit) needs a download before you can select it.")
         );
         // The saved model stays choosable.
         select(&mut modal, 0);
@@ -3857,6 +3980,80 @@ mod tests {
             modal.draft.model_alias.as_deref(),
             Some("qwen4-abliterated")
         );
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_from_settings_preserves_the_draft_and_unlocks_the_verified_model() {
+        use crate::{
+            app::models::{
+                install::tests::job,
+                tests::{curated, managed_panel},
+            },
+            network::{Action, ModelJobs, ModelJobsUpdate},
+            settings::CatalogModelState,
+        };
+        use quip_types::{ModelJobId, ModelJobPhase};
+        let (mut host, _) = memory_modal(&[2], &[2]);
+        host.standard_installed = false;
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        modal.draft.system_prompt = "unsaved prompt".into();
+        select_row(&mut modal, MainRow::Model);
+        modal.selected = 1;
+        assert!(text(&mut modal).join(" ").contains("d to download"));
+        let mut app = managed_panel(CatalogModelState::NotDownloaded);
+        app.settings = Some(modal);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        app.key(key(KeyCode::Char('d')), &tx);
+        let mut request = None;
+        while let Ok(message) = rx.try_recv() {
+            if let Action::ModelJobs(ModelJobs::Install(install, None)) = message {
+                assert!(request.is_none());
+                assert_eq!(install.model, "qwen4-standard");
+                request = Some(install.command_id);
+            }
+        }
+        let id = ModelJobId::new();
+        app.model_jobs_update(ModelJobsUpdate::InstallJob(
+            request.unwrap(),
+            Box::new(job(id, ModelJobPhase::Downloading)),
+        ));
+        assert!(
+            app.install_rows(90, 24)
+                .unwrap()
+                .iter()
+                .any(|row| row.to_string().contains("19%"))
+        );
+        assert!(!app.refresh_settings_download());
+        let mouse = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!app.mouse(mouse, &tx));
+        app.event(crossterm::event::Event::Paste("hidden".into()), &tx);
+        assert_eq!(app.settings.as_ref().unwrap().selected, 1);
+        app.model_jobs_update(ModelJobsUpdate::Jobs(vec![job(
+            id,
+            ModelJobPhase::Installed,
+        )]));
+        app.set_model_catalog(Some(curated(CatalogModelState::Installed)));
+        app.refresh_settings_download();
+        app.key(key(KeyCode::Esc), &tx);
+        let modal = app.settings.as_mut().unwrap();
+        assert_eq!(modal.draft.system_prompt, "unsaved prompt");
+        assert_eq!(
+            modal.draft.model_alias.as_deref(),
+            Some("qwen4-abliterated")
+        );
+        assert!(modal.models[1].installed);
+        modal.remote_host = Some("workstation".into());
+        select(modal, 1);
+        assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
+        assert!(option(modal, MainRow::Instances).contains("save and reopen"));
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
 

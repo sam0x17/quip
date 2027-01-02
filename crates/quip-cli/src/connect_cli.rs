@@ -7,6 +7,7 @@ mod compatibility;
 mod manual;
 mod refresh;
 mod remote;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -108,6 +110,14 @@ struct Endpoint {
     // outside the strict endpoint JSON lets older clients ignore it.
     #[serde(skip)]
     check_after: Option<Duration>,
+}
+
+/// Settings and GPU controls stay bound to the original SSH master
+/// and daemon socket even if the terminal switches chats.
+struct Link {
+    options: Options,
+    control: PathBuf,
+    socket: PathBuf,
 }
 
 impl Options {
@@ -244,7 +254,15 @@ impl Options {
         if packet.len() > HANDSHAKE_BYTES {
             return Err("remote chat selection is too long".into());
         }
-        let mut child = self.bootstrap(control).spawn()?;
+        Self::exchange_packet(self.bootstrap(control), packet, HANDSHAKE_BYTES).await
+    }
+
+    async fn exchange_packet(
+        mut command: Command,
+        packet: Vec<u8>,
+        reply_limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut child = command.spawn()?;
         let mut input = child.stdin.take().expect("piped SSH stdin");
         let stdout = child.stdout.take().expect("piped SSH stdout");
         let stderr = child.stderr.take().expect("piped SSH stderr");
@@ -253,8 +271,12 @@ impl Options {
             drop(input);
             result
         };
-        let (sent, output, errors, status) =
-            tokio::join!(write, read_reply(stdout), read_reply(stderr), child.wait());
+        let (sent, output, errors, status) = tokio::join!(
+            write,
+            bounded_reply(stdout, reply_limit),
+            read_reply(stderr),
+            child.wait()
+        );
         if !status?.success() {
             let errors = errors?;
             let detail = String::from_utf8_lossy(&errors);
@@ -353,12 +375,19 @@ fn socket_name(path: &Path) -> Result<&str> {
 }
 
 async fn read_reply(stream: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    bounded_reply(stream, HANDSHAKE_BYTES).await
+}
+
+async fn bounded_reply(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     stream
-        .take((HANDSHAKE_BYTES + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > HANDSHAKE_BYTES {
+    if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SSH startup output was too long",
@@ -777,7 +806,7 @@ impl Connection {
             Some(manual::remote(options, &bridge.control, &endpoint.socket)),
         ));
         let (notices, status) = compatibility::watch(local_paths, options, &bridge.control);
-        let gpu_control = bridge.control.clone();
+        let control = bridge.control.clone();
         let (stop, stopped) = oneshot::channel();
         let (request, requested) = mpsc::channel(1);
         let tunnel = tokio::spawn(supervise(bridge, forward, stopped, requested));
@@ -789,18 +818,20 @@ impl Connection {
             client.remote_refresh = Some(compatibility::verifier(
                 local_paths,
                 options,
-                &gpu_control,
+                &control,
                 failed,
             ));
         }
         client.update_status = Some(status);
         client.login = Some(login);
         client.connect_command = Some(options.connect_command());
-        client.gpus = Some(allocation::host(
-            options.clone(),
-            gpu_control,
-            endpoint.socket,
-        ));
+        let link = Arc::new(Link {
+            options: options.clone(),
+            control,
+            socket: endpoint.socket,
+        });
+        client.remote_settings = Some(settings::host(link.clone()));
+        client.gpus = Some(allocation::host(link));
         let launch = quip_tui::LaunchMode::Resume {
             session: endpoint.session,
             initial_prompt: None,

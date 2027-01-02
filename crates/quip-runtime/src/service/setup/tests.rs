@@ -62,6 +62,7 @@ async fn interrupted_large_setup() -> (Fixture, SettingsStore, SettingsSnapshot,
         settings: prepared,
         restoring: false,
         legacy: None,
+        linux_upgrade: None,
     };
     ownership::save_setup(layout, &pending).unwrap();
     let mut manifest = fixture.manifest();
@@ -203,6 +204,7 @@ async fn setup_records_over_their_limit_are_refused_without_changes() {
         settings: serde_json::from_value(json!({ "before": null, "desired": desired })).unwrap(),
         restoring: false,
         legacy: None,
+        linux_upgrade: None,
     };
     let overhead = serde_json::to_vec(&record(String::new())).unwrap().len();
     let room = MAX_SETUP_RECORD_BYTES - overhead;

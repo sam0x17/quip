@@ -284,11 +284,15 @@ impl Modal {
             .map_or((TITLE, None), |(title, note)| (*title, Some(note)));
         push_text(rows, title, " ", width, accent);
         rows.push(Line::raw(""));
-        let description = format!(
-            "Edit prompts over 64 KiB with an external editor \
+        let description = if self.remote_host.is_some() {
+            "Read-only here. Edit long prompts with /settings on the remote host.".to_string()
+        } else {
+            format!(
+                "Edit prompts over 64 KiB with an external editor \
              ({} settings) or quip settings update --system-prompt-stdin.",
-            keys.display(crate::keymap::Action::AppEditorExternal),
-        );
+                keys.display(crate::keymap::Action::AppEditorExternal),
+            )
+        };
         push_text(rows, note.unwrap_or(&description), " ", width, muted);
         rows.push(Line::raw(""));
         // Room for the position, a blank row, the controls, the bottom
@@ -327,6 +331,12 @@ impl crate::app::App {
     /// editor `external_editor` in settings, `VISUAL` or `EDITOR` names,
     /// or the read-only view without one.
     pub(in crate::app) fn edit_long_prompt(&mut self) {
+        if let Some(modal) = &mut self.settings
+            && modal.remote_host.is_some()
+        {
+            modal.open_long_prompt(None);
+            return;
+        }
         #[cfg(any(test, feature = "native-secrets"))]
         if self.protected.reader {
             if let Some(modal) = &mut self.settings {

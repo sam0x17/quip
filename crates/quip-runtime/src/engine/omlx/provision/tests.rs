@@ -53,9 +53,17 @@ fn only_the_previous_receipts_own_interpreter_reuses_its_launcher_and_capacity()
     let current = stage_fixture(&root);
     let python = |id| generation_path(&root, id).join("venv/bin/python");
     assert_eq!(Release::configured(&python(old)), Release::Current);
+    let muse = quip_models::catalog::catalog_entry("muse-glimmer-1-5-standard").unwrap();
+    let qwen = quip_models::catalog::catalog_entry("qwen4-standard").unwrap();
+    assert!(supports_model(root.path(), &python(old), muse).is_err());
     publish(&root, PREVIOUS_IDENTITY, old).unwrap();
+    assert!(!supports_model(root.path(), &python(old), muse).unwrap());
+    assert!(supports_model(root.path(), &python(old), qwen).unwrap());
     assert!(installed(root.path()).unwrap().is_none());
     publish(&root, &Pins::identity(), current).unwrap();
+    assert!(supports_model(root.path(), &python(current), muse).unwrap());
+    let other = open_root(&directory.path().join("other")).unwrap();
+    assert!(supports_model(other.path(), &python(old), muse).is_err());
     assert_eq!(
         installed(root.path()).unwrap().unwrap().python(),
         python(current)
@@ -73,11 +81,17 @@ fn only_the_previous_receipts_own_interpreter_reuses_its_launcher_and_capacity()
         assert!(release.launcher().contains(release.version()));
         assert_eq!(release.launcher().contains("_pooled_index_keys"), id == old);
     }
+    // A missing candidate receipt blocks activation even when both
+    // interpreters still exist and the old one is available for rollback.
+    fs::remove_file(root.path().join(receipt_name(&Pins::identity()))).unwrap();
+    assert!(supports_model(root.path(), &python(current), muse).is_err());
+    assert!(!supports_model(root.path(), &python(old), muse).unwrap());
     // A damaged generation must never opt a different Python into the
     // previous launch or its measurements.
     fs::remove_file(python(old)).unwrap();
     symlink(python(current), python(old)).unwrap();
     assert_eq!(Release::configured(&python(old)), Release::Current);
+    assert!(supports_model(root.path(), &python(old), muse).is_err());
 }
 
 #[test]

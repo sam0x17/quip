@@ -286,6 +286,8 @@ pub struct ClientOptions {
     /// Display only. The active session ID is added when showing a hint.
     pub connect_command: Option<String>,
     pub gpus: Option<Arc<settings::GpuOpen>>,
+    /// Available only over an authenticated connection to the settings host.
+    pub remote_settings: Option<Arc<settings::RemoteSettings>>,
     /// Local updates and recovery after a protocol refusal on either host.
     pub updated_client: Option<ClientVerifier>,
     /// Available to ordinary interactive clients launched online.

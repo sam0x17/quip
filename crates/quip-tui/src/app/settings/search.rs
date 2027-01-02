@@ -135,7 +135,9 @@ impl Modal {
             }
             .into(),
             context: match self.tab {
-                Tab::All => vec![self.path.to_string_lossy().into_owned()],
+                Tab::All if self.remote_host.is_none() => {
+                    vec![self.path.to_string_lossy().into_owned()]
+                }
                 Tab::Prompt => self.inspection.context(),
                 _ => Vec::new(),
             },

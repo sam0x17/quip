@@ -18,7 +18,7 @@
   files already here. Once listed, choose it in /model for this chat or in
   /settings to change the default. Chats with their own model keep it.
 
- ↑↓ navigate · enter install · escape cancel
+ d to download · ↑↓ navigate · enter install · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
 ◖        ◗ 0.0%              (oMLX) Qwen4 35B A3B Uncensored (8-bit) • high • 1M

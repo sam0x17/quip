@@ -103,11 +103,11 @@ fn prepare(catalog: &mut ModelCatalog, remote: bool) -> bool {
             *text = safe_text(text);
         }
         if remote {
-            // Display only. Never resolve a path supplied by another host.
-            row.install = crate::settings::InstallFacts {
-                configured: row.install.configured,
-                ..Default::default()
-            };
+            // Keep size and license information for the host's install
+            // confirmation. Never use a remote path or terminal command.
+            row.install.destination = None;
+            row.download.clear();
+            row.setup.clear();
         }
     }
     true
@@ -128,6 +128,13 @@ impl App {
                 modal.checking = Checking::Running;
                 self.read_model_catalog();
             }
+        } else if self.connection.is_none()
+            && (self.models.installs.installed_result().is_some()
+                || self.models.installs.pending_open.is_some())
+        {
+            // A direct /model install can be waiting for the inventory
+            // without a picker beneath it.
+            self.read_model_catalog();
         }
     }
 }

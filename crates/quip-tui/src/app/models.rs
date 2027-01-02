@@ -15,10 +15,10 @@ use super::{App, input::dialog_key, probe::compaction_trigger, render::context_w
 use crate::keymap::{
     Action as KeyAction,
     Action::{
-        AppModelCycleForward, AppModelsClearAll, AppModelsEnableAll, AppModelsReorderDown,
-        AppModelsReorderUp, AppModelsSave, AppModelsToggleProvider, AppThinkingCycle,
-        AppThinkingSave, TuiSelectCancel, TuiSelectConfirm, TuiSelectDown, TuiSelectPageDown,
-        TuiSelectPageUp, TuiSelectUp,
+        AppModelCycleForward, AppModelsClearAll, AppModelsDownload, AppModelsEnableAll,
+        AppModelsReorderDown, AppModelsReorderUp, AppModelsSave, AppModelsToggleProvider,
+        AppThinkingCycle, AppThinkingSave, TuiSelectCancel, TuiSelectConfirm, TuiSelectDown,
+        TuiSelectPageDown, TuiSelectPageUp, TuiSelectUp,
     },
     Keymap, order,
 };
@@ -58,6 +58,7 @@ pub(super) mod allocation;
 mod effort;
 pub(super) mod install;
 mod inventory;
+mod preparation;
 mod reduction;
 mod removal;
 
@@ -114,6 +115,7 @@ pub(super) struct Controls {
     catalog: CatalogRead,
     /// The service's model install jobs and the screen that shows one.
     pub(super) installs: install::Installs,
+    preparing: Option<preparation::Preparation>,
     pub(super) removal: Option<removal::Removal>,
 }
 
@@ -305,6 +307,8 @@ enum Effect {
     /// Enter on a curated model the daemon does not serve: say how to get
     /// it, since the panel cannot install or switch to it.
     Catalog(Box<CatalogRow>),
+    /// Explicit shortcut on an available model. Enter still reviews it.
+    Download(Box<CatalogRow>),
 }
 
 struct Item {
@@ -347,6 +351,15 @@ pub(super) struct CatalogRow {
 const SETTINGS_MODEL_ROW: &str = "in /settings on the Model row";
 
 impl CatalogRow {
+    fn can_prepare(&self) -> bool {
+        self.state == CatalogModelState::Installed
+            && matches!(
+                self.switch,
+                ModelSwitch::SettingsNextTurn | ModelSwitch::Settings
+            )
+            && self.job.is_none()
+    }
+
     /// What Enter copies: the command the detail line names first, or
     /// nothing when the next step is in `/settings`.
     fn command(&self) -> Option<&str> {
@@ -379,13 +392,7 @@ impl CatalogRow {
                 "{name} is downloaded. Run `{setup}` in a terminal to set up Quip's managed engine \
                  with it."
             ),
-            (State::Installed, ModelSwitch::SettingsNextTurn) => format!(
-                "{name} is downloaded. Choose it {row} to change the default. Once the engine \
-                 lists it, chats without their own model use it on the next turn."
-            ),
-            (State::Installed, _) => {
-                format!("{name} is downloaded. Choose it {row} to make it the default.")
-            }
+            (State::Installed, _) => self.prepare_detail(false),
             (State::EarlierInstall, ModelSwitch::Setup) => format!(
                 "Your earlier install has {name}. Run `{setup}` in a terminal to verify its files \
                  and set up Quip's managed engine with it, with no download."
@@ -479,10 +486,14 @@ impl Item {
 }
 
 impl Controls {
+    pub(super) fn install_open(&self) -> bool {
+        self.installs.screen.is_some() || self.preparing.is_some()
+    }
+
     /// Whether the panel or one of its model management dialogs shows.
     pub(super) fn shown(&self) -> bool {
         self.modal.is_some()
-            || self.installs.screen.is_some()
+            || self.install_open()
             || self.removal.is_some()
             || self.reduction.prompt.is_some()
     }
@@ -873,6 +884,7 @@ impl App {
     pub(super) fn model_catalog_reading(&self) -> bool {
         self.models.catalog.reading.is_some()
             && (self.models.modal.is_some()
+                || self.settings.is_some()
                 || self.models.installs.pending_open.is_some()
                 || self.models.installs.installed_result().is_some())
     }
@@ -946,7 +958,11 @@ impl App {
         self.models.modal = None;
         self.status.clear();
         if self.remote_model_host() {
-            self.notice(safe_text(&row.remote_detail()));
+            let mut notice = row.remote_detail();
+            if state.is_some() {
+                notice.push_str(" Update Quip on the remote host to use downloads here.");
+            }
+            self.notice(safe_text(&notice));
             return;
         }
         if let Some(command) = row.command() {
@@ -1374,7 +1390,8 @@ impl App {
     pub(super) fn chat_model_needs_tick(&self) -> bool {
         !self.switching
             && !self.input.closing
-            && (self.models.unsent.is_some()
+            && (self.models.preparing.is_some()
+                || self.models.unsent.is_some()
                 || (!self.models.saving
                     && self.can_open_delayed_dialog()
                     && self
@@ -1393,6 +1410,9 @@ impl App {
         }
         if self.models.saving {
             return self.send_chat_model(actions);
+        }
+        if self.models.preparing.is_some() {
+            return self.poll_model_preparation(actions);
         }
         let can_open = self.can_open_delayed_dialog();
         let Some(queue) = &mut self.models.requested else {
@@ -1496,6 +1516,7 @@ impl App {
                 }
             }
             Effect::Catalog(row) => self.catalog_enter(actions, *row),
+            Effect::Download(row) => self.download_catalog_row(*row, actions),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -2541,6 +2562,17 @@ impl Modal {
         keymap: &Keymap,
     ) -> Effect {
         let items = self.items(state);
+        if action.is_none()
+            && keymap.matches(AppModelsDownload, &key)
+            && let Some(row) = items.get(self.selected).and_then(Item::catalog)
+            && self.can_download(row)
+        {
+            return if key.kind == crossterm::event::KeyEventKind::Press {
+                Effect::Download(Box::new(row.clone()))
+            } else {
+                Effect::Stay
+            };
+        }
         let count = items.len();
         let selected = self.selected.min(count.saturating_sub(1));
         let tab = action.is_none()
@@ -2562,7 +2594,11 @@ impl Modal {
             };
             if let Some(row) = item.catalog() {
                 return if action == Some(TuiSelectConfirm)
-                    || self.installs.remote && action == Some(AppModelsSave)
+                    || self.installs.remote
+                        && action == Some(AppModelsSave)
+                        && !row.installable()
+                        && !row.can_prepare()
+                        && row.job.is_none()
                 {
                     Effect::Catalog(Box::new(row.clone()))
                 } else {
@@ -2899,6 +2935,15 @@ impl Modal {
         (rows, cursor)
     }
 
+    /// Plain letters still extend a live search. Moving the highlight
+    /// explicitly returns keyboard focus to the matched rows.
+    fn can_download(&self, row: &CatalogRow) -> bool {
+        (self.search.is_empty() || self.navigated)
+            && row.installable()
+            && row.job.is_none()
+            && row.shown_failure().is_none()
+    }
+
     fn model_list_hint(
         &self,
         state: &ChatModelState,
@@ -2908,10 +2953,11 @@ impl Modal {
     ) -> String {
         let label = match catalog {
             None => "next",
-            Some(_) if self.installs.remote => "host instructions",
             Some(row) if row.job.is_some() => "show progress",
             Some(row) if row.installable() && row.shown_failure().is_some() => "show result",
             Some(row) if row.installable() => "install",
+            Some(row) if row.can_prepare() => "use in this chat",
+            Some(_) if self.installs.remote => "host instructions",
             Some(row) if row.command().is_none() => "how to switch",
             Some(_) => "copy command",
         };
@@ -2921,6 +2967,12 @@ impl Modal {
         let cancel = key(TuiSelectCancel);
         let save = key(AppModelsSave);
         let mut parts = Vec::new();
+        if catalog.is_some_and(|row| self.can_download(row)) {
+            let download = key(AppModelsDownload);
+            if !download.is_empty() && download != save {
+                parts.push(format!("{download} to download"));
+            }
+        }
         if !navigation.is_empty() {
             parts.push(format!("{navigation} navigate"));
         }
@@ -2949,19 +3001,23 @@ impl Modal {
         let width = usize::from(width);
         let muted = role("muted");
         let detail = if let Some(row) = catalog {
-            Some(if self.installs.remote {
-                row.remote_detail()
-            } else if row.job.is_some() || row.installable() {
-                let key = effort::list_binding(keymap, TuiSelectConfirm, false);
-                let display = if key.is_empty() {
-                    "Confirming".into()
+            Some(
+                if self.installs.remote && (row.installable() || row.job.is_some()) {
+                    row.remote_install_detail()
+                } else if self.installs.remote {
+                    row.remote_detail()
+                } else if row.job.is_some() || row.installable() {
+                    let key = effort::list_binding(keymap, TuiSelectConfirm, false);
+                    let display = if key.is_empty() {
+                        "Confirming".into()
+                    } else {
+                        crate::keymap::key::format_key_text(&key, keymap.platform().darwin, true)
+                    };
+                    row.install_detail(&display)
                 } else {
-                    crate::keymap::key::format_key_text(&key, keymap.platform().darwin, true)
-                };
-                row.install_detail(&display)
-            } else {
-                row.detail()
-            })
+                    row.detail()
+                },
+            )
         } else {
             panel
                 .target(state)

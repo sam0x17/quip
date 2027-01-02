@@ -1,6 +1,9 @@
 //! Remote GPU edits reuse the authenticated SSH master. Each operation
 //! is scoped to its original socket and carries only GPU settings.
-use super::{HANDSHAKE_BYTES, Options, read_reply};
+use super::{
+    HANDSHAKE_BYTES, Link, read_reply,
+    settings::{Identity, bound, identity},
+};
 use crate::settings_tui::gpus;
 use quip_runtime::{RuntimePaths, SettingsStamp, SettingsStore, capacity::host::GpuChoice};
 use quip_tui::settings::{
@@ -20,6 +23,7 @@ const UNAVAILABLE: &str =
     "Remote GPU controls unavailable. Check the connection and update both hosts.";
 const UNCERTAIN: &str = "Could not confirm the save. Reopen /model to check the remote GPU limits.";
 const STALE: &str = "Remote settings changed. Reopen /model to load the latest GPU limits.";
+const STALE_PANEL: &str = "Remote settings changed. Reopen /settings to refresh the GPUs.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +39,13 @@ enum Operation {
     Preview {
         stamp: SettingsStamp,
         choice: GpuChoice,
+    },
+    // A settings panel is already bound to a specific host profile.
+    // A missing choice requests its inventory, including the initial estimate.
+    Settings {
+        profile: Identity,
+        stamp: SettingsStamp,
+        choice: Option<GpuChoice>,
     },
     Save {
         stamp: SettingsStamp,
@@ -111,7 +122,18 @@ async fn apply(
     if paths.is_remote() || packet.socket != paths.socket() {
         return Err(UNAVAILABLE.into());
     }
-    require_binding(paths)?;
+    let operation = &packet.gpu_allocation_v1;
+    let check_profile = || -> Result<(), String> {
+        if let Operation::Settings { profile, .. } = operation {
+            if bound(paths, &packet.socket)? != *profile {
+                return Err(STALE_PANEL.into());
+            }
+            Ok(())
+        } else {
+            require_binding(paths)
+        }
+    };
+    check_profile()?;
     let store = SettingsStore::open(&paths.config).map_err(|_| UNAVAILABLE)?;
     let current = store.load().map_err(|_| UNAVAILABLE)?;
     let mut settings = current.settings;
@@ -120,33 +142,48 @@ async fn apply(
         .managed_model()
         .ok_or(UNAVAILABLE)?
         .to_owned();
-    let operation = packet.gpu_allocation_v1;
-    if let Operation::Save { stamp, choice } | Operation::Preview { stamp, choice } = &operation {
-        if stamp != &current.stamp {
-            return Err(STALE.into());
+    let choice = match operation {
+        Operation::Read => None,
+        Operation::Settings { stamp, choice, .. } => {
+            if stamp != &current.stamp {
+                return Err(STALE_PANEL.into());
+            }
+            choice.as_ref()
         }
+        Operation::Save { stamp, choice } | Operation::Preview { stamp, choice } => {
+            if stamp != &current.stamp {
+                return Err(STALE.into());
+            }
+            Some(choice)
+        }
+    };
+    if let Some(choice) = choice {
         choice.validate()?;
     }
     let read = inventory(paths.clone(), settings.clone()).ok_or(UNAVAILABLE)?;
     if let Operation::Save { stamp, choice } = operation {
-        settings.capacity.gpus = choice;
+        settings.capacity.gpus = choice.clone();
         validate(paths, &settings).await?;
         require_binding(paths)?;
         // The daemon watches this one live key. Compare the stamp again
         // under the settings lock, after checking the current inventory.
-        store
-            .update(&stamp, settings)
-            .map_err(|error| match error {
-                quip_runtime::SettingsError::Conflict => STALE,
-                _ => UNCERTAIN,
-            })?;
+        store.update(stamp, settings).map_err(|error| match error {
+            quip_runtime::SettingsError::Conflict => STALE,
+            _ => UNCERTAIN,
+        })?;
         return Ok(Reply::Saved);
     }
     let view = read.await?;
-    require_binding(paths)?;
-    if let Operation::Preview { choice, .. } = operation {
+    // A driver read can outlast an offline rebind or another settings edit.
+    check_profile()?;
+    if let Operation::Settings { stamp, .. } = operation
+        && store.load().map_err(|_| UNAVAILABLE)?.stamp != *stamp
+    {
+        return Err(STALE_PANEL.into());
+    }
+    if let Some(choice) = choice {
         return Ok(Reply::Estimate(
-            (view.capacity)(&gpus::from_choice(&choice), &model).note,
+            (view.capacity)(&gpus::from_choice(choice), &model).note,
         ));
     }
     let choice = settings.capacity.gpus;
@@ -179,22 +216,11 @@ async fn apply(
     })))
 }
 
-struct Link {
-    options: Options,
-    control: PathBuf,
-    socket: PathBuf,
-}
-
-pub(super) fn host(options: Options, control: PathBuf, socket: PathBuf) -> Arc<GpuOpen> {
-    let link = Arc::new(Link {
-        options,
-        control,
-        socket,
-    });
+pub(super) fn host(link: Arc<Link>) -> Arc<GpuOpen> {
     Arc::new(move || {
         let link = link.clone();
         Box::pin(async move {
-            match link.request(Operation::Read).await? {
+            match link.gpu_request(Operation::Read).await? {
                 Reply::Open(inventory) => Ok(inventory.snapshot(link)),
                 _ => Err(UNAVAILABLE.into()),
             }
@@ -202,8 +228,72 @@ pub(super) fn host(options: Options, control: PathBuf, socket: PathBuf) -> Arc<G
     })
 }
 
+pub(super) struct SettingsPanel {
+    pub(super) master: Identity,
+    pub(super) profile: Identity,
+    pub(super) stamp: Arc<tokio::sync::Mutex<Option<SettingsStamp>>>,
+}
+
+impl SettingsPanel {
+    async fn request(&self, link: &Link, choice: Option<GpuChoice>) -> Result<Reply, String> {
+        // Wait for any earlier immediate preference write. Don't hold up
+        // subsequent edits while SSH and the remote driver are busy.
+        let stamp = self.stamp.lock().await.clone().ok_or(UNAVAILABLE)?;
+        if identity(&link.control) != Ok(self.master) {
+            return Err(STALE_PANEL.into());
+        }
+        let reply = link
+            .gpu_request(Operation::Settings {
+                profile: self.profile,
+                stamp: stamp.clone(),
+                choice,
+            })
+            .await?;
+        if self.stamp.lock().await.as_ref() != Some(&stamp)
+            || identity(&link.control) != Ok(self.master)
+        {
+            return Err(STALE_PANEL.into());
+        }
+        match &reply {
+            Reply::Open(inventory) if inventory.stamp != stamp => Err(STALE_PANEL.into()),
+            _ => Ok(reply),
+        }
+    }
+
+    pub(super) fn inventory(self, link: Arc<Link>) -> GpuFuture {
+        Box::pin(async move {
+            let Reply::Open(inventory) = self.request(&link, None).await? else {
+                return Err(UNAVAILABLE.into());
+            };
+            inventory
+                .snapshot(link)
+                .session
+                .gpus()
+                .ok_or(UNAVAILABLE)?
+                .await
+        })
+    }
+
+    pub(super) fn estimate(self, link: Arc<Link>, draft: &GpuDraft) -> GpuEstimate {
+        let choice = gpus::choice(draft);
+        estimate(async move { self.request(&link, Some(choice)).await })
+    }
+}
+
+fn estimate(request: impl Future<Output = Result<Reply, String>> + Send + 'static) -> GpuEstimate {
+    Box::pin(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let note = match request.await {
+            Ok(Reply::Estimate(note)) => clean(note),
+            Err(message) => message,
+            _ => UNAVAILABLE.into(),
+        };
+        GpuCapacity { note }
+    })
+}
+
 impl Link {
-    async fn request(&self, operation: Operation) -> Result<Reply, String> {
+    async fn gpu_request(&self, operation: Operation) -> Result<Reply, String> {
         transmit(
             self.options.bootstrap(&self.control),
             self.socket.clone(),
@@ -349,14 +439,8 @@ impl Session for Editor {
         let link = self.link.clone();
         let stamp = self.stamp.clone();
         let choice = gpus::choice(draft);
-        Some(Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            let note = match link.request(Operation::Preview { stamp, choice }).await {
-                Ok(Reply::Estimate(note)) => clean(note),
-                Err(message) => message,
-                _ => UNAVAILABLE.into(),
-            };
-            GpuCapacity { note }
+        Some(estimate(async move {
+            link.gpu_request(Operation::Preview { stamp, choice }).await
         }))
     }
 
@@ -367,7 +451,7 @@ impl Session for Editor {
             choice.validate()?;
             let result = self
                 .link
-                .request(Operation::Save {
+                .gpu_request(Operation::Save {
                     stamp: self.stamp.clone(),
                     choice,
                 })
@@ -539,6 +623,77 @@ mod tests {
         assert!(apply(&paths, save(), read, unbind).await.is_err());
         assert!(!paths.state.join("binding.json").exists());
         assert_eq!(store.load().unwrap().stamp, saved.stamp);
+    }
+
+    #[tokio::test]
+    async fn settings_gpu_reads_and_estimates_follow_the_open_profile_and_revision() {
+        // Replacing the binding creates a new generation even if the host
+        // returns to the same config with identical settings.
+        fn rebind(paths: RuntimePaths, settings: Settings) -> Option<GpuFuture> {
+            Some(Box::pin(async move {
+                let binding = paths.state.join("binding.json");
+                let replacement = paths.state.join("replacement.json");
+                std::fs::copy(&binding, &replacement).unwrap();
+                std::fs::rename(replacement, binding).unwrap();
+                read(paths, settings).unwrap().await
+            }))
+        }
+
+        fn revise(paths: RuntimePaths, settings: Settings) -> Option<GpuFuture> {
+            Some(Box::pin(async move {
+                let store = SettingsStore::open(&paths.config).unwrap();
+                let original = store.load().unwrap();
+                let mut edited = original.settings;
+                edited.auto_update = !edited.auto_update;
+                store.update(&original.stamp, edited).unwrap();
+                read(paths, settings).unwrap().await
+            }))
+        }
+
+        for choice in [None, Some(GpuChoice::All)] {
+            let (_root, paths) = crate::fake_daemon::paths();
+            drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+            let store = SettingsStore::open(&paths.config).unwrap();
+            let saved = store
+                .initialize(Settings {
+                    execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let packet = |profile| Packet {
+                gpu_allocation_v1: Operation::Settings {
+                    profile,
+                    stamp: saved.stamp.clone(),
+                    choice: choice.clone(),
+                },
+                socket: paths.socket(),
+            };
+            let profile = bound(&paths, &paths.socket()).unwrap();
+            let bytes = serde_json::to_vec(&packet(profile)).unwrap();
+            let request = serde_json::from_slice(&bytes).unwrap();
+            let result = apply(&paths, request, read, validate).await.unwrap();
+            if choice.is_some() {
+                assert!(matches!(result, Reply::Estimate(note) if note == "2 × 256K"));
+            } else {
+                assert!(matches!(result, Reply::Open(view) if view.stamp == saved.stamp));
+            }
+            assert!(
+                matches!(apply(&paths, packet(profile), rebind, validate).await, Err(e) if e == STALE_PANEL)
+            );
+            let rebound = bound(&paths, &paths.socket()).unwrap();
+            assert_ne!(profile, rebound);
+            assert_eq!(store.load().unwrap().stamp, saved.stamp);
+            assert!(
+                matches!(apply(&paths, packet(profile), read, validate).await, Err(e) if e == STALE_PANEL)
+            );
+            assert!(
+                matches!(apply(&paths, packet(rebound), revise, validate).await, Err(e) if e == STALE_PANEL)
+            );
+            assert_ne!(store.load().unwrap().stamp, saved.stamp);
+            assert!(
+                matches!(apply(&paths, packet(rebound), read, validate).await, Err(e) if e == STALE_PANEL)
+            );
+        }
     }
 
     #[test]

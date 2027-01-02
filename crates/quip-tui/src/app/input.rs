@@ -107,6 +107,13 @@ impl App {
             return false;
         }
         self.cancel_early_enter();
+        if self.loading_settings.is_some() {
+            if self.keymap.matches(TuiSelectCancel, &key) {
+                self.loading_settings = None;
+                self.status.clear();
+            }
+            return false;
+        }
         if self.image_viewer_key(key) {
             return false;
         }
@@ -229,7 +236,7 @@ impl App {
         // An install screen draws over `/model` and takes its keys. Ctrl+C
         // closes it, or keeps its job in the background, so a second one
         // quits as from the editor.
-        if self.models.installs.screen.is_some() && !picker {
+        if self.models.install_open() && !picker {
             if clear && !self.downloading_in_terminal() && self.clear_dialog(actions) {
                 return true;
             }

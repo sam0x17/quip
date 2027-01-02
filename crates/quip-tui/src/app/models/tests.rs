@@ -1508,7 +1508,7 @@ fn an_available_row_shows_its_command_without_effort_or_context() {
     assert!(!text.contains("Effective ceiling"), "{text}");
     assert_eq!(
         rows.last().unwrap().to_string(),
-        " ↑↓ navigate · enter install · escape cancel"
+        " d to download · ↑↓ navigate · enter install · escape cancel"
     );
     // A service from before model installs keeps the earlier line and hint.
     older_service(&mut app);
@@ -1617,7 +1617,7 @@ fn each_engine_names_its_own_way_to_a_model() {
             State::Installed,
             ModelSwitch::Settings,
             None,
-            "Standard is downloaded. Choose it in /settings on the Model row to make it the default.",
+            "qwen4-standard is downloaded. Selecting it prepares the host engine for this chat and may restart the service. Your default stays unchanged.",
         ),
         (
             State::NotDownloaded,
@@ -1638,9 +1638,7 @@ fn each_engine_names_its_own_way_to_a_model() {
             State::Installed,
             ModelSwitch::SettingsNextTurn,
             None,
-            "Standard is downloaded. Choose it in /settings on the Model row to change the \
-             default. Once the engine lists it, chats without their own model use it on the \
-             next turn.",
+            "qwen4-standard is downloaded. Selecting it prepares the host engine for this chat and may restart the service. Your default stays unchanged.",
         ),
         (
             State::EarlierInstall,
@@ -1981,7 +1979,7 @@ fn an_external_endpoint_shows_a_note_instead_of_available_models() {
 }
 
 /// A downloaded curated model the daemon does not serve is installed, but
-/// the panel cannot switch to it: Enter says where to.
+/// Enter refreshes the served list before switching this chat.
 #[test]
 fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
     let mut app = managed_panel(CatalogModelState::Installed);
@@ -1999,19 +1997,22 @@ fn a_downloaded_model_the_daemon_does_not_serve_says_where_to_switch() {
     );
     assert!(!text.contains("Available"), "{text}");
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    assert!(panel_text(&app, 110).contains(" ↑↓ navigate · enter how to switch · escape cancel"));
+    assert!(panel_text(&app, 110).contains("enter use in this chat"));
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    assert!(app.models.modal.is_none());
-    assert!(messages.try_recv().is_err(), "nothing is copied or changed");
-    let shown = flat(&notices(&mut app).join("\n"));
+    let state = installed_state(&app);
     assert!(
-        shown.contains(
-            "Qwen4 35B A3B Standard (8-bit) is downloaded. Choose it in /settings on the Model \
-             row to change the default. Once the engine lists it, chats without their own model \
-             use it on the next turn."
-        ),
-        "{shown}"
+        matches!(messages.try_recv(), Ok(Action::ReadChatModels(id)) if id == state.session_id)
     );
+    assert!(app.models.install_open());
+    assert!(!app.apply_requested_chat_model(&actions));
+    assert!(messages.try_recv().is_err());
+    chat_model_update(&mut app, &state, None);
+    assert!(app.apply_requested_chat_model(&actions));
+    assert_eq!(
+        next_update(&mut messages).change,
+        ChatModelChange::Model("qwen4-standard".into())
+    );
+    assert!(!app.models.shown() && app.settings.is_none());
 }
 
 /// A host whose catalog read blocks until released.

@@ -31,11 +31,13 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Self {
+        Self::configured(Settings::from_toml(SETTINGS).unwrap()).await
+    }
+
+    async fn configured(settings: Settings) -> Self {
         let fixture = Fixture::new(false).await;
         let store = SettingsStore::open(&fixture.daemon.layout.identity.config).unwrap();
-        let initial = store
-            .initialize(Settings::from_toml(SETTINGS).unwrap())
-            .unwrap();
+        let initial = store.initialize(settings).unwrap();
         fixture.daemon.state.lock().unwrap().record_applied = true;
         let original = fixture.manager.start().await.unwrap().daemon.unwrap();
         let before = fixture.manifest();
@@ -312,6 +314,87 @@ async fn settings_failure_reports_restoration_on_the_observed_executable() {
             _ => (Outcome::Restored, 3),
         };
         setup.verify(result, &[BEFORE; 3][..count]).await;
+    }
+
+    // The CUDA companion changes neither the Quip binary nor the settings
+    // stamp. The original daemon cannot prove the new server is ready.
+    use crate::engine::linux_provision::{Build, ENVIRONMENTS, staged_fixture};
+    for step in [
+        "saved",
+        "settings_applied",
+        "started",
+        "failed",
+        "complete",
+        "damaged",
+    ] {
+        let mut setup = Setup::configured(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        })
+        .await;
+        setup.fixture.manager.spec.executable = setup.original.executable.clone();
+        let state = &setup.layout().identity.state;
+        let root = state.join(ENVIRONMENTS);
+        let upgrade = staged_fixture(state);
+        let previous = Build::B13085.installed(&root).unwrap().unwrap();
+        let operation =
+            setup
+                .fixture
+                .manager
+                .activate_linux_upgrade(&setup.initial, &setup.original, upgrade);
+        match step {
+            "damaged" => {
+                setup
+                    .interrupt("setup.activate", "started", operation)
+                    .await;
+                let candidate = Build::B13805.installed(&root).unwrap().unwrap();
+                std::fs::remove_file(candidate.executable()).unwrap();
+                setup.recover().await;
+            }
+            "complete" => {
+                operation.await.unwrap();
+            }
+            "failed" => {
+                setup
+                    .fixture
+                    .daemon
+                    .state
+                    .lock()
+                    .unwrap()
+                    .withhold_next_applied = true;
+                assert!(matches!(
+                    operation.await,
+                    Err(ServiceError::SettingsRestored(_))
+                ));
+            }
+            _ => {
+                setup.interrupt("setup.activate", step, operation).await;
+                setup.recover().await;
+            }
+        }
+        let applied = matches!(step, "started" | "complete");
+        assert_eq!(Build::B13805.installed(&root).unwrap().is_some(), applied);
+        assert_eq!(Build::B13085.installed(&root).unwrap(), Some(previous));
+        assert_eq!(setup.store.load().unwrap().toml, setup.initial.toml);
+        if applied {
+            let daemon = setup
+                .fixture
+                .manager
+                .status()
+                .await
+                .unwrap()
+                .daemon
+                .unwrap();
+            assert_ne!(daemon.instance_id, setup.original.instance_id);
+            assert_eq!(daemon.executable, setup.original.executable);
+        } else {
+            let count = match step {
+                "saved" => 1,
+                "failed" | "damaged" => 3,
+                _ => 2,
+            };
+            setup.verify(Outcome::Original, &[BEFORE; 3][..count]).await;
+        }
     }
 }
 

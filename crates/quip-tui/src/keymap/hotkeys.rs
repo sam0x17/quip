@@ -154,6 +154,7 @@ impl Keymap {
         for action in [
             AppAgentsFocus,
             AppImagesView,
+            AppModelsDownload,
             AppDismissUpdateNotes,
             AppMemoryMigration,
             AppEditQueued,
@@ -277,9 +278,11 @@ mod tests {
             (TuiAltScreenHalfPageUp, "f3"),
             (AppToolsExpand, "f4"),
             (AppSessionTree, "f5"),
+            (AppModelsDownload, "f6"),
         ]);
         let inline = keys.hotkeys(false);
         assert!(inline.contains("`F5` | Open session tree"));
+        assert!(inline.contains("`F6` | Download the highlighted model in /model or /settings"));
         assert!(!inline.contains("Fullscreen"));
         let fullscreen = keys.hotkeys(true);
         assert!(fullscreen.contains("`F1` | Search transcript"));

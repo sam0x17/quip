@@ -15,6 +15,8 @@ use ratatui::style::Style;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+mod remote;
+
 /// A session that records the drafts it is asked to save and the keys the
 /// terminal saved at once.
 #[derive(Default)]

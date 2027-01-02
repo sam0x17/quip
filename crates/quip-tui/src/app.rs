@@ -66,6 +66,7 @@ mod search;
 mod selection;
 mod service;
 mod settings;
+pub use settings::immediate::is_immediate_preference;
 mod shell;
 mod step_time;
 mod steps;
@@ -344,7 +345,7 @@ async fn run_client(
     #[cfg(any(test, feature = "native-secrets"))] review: Option<protected::LaunchReview>,
 ) -> Result<Option<LaunchMode>, TuiError> {
     use keyboard::Incoming;
-    let settings_source = options.source.clone();
+    let settings_source = options.source.clone().filter(|_| !paths.is_remote());
     let presentation = options.presentation.clone();
     let login = options.login.as_ref();
     let remote_gpus = options.gpus.clone();
@@ -434,6 +435,7 @@ async fn run_client(
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
         remote_gpus,
+        remote_settings: options.remote_settings.clone(),
         ssh_keybindings: login.map(|ssh| ssh.keybindings_dir.clone()),
         ssh_tip: !paths.is_remote()
             && ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"]
@@ -1307,6 +1309,8 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     gpu_settings: bool,
     remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
+    remote_settings: Option<Arc<crate::settings::RemoteSettings>>,
+    loading_settings: Option<settings::RemoteRead>,
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
@@ -1568,6 +1572,8 @@ impl Default for App {
             settings_source: None,
             gpu_settings: false,
             remote_gpus: None,
+            remote_settings: None,
+            loading_settings: None,
             settings: None,
             mcp: mcp::Manager::default(),
             reload: None,
@@ -1933,6 +1939,7 @@ impl App {
             .as_ref()
             .is_some_and(|modal| modal.polling(attached))
             || self.loading_remote_gpus()
+            || self.loading_settings.is_some()
             || self
                 .input
                 .observer
@@ -1945,13 +1952,30 @@ impl App {
         let polled = self.poll_preference_writes(actions)
             | self.poll_observer()
             | self.poll_permissions(actions)
-            | self.poll_remote_gpus();
+            | self.poll_remote_gpus()
+            | self.poll_remote_settings()
+            | self.refresh_settings_download();
         let Some(modal) = self.settings.as_mut() else {
             return polled;
         };
         let Some(outcome) = modal.take_outcome() else {
             return modal.progress_changed() || polled;
         };
+        if modal.remote_host.is_some() {
+            // Keep this terminal's appearance, theme and permissions separate
+            // from the host defaults. Refresh only the connected daemon's data.
+            if outcome.close {
+                self.settings = None;
+                self.read_resources_after_save(actions);
+                if let Some(session) = &self.session {
+                    let _ = actions.try_send(Action::ReadChatModels(session.id));
+                }
+                self.probe.check = true;
+                self.send_probe_requests(actions);
+                self.notice(safe_text(&outcome.message));
+            }
+            return true;
+        }
         // A partial save keeps the modal open and shows what it saved now.
         let appearance = if outcome.close {
             modal.changed_appearance()
@@ -2017,6 +2041,10 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+            self.open_remote_settings();
+            return;
+        }
         let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
         else {
             self.status = "Global settings are unavailable.".into();
@@ -2187,6 +2215,9 @@ impl App {
             }
             return (false, true);
         }
+        if self.loading_settings.is_some() && matches!(event, Event::Paste(_) | Event::Mouse(_)) {
+            return (false, false);
+        }
         if self.gent_input(&event, actions) {
             return (false, true);
         }
@@ -2289,7 +2320,7 @@ impl App {
                     }
                 } else if self.login.dialog.is_some() && self.screen != Screen::Picker {
                     self.paste_login_search(&text);
-                } else if (self.models.installs.screen.is_some() || self.models.removal.is_some())
+                } else if (self.models.install_open() || self.models.removal.is_some())
                     && self.screen != Screen::Picker
                 {
                     // Model install and removal screens take no text.
@@ -2439,6 +2470,9 @@ impl App {
                 MouseEventKind::ScrollDown => picker.list.wheel(true),
                 _ => false,
             };
+        }
+        if self.screen != Screen::Picker && self.models.install_open() {
+            return false;
         }
         if self.screen != Screen::Picker
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -2743,7 +2777,7 @@ impl App {
                     }
                 }
                 self.model = None;
-                self.models = models::Controls::default();
+                self.models.reattached(session.id);
                 self.login = login::Login::default();
                 self.usage = None;
                 self.pending_context = None;
@@ -3863,6 +3897,7 @@ impl App {
             self.directory_prompt = None;
             // The saves of settings that save at once still finish, and a
             // refused one still restores the value it replaced.
+            self.loading_settings = None;
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -4615,6 +4650,9 @@ impl App {
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
             "/appearance" => {
                 self.open_settings();
+                if let Some(read) = &mut self.loading_settings {
+                    read.appearance = true;
+                }
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
                 }

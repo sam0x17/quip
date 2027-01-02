@@ -22,6 +22,9 @@ impl App {
         if self.input.observer.is_some() {
             return (&self.editor, "observer");
         }
+        if self.loading_settings.is_some() {
+            return (&self.editor, "settings");
+        }
         if self.restart.open() {
             return (&self.editor, "restart");
         }
@@ -50,7 +53,7 @@ impl App {
                     None => (&self.editor, "login-panel"),
                 };
             }
-            if self.models.installs.screen.is_some() || self.models.removal.is_some() {
+            if self.models.install_open() || self.models.removal.is_some() {
                 return (&self.editor, "model-install");
             }
             // The allocation tab accepts keys through the settings editor.

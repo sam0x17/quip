@@ -752,8 +752,8 @@ level, local reasoning limits, goal recovery, agents, Lightpanda, appearance, up
 automatic model retry, or the default model on a managed engine, is saved without
 restarting the daemon; new turns use a saved prompt, skills, context policy,
 default level and default model. On either managed engine the Model row lists the
-installed models and marks the others `Install it from /model`, which it does
-not choose: `/model` installs them. A daemon from before the default model
+installed models and offers **d** to download a missing model through the
+service. You can select it after verification. A daemon from before the default model
 applied at the next turn lists the model as waiting for a restart after such a
 save, and the panel then applies it with a restart as before. A daemon from
 before live settings still restarts to apply a prompt or skill change. When a
@@ -5157,8 +5157,8 @@ saves an override for the selected model under `[model_storage.locations]`.
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
 saved directory. To change the default on a managed Mac or Linux engine,
-choose a verified model on the Model row in `/settings`. Other entries say
-`Install it from /model`. Chats following the default switch at the next
+choose a verified model on the Model row in `/settings`. Press **d** on an available model to
+download and verify it before selecting it. Chats following the default switch at the next
 turn. A chat with an explicit choice keeps it.
 Without a managed engine, `quip setup --model ID` (on Linux
 `quip setup --linux-candidate --model ID`) sets one up with the model and
@@ -5353,8 +5353,9 @@ Over `quip connect`, the picker shows the remote inventory and job progress.
 It clears the previous inventory on disconnect and refreshes an open panel
 after reconnecting. A job finishing during a read triggers another read.
 The client never looks for those weights on local disk. Commands for
-setup, download and diagnosis stay off the wire. Select a served model to
-switch this chat. Manage files and change defaults on the model host.
+setup, download and diagnosis stay off the wire. Use **d** for a download
+or Enter for a review. The remote daemon owns the job. Remove files on
+the host itself. Change the remote default in `/settings`.
 
 In a local TUI, `/model` starts and follows the same jobs. Enter on an Available
 row, or `/model install ID`, opens the install screens, and the footer shows a
@@ -11161,8 +11162,13 @@ you can get under **Available**. A model the daemon serves can be selected
 for this chat. Enter applies the model, effort and context. Ctrl+S applies
 the same drafts and opens the managed model in `/settings`. Save there to
 change the default. A verified model the daemon cannot serve yet appears
-as `downloaded`. Follow its settings or setup hint. The settings picker
-offers installed models only.
+as `downloaded`. Select it to prepare the managed engine for this chat.
+An incompatible managed engine can upgrade while the service is idle.
+The host verifies the model and the previous installation before activating
+the new engine. Esc cancels the chat edit, and any activation in progress
+can finish. Quip waits for the model to appear in the served list before
+applying the choice to the same chat at the original preference revision.
+The default stays unchanged.
 
 The available rows show the download size and any partial files. Quip
 can resume a partial download or verify a complete set without fetching
@@ -11225,8 +11231,8 @@ pausing model installs; …"), and one that answers with the job still paused,
 as when another terminal paused it again at once, says `The install is still
 paused; Resume tries again.` A paused screen checks once a second for another
 client to resume or cancel the job. When the job ends the screen shows its
-result. **Switch this chat** appears once the service
-lists the model as selectable. **Set as default** opens the Model row of
+result. **Switch this chat** appears once the service confirms the
+installation on a managed host. Locally, **Set as default** opens the Model row of
 `/settings` with the model selected. Save there to make it the default.
 On either managed engine the change applies to chats following the default
 on their next turn. Without a
@@ -11858,8 +11864,11 @@ before you open another chat. Rebind these shortcuts in the local
 `~` and use `--dir` for an ambiguous relative path. `--chat` accepts an exact
 root chat name or full ID. The client reconnects to the selected ID after a
 tunnel failure. For another remote chat use `quip connect HOST --new`.
-Run global settings, permissions, anonymous chat, directory and environment
-commands on the host itself.
+Open `/settings` to edit the connected host's global settings over SSH.
+The panel shows the host name and checks the profile and settings revision
+before saving. If the connection drops during a save, reopen the panel
+to see which edits reached the host. Run permissions, anonymous chat,
+directory and environment commands on the host itself.
 
 Ctrl-V and file drops read local data. A paste consisting of existing
 absolute file paths can attach those files. **On SSH, Quip can upload
@@ -12127,7 +12136,9 @@ Use `tui.select.up`, `tui.select.down`, `tui.select.pageUp`,
 `tui.select.pageDown`, `tui.select.confirm` and `tui.select.cancel` for
 selectors. The chat picker uses `tui.input.tab` for scope. In `/model`,
 Tab switches to GPU Allocation where available. The confirmation key
-chooses the model and then applies the selected level. On the Context
+chooses the model and then applies the selected level. In `/model` or
+`/settings`, highlight an available model and press `d` to download it.
+Rebind this shortcut with `app.models.download`. On the Context
 slider, bare Left and Right adjust the value. Home restores automatic
 sizing. End selects the largest local window when it exceeds the automatic
 size or a full window is available. These keys take precedence over

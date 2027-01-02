@@ -236,6 +236,19 @@ fn both_builds_keep_disjoint_receipts_and_detect_replacement() {
     fs::write(upgraded.executable(), b"changed").unwrap();
     assert!(current.installed(&directory).is_err());
     assert_eq!(installed(&directory).unwrap(), Some(original));
+
+    // A published receipt that another operation replaced belongs to
+    // that operation. Neither a readiness check nor rollback may remove it.
+    let state = root.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let staged = staged_fixture(&state);
+    staged.publish(&state).unwrap();
+    assert!(staged.ready(&state).unwrap());
+    let receipt = state.join(ENVIRONMENTS).join(current.receipt_name());
+    fs::write(&receipt, b"replacement").unwrap();
+    assert!(staged.ready(&state).is_err());
+    assert!(staged.withdraw(&state).is_err());
+    assert_eq!(fs::read(&receipt).unwrap(), b"replacement");
 }
 
 #[test]

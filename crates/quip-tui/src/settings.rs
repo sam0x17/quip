@@ -3,10 +3,12 @@
 //! The terminal edits only the fields it displays. The host retains the
 //! complete configuration and the revision used to detect concurrent edits.
 
+pub use crate::app::is_immediate_preference;
 use quip_runtime::RuntimePaths;
 use quip_types::{
     AgentPermissions, AgentSettings, DisplayProfile, McpServerRef, MemoryMode, Revision,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
     num::NonZeroU32,
@@ -17,7 +19,7 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     pub model_alias: Option<String>,
     pub lightpanda: Option<bool>,
@@ -71,7 +73,7 @@ pub struct Draft {
 
 /// The saved choice, independent of the inventory or a running engine.
 /// Listed values are full UUIDs, never device indexes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuDraft {
     All,
     Listed(Vec<String>),
@@ -116,7 +118,7 @@ pub type GpuFuture = Pin<Box<dyn Future<Output = Result<GpuInventoryView, String
 
 /// The saved request limits, independent of the running engine or any
 /// ordinary measurement for separate model copies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixedRows {
     pub requests: u8,
     pub window_tokens: u64,
@@ -124,7 +126,7 @@ pub struct FixedRows {
     pub remove: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedOmlxDraft {
     /// The saved count, or the count automatic uses now.
     pub instances: NonZeroU32,
@@ -152,7 +154,7 @@ pub struct MacCapacity {
 /// capacity report that applies or, without one, from the benchmark. The
 /// row and the instance editor are views over the same resolved
 /// configuration: the draft's mode and count.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryChoices {
     /// Why the mode cannot change, which makes the row read-only, such as
     /// managed llama.cpp, which always maps the embeddings from the GGUF
@@ -166,7 +168,7 @@ pub struct MemoryChoices {
     pub probe_duration: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryOption {
     pub mode: MemoryMode,
     /// Such as `58.4 GiB, 589,824 tokens measured` or `36.9 GiB, ~10%
@@ -182,7 +184,7 @@ pub struct MemoryOption {
 /// What the capacity measurement that applies says about each instance
 /// count, for the instance editor. Without one the editor offers the counts
 /// the RAM limit allows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceReport {
     /// The count the measurement recommends, which the next full probe
     /// measures when the count is automatic.
@@ -202,7 +204,7 @@ pub struct InstanceReport {
     pub probe_duration: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceRow {
     pub memory: MemoryMode,
     pub count: u32,
@@ -216,7 +218,7 @@ pub struct ModelSummary {
     pub id: &'static str,
     pub name: &'static str,
     /// Its files are installed and verified, so the managed engine can
-    /// serve it. The Model row marks the others "Install it from /model".
+    /// serve it. The Model row offers a download for missing files.
     pub installed: bool,
 }
 
@@ -265,6 +267,12 @@ impl From<String> for DownloadFailure {
 pub type DownloadFuture = Pin<Box<dyn Future<Output = Result<PathBuf, DownloadFailure>> + Send>>;
 
 pub trait Source: Send + Sync {
+    /// Prepare the managed engine for an explicitly chosen, verified model.
+    /// Never changes the default or the chat's selection.
+    fn prepare_model(&self, _paths: &RuntimePaths, _model: String) -> Option<PreferenceFuture> {
+        None
+    }
+
     /// Hosts without a terminal downloader can still copy the CLI command.
     fn terminal_download(&self) -> Option<&dyn TerminalDownload> {
         None
@@ -495,7 +503,7 @@ pub struct Overview {
 }
 
 /// The configured inference backend.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backend {
     pub mode: BackendMode,
     /// The model ID or alias the backend serves.
@@ -508,7 +516,7 @@ pub struct Backend {
     pub output_tokens: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendMode {
     #[default]
     JournalOnly,
@@ -539,7 +547,7 @@ pub struct Configured {
 
 /// The saved preference tables a terminal reads. The terminal applies
 /// `ui` when it starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     pub ui: quip_types::UiPreferences,
     /// How the daemon takes queued steering messages and follow-ups.
@@ -552,7 +560,22 @@ pub struct Preferences {
     pub default_project_trust: quip_types::DefaultProjectTrust,
 }
 
-/// A connected terminal can edit only GPU limits through this channel.
+/// SSH opens the settings editor only on request. The display name is
+/// distinct from the socket and profile retained by the host.
+pub struct RemoteSettings {
+    pub host: String,
+    pub open: Arc<GpuOpen>,
+    pub prepare_model: Arc<dyn Fn(String) -> RemotePreparation + Send + Sync>,
+}
+
+/// A daemon restart can delay the chat edit beyond the SSH request.
+/// Keep the original connection identity until the switch is sent.
+pub struct RemotePreparation {
+    pub task: PreferenceFuture,
+    pub same_connection: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// A connected terminal can edit GPU limits through this channel.
 /// The host retains its own settings and offers a fresh snapshot on open.
 pub type GpuOpen = dyn Fn() -> GpuSnapshotFuture + Send + Sync;
 pub type GpuSnapshotFuture = Pin<Box<dyn Future<Output = Result<Snapshot, String>> + Send>>;
@@ -573,6 +596,17 @@ pub struct MeasuredPlans {
 }
 
 pub trait Session: Send + Sync {
+    /// Save one immediate setting in the same remote revision as the draft.
+    /// The local editor uses its regular settings source instead.
+    fn replace_preference(
+        &self,
+        _path: &str,
+        _expected: Option<&str>,
+        _value: Option<&str>,
+    ) -> Option<ReplaceFuture> {
+        None
+    }
+
     /// Only a local editor with a managed Mac engine can change plans.
     fn measured_plans(self: Arc<Self>) -> Option<Arc<ReadPlans>> {
         None

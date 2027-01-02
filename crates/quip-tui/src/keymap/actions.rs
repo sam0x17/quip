@@ -261,6 +261,7 @@ actions! {
     AppImagesView "app.images.view" App all(&["alt+i"]), "Enlarge an image in view";
     AppMemoryMigration "app.memory.migration" App all(&["f9"]), "Review an available chat memory migration";
     AppDismissUpdateNotes "app.update.dismiss" App all(&["f8"]), "Dismiss update notes";
+    AppModelsDownload "app.models.download" ModelSelector all(&["d"]), "Download the highlighted model in /model or /settings";
 }
 
 /// The number of upstream actions, which come first in [`Action::ALL`].
@@ -385,7 +386,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 9);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 10);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);
@@ -401,6 +402,7 @@ mod tests {
             Action::AppItemsInspect,
             Action::AppImagesView,
             Action::AppAgentsApproval,
+            Action::AppModelsDownload,
         ] {
             assert!(!action.is_upstream());
         }
@@ -482,6 +484,9 @@ mod tests {
             ..Platform::default()
         };
         let linux = Platform::default();
+        for platform in [linux, darwin, wsl] {
+            assert_eq!(Action::AppModelsDownload.default_keys(platform), ["d"]);
+        }
         assert_eq!(Action::TuiEditorUndo.default_keys(linux), ["ctrl+-"]);
         assert_eq!(Action::TuiEditorUndo.default_keys(darwin), ["ctrl+-"]);
         assert_eq!(Action::TuiEditorUndo.default_keys(wsl), ["alt+z"]);

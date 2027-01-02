@@ -232,6 +232,185 @@ fn installation_requires_the_active_confirmation_and_preserves_slash_labels() {
     assert_eq!(sent(&mut messages), Sent::default());
 }
 
+#[test]
+fn only_the_explicit_download_key_starts_a_job_from_the_list() {
+    let (mut app, tx, mut rx) = on_available(CatalogModelState::NotDownloaded);
+    assert!(panel_text(&app, 110).contains("d to download"));
+    let mut repeated = key(KeyCode::Char('d'), KeyModifiers::NONE);
+    repeated.kind = crossterm::event::KeyEventKind::Repeat;
+    app.key(repeated, &tx);
+    assert!(app.models.installs.screen.is_none());
+    app.set_keymap(Keymap::test_bindings(&[(AppModelsDownload, "f5")]));
+    assert!(panel_text(&app, 110).contains("f5 to download"));
+    press(&mut app, KeyCode::F(5), &tx);
+    let commands = sent(&mut rx);
+    assert!(
+        matches!(commands.jobs.as_slice(), [ModelJobs::Install(request, None), ModelJobs::Watch(true)] if request.model == "qwen4-standard")
+    );
+    let id = install_command(&app);
+    press(&mut app, KeyCode::Esc, &tx);
+    press(&mut app, KeyCode::F(5), &tx);
+    assert_eq!(id, install_command(&app));
+    assert!(
+        sent(&mut rx)
+            .jobs
+            .iter()
+            .all(|job| matches!(job, ModelJobs::Watch(_)))
+    );
+}
+
+#[test]
+fn typing_a_model_name_with_d_keeps_searching_and_enter_still_reviews() {
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    let (tx, mut rx) = mpsc::channel(16);
+    app.command("/model", &tx);
+    for c in "standard".chars() {
+        press(&mut app, KeyCode::Char(c), &tx);
+    }
+    assert_eq!(app.models.modal.as_ref().unwrap().search.text(), "standard");
+    assert!(!panel_text(&app, 110).contains("d to download"));
+    assert!(app.models.installs.screen.is_none());
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(screen(&app, 110).contains("Install model"));
+    assert!(sent(&mut rx).jobs.is_empty());
+}
+
+#[test]
+fn a_settings_download_ignores_old_success_and_clears_a_refused_request() {
+    let mut app = managed_panel(CatalogModelState::Installed);
+    app.settings = Some(crate::app::settings::test_modal());
+    let (tx, _rx) = mpsc::channel(16);
+    app.download_settings_model("qwen4-standard", &tx);
+    let request = install_command(&app);
+    app.model_jobs_update(ModelJobsUpdate::Jobs(vec![job(
+        ModelJobId::new(),
+        ModelJobPhase::Installed,
+    )]));
+    assert!(!app.refresh_settings_download());
+    assert!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .downloading
+            .contains_key("qwen4-standard")
+    );
+    app.model_jobs_update(ModelJobsUpdate::InstallFailed {
+        command_id: request,
+        reason: "unavailable".into(),
+    });
+    assert!(app.settings.as_ref().unwrap().downloading.is_empty());
+    press(&mut app, KeyCode::Esc, &tx);
+    assert!(app.settings.is_some() && app.models.installs.screen.is_none());
+}
+
+#[test]
+fn background_settings_downloads_unlock_only_the_matching_models() {
+    use crate::app::settings::{Modal, managed_source};
+    let paths = quip_runtime::RuntimePaths::new("/fixture/state", "/fixture/config").unwrap();
+    let mut snapshot = managed_source().open(&paths).unwrap();
+    for model in &mut snapshot.models {
+        model.installed = false;
+    }
+    let mut modal = Modal::from_snapshot(snapshot, &paths, None).unwrap();
+    modal.open_model("qwen4-standard");
+    let mut app = managed_panel(CatalogModelState::NotDownloaded);
+    app.settings = Some(modal);
+    let (tx, _rx) = mpsc::channel(32);
+    app.download_settings_model("qwen4-standard", &tx);
+    let first = install_command(&app);
+    press(&mut app, KeyCode::Esc, &tx);
+    app.download_settings_model("qwen4-abliterated", &tx);
+    let second = install_command(&app);
+    let a = ModelJobId::new();
+    let b = ModelJobId::new();
+    let other = |phase| ModelJob {
+        model: "qwen4-abliterated".into(),
+        ..job(b, phase)
+    };
+    app.model_jobs_update(ModelJobsUpdate::InstallJob(
+        second,
+        Box::new(other(ModelJobPhase::Queued)),
+    ));
+    app.model_jobs_update(ModelJobsUpdate::InstallJob(
+        first,
+        Box::new(job(a, ModelJobPhase::Verifying)),
+    ));
+    assert_eq!(app.settings.as_ref().unwrap().downloading.len(), 2);
+    app.model_jobs_update(ModelJobsUpdate::Jobs(vec![
+        other(ModelJobPhase::Downloading),
+        job(a, ModelJobPhase::Installed),
+    ]));
+    let pending = &app.settings.as_ref().unwrap().downloading;
+    assert_eq!(pending.len(), 1);
+    assert!(pending.contains_key("qwen4-abliterated"));
+    press(&mut app, KeyCode::Esc, &tx);
+    let choices = |app: &mut App| {
+        app.settings
+            .as_mut()
+            .unwrap()
+            .rows(120, 40, Default::default(), Default::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(!choices(&mut app).contains("d to download"));
+    press(&mut app, KeyCode::Up, &tx);
+    assert!(choices(&mut app).contains("d to download"));
+    app.model_jobs_update(ModelJobsUpdate::Jobs(vec![other(ModelJobPhase::Installed)]));
+    assert!(app.settings.as_ref().unwrap().downloading.is_empty());
+    assert!(!choices(&mut app).contains("d to download"));
+}
+
+#[test]
+fn an_install_from_settings_never_offers_an_unreviewed_retry_or_command() {
+    for phase in [
+        ModelJobPhase::NeedsTerminal,
+        ModelJobPhase::Failed,
+        ModelJobPhase::Cancelled,
+    ] {
+        let mut app = managed_panel(CatalogModelState::NotDownloaded);
+        app.settings = Some(crate::app::settings::test_modal());
+        let (tx, mut rx) = mpsc::channel(16);
+        app.download_settings_model("qwen4-standard", &tx);
+        let request = install_command(&app);
+        // A delayed result must stay bound to its origin, even after a
+        // disconnect or another UI transition replaces the parent draft.
+        app.settings = None;
+        app.model_jobs_update(ModelJobsUpdate::InstallJob(
+            request,
+            Box::new(job(ModelJobId::new(), phase)),
+        ));
+        let result = screen(&app, 110);
+        assert!(
+            !result.contains("Copy download")
+                && !result.contains("Download in this terminal")
+                && !result.contains("Try again")
+                && !result.contains("Install again"),
+            "{result}"
+        );
+        let controls = app
+            .models
+            .installs
+            .screen
+            .as_ref()
+            .unwrap()
+            .choices(app.install_result());
+        assert_eq!(controls, [Choice::Done]);
+        sent(&mut rx);
+        press(&mut app, KeyCode::Enter, &tx);
+        let commands = sent(&mut rx);
+        assert!(
+            commands.copied.is_empty()
+                && !commands
+                    .jobs
+                    .iter()
+                    .any(|job| matches!(job, ModelJobs::Install(..)))
+        );
+    }
+}
+
 /// Enter on an Available row opens "Install model" with what installing
 /// it takes; Back and Esc return to `/model`, and Install asks the service
 /// for a job and follows it.

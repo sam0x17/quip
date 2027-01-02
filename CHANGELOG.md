@@ -10,6 +10,16 @@ journal format or the library APIs.
 
 ### Added
 
+- Press **d** on an available model in `/model` or `/settings` to download
+  it on the engine host. Follow download and verification progress in the
+  picker, including over SSH.
+
+- Select a downloaded model in `/model` to prepare it for this chat. Quip
+  upgrades the managed engine when needed and keeps your default model.
+
+- In `quip connect`, `/settings` shows the connected host and edits its
+  global settings over SSH. Reopen the panel to see changes made elsewhere.
+
 - The agent can search earlier tool calls, results, monitor readings and
   job notices across compactions with `read_history`. It can reopen saved
   text captures and images by message ID. When a whole operation no longer

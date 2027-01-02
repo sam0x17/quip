@@ -200,6 +200,25 @@ pub fn installed(root: &Path) -> Result<Option<OmlxEnvironment>, ProvisionError>
     Directory::open(root)?.map_or(Ok(None), |root| read_receipt(&root, &Pins::identity()))
 }
 
+/// Whether the interpreter selected in settings can serve this companion.
+/// Only a generation Quip provisioned in this installation can be upgraded
+/// automatically. A custom Python must never be replaced on a model switch.
+pub fn supports_model(
+    root: &Path,
+    python: &Path,
+    entry: &quip_models::catalog::CatalogEntry,
+) -> Result<bool, ProvisionError> {
+    validate_root(root)?;
+    let root = Directory::open(root)?.ok_or(ProvisionError::Invalid("missing oMLX store"))?;
+    if python.ancestors().nth(4) == Some(root.path()) && previous_identity(python).is_some() {
+        return Ok(Release::Previous.check_model(entry).is_ok());
+    }
+    if read_receipt(&root, &Pins::identity())?.is_some_and(|env| env.python() == python) {
+        return Ok(Release::Current.check_model(entry).is_ok());
+    }
+    Err(ProvisionError::Invalid("unrecognized oMLX interpreter"))
+}
+
 /// Create or reuse a standalone oMLX environment below an existing private
 /// runtime's directory. Runtime activation is the caller's responsibility.
 pub async fn provision(
