@@ -810,7 +810,7 @@ async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_cur
         let suffix = if index == 0 {
             suffix
                 .strip_suffix(
-                    "\n[Quip] Reply in visible text before tools. Answer the user directly or \
+                    "\n[Quip] Reply briefly before tools. Answer the user directly or \
                      state how you are addressing the review.",
                 )
                 .expect("the opening request needs a reply")

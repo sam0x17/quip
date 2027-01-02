@@ -281,6 +281,10 @@ const EDITIONS: &[&[&str]] = &[
         "Quip retries empty summaries. You can /compact an interrupted turn.",
         "Git updates can install ripgrep for faster searches.",
     ],
+    &[
+        "Thinking counts as a progress update.",
+        "If the agent skips an update, Quip reminds it and lets work continue.",
+    ],
 ];
 
 pub(super) fn changelog() -> String {

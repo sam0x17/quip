@@ -60,7 +60,7 @@ fn assert_recall(body: &Value, present: bool) {
         let start = suffix.find("<untrusted-").expect("delimited memory");
         let recalled = without_delimiters(&suffix[start..]);
         let note = recalled
-            .strip_suffix("\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.")
+            .strip_suffix("\n[Quip] Reply briefly before tools. Answer the user directly or state how you are addressing the review.")
             .unwrap_or(&recalled);
         assert_eq!(note.trim_end(), NOTE);
     }

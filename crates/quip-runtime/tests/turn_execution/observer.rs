@@ -755,7 +755,7 @@ async fn a_chat_rename_keeps_the_same_observer_review_in_flight() {
     say(&mut review, "ADVISE Check contrast.").await;
     let (mut stream, parent) = wire(&listener).await;
     let messages = parent["messages"].to_string();
-    assert!(messages.contains("Check contrast.") && messages.contains("Reply in visible text"));
+    assert!(messages.contains("Check contrast.") && messages.contains("Reply briefly"));
     say(&mut stream, "Use dark lettering for contrast.").await;
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
@@ -799,10 +799,15 @@ async fn later_interventions_reach_the_parent_and_the_final_review_can_still_reo
     let (mut stream, parent) = wire(&listener).await;
     let messages = parent["messages"].to_string();
     assert!(messages.contains(corrections[2]));
-    assert!(messages.contains("Reply in visible text"));
+    assert!(messages.contains("Reply briefly"));
     reply(&mut stream, &silent_tool("skip", "ls", json!({}))).await;
-    let (mut stream, retry) = wire(&listener).await;
-    assert!(retry["messages"].to_string().contains(corrections[2]));
+    let (mut stream, next) = wire(&listener).await;
+    assert!(next["messages"].to_string().contains(corrections[2]));
+    assert!(
+        next["messages"]
+            .to_string()
+            .contains("You skipped an update.")
+    );
     say(&mut stream, "The manifest is missing.").await;
 
     let (mut stream, review) = wire(&listener).await;
@@ -815,7 +820,7 @@ async fn later_interventions_reach_the_parent_and_the_final_review_can_still_reo
     expected.push("Observer intervention: Which directory?".to_owned());
     let rows = history(&mut client, run.branch_id).await;
     assert_eq!(notes(&rows), expected);
-    assert_eq!(invocations(&mut client, run.id).await.len(), 9);
+    assert_eq!(invocations(&mut client, run.id).await.len(), 10);
     daemon.stop().await;
 }
 
@@ -1144,7 +1149,7 @@ async fn a_deferred_memory_edit_and_a_final_answer_both_get_reviewed() {
     say(&mut stream, "MEMORY Keep this entry.").await;
     let (mut stream, parent) = wire(&listener).await;
     let messages = parent["messages"].to_string();
-    assert!(messages.contains("Include the name.") && messages.contains("Reply in visible text"));
+    assert!(messages.contains("Include the name.") && messages.contains("Reply briefly"));
     say(&mut stream, "I saved the name Violet.").await;
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
@@ -1237,11 +1242,7 @@ async fn steer_during_second_review(finishing: bool, ask_observer: bool) {
         say(&mut stream, "REPLY The project name.").await;
     }
     let (mut stream, parent) = wire(&listener).await;
-    assert!(
-        parent["messages"]
-            .to_string()
-            .contains("Reply in visible text")
-    );
+    assert!(parent["messages"].to_string().contains("Reply briefly"));
     assert!(
         advertised(&parent, "read"),
         "review delayed steering at final={finishing}"

@@ -85,7 +85,6 @@ pub(super) enum Correction {
     Cutoff,
     ThinkingOnly,
     Empty,
-    MissingReply,
     Oversized,
     Malformed,
 }
@@ -93,9 +92,6 @@ pub(super) enum Correction {
 impl Correction {
     pub(super) fn guidance(self, output_retries: u32) -> &'static str {
         match self {
-            Self::MissingReply => {
-                "Quip discarded your reply and ran none of its tools. Address the user or the review in one visible sentence, then call any needed tools in the same response."
-            }
             Self::Oversized => {
                 "The tool arguments were too large to save. Quip ran none of those calls. Check prior results. Reply briefly before acting, then make one small tool call. Split large writes into short, targeted edits."
             }

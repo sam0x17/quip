@@ -1044,6 +1044,7 @@ impl Executor {
         // compaction. A partial response is never an acknowledgement.
         let mut automated_goal = options.automated_goal;
         let mut reply_due = false;
+        let mut missed_update = false;
         // Count accepted calls across batches and compaction, never rejected
         // drafts or reroutes. A progress reminder does not block execution.
         let mut calls_since_update = 0usize;
@@ -1960,7 +1961,9 @@ impl Executor {
                     ""
                 };
                 let reply = queued_reply.instruction();
-                const BEFORE_TOOLS: &str = "\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.";
+                const BEFORE_TOOLS: &str = "\n[Quip] Reply briefly before tools. Answer the user directly or state how you are addressing the review.";
+                const MISSED: &str = "\n[Quip] You skipped an update. Address the user or review briefly now, then continue.";
+                const _: () = assert!(MISSED.len() <= BEFORE_TOOLS.len());
                 const PROGRESS: &str = "\n[Quip] Give a one-sentence update now. What changed or what question are you checking next?";
                 const _: () = assert!(PROGRESS.len() <= BEFORE_TOOLS.len());
                 // Keep the same reserve on the next tool result so removing
@@ -2164,7 +2167,7 @@ impl Executor {
                 stamp.push_str(observer_guidance);
                 stamp.push_str(reply);
                 if reply_due {
-                    stamp.push_str(BEFORE_TOOLS);
+                    stamp.push_str(if missed_update { MISSED } else { BEFORE_TOOLS });
                 } else if parent_chat
                     && calls_since_update >= 4
                     && reply.is_empty()
@@ -2973,7 +2976,7 @@ impl Executor {
                         }
                     }
                     // Validate the entire response before any call can run.
-                    // Size and missing text are correctable. A blob write
+                    // Oversized arguments can be corrected. A blob write
                     // failure must never trigger another model request.
                     let rejected = match self.bound_message(&mut message) {
                         Err(output::MessageError::TooLarge) => {
@@ -2989,12 +2992,6 @@ impl Executor {
                             )
                             .await?;
                             return self.block(lease, error.to_string()).await;
-                        }
-                        Ok(()) if reply_due && !compaction::text_before_tools(&message.content) => {
-                            Some((
-                                Correction::MissingReply,
-                                "The model did not reply in visible text before acting. Quip discarded this response and ran none of its tools.",
-                            ))
                         }
                         Ok(()) => None,
                     };
@@ -3017,12 +3014,16 @@ impl Executor {
                         progress.clear_stream();
                         output_retries += 1;
                         correction = Some(issue);
-                        retry_output = issue == Correction::Oversized;
+                        retry_output = true;
                         steering_checked = false;
                         continue 'request;
                     }
                     if parent_chat {
-                        if compaction::text_before_tools(&message.content) {
+                        // A narration gap is a prompt hint, never a reason to
+                        // discard, replay or withhold an otherwise valid call.
+                        let narrated = compaction::text_before_tools(&message.content);
+                        missed_update = has_tools && reply_due && !narrated;
+                        if narrated {
                             calls_since_update = 0;
                         }
                         calls_since_update = calls_since_update.saturating_add(
@@ -3051,7 +3052,7 @@ impl Executor {
                     }
                     retry = RequestRetry::default();
                     output_retries = 0;
-                    reply_due = false;
+                    reply_due = missed_update;
                     correction = None;
                     steering_checked = false;
                     queued_reply = QueuedReply::None;

@@ -2117,8 +2117,9 @@ impl Entry {
                     match &section.kind {
                         Kind::Tool(_) | Kind::Saved => {}
                         Kind::Reasoning { incomplete } => {
-                            let mut complete =
-                                matches!(self.kind, EntryKind::Assistant) && !incomplete;
+                            // A saved interruption can still contain a complete short
+                            // Thinking entry. Clipped previews remain expandable.
+                            let mut complete = !incomplete;
                             let mut paragraphs: Vec<_> = Some(section.body.trim())
                                 .filter(|body| !body.is_empty())
                                 .into_iter()
@@ -5076,6 +5077,7 @@ mod tests {
             node(NodePayload::InterruptedAssistant {
                 run_id: RunId::new(),
                 content: vec![
+                    ContentBlock::thinking("I found the mismatch."),
                     ContentBlock::text("partial response"),
                     ContentBlock::ToolCall {
                         call_id: "incomplete".into(),
@@ -5103,7 +5105,9 @@ mod tests {
                 controller_notes: None,
             }),
         ]);
+        transcript.set_visibility(false, false);
         let output = lines(&mut transcript, 120);
+        assert!(output.contains("I found the mismatch."));
         assert!(output.contains("Interrupted assistant output (not executed)"));
         assert!(output.contains("Unexecuted tool fragment: write"));
         assert!(!output.contains("Tool request: write"));

@@ -366,36 +366,27 @@ async fn check_goal_handoff(input: Option<QueuedInputKind>, handoff: Handoff) {
         usize::from(input.is_some())
     );
     assert!(transcript.contains("Include the preserved result."));
-    let path = "handoff.txt";
     let owes_reply = input.is_some() || cutoff;
     assert_eq!(
-        transcript.contains("Reply in visible text before tools."),
+        transcript.contains("Reply briefly before tools."),
         owes_reply
     );
-    let attempt = if owes_reply {
-        silent_tool("save", "write", json!({"path":path, "content":"result"}))
-    } else {
-        silent_tool("list", "ls", json!({}))
-    };
-    reply(&mut call, &attempt).await;
+    // Keep this a read-only step. A write would require separate goal verification.
+    reply(&mut call, &silent_tool("list", "ls", json!({}))).await;
     let (mut next, body) = memory::wire(&listener).await;
     let calls = invocations(&mut client, lease.run_id).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "ls");
+    assert_eq!(calls[0].state, ToolState::Settled);
     if owes_reply {
-        assert!(
-            !fixture.cwd.join(path).exists(),
-            "silent write ran before reply"
-        );
-        assert!(calls.is_empty());
-        assert!(body.to_string().contains("Reply in visible text"));
+        assert!(body.to_string().contains("You skipped an update."));
         assert_eq!(
             body["messages"].to_string().matches(QUESTION).count(),
             usize::from(input.is_some())
         );
         assert!(body["messages"].to_string().contains("Check the result."));
     } else {
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "ls");
-        assert_eq!(calls[0].state, ToolState::Settled);
+        assert!(!body.to_string().contains("You skipped an update."));
     }
     say(&mut next, &completion("I used the first result.", &[])).await;
     await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
@@ -484,7 +475,7 @@ async fn a_resumed_goal_does_not_repeat_a_direct_observer_answer() {
     );
     resume_after_pause(&mut client, &session, goal, pending).await;
     let (mut resumed, body) = memory::wire(&listener).await;
-    assert!(!body.to_string().contains("Reply in visible text"));
+    assert!(!body.to_string().contains("Reply briefly"));
     reply(&mut resumed, &silent_tool("again", "ls", json!({}))).await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(invocations(&mut client, lease.run_id).await.len(), 2);
@@ -1702,17 +1693,11 @@ async fn a_goal_recovers_automatically_with_steering_on_the_same_lease() {
     assert_eq!(body.to_string().matches(steering).count(), 1);
     assert!(!body.to_string().contains("discard the unfinished response"));
     assert!(body.to_string().contains("smaller steps"));
-    let path = "unanswered.txt";
-    reply(
-        &mut next,
-        &silent_tool("blocked", "write", json!({"path":path, "content":"wrong"})),
-    )
-    .await;
+    reply(&mut next, &silent_tool("check", "ls", json!({}))).await;
     let (mut corrected, body) = memory::wire(&listener).await;
-    assert!(body.to_string().contains("Reply in visible text"));
+    assert!(body.to_string().contains("You skipped an update."));
     assert_eq!(body.to_string().matches(steering).count(), 1);
-    assert!(!fixture.cwd.join(path).exists());
-    assert!(invocations(&mut client, lease.run_id).await.is_empty());
+    assert_eq!(invocations(&mut client, lease.run_id).await.len(), 1);
     say(
         &mut corrected,
         &completion("Checked the fixture's result.", &[]),

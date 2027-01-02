@@ -1147,10 +1147,10 @@ journal format or the library APIs.
   the parent gets one reminder to act on the next tool result. Automatic
   compaction keeps unread advice even if it arrived just after a tool result.
 
-- The parent must reply in visible text before calling tools when it
-  receives your message, Observer advice or an intervention. Quip discards
-  silent calls and retries within the configured limit. A reply and tool
-  calls can still share one response. A queued goal inherits unanswered
+- Thinking counts as a progress update. If the agent calls a tool without
+  acknowledging your message or an Observer note, Quip reminds it on the
+  next step. Missing narration no longer interrupts work or uses a retry.
+  A queued goal inherits unanswered
   steering, follow-ups and Observer feedback when it takes over a chat.
   Pausing and resuming the goal keeps that reply due.
   If you ask for an answer before starting a task, the default prompt

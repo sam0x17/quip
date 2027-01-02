@@ -57,12 +57,24 @@ pub(crate) fn pending_text_reply(projection: &NativeProjection) -> Option<(usize
 }
 
 /// Inspect the ordered response as it will appear in chat history.
-/// On replay a saved long reply has a display preview. Thinking previews
-/// are private, just like inline thinking. Text after a call is too late.
+/// Count displayable Thinking and its saved preview as progress. Never
+/// inspect a provider seal, open a blob or copy narration into the prompt.
 pub(crate) fn text_before_tools(content: &[ContentBlock]) -> bool {
     for (index, block) in content.iter().enumerate() {
         let (text, clipped) = match block {
             ContentBlock::ToolCall { .. } => return false,
+            ContentBlock::Thinking { text, seal: None }
+            | ContentBlock::TextBlob {
+                kind: TextBlobKind::Thinking,
+                preview: text,
+                seal: None,
+                ..
+            } => {
+                if quip_types::has_visible_text(text) {
+                    return true;
+                }
+                continue;
+            }
             ContentBlock::Text { text, .. } => (text, false),
             ContentBlock::TextBlob {
                 kind: TextBlobKind::Text,
@@ -159,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn only_visible_text_before_the_first_call_counts() {
+    fn narration_before_the_first_call_counts_in_either_channel() {
         let saved = |kind| ContentBlock::TextBlob {
             source: BlobRef {
                 sha256: "a".repeat(64),
@@ -183,9 +195,13 @@ mod tests {
         assert!(text_before_tools(&[ContentBlock::text(
             "```json\n{\"hello\":1}\n```"
         )]));
-        assert!(!text_before_tools(&[
+        assert!(text_before_tools(&[
             ContentBlock::thinking("Checking."),
-            saved(TextBlobKind::Thinking),
+            call()
+        ]));
+        assert!(text_before_tools(&[saved(TextBlobKind::Thinking), call()]));
+        assert!(!text_before_tools(&[
+            ContentBlock::thinking("  "),
             ContentBlock::text(" \n\t\u{a0}\u{200b}\u{2060}\u{feff}"),
             call(),
             ContentBlock::text("Too late."),
