@@ -1072,7 +1072,6 @@ fn claim_turn(
             }
             // Summary and context retries keep the normal answer budget and steering.
             let mut retry_output = false;
-            let mut awaiting_reply = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
                 retry_output = retry_reason(&run, RunState::Blocked).is_some_and(answer_cutoff);
                 if !tx.goal_owns_run(record.id, run.id)? {
@@ -1080,7 +1079,6 @@ fn claim_turn(
                         "another turn already owns this chat".into(),
                     ));
                 }
-                awaiting_reply = tx.goal_run_awaits_reply(id, &run)?;
                 Command::ResumeRun {
                     run_id: run.id,
                     expected_epoch: run.epoch,
@@ -1127,6 +1125,9 @@ fn claim_turn(
                 },
                 now,
             )?;
+            // The first claim establishes the boundary between the scheduled
+            // objective and messages inherited from the ordinary chat.
+            let awaiting_reply = tx.goal_needs_parent_reply(id, &run)?;
             let mut instruction = prompt(&goal);
             if let Some(report) = setup {
                 instruction.push_str("\n\n");

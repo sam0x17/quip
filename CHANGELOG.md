@@ -1100,7 +1100,9 @@ journal format or the library APIs.
 - The parent must reply in visible text before calling tools when it
   receives your message, Observer advice or an intervention. Quip discards
   silent calls and retries within the configured limit. A reply and tool
-  calls can still share one response.
+  calls can still share one response. A queued goal inherits unanswered
+  steering, follow-ups and Observer feedback when it takes over a chat.
+  Pausing and resuming the goal keeps that reply due.
   If you ask for an answer before starting a task, the default prompt
   now tells the agent to give it as soon as the necessary checks finish.
 

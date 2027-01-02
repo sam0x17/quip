@@ -414,6 +414,74 @@ impl GoalTransaction<'_> {
             .unwrap_or(false))
     }
 
+    /// Did a human message reach this goal without a parent reply?
+    /// The first claim on a branch appends one user-role objective just
+    /// before the claim receipt. Later attempts can resume that same run
+    /// or acquire another lease without appending a new objective.
+    /// Unlike [`Self::goal_run_awaits_reply`], which controls recovery
+    /// even for pending Observer questions, this checks the parent only.
+    pub fn goal_needs_parent_reply(&self, goal: GoalId, run: &Run) -> Result<bool> {
+        let boundary: i64 = self.connection.query_row(
+            "SELECT CASE WHEN prior.id IS NULL THEN first.event_sequence ELSE 0 END
+             FROM goal_revisions first
+             JOIN goal_revisions created ON created.goal_id = first.goal_id AND created.revision = 1
+             LEFT JOIN runs prior ON prior.id = json_extract(created.record, '$.handoff_from')
+                                  AND prior.branch_id = ?2
+             WHERE first.goal_id = ?1 AND first.revision = (
+                 SELECT min(a.started_revision) FROM goal_attempts a JOIN runs r ON r.id = a.run_id
+                 WHERE a.goal_id = ?1 AND r.branch_id = ?2
+             )",
+            params![goal.to_string(), run.branch_id.to_string()],
+            |row| row.get(0),
+        )?;
+        // Only a handoff from this branch can inherit earlier chat input.
+        // Read newest first. Each first claim marks the preceding message
+        // as a scheduled objective. Several goals can queue behind one chat
+        // and be cancelled before replying. Skip all their objectives, even
+        // when the user and controller chose identical text.
+        let mut messages = self.connection.prepare(
+            "SELECT g.goal_id IS NOT NULL, CASE
+                 WHEN json_extract(event, '$.data.node.payload.data.role') = 'assistant' THEN NULL
+                 WHEN json_array_length(event, '$.data.node.payload.data.content') = 1
+                   AND json_extract(event, '$.data.node.payload.data.content[0].type') = 'text'
+                 THEN json_extract(event, '$.data.node.payload.data.content[0].text')
+                 ELSE '' END
+             FROM events e LEFT JOIN goal_revisions g ON g.event_sequence = e.sequence
+             WHERE e.session_id = ?1 AND e.sequence > ?2 AND (
+                 (json_extract(event, '$.type') = 'node_appended'
+                  AND json_extract(event, '$.data.node.branch_id') = ?3
+                  AND json_extract(event, '$.data.node.payload.type') = 'message'
+                  AND json_extract(event, '$.data.node.payload.data.role') IN ('user', 'assistant'))
+                 OR (g.goal_id IS NOT NULL AND g.revision = (
+                     SELECT min(a.started_revision) FROM goal_attempts a JOIN runs r ON r.id = a.run_id
+                     WHERE a.goal_id = g.goal_id AND r.branch_id = ?3
+                 ))
+             ) ORDER BY e.sequence DESC",
+        )?;
+        let mut rows = messages.query(params![
+            run.session_id.to_string(),
+            boundary,
+            run.branch_id.to_string()
+        ])?;
+        let mut skip_objective = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, bool>(0)? {
+                skip_objective = true;
+                continue;
+            }
+            if std::mem::take(&mut skip_objective) {
+                continue;
+            }
+            let Some(text) = row.get::<_, Option<String>>(1)? else {
+                return Ok(false);
+            };
+            if !input_queue::asks_observer(&text) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Find the last assistant node owned by a completed goal attempt. The
     /// terminal run event fences out unrelated appends after the attempt.
     pub fn completed_goal_message(

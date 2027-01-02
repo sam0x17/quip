@@ -4,7 +4,9 @@
 use super::{ContentBlock, MessageOrigin, NativeProjection, Provenance, Role, TextBlobKind};
 use quip_types::ReplySource;
 
-/// Return the newest delivery still waiting for a visible parent response.
+/// Return a delivery still waiting for a visible parent response.
+/// Prefer a pending review to a user-role message. The latter may be a
+/// scheduled goal objective that follows the review during handoff.
 /// Only the executor knows whether this is a parent turn. Interrupted
 /// attempts have no projected messages. Neither a mail pair nor a real
 /// call without text can answer the user.
@@ -12,6 +14,7 @@ pub(crate) fn pending_text_reply(projection: &NativeProjection) -> Option<(usize
     if projection.messages.len() != projection.provenance.len() {
         return None;
     }
+    let mut user = None;
     for (index, (message, source)) in projection
         .messages
         .iter()
@@ -21,19 +24,20 @@ pub(crate) fn pending_text_reply(projection: &NativeProjection) -> Option<(usize
     {
         match (message.role, source.origin) {
             (Role::Assistant, MessageOrigin::Assistant) if text_before_tools(&message.content) => {
-                return None;
+                break;
             }
             (Role::User, MessageOrigin::User)
                 if *source == Provenance::new(MessageOrigin::User)
                     && !projection.asks_observer_at(index) =>
             {
-                return Some((index, ReplySource::User));
+                user.get_or_insert((index, ReplySource::User));
             }
             (_, MessageOrigin::Checkpoint) => {
-                return projection
-                    .reply_notices
-                    .checkpoint_reply_due
-                    .map(|source| (index, source));
+                return match projection.reply_notices.checkpoint_reply_due {
+                    Some(ReplySource::Observer) => Some((index, ReplySource::Observer)),
+                    Some(ReplySource::User) => user.or(Some((index, ReplySource::User))),
+                    None => user,
+                };
             }
             (Role::User, MessageOrigin::Observer) => {
                 let Some(text) = super::observer_text(projection, index) else {
@@ -49,7 +53,7 @@ pub(crate) fn pending_text_reply(projection: &NativeProjection) -> Option<(usize
             _ => {}
         }
     }
-    None
+    user
 }
 
 /// Inspect the ordered response as it will appear in chat history.
@@ -264,6 +268,33 @@ mod tests {
             };
             let path = std::iter::once(input).chain(dialogue.clone());
             assert_eq!(pending_text_reply(&project(path)), Some((0, source)));
+        }
+    }
+
+    #[test]
+    fn a_scheduled_objective_cannot_hide_pending_observer_feedback() {
+        let advice = custom(OBSERVER_KIND, true, "Observer: Explain this result.");
+        let checkpoint = NodePayload::Compaction {
+            summary: "A check finished.".into(),
+            first_kept: None,
+            source_revision: 1,
+            system_checkpoint: Default::default(),
+            controller_notes: Some(CheckpointNotes {
+                reply_due: Some(ReplySource::Observer),
+                ..Default::default()
+            }),
+        };
+        for note in [advice, checkpoint] {
+            let mut path = vec![note, prompt("Check the next result.")];
+            assert_eq!(
+                pending_text_reply(&project(path.clone())),
+                Some((0, ReplySource::Observer))
+            );
+            path.push(NodePayload::Message(Message::text(
+                Role::Assistant,
+                "Done.",
+            )));
+            assert_eq!(pending_text_reply(&project(path)), None);
         }
     }
 

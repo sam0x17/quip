@@ -578,7 +578,14 @@ fn engine_loss_during_a_setup_report_preserves_the_exact_dependency() {
 
 #[test]
 fn engine_restoration_retries_delivered_steering_instead_of_waiting_for_the_child() {
-    for wait in [Wait::Child, Wait::Implicit, Wait::Answer] {
+    for (wait, text) in [
+        (Wait::Child, "Continue without this child."),
+        (Wait::Implicit, "Continue without this child."),
+        (Wait::Answer, "Continue without this child."),
+        // The parent owes no prose for a direct question, but the engine
+        // must still resume the run to let the Observer answer it.
+        (Wait::Child, "/observer What did the child find?"),
+    ] {
         let (mut f, child) = waiting(wait);
         let report = pending(&mut f, child).unwrap();
         let (mut run, _, _) = claim_report(&mut f, &report).unwrap();
@@ -590,7 +597,7 @@ fn engine_restoration_retries_delivered_steering_instead_of_waiting_for_the_chil
             input: QueuedInput {
                 id,
                 kind: QueuedInputKind::Steering,
-                text: "Continue without this child.".into(),
+                text: text.into(),
                 expanded: None,
                 attachments: vec![],
             },

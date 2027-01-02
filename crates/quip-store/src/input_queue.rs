@@ -1019,7 +1019,7 @@ fn observer_question(input: &QueuedInput) -> bool {
             QueuedBody::Inline(text) if asks_observer(text))
 }
 
-fn asks_observer(text: &str) -> bool {
+pub(super) fn asks_observer(text: &str) -> bool {
     text.trim_start()
         .strip_prefix("/observer ")
         .is_some_and(|question| !question.trim().is_empty())

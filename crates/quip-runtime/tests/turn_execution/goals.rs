@@ -258,6 +258,244 @@ async fn a_stopped_chat_turn_can_resume_or_yield_to_the_held_goal_after_restart(
     }
 }
 
+fn queued_review(session_id: SessionId) -> GoalRequest {
+    GoalRequest {
+        id: CommandId::new(),
+        session_id,
+        command: GoalUserCommand::Queue {
+            spec: GoalSpec {
+                objective: "Review the recorded output.".into(),
+                criteria: vec!["Include the preserved result.".into()],
+            },
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_queued_goal_answers_inherited_steering_before_running_tools() {
+    for input in [None, Some(QueuedInputKind::Steering)] {
+        Box::pin(check_goal_handoff(input, Handoff::Queued)).await;
+        Box::pin(check_goal_handoff(input, Handoff::CancelPrevious)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_goal_still_owes_the_follow_up_delivered_at_handoff() {
+    Box::pin(check_goal_handoff(
+        Some(QueuedInputKind::FollowUp),
+        Handoff::Resume,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_goal_handoff_preserves_the_prompt_when_the_first_response_is_cut_off() {
+    Box::pin(check_goal_handoff(None, Handoff::Cutoff)).await;
+}
+
+#[derive(Clone, Copy)]
+enum Handoff {
+    Queued,
+    CancelPrevious,
+    Resume,
+    Cutoff,
+}
+
+async fn check_goal_handoff(input: Option<QueuedInputKind>, handoff: Handoff) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let turn = settings::turn(&mut client, &session, "Check the result.").await;
+    let (mut first, _) = request(&listener).await;
+    let previous = if matches!(handoff, Handoff::CancelPrevious) {
+        let previous = queued_review(session.id);
+        submit(&mut client, &previous).await;
+        Some(GoalId(previous.id.0))
+    } else {
+        None
+    };
+    let queued = queued_review(session.id);
+    let goal = GoalId(queued.id.0);
+    submit(&mut client, &queued).await;
+    const QUESTION: &str = "Which result will you use?";
+    if let Some(kind) = input {
+        queue_modes::queue(&mut client, &session, &turn, kind, QUESTION).await;
+    }
+    let cutoff = matches!(handoff, Handoff::Cutoff);
+    if cutoff {
+        reply(
+            &mut first,
+            &(delta(json!({"reasoning_content":"unfinished"}), json!("length"))
+                + "data: [DONE]\n\n"),
+        )
+        .await;
+    } else {
+        say(&mut first, "The first check finished.").await;
+    }
+    if let Some(id) = previous {
+        // Cancel the first goal before it answers. Its objective and the
+        // new one are both automatic, even if the chat also sent steering.
+        let (pending, _) = memory::wire(&listener).await;
+        let target = pause_attempt(&mut client, &session, id, pending).await;
+        submit(
+            &mut client,
+            &GoalRequest {
+                id: CommandId::new(),
+                session_id: session.id,
+                command: GoalUserCommand::Cancel { target },
+            },
+        )
+        .await;
+    }
+    let (mut call, mut body) = memory::wire(&listener).await;
+    if matches!(handoff, Handoff::Resume) {
+        resume_after_pause(&mut client, &session, goal, call).await;
+        (call, body) = memory::wire(&listener).await;
+    }
+    let lease = view(&mut client, session.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    let transcript = body["messages"].to_string();
+    assert_eq!(
+        transcript.matches(QUESTION).count(),
+        usize::from(input.is_some())
+    );
+    assert!(transcript.contains("Include the preserved result."));
+    let path = "handoff.txt";
+    let owes_reply = input.is_some() || cutoff;
+    assert_eq!(
+        transcript.contains("Reply in visible text before tools."),
+        owes_reply
+    );
+    let attempt = if owes_reply {
+        silent_tool("save", "write", json!({"path":path, "content":"result"}))
+    } else {
+        silent_tool("list", "ls", json!({}))
+    };
+    reply(&mut call, &attempt).await;
+    let (mut next, body) = memory::wire(&listener).await;
+    let calls = invocations(&mut client, lease.run_id).await;
+    if owes_reply {
+        assert!(
+            !fixture.cwd.join(path).exists(),
+            "silent write ran before reply"
+        );
+        assert!(calls.is_empty());
+        assert!(body.to_string().contains("Reply in visible text"));
+        assert_eq!(
+            body["messages"].to_string().matches(QUESTION).count(),
+            usize::from(input.is_some())
+        );
+        assert!(body["messages"].to_string().contains("Check the result."));
+    } else {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ls");
+        assert_eq!(calls[0].state, ToolState::Settled);
+    }
+    say(&mut next, &completion("I used the first result.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+async fn pause_attempt(
+    client: &mut Client,
+    session: &Session,
+    goal: GoalId,
+    pending: TcpStream,
+) -> GoalTarget {
+    let lease = view(client, session.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    pause_turn(client, lease).await;
+    drop(pending);
+    let paused = await_status(client, session.id, goal, GoalStatusKind::Paused).await;
+    GoalTarget {
+        id: goal,
+        revision: paused.record.revision,
+    }
+}
+
+async fn resume_after_pause(
+    client: &mut Client,
+    session: &Session,
+    goal: GoalId,
+    pending: TcpStream,
+) {
+    let target = pause_attempt(client, session, goal, pending).await;
+    submit(
+        client,
+        &GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: GoalUserCommand::Resume {
+                target,
+                retry_item: None,
+            },
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_resumed_goal_does_not_repeat_a_direct_observer_answer() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    observer::enable(&mut client, session.id).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    let (mut first, _) = request(&listener).await;
+    let lease = view(&mut client, session.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    let run = get_run(&mut client, lease.run_id).await;
+    queue_modes::queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        "/observer What is left?",
+    )
+    .await;
+    reply(&mut first, &silent_tool("list", "ls", json!({}))).await;
+    let (mut review, body) = memory::wire(&listener).await;
+    observer::check_observer(&body);
+    say(&mut review, "REPLY Check the fixture.").await;
+    let (pending, body) = memory::wire(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("Observer: Check the fixture.")
+    );
+    resume_after_pause(&mut client, &session, goal, pending).await;
+    let (mut resumed, body) = memory::wire(&listener).await;
+    assert!(!body.to_string().contains("Reply in visible text"));
+    reply(&mut resumed, &silent_tool("again", "ls", json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(invocations(&mut client, lease.run_id).await.len(), 2);
+    say(&mut call, &completion("Checked the fixture.", &[])).await;
+    let (mut review, body) = memory::wire(&listener).await;
+    observer::check_observer(&body);
+    say(&mut review, "QUIET").await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_busy_chat_hands_off_to_a_queued_goal_once_unless_cleared() {
     for (clear, steer, with_tool) in [
@@ -278,16 +516,7 @@ async fn a_busy_chat_hands_off_to_a_queued_goal_once_unless_cleared() {
             .await,
         ));
         let (mut response, _) = request(&listener).await;
-        let queued = GoalRequest {
-            id: CommandId::new(),
-            session_id: session.id,
-            command: GoalUserCommand::Queue {
-                spec: GoalSpec {
-                    objective: "Review the recorded output.".into(),
-                    criteria: vec!["Include the preserved result.".into()],
-                },
-            },
-        };
+        let queued = queued_review(session.id);
         let id = GoalId(queued.id.0);
         let first = submit(&mut client, &queued).await;
         assert_eq!(submit(&mut client, &queued).await, first);
