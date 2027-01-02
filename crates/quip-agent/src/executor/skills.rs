@@ -207,8 +207,8 @@ impl Executor {
                     Err(ToolError::Cancelled) => return None,
                     Err(ToolError::Invalid(reason)) => unavailable(&name, &reason),
                     Err(error) => {
-                        return Some(Err(ExecutorError::Invariant(format!(
-                            "could not persist refreshed skill source: {error}"
+                        return Some(Err(ExecutorError::Context(format!(
+                            "Quip could not save the refreshed skill. Check its source and available storage before retrying. {error}"
                         ))));
                     }
                 };
@@ -242,7 +242,9 @@ impl Executor {
         let index = catalog
             .map(|catalog| catalog.prompt_index())
             .transpose()
-            .map_err(|error| ExecutorError::Invariant(error.to_string()))?
+            .map_err(|error| {
+                ExecutorError::Context(format!("Quip could not build the skill index. {error}"))
+            })?
             .filter(|index| !index.is_empty());
         if !projection
             .system
@@ -266,7 +268,7 @@ impl Executor {
             patch.tools_removed.push("load_skill".into());
         }
         if !store_within_record_limit(patch, &self.blobs)? {
-            return Err(ExecutorError::Invariant("skill metadata exceeds the journal record limit; reduce the discovery index budget".into()));
+            return Err(ExecutorError::Context("The system update with skill metadata exceeds the journal record limit. Reduce the skill discovery index budget and retry.".into()));
         }
         Ok(())
     }

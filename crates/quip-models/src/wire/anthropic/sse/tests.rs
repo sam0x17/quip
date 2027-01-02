@@ -525,8 +525,12 @@ fn output_limits_and_invalid_tool_calls_fail() {
             ),
             stop(0),
             finish("tool_use", 1),
-            json!({"type": "message_stop"}),
         ],
     );
-    assert_eq!(bad.finish().unwrap_err().kind, ErrorKind::Protocol);
+    assert_eq!(bad.finish().unwrap_err().kind, ErrorKind::UncertainResponse);
+    bad.on_event(&json!({"type": "message_stop"})).unwrap();
+    assert_eq!(
+        bad.finish().unwrap_err().kind,
+        ErrorKind::MalformedToolArguments
+    );
 }

@@ -9,12 +9,12 @@
  Starting the survey.
 
  ⏺ Sent main an update: Started: reading notes.txt now.
+
+ Read the notes first.
+
  Read notes.txt
 
  The fixture value is 42.
-
-
-
 
 
 

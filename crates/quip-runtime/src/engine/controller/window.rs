@@ -372,7 +372,7 @@ impl EnginePlan {
     ) -> Result<(ExecutionConfig, ManagedEngine)> {
         match self {
             Self::Omlx(plan) => {
-                let (config, process) = plan.start_profile(paths, None, true).await?;
+                let (config, process) = plan.start_profile(paths, None, true, false).await?;
                 Ok((config, ManagedEngine::Omlx(Box::new(process))))
             }
             Self::Llama(plan) => {

@@ -94,11 +94,14 @@ impl From<ModelSummary> for HostModel {
 
 impl HostModel {
     fn summary(self) -> Option<ModelSummary> {
+        use quip_runtime::models::storage::{linux_tier_name, mac_model_name};
+
         let entry = quip_models::catalog::catalog_entry(&self.id)?;
         let tiers = quip_models::catalog::linux_ladder(entry)
             .iter()
-            .map(|tier| quip_runtime::models::storage::linux_tier_name(entry, tier.id));
-        let name = std::iter::once(entry.name)
+            .map(|tier| linux_tier_name(entry, tier.id));
+        let name = [entry.name, mac_model_name(entry)]
+            .into_iter()
             .chain(tiers)
             .find(|&label| label == self.name.as_str())
             .unwrap_or(entry.id);
@@ -407,8 +410,10 @@ fn clean(mut value: String) -> String {
 pub(super) fn host(link: Arc<Link>) -> Arc<RemoteSettings> {
     let host = link.options.host.clone();
     let engine = link.clone();
+    let control = link.control.clone();
     Arc::new(RemoteSettings {
         host,
+        connection_id: Arc::new(move || identity(&control).ok()),
         prepare_model: Arc::new(move |model| {
             let link = engine.clone();
             let control = link.control.clone();
@@ -467,6 +472,7 @@ struct Editor {
 // even when the connecting terminal is on a different platform. Inventory,
 // hardware and the full candidate are validated on the host at save time.
 fn validate_edit(backend: BackendMode, draft: &Draft) -> Result<(), &'static str> {
+    crate::settings_tui::validate_dflash(backend == BackendMode::ManagedOmlx, draft)?;
     if let Some(managed) = draft.managed_omlx {
         let seconds = managed.idle_timeout_seconds;
         match backend {
@@ -634,13 +640,17 @@ mod tests {
 
     #[test]
     fn connected_settings_preserve_remote_download_format_and_installed_tier() {
-        use quip_runtime::models::storage::linux_tier_name;
+        use quip_runtime::models::storage::{linux_tier_name, mac_model_name};
 
         let entry = quip_models::catalog::catalog_entry("qwen4-standard").unwrap();
-        for (name, installed) in [
-            (entry.name, false),
-            (linux_tier_name(entry, "Q3_K_M"), false),
-            (linux_tier_name(entry, "Q4_K_M"), true),
+        let muse = quip_models::catalog::catalog_entry("muse-glimmer-1-5-qad-abliterated").unwrap();
+        for (entry, name, installed) in [
+            (entry, entry.name, false),
+            (entry, linux_tier_name(entry, "Q3_K_M"), false),
+            (entry, linux_tier_name(entry, "Q4_K_M"), true),
+            (muse, muse.name, true),
+            (muse, mac_model_name(muse), false),
+            (muse, mac_model_name(muse), true),
         ] {
             let model = HostModel::from(ModelSummary {
                 id: entry.id,
@@ -750,6 +760,63 @@ mod tests {
         expected.retry.enabled = draft.auto_retry;
         assert!(store.load().unwrap().settings == expected);
         assert!(!paths.database().exists());
+    }
+
+    #[tokio::test]
+    async fn connected_dflash_uses_host_preferences_and_rejects_stale_or_unsupported_edits() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        drop(StateGuard::acquire(&paths).unwrap());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut mac = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        let id = "muse-glimmer-1-5-qad-abliterated";
+        mac.dflash.insert(id.into(), false);
+        let mut settings = Settings {
+            execution: ExecutionSettings::ManagedOmlx(mac),
+            ..Settings::default()
+        };
+        settings.ui.editor_padding_x = 2;
+        let original = store.initialize(settings).unwrap();
+        let response = apply(&paths, packet(&paths, Operation::Read))
+            .await
+            .unwrap();
+        let wire = serde_json::to_vec(&response).unwrap();
+        let Reply::Open(open) = serde_json::from_slice(&wire).unwrap() else {
+            panic!()
+        };
+        let mut draft = open.draft;
+        assert!(!draft.dflash[id]);
+        assert!(draft.dflash["muse-glimmer-1-5-standard"]);
+        draft.dflash.insert(id.into(), true);
+        assert!(validate_edit(BackendMode::ManagedOmlx, &draft).is_ok());
+        assert!(validate_edit(BackendMode::ManagedLlamaCpp, &draft).is_err());
+        let save = |edit| {
+            packet(
+                &paths,
+                Operation::Save {
+                    stamp: open.stamp.clone(),
+                    draft: Some(Box::new(edit)),
+                },
+            )
+        };
+        let mut unsupported = draft.clone();
+        unsupported
+            .dflash
+            .insert("muse-glimmer-1-5-abliterated".into(), true);
+        assert!(apply(&paths, save(unsupported)).await.is_err());
+        assert_eq!(store.load().unwrap().stamp, original.stamp);
+        let changed = packet(&paths, preference(&original.stamp));
+        assert!(matches!(
+            apply(&paths, changed).await,
+            Ok(Reply::Preference(_))
+        ));
+        assert!(matches!(
+            apply(&paths, save(draft)).await,
+            Ok(Reply::Changed)
+        ));
+        assert_eq!(
+            store.load().unwrap().settings.execution,
+            original.settings.execution
+        );
     }
 
     #[tokio::test]

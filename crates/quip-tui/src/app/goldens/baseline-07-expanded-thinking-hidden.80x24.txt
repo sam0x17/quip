@@ -11,11 +11,11 @@
  Started: reading notes.txt now.
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
  Fixture scenario finished. The child reported value 42.
 
- Thinking blocks: hidden
+ Long Thinking entries collapsed
 
 ─────────────────────────────────────────────────────────────────────╮  ⣠⣴⠶⠶⣦⣄
                                                                      │  ⣿⣇ ⢤⣬⡻

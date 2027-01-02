@@ -107,7 +107,8 @@ pub struct ContextPreferences {
     pub reserve_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<u64>,
-    /// Target for reconstructed history after compaction.
+    /// Hard limit on estimated history after compaction. Defaults to one
+    /// eighth of the effective window and is capped at one quarter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconstruction_tokens: Option<u64>,
     /// Share of the reconstruction target for recent tool calls and results.

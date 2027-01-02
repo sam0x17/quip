@@ -1,9 +1,3 @@
- 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1
-    instead of 1.5.
- 2. round_money rounded half down. int(x * 100) / 100 truncates, so 2.675 came
-    back as 2.67.
-
- What I changed
 
  - mean now uses true division and raises ValueError on an empty sequence.
  - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the
@@ -15,7 +9,13 @@
  Check the notes against the sample data.
 
 
- [+] Read 1 file, ran 1 command
+ Read the notes in the README first.
+
+ Read README.md:15
+
+ Then count the sample rows.
+
+ Ran wc -l data/sample.csv (1 line, 12s, finished just now)
 
 ── ⠸ Working (0s • esc to interrupt, ctrl+d to detach) ──────────────╮  ⣠⣴⠶⠶⣦⣄
                                                                      │  ⣿⣇ ⢤⣬⡻

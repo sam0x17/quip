@@ -140,7 +140,7 @@ impl Executor {
             .unwrap_or_default()
     }
 
-    async fn notes_access(&self, session: SessionId, edit: bool) -> bool {
+    pub(super) async fn notes_access(&self, session: SessionId, edit: bool) -> bool {
         let Ok(filter) = self.current_tool_filter(session).await else {
             return false;
         };

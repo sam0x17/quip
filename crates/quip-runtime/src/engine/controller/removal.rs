@@ -550,6 +550,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dflash_waits_for_the_active_request_and_can_only_refresh_its_own_generation() {
+        use super::super::SwapCheck;
+        use std::sync::atomic::Ordering;
+        let root = tempfile::tempdir().unwrap();
+        let routes = tracked(root.path());
+        let busy = routes
+            .route_model(SessionId::new(), None, false, FIRST, None)
+            .await
+            .unwrap();
+        let permit = busy.permit.clone().try_acquire_owned().unwrap();
+        busy.gate.as_ref().unwrap().check_dispatch().await.unwrap();
+        assert_eq!(routes.local_activity(), (1, 0));
+        let old = routes
+            .current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .activity
+            .clone();
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        old.dflash_ready.store(true, Ordering::Release);
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        assert!(!old.revoked.is_cancelled());
+        drop(permit);
+        assert_eq!(routes.local_activity(), (0, 1));
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        drop(busy);
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        routes.inventory().defer();
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        routes.stopped();
+        assert!(old.revoked.is_cancelled());
+        launch(&routes, 'b');
+        old.dflash_ready.store(true, Ordering::Release);
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        assert!(!routes.dflash_ready());
+    }
+
+    #[tokio::test]
     async fn a_single_run_cannot_lower_another_models_limit_across_relaunch() {
         let root = tempfile::tempdir().unwrap();
         let routes = tracked(root.path());

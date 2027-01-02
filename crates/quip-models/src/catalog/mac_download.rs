@@ -1,5 +1,5 @@
 use super::{
-    CASCADE_ID, CatalogEntry, ModelVariant,
+    CASCADE_ID, CatalogEntry, ModelVariant, PinnedArtifact, generation,
     quant::{QuantFormat, QuantTier, TierFile, TierFileRole},
 };
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
@@ -153,17 +153,68 @@ pub fn mac_remote_code_pins(entry: &CatalogEntry) -> Result<Vec<RemoteCodePin>, 
         .collect()
 }
 
+// Both Muse QAD targets share one separately verified companion. Updating
+// a target or adding the drafter must leave the other receipt valid.
+const DFLASH: PinnedArtifact = PinnedArtifact {
+    repository: "seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+    revision: "edab32ff17ed299d8ef0455c87f4a1867ac79a9f",
+    directory: Some("Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"),
+};
+
+/// Download size including the configuration and license files.
+pub const MAC_DFLASH_BYTES: u64 = 1_870_241_912;
+
+/// The QAT INT4 companion with BF16 scales applies only to the two
+/// reviewed QAD targets. The plain Uncensored build has different weights.
+pub fn mac_dflash(entry: &CatalogEntry) -> Option<PinnedArtifact> {
+    (*entry == generation::MUSE_STANDARD || *entry == generation::MUSE_QAD).then_some(DFLASH)
+}
+
+/// The weight digest matches both the pinned LFS object and the publisher's
+/// checksum list. Omit the conversion script and all other repository code.
+pub fn mac_dflash_manifest() -> Result<ArtifactManifest, DownloadError> {
+    manifest(
+        DFLASH,
+        [
+            SnapshotFile {
+                path: "LICENSE",
+                size: 11_358,
+                sha256: "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+            },
+            SnapshotFile {
+                path: "USAGE_POLICY.md",
+                size: 5_238,
+                sha256: "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af",
+            },
+            SnapshotFile {
+                path: "config.json",
+                size: 1_345,
+                sha256: "4e66a9ed2160bfbbbf13b582c80a3262d859effe35cd4ec01aca1f1fa9eb17c5",
+            },
+            SnapshotFile {
+                path: "model.safetensors",
+                size: 1_870_223_971,
+                sha256: "d2093dd69a3d4150b9b879321303320604ec0844db907b2812658c35f7fd382e",
+            },
+        ],
+    )
+}
+
 /// Build the verified-download manifest for the selected Mac catalog entry.
 /// Every URL uses the catalog's immutable revision.
 pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
-    let snapshot = pinned_snapshot(entry)?;
-    let pin = entry.mac_artifact;
+    manifest(entry.mac_artifact, pinned_snapshot(entry)?.files)
+}
+
+fn manifest(
+    pin: PinnedArtifact,
+    files: impl IntoIterator<Item = SnapshotFile<'static>>,
+) -> Result<ArtifactManifest, DownloadError> {
     let mut base = Url::parse("https://huggingface.co").expect("constant download origin");
     base.path_segments_mut()
         .expect("HTTPS supports path segments")
         .extend(pin.repository.split('/').chain(["resolve", pin.revision]));
-    let artifacts = snapshot
-        .files
+    let artifacts = files
         .into_iter()
         .map(|file| {
             let mut url = base.clone();
@@ -180,6 +231,50 @@ pub fn mac_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, D
 mod tests {
     use super::*;
     use crate::catalog::{MODEL_CATALOG, catalog_entry};
+
+    #[test]
+    fn only_the_two_pinned_muse_qad_targets_share_the_mac_drafter() {
+        let mut recipients = Vec::new();
+        for entry in MODEL_CATALOG {
+            if let Some(pin) = mac_dflash(entry) {
+                recipients.push(entry.id);
+                assert_eq!(pin, DFLASH);
+                assert_ne!(pin.directory, entry.mac_artifact.directory);
+                assert_ne!(pin.revision, entry.mac_artifact.revision);
+                let mut changed = *entry;
+                changed.mac_artifact.revision = "other";
+                assert_eq!(mac_dflash(&changed), None);
+            }
+        }
+        assert_eq!(
+            recipients,
+            [
+                "muse-glimmer-1-5-standard",
+                "muse-glimmer-1-5-qad-abliterated"
+            ]
+        );
+    }
+
+    #[test]
+    fn mac_drafter_has_its_own_verified_weights_and_no_repository_code() {
+        let manifest = mac_dflash_manifest().unwrap();
+        assert_eq!(manifest.total_bytes(), MAC_DFLASH_BYTES);
+        let files = manifest.artifacts();
+        assert_eq!(
+            files.iter().map(Artifact::path).collect::<Vec<_>>(),
+            [
+                "LICENSE",
+                "USAGE_POLICY.md",
+                "config.json",
+                "model.safetensors"
+            ]
+        );
+        assert_eq!(files[3].size(), 1_870_223_971);
+        assert_eq!(
+            files[3].sha256(),
+            "d2093dd69a3d4150b9b879321303320604ec0844db907b2812658c35f7fd382e"
+        );
+    }
 
     #[test]
     fn both_qwen_mac_snapshots_include_all_weights_and_runtime_files() {

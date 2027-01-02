@@ -92,7 +92,7 @@ On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-
 
 Run `quip models` for separate tables of installed models and available downloads. Each download has a command you can copy, such as `quip model download qwen4-standard`. Use `quip models verify` to check all local models offline, or `quip models verify qwen4-standard` to check just one.
 
-Open `/model`, highlight an available model with the arrow keys and press **d** to download it. The progress bar shows the transfer and verification. Choose **Switch this chat** after verification. If you already downloaded the model, select it under **Installed**. With `quip connect`, the remote host downloads and stores the files. Run Quip directly on that host to remove files.
+Open `/model`, highlight an available model with the arrow keys and press **d** to download it. The progress bar shows the transfer and verification. Choose **Switch this chat** after verification. If you already downloaded the model, select it under **Installed**. With `quip connect`, the remote host downloads and stores the files.
 
 To change the default instead, highlight a model under **Model** in `/settings`. Press **d** if it needs a download. After verification, return to the list, choose the model and save. Your other draft edits stay in the panel.
 
@@ -114,6 +114,8 @@ Allow about 17–21 GB of disk for Muse, 58–59 GB for Nano on Mac or 42–47 G
 
 These families need managed oMLX 0.8.9 or llama.cpp b13805. Choosing a downloaded model in `/model` prepares the engine on the host and switches only this chat. If the engine needs an upgrade, Quip downloads it and restarts the idle service. Your default stays the same. If the host is busy, try again after the active work finishes. Esc cancels the chat switch. An engine upgrade already underway can finish in the background.
 
+On Apple silicon, **Muse Glimmer 1.5 QAD** (standard and abliterated) supports [DFlash-2](https://huggingface.co/seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit). Existing selections use DFlash-2 by default. To change it for just one variant, open **/settings → Model**, highlight that variant, press **f** and save. The change applies when the service restarts. Turning it off keeps the draft files. When the managed engine has enough memory, it downloads a shared 1.87 GB draft model in the background and switches over after active requests finish. With `quip connect`, the remote Mac handles both downloads and runs the model. You can keep chatting with Muse if the draft download fails. Quip tries again on the next engine start.
+
 On an older Quip installation, rerun setup with your **existing default** to refresh the engine. For example, to keep Qwen4 Uncensored, run `quip setup --model qwen4-abliterated` on the Mac or `quip setup --linux-candidate --model qwen4-abliterated` on Linux, then select Muse in `/model`. Use `quip probe` to measure a suitable context on the host.
 
 To try [NVIDIA Nemotron Labs Cascade 3 30B A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B), select it under **Available** or run `quip model download nemotron-cascade-3`. This experimental option is text-only and offers **high** (thinking on) and **off**. Earlier images stay in the chat and appear as placeholders to Cascade. Allow about 33.6 GB of disk space for the Mac oQ8e weights or 19.9 GB for the default Linux Q3_K_M weights. Quip also recognizes the pinned Linux Q4_K_M weights (24.5 GB). Context requires additional memory. Qwen4 Uncensored remains the default.
@@ -124,7 +126,7 @@ If you choose **Stop** before the service answers, Quip withdraws the request. I
 
 After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. Once the managed engine lists the new default, chats following it switch on their next turn. A running turn keeps its model, and chats with their own selection keep it until you change it. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
 
-To review the files that would be removed, use `/model remove ID`. The initial selection is **Cancel**. To unregister a model and keep its files, run `quip model remove ID --keep-files`.
+In `/model`, highlight an installed model and press **x** or run `/model remove ID`. Check the host, location and estimated space freed, then choose **Yes** to remove it. **No** is selected initially. Over SSH this affects the remote host. Quip protects the default model, active work and shared files. To unregister a model and keep its files, run `quip model remove ID --keep-files`.
 
 Run `quip model install ID` to follow a service job, or add `--detach` to leave it running. `quip model jobs` shows job IDs for `quip model pause JOB`, `quip model resume JOB` and `quip model cancel JOB`. Cancel keeps downloaded files. With no running service, an interactive install can download in the terminal. A detached install requires the service.
 
@@ -220,7 +222,7 @@ While Quip works, press **Enter** or **Tab** to send a message. The agent gets y
 
 When the parent receives your message, it must reply in visible text before using a tool. This applies to a new prompt and to messages delivered during a task. It can reply and call a tool in the same response. If the model skips the reply, Quip discards the proposed calls and asks again within your retry limit. If it still skips the reply, the turn stops with an explanation.
 
-Between groups of tool calls, the default prompt asks the parent to share a finding or action and explain the next step in one short sentence. It can keep investigating as long as the checks are useful.
+On longer tasks, the default prompt asks the parent to give you a brief update every few tool calls. It should tell you what it found or changed and why the next step matters. During an investigation, it should explain which question it’s trying to answer. After four tool calls without an update, Quip reminds the parent on its next request. The reminder leaves the work running.
 
 You can keep talking during a tool call. Quip can move a shell command into a free background slot. When a tool stays in the foreground, the model can answer in text while the tool runs. Actions wait for the real result. If the tool finishes before the reply, the model answers with the result available. Private entry and user shell commands keep their own controls.
 
@@ -380,6 +382,8 @@ After a successful compaction, the footer shows `Compacted · awaiting count` un
 
 The token counters add up across the chat. `↑` counts uncached input, `↓` output, `R` tokens read from the prompt cache and `W` tokens written to it. For example, `R162M` means about 162 million cached tokens reused. The same prompt can count on every request. `CH` shows the percentage of the latest prompt served from cache. Open `/statistics` or `/session` for details.
 
+Thinking entries that fit in one or two lines stay open. Quip checks how the text wraps at your current terminal width. Longer entries show `[+] Thinking...` when collapsed. Press **Ctrl-T** to show all of them, or click a saved entry in fullscreen to open it.
+
 Completed steps show how long they took and when they finished. For example, `Thinking... (4m 32s, finished 3 hours ago)` uses the end of the thinking step. For older replies Quip uses the time it saved the reply. After a week, Quip shows the local date instead. Older messages without a recorded duration keep their original labels.
 
 The large Q and the Q beside the editor use the same Braille dots in every terminal. Dot spacing depends on your terminal and font. The compact two-row header uses blocks. Apple Terminal and iTerm2 use a continuous context bar. Ghostty keeps its rounded bar. With `quip connect`, the local terminal determines the bar style.
@@ -426,23 +430,27 @@ At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose th
 
 With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also offer the Claude models a chat in the current directory would list, as `claude/<id>`, by label, or through Claude Code's aliases with `--provider claude`. With `[providers.codex] enabled`, they offer the Codex models it would list, as `codex/<slug>` or by slug. Configured Claude and Codex logins also add their models to `/model`, listed by default but never selected: a chat stays on its model until you pick another, and `enabled = "off"` hides a provider. `/login` shows each provider's state and credential source and rechecks it. `quip provider list`, `quip provider show claude|codex` and `quip provider check [claude|codex]` report where a provider's endpoint, credential and models come from, by label only, and check the endpoint with one free models request. They exit 3 when the provider is unusable or off, 7 for a missing directory or chat, 8 for an unreachable endpoint and 9 for a rejected credential. A print-mode turn that an unusable provider blocks exits 3 with a typed `provider_unavailable` error. [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats), [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats) and [provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
 
-Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
+Quip compacts context automatically as a chat fills up. Use `/compact` to summarize older messages when the chat is idle or the turn is paused, blocked or interrupted. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. Automatic compaction keeps unanswered messages together, including steering and attached images. Summaries contain only text.
 
-In `/settings` → **Context policy**, **Reconstruction target** controls how much history Quip aims to keep after compaction. Auto uses one eighth of the chat window. For example, a 256K window targets 32,768 tokens. Set a smaller target to keep less history while leaving room for long tasks. Required messages can exceed the target. The footer also counts the system prompt, tools and reply. The setting applies to all chats on the host at their next turn. Clear it to restore Auto.
+After a turn stops, `/compact` leaves it stopped and keeps queued messages in order. Use `/run-resume` to continue the turn. If only a paused or blocked goal remains, use `/goal resume`. If a tool may already have changed something, resolve its outcome first.
+
+When a summary comes back empty or requests a tool, Quip gives the model up to two chances to correct that segment. A request to read the current chat’s `MEMORY.md` can receive a short, read-only preview when permissions and space allow. Quip never executes commands from a summary.
+
+In `/settings` → **Context policy**, **Reconstruction target** sets a hard limit on the estimated tokens in the summary and retained history together. Auto uses one eighth of the chat window (32,768 tokens at 256K). Quip caps a custom target at one quarter. The system prompt, tool definitions and next reply count separately. Changes apply to all chats on the host at their next turn. Clear the field to restore Auto.
+
+Quip uses spare room for quotes and observations. If a shorter summary could make the handoff fit, Quip retries up to three times, asking for less each time. If required messages and notices still won’t fit, Quip leaves the previous checkpoint and chat history intact. Raise **Reconstruction target** or choose a larger window in `/model` and try again.
 
 If you press **Enter** to send a message while `/compact` is finishing, check the editor. If it says **Draft not sent**, press **Enter** again when the chat is ready. Quip keeps the draft until you send or change it.
 
 Quip asks the summarizer to list each unfinished request under **Pending work**. A follow-up adds work unless you cancel or replace an earlier request. Quip can carry a listed task across later summaries that omit it, subject to the available space. If the full list is too long, Quip reserves room for task keys first. When a long recap crowds out those keys, Quip can ask for a shorter summary of the same messages. It gives the active task first claim on the remaining space for details, including the last verified result and the next unfinished step. If an open task description exceeds 1,024 bytes or would crowd out other tasks, a reminder to check `read_history` can take its place. The summarizer should close a task only after checking the result or when you explicitly cancel or replace it. To remove a task during compaction, Quip checks that your cancellation matches a standalone message. This keeps a line in a pasted transcript from cancelling earlier work. If you mix a cancellation with other instructions, the task may stay on the list. Quip keeps reported outcomes for review when space permits. A summary can miss a task or get its status wrong.
 
-Quip asks the summarizer to keep established project decisions under **Project facts**, including what each integration handles and where to verify it. When space permits, Quip carries these short entries forward if a later summary skips them. A correction replaces the entry for that use, and a retirement removes it. The summary can still be wrong. Quip keeps selected earlier user messages in order. It reserves space for the first short message even when the chat starts with a large paste.
+Quip asks the summarizer to keep established project decisions under **Project facts**, including what each integration handles and where to verify it. When space permits, Quip carries these short entries forward if a later summary skips them. A correction replaces the entry for that use, and a retirement removes it. The summary can still be wrong. When quoting earlier messages, Quip preserves their order and favors the first short message even if the chat starts with a large paste.
 
 If a report sounds wrong, try “Find the original monitor reading and show me which command produced that result.” The agent can use `read_history` to search the current branch back to its first saved message, across any number of compactions. It can look up individual readings even when the terminal groups them, match calls with results, page through saved text output and reopen attached images. Looking up a command never runs it again. Hidden reasoning, deleted content and other chats stay outside this search.
 
 You can ask the chat to remember a standing rule, such as “Always include the test command in reports.” The handoff keeps **Standing user instructions** separate from project facts. Give corrections or ask the chat to drop a rule in ordinary language. Quip checks for exact wording at the start of your message. Put new or corrected rules before unrelated tasks. To withdraw a rule, send the withdrawal on its own. This helps Quip distinguish instructions from pasted examples. A rule stays in this chat and grants no extra permissions. The original messages remain in its history.
 
-Quip also tries to keep recent exchanges intact. At 512K and above, the automatic budget for recent messages is 32,768 tokens, including up to three tool calls with their results. Smaller windows keep less. Change **Context policy** in `/settings` to adjust the budgets. When the model runs out of memory, Quip can summarize the entire exchange to make room.
-
-The prompt asks for a concise handoff without a word or token target. For large merges, the model can use spare space up to its usual reply limit. Quip retries incomplete summaries before it replaces a checkpoint.
+Quip also tries to keep recent exchanges intact. At 512K and above, the default budget for recent messages is 32,768 tokens, including up to three tool calls with their results. Smaller windows keep less. Change **Context policy** in `/settings` to adjust the budgets. Quip can summarize more of the exchange to recover from a memory error.
 
 Existing saved chats get a one-time **Quip update** on their next ordinary step. It explains the new handoff and scheduling guidance. Opening a chat does not start a turn or change its timers.
 
@@ -465,10 +473,12 @@ limits the size of that request, including room for the answer. Your main
 chat keeps its whole window. Reviews take extra inference time.
 
 The observer sees a short version of the conversation with tool names,
-counts and recent outcomes. It can tell when an edit returned an error.
-It can ask for more parent context and search this chat's memory
-when file access permits. It cannot run a command, expand tool output, see
-hidden reasoning, or start another agent.
+counts and recent outcomes. It also sees progress from the parent’s saved
+Thinking entries, even when you collapse them. This helps it recognize
+useful research between replies. It checks tool outcomes to tell whether
+an edit succeeded. It can ask for more parent context and search this
+chat’s memory when file access permits. It cannot run a command, expand
+tool output or start another agent. Provider-sealed entries stay private.
 
 Observer checks progress after three groups of tools finish and reviews
 the proposed final answer. If the parent repeats itself or misses a

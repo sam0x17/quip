@@ -1,8 +1,11 @@
 use super::OmlxError;
-use crate::{capacity::plan::instances::mac_budget_with_reserve, settings::ManagedOmlxSettings};
+use crate::{
+    capacity::plan::{InstanceCost, instances::mac_budget_with_reserve},
+    settings::ManagedOmlxSettings,
+};
 use quip_models::catalog::{
-    CASCADE_FAMILY, CatalogEntry, MUSE_FAMILY, NANO_FAMILY, QWEN4_FAMILY, catalog_entry,
-    mac_remote_code_pins,
+    CASCADE_FAMILY, CatalogEntry, MAC_DFLASH_BYTES, MUSE_FAMILY, NANO_FAMILY, QWEN4_FAMILY,
+    catalog_entry, mac_dflash, mac_remote_code_pins,
 };
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use serde_json::{Value, json};
@@ -85,6 +88,7 @@ pub struct PreparedOmlx {
     /// The instance directory under `models` of each alias, which oMLX
     /// names the model by in its admin routes, in the same order.
     pub(super) directories: Vec<String>,
+    pub(super) draft: DraftState,
     pub(super) limits: LaunchLimits,
     pub(super) port: NonZeroU16,
     pub(super) api_key: String,
@@ -295,6 +299,24 @@ impl StagedModel<'_> {
         }
     }
 
+    /// Production loads one catalog model at a time. All of that model's
+    /// copies can be busy, each with its own drafter. Keep the full context
+    /// and the process guard unchanged. Allow an extra GiB per copy for
+    /// the drafter's 2,048-token ring and verification buffers.
+    fn fits_dflash(&self, budget: u64) -> bool {
+        let target = InstanceCost::mac_estimate(self.entry.id);
+        let bytes = target
+            .resident_bytes
+            .saturating_add(
+                target
+                    .bytes_per_token
+                    .saturating_mul(u64::from(self.context_tokens)),
+            )
+            .saturating_add(MAC_DFLASH_BYTES)
+            .saturating_add(GIB);
+        bytes.saturating_mul(u64::from(self.instances.get())) <= budget
+    }
+
     /// Each instance of the model, the first serving [`Self::alias`] and,
     /// for the generation's default model, being oMLX's default. Every
     /// instance shares the model's settings, sampled at its default
@@ -367,12 +389,42 @@ impl StagedModel<'_> {
     }
 }
 
+/// Hold per-model choices even while the companion is absent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DraftConfig<'a> {
+    pub(super) preferences: &'a std::collections::BTreeMap<String, bool>,
+    pub(super) weights: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DraftState {
+    Disabled,
+    Download,
+    Staged,
+}
+
+impl DraftState {
+    /// A staged draft may be incompatible with the local engine. Only
+    /// retry a failed activation after the child has been reaped.
+    pub(super) fn try_ordinary_launch(self, error: &OmlxError) -> bool {
+        self == Self::Staged
+            && matches!(
+                error,
+                OmlxError::StartupExit | OmlxError::MissingAliases | OmlxError::StartupTimeout
+            )
+    }
+}
+
 /// What a staged generation is for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Staging<'a> {
     /// A production server: the configured idle timeout, and oMLX's SSD
     /// cache in `cache`, or its default directory without one.
-    Production { cache: Option<&'a Path> },
+    Production {
+        cache: Option<&'a Path>,
+        /// The separately verified companion for the pinned Muse QAD models.
+        dflash: Option<DraftConfig<'a>>,
+    },
     /// A capacity probe's server. oMLX's idle timeout is off, so the model
     /// cannot unload between probe steps. Everything that sets what oMLX
     /// allocates matches production, so the probe measures what production
@@ -412,7 +464,10 @@ impl OmlxConfig {
         self.stage_with_others(
             base,
             host_memory_bytes,
-            Staging::Production { cache: None },
+            Staging::Production {
+                cache: None,
+                dflash: None,
+            },
             false,
             &reviewed,
             &others,
@@ -607,10 +662,22 @@ impl OmlxConfig {
         let model_path = model_directory.to_str().ok_or(OmlxError::Invalid(
             "the oMLX model discovery path must be valid UTF-8",
         ))?;
-        let cache = match staging {
-            Staging::Production { cache } => cache.map(Path::to_path_buf),
-            Staging::Probe => Some(base.join(PROBE_CACHE_DIRECTORY)),
+        let (cache, dflash) = match staging {
+            Staging::Production { cache, dflash } => (cache.map(Path::to_path_buf), dflash),
+            Staging::Probe => (Some(base.join(PROBE_CACHE_DIRECTORY)), None),
         };
+        // A checked multi-row scheduler was measured without a drafter.
+        // Never pass a remote ID or a missing local draft to the loader.
+        let dflash = dflash.filter(|_| rows.is_none());
+        let draft_weights = dflash
+            .and_then(|config| config.weights)
+            .filter(|path| path.is_absolute() && !path.is_symlink())
+            .filter(|path| {
+                ["config.json", "model.safetensors"].iter().all(|name| {
+                    fs::symlink_metadata(path.join(name)).is_ok_and(|meta| meta.is_file())
+                })
+            })
+            .and_then(Path::to_str);
         let cache = cache
             .as_deref()
             .map(|path| {
@@ -634,6 +701,7 @@ impl OmlxConfig {
             budget: mac_budget_with_reserve(host_memory_bytes, reserve),
             windows: Vec::new(),
         };
+        let mut draft_state = DraftState::Disabled;
         type Slots = (Vec<String>, Vec<String>, Vec<String>);
         let result: Result<Slots, OmlxError> = (|| {
             let stage = File::from(
@@ -657,8 +725,39 @@ impl OmlxConfig {
                 json!(limits.budget as f64 / GIB as f64);
             let mut options = serde_json::Map::new();
             let (mut aliases, mut served, mut directories) = (Vec::new(), Vec::new(), Vec::new());
+            let mut version = 3;
             for (staged, weights) in &models {
-                for instance in staged.instances() {
+                let draft = dflash.and_then(|config| {
+                    let pin = mac_dflash(staged.entry)?;
+                    if config.preferences.get(staged.entry.id) == Some(&false)
+                        || !staged.fits_dflash(limits.budget)
+                    {
+                        return None;
+                    }
+                    if let Some(path) = draft_weights {
+                        draft_state = DraftState::Staged;
+                        Some((path, pin.revision))
+                    } else {
+                        draft_state = DraftState::Download;
+                        None
+                    }
+                });
+                for mut instance in staged.instances() {
+                    if let Some((path, revision)) = draft {
+                        // oMLX migrates settings older than v4 by dropping
+                        // the quantization opt-out and verification mode.
+                        version = 4;
+                        instance.settings["mtp_enabled"] = json!(false);
+                        instance.settings["dflash_enabled"] = json!(true);
+                        instance.settings["dflash_draft_model"] = json!(path);
+                        instance.settings["dflash_draft_quant_enabled"] = json!(false);
+                        instance.settings["dflash_verify_mode"] = json!("adaptive");
+                        instance.settings["dflash_block_size"] = json!(8);
+                        // Prefix-cache entries with and without draft features
+                        // need distinct discovery IDs. The public alias stays fixed.
+                        instance.directory.push_str("-dflash-");
+                        instance.directory.push_str(revision);
+                    }
                     if aliases.contains(&instance.alias) {
                         return Err(OmlxError::Invalid(
                             "two staged oMLX models would share an alias",
@@ -674,12 +773,10 @@ impl OmlxConfig {
                 }
             }
 
-            // Both managed releases read schema 3. Schema 4 only removes
-            // obsolete DFlash options that Quip never writes.
             write_json(
                 &stage,
                 "model_settings.json",
-                &json!({"version": 3, "models": options}),
+                &json!({"version": version, "models": options}),
             )?;
             let mut cache_settings = capacity["cache"].clone();
             cache_settings["ssd_cache_dir"] = json!(cache);
@@ -720,6 +817,7 @@ impl OmlxConfig {
         }
         let (aliases, models, directories) = result?;
         Ok(PreparedOmlx {
+            draft: draft_state,
             limits,
             aliases,
             models,
@@ -873,7 +971,10 @@ mod tests {
         config.stage_as(
             base,
             host_memory_bytes,
-            Staging::Production { cache: None },
+            Staging::Production {
+                cache: None,
+                dflash: None,
+            },
             false,
             &reviewed(config),
         )
@@ -996,7 +1097,10 @@ mod tests {
                 .stage_with_others(
                     &state.join(if default { "primary" } else { "additional" }),
                     128 * GIB,
-                    Staging::Production { cache: None },
+                    Staging::Production {
+                        cache: None,
+                        dflash: None,
+                    },
                     true,
                     &reviewed(&config),
                     &[ReviewedCode::fixture(
@@ -1098,6 +1202,209 @@ mod tests {
         }
     }
 
+    fn draft_fixture(root: &Path) -> PathBuf {
+        let path = root.join("verified draft");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("config.json"), b"{}").unwrap();
+        fs::write(path.join("model.safetensors"), b"fixture").unwrap();
+        path
+    }
+
+    #[test]
+    fn muse_dflash_stages_only_the_eligible_targets_and_keeps_their_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let draft = draft_fixture(root.path());
+        let mut config = fixture(root.path());
+        config.model_id = "muse-glimmer-1-5-qad-abliterated".into();
+        config.instances = NonZeroU32::new(2).unwrap();
+        let mut reviews = Vec::new();
+        for id in [
+            "muse-glimmer-1-5-standard",
+            "muse-glimmer-1-5-abliterated",
+            "mistral-5-nano-standard",
+        ] {
+            let weights = root.path().join(id);
+            fs::create_dir(&weights).unwrap();
+            fs::write(weights.join("config.json"), b"{}").unwrap();
+            reviews.push(ReviewedCode::of(catalog_entry(id).unwrap()).unwrap());
+            config.others.push(OmlxModel {
+                model_id: id.into(),
+                weights,
+                context_tokens: 65_536,
+            });
+        }
+        let ordinary = config.stage(&state.join("ordinary"), 256 * GIB).unwrap();
+        let prepared = config
+            .stage_with_others(
+                &state.join("accelerated"),
+                256 * GIB,
+                Staging::Production {
+                    cache: None,
+                    dflash: Some(DraftConfig {
+                        weights: Some(&draft),
+                        preferences: &std::collections::BTreeMap::new(),
+                    }),
+                },
+                false,
+                &reviewed(&config),
+                &reviews,
+            )
+            .unwrap();
+        assert_eq!(ordinary.draft, DraftState::Disabled);
+        assert_eq!(prepared.draft, DraftState::Staged);
+        assert!(prepared.draft.try_ordinary_launch(&OmlxError::StartupExit));
+        assert!(
+            prepared
+                .draft
+                .try_ordinary_launch(&OmlxError::MissingAliases)
+        );
+        assert!(
+            !prepared
+                .draft
+                .try_ordinary_launch(&OmlxError::ShutdownTimeout)
+        );
+        assert!(
+            !prepared
+                .draft
+                .try_ordinary_launch(&OmlxError::ForeignListener)
+        );
+        assert!(!ordinary.draft.try_ordinary_launch(&OmlxError::StartupExit));
+        assert_eq!(prepared.models(), ordinary.models());
+        assert_eq!(prepared.aliases(), ordinary.aliases());
+        assert_eq!(prepared.limits.windows, ordinary.limits.windows);
+        assert_eq!(prepared.limits.budget, ordinary.limits.budget);
+        assert_eq!(fs::read_dir(&prepared.model_directory).unwrap().count(), 5);
+        // A peer can opt out without disabling the shared draft for the primary.
+        let preferences =
+            std::collections::BTreeMap::from([("muse-glimmer-1-5-standard".into(), false)]);
+        let mixed = config
+            .stage_with_others(
+                &state.join("mixed"),
+                256 * GIB,
+                Staging::Production {
+                    cache: None,
+                    dflash: Some(DraftConfig {
+                        weights: Some(&draft),
+                        preferences: &preferences,
+                    }),
+                },
+                false,
+                &reviewed(&config),
+                &reviews,
+            )
+            .unwrap();
+        assert_eq!(mixed.directories[..2], prepared.directories[..2]);
+        assert_eq!(mixed.directories[2..], ordinary.directories[2..]);
+        let before = read_json(ordinary.base.join("model_settings.json"));
+        let after = read_json(prepared.base.join("model_settings.json"));
+        assert_eq!(before["version"], 3);
+        assert_eq!(after["version"], 4);
+        for (index, key) in prepared.directories.iter().enumerate() {
+            let old_key = &ordinary.directories[index];
+            let mut expected = before["models"][old_key].clone();
+            assert!(expected.get("dflash_enabled").is_none());
+            if index < 3 {
+                let entry = catalog_entry(&prepared.models[index]).unwrap();
+                let pin = mac_dflash(entry).unwrap();
+                assert_eq!(key, &format!("{old_key}-dflash-{}", pin.revision));
+                assert_eq!(expected["mtp_enabled"], false);
+                expected["dflash_enabled"] = json!(true);
+                expected["dflash_draft_model"] = json!(draft);
+                expected["dflash_draft_quant_enabled"] = json!(false);
+                expected["dflash_verify_mode"] = json!("adaptive");
+                expected["dflash_block_size"] = json!(8);
+            } else {
+                assert_eq!(key, old_key);
+            }
+            assert_eq!(after["models"][key], expected);
+        }
+    }
+
+    #[test]
+    fn muse_dflash_falls_back_for_missing_drafts_probes_and_checked_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.model_id = "muse-glimmer-1-5-standard".into();
+        config.context_tokens = 65_536;
+        let draft = draft_fixture(root.path());
+        let stage = |name: &str, staging, rows| {
+            let prepared = config
+                .stage_generation(
+                    &state.join(name),
+                    (128 * GIB, DEFAULT_RESERVE),
+                    staging,
+                    false,
+                    (&reviewed(&config), &[]),
+                    rows,
+                )
+                .unwrap();
+            read_json(prepared.base.join("model_settings.json"))
+        };
+        for (name, enabled, expected) in [
+            ("opt-out", false, DraftState::Disabled),
+            ("pending", true, DraftState::Download),
+        ] {
+            let preferences =
+                std::collections::BTreeMap::from([(config.model_id.clone(), enabled)]);
+            let prepared = config
+                .stage_generation(
+                    &state.join(name),
+                    (128 * GIB, DEFAULT_RESERVE),
+                    Staging::Production {
+                        cache: None,
+                        dflash: Some(DraftConfig {
+                            weights: None,
+                            preferences: &preferences,
+                        }),
+                    },
+                    false,
+                    (&reviewed(&config), &[]),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(prepared.draft, expected);
+            assert!(!prepared.draft.try_ordinary_launch(&OmlxError::StartupExit));
+        }
+        let ordinary = stage("probe", Staging::Probe, None);
+        assert_eq!(ordinary["version"], 3);
+        let production = Staging::Production {
+            cache: None,
+            dflash: Some(DraftConfig {
+                weights: Some(&draft),
+                preferences: &std::collections::BTreeMap::new(),
+            }),
+        };
+        let rows = crate::capacity::elastic::rows_check::Rows::new(2, 65_536).unwrap();
+        assert_eq!(stage("rows", production, Some(rows)), ordinary);
+        assert_eq!(stage("available", production, None)["version"], 4);
+        let weight = draft.join("model.safetensors");
+        fs::remove_file(&weight).unwrap();
+        assert_eq!(stage("missing", production, None), ordinary);
+        symlink(draft.join("config.json"), &weight).unwrap();
+        assert_eq!(stage("linked", production, None), ordinary);
+    }
+
+    #[test]
+    fn muse_dflash_prices_the_drafter_and_context_for_each_copy() {
+        let entry = catalog_entry("muse-glimmer-1-5-standard").unwrap();
+        let staged = StagedModel {
+            entry,
+            default: true,
+            instances: NonZeroU32::new(2).unwrap(),
+            context_tokens: 262_144,
+            output_tokens: 32_768,
+            qwen4_ple_ssd_offload: false,
+            trust_remote_code: false,
+        };
+        let cost = InstanceCost::mac_estimate(entry.id);
+        let target = cost.resident_bytes + cost.bytes_per_token * u64::from(staged.context_tokens);
+        let total = 2 * (target + MAC_DFLASH_BYTES + GIB);
+        assert!(!staged.fits_dflash(total - 1));
+        assert!(staged.fits_dflash(total));
+    }
+
     /// Stand-in weights for the standard Qwen model.
     fn other_model(root: &Path, context_tokens: u32) -> (OmlxModel, ReviewedCode) {
         let entry = catalog_entry("qwen4-standard").unwrap();
@@ -1130,7 +1437,10 @@ mod tests {
             .stage_with_others(
                 &state.join("two models"),
                 256 * GIB,
-                Staging::Production { cache: None },
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
                 true,
                 &reviewed(&config),
                 std::slice::from_ref(&other_reviewed),
@@ -1190,7 +1500,10 @@ mod tests {
                 others,
             )
         };
-        let production = Staging::Production { cache: None };
+        let production = Staging::Production {
+            cache: None,
+            dflash: None,
+        };
 
         assert!(matches!(
             stage_two(&config, production, &[]),
@@ -1316,7 +1629,13 @@ mod tests {
             )
         };
         for (name, kind) in [
-            ("production", Staging::Production { cache: None }),
+            (
+                "production",
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
+            ),
             ("probe", Staging::Probe),
         ] {
             let prepared = stage(name, kind, 50).unwrap();
@@ -1336,7 +1655,13 @@ mod tests {
         let mut entry = *catalog_entry(DEFAULT_MODEL_ID).unwrap();
         entry.mac_profile.inference_slots = rows.count.into();
         for (name, kind) in [
-            ("production", Staging::Production { cache: None }),
+            (
+                "production",
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
+            ),
             ("probe", Staging::Probe),
         ] {
             let prepared = config
@@ -1441,7 +1766,10 @@ mod tests {
             .stage_as(
                 &state.join("offload"),
                 256 * GIB,
-                Staging::Production { cache: None },
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
                 true,
                 &reviewed(&config),
             )
@@ -1519,6 +1847,7 @@ mod tests {
                 128 * GIB,
                 Staging::Production {
                     cache: Some(&cache),
+                    dflash: None,
                 },
                 true,
                 &reviewed(&config),
@@ -1664,6 +1993,7 @@ mod tests {
             } else {
                 Staging::Production {
                     cache: Some(&cache),
+                    dflash: None,
                 }
             };
             let prepared = config
@@ -1846,7 +2176,10 @@ mod tests {
                 .stage_as(
                     &state.join("changed"),
                     256 * GIB,
-                    Staging::Production { cache: None },
+                    Staging::Production {
+                        cache: None,
+                        dflash: None,
+                    },
                     false,
                     &pinned,
                 )
@@ -1874,7 +2207,10 @@ mod tests {
             .stage_as(
                 &state.join("repaired"),
                 256 * GIB,
-                Staging::Production { cache: None },
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
                 false,
                 &pinned,
             )
@@ -1903,7 +2239,10 @@ mod tests {
             .stage_as(
                 &state.join("none"),
                 256 * GIB,
-                Staging::Production { cache: None },
+                Staging::Production {
+                    cache: None,
+                    dflash: None,
+                },
                 false,
                 &none,
             )
@@ -1925,7 +2264,10 @@ mod tests {
                     config.stage_as(
                         &state.join(name),
                         256 * GIB,
-                        Staging::Production { cache: None },
+                        Staging::Production {
+                            cache: None,
+                            dflash: None
+                        },
                         false,
                         &code,
                     ),

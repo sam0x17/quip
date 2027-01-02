@@ -779,6 +779,12 @@ fn cascade_and_qwen_keep_their_own_names_and_effort_choices_when_switching() {
     assert!(panel_text(&app, 110).contains("→ ●off"));
     press(&mut app, KeyCode::Esc);
     assert_eq!(panel_text(&app, 110), list);
+    // Cancelling effort selection returns focus to the unfinished search.
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(
+        app.models.modal.as_ref().unwrap().search.text(),
+        format!("{ID}x")
+    );
     press(&mut app, KeyCode::Esc);
     assert!(rx.try_recv().is_err());
 

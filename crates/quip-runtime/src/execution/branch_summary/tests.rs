@@ -33,6 +33,43 @@ async fn manual_summary_rejects_lost_protection_after_provider_work() {
 const MODEL: &str = "qwen4-abliterated";
 const CHAT: &str = "/v1/chat/completions";
 
+#[tokio::test]
+async fn manual_compaction_reads_only_authorized_parent_memory() {
+    let fixture = Fixture::new().await;
+    let run = fixture.begin().await;
+    let session = run.session_id;
+    let child = crate::execution::tests::coordinated_child(&fixture, &run).await;
+    let coordination = &fixture.supervisor.coordination;
+    for (id, text) in [(session, "Parent note"), (child, "Child note")] {
+        let working = coordination.memory.working(id).unwrap();
+        std::fs::write(working.path(), text).unwrap();
+        working.flush().unwrap();
+    }
+    let vault = quip_secrets::active::Vault::default();
+    let key = quip_types::secret_use::Reference::new(CommandId::new(), std::num::NonZeroU64::MIN);
+    let secrets =
+        Arc::new(quip_agent::redact::SecretRedactor::default().with_active(vault.filter()));
+    let read = |id| read_memory(&fixture.journal, coordination, id, &secrets, None);
+    assert_eq!(read(session).await.as_deref(), Some("Parent note"));
+    assert_eq!(read(child).await, None);
+    vault.insert_bytes(key.clone(), b"fixture").unwrap();
+    assert_eq!(read(session).await, None);
+    assert!(vault.clear(&key));
+    assert_eq!(read(session).await.as_deref(), Some("Parent note"));
+    fixture
+        .command(Command::SetChatTools {
+            session_id: session,
+            expected_revision: 0,
+            flags: ToolFlags {
+                exclude: vec!["read".into()],
+                ..ToolFlags::default()
+            },
+        })
+        .await;
+    assert_eq!(read(session).await, None);
+    assert_eq!(coordination.memory.read(session).unwrap(), "Parent note");
+}
+
 async fn start(branch: bool) -> (Fixture, TcpListener, SummaryRequest) {
     start_with_settings(branch, None).await
 }
@@ -218,6 +255,74 @@ async fn finish(supervisor: &mut Supervisor, request: SummaryRequest) -> ServerR
         .summary(request, false, false, None)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn manual_compaction_supplies_notes_only_on_the_requested_retry() {
+    timeout(Duration::from_secs(5), async {
+        let (mut fixture, listener, request) = start(false).await;
+        let session = request.session_id();
+        let notes = fixture
+            .supervisor
+            .coordination
+            .memory
+            .working(session)
+            .unwrap();
+        let marker = "Orchard review is on Thursday";
+        std::fs::write(notes.path(), marker).unwrap();
+        notes.flush().unwrap();
+        let (count, _) = receive(&listener, "/v1/tokenize").await;
+        reply(
+            count,
+            "200 OK",
+            "application/json",
+            r#"{"count":3,"tokens":[1,2,3],"max_model_len":65536}"#,
+        )
+        .await;
+        let (first, body) = receive(&listener, CHAT).await;
+        assert!(!body["messages"].to_string().contains(marker));
+        let event = json!({"choices":[{
+            "index": 0,
+            "delta": {"tool_calls":[{
+                "index":0, "id":"call_notes", "type":"function",
+                "function":{"name":"read","arguments":r#"{"path":"MEMORY.md"}"#}
+            }]},
+            "finish_reason":"tool_calls"
+        }]});
+        reply(
+            first,
+            "200 OK",
+            "text/event-stream",
+            &format!("data: {event}\n\ndata: [DONE]\n\n"),
+        )
+        .await;
+        let (retry, body) = receive(&listener, CHAT).await;
+        assert!(body["messages"].to_string().contains(marker));
+        assert!(body["tools"].is_null() || body["tools"] == json!([]));
+        answer(retry, "Prior work.", "stop").await;
+        let (second, body) = receive(&listener, CHAT).await;
+        assert!(!body["messages"].to_string().contains(marker));
+        answer(second, "Continue the review.", "stop").await;
+        let status = finish(&mut fixture.supervisor, request).await;
+        assert!(
+            matches!(
+                status,
+                ServerResult::Compaction(CompactionStatus::Completed(_))
+            ),
+            "{status:?}"
+        );
+        assert_eq!(
+            fixture
+                .supervisor
+                .coordination
+                .memory
+                .read(session)
+                .unwrap(),
+            marker
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

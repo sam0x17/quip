@@ -10,7 +10,7 @@ pub(crate) mod prepare;
 
 use live::{Rest, Saved, Unapplied};
 use machine::Machine;
-use quip_models::catalog::MODEL_CATALOG;
+use quip_models::catalog::{MODEL_CATALOG, catalog_entry, mac_dflash};
 use quip_runtime::{
     Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings, SettingsError,
     SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
@@ -477,6 +477,19 @@ fn fixed_rows(settings: &Settings) -> Option<FixedRows> {
     })
 }
 
+/// Older clients omit this field. Validate the keys the editor did send
+/// against the service's backend and catalog before changing any setting.
+pub(crate) fn validate_dflash(omlx: bool, edit: &Draft) -> Result<(), &'static str> {
+    if edit
+        .dflash
+        .keys()
+        .any(|id| !omlx || catalog_entry(id).and_then(mac_dflash).is_none())
+    {
+        return Err("DFlash-2 requires a supported Muse QAD model on managed oMLX.");
+    }
+    Ok(())
+}
+
 /// The editor's view of saved settings.
 fn draft(settings: &Settings) -> Draft {
     let (model_alias, managed_omlx) = match &settings.execution {
@@ -507,6 +520,14 @@ fn draft(settings: &Settings) -> Draft {
         gpus: gpus::draft(settings),
         model_alias,
         managed_omlx,
+        dflash: match &settings.execution {
+            ExecutionSettings::ManagedOmlx(mac) => MODEL_CATALOG
+                .iter()
+                .filter(|entry| mac_dflash(entry).is_some())
+                .map(|entry| (entry.id.to_owned(), mac.dflash_enabled(entry.id)))
+                .collect(),
+            _ => Default::default(),
+        },
         fixed_rows: fixed_rows(settings),
         external_inference_slots: match &settings.execution {
             ExecutionSettings::ExternalQwen(external) => {
@@ -865,6 +886,10 @@ impl EditSession {
 
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
         let (_, mut settings) = self.baseline();
+        validate_dflash(
+            matches!(settings.execution, ExecutionSettings::ManagedOmlx(_)),
+            draft,
+        )?;
         gpus::apply(&mut settings, draft.gpus.as_ref())?;
         if let Some(rows) = draft.fixed_rows
             && rows.remove
@@ -907,6 +932,13 @@ impl EditSession {
                 managed.os_reserve_percent = reserve;
                 managed.model.clone_from(model);
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
+                for (id, &enabled) in &draft.dflash {
+                    if enabled {
+                        managed.dflash.remove(id);
+                    } else {
+                        managed.dflash.insert(id.clone(), false);
+                    }
+                }
                 match preferences.memory {
                     MemoryMode::Resident => managed.qwen4_ple_ssd_offload = false,
                     MemoryMode::SsdPle => managed.qwen4_ple_ssd_offload = true,
@@ -4426,6 +4458,59 @@ enabled = true
             execution: ExecutionSettings::ManagedOmlx(managed),
             ..Settings::default()
         }
+    }
+
+    #[tokio::test]
+    async fn dflash_edits_restart_only_for_changed_preferences_and_keep_the_default_model() {
+        let standard = "muse-glimmer-1-5-standard";
+        let other = "muse-glimmer-1-5-qad-abliterated";
+        let (_root, session, saved) = saved_session(omlx_settings(None));
+        let mut edit = draft(&saved.settings);
+        assert_eq!(edit.dflash.len(), 2);
+        assert!(edit.dflash[standard] && edit.dflash[other]);
+        assert_eq!(session.candidate(&edit).unwrap(), saved.settings);
+
+        edit.dflash.insert(other.into(), false);
+        let disabled = session.candidate(&edit).unwrap();
+        let mut expected = saved.settings.clone();
+        let ExecutionSettings::ManagedOmlx(mac) = &mut expected.execution else {
+            unreachable!()
+        };
+        mac.dflash.insert(other.into(), false);
+        assert_eq!(disabled, expected);
+        let pending =
+            quip_runtime::settings::apply::restart_pending(&saved.settings, &disabled).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].starts_with("execution.dflash"));
+
+        session.persist(Some(disabled)).await.unwrap();
+        let saved = session.store.load().unwrap();
+        let mut edit = draft(&saved.settings);
+        assert!(edit.dflash[standard] && !edit.dflash[other]);
+        // An editor that doesn't know about a particular target cannot reset it.
+        edit.dflash.remove(other);
+        assert_eq!(session.candidate(&edit).unwrap(), saved.settings);
+        edit.dflash.insert(other.into(), true);
+        let enabled = session.candidate(&edit).unwrap();
+        let ExecutionSettings::ManagedOmlx(mac) = &enabled.execution else {
+            unreachable!()
+        };
+        assert!(mac.dflash.is_empty());
+        assert_eq!(edit.model_alias.as_deref(), Some(mac.model.as_str()));
+        edit.dflash.insert("qwen4-standard".into(), true);
+        assert!(session.candidate(&edit).is_err());
+        session.persist(Some(enabled)).await.unwrap();
+        let restored = session.store.load().unwrap();
+        assert_eq!(restored.settings.execution, omlx_settings(None).execution);
+
+        let (_root, session, saved) = saved_session(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        });
+        let mut edit = draft(&saved.settings);
+        assert!(edit.dflash.is_empty());
+        edit.dflash.insert(other.into(), false);
+        assert!(session.candidate(&edit).is_err());
     }
 
     #[test]

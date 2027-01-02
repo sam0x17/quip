@@ -1728,7 +1728,7 @@ impl ProbeHost for DaemonHost {
             script.before_launch().await;
         }
         managed
-            .relaunch_checked(&paths, models.as_deref(), expected.as_ref(), saved)
+            .relaunch_checked(&paths, models.as_deref(), expected.as_ref(), saved, false)
             .await
             .map_err(|error| error.to_string())
     }

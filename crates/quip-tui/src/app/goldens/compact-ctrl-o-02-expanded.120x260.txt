@@ -1,7 +1,7 @@
- Run the tests and fix whatever is broken in src/calc.py.
 
 
- Thinking...
+ The user wants the tests run and calc.py fixed. I should look at the layout first: list the directory, read the
+ calculator module and the README.
 
  I'll look around the project first.
 
@@ -28,7 +28,7 @@
  read README.md
 
 
- Thinking...
+ calc.mean uses // and round_money truncates with int(). Let me run the verbose runner.
 
  Now let me run the test suite.
 
@@ -236,7 +236,7 @@
  edge cases passed
 
 
- Thinking...
+ All 56 checks pass and the edge cases pass. Summarize the two bugs and the fix.
 
  Fixed both bugs in src/calc.py and added edge-case tests.
 

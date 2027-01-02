@@ -28,7 +28,7 @@ fn chat(role: Role) -> (App, String) {
     if role == Role::Assistant {
         msg.content = vec![
             ContentBlock::Thinking {
-                text: "private thought".into(),
+                text: "private thought\n\nMore detail.\n\nLast paragraph.".into(),
                 seal: None,
             },
             ContentBlock::TextBlob {

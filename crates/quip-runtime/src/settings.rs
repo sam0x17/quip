@@ -676,6 +676,9 @@ pub struct ManagedOmlxSettings {
     /// Read Qwen4's PLE rows from the model files to reduce memory residency.
     #[serde(default, skip_serializing_if = "is_false")]
     pub qwen4_ple_ssd_offload: bool,
+    /// Per-target DFlash-2 overrides. Unspecified eligible targets opt in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dflash: BTreeMap<String, bool>,
 }
 
 impl ManagedOmlxSettings {
@@ -701,7 +704,16 @@ impl ManagedOmlxSettings {
             max_active_runs: default_active_runs(),
             replay_thinking: default_replay_thinking(),
             qwen4_ple_ssd_offload: false,
+            dflash: BTreeMap::new(),
         }
+    }
+
+    /// A preference for one target cannot enable a different checkpoint.
+    pub fn dflash_enabled(&self, id: &str) -> bool {
+        self.dflash.get(id).copied().unwrap_or(true)
+            && quip_models::catalog::catalog_entry(id)
+                .and_then(quip_models::catalog::mac_dflash)
+                .is_some()
     }
 
     /// The pinned instance count, or one when the count is automatic.
@@ -721,6 +733,15 @@ impl ManagedOmlxSettings {
     }
 
     fn validate(&self) -> SettingsResult<()> {
+        if self.dflash.keys().any(|id| {
+            quip_models::catalog::catalog_entry(id)
+                .and_then(quip_models::catalog::mac_dflash)
+                .is_none()
+        }) {
+            return Err(SettingsError::Invalid(
+                "execution.dflash requires a supported Muse QAD model ID",
+            ));
+        }
         if !self.python.is_absolute() || self.python.as_os_str().len() > 4096 {
             return Err(SettingsError::Invalid(
                 "managed oMLX requires an absolute Python executable path",

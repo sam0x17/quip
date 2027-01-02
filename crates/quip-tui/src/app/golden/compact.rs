@@ -190,9 +190,8 @@ pub(super) fn attached(count: usize) -> App {
 
 /// TX-01 at 120x40 and 80x24, and TX-15 at 40x20 and 20x12: the calc turn
 /// as rows, cut in 3.3's order where they do not fit, before its answer. A tall screen holds the
-/// whole turn: 30 rows from the prompt to the answer, where upstream 1.8 with
-/// thinking hidden takes 112 (design 3.12). TX-05: the second turn absorbs
-/// its hidden thinking, and Ctrl+T shows every run.
+/// whole turn in 31 rows from the prompt to the answer. TX-05 keeps
+/// short thinking visible on both sides of Ctrl+T.
 #[test]
 fn compact_turn_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
@@ -216,7 +215,7 @@ fn compact_turn_screens_match_their_goldens() {
         .iter()
         .position(|row| row.starts_with(" Fixed both bugs"))
         .expect("the answer");
-    assert_eq!(answer - prompt, 30, "{:#?}", &rows[prompt..=answer]);
+    assert_eq!(answer - prompt, 31, "{:#?}", &rows[prompt..=answer]);
     for (width, height) in [(120, 80), (40, 20)] {
         for row in app.transcript.rows(width) {
             assert!(
@@ -412,15 +411,15 @@ fn click_screens_match_their_goldens() {
 }
 
 /// The second turn's count of the sample rows, which follows its read of
-/// the notes and shares a message with hidden thinking.
+/// the notes and shares a message with a short Thinking entry.
 pub(super) const COUNT: usize = 18;
 
 /// TX-04 (design 3.6): the second turn's count of the sample rows held
 /// while it runs, 12 seconds after the TUI first saw it. The call is a live
-/// row after the cached rows, and the message's hidden thinking shows once:
-/// the executor's preview keeps the committed message's thinking and the
-/// call under its durable ID, and draws neither (P4). On release the call
-/// joins the read's row above it, which absorbs the thinking.
+/// row after the cached rows, and the message's short update appears once.
+/// The executor's preview keeps the committed message's thinking and the
+/// call under its durable ID, and draws neither (P4). The entry stays
+/// between the read and the command after the call settles.
 #[test]
 fn live_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
@@ -452,7 +451,8 @@ fn live_screens_match_their_goldens() {
                 .filter(|row| row.contains(text))
                 .count()
         };
-        assert_eq!(count("Thinking..."), 1, "{screen:#?}");
+        assert_eq!(count("Then count the sample rows."), 1, "{screen:#?}");
+        assert_eq!(count("Thinking..."), 0, "{screen:#?}");
         assert_eq!(
             count("Running wc -l data/sample.csv · 12s"),
             1,
@@ -487,7 +487,10 @@ fn live_screens_match_their_goldens() {
                 .collect::<Vec<_>>(),
             [
                 " Check the notes against the sample data.",
-                " [+] Read 1 file, ran 1 command"
+                " Read the notes in the README first.",
+                " Read README.md:15",
+                " Then count the sample rows.",
+                " Ran wc -l data/sample.csv (1 line, 12s, finished just now)"
             ]
         );
     }

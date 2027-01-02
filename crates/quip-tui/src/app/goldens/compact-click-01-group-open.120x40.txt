@@ -19,7 +19,7 @@
  read README.md                                                                                                        █
                                                                                                                        █
                                                                                                                        █
- Thinking...                                                                                                           █
+ calc.mean uses // and round_money truncates with int(). Let me run the verbose runner.                                █
                                                                                                                        █
  Now let me run the test suite.                                                                                        █
                                                                                                                        │

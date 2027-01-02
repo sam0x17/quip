@@ -164,7 +164,12 @@ impl App {
                 self.notice("Chat preferences changed. Reopen /model to choose again.".into());
                 return true;
             }
-            if self.connection.is_none() && self.models.serves(&request.model) {
+            // Keep the SSH identity check with the pending switch until
+            // the update can be sent without falling into the retry queue.
+            if self.connection.is_none()
+                && self.models.serves(&request.model)
+                && let Ok(slot) = actions.try_reserve()
+            {
                 self.models.modal = None;
                 if request.same_connection.is_some_and(|same| !same()) {
                     self.notice(
@@ -172,7 +177,11 @@ impl App {
                     );
                     return true;
                 }
-                self.set_chat_model(actions, ChatModelChange::Model(request.model));
+                if let Some(update) =
+                    self.begin_chat_model_save(ChatModelChange::Model(request.model))
+                {
+                    slot.send(Action::SetChatModels(update));
+                }
                 return true;
             }
         }

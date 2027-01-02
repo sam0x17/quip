@@ -89,7 +89,7 @@ impl Budget {
         match self {
             Self::Reserve => "Tokens kept free for the reply and compaction (empty restores auto)",
             Self::KeepRecent => "Recent tokens kept verbatim when compacting (empty restores auto)",
-            Self::Reconstruction => "Target tokens after compaction (empty uses 1/8 of the window)",
+            Self::Reconstruction => "History token limit (empty uses 1/8 of the window)",
             Self::RecentTools => "Total tokens for the last three tool calls (empty restores auto)",
         }
     }
@@ -253,7 +253,7 @@ impl Modal {
             ],
             note: match self.selected {
                 RECONSTRUCTION => Some(
-                    "Auto targets 1/8 of the window for history. Required messages can exceed it. The system prompt and tools use additional space.".into(),
+                    "Hard limit on estimated history (auto 1/8 of the window, max 1/4). System prompt, tool definitions and reply count separately.".into(),
                 ),
                 RECENT_TOOLS => Some(
                     "The last three calls share this limit. Larger results stay available in saved history.".into(),

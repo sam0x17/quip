@@ -24,6 +24,23 @@ use ratatui::{
 
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 
+/// The recorded turn has short notes. Give each a third rendered line
+/// for tests that exercise keyboard navigation through collapsible notes.
+fn focus_turn() -> App {
+    let mut app = attached(TURN);
+    for node in &mut app.nodes {
+        if let NodePayload::Message(message) = &mut node.payload {
+            for block in &mut message.content {
+                if let ContentBlock::Thinking { text, .. } = block {
+                    text.push_str("\n\nI will check the result.");
+                }
+            }
+        }
+    }
+    app.transcript.replace(&app.nodes);
+    app
+}
+
 fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE), actions);
 }
@@ -83,14 +100,14 @@ fn item_focus_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     for (width, height) in SIZES {
         let (actions, mut asked) = mpsc::channel(16);
-        let mut app = attached(TURN);
+        let mut app = focus_turn();
         let compact = transcript_text(&mut app, width);
         screen_text(&mut app, width, height);
         assert!(cursor_shown(&mut app, width, height));
 
         alt_o(&mut app, &actions);
         goldens.check("focus-01-newest", &mut app, width, height);
-        assert_eq!(highlighted(&mut app, width, height), [" Thinking..."]);
+        assert_eq!(highlighted(&mut app, width, height), [" [+] Thinking..."]);
         assert!(
             !cursor_shown(&mut app, width, height),
             "keys go to the focused item, not the editor"
@@ -173,7 +190,7 @@ fn item_focus_screens_match_their_goldens() {
 fn a_focused_write_toggles_between_its_row_and_all_its_lines() {
     let _palette = TestPalette::Dark.install();
     let (actions, _asked) = mpsc::channel(16);
-    let mut app = attached(TURN);
+    let mut app = focus_turn();
     screen_text(&mut app, 80, 24);
     alt_o(&mut app, &actions);
     press(&mut app, &actions, KeyCode::Up);
@@ -205,7 +222,7 @@ fn item_focus_moves_between_items_and_keeps_the_focused_one_on_screen() {
     let _palette = TestPalette::Dark.install();
     let (width, height) = (80, 24);
     let (actions, _asked) = mpsc::channel(16);
-    let mut app = attached(TURN);
+    let mut app = focus_turn();
     screen_text(&mut app, width, height);
     alt_o(&mut app, &actions);
     let mut seen = Vec::new();
@@ -218,21 +235,21 @@ fn item_focus_moves_between_items_and_keeps_the_focused_one_on_screen() {
         press(&mut app, &actions, KeyCode::Up);
     }
     assert_eq!(seen.len(), 8, "{seen:#?}");
-    assert_eq!(seen[7], [" Thinking..."]);
+    assert_eq!(seen[7], [" [+] Thinking..."]);
     assert_eq!(seen[6], [" [+] Ran 1 command, read 2 files"]);
     assert!(
         !app.scroll.following(),
         "the view scrolled up to the first item"
     );
     let screen = screen_text(&mut app, width, height);
-    assert!(screen[0].starts_with(" Thinking..."), "{screen:#?}");
+    assert!(screen[0].starts_with(" [+] Thinking..."), "{screen:#?}");
 
     for _ in 0..10 {
         press(&mut app, &actions, KeyCode::Down);
         assert!(!highlighted(&mut app, width, height).is_empty());
     }
     // The jump button on the last row leaves the item uncovered.
-    assert_eq!(highlighted(&mut app, width, height), [" Thinking..."]);
+    assert_eq!(highlighted(&mut app, width, height), [" [+] Thinking..."]);
     assert!(!app.scroll.following());
 }
 
@@ -281,7 +298,7 @@ fn item_focus_opens_a_group_and_moves_into_its_boxes() {
     let _palette = TestPalette::Dark.install();
     let (width, height) = (120, 40);
     let (actions, _asked) = mpsc::channel(16);
-    let mut app = attached(TURN);
+    let mut app = focus_turn();
     let compact = transcript_text(&mut app, width);
     screen_text(&mut app, width, height);
     alt_o(&mut app, &actions);
@@ -457,10 +474,19 @@ fn item_focus_needs_an_item_and_ends_with_its_chat() {
     assert!(app.focus.is_none());
     assert_eq!(app.status, NOTHING_TO_INSPECT);
 
+    // The last Thinking entry fits on one line. Focus skips it and
+    // selects the rerun, the newest item with a control.
     let mut app = attached(TURN);
-    screen_text(&mut app, width, height);
+    let screen = screen_text(&mut app, width, height);
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.contains("All 56 checks pass and the edge cases pass."))
+    );
     alt_o(&mut app, &actions);
-    assert!(app.focus.is_some());
+    let selected = highlighted(&mut app, width, height);
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].starts_with(" Ran sleep 3;"), "{selected:?}");
     let other = attached(TURN);
     app.update(Update::Attached {
         ephemeral: false,
@@ -482,7 +508,7 @@ fn item_focus_shows_in_reverse_video_without_a_palette() {
     let _palette = TestPalette::Fallback.install();
     let (width, height) = (120, 40);
     let (actions, _sent) = mpsc::channel(16);
-    let mut app = attached(TURN);
+    let mut app = focus_turn();
     super::apply_theme(&mut app, TestPalette::Fallback);
     app.inline_document(width, height);
     alt_o(&mut app, &actions);
@@ -492,7 +518,7 @@ fn item_focus_shows_in_reverse_video_without_a_palette() {
         .filter(|line| line.style.add_modifier.contains(Modifier::REVERSED))
         .map(|line| line.to_string().trim_end().to_owned())
         .collect();
-    assert_eq!(focused, [" Thinking..."]);
+    assert_eq!(focused, [" [+] Thinking..."]);
 }
 
 /// The document rows the focus highlights in regular mode.
@@ -515,7 +541,7 @@ fn selected_rows(lines: &[Line<'static>]) -> Vec<String> {
 fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     let _palette = distinct_selection();
     let (width, height) = (120, 40);
-    let mut app = attached(TURN);
+    let mut app = focus_turn();
     app.fullscreen = false;
     let (actions, mut asked) = mpsc::channel(16);
     let mut replay = Replay::new(width, height);
@@ -538,7 +564,7 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     alt_o(&mut app, &actions);
     let (plan, selected, _) = draw(&mut app);
     assert_ne!(plan, InlinePlan::Full);
-    assert_eq!(selected, [" Thinking..."]);
+    assert_eq!(selected, [" [+] Thinking..."]);
     let mut seen = vec![selected];
     for _ in 0..10 {
         press(&mut app, &actions, KeyCode::Up);
@@ -553,7 +579,7 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     // The window starts below the first two items.
     assert!(window > 0);
     assert_eq!(seen.len(), 6, "{seen:#?}");
-    assert_eq!(seen[5], [" Thinking..."]);
+    assert_eq!(seen[5], [" [+] Thinking..."]);
     assert_eq!(fulls.get(), 0);
 
     // Toggles inside the window rewrite rows in place, even when the
@@ -651,7 +677,7 @@ struct Regular {
 impl Regular {
     fn new() -> Self {
         let (width, height) = (120, 40);
-        let mut app = attached(TURN);
+        let mut app = focus_turn();
         app.fullscreen = false;
         let mut regular = Self {
             app,
@@ -716,21 +742,21 @@ fn regular_mode_leaving_an_item_in_scrollback_takes_no_reprint() {
         alt_o(&mut regular.app, &actions);
         let (plan, selected) = regular.draw();
         assert_ne!(plan, InlinePlan::Full);
-        assert_eq!(selected, [" Thinking..."]);
+        assert_eq!(selected, [" [+] Thinking..."]);
         assert!(regular.push_focus_above());
 
         press(&mut regular.app, &actions, leave);
         assert!(regular.app.focus.is_none());
         let (plan, selected) = regular.draw();
         assert_ne!(plan, InlinePlan::Full, "{leave:?}");
-        assert_eq!(selected, [" Thinking..."], "{leave:?}");
+        assert_eq!(selected, [" [+] Thinking..."], "{leave:?}");
         regular
             .app
             .transcript
             .add_notice("More output".into(), false);
         let (plan, selected) = regular.draw();
         assert_ne!(plan, InlinePlan::Full);
-        assert_eq!(selected, [" Thinking..."]);
+        assert_eq!(selected, [" [+] Thinking..."]);
         assert_eq!(regular.fulls, 0);
 
         // Ctrl+O reprints for its own sake, without the old highlight.
@@ -756,7 +782,7 @@ fn regular_mode_leaving_an_item_in_scrollback_takes_no_reprint() {
     press(&mut regular.app, &actions, KeyCode::Down);
     let (plan, selected) = regular.draw();
     assert_ne!(plan, InlinePlan::Full);
-    assert_eq!(selected, [rerun.clone(), " Thinking...".into()]);
+    assert_eq!(selected, [rerun.clone(), " [+] Thinking...".into()]);
     press(&mut regular.app, &actions, KeyCode::Esc);
     let (plan, selected) = regular.draw();
     assert_ne!(plan, InlinePlan::Full);

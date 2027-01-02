@@ -32,6 +32,10 @@ pub struct Draft {
     /// Configured slots on the external backend, for the automatic child limits.
     pub external_inference_slots: Option<NonZeroU32>,
     pub managed_omlx: Option<ManagedOmlxDraft>,
+    /// The engine host supplies an effective DFlash-2 preference for each
+    /// supported model. Older hosts and other backends omit this map.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dflash: std::collections::BTreeMap<String, bool>,
     /// Only a saved Mac plan can be removed. No plan is the ordinary default.
     pub fixed_rows: Option<FixedRows>,
     /// Only managed llama.cpp on an NVIDIA host offers a GPU choice.
@@ -564,6 +568,8 @@ pub struct Preferences {
 /// distinct from the socket and profile retained by the host.
 pub struct RemoteSettings {
     pub host: String,
+    /// Bind a preview to the current SSH master, including after reconnect.
+    pub connection_id: Arc<dyn Fn() -> Option<[u8; 32]> + Send + Sync>,
     pub open: Arc<GpuOpen>,
     pub prepare_model: Arc<dyn Fn(String) -> RemotePreparation + Send + Sync>,
 }

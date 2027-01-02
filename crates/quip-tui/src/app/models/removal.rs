@@ -10,7 +10,7 @@ use crate::{
     network::{Action, ModelJobs},
     transcript::safe_text,
 };
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, KeyEventKind};
 use quip_types::{
     CommandId, ModelReply,
     models::{RemovalPreview, human_bytes},
@@ -21,12 +21,20 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 mod tests;
 
+#[derive(PartialEq, Eq)]
+pub(in crate::app) enum RemovalHost {
+    Local,
+    Remote { name: String, master: [u8; 32] },
+}
+
 pub(in crate::app) enum Removal {
     Checking {
+        host: RemovalHost,
         request: CommandId,
         model: String,
     },
     Confirm {
+        host: RemovalHost,
         model: String,
         revision: String,
         selector: Selector,
@@ -38,7 +46,7 @@ pub(in crate::app) enum Removal {
     },
 }
 
-fn confirmation(plan: RemovalPreview) -> Option<Removal> {
+fn confirmation(plan: RemovalPreview, host: RemovalHost) -> Option<Removal> {
     if !plan.location.is_absolute() {
         return None;
     }
@@ -57,6 +65,9 @@ fn confirmation(plan: RemovalPreview) -> Option<Removal> {
         plan.location,
         human_bytes(plan.removable_bytes),
     );
+    if let RemovalHost::Remote { name: host, .. } = &host {
+        description.insert_str(0, &format!("Remote host {host:?}\n"));
+    }
     if plan.removable_bytes != 0 {
         description.push_str("\nShared disk blocks can reduce the space freed.");
     }
@@ -66,11 +77,12 @@ fn confirmation(plan: RemovalPreview) -> Option<Removal> {
         return None;
     }
     Some(Removal::Confirm {
+        host,
         model: plan.model,
         revision: plan.revision,
         selector: Selector::new(
             "Remove model?",
-            vec!["Cancel".into(), "Remove model".into()],
+            vec!["No (cancel)".into(), "Yes (remove model)".into()],
         )
         .with_description(description),
         visible: false,
@@ -78,6 +90,17 @@ fn confirmation(plan: RemovalPreview) -> Option<Removal> {
 }
 
 impl App {
+    fn removal_host(&self) -> Option<RemovalHost> {
+        if !self.remote_model_host() {
+            return Some(RemovalHost::Local);
+        }
+        let remote = self.remote_settings.as_ref()?;
+        Some(RemovalHost::Remote {
+            name: remote.host.clone(),
+            master: (remote.connection_id)()?,
+        })
+    }
+
     pub(in crate::app) fn model_remove_command(
         &mut self,
         id: &str,
@@ -87,10 +110,11 @@ impl App {
             self.status = "Usage: /model remove ID".into();
             return;
         }
-        if self.remote_model_host() {
-            self.status = "Start Quip on the remote host to use /model remove ID.".into();
+        let Some(host) = self.removal_host() else {
+            self.status =
+                "Cannot identify the remote host. Reconnect before removing a model.".into();
             return;
-        }
+        };
         if self.models.shown()
             || self.models.installs.pending_open.is_some()
             || self.models.requested.is_some()
@@ -107,7 +131,11 @@ impl App {
         if self.send(actions, Action::ModelJobs(preview)) {
             self.input.menu.close();
             self.status.clear();
-            self.models.removal = Some(Removal::Checking { request, model });
+            self.models.removal = Some(Removal::Checking {
+                request,
+                model,
+                host,
+            });
         }
     }
 
@@ -168,13 +196,21 @@ impl App {
             return;
         };
         match selector.key_with(key, &self.keymap) {
+            SelectorKey::Confirm if key.kind != KeyEventKind::Press => {}
             SelectorKey::Confirm if selector.selected_index() == 1 => {
                 let Some(Removal::Confirm {
-                    model, revision, ..
+                    model,
+                    revision,
+                    host,
+                    ..
                 }) = self.models.removal.take()
                 else {
                     return;
                 };
+                if self.removal_host() != Some(host) {
+                    self.status = "Remote connection changed. Review the model again.".into();
+                    return;
+                }
                 let request = CommandId::new();
                 let confirm = ModelJobs::ConfirmRemoval {
                     request,
@@ -214,12 +250,16 @@ impl App {
         }
         self.status.clear();
         let message = match (self.models.removal.take(), result.map(|reply| *reply)) {
-            (Some(Removal::Checking { model, .. }), Ok(ModelReply::RemovalPreview(plan)))
+            (Some(Removal::Checking { model, host, .. }), Ok(ModelReply::RemovalPreview(plan)))
                 if plan.model == model
                     && !plan.revision.trim().is_empty()
                     && (plan.owned || plan.removable_bytes == 0) =>
             {
-                if let Some(confirm) = confirmation(*plan) {
+                if self.removal_host().as_ref() != Some(&host) {
+                    self.status = "Remote connection changed. Review the model again.".into();
+                    return;
+                }
+                if let Some(confirm) = confirmation(*plan, host) {
                     self.models.removal = Some(confirm);
                     return;
                 }

@@ -25,7 +25,7 @@ use quip_runtime::{
     migration::LegacySource,
     models::{
         download_space,
-        storage::{linux_model_name, linux_tier_name},
+        storage::{linux_model_name, linux_tier_name, mac_model_name},
     },
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
@@ -121,7 +121,7 @@ impl Platform {
 
     pub(crate) fn model_name(self, entry: &CatalogEntry) -> &'static str {
         match self {
-            Self::MacMlx => entry.name,
+            Self::MacMlx => mac_model_name(entry),
             Self::LinuxGguf => linux_model_name(entry),
         }
     }

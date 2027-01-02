@@ -16,9 +16,9 @@ use crate::keymap::{
     Action as KeyAction,
     Action::{
         AppModelCycleForward, AppModelsClearAll, AppModelsDownload, AppModelsEnableAll,
-        AppModelsReorderDown, AppModelsReorderUp, AppModelsSave, AppModelsToggleProvider,
-        AppThinkingCycle, AppThinkingSave, TuiSelectCancel, TuiSelectConfirm, TuiSelectDown,
-        TuiSelectPageDown, TuiSelectPageUp, TuiSelectUp,
+        AppModelsRemove, AppModelsReorderDown, AppModelsReorderUp, AppModelsSave,
+        AppModelsToggleProvider, AppThinkingCycle, AppThinkingSave, TuiSelectCancel,
+        TuiSelectConfirm, TuiSelectDown, TuiSelectPageDown, TuiSelectPageUp, TuiSelectUp,
     },
     Keymap, order,
 };
@@ -309,6 +309,7 @@ enum Effect {
     Catalog(Box<CatalogRow>),
     /// Explicit shortcut on an available model. Enter still reviews it.
     Download(Box<CatalogRow>),
+    Remove(String),
 }
 
 struct Item {
@@ -1022,9 +1023,14 @@ impl App {
     }
 
     fn set_chat_model(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {
-        let Some(state) = &self.models.state else {
-            return;
-        };
+        if let Some(update) = self.begin_chat_model_save(change) {
+            self.models.unsent = Some(update);
+            self.send_chat_model(actions);
+        }
+    }
+
+    fn begin_chat_model_save(&mut self, change: ChatModelChange) -> Option<ChatModelUpdate> {
+        let state = self.models.state.as_ref()?;
         let edits_context = match &change {
             ChatModelChange::Context(_) => true,
             ChatModelChange::Batch(changes) => changes
@@ -1033,14 +1039,13 @@ impl App {
             _ => false,
         };
         self.models.context_before_save = edits_context.then_some(state.display.context_tokens);
-        self.models.unsent = Some(ChatModelUpdate {
+        self.models.saving = true;
+        self.status = "Saving chat model preferences...".into();
+        Some(ChatModelUpdate {
             session_id: state.session_id,
             expected_revision: state.preferences.revision,
             change,
-        });
-        self.models.saving = true;
-        self.status = "Saving chat model preferences...".into();
-        self.send_chat_model(actions);
+        })
     }
 
     fn send_chat_model(&mut self, actions: &mpsc::Sender<Action>) -> bool {
@@ -1517,6 +1522,10 @@ impl App {
             }
             Effect::Catalog(row) => self.catalog_enter(actions, *row),
             Effect::Download(row) => self.download_catalog_row(*row, actions),
+            Effect::Remove(id) => {
+                self.models.modal = None;
+                self.model_remove_command(&id, actions);
+            }
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -2563,6 +2572,16 @@ impl Modal {
     ) -> Effect {
         let items = self.items(state);
         if action.is_none()
+            && keymap.matches(AppModelsRemove, &key)
+            && let Some(id) = self.removable_id(state, items.get(self.selected))
+        {
+            return if key.kind == crossterm::event::KeyEventKind::Press {
+                Effect::Remove(id.to_owned())
+            } else {
+                Effect::Stay
+            };
+        }
+        if action.is_none()
             && keymap.matches(AppModelsDownload, &key)
             && let Some(row) = items.get(self.selected).and_then(Item::catalog)
             && self.can_download(row)
@@ -2611,7 +2630,6 @@ impl Modal {
                 return Effect::Stay;
             };
             panel.model = (model.id != state.display.model).then(|| model.id.clone());
-            self.navigated = true;
             if action == Some(AppModelsSave) {
                 return self.apply_panel(state, probing, true);
             }
@@ -2716,7 +2734,9 @@ impl Modal {
                 (0, 0),
             );
         }
-        let catalog = self.highlighted_catalog(state);
+        let items = self.items(state);
+        let highlighted = items.get(self.selected);
+        let catalog = highlighted.and_then(Item::catalog);
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => {
                 let scope_key = if options.allocation {
@@ -2734,7 +2754,7 @@ impl Modal {
                         "Choose a model, then its reasoning effort.".into()
                     },
                     Line::styled(
-                        self.model_list_hint(state, catalog.as_ref(), keymap, options.allocation),
+                        self.model_list_hint(state, highlighted, keymap, options.allocation, width),
                         muted,
                     ),
                 )
@@ -2798,7 +2818,6 @@ impl Modal {
             Line::raw(""),
         ];
         let cursor = (view.cursor.0.saturating_add(2), 3);
-        let items = self.items(state);
         let note = self.catalog_note(state);
         let chrome = if panel.is_some() {
             PANEL_CHROME_ROWS + u16::from(note.is_some())
@@ -2923,7 +2942,7 @@ impl Modal {
         if let Some(panel) = panel {
             let list_end = rows.len();
             rows.push(Line::raw(""));
-            self.model_details(panel, state, catalog.as_ref(), width, &mut rows, keymap);
+            self.model_details(panel, state, catalog, width, &mut rows, keymap);
             if catalog.is_none() {
                 rows.truncate(list_end.max(usize::from(height.saturating_sub(6))));
             }
@@ -2944,13 +2963,32 @@ impl Modal {
             && row.shown_failure().is_none()
     }
 
+    fn removable_id<'a>(&self, state: &ChatModelState, item: Option<&'a Item>) -> Option<&'a str> {
+        if !self.search.is_empty() && !self.navigated {
+            return None;
+        }
+        let item = item?;
+        if let Some(row) = item.catalog() {
+            return (row.state == CatalogModelState::Installed && row.job.is_none())
+                .then_some(row.id.as_str());
+        }
+        let id = model_id(item)?;
+        state
+            .models
+            .iter()
+            .any(|model| model.id == *id && model.local.is_some() && model.external.is_none())
+            .then_some(id.as_str())
+    }
+
     fn model_list_hint(
         &self,
         state: &ChatModelState,
-        catalog: Option<&CatalogRow>,
+        highlighted: Option<&Item>,
         keymap: &Keymap,
         allocation: bool,
+        width: u16,
     ) -> String {
+        let catalog = highlighted.and_then(Item::catalog);
         let label = match catalog {
             None => "next",
             Some(row) if row.job.is_some() => "show progress",
@@ -2967,13 +3005,22 @@ impl Modal {
         let cancel = key(TuiSelectCancel);
         let save = key(AppModelsSave);
         let mut parts = Vec::new();
+        let removable = self.removable_id(state, highlighted).is_some();
+        if removable {
+            let remove = key(AppModelsRemove);
+            if !remove.is_empty() && remove != save {
+                parts.push(format!("{remove} to remove"));
+            }
+        }
         if catalog.is_some_and(|row| self.can_download(row)) {
             let download = key(AppModelsDownload);
             if !download.is_empty() && download != save {
                 parts.push(format!("{download} to download"));
             }
         }
-        if !navigation.is_empty() {
+        if removable && width < 85 && navigation == "↑↓" {
+            parts.push(navigation);
+        } else if !navigation.is_empty() {
             parts.push(format!("{navigation} navigate"));
         }
         if !confirm.is_empty() {

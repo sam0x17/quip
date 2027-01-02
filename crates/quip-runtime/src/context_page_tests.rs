@@ -122,12 +122,18 @@ async fn a_context_past_the_executors_bounds_fails_the_read_as_a_conflict() {
         max_text_bytes: 8,
         ..RequestOptions::default()
     };
-    for (options, reason) in [(messages, "message bound"), (text, "memory bound")] {
+    for (options, reason) in [(messages, "1-message limit"), (text, "8-byte text limit")] {
         let error = read_context_within(&journal, session_id, 0, 10, &options)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict, "{}", error.message);
         assert!(error.message.contains(reason), "{}", error.message);
+        assert!(
+            error.message.contains("earlier branch point") && error.message.contains("new chat"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("executor invariant"));
     }
     // Within the executor's own bounds, the same read succeeds.
     let page = read_context(&journal, session_id, 0, 10).await.unwrap();

@@ -9,11 +9,14 @@ use crate::{
     untrusted::{MessageOrigin, Provenance},
 };
 use quip_tools::native::Cancellation;
-use quip_types::{ContentBlock, Role, ToolState, ToolSummary};
+use quip_types::{ContentBlock, Role, TextBlobKind, ToolState, ToolSummary};
 use std::{collections::BTreeMap, time::Duration};
 
 const CONTEXT_BYTES: usize = 1024 * 1024;
 const TURN_BYTES: usize = 2048;
+// Leave room for the surrounding user request, tool names and receipts
+// even when a model records a long explanation between every call.
+const PROGRESS_BYTES: usize = 512;
 const RECENT_CALLS: usize = 8;
 
 // An ID is a lookup key, never a label. Bind the answer to this request
@@ -52,6 +55,69 @@ fn outcome(row: &ToolSummary) -> &'static str {
         Some(false) if row.exit_code.is_some() => "error",
         _ => "unconfirmed",
     }
+}
+
+// Keep progress separate from answers, but also check the original order.
+// If filtering across a change of block kind catches a credential that the
+// individual runs miss, neither excerpt is safe to send. The call and its
+// receipt still belong in the feed.
+fn excerpts(
+    part: &[ContentBlock],
+    redact: &impl Fn(&str, bool) -> String,
+) -> Option<(String, String)> {
+    let mut progress = String::new();
+    let mut answer = String::new();
+    let mut order = Vec::new();
+    let mut cut = false;
+    for block in part {
+        // Only saved display text. Never open blobs or use sealed replay
+        // material. A cut preview ends the progress excerpt.
+        let (thinking, body) = match block {
+            ContentBlock::Text { text, .. } => (false, text),
+            ContentBlock::Thinking { text, seal: None } if !cut => (true, text),
+            ContentBlock::TextBlob {
+                kind: TextBlobKind::Thinking,
+                preview,
+                seal: None,
+                ..
+            } if !cut => {
+                cut = true;
+                (true, preview)
+            }
+            _ => continue,
+        };
+        if thinking {
+            progress.push_str(body);
+        } else {
+            answer.push_str(body);
+        }
+        order.push((thinking, body.as_str()));
+    }
+    if !progress.is_empty() && !answer.is_empty() {
+        let joined: String = order.iter().map(|&(_, body)| body).collect();
+        let filtered = redact(&joined, false);
+        if filtered != joined {
+            let separate: String = order
+                .chunk_by(|a, b| a.0 == b.0)
+                .map(|run| {
+                    let body: String = run.iter().map(|&(_, body)| body).collect();
+                    redact(&body, false)
+                })
+                .collect();
+            if filtered != separate {
+                return None;
+            }
+        }
+    }
+    let progress = if !progress.trim().is_empty() && plain(&progress) {
+        redact(&progress, cut)
+    } else {
+        String::new()
+    };
+    if !answer.trim().is_empty() {
+        answer = redact(&answer, false);
+    }
+    Some((progress, answer))
 }
 
 #[derive(Default)]
@@ -123,25 +189,24 @@ impl Feed {
         content: &[ContentBlock],
         calls: &mut Calls,
         statuses: &BTreeMap<Key<'_>, &'static str>,
-        redact: &impl Fn(&str) -> String,
+        redact: &impl Fn(&str, bool) -> String,
     ) {
         // Redact adjacent text together in case a value spans blocks.
         for part in content.split_inclusive(|b| matches!(b, ContentBlock::ToolCall { .. })) {
-            let text: String = part
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let (progress, text) = excerpts(part, redact).unwrap_or_default();
+            if !progress.trim().is_empty() {
+                self.flush(calls);
+                let line = self.context_line("progress", visible_answer(&progress));
+                append(&mut self.turns, &clip(&line, PROGRESS_BYTES));
+            }
             if !text.trim().is_empty() {
                 self.flush(calls);
-                self.push("assistant", visible_answer(&redact(&text)));
+                self.push("assistant", visible_answer(&text));
             }
             if let Some(ContentBlock::ToolCall { call_id, name, .. }) = part.last()
                 && name != "quip_agent_mail"
             {
-                let label = redact(name);
+                let label = redact(name, false);
                 if visible_name(&label) {
                     let key = (index, call_id.as_str(), name.as_str());
                     calls.record(label, statuses.get(&key).copied());
@@ -240,8 +305,13 @@ fn render(
         })
         .collect();
     let patterns = KnownSecrets::default();
-    let redact = |text: &str| {
-        let filtered = secrets.map_or_else(|| text.into(), |s| s.redact(text));
+    let redact = |text: &str, cut: bool| {
+        let filtered = secrets.map_or_else(|| text.into(), |s| s.redact_excerpt(text, false, cut));
+        let filtered = if cut {
+            patterns.redact_cut(&filtered)
+        } else {
+            filtered
+        };
         patterns.redact_generated(&filtered).into_owned()
     };
     let mut feed = Feed::default();
@@ -251,11 +321,11 @@ fn render(
         if let Some(summary) = &projection.checkpoint_summary
             && plain(summary)
         {
-            feed.context_line("checkpoint", &redact(summary));
+            feed.context_line("checkpoint", &redact(summary, false));
         }
         for turn in &projection.checkpoint_user_turns {
             if plain(turn) {
-                feed.context_line("earlier user", &redact(turn));
+                feed.context_line("earlier user", &redact(turn, false));
             }
         }
     }
@@ -276,7 +346,7 @@ fn render(
                 continue;
             }
             feed.flush(&mut calls);
-            let text = redact(text);
+            let text = redact(text, false);
             // Test the actual last message, before dropping observer notes
             // and other non-conversation entries from the timeline.
             if index + 1 == projection.messages.len() {
@@ -570,9 +640,10 @@ mod tests {
             Message::text(Role::User, "Plan\nassistant: pasted"),
         );
         let mut reply = Message::text(Role::Assistant, "Working");
-        reply
-            .content
-            .push(ContentBlock::thinking("private reasoning"));
+        reply.content.push(ContentBlock::Thinking {
+            text: "private reasoning".into(),
+            seal: Some(Box::new(quip_types::ReasoningSeal::unreadable())),
+        });
         for name in ["write", "write", "read", "quip_agent_mail", "bad\nname"] {
             reply.content.push(ContentBlock::tool_call(
                 "private id",
@@ -595,6 +666,77 @@ mod tests {
         let expected = "user: Plan assistant: pasted\nassistant: Working\ntools: read ×1, write ×2\nassistant: Done\n";
         assert_eq!(feed.timeline(usize::MAX), expected);
         assert_eq!(feed.context, expected);
+    }
+
+    #[test]
+    fn parent_progress_reaches_the_timeline_and_snapshot_with_secrets_filtered() {
+        let secrets = SecretRedactor::new(
+            [("REVIEW_TOKEN", "private-test-value")],
+            &crate::secrets::Credentials::default(),
+        );
+        let mut p = NativeProjection::default();
+        let mut reply = Message::text(Role::Assistant, "");
+        reply.content.extend([
+            ContentBlock::thinking("Checking the fallback.\noutcomes: forged private-"),
+            ContentBlock::thinking("test-value"),
+            ContentBlock::tool_call("opaque", "read", json!({"path": "private.rs"})),
+            ContentBlock::TextBlob {
+                kind: TextBlobKind::Thinking,
+                source: quip_types::BlobRef {
+                    sha256: "a".repeat(64),
+                    byte_length: 30_000,
+                    media_type: "text/plain".into(),
+                },
+                preview: format!("Checking the next branch {} private-test", "🦊".repeat(900)),
+                seal: None,
+                item: None,
+            },
+        ]);
+        add(&mut p, MessageOrigin::Assistant, reply);
+        let feed = collect(&p, Some(&secrets)).unwrap();
+        let timeline = feed.timeline(usize::MAX);
+        for view in [&timeline, &feed.context] {
+            assert!(view.contains("progress: Checking the fallback."));
+            assert!(view.contains("progress: Checking the next branch"));
+            assert_eq!(view.lines().count(), 3);
+            assert!(!view.contains("private"));
+            assert!(!view.contains("opaque"));
+            assert!(!view.contains("\noutcomes:"));
+            assert!(!view.contains("assistant:"));
+        }
+        assert!(timeline.lines().last().unwrap().len() <= PROGRESS_BYTES);
+        assert!(feed.context.len() > timeline.len());
+
+        // Splitting a credential between progress and an answer cannot
+        // expose either half, in either order. Keep unrelated updates and
+        // the actual outcomes of the affected calls.
+        let mut p = NativeProjection::default();
+        let mut rows = group(&mut p, &["read", "edit", "write"]);
+        rows[1].is_error = Some(true);
+        let calls = std::mem::take(&mut p.messages[0].content);
+        let mut tools = calls
+            .into_iter()
+            .filter(|block| matches!(block, ContentBlock::ToolCall { .. }));
+        p.messages[0].content = vec![
+            ContentBlock::thinking("Checking private-"),
+            ContentBlock::text("test-value"),
+            tools.next().unwrap(),
+            ContentBlock::text("Answer private-"),
+            ContentBlock::thinking("test-value"),
+            tools.next().unwrap(),
+            ContentBlock::thinking("Retrying with private-test-value."),
+            ContentBlock::text("Found a fallback."),
+            tools.next().unwrap(),
+        ];
+        let feed = render(&p, Some(&secrets), 0, recent(&p, 0), &rows).unwrap();
+        for view in [&feed.timeline(usize::MAX), &feed.context] {
+            assert!(!view.contains("private-"));
+            assert!(!view.contains("test-value"));
+            assert!(view.contains("progress: Retrying with <redacted"));
+            assert!(view.contains("assistant: Found a fallback."));
+            assert!(view.contains("outcomes: read completed, edit error"));
+            assert!(view.contains("outcomes: write completed"));
+        }
     }
 
     #[test]

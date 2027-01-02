@@ -110,7 +110,9 @@ pub struct ContextPolicyView {
     pub reserve: ContextBudget,
     /// Recent tokens kept verbatim when compacting.
     pub keep_recent: ContextBudget,
-    /// Target for reconstructed history. Older daemons omit this budget.
+    /// Hard limit on the route's estimate of reconstructed history.
+    /// The system prompt, tool schemas and next reply count separately.
+    /// Older daemons omit this budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconstruction: Option<ContextBudget>,
     /// Recent tool calls and results share this part of the reconstruction target.

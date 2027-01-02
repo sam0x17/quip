@@ -95,7 +95,15 @@ impl Withheld {
         self.0.get(&call.index).unwrap_or(&call.arguments)
     }
 
-    pub(crate) fn parse(&self, call: &PartialToolCall, empty_object: bool) -> Result<Value> {
+    /// Called only after the provider's end marker. Give an ordinary
+    /// argument error its own kind only with an explicit tool finish.
+    /// Keep protected tools on their stricter validation path.
+    pub(crate) fn parse(
+        &self,
+        call: &PartialToolCall,
+        empty_object: bool,
+        finish: &crate::FinishReason,
+    ) -> Result<Value> {
         let raw = self.raw(call);
         if protected(&call.name) {
             return validate(&call.name, raw);
@@ -103,14 +111,20 @@ impl Withheld {
         if empty_object && raw.trim().is_empty() {
             return Ok(Value::Object(Default::default()));
         }
-        serde_json::from_str(raw).map_err(|_| {
-            let message = if empty_object {
-                "tool call arguments are not valid JSON"
-            } else {
-                "completed tool arguments are not valid JSON"
-            };
-            ModelError::new(ErrorKind::Protocol, message)
-        })
+        let kind = if matches!(finish, crate::FinishReason::ToolCalls) {
+            ErrorKind::MalformedToolArguments
+        } else {
+            ErrorKind::Protocol
+        };
+        let args: Value = serde_json::from_str(raw)
+            .map_err(|_| ModelError::new(kind, "tool call arguments are not valid JSON"))?;
+        if !args.is_object() {
+            return Err(ModelError::new(
+                kind,
+                "tool call arguments must be a JSON object",
+            ));
+        }
+        Ok(args)
     }
 }
 
@@ -179,7 +193,11 @@ mod tests {
             call.name = ASK.into();
             assert_eq!(held.append(&mut call, rest, MAX_BYTES, true).unwrap(), "");
             assert!(call.arguments.is_empty());
-            assert_eq!(held.parse(&call, true).unwrap_err(), invalid());
+            assert_eq!(
+                held.parse(&call, true, &crate::FinishReason::ToolCalls)
+                    .unwrap_err(),
+                invalid()
+            );
         }
     }
 
@@ -215,7 +233,11 @@ mod tests {
             call.name = name.into();
             assert_eq!(held.append(&mut call, rest, raw.len(), true).unwrap(), "");
             assert!(call.arguments.is_empty());
-            assert_eq!(held.parse(&call, false).unwrap(), args);
+            assert_eq!(
+                held.parse(&call, false, &crate::FinishReason::ToolCalls)
+                    .unwrap(),
+                args
+            );
             let bad = raw.replacen('{', &format!("{{{duplicate},"), 1);
             assert_eq!(validate(name, &bad).unwrap_err(), invalid());
             let mut held = Withheld::default();

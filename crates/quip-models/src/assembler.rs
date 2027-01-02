@@ -309,10 +309,7 @@ impl Assembler {
             if !ids.insert(call.id.as_str()) {
                 return Err(protocol("completed tool-call IDs are duplicated"));
             }
-            let arguments = self.withheld.parse(call, false)?;
-            if !arguments.is_object() {
-                return Err(protocol("completed tool arguments must be a JSON object"));
-            }
+            let arguments = self.withheld.parse(call, false, &reason)?;
             calls.push(ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -712,7 +709,9 @@ mod tests {
                 ))
                 .unwrap();
             assembler.push(finish("tool_calls")).unwrap();
-            assert_eq!(assembler.finish().unwrap_err().kind, ErrorKind::Protocol);
+            let error = assembler.finish().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::MalformedToolArguments);
+            assert!(!error.is_transient());
             assert_eq!(assembler.partial().tool_calls[0].arguments, arguments);
         }
     }

@@ -1974,7 +1974,7 @@ async fn queued_steering_after_a_thinking_only_stop_can_compact_the_new_prompt_o
             answer("Original task."),
             thinking_only(finish),
             capacity_error(),
-            answer("Original task plus a chart."),
+            answer("Original task retained."),
             tool_reply(
                 "write-1",
                 "write",
@@ -2003,13 +2003,21 @@ async fn queued_steering_after_a_thinking_only_stop_can_compact_the_new_prompt_o
         assert_eq!(requests[3]["reasoning_effort"], "off");
         let summary = requests[4]["messages"].to_string();
         assert!(summary.contains("Original task."));
-        assert_eq!(summary.matches("Add a chart.").count(), 1);
+        // The latest steering survives verbatim outside the summary.
+        assert!(!summary.contains("Add a chart."));
         assert!(!summary.contains("stuck reasoning"));
         assert_eq!(requests[5]["reasoning_effort"], "off");
+        assert_eq!(
+            requests[5]["messages"]
+                .to_string()
+                .matches("Add a chart.")
+                .count(),
+            1
+        );
         assert!(
             requests[5]["messages"]
                 .to_string()
-                .contains("Original task plus a chart.")
+                .contains("Original task retained.")
         );
         assert_eq!(requests[6]["reasoning_effort"], "xhigh");
     }
@@ -2115,6 +2123,130 @@ async fn a_blank_managed_reply_at_the_retry_limit_is_saved_and_never_completes_t
         for (i, (_, details, _)) in history.iter().enumerate() {
             assert_eq!(details["output_recovery"] == true, i < limit as usize);
         }
+    }
+}
+
+#[tokio::test]
+async fn an_unmanaged_blank_reply_retries_without_projecting_private_thinking() {
+    for empty in [answer(" \n "), thinking_only("stop")] {
+        let server = FakeServer::start(vec![empty, answer("Answered.")]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        enable_retry(&mut fixture, Arc::new(TestClock::default()));
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].to_string().contains("last reply was empty"));
+        assert!(!requests[1].to_string().contains("stuck reasoning"));
+        assert_eq!(answers(&fixture, "Answered."), 1);
+        assert_eq!(attempts(&fixture)[0].1["output_recovery"], true);
+        assert!(fixture.tools().is_empty());
+    }
+}
+
+fn invalid_write_batch(oversized: bool) -> Reply {
+    let arguments = if oversized {
+        json!({"path":"second.txt","content":"x".repeat(quip_store::MAX_RECORD_BYTES / 2)})
+            .to_string()
+    } else {
+        "{unfinished".into()
+    };
+    Reply {
+        bytes: [
+            tool_preamble(),
+            delta(
+                json!({"tool_calls":[
+                    {"index":0,"id":"valid","type":"function","function":{"name":"write","arguments":json!({"path":"first.txt","content":"ignored"}).to_string()}},
+                    {"index":1,"id":"invalid","type":"function","function":{"name":"write","arguments":arguments}}
+                ]}),
+                json!("tool_calls"),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+#[tokio::test]
+async fn rejected_tool_batches_get_specific_feedback_without_replaying_settled_work() {
+    for (oversized, hint) in [(true, "too large to save"), (false, "valid JSON object")] {
+        let server = FakeServer::start(vec![
+            tool_reply(
+                "accepted",
+                "write",
+                json!({"path":"once.txt","content":"once"}),
+            ),
+            invalid_write_batch(oversized),
+            tool_reply(
+                "revised",
+                "write",
+                json!({"path":"revised.txt","content":"fixed"}),
+            ),
+            answer("Saved."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(fixture.tools().len(), 2);
+        assert!(!fixture.root.path().join("first.txt").exists());
+        assert!(!fixture.root.path().join("second.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("revised.txt")).unwrap(),
+            "fixed"
+        );
+        let history = attempts(&fixture);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].1["output_recovery"], true);
+        assert_eq!(history[0].1["tool_calls"].as_array().unwrap().len(), 2);
+        assert!(clock.delays().is_empty());
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].to_string().contains(hint));
+        assert!(!requests[3].to_string().contains(hint));
+        for request in requests {
+            let text = request.to_string();
+            assert!(!text.contains("first.txt") && !text.contains("second.txt"));
+            assert!(!text.contains("{unfinished"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_output_errors_share_one_retry_budget_and_stop_with_actionable_feedback() {
+    for (oversized, reason) in [
+        (true, quip_agent::executor::TOOL_ARGUMENTS_TOO_LARGE),
+        (false, quip_agent::executor::TOOL_ARGUMENTS_INVALID),
+    ] {
+        let server = FakeServer::start(vec![
+            answer("  "),
+            invalid_write_batch(!oversized),
+            invalid_write_batch(oversized),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        enable_retry(&mut fixture, Arc::new(TestClock::default()));
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Blocked {
+                reason: reason.into()
+            }
+        );
+        assert_eq!(server.finish().await.len(), 3);
+        assert!(fixture.tools().is_empty());
+        let history = attempts(&fixture);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].1["output_recovery"], true);
+        assert_eq!(history[1].1["output_recovery"], true);
+        assert!(history[2].1.get("output_recovery").is_none());
     }
 }
 
@@ -3183,4 +3315,41 @@ async fn secret_slot_rechecks_every_registration_before_sending() {
             assert!(requests.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn automatic_compaction_corrects_a_tool_request_without_executing_it() {
+    let call = Reply {
+        bytes: [
+            tool_preamble(),
+            delta(json!({"tool_calls":[{"index":0,"id":"summary_write","type":"function","function":{"name":"write","arguments":json!({"path":"ignored.txt","content":"rejected-payload"}).to_string()}}]}), json!("tool_calls")),
+            b"data: [DONE]\n\n".to_vec(),
+        ].concat(),
+        hold_open:false,
+        status:200,
+    };
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        call,
+        answer("Prior work summarized."),
+        answer("Continued after compaction."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert!(fixture.tools().is_empty());
+    assert!(attempts(&fixture).is_empty());
+    assert_eq!(checkpoints(&fixture), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2]["messages"].to_string().contains("No tools ran"));
+    assert!(!requests[2].to_string().contains("rejected-payload"));
+    assert!(
+        requests[3]["messages"]
+            .to_string()
+            .contains("Prior work summarized.")
+    );
 }

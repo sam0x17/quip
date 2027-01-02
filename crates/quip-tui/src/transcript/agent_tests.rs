@@ -326,8 +326,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
         ]
     );
 
-    // Hidden thinking between two spawns is the `Thinking...` row, which
-    // ends the run: each spawn is a launch block.
+    // Short thinking between two spawns ends the run.
     let mut chat = Chat::default();
     chat.user("Review and test the store.")
         .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
@@ -354,7 +353,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
         [
             format!(" ⏺ Reviewer({REVIEW})"),
             "   ⎿  Started in the background · /agents to manage".to_owned(),
-            " Thinking...".to_owned(),
+            " And a tester.".to_owned(),
             format!(" ⏺ Tester({TEST})"),
             "   ⎿  Started in the background · /agents to manage".to_owned(),
         ]
@@ -1374,10 +1373,7 @@ fn failed_agent_calls_are_error_boxes() {
     }
 }
 
-/// Hidden thinking before an agent row keeps its `Thinking...` row: only a
-/// message of folded calls absorbs it (design 3.3, D7), and an agent row is
-/// not folded. With every switch off nothing is absorbed, and
-/// Ctrl+O does not change thinking.
+/// Longer thinking stays independently toggleable before agent and command rows.
 #[test]
 fn hidden_thinking_before_an_agent_row_keeps_its_label() {
     let family = Family::new();
@@ -1388,7 +1384,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
     };
     chat.user("Wait, then check.")
         .assistant(vec![
-            thinking("The tester needs time."),
+            thinking("The tester needs time.\n\nWait for the result."),
             call(
                 "w1",
                 "agent_wait",
@@ -1397,7 +1393,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
         ])
         .result("w1", r#"{"waiting":false,"dependency":{}}"#, false)
         .assistant(vec![
-            thinking("Check the tree."),
+            thinking("Check the tree.\n\nInspect changes."),
             call("b1", "bash", json!({ "command": "true" })),
         ])
         .result("b1", "", false);
@@ -1408,15 +1404,14 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
         let rows = shown(&mut transcript, 120, "Thinking...");
         assert_eq!(
             rows[..2],
-            [" Thinking...", " ⏺ Wait for Tester"],
+            [" [+] Thinking...", " ⏺ Wait for Tester"],
             "{appearance:?}"
         );
         let expected: &[&str] = if appearance.collapse == Collapse::none() {
             // The full box of a command that printed nothing says so.
-            &[" Thinking...", last, " (no output)"]
+            &[" [+] Thinking...", last, " (no output)"]
         } else {
-            // The command's message has only a folded call, which absorbs it.
-            &[last]
+            &[" [+] Thinking...", last]
         };
         assert_eq!(rows[2..], *expected, "{appearance:?}");
         if appearance.collapse == Collapse::none() {
@@ -1424,7 +1419,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
             transcript.set_visibility(false, true);
             let thinking = |rows: &[String]| {
                 rows.iter()
-                    .filter(|row| row.as_str() == " Thinking...")
+                    .filter(|row| row.as_str() == " [+] Thinking...")
                     .count()
             };
             assert_eq!(thinking(&text(&mut transcript, 120)), thinking(&collapsed));

@@ -15,7 +15,10 @@ pub use linux_download::{
     linux_download_manifest, linux_ladder, linux_model_files, linux_setup_tier,
     linux_tier_manifest,
 };
-pub use mac_download::{RemoteCodePin, mac_download_manifest, mac_ladder, mac_remote_code_pins};
+pub use mac_download::{
+    MAC_DFLASH_BYTES, RemoteCodePin, mac_dflash, mac_dflash_manifest, mac_download_manifest,
+    mac_ladder, mac_remote_code_pins,
+};
 pub use quant::{
     InvalidQuantFormat, LayerLayout, QuantEngine, QuantFormat, QuantTier, TierFile, TierFileRole,
     find_tier, sort_ladder,

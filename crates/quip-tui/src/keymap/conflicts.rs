@@ -100,6 +100,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             AppThinkingSave,
             AppModelsSave,
             AppModelsDownload,
+            AppModelsRemove,
             // The search `Input`.
             TuiEditorUndo,
             TuiInputSubmit,
@@ -174,6 +175,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiSelectConfirm,
             TuiSelectCancel,
             AppModelsDownload,
+            AppModelsDflash,
         ],
     },
 ];

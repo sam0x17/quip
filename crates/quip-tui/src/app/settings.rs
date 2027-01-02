@@ -999,6 +999,16 @@ impl Modal {
                 Effect::Stay
             };
         }
+        if action.is_none()
+            && keymap.matches(crate::keymap::Action::AppModelsDflash, &key)
+            && let Some(model) = self.managed_choice().map(|model| model.id)
+            && let Some(enabled) = self.draft.dflash.get_mut(model)
+        {
+            if key.kind == crossterm::event::KeyEventKind::Press {
+                *enabled = !*enabled;
+            }
+            return Effect::Stay;
+        }
         if self.allocation
             && action.is_none()
             && keymap.matches(crate::keymap::Action::AppModelsSave, &key)
@@ -2007,14 +2017,15 @@ impl Modal {
         self.models.len() + usize::from(self.edit_external_alias())
     }
 
-    fn download_choice(&self) -> Option<&'static str> {
+    fn managed_choice(&self) -> Option<&ModelSummary> {
         if !matches!(self.mode, Mode::Model) || self.draft.managed_omlx.is_none() {
             return None;
         }
-        self.models
-            .get(self.selected)
-            .filter(|m| !m.installed)
-            .map(|m| m.id)
+        self.models.get(self.selected)
+    }
+
+    fn download_choice(&self) -> Option<&'static str> {
+        self.managed_choice().filter(|m| !m.installed).map(|m| m.id)
     }
 
     fn model_options(&self) -> Vec<String> {
@@ -2707,6 +2718,16 @@ impl Modal {
                         )
                     };
                     let mut note_rows = Vec::new();
+                    if let Some(model) = self.managed_choice()
+                        && let Some(enabled) = self.draft.dflash.get(model.id)
+                    {
+                        let mut label = format!("DFlash-2 {}", if *enabled { "on" } else { "off" });
+                        let shortcut = keys.text(crate::keymap::Action::AppModelsDflash);
+                        if !shortcut.is_empty() {
+                            label.push_str(&format!(" · {shortcut} to toggle"));
+                        }
+                        push_text(&mut note_rows, &label, " ", width, muted);
+                    }
                     if let Some(note) = note {
                         note_rows.push(Line::raw(""));
                         push_text(&mut note_rows, &note, " ", width, muted);
@@ -2973,6 +2994,16 @@ impl Draft {
             goals,
             auto_retry,
         );
+        // An edit to one model must not undo a concurrent change to another.
+        let mut dflash = saved.dflash.clone();
+        for (model, enabled) in &mut dflash {
+            if let Some(edit) = self.dflash.get(model)
+                && Some(edit) != before.dflash.get(model)
+            {
+                *enabled = *edit;
+            }
+        }
+        self.dflash = dflash;
         if let (Some(edit), Some(old), Some(new)) = (
             &mut self.managed_omlx,
             before.managed_omlx,
@@ -3981,6 +4012,87 @@ mod tests {
             Some("qwen4-abliterated")
         );
         assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dflash_toggles_only_the_highlighted_model_without_selecting_it() {
+        let (host, mut modal) = memory_modal(&[2], &[2]);
+        let standard = "muse-glimmer-1-5-standard";
+        let qad = "muse-glimmer-1-5-qad-abliterated";
+        for (id, installed) in [(standard, true), (qad, false)] {
+            modal.models.push(ModelSummary {
+                id,
+                name: id,
+                installed,
+            });
+            modal.original.dflash.insert(id.into(), true);
+        }
+        modal.draft = modal.original.clone();
+        select_row(&mut modal, MainRow::Model);
+        assert!(!text(&mut modal).join(" ").contains("DFlash-2"));
+        modal.key(key(KeyCode::Char('f')));
+        assert!(modal.draft == modal.original);
+
+        modal.selected = 2;
+        assert!(
+            text(&mut modal)
+                .join(" ")
+                .contains("DFlash-2 on · f to toggle")
+        );
+        modal.key(key(KeyCode::Down));
+        let shown = text(&mut modal).join(" ");
+        assert!(shown.contains("DFlash-2 on · f to toggle"));
+        assert!(shown.contains("d to download"));
+        assert_eq!(modal.key(key(KeyCode::Char('f'))), Effect::Stay);
+        assert_eq!(modal.selected, 3);
+        assert!(
+            text(&mut modal)
+                .join(" ")
+                .contains("DFlash-2 off · f to toggle")
+        );
+        assert!(!modal.draft.dflash[qad]);
+        assert!(modal.draft.dflash[standard]);
+        assert_eq!(modal.draft.model_alias, modal.original.model_alias);
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+        select_row(&mut modal, MainRow::Save);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while modal.take_outcome().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = host.session.saved.lock().unwrap();
+        assert!(matches!(saved.as_slice(), [Some(draft)]
+            if !draft.dflash[qad] && draft.dflash[standard]
+                && draft.model_alias == host.initial.model_alias));
+    }
+
+    #[test]
+    fn dflash_honors_rebinding_and_refreshes_unchanged_models_after_partial_save() {
+        use crate::keymap::Action::AppModelsDflash;
+        let (_, mut modal) = memory_modal(&[2], &[2]);
+        let standard = "muse-glimmer-1-5-standard";
+        let qad = "muse-glimmer-1-5-qad-abliterated";
+        modal.models.push(ModelSummary {
+            id: standard,
+            name: standard,
+            installed: true,
+        });
+        modal.original.dflash = [(standard.into(), false), (qad.into(), true)].into();
+        modal.draft = modal.original.clone();
+        select_row(&mut modal, MainRow::Model);
+        modal.selected = 2;
+        let map = Keymap::test_bindings(&[(AppModelsDflash, "f5")]);
+        modal.key_with(key(KeyCode::Char('f')), &map);
+        assert!(!modal.draft.dflash[standard]);
+        modal.key_with(key(KeyCode::F(5)), &map);
+        let mut newer = modal.original.clone();
+        newer.dflash.insert(qad.into(), false);
+        modal.draft.refresh_unchanged(&modal.original, &newer);
+        assert!(modal.draft.dflash[standard]);
+        assert!(!modal.draft.dflash[qad]);
     }
 
     #[tokio::test]

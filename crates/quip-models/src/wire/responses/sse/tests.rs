@@ -716,18 +716,35 @@ fn malformed_and_late_events_fail_and_unknown_ones_are_counted() {
 
 #[test]
 fn invalid_calls_are_never_executable() {
-    for (call, arguments) in [
-        (call_item("", "read", "{}"), "{}"),
-        (call_item("call_a", "bad name", "{}"), "{}"),
-        (call_item("call_a", "read", "[1]"), "[1]"),
-        (call_item("call_a", "read", "{"), "{"),
+    for (call, arguments, kind) in [
+        (call_item("", "read", "{}"), "{}", ErrorKind::Protocol),
+        (
+            call_item("call_a", "bad name", "{}"),
+            "{}",
+            ErrorKind::Protocol,
+        ),
+        (
+            call_item("call_a", "read", "[1]"),
+            "[1]",
+            ErrorKind::MalformedToolArguments,
+        ),
+        (
+            call_item("call_a", "read", "{"),
+            "{",
+            ErrorKind::MalformedToolArguments,
+        ),
     ] {
         let mut mapper = mapper();
         feed(
             &mut mapper,
-            &[added(0, call), arguments_delta(0, arguments), completed()],
+            &[added(0, call), arguments_delta(0, arguments)],
         );
-        assert_eq!(mapper.finish().unwrap_err().kind, ErrorKind::Protocol);
+        assert_eq!(
+            mapper.finish().unwrap_err().kind,
+            ErrorKind::UncertainResponse
+        );
+        mapper.on_event(&completed()).unwrap();
+        assert_eq!(mapper.finish().unwrap_err().kind, kind);
     }
     let mut duplicated = mapper();
     feed(

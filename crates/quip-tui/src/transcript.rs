@@ -210,7 +210,7 @@ impl PartialEq for EditDiff {
     }
 }
 
-/// A transcript item and the rows it covers, where a click toggles it.
+/// A transcript item and the rows it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Region {
     /// Rows of [`Transcript::rows`].
@@ -222,6 +222,9 @@ pub(crate) struct Region {
     /// Whether the item is drawn open: a box expanded, a row opened into
     /// its boxes, thinking shown or a card's body shown.
     pub(crate) open: bool,
+    /// Keep timed short thinking anchored for scrollback without making
+    /// it a mouse or keyboard target.
+    fixed: bool,
     /// The row a click on this box folds back into at the last level
     /// of a single call or of grouped edits (design 3.1).
     pub(crate) closes: Option<Item>,
@@ -345,7 +348,10 @@ enum Kind {
     Markdown,
     /// A single muted line with plain text details available on expansion.
     Disclosure,
-    Reasoning,
+    /// A retained tail or blob preview cannot tell us the complete height.
+    Reasoning {
+        incomplete: bool,
+    },
     /// The reference agent's skill card, titled with the skill's name.
     Skill(SkillCard),
     Tool(ToolPreview),
@@ -1189,6 +1195,7 @@ impl Transcript {
                     .filter(move |region| region.rows.start >= at)
                     .map(move |region| Drawn::at(region, overlay.rows)),
             )
+            .filter(|drawn| !drawn.region.fixed)
     }
 
     /// Draw again what changed since the last frame `width` columns wide,
@@ -1384,7 +1391,7 @@ impl Transcript {
         })
     }
 
-    /// The streaming reply's rows, with where each one's text comes from.
+    #[cfg(test)]
     pub(crate) fn assistant_preview_rows(
         &self,
         text: &str,
@@ -1392,6 +1399,19 @@ impl Transcript {
         show_thinking: bool,
         elapsed: Option<Duration>,
         width: u16,
+    ) -> (Vec<Line<'static>>, Vec<RowSource>, bool) {
+        self.streaming_rows(text, thinking, show_thinking, elapsed, width, false)
+    }
+
+    /// The streaming reply's rows, with where each one's text comes from.
+    pub(crate) fn streaming_rows(
+        &self,
+        text: &str,
+        thinking: &str,
+        show_thinking: bool,
+        elapsed: Option<Duration>,
+        width: u16,
+        missing_thinking: bool,
     ) -> (Vec<Line<'static>>, Vec<RowSource>, bool) {
         let mut rows = self.new_rows();
         // Live thinking and text arrive as separately bounded tails. Don't
@@ -1401,7 +1421,14 @@ impl Transcript {
             body_budget: 4 * MAX_SCAN_BYTES,
             ..Builder::new()
         };
-        builder.section("", thinking, Kind::Reasoning, Tone::Thinking);
+        builder.section(
+            "",
+            thinking,
+            Kind::Reasoning {
+                incomplete: missing_thinking,
+            },
+            Tone::Thinking,
+        );
         builder.streaming_text(text);
         let clipped = std::mem::take(&mut builder.omitted);
         let mut entry = builder.finish(NodeId::new(), EntryKind::Assistant);
@@ -2089,20 +2116,21 @@ impl Entry {
                 while let Some((index, section)) = sections.next() {
                     match &section.kind {
                         Kind::Tool(_) | Kind::Saved => {}
-                        Kind::Reasoning => {
+                        Kind::Reasoning { incomplete } => {
+                            let mut complete =
+                                matches!(self.kind, EntryKind::Assistant) && !incomplete;
                             let mut paragraphs: Vec<_> = Some(section.body.trim())
                                 .filter(|body| !body.is_empty())
                                 .into_iter()
                                 .collect();
-                            while sections
-                                .peek()
-                                .is_some_and(|(_, next)| matches!(next.kind, Kind::Reasoning))
+                            while let Some((_, next)) = sections
+                                .next_if(|(_, next)| matches!(next.kind, Kind::Reasoning { .. }))
                             {
-                                if let Some((_, next)) = sections.next() {
-                                    let body = next.body.trim();
-                                    if !body.is_empty() {
-                                        paragraphs.push(body);
-                                    }
+                                complete &=
+                                    matches!(next.kind, Kind::Reasoning { incomplete: false });
+                                let body = next.body.trim();
+                                if !body.is_empty() {
+                                    paragraphs.push(body);
                                 }
                             }
                             if paragraphs.is_empty() || absorb {
@@ -2111,11 +2139,28 @@ impl Entry {
                             if needs_spacer {
                                 rows.blank(base);
                             }
-                            // A click toggles one run, across its width.
+                            // Keep a stable run index as wrapping changes.
                             let item = Item::Thinking { node: self.id, run };
                             run += 1;
                             let start = rows.pushed;
-                            let open = display.expanded(&item);
+                            let expanded = display.expanded(&item);
+                            let body = (complete || expanded).then(|| paragraphs.join("\n\n"));
+                            // Measure with the same Markdown layout used to draw the
+                            // body, including links, terminal cells and both margins.
+                            let layout = body.as_deref().and_then(|body| {
+                                rows.markdown_layout(
+                                    body,
+                                    width,
+                                    rows.theme.thinking,
+                                    MarkdownOptions::chat(),
+                                    preview.as_deref_mut().map(|cache| &mut cache.thinking),
+                                )
+                            });
+                            let short = complete
+                                && layout
+                                    .as_ref()
+                                    .is_some_and(|(lines, _)| matches!(lines.len(), 1 | 2));
+                            let open = expanded || short;
                             // Only one duration is recorded for this message.
                             // Never repeat it on later thinking blocks.
                             let elapsed = self.step_time.filter(|_| run == 1);
@@ -2124,19 +2169,29 @@ impl Entry {
                                     Some(time) => self.thinking_label(compact::finished(time)),
                                     None => "Thinking...".to_owned(),
                                 };
+                                let label = if !open {
+                                    // Unlike a tool summary this label can wrap, so
+                                    // keep a hint even when only the plus fits.
+                                    let marker = if width < 6 { "+" } else { "[+]" };
+                                    format!("{marker} {label}")
+                                } else {
+                                    label
+                                };
                                 rows.padded(&label, width, rows.theme.thinking, base, false);
                                 rows.synthetic_since(start);
                             }
-                            if open {
-                                rows.markdown_cached(
-                                    &paragraphs.join("\n\n"),
-                                    width,
-                                    rows.theme.thinking,
-                                    MarkdownOptions::chat(),
-                                    preview.as_deref_mut().map(|cache| &mut cache.thinking),
-                                );
+                            if open && let Some(body) = body {
+                                rows.draw_markdown(&body, width, rows.theme.thinking, layout);
                             }
-                            rows.region(start..rows.pushed, false, item, open);
+                            if !short || elapsed.is_some() {
+                                rows.region(start..rows.pushed, false, item, open);
+                                if short
+                                    && let Some(region) = rows.regions.last_mut()
+                                    && region.rows.start == start
+                                {
+                                    region.fixed = true;
+                                }
+                            }
                             needs_spacer = true;
                         }
                         Kind::Skill(card) => {
@@ -2559,6 +2614,18 @@ impl Rows {
         options: MarkdownOptions,
         cache: Option<&mut BlockCache>,
     ) {
+        let layout = self.markdown_layout(text, width, style, options, cache);
+        self.draw_markdown(text, width, style, layout);
+    }
+
+    fn markdown_layout(
+        &self,
+        text: &str,
+        width: u16,
+        style: Style,
+        options: MarkdownOptions,
+        cache: Option<&mut BlockCache>,
+    ) -> Option<(Vec<Line<'static>>, Vec<RowSource>)> {
         let pad = width >= 4;
         let content_width = if pad { width - 2 } else { width };
         let options = options.hyperlinks(self.links.hyperlinks);
@@ -2566,17 +2633,27 @@ impl Rows {
         // Tabs can expand a bounded live tail past the Markdown reader's
         // input limit. This source has already been sanitized.
         if live && text.len() + 3 * text.matches('\t').count() > MAX_NODE_BYTES {
-            self.plain_preview(text, width, style);
-            return;
+            return None;
         }
         let (lines, sources) = render_cached(text, content_width, style, options, cache);
         // Markdown keeps the first rows of an oversized block. For the
         // live preview, wrap the sanitized source instead so the bounded
         // row queue keeps the newest output and offers inspection.
-        if live && lines.len() == crate::markdown::MAX_ROWS {
+        (!live || lines.len() != crate::markdown::MAX_ROWS).then_some((lines, sources))
+    }
+
+    fn draw_markdown(
+        &mut self,
+        text: &str,
+        width: u16,
+        style: Style,
+        layout: Option<(Vec<Line<'static>>, Vec<RowSource>)>,
+    ) {
+        let Some((lines, sources)) = layout else {
             self.plain_preview(text, width, style);
             return;
-        }
+        };
+        let pad = width >= 4;
         for (mut line, source) in lines.into_iter().zip(sources) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
@@ -2761,6 +2838,7 @@ impl Rows {
                 inner,
                 item,
                 open,
+                fixed: false,
                 closes,
                 from,
             });
@@ -2889,7 +2967,7 @@ impl Builder {
         &mut self,
         title: &str,
         body: &str,
-        kind: Kind,
+        mut kind: Kind,
         tone: Tone,
         limits: (usize, usize),
     ) {
@@ -2911,6 +2989,9 @@ impl Builder {
         self.bytes += body.len() + 3 * body.matches('\t').count();
         self.omitted |= title_cut || body_cut;
         self.omitted_text |= body_cut && matches!(kind, Kind::Markdown);
+        if let Kind::Reasoning { incomplete } = &mut kind {
+            *incomplete |= body_cut;
+        }
         self.sections.push(Section {
             title,
             body,
@@ -2921,9 +3002,24 @@ impl Builder {
         });
     }
 
-    fn reasoning(&mut self, title: &str, body: &str, reserved: usize, tail_reserve: usize) {
+    fn reasoning(
+        &mut self,
+        title: &str,
+        body: &str,
+        reserved: usize,
+        tail_reserve: usize,
+        incomplete: bool,
+    ) {
         if self.reasoning_remaining <= title.len() || self.reasoning_scan_remaining == 0 {
             self.omitted = true;
+            // The omitted continuation only affects the immediately preceding run.
+            if let Some(Section {
+                kind: Kind::Reasoning { incomplete },
+                ..
+            }) = self.sections.last_mut()
+            {
+                *incomplete = true;
+            }
             return;
         }
         let before = self.bytes;
@@ -2935,7 +3031,7 @@ impl Builder {
         self.limited_section(
             title,
             body,
-            Kind::Reasoning,
+            Kind::Reasoning { incomplete },
             Tone::Thinking,
             (available, self.reasoning_scan_remaining.min(8 * 1024)),
         );
@@ -3006,8 +3102,9 @@ impl Builder {
                             preview,
                             reserved + reference.len(),
                             reference.len(),
+                            true,
                         );
-                        self.reasoning("", &reference, reserved, 0);
+                        self.reasoning("", &reference, reserved, 0, true);
                     } else {
                         self.omitted_text |= source.byte_length > preview.len() as u64;
                         self.limited_section(
@@ -3024,7 +3121,7 @@ impl Builder {
                     }
                 }
                 ContentBlock::Thinking { text, .. } => {
-                    self.reasoning("Reasoning", text, reserved, 0);
+                    self.reasoning("Reasoning", text, reserved, 0, false);
                 }
                 ContentBlock::ToolCall {
                     call_id,
@@ -4797,9 +4894,10 @@ mod tests {
     #[test]
     fn reasoning_and_tool_bodies_collapse_without_hiding_their_presence() {
         let mut assistant = Message::text(Role::Assistant, "final text");
-        assistant
-            .content
-            .insert(0, ContentBlock::thinking("private reasoning body"));
+        assistant.content.insert(
+            0,
+            ContentBlock::thinking("private reasoning body\n\nMore context."),
+        );
         assistant.content.push(ContentBlock::ToolCall {
             call_id: "call-1".into(),
             name: "read".into(),
@@ -4815,7 +4913,7 @@ mod tests {
         ]);
         transcript.set_visibility(false, false);
         let collapsed = lines(&mut transcript, 120);
-        assert!(collapsed.contains("Thinking..."));
+        assert!(collapsed.contains("[+] Thinking..."));
         assert!(collapsed.contains("read requested-file"));
         assert!(!collapsed.contains("private reasoning body"));
         assert!(!collapsed.contains("tool output body"));
@@ -6098,12 +6196,12 @@ mod tests {
         let mut request = Message::text(Role::Assistant, "");
         request.content = vec![
             ContentBlock::Thinking {
-                text: "First run of thought.".into(),
+                text: "First run of thought.\n\nAnother paragraph.".into(),
                 seal: None,
             },
             ContentBlock::text("Between the runs."),
             ContentBlock::Thinking {
-                text: "Second run of thought.".into(),
+                text: "Second run of thought.\n\nAnother paragraph.".into(),
                 seal: None,
             },
             ContentBlock::Skill {
@@ -6185,7 +6283,7 @@ mod tests {
                 run: 1
             }
         );
-        assert!(!first.inner && text(first).trim() == "Thinking...");
+        assert!(!first.inner && text(first).trim() == "[+] Thinking...");
         // Cards and boxes, between their padding rows and columns.
         assert!(matches!(skill.item, Item::Skill { node, .. } if node == nodes[0].id));
         assert!(skill.inner && text(skill).contains("[skill] fix-slop"));

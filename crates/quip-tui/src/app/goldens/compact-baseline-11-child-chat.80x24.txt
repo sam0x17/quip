@@ -1,4 +1,3 @@
-
  ▟▀▀▙  v<version>
  ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash
  Press ctrl+o to show full startup help and loaded resources.
@@ -10,11 +9,12 @@
  Starting the survey.
 
  ⏺ Sent main an update: Started: reading notes.txt now.
+
+ Read the notes first.
+
  Read notes.txt
 
  The fixture value is 42.
-
-
 
    ↰ Parent chat (down to view) · /agents parent
 ─────────────────────────────────────────────────────────────────────╮  ⣠⣴⠶⠶⣦⣄

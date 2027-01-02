@@ -233,8 +233,13 @@ impl Executor {
                 return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Readmission::Ended);
             }
             ticket = &mut reroute => return Ok(Readmission::Rerouted(ticket)),
-            slot = admission.queued(progress) => slot
-                .map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+            slot = admission.queued(progress) => match slot {
+                Ok(slot) => slot,
+                Err(_) => {
+                    drop(engine);
+                    return self.block(lease, super::ADMISSION_CLOSED).await.map(Readmission::Ended);
+                }
+            },
         };
         if let Some(gate) = gate {
             let dispatch = tokio::select! {

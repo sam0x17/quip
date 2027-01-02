@@ -89,7 +89,7 @@ mod tests {
     fn reply(text: String) -> ConversationNode {
         let mut reply = Message::text(Role::Assistant, "");
         reply.content = vec![
-            ContentBlock::thinking(format!("thinking before {text}")),
+            ContentBlock::thinking(format!("thinking before {text}\n\nAnother paragraph.")),
             ContentBlock::text(text),
         ];
         node(NodePayload::Message(reply))

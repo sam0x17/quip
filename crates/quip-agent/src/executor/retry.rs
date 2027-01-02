@@ -78,6 +78,46 @@ pub trait RetryClock: Send + Sync {
     fn sleep(&self, delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
+/// Guidance for the next request only. A rejected response supplies no
+/// instructions or arguments to the next generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Correction {
+    Cutoff,
+    ThinkingOnly,
+    Empty,
+    MissingReply,
+    Oversized,
+    Malformed,
+}
+
+impl Correction {
+    pub(super) fn guidance(self, output_retries: u32) -> &'static str {
+        match self {
+            Self::MissingReply => {
+                "Quip discarded your reply and ran none of its tools. Address the user or the review in one visible sentence, then call any needed tools in the same response."
+            }
+            Self::Oversized => {
+                "The tool arguments were too large to save. Quip ran none of those calls. Check prior results. Reply briefly before acting, then make one small tool call. Split large writes into short, targeted edits."
+            }
+            Self::Malformed => {
+                "A tool call had invalid arguments. Quip ran none of those calls. Check prior results. Reply briefly before acting, then send one tool call with a valid JSON object matching its schema."
+            }
+            Self::ThinkingOnly => {
+                "Your last response ended before an answer or tool call. Check prior results before repeating work. Give a short answer or take one small step with a tool now."
+            }
+            Self::Empty => {
+                "Your last reply was empty. Continue the task with a short answer or one tool call. Check existing results before repeating any work."
+            }
+            Self::Cutoff if output_retries >= 2 => {
+                "Take the smallest possible next step now. Quip discarded the unfinished reply and ran none of its tool calls. Check prior results. Use one short tool call or give a concise answer. Make only a small, targeted edit at a time."
+            }
+            Self::Cutoff => {
+                "Quip discarded the unfinished response and ran none of its tool calls. Work in smaller steps. Check prior results before repeating work. Split large writes into a short initial file and small follow-up edits. For existing files, edit only the section that needs to change. Keep each response brief."
+            }
+        }
+    }
+}
+
 /// Retry state of the pending model request. An accepted response resets it.
 #[derive(Debug, Default)]
 pub(super) struct RequestRetry {
@@ -106,6 +146,21 @@ pub(super) struct RequestRetry {
     pub live: bool,
 }
 
+/// Only a confirmed end of generation permits immediate correction and
+/// release of the worker. A partial tool fragment alone proves neither.
+pub(super) fn completed_rejection(error: &ModelError, partial: &PartialResponse) -> bool {
+    matches!(
+        (error.kind, &partial.finish_reason),
+        (
+            ErrorKind::MalformedToolArguments,
+            Some(quip_models::FinishReason::ToolCalls)
+        ) | (
+            ErrorKind::Truncated,
+            Some(quip_models::FinishReason::Length)
+        )
+    )
+}
+
 impl RequestRetry {
     /// Newly committed input can push an already compacted prompt over
     /// capacity. Give the larger prompt one compaction without renewing
@@ -114,11 +169,10 @@ impl RequestRetry {
         self.recovered_capacity = false;
     }
 
-    /// A validated length stop leaves the entire response unaccepted, even
-    /// if some tool calls look complete. Keep that draft in interrupted
-    /// history and retry from the last accepted step. Ordinary requests
-    /// share the retry ceiling with transient failures.
-    pub(super) fn can_retry_cutoff(
+    /// A validated length stop or a completed response with malformed
+    /// arguments leaves the entire response unaccepted, even when other
+    /// tool calls are valid. Never infer completion from a partial call.
+    pub(super) fn can_correct_response(
         &self,
         error: &ModelError,
         partial: &PartialResponse,
@@ -126,8 +180,7 @@ impl RequestRetry {
         output_retries: u32,
         policy: impl FnOnce() -> RetryPolicy,
     ) -> bool {
-        error.kind == ErrorKind::Truncated
-            && partial.finish_reason == Some(quip_models::FinishReason::Length)
+        completed_rejection(error, partial)
             && self.can_retry_output(goal_attempt, output_retries, policy)
     }
 
@@ -405,7 +458,7 @@ mod tests {
                 attempt,
                 ..Default::default()
             }
-            .can_retry_cutoff(&cutoff, &draft, false, output_retries, || policy)
+            .can_correct_response(&cutoff, &draft, false, output_retries, || policy)
         };
         assert!(allowed(0, 0, RetryPolicy::BASELINE));
         assert!(allowed(0, 1, RetryPolicy::BASELINE));
@@ -425,7 +478,7 @@ mod tests {
     fn ordinary_output_recovery_requires_a_confirmed_length_stop_even_with_a_tool_fragment() {
         let retry = RequestRetry::default();
         let allowed = |kind, partial: &PartialResponse| {
-            retry.can_retry_cutoff(
+            retry.can_correct_response(
                 &ModelError::new(kind, "interrupted"),
                 partial,
                 false,
@@ -450,8 +503,13 @@ mod tests {
         });
         assert!(allowed(ErrorKind::Truncated, &draft));
         assert!(!allowed(ErrorKind::Cancelled, &draft));
+        assert!(!allowed(ErrorKind::MalformedToolArguments, &draft));
         draft.finish_reason = Some(quip_models::FinishReason::ToolCalls);
         assert!(!allowed(ErrorKind::Truncated, &draft));
+        assert!(!allowed(ErrorKind::Protocol, &draft));
+        assert!(allowed(ErrorKind::MalformedToolArguments, &draft));
+        draft.finish_reason = None;
+        assert!(!allowed(ErrorKind::MalformedToolArguments, &draft));
     }
 
     fn transient(retry_after_ms: Option<u64>) -> ModelError {

@@ -256,12 +256,14 @@ async fn load_projected(
     };
     match journal.read_context_pages(request).await? {
         ContextRead::Complete(pages) => project_pages(pages, previous),
-        ContextRead::TextLimit => Err(ExecutorError::Invariant(
-            "active context exceeds the projection memory bound".into(),
-        )),
-        ContextRead::MessageLimit => Err(ExecutorError::Invariant(
-            "active context exceeds the message bound".into(),
-        )),
+        ContextRead::TextLimit => Err(ExecutorError::Context(format!(
+            "The active history exceeds Quip's {}-byte text limit. Start from an earlier branch point or continue in a new chat.",
+            options.max_text_bytes
+        ))),
+        ContextRead::MessageLimit => Err(ExecutorError::Context(format!(
+            "The active history exceeds Quip's {}-message limit. Start from an earlier branch point or continue in a new chat.",
+            options.max_messages
+        ))),
     }
 }
 

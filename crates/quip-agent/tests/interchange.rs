@@ -997,7 +997,12 @@ async fn compact(nodes: &mut Vec<ConversationNode>, summary: &str) {
     )
     .await
     .unwrap();
-    append(nodes, checkpoint.into_payload());
+    append(
+        nodes,
+        checkpoint
+            .into_checked_payload(&LocalEstimator::REPLAY)
+            .unwrap(),
+    );
 }
 
 #[tokio::test]

@@ -155,6 +155,8 @@ impl Keymap {
             AppAgentsFocus,
             AppImagesView,
             AppModelsDownload,
+            AppModelsRemove,
+            AppModelsDflash,
             AppDismissUpdateNotes,
             AppMemoryMigration,
             AppEditQueued,

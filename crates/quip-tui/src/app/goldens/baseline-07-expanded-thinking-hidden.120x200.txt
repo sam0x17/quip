@@ -26,7 +26,7 @@
  Run the transcript fixture scenario.
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
 
  edit src/app.py
@@ -57,7 +57,7 @@
      ...
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
 
  write NOTES.md
@@ -89,7 +89,7 @@
  - Note 25: the fixture records line 25.
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
 
  $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /' · 2.4s
@@ -156,7 +156,7 @@
  build step 60
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
  Delegating the survey to a research child.
 
@@ -170,7 +170,7 @@
  Started in the background · /agents to manage
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
 
  agent_wait Surveyor
@@ -187,11 +187,11 @@
  Started: reading notes.txt now.
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
  Fixture scenario finished. The child reported value 42.
 
- Thinking blocks: hidden
+ Long Thinking entries collapsed
 
 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮  ⣠⣴⠶⠶⣦⣄
                                                                                                              │  ⣿⣇ ⢤⣬⡻

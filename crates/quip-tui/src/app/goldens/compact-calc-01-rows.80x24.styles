@@ -1,5 +1,5 @@
 cursor hidden
-0 1..12 fg=#969696 italic
+0 0..80 fg=#969696 italic
 4 1..33 fg=#9d9d9d
 4 33..35 fg=#9d9d9d bold
 4 35..42 fg=#9d9d9d

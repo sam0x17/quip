@@ -200,6 +200,14 @@ review leaves the original in place until another edit. User input can
 defer a review. Check that the parent receives the input before a retry,
 including when the observer has already posted advice.
 
+The Observer receives progress from saved, native assistant Thinking
+entries even when the terminal collapses them. The timeline includes up
+to 512 bytes per excerpt. The context snapshot can include more, up to
+the saved preview for a long entry. Both views apply redaction before
+clipping and flatten embedded line breaks to preserve the speaker labels.
+Provider seals, sealed entries, tool arguments, raw results and interrupted
+drafts stay out of these excerpts. Only journal receipts establish outcomes.
+
 Check the timeline and context snapshot with two consecutive edits.
 If the second fails, both views should show the outcomes in order.
 Only the parent gets the detailed error. Ordinary advice should leave
@@ -232,11 +240,13 @@ to check that cached rows follow the new width, available room and colors.
 
 ### Reconstructing the conversation after compaction
 
-Quip targets one eighth of the chat's effective window for the summary,
-selected original messages, recent work and observations together. A 256K
-window gives a 32,768-token target. A short checkpoint leaves the rest
-free. This target does not increase the summarizer's output limits or
-take tokens out of the next reply.
+**Reconstruction target** is a hard limit on the route's token estimate
+for the checkpoint message and retained history together. Auto uses one
+eighth of the chat's effective window (32,768 tokens at 256K). Quip clamps
+a configured target to at most a quarter of that window. The fixed system
+prompt, tool schemas and next reply count separately. The compaction
+trigger and model capacity still apply. Estimates can be conservative,
+especially for local models.
 
 Use **Context policy** in `/settings` to adjust the two budgets. For
 example, on a 256K chat the following settings target one sixteenth of
@@ -252,12 +262,19 @@ Both settings apply on the next turn. Clear a field to return to automatic
 sizing. Before rolling back to an older build, clear both fields. Older
 builds reject settings files that contain these keys.
 
-The reconstruction target can be set up to a quarter of the window.
-A full summary, an indivisible latest message or required notices may
-exceed it. Even then, Quip protects a small allowance for the user's words
-and receipts, at most 4,096 tokens or a quarter of the target, whichever
-is smaller. The model's hard capacity and compaction trigger still apply.
-The estimate can be conservative, especially for local models.
+The summary, required notices, pending replies and retained messages,
+including images, share the limit. Automatic compaction keeps unanswered
+steering and user requests together with their images. Quip uses only
+spare room for quotes and observations and can omit both.
+
+If the final handoff exceeds the limit and a shorter summary could help,
+Quip asks for up to three rewrites, each with a smaller size target. The
+summarizer must preserve unresolved user requests. If the required content
+cannot fit, compaction stops without writing a new or partial checkpoint.
+The previous checkpoint and journal remain available. Raise
+**Reconstruction target** in `/settings` or increase the context window in
+`/model`. A larger window raises the automatic target and the ceiling on
+a configured target.
 
 The automatic recent tail aims for a sixteenth of the window, up to
 32,768 tokens and half the reconstruction target. The last three tool
@@ -298,15 +315,18 @@ messages in chronological order as quoted history. It never parses requests out 
 summary. Imports clear this field. Tool output, mail and custom messages are
 ineligible even when they contain plausible transcript headings.
 
-After the summary arrives, Quip fits quotes into the remaining reconstruction
-space, leaving room for recent receipts. Quotes are also limited to 80,000
-UTF-8 bytes and half the unused room under the trigger after reserving the
-summary, controller notes and complete recent groups. Quip applies its
-conservative byte estimate to that room and checks
+Quip leaves room for recent receipts when selecting quotes. Quotes are
+also limited to 80,000 UTF-8 bytes and half the unused room under the
+trigger after reserving the summary, controller notes and complete recent
+groups. Quip applies its conservative byte estimate to that room and checks
 the final message with the route's estimator. A checkpoint that only fits
-without the optional quotes still succeeds. The rolling summary has its own
-output budget. A length retry scales its requested size with the available
-space and keeps the previous handoff and the same transcript segment.
+without the optional quotes still succeeds.
+
+Retries while summarizing transcript chunks are separate from the three
+retries for an oversized final handoff. The rolling summary has its own
+output budget. After a cutoff, Quip can ask for a more concise summary of
+the same segment with the previous handoff. If the provider rejects an
+overlong input, Quip can retry with a smaller segment.
 
 Each transcript chunk can open up to eight deferred text or skill bodies
 within the byte budget. A shorter retry can reuse their verified readers.
@@ -427,12 +447,12 @@ are unchanged. A count that fails keeps the estimate too, and the same prompt
 is not sent to the tokenizer again for a minute, so a backend that refuses it
 is not asked on every request. The count replaces the estimate wherever
 compaction uses the fixed costs: the ceiling check, the room left for history
-and the checkpoint. Every check uses one rule: the system prompt and tools must
+and the checkpoint. The system prompt and tools must
 leave room below the trigger for an empty checkpoint message and one initial
 summary response, 4,252 tokens when the output limit allows a 4,096-token
-summary, so a compaction can always bring the context back below the trigger.
-The ceiling check applies it first: a turn that fails it stops before calling
-the model, and `/compact` before it summarizes, with the ceiling's reason, for
+summary. The completed handoff must also fit the reconstruction target.
+If the fixed costs leave too little room, a turn stops before calling the
+model and `/compact` stops before summarizing. Both give the reason, for
 example "the 32768-token context cannot hold the system prompt and tool schemas
 (about 54128 tokens) and a summary below its 24576-token compaction trigger;
 raise the context to 131072 tokens or more with a capacity measurement or a
@@ -455,7 +475,7 @@ project instructions or MCP tools, stops before its first request.
 With automatic compaction off, a request that would need compaction stops with
 this message instead of the auto-compaction one when compaction could not
 make room. The ceilings `/model` offers and the turn's ceiling check use the
-same rule, so every offered ceiling can compact. They, `context_policy` and
+same rule for the system prompt and tools. They, `context_policy` and
 the budget an import is fitted to use the newest count for the default model
 of a prompt built from the daemon's base and custom prompts, so a ceiling the
 estimate ruled out becomes a choice once a turn has counted. A chat whose
@@ -782,8 +802,9 @@ and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output, how compact the transcript is, and
 the theme.
-Thinking is hidden by default, as in Claude Code. Ctrl-T and Ctrl-O toggle
-those views in the current client. **Show thinking** saves at once, outside
+One or two wrapped lines of thinking always stay open. Longer blocks
+start collapsed with a `[+]` indicator. Ctrl-T toggles the longer blocks
+and Ctrl-O toggles tool output in the current client. **Show thinking** saves at once, outside
 the draft, as "Terminal preferences" below describes, and Ctrl-T saves its
 choice the same way: only `appearance.hide_thinking` changes, the latest
 choice is saved last, and a failed Ctrl-T save is silent. Both save on one
@@ -5311,9 +5332,10 @@ agent. An idle chat that used the removed model gets a notice when its
 next turn falls back to the default. If the connection drops, check
 `quip model list` before retrying.
 
-In a chat, `/model remove ID` requests a preview. Check the model,
-absolute location, estimated bytes and files to keep. The selector starts
-on **Cancel**. Confirmation sends the revision of that preview. The service
+In a chat, highlight an installed model in `/model` and press **x** or
+run `/model remove ID` to request a preview. Check the model, absolute
+location, estimated bytes and files to keep. Over SSH, check the remote
+host as well. The selector starts on **No**. Choose **Yes** to remove. Confirmation sends the revision of that preview. The service
 checks the directory and protected files again under the model lock.
 If the location or plan changed, start a fresh review. The separate
 `PreviewRemoval` and `ConfirmRemoval` requests let an older daemon reject
@@ -5772,6 +5794,38 @@ failures, it says the DNS lookup "failed twice", while the error itself says
 The `mirror` feature of `quip-models`, which `quip-cli` enables, holds the
 Pirate Face client, planner, torrent checks, the swarm transfer and the fetch
 below that joins them to the HTTP downloader.
+
+#### Muse Glimmer and DFlash-2 on Apple silicon
+
+The two MLX QAD entries keep their original catalog IDs and target weights.
+Saved chat choices and defaults continue to resolve on upgrade. Selecting
+a model in `/model` prepares it on the engine host. The **DFlash-2 support**
+label describes compatibility. It does not report a measured speedup.
+The non-QAD variant and Linux GGUF installs use their existing paths.
+
+Each supported model starts with DFlash-2 enabled. Highlight it under
+**/settings → Model** and press **f** to change the setting independently
+of the current chat or default. Save to apply through the normal service
+restart. For example, `dflash.muse-glimmer-1-5-qad-abliterated = false`
+under `[execution]` opts that model out. Older versions that predate this
+field require removing the override before rolling back. Turning it off
+keeps the verified draft available for reuse.
+
+On a regular managed oMLX launch, Quip checks the memory estimate for
+the staged context and instances, including room for a draft. Dedicated
+full-context runs and measured multi-row configurations keep the plan
+they were tested with. The host stores one shared draft under
+`managed-omlx/muse-dflash` in its state directory. Its 1.87 GB is separate
+from the target weights shown in the picker. Quip leaves 1 GiB free when
+checking space for the draft. An SSH client uses the same host service.
+
+If the draft is missing, Quip starts serving the target first. The service
+resumes partial files from Hugging Face, checks their pinned hashes and
+records a receipt before requesting an idle engine transition. A failed
+download leaves the target usable. A later engine start retries it. The
+loader receives a verified local directory and uses the existing 4-bit
+weights without a second quantization pass. The draft uses a separate
+prefix cache from the ordinary model.
 
 #### Model downloads and the Pirate Face fallback
 
@@ -10346,9 +10400,11 @@ settles, so it has a row of its own that joins no other and is not counted
 among the commands that ran: `Moved cargo build to the background (job
 3c4d5e6f)`, naming the job by the eight characters `/jobs` shows, with no
 time or line count. Its exit arrives later as mail. Rows have no blank rows between them and one blank row around them.
-Hidden thinking before visible text still shows `Thinking...`; thinking in a
-message that has only folded calls draws nothing. A run of rows ends at text,
-visible thinking, a box, a change row, an agent or mail row, or a notice.
+A Thinking block retains its own place between groups of tool calls.
+Short blocks keep their expanded format and have no toggle. The threshold
+is two lines after wrapping at the current text width. A collapsed longer
+block shows `[+] Thinking...`. A run of rows ends at text, thinking, a box,
+a change row, an agent or mail row, or a notice.
 
 The counts come from the calls' display facts (see [Tool display
 facts](#tool-display-facts)); without them, from an older daemon or an
@@ -10398,9 +10454,8 @@ finishes streaming. Quip draws the rows before the first such call once.
 It redraws the calls after it on every frame, before the notices that follow
 them, so the spinner and timer move without redrawing the transcript. A call
 the model is still streaming is drawn the same way under the streaming reply.
-A pending call ends a run of rows, so a message's hidden thinking shows
-`Thinking...` while its call runs; when the call settles, it joins the row
-above it and the thinking is absorbed. A click on a live row shows the call's
+A pending call ends a run of rows. Thinking stays visible or expandable
+when the call settles. A click on a live row shows the call's
 pending box, and a click on that box returns the row. In regular mode, a live
 row that rows after it have pushed into scrollback keeps the spinner frame and
 time it was last drawn with, since a change there would take a full reprint on
@@ -10409,7 +10464,7 @@ every frame; the live rows still on the screen keep moving.
 Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
 in place. A row of one call becomes the call's box at its expanded level. A
 row of several calls stays as a header, and each call's box follows it, with
-the `Thinking...` rows the row absorbed between them. A read or a fetched page
+each Thinking entry in its original position. A read or a fetched page
 stays at its collapsed level,
 its `read <path>` header without the file or the page's first ten lines, while
 the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
@@ -10898,8 +10953,9 @@ read one of them, the whole batch stays queued.
 At the end of a turn, the batch includes long messages and attachments.
 Automatic compaction keeps unanswered messages together. It retains a
 screenshot even when mail or a reminder arrives after it. If the batch
-cannot fit alongside a summary, choose a larger context in `/model` or
-use `/compact` to allow summarizing it.
+cannot fit alongside a summary, raise **Reconstruction target** in
+`/settings` or choose a larger context in `/model`. Manual `/compact`
+can summarize the batch, but the summary contains only text.
 
 During a turn, steering stays within the recent text budget, counting
 attached text files. Quip takes at least one message. An input with an
@@ -11676,9 +11732,36 @@ provisional 184,320-token context measured on 1 GPU. /probe measures it
 (…).` The terminal reads the floor from the daemon's reason, the summary's
 only word for it.
 
-Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
-while keeping recent messages and the original transcript. Optional
-instructions guide the summary. Press Esc during compaction to cancel.
+Use `/compact [INSTRUCTIONS]` when a chat is idle or a turn has paused,
+blocked or been interrupted. Optional instructions guide the summary.
+Press Esc during compaction to cancel. The daemon checks the active branch,
+context revision and stopped turn or goal again before saving. Active work,
+unfinished calls and uncertain effects prevent compaction. Memory review
+checkpoints still require an idle parent. A successful manual checkpoint
+leaves the turn stopped and the queue unchanged. Use `/run-resume` or
+`/goal resume` when ready.
+
+An empty summary and a request for a tool share up to two correction
+attempts per segment. The model gets instructions to return a text handoff.
+Quip keeps the previous valid summary, discards the rejected draft and
+never uses private reasoning as a checkpoint. Pool readmission preserves
+the retry count. A correction also counts against the limit of three
+shorter rewrites of an oversized final segment.
+
+Compaction never dispatches tools. A single complete `read` request for
+`MEMORY.md` or the current working copy can receive a filtered preview
+of the chat's own notes on the next attempt. The host selects the notes
+by chat identity and checks read access. It never opens a model-supplied
+path. The preview uses only spare input space and is marked as untrusted
+reference material. Private chats and protected entries have no preview.
+After repeated rejections the error can identify a recognized tool name.
+The error omits arguments and arbitrary provider identifiers.
+
+In a normal turn, a completed response with invalid tool JSON, an oversized
+batch or no visible output can receive a correction request within the
+configured output retry allowance. No call in a rejected batch executes.
+A transport interruption, failed journal write or uncertain effect needs
+separate recovery.
 
 When compaction interrupts a turn, Quip appends a short reminder to
 the next model requests while space permits. It counts confirmed changes
@@ -12138,7 +12221,10 @@ selectors. The chat picker uses `tui.input.tab` for scope. In `/model`,
 Tab switches to GPU Allocation where available. The confirmation key
 chooses the model and then applies the selected level. In `/model` or
 `/settings`, highlight an available model and press `d` to download it.
-Rebind this shortcut with `app.models.download`. On the Context
+Rebind this shortcut with `app.models.download`. In `/model`, **x**
+(`app.models.remove`) reviews removal of an installed model. In the
+`/settings` model list, **f** (`app.models.dflash`) toggles DFlash-2
+on supported rows. On the Context
 slider, bare Left and Right adjust the value. Home restores automatic
 sizing. End selects the largest local window when it exceeds the automatic
 size or a full window is available. These keys take precedence over
@@ -14483,9 +14569,9 @@ appearance; there the edit's patch is asked for only once Ctrl-O shows its box.
 
 The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
 `compact` scenario: the calc fix turn of design 3.12 and a second turn of calls
-whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
+whose messages include short Thinking entries. They check the turn at 120x40, 80x24,
 40x20 and 20x12, where rows are cut in the documented order, the whole turn on
-a tall screen, which is 30 rows from the prompt to the answer, and the second
+a tall screen, and the second
 turn before and after Ctrl-T. The
 `compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
 edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
@@ -14493,7 +14579,7 @@ and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
 into its boxes, a read opened, a command's last lines and an edit's diff. The
 `compact-live-*` goldens draw the second turn's count of the sample rows while
 it runs, 12 seconds after the terminal first saw it, as a live row under the
-message's `Thinking...`, and after it settles, joined to the read's row
+message's Thinking entry, and after it settles
 (TX-04). Unit
 tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
 failed commands, rows without facts, the boxes that stay, narrow widths, and

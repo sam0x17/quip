@@ -509,7 +509,7 @@ impl App {
                     if self.thinking {
                         "Thinking blocks: visible".into()
                     } else {
-                        "Thinking blocks: hidden".into()
+                        "Long Thinking entries collapsed".into()
                     },
                     true,
                 );

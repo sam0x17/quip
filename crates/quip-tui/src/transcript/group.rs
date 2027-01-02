@@ -500,11 +500,13 @@ impl Entry {
         let mut runs = 0;
         let mut sections = self.sections.iter().peekable();
         while let Some(section) = sections.next() {
-            if !matches!(section.kind, Kind::Reasoning) {
+            if !matches!(section.kind, Kind::Reasoning { .. }) {
                 continue;
             }
             let mut text = !section.body.trim().is_empty();
-            while let Some(next) = sections.next_if(|next| matches!(next.kind, Kind::Reasoning)) {
+            while let Some(next) =
+                sections.next_if(|next| matches!(next.kind, Kind::Reasoning { .. }))
+            {
                 text |= !next.body.trim().is_empty();
             }
             runs += usize::from(text);
@@ -564,7 +566,7 @@ impl Entry {
         let text = || {
             self.sections.iter().any(|section| match section.kind {
                 Kind::Tool(_) => false,
-                Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
+                Kind::Reasoning { .. } => !absorb && !section.body.trim().is_empty(),
                 Kind::Skill(_) | Kind::Disclosure | Kind::Saved => true,
                 Kind::Markdown | Kind::Plain => {
                     !(section.title.is_empty() && section.body.trim().is_empty())
@@ -593,7 +595,7 @@ impl Entry {
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }
-            Kind::Tool(_) | Kind::Reasoning => false,
+            Kind::Tool(_) | Kind::Reasoning { .. } => false,
         })
     }
 }
@@ -1115,8 +1117,10 @@ impl Transcript {
         // the thinking of an open row keeps the row together. Only folded
         // calls absorb: a box or an agent row keeps its `Thinking...` above
         // it, so with every switch off nothing is absorbed.
-        // A timed thinking step keeps its own row when the calls fold.
+        // A regular reply always keeps its thinking above the calls. Short
+        // runs show in place, and longer ones need their own click target.
         let absorb = !display.thinking
+            && !matches!(entry.kind, EntryKind::Assistant)
             && entry.step_time.is_none()
             && !calls.is_empty()
             && !entry.has_text()

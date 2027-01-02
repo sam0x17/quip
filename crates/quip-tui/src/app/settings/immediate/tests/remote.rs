@@ -68,6 +68,7 @@ fn connected() -> (App, Arc<Host>, Arc<Host>, watch::Sender<bool>) {
     app.thinking = false;
     app.fullscreen = false;
     app.remote_settings = Some(Arc::new(RemoteSettings {
+        connection_id: Arc::new(|| Some([1; 32])),
         host: "build-host".into(),
         prepare_model: Arc::new(|_| panic!("unexpected model preparation")),
         open: Arc::new(move || {
@@ -302,6 +303,7 @@ async fn a_cancelled_or_stale_read_never_opens_over_the_chat_or_falls_back() {
     assert!(app.settings.is_none());
     app.switching = false;
     app.remote_settings = Some(Arc::new(RemoteSettings {
+        connection_id: Arc::new(|| Some([1; 32])),
         host: "build-host".into(),
         prepare_model: Arc::new(|_| panic!("unexpected model preparation")),
         open: Arc::new(|| Box::pin(async { Err("unreachable".into()) })),

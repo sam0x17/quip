@@ -391,6 +391,7 @@ mod tests {
     #[test]
     fn thinking_excludes_prefill_and_stops_before_the_answer() {
         let (mut app, mut preview) = start();
+        preview.thinking.push_str("\n\nSecond step.\n\nThird step.");
         app.update(Update::Preview(TurnPreview {
             thinking: String::new(),
             ..preview.clone()
@@ -422,7 +423,7 @@ mod tests {
         let final_screen = screen(&mut app);
         assert_eq!(
             final_screen
-                .matches("Thinking... (2m 32s, finished just now)")
+                .matches("[+] Thinking... (2m 32s, finished just now)")
                 .count(),
             1,
             "{final_screen}"
@@ -453,6 +454,8 @@ mod tests {
             fresh.contains("Thinking... (4m 32s, finished just now)"),
             "{fresh}"
         );
+        assert!(fresh.contains("Checking."), "{fresh}");
+        assert!(!fresh.contains("[+] Thinking"), "{fresh}");
         assert_eq!(render(59_999).1, draws);
         let (older, aged) = render(3 * 3_600_000);
         assert!(
@@ -693,6 +696,7 @@ mod tests {
             done.contains("Thinking... (14s, finished just now)"),
             "{done}"
         );
+        assert!(done.contains("First step."), "{done}");
         assert!(
             done.contains("Read README.md (7s, finished just now)"),
             "{done}"

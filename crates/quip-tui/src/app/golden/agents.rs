@@ -488,9 +488,8 @@ fn route_badge_screens_match_their_goldens() {
     goldens.finish("agents-badge-");
 }
 
-/// With every switch off and thinking hidden, each message's hidden
-/// thinking draws the upstream `Thinking...` row, before an agent row as before a
-/// box: nothing is absorbed, as upstream does, and Ctrl+O changes only the boxes.
+/// Ctrl+O toggles the tool boxes. A longer entry keeps its disclosure
+/// marker and the short update stays open on both sides of the toggle.
 #[test]
 fn hidden_thinking_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
@@ -503,7 +502,7 @@ fn hidden_thinking_screens_match_their_goldens() {
     let mut chat = Chat::new(family.main, None, "");
     chat.user("Wait for the tester, then check the tree.")
         .assistant(vec![
-            thinking("The tester needs time before anything else."),
+            thinking("The tester needs time.\nWait for the reply.\nThen check the tree."),
             call(
                 "w1",
                 "agent_wait",
@@ -527,12 +526,21 @@ fn hidden_thinking_screens_match_their_goldens() {
         let rows = transcript_text(&mut app, width);
         let labels = |rows: &[String]| {
             rows.iter()
-                .filter(|row| row.as_str() == " Thinking...")
+                .filter(|row| row.as_str() == " [+] Thinking...")
                 .count()
         };
-        assert_eq!(labels(&rows), 2, "{rows:#?}");
+        assert_eq!(labels(&rows), 1, "{rows:#?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Now check the tree is clean."))
+        );
         control(&mut app, 'o');
-        assert_eq!(labels(&transcript_text(&mut app, width)), 2);
+        let rows = transcript_text(&mut app, width);
+        assert_eq!(labels(&rows), 1);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Now check the tree is clean."))
+        );
     }
     goldens.finish("agents-thinking-");
 }

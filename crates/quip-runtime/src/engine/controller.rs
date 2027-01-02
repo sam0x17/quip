@@ -756,6 +756,7 @@ struct Generation {
 
 #[derive(Default)]
 struct GenerationActivity {
+    dflash_ready: Arc<AtomicBool>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     peers: Option<super::linux_managed::single::PeerCheck>,
     available: Arc<tokio::sync::Notify>,
@@ -989,6 +990,13 @@ impl EngineRoutes {
         let activity = Arc::new(GenerationActivity::default());
         let observer = Arc::downgrade(&activity);
         let health = self.health.clone();
+        if let Some(companion) = &inference.dflash {
+            companion.clone().start(
+                activity.revoked.clone(),
+                activity.dflash_ready.clone(),
+                self.wanted.clone(),
+            );
+        }
         inference.observe_fixed(&self.wanted, &activity.retiring);
         inference.observe_pool(move |kind| {
             // Polling a cancelled stream can outlive publication. Serialize
@@ -1280,16 +1288,14 @@ impl EngineRoutes {
         {
             return check;
         }
+        let dflash = self.dflash_ready();
         let (wanted_since, swap_wait) = {
             let inventory = self.inventory();
-            if inventory.added.is_empty()
-                || inventory.retry_at.is_some_and(|at| Instant::now() < at)
-            {
-                return if inventory.added.is_empty() {
-                    SwapCheck::None
-                } else {
-                    SwapCheck::Waiting
-                };
+            if inventory.added.is_empty() && !dflash {
+                return SwapCheck::None;
+            }
+            if inventory.retry_at.is_some_and(|at| Instant::now() < at) {
+                return SwapCheck::Waiting;
             }
             let wanted_since = inventory.wanted_since.filter(|_| inventory.waiters > 0);
             (wanted_since, inventory.swap_wait)
@@ -1352,8 +1358,16 @@ impl EngineRoutes {
         })
     }
 
-    /// Whether a swap gains anything now: a request waits for an added
-    /// model, or no model is loaded, so no chat reloads its model for it.
+    fn dflash_ready(&self) -> bool {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .is_some_and(|live| live.activity.dflash_ready.load(Ordering::Acquire))
+    }
+
+    /// Whether a swap gains anything now. A newly verified Muse drafter
+    /// waits for an idle request boundary even if a model remains loaded.
     fn swap_wanted(&self) -> bool {
         // A reduced pool may fail before its next growth attempt. Replace
         // it as soon as the drain and any failed-swap backoff allow.
@@ -1367,7 +1381,7 @@ impl EngineRoutes {
         if let Some(check) = self.pair_retry_check() {
             return check == SwapCheck::Due;
         }
-        self.inventory().waiters > 0 || self.resident().is_none()
+        self.dflash_ready() || self.inventory().waiters > 0 || self.resident().is_none()
     }
 
     /// The swap's generation did not start for `reason`, and the engine
@@ -2570,6 +2584,7 @@ impl EngineController {
                 inventory.failures,
             )
         };
+        let draft_only = added.is_empty() && routes.dflash_ready();
         let process = managed.process.as_mut().expect("running production engine");
         let permit = match process.prepare_stop().await {
             Ok(permit) => permit,
@@ -2631,7 +2646,16 @@ impl EngineController {
                 ));
             }
             let only = failure.as_ref().map(|_| previous.as_slice());
-            let attempt = Box::pin(managed.relaunch_serving(paths, only, devices.as_ref())).await;
+            // A restricted inventory is also used after a successful cache
+            // operation or probe. Only an actual rollback disables the draft.
+            let attempt = Box::pin(managed.relaunch_checked(
+                paths,
+                only,
+                devices.as_ref(),
+                None,
+                failure.is_some(),
+            ))
+            .await;
             match attempt {
                 Ok(()) => match failure {
                     None => return Ok(SwapEnd::Swapped),
@@ -2658,6 +2682,12 @@ impl EngineController {
                 }
             }
         };
+        if draft_only {
+            eprintln!(
+                "quip: Muse is available without DFlash-2. Quip will retry on the next engine start."
+            );
+            return Ok(SwapEnd::Reverted);
+        }
         // Chats keep the models they had, and the added models wait.
         let pause = routes.swap_failed(added, next, error.to_string(), failures);
         eprintln!(
@@ -2903,7 +2933,8 @@ impl Managed {
         only: Option<&[String]>,
         devices: Option<&super::linux_managed::LaunchedGpus>,
     ) -> Result<()> {
-        self.relaunch_checked(paths, only, devices, None).await
+        self.relaunch_checked(paths, only, devices, None, false)
+            .await
     }
 
     async fn relaunch_checked(
@@ -2912,14 +2943,17 @@ impl Managed {
         only: Option<&[String]>,
         devices: Option<&super::linux_managed::LaunchedGpus>,
         saved: Option<&probe::SavedPlan>,
+        rollback: bool,
     ) -> Result<()> {
         self.release_retired()?;
-        let (config, process) =
-            if let Some(candidate) = saved.and_then(|s| s.proposed_launch(&self.plan)) {
-                candidate.launch(paths).await?
-            } else {
-                self.launch_selected_inventory(paths, only, devices).await?
-            };
+        let (config, process) = if rollback && let EnginePlan::Omlx(plan) = self.plan.as_ref() {
+            let (config, engine) = plan.start_profile(paths, only, false, false).await?;
+            (config, ManagedEngine::Omlx(Box::new(engine)))
+        } else if let Some(candidate) = saved.and_then(|s| s.proposed_launch(&self.plan)) {
+            candidate.launch(paths).await?
+        } else {
+            self.launch_selected_inventory(paths, only, devices).await?
+        };
         self.process = Some(process);
         self.publish_generation(paths, config, only.is_some(), false, saved)
             .await?;

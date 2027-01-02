@@ -397,13 +397,19 @@ fn hints_and_labels_of_collapsed_items_are_not_copied() {
 
     // A closed thinking block's label.
     let mut message = Message::text(Role::Assistant, "final text");
-    message
-        .content
-        .insert(0, ContentBlock::thinking("private reasoning"));
+    message.content.insert(
+        0,
+        ContentBlock::thinking("An expanded note.\n\nOne more check.\n\nThen finish."),
+    );
     let drawn = Drawn::with(&[node(NodePayload::Message(message))], 60, |transcript| {
         transcript.set_visibility(false, false)
     });
-    assert!(drawn.screen().iter().any(|row| row.contains("Thinking...")));
+    assert!(
+        drawn
+            .screen()
+            .iter()
+            .any(|row| row.contains("[+] Thinking..."))
+    );
     assert_eq!(drawn.copy_all(), "final text");
 }
 

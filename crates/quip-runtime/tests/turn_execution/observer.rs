@@ -373,7 +373,8 @@ async fn only_enabled_chats_review_three_settled_groups_and_resume_without_repla
         let run = turn(&mut client, &session, "Check the fixture directory.").await;
         for response in [
             tool("w", "write", json!({"path":"note.txt","content":PRIVATE})),
-            silent_tool("r", "read", json!({"path":"note.txt"})),
+            quip_test_support::sse::thinking("Checking the saved note.")
+                + &silent_tool("r", "read", json!({"path":"note.txt"})),
             silent_tool("l", "ls", json!({})),
         ] {
             let (mut stream, body) = wire(&listener).await;
@@ -385,6 +386,11 @@ async fn only_enabled_chats_review_three_settled_groups_and_resume_without_repla
             check_observer(&review);
             let timeline = review["messages"].as_array().unwrap().last().unwrap();
             assert!(timeline["content"].to_string().contains("write"));
+            assert!(
+                timeline["content"]
+                    .to_string()
+                    .contains("progress: Checking the saved note.")
+            );
             say(&mut stream, "INTERVENE Stop after listing.").await;
         }
         let (mut stream, next) = wire(&listener).await;

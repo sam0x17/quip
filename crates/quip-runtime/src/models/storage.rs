@@ -55,7 +55,19 @@ pub fn model_name(entry: &CatalogEntry) -> &'static str {
     if cfg!(target_os = "linux") {
         linux_model_name(entry)
     } else {
-        entry.name
+        mac_model_name(entry)
+    }
+}
+
+/// The oMLX picker describes support even when the companion is still
+/// downloading or the engine has fallen back to ordinary decoding.
+pub fn mac_model_name(entry: &CatalogEntry) -> &'static str {
+    if quip_models::catalog::mac_dflash(entry).is_none() {
+        return entry.name;
+    }
+    match entry.variant {
+        ModelVariant::Abliterated => "Meta Muse Glimmer 1.5 30B Abliterated QAD (DFlash-2 support)",
+        ModelVariant::Standard => "Meta Muse Glimmer 1.5 30B Standard (DFlash-2 support)",
     }
 }
 
@@ -113,7 +125,7 @@ pub(super) fn installation(
         Some(Installation {
             location: platform_weights::verified_model_path(config, entry.id, path).ok()?,
             manifest: platform_manifest(entry).ok()?,
-            name: entry.name.into(),
+            name: mac_model_name(entry).into(),
         })
     }
 }

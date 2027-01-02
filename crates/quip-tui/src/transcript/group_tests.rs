@@ -1,5 +1,5 @@
 //! Compact rows (design 3.1 to 3.4) and the grouping pass and row cache
-//! (3.14): TX-01's turn, absorbed thinking (TX-05), the switches (TX-07,
+//! (3.14): TX-01's turn, thinking before calls (TX-05), the switches (TX-07,
 //! TX-14), missing facts (TX-09, TX-13), the always-visible list (TX-10),
 //! narrow widths (TX-15), and rows drawn again only where they changed.
 
@@ -248,13 +248,13 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
             " Run the tests and fix whatever is broken in src/calc.py.",
             "",
             "",
-            " Thinking...",
+            " Look at the layout first.",
             "",
             " I'll look around the project first.",
             "",
             " [+] Ran 1 command, read 2 files",
             "",
-            " Thinking...",
+            " Run the verbose runner.",
             "",
             " Now let me run the test suite.",
             "",
@@ -273,7 +273,7 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
             "",
             " Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py (62 lines, 3.1s)",
             "",
-            " Thinking...",
+            " Summarize.",
             "",
             " Fixed both bugs in src/calc.py.",
         ]
@@ -347,9 +347,7 @@ fn rows_use_the_tool_output_role_with_bold_counts_and_colored_diff_counts() {
     );
 }
 
-/// TX-05: hidden thinking draws `Thinking...` before visible text only; a
-/// message of folded calls alone absorbs it. Ctrl+T shows every run, and
-/// visible thinking ends the row above it.
+/// TX-05: a short run before a folded call stays visible under Ctrl+T.
 #[test]
 fn hidden_thinking_inside_a_folded_run_draws_no_row() {
     let mut chat = Chat::default();
@@ -360,29 +358,117 @@ fn hidden_thinking_inside_a_folded_run_draws_no_row() {
         .result("b1", "notes.txt", false)
         .assistant(vec![thinking("Answer now."), said("Done.")]);
     let mut transcript = chat.transcript(Appearance::default());
-    assert_eq!(
-        shown(&mut transcript, 80, "Look around."),
-        [
-            " Look around.",
-            " [+] Read 1 file, ran 1 command",
-            " Thinking...",
-            " Done."
-        ]
-    );
+    let expected = [
+        " Look around.",
+        " First the notes.",
+        " Read notes.txt",
+        " Then the list.",
+        " Ran ls",
+        " Answer now.",
+        " Done.",
+    ];
+    for show in [false, true, false] {
+        transcript.set_visibility(show, false);
+        assert_eq!(shown(&mut transcript, 80, "Look around."), expected);
+        assert!(
+            !transcript
+                .drawn()
+                .any(|drawn| matches!(drawn.region.item, Item::Thinking { .. }))
+        );
+    }
+}
 
-    transcript.set_visibility(true, false);
+#[test]
+fn one_and_two_rendered_lines_stay_open_across_width_and_visibility_changes() {
+    // Markdown emphasis occupies no cells. The body occupies 34 cells,
+    // with two more columns reserved for margins.
+    let body = "abcdefghijklmnopqABCDEFGHIJKLMNOPQ";
+    let mut chat = Chat::default();
+    chat.assistant(vec![thinking(&format!("**{body}**"))]);
+    let item = Item::Thinking {
+        node: chat.nodes[0].id,
+        run: 0,
+    };
+    for appearance in [Appearance::default(), Appearance::full()] {
+        let mut transcript = chat.transcript(appearance);
+        transcript.set_visibility(true, false);
+        text(&mut transcript, 18);
+        assert!(transcript.toggle(&item));
+        assert_eq!(shown(&mut transcript, 18, "Thinking"), [" [+] Thinking..."]);
+        for width in [19, 36] {
+            let lines = text(&mut transcript, width);
+            let body_rows: Vec<_> = lines.iter().filter(|line| !line.is_empty()).collect();
+            assert_eq!(body_rows.len(), if width == 19 { 2 } else { 1 });
+            assert_eq!(
+                body_rows.iter().map(|line| line.trim()).collect::<String>(),
+                body
+            );
+            assert!(transcript.drawn().next().is_none());
+            assert!(!transcript.toggle(&item));
+            assert!(!transcript.click(lines.len() - 1, 3, width));
+        }
+        // The override only applies once the thought needs three lines again.
+        assert_eq!(shown(&mut transcript, 18, "Thinking"), [" [+] Thinking..."]);
+        click(&mut transcript, 18, "Thinking...");
+        assert_eq!(shown(&mut transcript, 18, "abc").len(), 3);
+        transcript.set_visibility(false, false);
+        assert_eq!(shown(&mut transcript, 36, "abc"), [format!(" {body}")]);
+    }
+}
+
+#[test]
+fn a_clipped_later_run_does_not_hide_an_earlier_short_update() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![
+        thinking("Checking the diff."),
+        ContentBlock::text("I found one mismatch."),
+        thinking(&"x".repeat(8192)),
+    ]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_visibility(false, false);
+    let rows = text(&mut transcript, 80);
+    assert!(rows.iter().any(|row| row.trim() == "Checking the diff."));
     assert_eq!(
-        shown(&mut transcript, 80, "Look around."),
-        [
-            " Look around.",
-            " First the notes.",
-            " Read notes.txt",
-            " Then the list.",
-            " Ran ls",
-            " Answer now.",
-            " Done.",
-        ]
+        rows.iter()
+            .filter(|row| row.contains("[+] Thinking"))
+            .count(),
+        1
     );
+    assert!(!transcript.toggle(&Item::Thinking {
+        node: chat.nodes[0].id,
+        run: 0
+    }));
+    assert!(transcript.toggle(&Item::Thinking {
+        node: chat.nodes[0].id,
+        run: 1
+    }));
+}
+
+#[test]
+fn streaming_thinking_counts_terminal_cells_and_keeps_clipped_tails_folded() {
+    let transcript = Transcript::new();
+    let preview = |width, missing| {
+        let (rows, _, _) = transcript.streaming_rows(
+            "",
+            "界界界界界界界界界界界界界界界界界界",
+            false,
+            None,
+            width,
+            missing,
+        );
+        rows.iter()
+            .map(|row| row.to_string().trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        preview(20, false),
+        ["界界界界界界界界界", "界界界界界界界界界"]
+    );
+    assert_eq!(preview(19, false), ["[+] Thinking..."]);
+    assert!(preview(12, false)[0].starts_with("[+]"));
+    assert!(preview(5, false)[0].starts_with('+'));
+    assert_eq!(preview(80, true), ["[+] Thinking..."]);
 }
 
 /// TX-07: `changes = false` alone puts edits in the full box with its diff while
@@ -1102,7 +1188,7 @@ fn edits_of_one_path_merge_reads_count_paths_and_notices_end_runs() {
     chat.user("Edit.")
         .assistant(vec![edit("e1", "src/calc.py")])
         .result("e1", "ok", false)
-        .assistant(vec![thinking("Again."), edit("e2", "src/calc.py")])
+        .assistant(vec![edit("e2", "src/calc.py")])
         .result("e2", "ok", false)
         .assistant(vec![edit("e3", "src/util.py")])
         .result("e3", "ok", false)
@@ -1511,7 +1597,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     transcript.set_visibility(false, true);
     click(&mut transcript, 120, "Ran 1 command, read 2 files");
     let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
-    assert_eq!(rows[1], " Thinking...");
+    assert_eq!(rows[1], " Run the verbose runner.");
     click(&mut transcript, 120, "Ran 1 command, read 2 files");
     let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
     assert_eq!(rows[1], " $ ls -la");
@@ -1599,41 +1685,50 @@ fn consecutive_edits_toggle_together_and_release_both_diffs() {
     assert!(transcript.edits().is_empty());
 }
 
-/// Opening a group shows the hidden thinking it absorbed, between the boxes,
-/// as each message is drawn; closing it absorbs the thinking again.
+/// Thinking and the group it precedes open independently.
 #[test]
 fn an_open_group_shows_the_thinking_it_absorbed() {
     let mut chat = Chat::default();
     chat.user("Look around.")
-        .assistant(vec![thinking("First the notes."), read("r1", "notes.txt")])
+        .assistant(vec![
+            thinking("First the notes."),
+            thinking("Then the list."),
+            read("r1", "notes.txt"),
+            bash("b1", "ls"),
+        ])
         .result("r1", "one", false)
-        .assistant(vec![thinking("Then the list."), bash("b1", "ls")])
         .result("b1", "notes.txt", false)
         .assistant(vec![said("Done.")]);
     let mut transcript = chat.transcript(Appearance::default());
     let closed = shown(&mut transcript, 80, "Look around.");
     assert_eq!(
         closed,
-        [" Look around.", " [+] Read 1 file, ran 1 command", " Done."]
+        [
+            " Look around.",
+            " [+] Thinking...",
+            " [+] Read 1 file, ran 1 command",
+            " Done."
+        ]
     );
     click(&mut transcript, 80, "Read 1 file, ran 1 command");
     assert_eq!(
         shown(&mut transcript, 80, "Look around."),
         [
             " Look around.",
+            " [+] Thinking...",
             " [-] Read 1 file, ran 1 command",
-            " Thinking...",
             " read notes.txt",
-            " Thinking...",
             " $ ls",
             " notes.txt",
             " Done.",
         ]
     );
-    // A click on one run shows it inside the open group.
+    // A click on the thought leaves its group alone, and vice versa.
     click(&mut transcript, 80, "Thinking...");
     assert!(shown(&mut transcript, 80, "Look around.").contains(&" First the notes.".into()));
     click(&mut transcript, 80, "Read 1 file, ran 1 command");
+    assert!(shown(&mut transcript, 80, "Look around.").contains(&" Then the list.".into()));
+    click(&mut transcript, 80, "First the notes.");
     assert_eq!(shown(&mut transcript, 80, "Look around."), closed);
 }
 
@@ -2038,7 +2133,7 @@ fn shown_live(
 }
 
 /// A turn whose read settled and whose next message's command still runs,
-/// with hidden thinking in that message.
+/// with short thinking in that message.
 fn running() -> Chat {
     let mut chat = Chat::default();
     chat.user("Run the tests.")
@@ -2056,9 +2151,8 @@ fn running() -> Chat {
 
 /// TX-04 (design 3.6): while a run is live, a call that has not settled is
 /// a live row after the cached rows, with the verb in the
-/// present tense and its elapsed time. The run's hidden thinking shows
-/// once, as a pending call ends a run. On release the call joins the row
-/// above it and the thinking is absorbed.
+/// present tense and its elapsed time. The thinking stays between calls
+/// after the command settles.
 #[test]
 fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
     let mut chat = running();
@@ -2076,7 +2170,7 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
         [
             " Read src/lib.rs",
             "",
-            " Thinking...",
+            " Run them.",
             "",
             " Running cargo test · 12s",
         ]
@@ -2101,13 +2195,21 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
         [" Running cargo test · 1m 5s"]
     );
 
-    // On release the call joins the read's row, and the thinking is
-    // absorbed into it.
+    // Settling the call leaves the thinking above it in place.
     chat.result("b1", "ok", false).fact(fact);
     transcript.replace(&chat.nodes);
     transcript.set_summaries(&chat.summaries);
     let rows = shown_live(&mut transcript, 80, "Read", Duration::from_secs(13));
-    assert_eq!(rows, [" [+] Read 1 file, ran 1 command"]);
+    assert_eq!(
+        rows,
+        [
+            " Read src/lib.rs",
+            "",
+            " Run them.",
+            "",
+            " Ran cargo test (3 lines, 12.4s)"
+        ]
+    );
     assert_eq!(transcript.live_row(), None);
     assert!(transcript.live_calls().is_empty());
 }
@@ -2124,7 +2226,7 @@ fn a_running_call_is_a_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     appearance.collapse.shell = false;
     let mut transcript = chat.transcript(appearance);
     transcript.set_live(true);
-    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    let rows = shown_live(&mut transcript, 80, "Run them.", Duration::from_secs(3));
     assert_eq!(rows[rows.len() - 2..], pending, "{rows:#?}");
     // The box is drawn on every frame too, so it stays after the rows.
     assert!(
@@ -2136,13 +2238,13 @@ fn a_running_call_is_a_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let mut transcript = chat.transcript(Appearance::default());
     transcript.set_live(true);
     transcript.set_visibility(false, true);
-    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    let rows = shown_live(&mut transcript, 80, "Run them.", Duration::from_secs(3));
     assert_eq!(rows[rows.len() - 2..], pending, "{rows:#?}");
 
     // Without a live run, the call is the pending box drawn for a call
     // the history left unanswered.
     let mut transcript = chat.transcript(Appearance::default());
-    let rows = shown(&mut transcript, 80, "Thinking...");
+    let rows = shown(&mut transcript, 80, "Run them.");
     assert_eq!(rows[rows.len() - 1..], [" $ cargo test"], "{rows:#?}");
     assert_eq!(transcript.live_row(), None);
 }
@@ -2289,14 +2391,14 @@ fn a_click_opens_a_live_row_into_its_pending_box() {
         assert!(transcript.click(row, 3, 80), "nothing to click on {on:?}");
     };
     click_live(&mut transcript, "Running cargo test");
-    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    let rows = shown_live(&mut transcript, 80, "Run them.", Duration::from_secs(3));
     assert_eq!(
         rows[rows.len() - 2..],
         [" $ cargo test · 3s", ""],
         "{rows:#?}"
     );
     click_live(&mut transcript, "$ cargo test");
-    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    let rows = shown_live(&mut transcript, 80, "Run them.", Duration::from_secs(3));
     assert_eq!(rows[rows.len() - 1..], [" Running cargo test · 3s"]);
     // A row before the live calls still opens.
     click_live(&mut transcript, "Read src/lib.rs");
@@ -2523,7 +2625,7 @@ fn a_running_call_links_its_path() {
 fn saved_step_times_survive_reopening_and_clicks_without_extending_file_links() {
     let mut chat = Chat::default();
     chat.user("Fix it.").assistant(vec![
-        thinking("Inspect the source."),
+        thinking("Inspect the source.\n\nCheck the response."),
         call(
             "e",
             "edit",
@@ -2539,7 +2641,7 @@ fn saved_step_times_survive_reopening_and_clicks_without_extending_file_links() 
     let closed = text(&mut transcript, 100);
     let at = closed
         .iter()
-        .position(|line| line.contains("Thinking (2m 32s)..."))
+        .position(|line| line.contains("[+] Thinking (2m 32s)..."))
         .unwrap();
     assert_eq!(transcript.row_sources()[at], RowSource::SYNTHETIC);
     let file = link("main.rs", "file:///work/main.rs");
@@ -2840,7 +2942,7 @@ fn a_single_recorded_time_is_never_repeated_on_subsequent_blocks() {
     let mut transcript = chat.transcript(Appearance::default());
     assert_eq!(
         shown(&mut transcript, 60, "Thinking"),
-        [" Thinking (1h 02m 05s)...", " B", " Thinking...", " D",]
+        [" Thinking (1h 02m 05s)...", " A", " B", " C", " D",]
     );
 }
 
@@ -2852,8 +2954,10 @@ fn quick_completed_steps_show_a_duration_too() {
     let mut transcript = chat.transcript(Appearance::default());
     assert_eq!(
         shown(&mut transcript, 60, "Thinking"),
-        [" Thinking (<1s)...", " B"]
+        [" Thinking (<1s)...", " A", " B"]
     );
+    assert!(transcript.drawn().next().is_none());
+    assert!(!transcript.click(1, 1, 60));
 }
 
 fn proposed_edit() -> serde_json::Value {

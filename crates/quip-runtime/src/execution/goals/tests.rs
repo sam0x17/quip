@@ -1939,10 +1939,36 @@ fn a_goal_blocked_by_a_truncated_summary_can_resume_after_restart() {
     )
     .to_string();
     assert_eq!(current, SUMMARY_LENGTH_LIMIT);
+    let empty =
+        quip_agent::executor::ExecutorError::Context(CompactionError::EmptySummary.to_string())
+            .to_string();
+    assert_eq!(empty, EMPTY_SUMMARY);
+    let tool_call = quip_agent::executor::ExecutorError::Context(
+        CompactionError::ToolCallingSummary.to_string(),
+    )
+    .to_string();
+    assert_eq!(tool_call, TOOL_SUMMARY);
+    let named = CompactionError::NamedToolSummary("read").to_string();
+    assert!(!retryable_failure(
+        &CompactionError::NamedToolSummary("unknown-tool").to_string()
+    ));
+    let oversized = CompactionError::ReconstructionTooLarge {
+        tokens: 4200,
+        limit: 4096,
+    }
+    .to_string();
     for reason in [
         "executor invariant: summary remained truncated after the permitted output retry",
         current.as_str(),
+        "executor invariant: summary was empty",
+        empty.as_str(),
+        "executor invariant: summary provider failed: invalid request: summary attempted a tool call",
+        "executor invariant: summary attempted a tool call",
+        tool_call.as_str(),
+        named.as_str(),
+        oversized.as_str(),
     ] {
+        assert!(!retryable_failure(&format!("{reason} extra")));
         let directory = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir()
@@ -1988,6 +2014,19 @@ fn a_goal_blocked_by_a_truncated_summary_can_resume_after_restart() {
         let held = fixture.view();
         assert_eq!(held.record.checkpoint.status, GoalStatusKind::Blocked);
         assert!(held.reason.as_deref().unwrap().contains("/goal resume"));
+        if summary_tool_attempt(reason) {
+            assert!(held.reason.as_deref().unwrap().contains("No tool ran"));
+            if reason == named {
+                assert!(held.reason.as_deref().unwrap().contains("read"));
+            }
+            let card = session_card_goal(&fixture.store, &fixture.blobs, session)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                card.blocked_on.as_deref(),
+                Some("tool request during compaction · /goal resume")
+            );
+        }
         let tool = fixture.store.get_tool(id).unwrap();
         drop(fixture.store);
         fixture.store = Store::open(&path).unwrap();
@@ -2009,6 +2048,45 @@ fn a_goal_blocked_by_a_truncated_summary_can_resume_after_restart() {
         assert!(!turn.retry_output);
         assert_eq!(fixture.store.get_tool(id).unwrap(), tool);
     }
+}
+
+#[test]
+fn only_rejected_tool_calls_allow_explicit_goal_output_recovery() {
+    for reason in [
+        TOOL_ARGUMENTS_TOO_LARGE,
+        TOOL_ARGUMENTS_INVALID,
+        "executor invariant: assistant tool arguments exceed journal record capacity; no calls executed",
+    ] {
+        assert!(!retryable_failure(&format!("{reason} extra")));
+        let mut fixture = Fixture::new();
+        let run = fixture.claim();
+        fixture.execute(Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Blocked,
+            reason: Some(reason.into()),
+        });
+        fixture.settle(&run, true);
+        let held = fixture.view();
+        assert_eq!(held.record.checkpoint.status, GoalStatusKind::Blocked);
+        assert!(held.reason.as_deref().unwrap().contains("/goal resume"));
+        assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+        fixture.control(
+            GoalUserCommand::Resume {
+                target: target(&held),
+                retry_item: None,
+            },
+            true,
+        );
+        let record = fixture.store.get_goal(fixture.goal).unwrap();
+        let (resumed, turn, _) = claim(&mut fixture.store, &fixture.blobs, &record)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, run.id);
+        assert!(turn.retry_output);
+    }
+    assert!(!retryable_failure(
+        "Protocol: tool call arguments are not valid JSON"
+    ));
 }
 
 #[test]

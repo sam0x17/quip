@@ -1015,26 +1015,58 @@ async fn a_default_flush_sends_two_image_messages_and_text_in_one_request() {
 #[tokio::test]
 async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
     const TURNS: usize = 12;
-    for per_turn in [1, 2, 4] {
+    // Four full-resolution screenshots alone exceed even the 8K maximum
+    // at this window. Try that case too, then repeat with smaller images.
+    for (per_turn, resize) in [(1, false), (2, false), (4, false), (4, true)] {
         let server = ScriptedServer::start(None).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         separate_turns(&mut fixture);
-        fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+        fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096)
+            .unwrap()
+            .with_overrides(compaction::ContextOverrides {
+                reconstruction: Some(8_192),
+                ..Default::default()
+            });
         // The fixture's prompt and native tools are estimated at about 1,400
         // tokens. Grow them to about 10,000, near the 11,000 a daemon's full
-        // tool set with the browser is estimated at, so four screenshots no
-        // longer fit the default summary budget's leftover.
+        // tool set with the browser is estimated at.
         fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(1_075).into();
         for turn in 0..TURNS {
             let attachments = (0..per_turn)
                 .map(|index| {
                     let seed = turn * per_turn + index;
-                    (format!("shot-{seed}.png"), screenshot(&fixture, seed))
+                    let image = if resize {
+                        store(&fixture, &png_file(1280, 720, 1024, seed), "image/png")
+                    } else {
+                        screenshot(&fixture, seed)
+                    };
+                    (format!("shot-{seed}.png"), image)
                 })
                 .collect();
             queue_turn(&fixture, &format!("Turn {turn}: compare"), attachments);
         }
         let outcome = run(&fixture).await;
+        if per_turn == 4 && !resize {
+            assert!(
+                matches!(&outcome, TurnOutcome::Blocked { reason } if reason.contains("reconstruction limit of 8192")),
+                "{outcome:?}"
+            );
+            assert_eq!(compactions(&fixture), 0);
+            assert!(!server.finish().iter().any(is_summary));
+            let history = fixture.history();
+            let NodePayload::Message(prompt) = &history.last().unwrap().payload else {
+                panic!("expected an unsummarized image request");
+            };
+            assert_eq!(
+                prompt
+                    .content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                    .count(),
+                per_turn
+            );
+            continue;
+        }
         assert!(
             matches!(outcome, TurnOutcome::Completed),
             "{per_turn} images per turn: {outcome:?}"

@@ -1,4 +1,3 @@
- ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
  ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
  ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
    ⠉⠉⠉⠉⠉⠛⠛⠂
@@ -8,13 +7,14 @@
  Run the tests and fix whatever is broken in src/calc.py.
 
 
- Thinking...
+ The user wants the tests run and calc.py fixed. I should look at the layout first: list the directory, read the
+ calculator module and the README.
 
  I'll look around the project first.
 
  [+] Ran 1 command, read 2 files
 
- Thinking...
+ calc.mean uses // and round_money truncates with int(). Let me run the verbose runner.
 
  Now let me run the test suite.
 

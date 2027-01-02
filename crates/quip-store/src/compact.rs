@@ -2,6 +2,24 @@
 
 use crate::*;
 
+/// The exact stopped work observed while preparing a manual checkpoint.
+/// Never grant a write lease to an interrupted executor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManualCompactionFence {
+    run: Option<(RunLease, RunState, Option<NodeId>)>,
+    goal: Option<(GoalId, Revision)>,
+}
+
+impl ManualCompactionFence {
+    pub fn stopped(&self) -> bool {
+        self.run.is_some() || self.goal.is_some()
+    }
+
+    pub fn final_response(&self) -> Option<NodeId> {
+        self.run.and_then(|(_, _, response)| response)
+    }
+}
+
 impl Store {
     pub fn replay_compaction(
         &self,
@@ -14,9 +32,22 @@ impl Store {
     pub fn prepare_compaction(&self, request: &CompactionRequest) -> Result<(Branch, bool)> {
         validate_instructions(request)?;
         let tx = self.connection.unchecked_transaction()?;
-        let (branch, checkpoint_at_head) = source(&tx, request)?;
+        let (branch, checkpoint_at_head, _) = source(&tx, request, false)?;
         tx.commit()?;
         Ok((branch, checkpoint_at_head))
+    }
+
+    /// Manual compaction can run between execution attempts. Review and
+    /// import callers keep the original idle-only contract.
+    pub fn prepare_manual_compaction(
+        &self,
+        request: &CompactionRequest,
+    ) -> Result<(Branch, bool, ManualCompactionFence)> {
+        validate_instructions(request)?;
+        let tx = self.connection.unchecked_transaction()?;
+        let result = source(&tx, request, true)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Publish a checkpoint and its receipt in one transaction without starting
@@ -38,7 +69,18 @@ impl Store {
         now: TimestampMs,
         step_ms: Option<u64>,
     ) -> Result<CompactionStatus> {
-        self.publish_checkpoint(request, prepared, now, step_ms, None)
+        self.publish_checkpoint(request, prepared, now, step_ms, None, None)
+    }
+
+    pub fn commit_manual_compaction(
+        &mut self,
+        request: &CompactionRequest,
+        prepared: Option<NodePayload>,
+        now: TimestampMs,
+        step_ms: u64,
+        fence: ManualCompactionFence,
+    ) -> Result<CompactionStatus> {
+        self.publish_checkpoint(request, prepared, now, Some(step_ms), None, Some(fence))
     }
 
     /// An approved history review may refresh the checkpoint it reviewed.
@@ -50,7 +92,14 @@ impl Store {
         prepared: NodePayload,
         now: TimestampMs,
     ) -> Result<CompactionStatus> {
-        self.publish_checkpoint(request, Some(prepared), now, None, Some(reviewed_head))
+        self.publish_checkpoint(
+            request,
+            Some(prepared),
+            now,
+            None,
+            Some(reviewed_head),
+            None,
+        )
     }
 
     fn publish_checkpoint(
@@ -60,6 +109,7 @@ impl Store {
         now: TimestampMs,
         step_ms: Option<u64>,
         reviewed_head: Option<NodeId>,
+        expected: Option<ManualCompactionFence>,
     ) -> Result<CompactionStatus> {
         let hash = match reviewed_head {
             Some(head) => intent_hash(&("review_checkpoint_v1", head, request))?,
@@ -72,7 +122,12 @@ impl Store {
             return Ok(status);
         }
         sql_integer(now)?;
-        let (branch, checkpoint_at_head) = source(&tx, request)?;
+        let (branch, checkpoint_at_head, current) = source(&tx, request, expected.is_some())?;
+        if expected.is_some_and(|fence| fence != current) {
+            return Err(StoreError::Conflict(
+                "the interrupted turn or goal changed during compaction".into(),
+            ));
+        }
         let before = last_sequence(&tx)?;
         let refresh = reviewed_head.is_some() && branch.head == reviewed_head;
         let status = if checkpoint_at_head && !refresh {
@@ -94,7 +149,10 @@ impl Store {
                     consume_mail: None,
                 },
                 now,
-                Default::default(),
+                commands::RequestContext {
+                    stopped_checkpoint: current.run.map(|(lease, _, _)| lease),
+                    ..Default::default()
+                },
                 step_ms,
             )?;
             CompactionStatus::Completed(Box::new(session(&tx, request.session_id)?))
@@ -173,19 +231,59 @@ fn replay(c: &Connection, id: CommandId, hash: &str) -> Result<Option<Compaction
         .transpose()
 }
 
-fn source(c: &Connection, request: &CompactionRequest) -> Result<(Branch, bool)> {
+fn source(
+    c: &Connection,
+    request: &CompactionRequest,
+    manual: bool,
+) -> Result<(Branch, bool, ManualCompactionFence)> {
     let session = commands::writable_session(c, request.session_id)?;
     commands::revision(session.metadata_revision, request.expected_revision)?;
     let branch = commands::own_branch(c, session.id, session.active_branch)?;
     commands::revision(branch.context_revision, request.expected_context_revision)?;
-    if commands::live_run(c, session.id)?.is_some()
-        || commands::session_has_unknown(c, session.id)?
-        || goals::has_active_goal(c, session.id)?
-        || input_queue::has_queued_inputs(c, branch.id)?
-    {
+    let mut fence = ManualCompactionFence::default();
+    if commands::session_has_unknown(c, session.id)? {
         return Err(StoreError::Conflict(
-            "finish active work and resolve pending inputs or tool outcomes before compacting"
-                .into(),
+            "Resolve the uncertain tool outcome before compacting.".into(),
+        ));
+    }
+    if let Some(run) = commands::live_run(c, session.id)? {
+        if !manual
+            || run.branch_id != branch.id
+            || !matches!(
+                run.state,
+                RunState::Paused | RunState::Blocked | RunState::Interrupted
+            )
+        {
+            return Err(StoreError::Conflict(
+                "Stop the current turn before compacting.".into(),
+            ));
+        }
+        if commands::has_unsettled(c, run.id)? {
+            return Err(StoreError::Conflict(
+                "Resolve unfinished tool calls before compacting.".into(),
+            ));
+        }
+        fence.run = Some((run.lease(), run.state, run.final_response));
+    }
+    if let Some(goal) = goals::active(c, session.id)? {
+        if !manual
+            || !matches!(
+                goal.checkpoint.status,
+                GoalStatusKind::Paused | GoalStatusKind::Blocked
+            )
+            || goal.checkpoint.attempt.is_some()
+        {
+            return Err(StoreError::Conflict(
+                "Wait for the current goal attempt to stop before compacting.".into(),
+            ));
+        }
+        fence.goal = Some((goal.id, goal.revision));
+    }
+    // A stopped turn retains its input queue. Compaction never takes a
+    // batch or updates the run. Unowned inputs still require resolution.
+    if !fence.stopped() && input_queue::has_queued_inputs(c, branch.id)? {
+        return Err(StoreError::Conflict(
+            "Resolve pending inputs before compacting.".into(),
         ));
     }
     legacy_import::require_executable(c, &session, &branch)?;
@@ -198,7 +296,7 @@ fn source(c: &Connection, request: &CompactionRequest) -> Result<(Branch, bool)>
         ),
         None => false,
     };
-    Ok((branch, checkpoint_at_head))
+    Ok((branch, checkpoint_at_head, fence))
 }
 
 #[cfg(test)]

@@ -9,13 +9,13 @@
  edge cases passed                                                             │
                                                                                █
                                                                                █
- Thinking...                                                                   █
+ All 56 checks pass and the edge cases pass. Summarize the two bugs and the    █
+ fix.                                                                          █
                                                                                █
- Fixed both bugs in src/calc.py and added edge-case tests.                     █
-                                                                               █
- What was wrong                                                                │
+ Fixed both bugs in src/calc.py and added edge-case tests.                     │
                                                                                │
- 1. mean truncated. I ↓ Jump to latest message · Ctrl+End 1, 2]) returned 1    │
+ What was wrong                                                                │
+                      ↓ Jump to latest message · Ctrl+End                      │
 
 ─────────────────────────────────────────────────────────────────────╮  ⣠⣴⠶⠶⣦⣄
                                                                      │  ⣿⣇ ⢤⣬⡻

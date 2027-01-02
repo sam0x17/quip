@@ -1,6 +1,4 @@
 
- What I changed
-
  - mean now uses true division and raises ValueError on an empty sequence.
  - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the
    README.
@@ -11,9 +9,11 @@
  Check the notes against the sample data.
 
 
+ Read the notes in the README first.
+
  Read README.md:15
 
- Thinking...
+ Then count the sample rows.
 
  Running wc -l data/sample.csv · 12s
 

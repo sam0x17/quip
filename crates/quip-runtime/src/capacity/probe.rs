@@ -383,6 +383,7 @@ impl From<ModelError> for OracleError {
             ErrorKind::Refused => "a refusal",
             ErrorKind::RateLimited => "rate limiting",
             ErrorKind::Truncated => "a truncated response",
+            ErrorKind::MalformedToolArguments => "malformed tool arguments",
             ErrorKind::Protocol => "a protocol error",
             ErrorKind::LimitExceeded => "a response over its size limit",
             ErrorKind::Backend => "an error",

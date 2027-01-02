@@ -9,11 +9,11 @@
  Wait for the tester, then check the tree.
 
 
- Thinking...
+ [+] Thinking...
 
  ⏺ Wait for Tester
 
- Thinking...
+ Now check the tree is clean.
 
 
  $ git status --short

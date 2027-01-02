@@ -18,7 +18,7 @@
  edge cases passed
 
 
- Thinking...
+ All 56 checks pass and the edge cases pass. Summarize the two bugs and the fix.
 
  Fixed both bugs in src/calc.py and added edge-case tests.
 

@@ -497,3 +497,109 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
         assert!(plan.iter().any(|step| step.contains("USING INDEX")));
     }
 }
+
+#[test]
+fn manual_compaction_checks_the_same_stopped_attempt_again_at_commit() {
+    for state in [RunState::Interrupted, RunState::Blocked, RunState::Paused] {
+        let mut store = Store::in_memory().unwrap();
+        let session = create(&mut store);
+        let run = begin(&mut store, &session, 1);
+        let request = CompactionRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: 1,
+            summary_node_id: NodeId::new(),
+            instructions: None,
+        };
+        let append = |lease: Option<RunLease>, payload| Command::AppendNode {
+            session_id: session.id,
+            branch_id: session.active_branch,
+            expected_revision: if lease.is_some() { 0 } else { 1 },
+            id: NodeId::new(),
+            payload,
+            lease,
+            consume_mail: None,
+        };
+        execute(
+            &mut store,
+            append(
+                Some(run.lease()),
+                NodePayload::Message(Message::text(Role::User, "retained task")),
+            ),
+        );
+        let payload = quip_store::checkpoint_payload(
+            "Resume the task.".into(),
+            None,
+            1,
+            SystemPatch::default(),
+        )
+        .unwrap();
+        assert!(store.prepare_manual_compaction(&request).is_err());
+        let stopped = set_state(&mut store, &run, state);
+        let (_, _, old) = store.prepare_manual_compaction(&request).unwrap();
+        assert!(old.stopped());
+        assert!(store.prepare_compaction(&request).is_err());
+        assert!(
+            store
+                .execute(&CommandRequest::new(append(None, payload.clone())), 1001)
+                .is_err()
+        );
+        let CommandResult::Run(resumed) = execute(
+            &mut store,
+            Command::ResumeRun {
+                run_id: stopped.id,
+                expected_epoch: stopped.epoch,
+            },
+        ) else {
+            panic!()
+        };
+        assert!(
+            store
+                .commit_manual_compaction(&request, Some(payload.clone()), 1002, 10, old)
+                .is_err()
+        );
+        let paused = set_state(&mut store, &resumed, state);
+        assert!(
+            store
+                .commit_manual_compaction(&request, Some(payload.clone()), 1003, 10, old)
+                .is_err()
+        );
+        assert_eq!(store.replay_compaction(&request).unwrap(), None);
+        let (_, _, fresh) = store.prepare_manual_compaction(&request).unwrap();
+        let status = store
+            .commit_manual_compaction(&request, Some(payload), 1004, 10, fresh)
+            .unwrap();
+        assert!(matches!(status, CompactionStatus::Completed(_)));
+        assert_eq!(store.active_run(session.id).unwrap(), Some(paused));
+        assert_eq!(store.replay_compaction(&request).unwrap(), Some(status));
+        assert_eq!(
+            store
+                .read_branch(session.active_branch, None, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn manual_compaction_refuses_unsettled_work_on_a_stopped_run() {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store);
+    let run = begin(&mut store, &session, 1);
+    prepare(&mut store, &run, 1, json!({}));
+    let stopped = set_state(&mut store, &run, RunState::Paused);
+    let request = CompactionRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: 0,
+        summary_node_id: NodeId::new(),
+        instructions: None,
+    };
+    let err = store.prepare_manual_compaction(&request).unwrap_err();
+    assert!(err.to_string().contains("unfinished tool"), "{err}");
+    assert_eq!(store.replay_compaction(&request).unwrap(), None);
+    assert_eq!(store.active_run(session.id).unwrap(), Some(stopped));
+}

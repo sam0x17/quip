@@ -262,6 +262,8 @@ actions! {
     AppMemoryMigration "app.memory.migration" App all(&["f9"]), "Review an available chat memory migration";
     AppDismissUpdateNotes "app.update.dismiss" App all(&["f8"]), "Dismiss update notes";
     AppModelsDownload "app.models.download" ModelSelector all(&["d"]), "Download the highlighted model in /model or /settings";
+    AppModelsRemove "app.models.remove" ModelSelector all(&["x"]), "Review removal of the highlighted model in /model";
+    AppModelsDflash "app.models.dflash" ModelSelector all(&["f"]), "Toggle DFlash-2 for the highlighted model in /settings";
 }
 
 /// The number of upstream actions, which come first in [`Action::ALL`].
@@ -386,7 +388,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 10);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 12);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);
@@ -403,6 +405,8 @@ mod tests {
             Action::AppImagesView,
             Action::AppAgentsApproval,
             Action::AppModelsDownload,
+            Action::AppModelsRemove,
+            Action::AppModelsDflash,
         ] {
             assert!(!action.is_upstream());
         }
@@ -486,6 +490,8 @@ mod tests {
         let linux = Platform::default();
         for platform in [linux, darwin, wsl] {
             assert_eq!(Action::AppModelsDownload.default_keys(platform), ["d"]);
+            assert_eq!(Action::AppModelsRemove.default_keys(platform), ["x"]);
+            assert_eq!(Action::AppModelsDflash.default_keys(platform), ["f"]);
         }
         assert_eq!(Action::TuiEditorUndo.default_keys(linux), ["ctrl+-"]);
         assert_eq!(Action::TuiEditorUndo.default_keys(darwin), ["ctrl+-"]);

@@ -29,6 +29,8 @@ pub(super) struct Prefix {
     limits: Vec<usize>,
     digest: Sha256,
     pub(super) pending: Option<Pending>,
+    /// Bound retries even if the pool sends this segment back to admission.
+    pub(super) feedback: feedback::Feedback,
 }
 
 // A refusal can occur *after* a local capacity or length retry. Repeating
@@ -38,6 +40,7 @@ pub(super) struct Pending {
     pub(super) shorten: bool,
     pub(super) allow_growth: bool,
     pub(super) attempts: usize,
+    pub(super) rewrite: u8,
     digest: [u8; 32],
 }
 
@@ -48,6 +51,7 @@ impl Prefix {
         shorten: bool,
         allow_growth: bool,
         attempts: usize,
+        rewrite: u8,
         chunk: &str,
     ) {
         self.pending = Some(Pending {
@@ -55,6 +59,7 @@ impl Prefix {
             shorten,
             allow_growth,
             attempts,
+            rewrite,
             digest: Sha256::digest(chunk.as_bytes()).into(),
         });
     }
@@ -70,7 +75,7 @@ fn hash_chunk(hash: &mut Sha256, chunk: &str) {
     hash.update(chunk.as_bytes());
 }
 
-fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
+fn initial(options: &SummaryOptions<'_, '_>) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash_chunk(&mut hash, &options.system_prompt);
     hash_chunk(&mut hash, options.previous);
@@ -79,6 +84,11 @@ fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
         hash_chunk(&mut hash, turn);
     }
     hash.update(options.maximum_tokens.to_le_bytes());
+    if let Some(plan) = options.checkpoint {
+        hash.update(plan.checkpoint_limit().to_le_bytes());
+        hash_chunk(&mut hash, &plan.controller_notes);
+        hash_chunk(&mut hash, &plan.pending_replies);
+    }
     if let Some(focus) = options.focus {
         hash_chunk(&mut hash, focus);
     }
@@ -92,7 +102,7 @@ fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
 impl SummaryRetry {
     pub(super) fn save(
         &self,
-        options: &SummaryOptions<'_>,
+        options: &SummaryOptions<'_, '_>,
         cursor: &TranscriptCursor<'_>,
         prefix: Prefix,
         summary: String,
@@ -115,7 +125,7 @@ impl SummaryRetry {
 
     pub(super) async fn take(
         &self,
-        options: &SummaryOptions<'_>,
+        options: &SummaryOptions<'_, '_>,
         cursor: &mut TranscriptCursor<'_>,
         cancellation: &Cancellation,
     ) -> Result<Option<(Prefix, String, CompactionProgress)>, CompactionError> {

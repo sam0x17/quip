@@ -374,6 +374,32 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
 }
 
 #[test]
+fn mac_dflash_support_keeps_one_row_and_the_target_download_size() {
+    let (_root, config) = home();
+    let platform = Platform::MacMlx;
+    let host = host(platform, &config);
+    let qad = "muse-glimmer-1-5-qad-abliterated";
+    install(platform, &config, qad);
+    let catalog = managed_catalog(&inventory(&config, &host));
+    assert_eq!(catalog.models.len(), MODEL_CATALOG.len());
+    for (row, entry) in catalog.models.iter().zip(MODEL_CATALOG) {
+        assert_eq!(row.id, entry.id);
+        let supported = entry.id == qad || entry.id == "muse-glimmer-1-5-standard";
+        assert_eq!(row.name.contains("DFlash-2 support"), supported);
+        if supported {
+            let manifest = mac_download_manifest(entry).unwrap();
+            assert_eq!(row.install.total_bytes, manifest.total_bytes());
+            let installed = entry.id == qad;
+            assert_eq!(row.state == CatalogModelState::Installed, installed);
+            assert_eq!(
+                row.install.present_bytes,
+                Some(if installed { manifest.total_bytes() } else { 0 })
+            );
+        }
+    }
+}
+
+#[test]
 fn vision_model_installations_keep_their_own_identity_and_weight_format() {
     let (_root, config) = home();
     let host = host(Platform::LinuxGguf, &config);

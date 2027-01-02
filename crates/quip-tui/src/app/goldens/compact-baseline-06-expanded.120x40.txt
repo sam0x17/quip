@@ -10,7 +10,7 @@
  Started in the background · /agents to manage
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
 
  agent_wait Surveyor
@@ -27,7 +27,7 @@
  Started: reading notes.txt now.
 
 
- Thinking...
+ I will edit, write, run the build, then delegate.
 
  Fixture scenario finished. The child reported value 42.
 

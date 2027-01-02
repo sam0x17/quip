@@ -48,7 +48,7 @@ pub use agents::{
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
-pub use compact::checkpoint_payload;
+pub use compact::{ManualCompactionFence, checkpoint_payload};
 pub use consistency::ConsistencyReport;
 pub use context_pages::{ContextCursor, ContextPages, ContextRead, ContextReader, ContextRequest};
 pub use environment_binding::{
@@ -1119,6 +1119,7 @@ fn execute_command(
         &request.command,
         now,
         commands::RequestContext {
+            stopped_checkpoint: None,
             saved_input: matches!(intent, CommandIntent::SavedInput(_)),
             process_exited,
             queue_blobs,

@@ -2331,12 +2331,13 @@ impl App {
                 ..Preview::default()
             };
         }
-        let (reply, reply_sources, clipped) = self.transcript.assistant_preview_rows(
+        let (reply, reply_sources, clipped) = self.transcript.streaming_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             self.thinking_drawn,
             width,
+            preview.thinking_offset != 0,
         );
         let inspect = preview.truncated || clipped || self.stream.open();
         if inspect {

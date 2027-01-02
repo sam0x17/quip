@@ -210,7 +210,7 @@ async fn immediate_steering_can_compact_the_changed_request_once() {
             },
             // The new input pushes the request over the window with output reserved.
             local_count(58_000, LIMIT),
-            answer("Original task plus a chart."),
+            answer("Original task retained."),
             local_count(if still_over { 58_000 } else { 1_024 }, LIMIT),
         ];
         if !still_over {
@@ -271,13 +271,21 @@ async fn immediate_steering_can_compact_the_changed_request_once() {
         let requests = server.finish().await;
         let summary = requests[6]["messages"].to_string();
         assert!(summary.contains("Original task."));
-        assert_eq!(summary.matches("Add a chart.").count(), 1);
+        // The latest steering survives verbatim outside the summary.
+        assert!(!summary.contains("Add a chart."));
         assert!(!summary.contains("Discard this draft."));
         if !still_over {
+            assert_eq!(
+                requests[8]["messages"]
+                    .to_string()
+                    .matches("Add a chart.")
+                    .count(),
+                1
+            );
             assert!(
                 requests[8]["messages"]
                     .to_string()
-                    .contains("Original task plus a chart.")
+                    .contains("Original task retained.")
             );
         }
     }

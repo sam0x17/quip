@@ -158,7 +158,7 @@ async fn review_case(feedback: &str) {
             list("three"),
         ] {
             let (mut stream, body) = wire(&listener).await;
-            assert!(settings::system(&body).contains("Between groups of tool calls"));
+            assert!(settings::system(&body).contains("every few tool calls"));
             reply(&mut stream, &response).await;
         }
     } else {
@@ -195,5 +195,40 @@ async fn persistent_silent_writes_block_after_two_output_retries() {
     }
     assert!(invocations(&mut client, run.id).await.is_empty());
     assert!(!fixture.cwd.join(DISCARDED).exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_long_tool_sequence_gets_a_progress_hint_until_the_parent_speaks() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let run = turn(&mut client, &session, "Check the files.").await;
+    for step in 0..=6 {
+        let (mut stream, body) = wire(&listener).await;
+        let messages = body["messages"].to_string();
+        assert_eq!(
+            messages.contains("Give a one-sentence update now"),
+            matches!(step, 4 | 5),
+            "step {step}"
+        );
+        if step == 6 {
+            say(&mut stream, "Done.").await;
+            break;
+        }
+        let prefix = match step {
+            0 => sse::text("I’ll check the files."),
+            5 => sse::text("I found the missing path and will check its parent."),
+            _ => sse::thinking("Checking another directory."),
+        };
+        let call = raw_call(&format!("check-{step}"), "ls", json!({"path":"."}));
+        reply(&mut stream, &(prefix + &call)).await;
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(invocations(&mut client, run.id).await.len(), 6);
     daemon.stop().await;
 }

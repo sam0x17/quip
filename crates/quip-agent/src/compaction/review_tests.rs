@@ -921,7 +921,28 @@ async fn review_preserves_a_new_tool_result_with_its_call_and_every_later_messag
         },
     );
     let history = project_native(&nodes).unwrap();
-    let plan = plan(&history, Some(first));
+    let policy = CompactionPolicy::for_capacity(32_768, 4096).unwrap();
+    let review = |policy| {
+        plan_review_checkpoint(
+            &history,
+            42,
+            policy,
+            ContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            Some(first),
+        )
+    };
+    // Never sacrifice the unseen tool result to meet the hard limit.
+    assert!(matches!(
+        review(policy),
+        Err(CompactionError::ReconstructionTooLarge { limit: 4_096, .. })
+    ));
+    let plan = review(policy.with_overrides(ContextOverrides {
+        reconstruction: Some(8_192),
+        ..Default::default()
+    }))
+    .unwrap()
+    .unwrap();
     assert_eq!(plan.first_kept, Some(call_id));
     assert!(plan.estimated_retained_tokens.tokens > plan.policy.keep_recent_tokens);
     assert_eq!(

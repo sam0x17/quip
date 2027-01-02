@@ -41,7 +41,7 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
         name: entry
             .map_or(id, |entry| match provider {
                 "llama.cpp" => crate::models::storage::linux_model_name(entry),
-                _ => entry.name,
+                _ => crate::models::storage::mac_model_name(entry),
             })
             .into(),
         provider: provider.into(),
@@ -3471,6 +3471,22 @@ mod tests {
                 chats.context.effective(preferences.context_tokens),
                 FULL_CONTEXT_TOKENS
             );
+        }
+    }
+
+    #[test]
+    fn dflash_support_follows_the_serving_engine_and_model() {
+        for (id, supported) in [
+            ("muse-glimmer-1-5-qad-abliterated", true),
+            ("muse-glimmer-1-5-standard", true),
+            ("muse-glimmer-1-5-abliterated", false),
+        ] {
+            let mac = chat_model(id, "oMLX", true);
+            assert_eq!(mac.id, id);
+            assert_eq!(mac.name.contains("DFlash-2 support"), supported);
+            let linux = chat_model(id, "llama.cpp", true);
+            assert_eq!(linux.name, catalog_entry(id).unwrap().name);
+            assert_eq!(chat_model(id, "OpenAI-compatible", true).name, id);
         }
     }
 

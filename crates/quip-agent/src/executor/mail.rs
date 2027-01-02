@@ -48,6 +48,7 @@ impl Executor {
             // Only drain what was already waiting when we took the permit.
             // A producer that keeps writing cannot delay dispatch indefinitely.
             let end = *snapshot.get_or_insert(cursor.accepted);
+            let missing = pending.is_empty();
             let observations = pending
                 .first()
                 .is_some_and(|i| i.quiet_monitor_job().is_some());
@@ -95,10 +96,15 @@ impl Executor {
             }
             if items.is_empty() {
                 if cursor.accepted > cursor.consumed {
-                    return Err(ExecutorError::Invariant(
-                        "the next pending agent message cannot be loaded within the journal limit"
-                            .into(),
-                    ));
+                    let sequence = cursor.consumed.saturating_add(1);
+                    let issue = if missing {
+                        "is missing"
+                    } else {
+                        "exceeds the journal size limit"
+                    };
+                    return Err(ExecutorError::Context(format!(
+                        "Pending agent message {sequence} {issue}. Delivery stopped before that message. Check the mailbox before resuming."
+                    )));
                 }
                 return Ok(Staged::Empty);
             }

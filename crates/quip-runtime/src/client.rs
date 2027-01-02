@@ -462,9 +462,24 @@ impl Client {
         // configurations can even have the same model as their probe target.
         let check_binding = match &request.action {
             // An SSH tunnel's local directories cannot identify the remote
-            // store. Inventory only reads the service's own configuration.
+            // store. These operations use the daemon's saved locations. A
+            // retry must match the host's previous job and destination, and
+            // a confirmed removal must match the exact preview revision.
+            // Never grant an unconditional removal through this shortcut.
             ClientAction::Models(command)
-                if self.paths.is_remote() && matches!(**command, ModelCommand::Inventory) =>
+                if self.paths.is_remote()
+                    && matches!(
+                        **command,
+                        ModelCommand::Inventory
+                            | ModelCommand::Install(_)
+                            | ModelCommand::InstallOrigin(_)
+                            | ModelCommand::Pause { .. }
+                            | ModelCommand::Resume { .. }
+                            | ModelCommand::Cancel { .. }
+                            | ModelCommand::RetryInstall { .. }
+                            | ModelCommand::PreviewRemoval { .. }
+                            | ModelCommand::ConfirmRemoval { .. }
+                    ) =>
             {
                 false
             }

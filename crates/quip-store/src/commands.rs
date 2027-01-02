@@ -6,6 +6,8 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
 
 #[derive(Default)]
 pub(super) struct RequestContext<'a> {
+    /// Only a manual checkpoint validated inside the same transaction.
+    pub stopped_checkpoint: Option<RunLease>,
     pub saved_input: bool,
     pub process_exited: Option<&'a ExitCheck>,
     pub queue_blobs: Option<&'a BlobStore>,
@@ -211,13 +213,32 @@ fn apply_with_waiting(
             let mut branch = own_branch(c, *session_id, *branch_id)?;
             legacy_import::require_editable(c, &branch)?;
             revision(branch.context_revision, *expected_revision)?;
-            actor(
-                c,
-                *session_id,
-                *lease,
-                allow_waiting_append || matches!(payload, NodePayload::InterruptedAssistant { .. }),
-                Some(*branch_id),
-            )?;
+            if let Some(stopped) = context.stopped_checkpoint {
+                let run = matching_run(c, stopped)?;
+                if !matches!(payload, NodePayload::Compaction { .. })
+                    || lease.is_some()
+                    || consume_mail.is_some()
+                    || run.session_id != *session_id
+                    || run.branch_id != *branch_id
+                    || !matches!(
+                        run.state,
+                        RunState::Paused | RunState::Blocked | RunState::Interrupted
+                    )
+                {
+                    return Err(StoreError::Conflict(
+                        "stopped run changed before compaction".into(),
+                    ));
+                }
+            } else {
+                actor(
+                    c,
+                    *session_id,
+                    *lease,
+                    allow_waiting_append
+                        || matches!(payload, NodePayload::InterruptedAssistant { .. }),
+                    Some(*branch_id),
+                )?;
+            }
             if let NodePayload::InterruptedAssistant { run_id, .. } = payload
                 && lease.map(|lease| lease.run_id) != Some(*run_id)
             {

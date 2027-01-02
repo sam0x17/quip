@@ -8,7 +8,7 @@ use quip_agent::{
         blocked_image_costs, context_costs, load_context, measure_system_costs_with_pool,
     },
 };
-use quip_store::Store;
+use quip_store::{ManualCompactionFence, Store};
 use std::collections::VecDeque;
 
 const MAX_SUMMARY_RESULTS: usize = 64;
@@ -31,7 +31,7 @@ pub(crate) type SummaryCompletion = std::result::Result<(Id, SummaryResult), Joi
 
 pub(crate) enum PreparedSummary {
     Branch(Option<String>),
-    Compaction(Option<Box<NodePayload>>),
+    Compaction(Option<Box<NodePayload>>, ManualCompactionFence),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,12 +130,13 @@ impl SummaryRequest {
                     Box::new(session),
                 )))
             }
-            (Self::Compaction(request), PreparedSummary::Compaction(checkpoint)) => {
-                let state = store.commit_compaction_timed(
+            (Self::Compaction(request), PreparedSummary::Compaction(checkpoint, fence)) => {
+                let state = store.commit_manual_compaction(
                     request,
                     checkpoint.map(|payload| *payload),
                     crate::now_ms(),
-                    Some(step_ms),
+                    step_ms,
+                    fence,
                 )?;
                 Ok(ServerResult::Compaction(state))
             }
@@ -527,6 +528,7 @@ impl Supervisor {
                     journal: &journal,
                     coordination: &coordination,
                     external: observation.as_ref(),
+                    private,
                     secrets: &secrets,
                     maximum,
                     larger_policies: routed.then_some(larger_policies.as_slice()),
@@ -699,7 +701,7 @@ fn check_identity(
 enum SummarySource {
     Branch(AbandonedEntries),
     /// The context to compact and the notes its checkpoint restates.
-    Compaction(Box<LoadedContext>, String),
+    Compaction(Box<LoadedContext>, String, ManualCompactionFence),
     Unchanged(PreparedSummary),
 }
 
@@ -720,12 +722,14 @@ async fn load_source(
         }
         SummaryRequest::Compaction(request) => {
             let lookup = request.clone();
-            let (branch, already_compacted) = journal
-                .call(move |store| store.prepare_compaction(&lookup))
+            let (branch, already_compacted, fence) = journal
+                .call(move |store| store.prepare_manual_compaction(&lookup))
                 .await
                 .map_err(store_error)?;
             if already_compacted || branch.head.is_none() {
-                return Ok(SummarySource::Unchanged(PreparedSummary::Compaction(None)));
+                return Ok(SummarySource::Unchanged(PreparedSummary::Compaction(
+                    None, fence,
+                )));
             }
             let loaded = load_context(journal, branch.id, options)
                 .await
@@ -742,7 +746,7 @@ async fn load_source(
                 && LocalEstimator::for_policy(policy).messages_tokens(&loaded.projection.messages)
                     <= policy.keep_recent_tokens
             {
-                SummarySource::Unchanged(PreparedSummary::Compaction(None))
+                SummarySource::Unchanged(PreparedSummary::Compaction(None, fence))
             } else {
                 let session = loaded.branch.session_id;
                 let notes = journal
@@ -750,7 +754,7 @@ async fn load_source(
                     .await
                     .map_err(store_error)?
                     .unwrap_or_default();
-                SummarySource::Compaction(Box::new(loaded), notes)
+                SummarySource::Compaction(Box::new(loaded), notes, fence)
             }
         }
     })
@@ -761,7 +765,8 @@ struct CompactionCosts<'a> {
     journal: &'a JournalHandle,
     coordination: &'a agents::Coordination,
     external: Option<&'a chat_models::ExternalChat>,
-    secrets: &'a quip_agent::redact::SecretRedactor,
+    private: bool,
+    secrets: &'a Arc<quip_agent::redact::SecretRedactor>,
     /// The daemon's policy, which a chat's lowered ceiling must leave room
     /// for the system prompt and tool schemas below.
     maximum: CompactionPolicy,
@@ -808,7 +813,7 @@ async fn summarize_source(
             }
             Ok(PreparedSummary::Branch(result))
         }
-        SummarySource::Compaction(mut loaded, notes) => {
+        SummarySource::Compaction(mut loaded, notes, fence) => {
             // The fixed costs, the count and the checkpoint read the text of
             // sections stored as blobs, as a turn does.
             loaded.projection.system.resolve(blobs, None)?;
@@ -860,16 +865,21 @@ async fn summarize_source(
             // the fixed costs gives way to the automatic one.
             let policy = policy.with_fixed_costs(costs.fixed);
             policy.check_fixed_fit(&costs)?;
-            let Some(plan) = compaction::plan_compaction(
+            let Some(plan) = compaction::plan_checkpoint(
                 &loaded.projection,
                 loaded.branch.context_revision,
                 policy,
                 costs,
                 estimator,
-                CompactionReason::Manual,
+                if fence.stopped() {
+                    compaction::CheckpointSource::Stopped(fence.final_response())
+                } else {
+                    compaction::CheckpointSource::Model(CompactionReason::Manual)
+                },
+                notes,
             )?
             else {
-                return Ok(PreparedSummary::Compaction(None));
+                return Ok(PreparedSummary::Compaction(None, fence));
             };
             let marks = provider.marks();
             let maximum = plan.maximum_summary_tokens;
@@ -879,7 +889,29 @@ async fn summarize_source(
                 .call(move |store| store.observer_settings(session))
                 .await
                 .unwrap_or_default();
-            let checkpoint = compaction::prepare_checkpoint(
+            let memory = || -> compaction::MemoryRead<'_> {
+                Box::pin(read_memory(
+                    charges.journal,
+                    charges.coordination,
+                    session,
+                    charges.secrets,
+                    instructions,
+                ))
+            };
+            let allowed = || -> compaction::SummaryConsent<'_> {
+                Box::pin(async {
+                    memory_access(charges.journal, charges.coordination, session)
+                        .await
+                        .is_some()
+                        && matches!(charges.secrets.active_protection(), Some((_, false)))
+                })
+            };
+            let plan = if charges.private {
+                plan
+            } else {
+                plan.with_memory_preview(None, &memory, &allowed)
+            };
+            let mut checkpoint = compaction::prepare_checkpoint(
                 plan.with_blob_store(blobs)
                     .with_instructions(instructions)
                     .with_observer(observer)
@@ -889,7 +921,6 @@ async fn summarize_source(
                 cancellation,
             )
             .await?;
-            let mut checkpoint = checkpoint.with_controller_notes(notes);
             if cancellation.is_cancelled() {
                 return Err(compaction::CompactionError::Cancelled);
             }
@@ -913,12 +944,68 @@ async fn summarize_source(
             };
             checkpoint.observe(maximum, &loaded, access).await;
             checkpoint.scrub_active(charges.secrets);
-            Ok(PreparedSummary::Compaction(Some(Box::new(
-                checkpoint.into_payload(),
-            ))))
+            Ok(PreparedSummary::Compaction(
+                Some(Box::new(checkpoint.into_checked_payload(estimator)?)),
+                fence,
+            ))
         }
         SummarySource::Unchanged(result) => Ok(result),
     }
+}
+
+async fn memory_access(
+    journal: &JournalHandle,
+    coordination: &agents::Coordination,
+    id: SessionId,
+) -> Option<()> {
+    let chain = journal
+        .call(move |store| {
+            let chat = store.get_session(id)?;
+            if chat.parent_id.is_some() || chat.archived {
+                return Ok(None);
+            }
+            store.tool_flag_chain(id).map(Some)
+        })
+        .await
+        .ok()??;
+    let quip_agent::executor::Ceiling::Ready(limit) = coordination.ceiling() else {
+        return None;
+    };
+    (limit.files != AgentFileAccess::None
+        && ToolFilter::resolve(&coordination.tools(), &chain).enables("read"))
+    .then_some(())
+}
+
+// A manual compaction has no working copy. Resolve only the saved parent
+// chat's notes by session ID, with no model-supplied path or child grants.
+async fn read_memory(
+    journal: &JournalHandle,
+    coordination: &agents::Coordination,
+    id: SessionId,
+    secrets: &Arc<quip_agent::redact::SecretRedactor>,
+    focus: Option<&str>,
+) -> Option<String> {
+    let (generation, false) = secrets.active_protection()? else {
+        return None;
+    };
+    let permitted = || async {
+        memory_access(journal, coordination, id).await?;
+        (secrets.active_protection() == Some((generation, false))).then_some(())
+    };
+    permitted().await?;
+    let memory = coordination.memory.clone().with_secrets(secrets.clone());
+    let queries: Vec<String> = focus
+        .into_iter()
+        .map(|s| s.chars().take(1024).collect())
+        .collect();
+    let preview = tokio::task::spawn_blocking(move || {
+        let notes = memory.read(id).ok()?;
+        (!notes.trim().is_empty()).then(|| crate::chat_memory::preview(notes, &queries))
+    })
+    .await
+    .ok()??;
+    permitted().await?;
+    Some(preview)
 }
 
 /// Manual compaction runs outside the turn executor. Re-read the same

@@ -1,4 +1,4 @@
- Thinking...
+ runner.
 
  Now let me run the test suite.
 

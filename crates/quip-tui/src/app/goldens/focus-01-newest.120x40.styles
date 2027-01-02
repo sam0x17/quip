@@ -1,5 +1,5 @@
 cursor hidden
-1 1..12 fg=#969696 italic
+1 1..16 fg=#969696 italic
 5 1..33 fg=#9d9d9d
 5 33..35 fg=#9d9d9d bold
 5 35..42 fg=#9d9d9d
@@ -19,8 +19,8 @@ cursor hidden
 18 72..74 fg=#9d9d9d bold
 18 74..87 fg=#9d9d9d
 20 0..1 bg=#19294c
-20 1..12 fg=#969696 bg=#19294c italic
-20 12..120 bg=#19294c
+20 1..16 fg=#969696 bg=#19294c italic
+20 16..120 bg=#19294c
 22 20..31 fg=#f07bed
 24 1..15 fg=#b4a3e8 bold
 26 1..4 fg=#e45be2

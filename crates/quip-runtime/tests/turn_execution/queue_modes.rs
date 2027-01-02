@@ -608,6 +608,7 @@ async fn restart_between_batches(restart_before_summary: bool) {
     reject_capacity(&mut refused).await;
     let (mut summary, body) = request(&listener).await;
     assert!(settings::summarizes(&body));
+    assert!(!body["messages"].to_string().contains("first batch"));
     if restart_before_summary {
         let current = get_run(&mut client, run.id).await;
         queue(&mut client, &session, &current, steering, "second batch").await;
@@ -618,15 +619,15 @@ async fn restart_between_batches(restart_before_summary: bool) {
     if !restart_before_summary {
         assert!(wire.contains("The user spoke while you were working"));
     }
-    assert!(wire.contains("first batch"));
+    assert_eq!(wire.matches("first batch").count(), 1);
     assert!(!wire.contains("second batch"));
     assert_eq!(queued(&mut client, &session).await, ["second batch"]);
-    // A checkpoint can hide the first delivery. It still needs a response.
+    // The first delivery stays verbatim outside the compacted prefix.
     let nodes = history(&mut client, session.active_branch).await;
     assert!(matches!(
         nodes.last().unwrap().payload,
         NodePayload::Compaction {
-            first_kept: None,
+            first_kept: Some(_),
             ..
         }
     ));
@@ -854,8 +855,9 @@ async fn steering_order(tail: Tail) {
             let (retry, body) = wire(&listener).await;
             assert!(advertised(&body, "read"));
             if matches!(tail, Tail::LateMail) {
-                // The first question has already been folded into the
-                // checkpoint. Stage mail on resume, then restart again
+                assert_eq!(body["messages"].to_string().matches(FIRST).count(), 1);
+                // The checkpoint kept the first question live.
+                // Stage mail on resume, then restart again
                 // before the parent can answer either one.
                 send_report(&mut client, &session, &run).await;
                 drop(client);
@@ -868,7 +870,7 @@ async fn steering_order(tail: Tail) {
                 assert!(matches!(
                     &nodes[nodes.len() - 2].payload,
                     NodePayload::Compaction {
-                        first_kept: None,
+                        first_kept: Some(_),
                         ..
                     }
                 ));
@@ -941,5 +943,126 @@ async fn answered_observer_questions_let_the_next_steering_message_through() {
     observer::check_observer(&body);
     agents::say(&mut review, "QUIET").await;
     Box::pin(observer::expect_completion(&mut client, &run, &listener)).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn manual_compaction_preserves_a_stopped_turn_and_its_queued_follow_up() {
+    for state in [RunState::Interrupted, RunState::Paused, RunState::Blocked] {
+        Box::pin(compact_stopped_turn(state)).await;
+    }
+}
+
+async fn compact_stopped_turn(state: RunState) {
+    const QUESTION: &str = "How many entries did you find?";
+    const LATER: &str = "Review the documentation next.";
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (mut daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let padding = "older-turn-padding|".repeat(480);
+    chat_models::finish_turn_with(&mut client, &listener, &session, &padding).await;
+
+    let run = settings::turn(&mut client, &session, "List the files.").await;
+    let (mut call, _) = request(&listener).await;
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        QUESTION,
+    )
+    .await;
+    reply(&mut call, &tool("list", "ls", json!({}))).await;
+    let (mut held, body) = request(&listener).await;
+    assert_eq!(delivered(&body), [QUESTION]);
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::FollowUp,
+        LATER,
+    )
+    .await;
+    let settled = invocations(&mut client, run.id).await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].state, ToolState::Settled);
+
+    match state {
+        RunState::Interrupted => {
+            drop(client);
+            crash(&fixture, daemon).await;
+            drop(held);
+            (daemon, client) = fixture.start(&endpoint).await;
+        }
+        RunState::Paused => {
+            let pause = CommandRequest::new(Command::RequestRunPause { lease: run.lease() });
+            command(ask(&mut client, ClientAction::CancelTurn(Box::new(pause))).await);
+        }
+        RunState::Blocked => {
+            // The automatic compactor spends its correction allowance on
+            // tool calls. None of them may run during recovery or resume.
+            reject_capacity(&mut held).await;
+            for attempt in 0..3 {
+                let (mut summary, body) = request(&listener).await;
+                if attempt == 0 {
+                    assert!(settings::summarizes(&body));
+                } else {
+                    assert!(settings::system(&body).contains("No tools ran"));
+                }
+                reply(&mut summary, &silent_tool("ignored", "ls", json!({}))).await;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let stopped = finished_run(&mut client, run.id).await;
+    assert_eq!(stopped.state, state, "{:?}", stopped.reason);
+    let original = history(&mut client, session.active_branch).await;
+    assert_eq!(queued(&mut client, &session).await, [LATER]);
+    let summary = Box::pin(chat_models::compact(&mut client, &listener, &session, true))
+        .await
+        .unwrap();
+    let transcript = summary["messages"].to_string();
+    assert!(transcript.contains("older-turn-padding|"));
+    assert!(!transcript.contains(QUESTION));
+    assert!(!transcript.contains(LATER));
+    assert_eq!(get_run(&mut client, run.id).await, stopped);
+    assert_eq!(queued(&mut client, &session).await, [LATER]);
+    let after = history(&mut client, session.active_branch).await;
+    assert!(after.starts_with(&original));
+    assert!(matches!(
+        &after[original.len()..],
+        [ConversationNode {
+            payload: NodePayload::Compaction {
+                first_kept: Some(_),
+                ..
+            },
+            ..
+        }]
+    ));
+
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id: stopped.id,
+        expected_epoch: stopped.epoch,
+    });
+    command(ask(&mut client, ClientAction::ResumeTurn(Box::new(resume))).await);
+    let (mut parent, body) = memory::wire(&listener).await;
+    let wire = body["messages"].to_string();
+    assert!(wire.contains("Summary of the earlier turns."));
+    assert!(!wire.contains("older-turn-padding|"));
+    assert_eq!(wire.matches(QUESTION).count(), 1);
+    assert!(!wire.contains(LATER));
+    agents::say(&mut parent, "No entries.").await;
+    let (mut follow_up, body) = request(&listener).await;
+    assert_eq!(delivered(&body), [LATER]);
+    agents::say(&mut follow_up, "Reviewed.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(queued(&mut client, &session).await.is_empty());
+    assert_eq!(invocations(&mut client, run.id).await, settled);
+    drop(client);
     daemon.stop().await;
 }

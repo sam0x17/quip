@@ -62,7 +62,8 @@ async fn memory_failure(summary_fails: bool) {
     assert!(requests[1]["messages"].to_string().contains(OLD));
     let summary = requests[2]["messages"].to_string();
     assert!(summary.contains(OLD));
-    assert!(summary.contains(LATEST));
+    // The unanswered question survives verbatim outside the summary.
+    assert!(!summary.contains(LATEST));
     assert_eq!(
         reason.contains("summary request"),
         summary_fails,
@@ -71,6 +72,7 @@ async fn memory_failure(summary_fails: bool) {
     if !summary_fails {
         let retry = requests[3]["messages"].to_string();
         assert!(retry.contains(SUMMARY) && !retry.contains(OLD));
+        assert_eq!(retry.matches(LATEST).count(), 1);
         let before = chat_models::state(&mut client, session.id).await;
         let smaller = before.context_choices[0];
         assert!(smaller < before.display.context_tokens);
@@ -85,6 +87,7 @@ async fn memory_failure(summary_fails: bool) {
         assert_eq!(recovered["max_tokens"], smaller / 8);
         assert_ne!(recovered["max_tokens"], requests[3]["max_tokens"]);
         assert!(recovered["messages"].to_string().contains(SUMMARY));
+        assert_eq!(recovered["messages"].to_string().matches(LATEST).count(), 1);
         assert!(
             history(&mut client, session.active_branch)
                 .await

@@ -16,6 +16,7 @@ fn spare_port() -> NonZeroU16 {
 
 fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
     let mut fixture = PreparedOmlx {
+        draft: super::config::DraftState::Disabled,
         base: base.to_owned(),
         limits: config::LaunchLimits {
             scheduler: 1,

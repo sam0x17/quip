@@ -1,14 +1,8 @@
- [+] Edited src/calc.py (+6 -4)
-
- Adding edge-case tests.
-
- [+] Created tests/test_edge.py (32 lines)
-
  Re-running the suite.
 
  Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py (62 lines, 3.1s)
 
- Thinking...
+ All 56 checks pass and the edge cases pass. Summarize the two bugs and the fix.
 
  Fixed both bugs in src/calc.py and added edge-case tests.
 
@@ -27,9 +21,15 @@
  Check the notes against the sample data.
 
 
- [+] Read 1 file, ran 1 command
+ Read the notes in the README first.
 
- Thinking...
+ Read README.md:15
+
+ Then count the sample rows.
+
+ Ran wc -l data/sample.csv (1 line)
+
+ Both say the same thing.
 
  The notes and the sample data agree.
 

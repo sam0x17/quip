@@ -271,14 +271,15 @@ const EDITIONS: &[&[&str]] = &[
         "If /compact blocks a message, Quip keeps your draft and shows when to retry.",
     ],
     &[
-        "Quip checks for new messages after waiting for a busy model or compacting history.",
-        "The status bar shows when interrupting will send a queued message right away.",
-        "A job notice no longer displaces your screenshot during automatic compaction.",
-        "One-at-a-time messages stay separate across reviews, mail and restarts.",
-        "Quip can ask for a shorter recap to keep standing instructions in view.",
-        "Paste a model name to filter Thinking per model in Settings.",
-        "Linux clients can stay connected when a container hides their process group.",
-        "On Mac, probes check peak memory during model loading before retrying.",
+        "Use /settings over SSH to change settings on the connected host.",
+        "In /model, press d to download or x to review a removal.",
+        "Choose a model for one chat without changing your default.",
+        "On Mac, press f in /settings to toggle DFlash-2 for Muse Glimmer QAD.",
+        "The agent replies to steering and Observer feedback before using more tools.",
+        "Short Thinking entries stay open. Ctrl-T expands longer ones marked [+].",
+        "Observer can now follow saved progress between tool calls.",
+        "Quip retries empty summaries. You can /compact an interrupted turn.",
+        "Git updates can install ripgrep for faster searches.",
     ],
 ];
 

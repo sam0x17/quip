@@ -3678,6 +3678,23 @@ async fn cancelling_a_dispatch_that_waits_for_the_gpu_pauses_without_settling_th
 }
 
 #[tokio::test]
+async fn a_closed_model_queue_stops_before_dispatch_and_saves_a_retry_hint() {
+    let fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    fixture.executor.admission.close();
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    let TurnOutcome::Blocked { reason } = outcome else {
+        panic!("expected a blocked turn")
+    };
+    assert!(reason.contains("queue closed before dispatch"));
+    assert!(reason.contains("Retry"));
+    assert_eq!(fixture.saved_run().reason, Some(reason));
+}
+
+#[tokio::test]
 async fn closed_engine_admission_blocks_the_run_with_a_durable_reason() {
     let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
     let inference = Arc::new(InferenceProbe {

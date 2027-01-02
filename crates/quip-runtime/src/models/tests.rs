@@ -1447,8 +1447,8 @@ async fn a_remote_inventory_reads_the_daemon_config_without_relaxing_model_chang
     let expected = ModelReply::Inventory(Some(Box::new(ModelCatalog::ExternalEndpoint)));
     assert_eq!(ask(&mut client, ModelCommand::Inventory).await, expected);
 
-    // A forwarded socket has local placeholder paths. Only its read-only
-    // catalog request can omit the usual configuration check.
+    // A forwarded socket has local placeholder paths. The remote catalog
+    // is available, but unconditional deletion still requires a local binding.
     let mut paths = fixture.paths.clone();
     paths.config = private_directory(&fixture.root.path().join("local config"));
     let mut local = Client::connect(&paths).await.unwrap();
@@ -1459,8 +1459,9 @@ async fn a_remote_inventory_reads_the_daemon_config_without_relaxing_model_chang
         (&mut local, ModelCommand::Inventory),
         (
             &mut remote,
-            ModelCommand::PreviewRemoval {
+            ModelCommand::Remove {
                 model: MODEL.into(),
+                keep_files: false,
             },
         ),
     ] {
@@ -1470,6 +1471,63 @@ async fn a_remote_inventory_reads_the_daemon_config_without_relaxing_model_chang
         assert!(matches!(error, RuntimeError::Remote(error) if error.code == ErrorCode::Conflict));
     }
     drop((client, local, remote));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn remote_install_tracks_the_host_job_and_verifies_the_location_on_retry() {
+    let fixture = fixture().await;
+    let weights = Hub::path(MODEL, WEIGHTS);
+    fixture.hub.fault(&weights, Fault::Pause(SENT, STALL));
+    let (daemon, client) = fixture.daemon(FakeDisk::free(PLENTY)).await;
+    let mut paths = fixture.paths.clone();
+    paths.config = private_directory(&fixture.root.path().join("laptop"));
+    let mut local = Client::connect(&paths).await.unwrap();
+    let install = request(MODEL);
+    let error = bounded(
+        local.request(ClientAction::Models(Box::new(ModelCommand::Install(
+            install.clone(),
+        )))),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, RuntimeError::Remote(error) if error.code == ErrorCode::Conflict));
+    paths.remote = true;
+    let mut remote = Client::connect(&paths).await.unwrap();
+    let started = job(ask(&mut remote, ModelCommand::Install(install.clone())).await);
+    let id = started.id;
+    poll(&mut remote, id, "partial host download", |job| {
+        job.progress.present_bytes >= 300 + SENT as u64
+    })
+    .await;
+    assert_eq!(
+        job(ask(&mut remote, ModelCommand::InstallOrigin(install)).await).id,
+        id
+    );
+    let paused = job(ask(&mut remote, ModelCommand::Pause { job: id }).await);
+    assert_eq!(paused.phase, ModelJobPhase::Paused);
+    let cancelled = job(ask(&mut remote, ModelCommand::Cancel { job: id }).await);
+    assert_eq!(cancelled.phase, ModelJobPhase::Cancelled);
+    let retry = |destination| ModelCommand::RetryInstall {
+        request: request(MODEL),
+        job: id,
+        destination,
+    };
+    let error =
+        bounded(remote.request(ClientAction::Models(Box::new(retry(paths.config.clone())))))
+            .await
+            .unwrap_err();
+    assert!(matches!(error, RuntimeError::Remote(error) if error.code == ErrorCode::Conflict));
+    let retry = job(ask(&mut remote, retry(cancelled.destination.unwrap())).await);
+    let installed = poll(&mut remote, retry.id, "host install", |job| {
+        job.phase.is_finished()
+    })
+    .await;
+    assert_eq!(installed.phase, ModelJobPhase::Installed);
+    assert_eq!(installed.destination, Some(fixture.destination(MODEL)));
+    fixture.assert_files(MODEL);
+    assert_eq!(fs::read_dir(&paths.config).unwrap().count(), 0);
+    drop((remote, local, client));
     daemon.stop().await;
 }
 
@@ -2576,12 +2634,29 @@ fn plan_files(model: &str) -> Vec<quip_models::download::Artifact> {
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn the_service_checks_the_displayed_removal_revision_before_withdrawal() {
+    check_removal_revision(false).await;
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[tokio::test]
+async fn remote_install_removal_requires_the_displayed_host_revision() {
+    check_removal_revision(true).await;
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+async fn check_removal_revision(remote: bool) {
     use crate::models::storage::{platform_manifest, platform_weights};
     let f = fixture().await;
     let config = &f.paths.config;
     let weights = config.join("models").join(MODEL);
     platform_weights::sparse_verified_fixture(config, MODEL, &weights);
     let (daemon, mut client) = f.daemon(FakeDisk::free(PLENTY)).await;
+    if remote {
+        let mut paths = f.paths.clone();
+        paths.config = private_directory(&f.root.path().join("laptop"));
+        paths.remote = true;
+        client = Client::connect(&paths).await.unwrap();
+    }
     let query = ModelCommand::PreviewRemoval {
         model: MODEL.into(),
     };

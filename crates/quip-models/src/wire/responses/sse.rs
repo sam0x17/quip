@@ -781,6 +781,7 @@ impl EventMapper {
         } else {
             &self.partial.tool_calls
         };
+        let finish_reason = end.finish_reason(!self.partial.tool_calls.is_empty());
         let mut ids = HashSet::new();
         let mut calls = Vec::with_capacity(executable.len());
         for call in executable {
@@ -790,10 +791,7 @@ impl EventMapper {
             if !ids.insert(call.id.as_str()) {
                 return Err(protocol("tool call ids are duplicated"));
             }
-            let arguments = self.withheld.parse(call, true)?;
-            if !arguments.is_object() {
-                return Err(protocol("tool call arguments must be a JSON object"));
-            }
+            let arguments = self.withheld.parse(call, true, &finish_reason)?;
             calls.push(ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -830,7 +828,7 @@ impl EventMapper {
             thinking: self.partial.thinking.clone(),
             tool_calls: calls,
             usage: self.partial.usage.clone(),
-            finish_reason: end.finish_reason(!self.partial.tool_calls.is_empty()),
+            finish_reason,
             parts,
             refusal,
         })

@@ -1915,6 +1915,31 @@ python = '/private/runtime with spaces/venv/bin/python'
 }
 
 #[test]
+fn dflash_is_opt_out_per_supported_model_and_keeps_old_settings_unchanged() {
+    let base = "schema_version = 1\nrevision = 0\n[execution]\nmode = 'managed_omlx'\npython = '/private/python'\n";
+    let settings = Settings::from_toml(base).unwrap();
+    assert!(!settings.to_toml().unwrap().contains("dflash"));
+    let ExecutionSettings::ManagedOmlx(managed) = &settings.execution else {
+        unreachable!()
+    };
+    let target = "muse-glimmer-1-5-qad-abliterated";
+    assert!(managed.dflash_enabled(target));
+    assert!(!managed.dflash_enabled("muse-glimmer-1-5-abliterated"));
+    assert!(!managed.dflash_enabled("qwen4-standard"));
+    let changed = Settings::from_toml(&format!("{base}dflash.{target} = false")).unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &changed.execution else {
+        unreachable!()
+    };
+    assert!(!managed.dflash_enabled(target));
+    assert!(managed.dflash_enabled("muse-glimmer-1-5-standard"));
+    assert_eq!(
+        Settings::from_toml(&changed.to_toml().unwrap()).unwrap(),
+        changed
+    );
+    assert!(Settings::from_toml(&format!("{base}dflash.qwen4-standard = true")).is_err());
+}
+
+#[test]
 fn managed_omlx_ple_offload_round_trips_when_enabled() {
     let settings = Settings::from_toml(
         r#"schema_version = 1

@@ -152,11 +152,48 @@ async fn malformed_tool_arguments_leave_only_partial_output() {
             Ok(None) => panic!("invalid arguments must not complete"),
         }
     };
-    assert_eq!(error.kind, ErrorKind::Protocol);
+    assert_eq!(error.kind, ErrorKind::MalformedToolArguments);
+    assert_eq!(
+        stream.partial().finish_reason,
+        Some(FinishReason::ToolCalls)
+    );
+    assert!(!error.is_transient());
     assert_eq!(stream.partial().text, "Working");
     assert_eq!(stream.partial().tool_calls[0].arguments, "{unfinished");
     assert!(stream.result().is_none());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_arguments_without_a_complete_stream_still_report_the_stream_failure() {
+    // A tool finish delta alone isn't the required end marker for this provider.
+    for (tail, expected) in [
+        (vec![], ErrorKind::UncertainResponse),
+        (vec![b"data: broken\n\n".to_vec()], ErrorKind::Protocol),
+    ] {
+        let mut chunks = vec![delta(
+            json!({"tool_calls":[{"index":0,"id":"x","type":"function","function":{"name":"read","arguments":"{"}}]}),
+            json!("tool_calls"),
+        )];
+        chunks.extend(tail);
+        let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+        let mut stream = provider(config).stream(request()).await.unwrap();
+        let error = loop {
+            match stream.next_event().await {
+                Ok(Some(_)) => {}
+                Err(error) => break error,
+                Ok(None) => panic!("a malformed stream must fail"),
+            }
+        };
+        assert_eq!(error.kind, expected);
+        assert_eq!(
+            stream.partial().finish_reason,
+            Some(FinishReason::ToolCalls)
+        );
+        assert_eq!(stream.partial().tool_calls[0].arguments, "{");
+        assert!(stream.result().is_none());
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

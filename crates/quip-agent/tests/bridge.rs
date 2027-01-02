@@ -1068,6 +1068,15 @@ async fn observer_review_rechecks_consent_after_pool_settlement_before_dispatch(
             Err(SummaryFailure::InvalidRequest(_))
         ));
         assert!(!pool.enabled.load(Ordering::SeqCst));
+        pool.enabled.store(true, Ordering::SeqCst);
+        let consent = async { pool.enabled.load(Ordering::SeqCst) };
+        assert_eq!(
+            provider
+                .summarize_with_memory(observer_request(), Box::pin(consent))
+                .await,
+            Err(SummaryFailure::MemoryRevoked)
+        );
+        assert!(!pool.enabled.load(Ordering::SeqCst));
     }
     let provider = OpenAiProvider::new(
         EndpointConfig::new("http://127.0.0.1:1").unwrap(),
@@ -1134,7 +1143,7 @@ async fn a_capped_summary_tool_fragment_is_rejected_but_releases_its_slot() {
         .review_observer(observer_request(), Box::pin(async { true }))
         .unwrap()
         .await;
-    assert!(matches!(result, Err(SummaryFailure::InvalidRequest(_))));
+    assert!(matches!(result, Err(SummaryFailure::ToolRequest)));
     assert_eq!(server.finish().await.len(), 1);
     assert!(!pool.0.load(Ordering::SeqCst));
 }

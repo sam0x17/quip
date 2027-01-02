@@ -10,6 +10,30 @@ journal format or the library APIs.
 
 ### Added
 
+- Thinking entries that fit in one or two lines stay open. Longer
+  entries have a visible `[+]` when collapsed.
+- The Observer can follow saved progress between tool calls even when
+  the corresponding Thinking entries are collapsed. During longer
+  tasks the parent gets a reminder to share progress every few calls.
+
+- Use `/compact` on a paused, blocked or interrupted turn. Quip leaves
+  queued messages in place until you resume.
+- If a summary is empty or requests a tool, Quip asks for a text summary
+  of that segment up to twice. The model can request a read-only preview
+  of the current chat's notes. Use `/goal resume` to retry a goal stopped
+  by either summary error on an earlier version.
+- Quip can ask the model to correct a completed reply with malformed or
+  oversized tool arguments before running any of its calls.
+
+- Press **x** on an installed model in `/model` to review and confirm
+  removal on the engine host. The initial choice is **No**.
+
+- Managed oMLX can use DFlash-2 with either Muse Glimmer 1.5 QAD
+  model. Existing selections carry over. The engine host automatically
+  downloads and verifies one shared 1.87 GB draft when memory permits,
+  including when you use `quip connect`. To turn it off for one model,
+  highlight it in **/settings → Model**, press **f** and save.
+
 - Press **d** on an available model in `/model` or `/settings` to download
   it on the engine host. Follow download and verification progress in the
   picker, including over SSH.
@@ -320,7 +344,7 @@ journal format or the library APIs.
   steering immediately. Tab queues a follow-up. With the editor empty,
   Shift+Left lets you choose a queued message to edit. Steering now arrives
   together by default. Explicit delivery settings still apply.
-- Compaction keeps selected earlier user messages alongside the summary.
+- When space permits, compaction quotes earlier messages alongside the summary.
   A retry after a long answer preserves more of the handoff, including
   decisions, test results and work in progress.
 - In `/model`, choose a model first, then its reasoning level. Tab opens
@@ -1101,6 +1125,12 @@ journal format or the library APIs.
 
 ### Changed
 
+- Compaction now enforces **Reconstruction target** as a hard limit on
+  estimated history. Quip can ask for a shorter handoff up to three times.
+  If required content still won’t fit, Quip keeps the previous checkpoint
+  and chat history intact. Raise the target in `/settings` or choose a
+  larger window in `/model` and retry.
+
 - Observer can now deliver further corrections after two interventions
   in the same turn. Quip asks the parent to explain what a lookup will
   decide and to start work when it says it will.
@@ -1595,7 +1625,7 @@ journal format or the library APIs.
   after compaction. Indented examples in the pending list cannot mark
   a task complete. Quip also looks for notes on the earliest open task
   when choosing a memory preview.
-- Compaction reserves room for the first short user message after a
+- When quoting earlier messages, Quip favors the first short request after a
   large paste. A pending task with an oversized status can keep its
   name without bringing back instructions the update replaced.
 - When space runs short during compaction, Quip can keep a task’s key
@@ -1836,8 +1866,8 @@ journal format or the library APIs.
   regain a larger context window even when its slot count stays the same.
 - In `/settings` under **Context policy**, set how much history to bring
   back after compaction. The default target is one eighth of the window.
-  The last three tool calls share a separate limit of 5,000 tokens within
-  that target. Older results remain available through `read_history`.
+  The last three tool calls share a separate limit within that target.
+  Older results remain available through `read_history`.
 - When earlier messages compete for space in a checkpoint, Quip favors
   a concise opening request and short corrections over large pastes.
 - Quip can summarize several saved reasoning blocks together when

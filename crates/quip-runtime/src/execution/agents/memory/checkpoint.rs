@@ -4,7 +4,7 @@
 use super::*;
 use crate::execution::chat_models::ReviewContext;
 use quip_agent::{
-    compaction::{self, plan_review_checkpoint, prepare_review_checkpoint},
+    compaction::{self, plan_checkpoint, prepare_review_checkpoint},
     executor::{ImageSizes, ReviewPages, blocked_image_costs, context_costs, load_context},
 };
 
@@ -284,24 +284,27 @@ impl Supervisor {
             .saturating_add(compaction::notes_tokens(&notes));
         costs.reserve_request_clock();
         let policy = policy.with_fixed_costs(costs.fixed);
-        let Ok(Some(plan)) = plan_review_checkpoint(
+        let Ok(Some(plan)) = plan_checkpoint(
             &loaded.projection,
             target.context_revision,
             policy,
             costs,
             estimator,
-            preserve,
+            compaction::CheckpointSource::Review(preserve),
+            notes,
         ) else {
             return Ok(Outcome::Incomplete);
         };
         let maximum = plan.maximum_summary_tokens;
-        let Ok(prepared) = prepare_review_checkpoint(plan, summary, &self.journal, &approved).await
+        let Ok(mut prepared) =
+            prepare_review_checkpoint(plan, summary, &self.journal, &approved).await
         else {
             return Ok(Outcome::Incomplete);
         };
-        let mut prepared = prepared.with_controller_notes(notes);
         prepared.observe(maximum, &loaded, None).await;
-        let payload = prepared.into_payload();
+        let Ok(payload) = prepared.into_checked_payload(estimator) else {
+            return Ok(Outcome::Incomplete);
+        };
         let expected = Migration::Review {
             child,
             branch,

@@ -1,4 +1,5 @@
 mod cache;
+mod dflash;
 pub(crate) use cache::clean_cache;
 #[cfg(target_os = "macos")]
 pub use cache::exclude_existing_caches;
@@ -10,8 +11,8 @@ use rows::{Row, StoreGate};
 use super::{
     OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, Release, check_python,
     config::{
-        OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory,
-        maximum_instances_for_reserve,
+        DraftConfig, DraftState, OmlxModel, ReviewedCode, Staging, check_capacity,
+        maximum_instances_for_memory, maximum_instances_for_reserve,
     },
     verified_model::ready_model_path_for,
 };
@@ -562,7 +563,7 @@ impl ManagedOmlxPlan {
         paths: &RuntimePaths,
         only: Option<&[String]>,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
-        self.start_profile(paths, only, false).await
+        self.start_profile(paths, only, false, true).await
     }
 
     pub(crate) fn full_window_available(&self, state: &Path) -> bool {
@@ -578,6 +579,7 @@ impl ManagedOmlxPlan {
         paths: &RuntimePaths,
         only: Option<&[String]>,
         full: bool,
+        allow_dflash: bool,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
             return Err(RuntimeError::State(
@@ -648,8 +650,22 @@ impl ManagedOmlxPlan {
         // Recent generation logs and configuration stay under state. Cache
         // data is kept by model revision and the single engine lease excludes
         // overlap.
+        // A rollback must restore a known working generation. Dedicated
+        // windows and checked row plans were measured without a drafter.
+        let companion =
+            if !full && allow_dflash && rows.is_none() && matches!(release, Release::Current) {
+                std::iter::once(self.catalog)
+                    .chain(others.iter().map(|other| other.installed.entry))
+                    .filter(|entry| self.managed.dflash_enabled(entry.id))
+                    .find_map(quip_models::catalog::mac_dflash)
+                    .and_then(|pin| dflash::Companion::new(&root, pin))
+            } else {
+                None
+            };
+        let draft = companion.as_ref().and_then(dflash::Companion::ready);
         let mut attempts = 0;
-        let (mut engine, generation) = loop {
+        let mut use_companion = companion.is_some();
+        let (mut engine, generation, draft_state) = loop {
             attempts += 1;
             let port = match self.managed.port {
                 Some(port) => port,
@@ -674,6 +690,10 @@ impl ManagedOmlxPlan {
                 (self.host_memory_bytes, self.os_reserve_percent()),
                 Staging::Production {
                     cache: Some(&cache),
+                    dflash: use_companion.then_some(DraftConfig {
+                        weights: draft.as_deref(),
+                        preferences: &self.managed.dflash,
+                    }),
                 },
                 full || self.managed.qwen4_ple_ssd_offload,
                 (&self.reviewed, &reviewed),
@@ -701,7 +721,15 @@ impl ManagedOmlxPlan {
                 )
                 .await
             {
-                Ok(engine) => break (engine, generation),
+                Ok(engine) => break (engine, generation, prepared.draft),
+                Err(error) if prepared.draft.try_ordinary_launch(&error) => {
+                    // launch_with_lease has reaped the failed child. Stage
+                    // one ordinary generation under the same process lease.
+                    use_companion = false;
+                    eprintln!(
+                        "quip: Muse startup failed with DFlash-2 ({error}). Retrying without it."
+                    );
+                }
                 Err(OmlxError::AddressInUse) if self.managed.port.is_none() && attempts < 5 => {
                     // Nothing ran in it, so it holds no log worth keeping.
                     let _ = fs::remove_dir_all(&generation);
@@ -736,7 +764,7 @@ impl ManagedOmlxPlan {
         // One slot per staged alias, and one model loaded at a time.
         let idle = NonZeroU32::new(self.managed.idle_timeout_seconds)
             .map(|seconds| Duration::from_secs(u64::from(seconds.get())));
-        execution.managed_inference = Some(ManagedInference::bind_omlx(
+        let mut inference = ManagedInference::bind_omlx(
             admission.clone(),
             execution.provider.clone(),
             idle,
@@ -744,7 +772,11 @@ impl ManagedOmlxPlan {
                 .map(|checked| (checked.rows, checked.hold, engine.pid())),
             None,
             hardware,
-        )?);
+        )?;
+        if draft_state == DraftState::Download {
+            inference.dflash = companion.map(Arc::new);
+        }
+        execution.managed_inference = Some(inference);
         Ok((execution, engine))
     }
 
@@ -1322,6 +1354,7 @@ impl ChildLoad {
 /// residency that keeps one of its models loaded at a time.
 #[derive(Clone)]
 pub(crate) struct ManagedInference {
+    pub(in crate::engine) dflash: Option<Arc<dflash::Companion>>,
     #[cfg(test)]
     pub(in crate::engine) workers: Option<Arc<crate::engine::llama::Group>>,
     slots: Arc<[Slot]>,
@@ -1366,6 +1399,7 @@ impl ManagedInference {
             // There must never be a fallback listener on a group generation.
             slots: Arc::from([]),
             workers: Some(group),
+            dflash: None,
             residency: Residency::new(Arc::new(NoUnload), None),
         }
     }
@@ -1453,6 +1487,7 @@ impl ManagedInference {
         Ok(Self {
             #[cfg(test)]
             workers: None,
+            dflash: None,
             slots: slots.into(),
             residency,
         })
@@ -1469,6 +1504,7 @@ impl ManagedInference {
         Self {
             #[cfg(test)]
             workers: None,
+            dflash: None,
             slots: Arc::from([Slot {
                 fixed: None,
                 model_id: provider.profile().model.clone(),
@@ -1557,6 +1593,7 @@ impl ManagedInference {
         Self {
             #[cfg(test)]
             workers: None,
+            dflash: None,
             slots: slots
                 .into_iter()
                 .map(|(model, provider, gate)| Slot {

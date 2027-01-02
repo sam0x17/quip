@@ -82,6 +82,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
     ("execution.os_reserve_percent", ApplyClass::DaemonStart),
+    ("execution.dflash", ApplyClass::DaemonStart),
     // The engine plan, the probe and the idle probe timer read it when the
     // daemon starts.
     ("capacity", ApplyClass::DaemonStart),
@@ -585,6 +586,9 @@ untrusted_content = "prompt"
         let mut settings = Settings::from_toml(&document).unwrap();
         let mut managed = crate::settings::ManagedOmlxSettings::new("/bin/python".into());
         managed.os_reserve_percent = 30;
+        managed
+            .dflash
+            .insert("muse-glimmer-1-5-qad-abliterated".into(), false);
         settings.execution = crate::settings::ExecutionSettings::ManagedOmlx(managed);
         settings.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
             4, 131_072,
@@ -671,6 +675,7 @@ untrusted_content = "prompt"
         ("context.reconstruction_tokens", ApplyClass::NextTurn),
         ("context.recent_tool_tokens", ApplyClass::NextTurn),
         ("execution.os_reserve_percent", ApplyClass::DaemonStart),
+        ("execution.dflash", ApplyClass::DaemonStart),
         ("images.auto_resize", ApplyClass::Unused),
     ];
 

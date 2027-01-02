@@ -58,7 +58,7 @@ pub use preview::{
 };
 pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
 pub use refusal::{Cause, permission_refusal, permission_refusal_with};
-use retry::{Decision, ModelFailure, RequestRetry, decide};
+use retry::{Correction, Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use secret::{FreshCall, SecretGeneration, SecretResult, SecretService, SecretSnapshot};
 use tools::pending_calls;
@@ -105,9 +105,18 @@ use tokio::sync::{Semaphore, watch};
 /// compaction is off, as upstream stops with `compaction.enabled = false`.
 pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Automatic compaction under Context policy in /settings.";
 
+/// An unaccepted response that was too large to journal, safe to retry.
+pub const TOOL_ARGUMENTS_TOO_LARGE: &str = "The model sent too much data in its tool calls. Quip ran none of them. Retry with smaller steps.";
+
+/// A completed response whose ordinary tool arguments could not be decoded.
+pub const TOOL_ARGUMENTS_INVALID: &str = "The model sent invalid tool arguments. Quip ran none of the calls. Retry with a single, simpler call.";
+
 /// Why a run stopped at its boundary: its generation ended or never began,
 /// and the tools it started finished.
 const BOUNDARY_PAUSE: &str = "paused at its boundary";
+
+const ADMISSION_CLOSED: &str =
+    "The model queue closed before dispatch. Retry once the model service is available.";
 
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T>> + Send + 'a>>;
 
@@ -384,15 +393,13 @@ pub trait PoolAdmission: Send + Sync {
     fn end(&self, error: Option<&mut ModelError>);
 }
 
-/// A validated length stop leaves the worker available even when the
-/// caller must discard the incomplete response. An interrupted transport
-/// still needs to drain, including when it has already sent text.
+/// A completed but rejected response leaves the worker available. An
+/// interrupted transport still needs to drain, even after sending text.
 fn settle_generation(pool: &dyn PoolAdmission, generation: &mut Generation) {
     match generation {
         Generation::Complete(_) => pool.end(None),
         Generation::Interrupted { partial, error }
-            if error.kind == ErrorKind::Truncated
-                && partial.finish_reason == Some(quip_models::FinishReason::Length) =>
+            if retry::completed_rejection(error, partial) =>
         {
             pool.end(None);
         }
@@ -709,7 +716,7 @@ pub enum ExecutorError {
     Journal(#[from] StoreError),
     #[error("executor invariant: {0}")]
     Invariant(String),
-    /// The request cannot fit the model context; the message says what to change.
+    /// The active context cannot be prepared safely. Preserve its cause.
     #[error("{0}")]
     Context(String),
     #[error("the managed engine was stopped")]
@@ -909,6 +916,9 @@ impl Executor {
                 // Whichever step met it, a system section that cannot be
                 // read or stored blocks the run by its name and digest.
                 Err(ExecutorError::Section(error)) => self.block(lease, error.to_string()).await,
+                // Context loading, including after an in-turn checkpoint,
+                // can hit the same limits at any boundary.
+                Err(ExecutorError::Context(reason)) => self.block(lease, reason).await,
                 result => result,
             }
         };
@@ -995,9 +1005,7 @@ impl Executor {
         // Output recovery stays within the same run and never republishes
         // the turn. Only an accepted response renews this allowance.
         let mut output_retries = 0_u32;
-        let mut recovering_output = options.retry_output;
-        let mut empty_reply = false;
-        let mut thinking_only = false;
+        let mut correction = options.retry_output.then_some(Correction::Cutoff);
         // A resumed run uses its configured policy until its first
         // request supplies the routed context ceiling.
         let mut boundary_policy = None;
@@ -1036,7 +1044,9 @@ impl Executor {
         // compaction. A partial response is never an acknowledgement.
         let mut automated_goal = options.automated_goal;
         let mut reply_due = false;
-        let mut silent_retry = false;
+        // Count accepted calls across batches and compaction, never rejected
+        // drafts or reroutes. A progress reminder does not block execution.
+        let mut calls_since_update = 0usize;
         // A retry before dispatch can rebuild with additional redactions.
         // Never rebuild that same input after losing one of its values.
         let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
@@ -1126,17 +1136,7 @@ impl Executor {
                         .await;
                 }
             }
-            let guidance = recovering_output.then_some(if silent_retry {
-                "Quip discarded your reply and ran none of its tools. Address the user or the review in one visible sentence, then call any needed tools in the same response."
-            } else if thinking_only {
-                "Your last response ended before an answer or tool call. Check prior results before repeating work. Give a short answer or take one small step with a tool now."
-            } else if empty_reply {
-                "Your last reply was empty. Continue the task with a short answer or one tool call. Check existing results before repeating any work."
-            } else if output_retries >= 2 {
-                "Take the smallest possible next step now. Quip discarded the unfinished reply and ran none of its tool calls. Check prior results. Use one short tool call or give a concise answer. Make only a small, targeted edit at a time."
-            } else {
-                "Quip discarded the unfinished response and ran none of its tool calls. Work in smaller steps. Check prior results before repeating work. Split large writes into a short initial file and small follow-up edits. For existing files, edit only the section that needs to change. Keep each response brief."
-            });
+            let guidance = correction.map(|issue| issue.guidance(output_retries));
             let change_guidance = !loaded
                 .projection
                 .system
@@ -1580,7 +1580,13 @@ impl Executor {
                     continue 'request;
                 }
                 _ = wait_for_resize(context_changes.as_ref()) => continue 'request,
-                permit = admission.queued(progress) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+                permit = admission.queued(progress) => match permit {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        drop(inference_lease);
+                        return self.block(lease, ADMISSION_CLOSED).await;
+                    }
+                },
             };
             let mut permit = (slot, inference_lease);
             // Run this after the actual queue. FIFO routes wait for the
@@ -1891,7 +1897,7 @@ impl Executor {
                 }
                 // Reduce thinking only for this recovery request, before
                 // counting its prompt. Leave the chat's preference intact.
-                if recovering_output
+                if correction.is_some()
                     && let ModelProvider::OpenAiChat(local) = provider
                     && local.profile().supports_reasoning()
                     && let Some(level) = options.reasoning
@@ -1899,7 +1905,8 @@ impl Executor {
                     options.reasoning = if local.profile().cascade
                         || output_retries >= 2
                         || level == ReasoningLevel::Off
-                        || (thinking_only && local.manages_qwen_reasoning())
+                        || (correction == Some(Correction::ThinkingOnly)
+                            && local.manages_qwen_reasoning())
                     {
                         local.profile().minimum_reasoning()
                     } else {
@@ -1954,6 +1961,8 @@ impl Executor {
                 };
                 let reply = queued_reply.instruction();
                 const BEFORE_TOOLS: &str = "\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.";
+                const PROGRESS: &str = "\n[Quip] Give a one-sentence update now. What changed or what question are you checking next?";
+                const _: () = assert!(PROGRESS.len() <= BEFORE_TOOLS.len());
                 // Keep the same reserve on the next tool result so removing
                 // this hint does not invalidate external usage anchors.
                 let reply_reserve = if parent_chat { BEFORE_TOOLS.len() } else { 0 };
@@ -2156,6 +2165,14 @@ impl Executor {
                 stamp.push_str(reply);
                 if reply_due {
                     stamp.push_str(BEFORE_TOOLS);
+                } else if parent_chat
+                    && calls_since_update >= 4
+                    && reply.is_empty()
+                    && observer_guidance.is_empty()
+                    && loaded.projection.system.base_text()
+                        == Some(crate::context::DEFAULT_SYSTEM_PROMPT)
+                {
+                    stamp.push_str(PROGRESS);
                 }
                 let mut request = match selected.read(&mut loaded.projection, |projection| {
                     bridge::prepare_turn_request(
@@ -2877,7 +2894,7 @@ impl Executor {
             let position = pool.map(PoolAdmission::retry_position);
             pool_retry = None;
             drop(permit);
-            let recover_empty = matches!(provider,
+            let managed_effort = matches!(provider,
                 ModelProvider::OpenAiChat(local) if local.manages_qwen_reasoning()
                     || local.profile().cascade
                     || local.profile().effort_template.is_some());
@@ -2888,8 +2905,7 @@ impl Executor {
                     }
                     // A worker can close thinking but emit no answer. Preserve
                     // that attempt and share the existing output retry limit.
-                    if (recover_empty || (goal_attempt && answer.is_none() && output_retries < 2))
-                        && response.finish_reason == quip_models::FinishReason::Stop
+                    if response.finish_reason == quip_models::FinishReason::Stop
                         && response.text.trim().is_empty()
                         && response.tool_calls.is_empty()
                         && !response
@@ -2901,34 +2917,38 @@ impl Executor {
                             && retry.can_retry_output(goal_attempt, output_retries, || {
                                 self.sample_retry_policy()
                             });
-                        thinking_only =
-                            recover_empty && (thinking_only || !response.thinking.is_empty());
-                        if recover_empty {
-                            let reason = bridge::EMPTY_ANSWER.to_string();
-                            let partial = PartialResponse {
-                                thinking: response.thinking,
-                                text: response.text,
-                                usage: response.usage,
-                                finish_reason: Some(response.finish_reason),
-                                ..Default::default()
-                            };
-                            self.persist_partial(
-                                lease,
-                                &mut loaded.branch,
-                                (&partial, model, progress.thinking_ms()),
-                                &reason,
-                                None,
-                                recover.then_some(PartialRecovery::Output),
-                            )
-                            .await?;
-                            if !recover {
-                                return self.block(lease, reason).await;
-                            }
+                        correction = Some(
+                            if managed_effort
+                                && (correction == Some(Correction::ThinkingOnly)
+                                    || !response.thinking.is_empty())
+                            {
+                                Correction::ThinkingOnly
+                            } else {
+                                Correction::Empty
+                            },
+                        );
+                        let reason = bridge::EMPTY_ANSWER.to_string();
+                        let partial = PartialResponse {
+                            thinking: response.thinking,
+                            text: response.text,
+                            usage: response.usage,
+                            finish_reason: Some(response.finish_reason),
+                            ..Default::default()
+                        };
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            (&partial, model, progress.thinking_ms()),
+                            &reason,
+                            None,
+                            recover.then_some(PartialRecovery::Output),
+                        )
+                        .await?;
+                        if !recover {
+                            return self.block(lease, reason).await;
                         }
                         progress.clear_stream();
                         output_retries += 1;
-                        empty_reply = true;
-                        recovering_output = true;
                         retry_output = true;
                         steering_checked = false;
                         continue 'request;
@@ -2952,33 +2972,66 @@ impl Executor {
                             coordinated::record_interrupt_mode(name, arguments);
                         }
                     }
-                    if let Err(error) = self.bound_message(&mut message) {
+                    // Validate the entire response before any call can run.
+                    // Size and missing text are correctable. A blob write
+                    // failure must never trigger another model request.
+                    let rejected = match self.bound_message(&mut message) {
+                        Err(output::MessageError::TooLarge) => {
+                            Some((Correction::Oversized, TOOL_ARGUMENTS_TOO_LARGE))
+                        }
+                        Err(error) => {
+                            self.persist_rejected_message(
+                                lease,
+                                &mut loaded.branch,
+                                &message,
+                                &error.to_string(),
+                                false,
+                            )
+                            .await?;
+                            return self.block(lease, error.to_string()).await;
+                        }
+                        Ok(()) if reply_due && !compaction::text_before_tools(&message.content) => {
+                            Some((
+                                Correction::MissingReply,
+                                "The model did not reply in visible text before acting. Quip discarded this response and ran none of its tools.",
+                            ))
+                        }
+                        Ok(()) => None,
+                    };
+                    if let Some((issue, reason)) = rejected {
+                        let recover = answer.is_none()
+                            && retry.can_retry_output(goal_attempt, output_retries, || {
+                                self.sample_retry_policy()
+                            });
                         self.persist_rejected_message(
                             lease,
                             &mut loaded.branch,
                             &message,
-                            &error.to_string(),
+                            reason,
+                            recover,
                         )
                         .await?;
-                        return self.block(lease, error.to_string()).await;
-                    }
-                    // Check the same ordered blocks and previews the user
-                    // will see. Rejected calls never become executable.
-                    if reply_due && !compaction::text_before_tools(&message.content) {
-                        let reason = "The model did not reply in visible text before acting. Quip discarded this response and ran none of its tools.";
-                        self.persist_rejected_message(lease, &mut loaded.branch, &message, reason)
-                            .await?;
-                        if !retry.can_retry_output(goal_attempt, output_retries, || {
-                            self.sample_retry_policy()
-                        }) {
+                        if !recover {
                             return self.block(lease, reason).await;
                         }
                         progress.clear_stream();
                         output_retries += 1;
-                        silent_retry = true;
-                        recovering_output = true;
+                        correction = Some(issue);
+                        retry_output = issue == Correction::Oversized;
                         steering_checked = false;
                         continue 'request;
+                    }
+                    if parent_chat {
+                        if compaction::text_before_tools(&message.content) {
+                            calls_since_update = 0;
+                        }
+                        calls_since_update = calls_since_update.saturating_add(
+                            message
+                                .content
+                                .iter()
+                                .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
+                                .count(),
+                        );
                     }
                     fresh = self
                         .append_assistant(
@@ -2999,10 +3052,7 @@ impl Executor {
                     retry = RequestRetry::default();
                     output_retries = 0;
                     reply_due = false;
-                    silent_retry = false;
-                    recovering_output = false;
-                    empty_reply = false;
-                    thinking_only = false;
+                    correction = None;
                     steering_checked = false;
                     queued_reply = QueuedReply::None;
                     continuing = false;
@@ -3059,9 +3109,13 @@ impl Executor {
                             self.pause(lease, reason).await
                         };
                     }
-                    let reason = error.to_string();
+                    let reason = if error.kind == ErrorKind::MalformedToolArguments {
+                        TOOL_ARGUMENTS_INVALID.to_owned()
+                    } else {
+                        error.to_string()
+                    };
                     if answer.is_none()
-                        && retry.can_retry_cutoff(
+                        && retry.can_correct_response(
                             &error,
                             &partial,
                             goal_attempt,
@@ -3080,12 +3134,17 @@ impl Executor {
                         .await?;
                         progress.clear_stream();
                         output_retries += 1;
-                        empty_reply = false;
-                        thinking_only = recover_empty
+                        correction = Some(if error.kind == ErrorKind::MalformedToolArguments {
+                            Correction::Malformed
+                        } else if managed_effort
                             && !partial.thinking.is_empty()
                             && partial.text.trim().is_empty()
-                            && partial.tool_calls.is_empty();
-                        recovering_output = true;
+                            && partial.tool_calls.is_empty()
+                        {
+                            Correction::ThinkingOnly
+                        } else {
+                            Correction::Cutoff
+                        });
                         retry_output = true;
                         steering_checked = false;
                         continue 'request;

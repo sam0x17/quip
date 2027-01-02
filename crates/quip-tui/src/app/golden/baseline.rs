@@ -591,8 +591,8 @@ const COMPACT: [&str; 6] = [
 ];
 
 /// The same walk with the default appearance: calls are rows, an edit has
-/// its counts and no diff until Ctrl+O shows its box, and hidden thinking in
-/// messages of folded calls draws nothing. The running build is a live row;
+/// its counts and no diff until Ctrl+O shows its box, and short notes stay
+/// visible between calls. The running build is a live row;
 /// the agent tools keep their full boxes until a later batch.
 #[test]
 fn compact_screens_match_their_goldens() {
@@ -694,7 +694,19 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
             last.replace(Some(plan));
         },
     );
-    walk.attach(&child, &fixture.child);
+    // Ctrl+T must change a block above the viewport. The original
+    // one-line note always stays open, so use a longer note here.
+    let mut history = fixture.child.clone();
+    for node in &mut history {
+        if let NodePayload::Message(message) = &mut node.payload {
+            for item in &mut message.content {
+                if let quip_types::ContentBlock::Thinking { text, .. } = item {
+                    text.push_str("\n\nCheck the saved value.\n\nReport the result.");
+                }
+            }
+        }
+    }
+    walk.attach(&child, &history);
     let mut rows = vec![picker_row(
         &root,
         Some("Run the transcript fixture scenario."),

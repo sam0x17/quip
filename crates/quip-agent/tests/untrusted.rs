@@ -948,7 +948,8 @@ async fn forget_older(
     )
     .await
     .unwrap()
-    .into_payload()
+    .into_checked_payload(&LocalEstimator::REPLAY)
+    .unwrap()
 }
 
 #[tokio::test]

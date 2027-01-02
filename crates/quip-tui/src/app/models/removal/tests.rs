@@ -93,7 +93,7 @@ fn removal_takes_one_id_and_cancel_is_the_default() {
         "Estimated space freed: 62.1 GB",
         "Files to keep: shared/projector.gguf, tokenizer.json",
         "Shared disk blocks",
-        "→ Cancel",
+        "→ No (cancel)",
     ] {
         assert!(screen.contains(part), "{screen}");
     }
@@ -260,7 +260,7 @@ fn a_removal_needs_a_successful_unclipped_draw_after_resize_or_focus_loss() {
     while let Ok(action) = messages.try_recv() {
         assert!(matches!(action, Action::ToolPatches { tool_ids, .. } if tool_ids.is_empty()));
     }
-    assert!(drawn_screen(&mut app, 80, 24).contains("→ Cancel"));
+    assert!(drawn_screen(&mut app, 80, 24).contains("→ No (cancel)"));
     assert!(matches!(
         app.models.removal,
         Some(Removal::Confirm { visible: true, .. })
@@ -278,7 +278,7 @@ fn only_a_visible_selection_confirms_the_displayed_revision_once() {
     ]));
     let first = request(&mut app, &actions, &mut messages);
     reply(&mut app, first, plan());
-    assert!(drawn_screen(&mut app, 80, 24).contains("→ Cancel"));
+    assert!(drawn_screen(&mut app, 80, 24).contains("→ No (cancel)"));
     press(&mut app, KeyCode::Char('/'), &actions);
     assert!(!app.models.shown());
     let id = request(&mut app, &actions, &mut messages);
@@ -287,10 +287,14 @@ fn only_a_visible_selection_confirms_the_displayed_revision_once() {
     press(&mut app, KeyCode::F(2), &actions);
     press(&mut app, KeyCode::F(1), &actions);
     assert!(messages.try_recv().is_err());
-    assert!(drawn_screen(&mut app, 80, 24).contains("→ Cancel"));
+    assert!(drawn_screen(&mut app, 80, 24).contains("→ No (cancel)"));
     press(&mut app, KeyCode::F(2), &actions);
-    assert!(drawn_screen(&mut app, 80, 24).contains("→ Remove model"));
+    assert!(drawn_screen(&mut app, 80, 24).contains("→ Yes (remove model)"));
     press(&mut app, KeyCode::Enter, &actions);
+    assert!(messages.try_recv().is_err());
+    let mut held = key(KeyCode::F(1), KeyModifiers::NONE);
+    held.kind = KeyEventKind::Repeat;
+    assert!(!app.key(held, &actions));
     assert!(messages.try_recv().is_err());
     press(&mut app, KeyCode::F(1), &actions);
     let Action::ModelJobs(ModelJobs::ConfirmRemoval {
@@ -363,4 +367,100 @@ fn refusals_at_either_step_stay_in_the_transcript_and_wrong_results_are_rejected
         app.send_install_requests(&actions);
         assert!(messages.try_recv().is_err());
     }
+}
+
+#[test]
+fn removal_key_previews_only_installed_rows_and_no_keeps_the_model() {
+    use crate::app::models::tests::managed_panel;
+    use crate::settings::CatalogModelState;
+    for state in [
+        CatalogModelState::Installed,
+        CatalogModelState::NotDownloaded,
+    ] {
+        let mut app = managed_panel(state.clone());
+        let (tx, mut rx) = mpsc::channel(32);
+        app.command("/model", &tx);
+        press(&mut app, KeyCode::Down, &tx);
+        let hint = drawn_screen(&mut app, 110, 30);
+        assert_eq!(
+            hint.contains("x to remove"),
+            state == CatalogModelState::Installed,
+            "{hint}"
+        );
+        let mut held = key(KeyCode::Char('x'), KeyModifiers::NONE);
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        app.key(held, &tx);
+        assert!(app.models.removal.is_none());
+        press(&mut app, KeyCode::Char('x'), &tx);
+        let mut previews = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            if let Action::ModelJobs(ModelJobs::PreviewRemoval { model, request }) = action {
+                assert_eq!(model, MODEL);
+                previews.push(request);
+            }
+        }
+        if state == CatalogModelState::Installed {
+            assert_eq!(previews.len(), 1);
+            reply(&mut app, previews[0], plan());
+            let text = drawn_screen(&mut app, 110, 30);
+            assert!(
+                text.contains("→ No (cancel)") && text.contains("Yes (remove model)"),
+                "{text}"
+            );
+            press(&mut app, KeyCode::Enter, &tx);
+            assert!(app.models.removal.is_none());
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert!(previews.is_empty());
+        }
+    }
+}
+
+#[test]
+fn removal_preview_identifies_the_remote_host_and_requires_the_same_connection() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut paths = quip_runtime::RuntimePaths::new("/fixture/client", "/fixture/unused").unwrap();
+    paths.remote = true;
+    app.paths = Some(paths);
+    let live = Arc::new(AtomicU8::new(1));
+    let current = live.clone();
+    app.remote_settings = Some(Arc::new(crate::settings::RemoteSettings {
+        host: "workstation".into(),
+        connection_id: Arc::new(move || Some([current.load(Ordering::Relaxed); 32])),
+        open: Arc::new(|| panic!("removal opened settings")),
+        prepare_model: Arc::new(|_| panic!("removal started preparation")),
+    }));
+    let id = request(&mut app, &tx, &mut rx);
+    reply(&mut app, id, plan());
+    let screen = drawn_screen(&mut app, 100, 30);
+    assert!(screen.contains("Remote host \"workstation\""), "{screen}");
+    press(&mut app, KeyCode::Down, &tx);
+    assert!(drawn_screen(&mut app, 100, 30).contains("→ Yes"));
+    live.store(2, Ordering::Relaxed);
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(app.status.contains("connection changed"));
+    assert!(rx.try_recv().is_err());
+
+    // A reconnect during preview also invalidates that reply. A fresh
+    // request should bind to the new connection without reopening the chat.
+    let id = request(&mut app, &tx, &mut rx);
+    live.store(3, Ordering::Relaxed);
+    reply(&mut app, id, plan());
+    assert!(app.status.contains("connection changed"));
+    assert!(app.models.removal.is_none());
+    let id = request(&mut app, &tx, &mut rx);
+    reply(&mut app, id, plan());
+    assert!(drawn_screen(&mut app, 100, 30).contains("→ No"));
+    press(&mut app, KeyCode::Down, &tx);
+    assert!(drawn_screen(&mut app, 100, 30).contains("→ Yes"));
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ModelJobs(ModelJobs::ConfirmRemoval { .. }))
+    ));
 }

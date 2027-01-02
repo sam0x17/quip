@@ -109,7 +109,7 @@ impl PreparedCheckpoint {
         if time.len() > bytes {
             return;
         }
-        self.controller_notes.push_str(&time);
+        self.observations.push_str(&time);
         let Some(access) = access else { return };
         let room = bytes - time.len();
         if room < 192 {
@@ -128,7 +128,7 @@ impl PreparedCheckpoint {
             room,
             bytes_within(self.tool_note_tokens) as usize,
         );
-        self.controller_notes.push_str(&extra);
+        self.observations.push_str(&extra);
         if let Some(tools) = &mut self.recent_tools {
             tools.text = recent;
         }

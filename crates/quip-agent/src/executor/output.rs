@@ -68,7 +68,7 @@ impl Executor {
         Ok(())
     }
 
-    pub(super) fn bound_message(&self, message: &mut Message) -> Result<(), ExecutorError> {
+    pub(super) fn bound_message(&self, message: &mut Message) -> Result<(), MessageError> {
         bound_message(&self.blobs, message)
     }
 
@@ -78,6 +78,7 @@ impl Executor {
         branch: &mut Branch,
         message: &Message,
         reason: &str,
+        retrying: bool,
     ) -> Result<(), ExecutorError> {
         let mut content = Vec::new();
         let mut calls = Vec::new();
@@ -103,6 +104,10 @@ impl Executor {
                 content.push(block);
             }
         }
+        let mut details = serde_json::json!({"tool_calls":calls});
+        if retrying {
+            details["output_recovery"] = true.into();
+        }
         *branch = self
             .append(
                 lease,
@@ -113,7 +118,7 @@ impl Executor {
                     model: message.model.clone(),
                     usage: message.usage.as_ref().map(interrupted_usage),
                     reason: reason.into(),
-                    partial_response: serde_json::json!({"tool_calls":calls}),
+                    partial_response: details,
                     failure: None,
                 },
             )
@@ -174,6 +179,16 @@ impl Executor {
 /// record.
 const MAX_MESSAGE_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
 
+/// Only an otherwise valid message that exceeded the inline limit can
+/// be corrected by the model. A storage failure stops the attempt.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum MessageError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("{TOOL_ARGUMENTS_TOO_LARGE}")]
+    TooLarge,
+}
+
 /// Bound an assistant message for the journal. Long text and thinking move
 /// into blobs. When the message is still too large, its item tags' replay
 /// records are dropped, largest first, then its seals, largest first,
@@ -182,13 +197,11 @@ const MAX_MESSAGE_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
 /// then replays in its own form, and the opaque reasoning, so the response
 /// is kept and the turn continues. Only content without either, in
 /// practice tool arguments, can make the message too large to keep.
-fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), ExecutorError> {
+fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), MessageError> {
     message.content = bound_content(blobs, std::mem::take(&mut message.content))?;
     shed_replays_and_seals(message, MAX_MESSAGE_BYTES);
     if serialized_size(&message, MAX_MESSAGE_BYTES).is_none() {
-        return Err(ExecutorError::Invariant(
-            "assistant tool arguments exceed journal record capacity; no calls executed".into(),
-        ));
+        return Err(MessageError::TooLarge);
     }
     Ok(())
 }
@@ -707,10 +720,7 @@ mod tests {
             },
         ]);
         let error = bound_message(&blobs, &mut message).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "executor invariant: assistant tool arguments exceed journal record capacity; \
-             no calls executed"
-        );
+        assert!(matches!(error, MessageError::TooLarge));
+        assert_eq!(error.to_string(), TOOL_ARGUMENTS_TOO_LARGE);
     }
 }

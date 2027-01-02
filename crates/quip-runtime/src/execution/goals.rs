@@ -14,7 +14,8 @@ use super::*;
 pub(crate) use archive::archive_session;
 use control::{close_run, promote, require_owner};
 pub(crate) use permissions::{GoalSettings, LastCeiling};
-use quip_agent::compaction::SUMMARY_LENGTH_LIMIT;
+use quip_agent::compaction::{CompactionError, EMPTY_SUMMARY, SUMMARY_LENGTH_LIMIT, TOOL_SUMMARY};
+use quip_agent::executor::{TOOL_ARGUMENTS_INVALID, TOOL_ARGUMENTS_TOO_LARGE};
 use quip_agent::goals::{
     AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,
     GoalCommand, GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason,
@@ -873,7 +874,12 @@ fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
     {
         match detail.as_str() {
             OUTPUT_LIMIT => return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into(),
+            TOOL_ARGUMENTS_TOO_LARGE | LEGACY_LARGE_ARGUMENTS => return "The model's tool calls were too large. Quip ran none of them. Use /goal resume to retry with smaller calls.".into(),
+            TOOL_ARGUMENTS_INVALID => return "The model supplied invalid tool arguments. Quip ran none of those calls. Use /goal resume to retry.".into(),
             LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT => return "The model ran out of space while summarizing. Use /goal resume to retry compaction.".into(),
+            LEGACY_EMPTY_SUMMARY | EMPTY_SUMMARY => return "Compaction returned no summary text. Your history is intact. Use /goal resume to retry.".into(),
+            reason if CompactionError::is_named_tool_summary(reason) => return format!("{reason} Use /goal resume to retry."),
+            reason if summary_tool_attempt(reason) => return "The model requested a tool during compaction. No tool ran. Use /goal resume to retry compaction.".into(),
             EMPTY_ANSWER => return "The model returned no answer or tool calls after retries. Use /goal resume to try again.".into(),
             reason if context_failure(reason) => return format!("{reason} Use /goal resume to retry."),
             _ => {}
@@ -928,8 +934,16 @@ fn blocked_on(goal: &Goal) -> Option<String> {
                 },
         } => match detail.as_str() {
             OUTPUT_LIMIT => Some("output limit · /goal resume".into()),
+            TOOL_ARGUMENTS_TOO_LARGE | LEGACY_LARGE_ARGUMENTS => {
+                Some("tool calls too large · /goal resume".into())
+            }
+            TOOL_ARGUMENTS_INVALID => Some("invalid tool arguments · /goal resume".into()),
             LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT => {
                 Some("summary cut off · /goal resume".into())
+            }
+            LEGACY_EMPTY_SUMMARY | EMPTY_SUMMARY => Some("empty summary · /goal resume".into()),
+            reason if summary_tool_attempt(reason) => {
+                Some("tool request during compaction · /goal resume".into())
             }
             EMPTY_ANSWER => Some("empty reply · /goal resume".into()),
             reason if context_failure(reason) => Some("context window · /goal resume".into()),
@@ -971,17 +985,37 @@ pub(crate) fn render_card_goal(
 // Exact persisted run reason, including the error kind. Transport
 // interruptions and incomplete tool calls alone never qualify.
 const OUTPUT_LIMIT: &str = "Truncated: model output reached its length limit";
+const LEGACY_LARGE_ARGUMENTS: &str = "executor invariant: assistant tool arguments exceed journal record capacity; no calls executed";
 
 const EMPTY_ANSWER: &str =
     "context is not valid for this request: provider returned no answer or tool calls";
 
 // Before summaries were split on length the executor saved this exact error.
 // Preserve it for existing blocked goals without retrying other invariants.
+const LEGACY_EMPTY_SUMMARY: &str = "executor invariant: summary was empty";
 const LEGACY_SUMMARY_LIMIT: &str =
     "executor invariant: summary remained truncated after the permitted output retry";
 
+// Earlier versions rejected the call in either the bridge or summary
+// validation. Both paths stopped before any tool could run.
+fn summary_tool_attempt(reason: &str) -> bool {
+    matches!(
+        reason,
+        TOOL_SUMMARY
+            | "executor invariant: summary attempted a tool call"
+            | "executor invariant: summary provider failed: invalid request: summary attempted a tool call"
+    ) || CompactionError::is_named_tool_summary(reason)
+}
+
 fn answer_cutoff(reason: &str) -> bool {
-    matches!(reason, OUTPUT_LIMIT | EMPTY_ANSWER)
+    matches!(
+        reason,
+        OUTPUT_LIMIT
+            | EMPTY_ANSWER
+            | TOOL_ARGUMENTS_TOO_LARGE
+            | LEGACY_LARGE_ARGUMENTS
+            | TOOL_ARGUMENTS_INVALID
+    )
 }
 
 fn context_failure(reason: &str) -> bool {
@@ -991,11 +1025,16 @@ fn context_failure(reason: &str) -> bool {
             | chat_models::NO_SMALLER_WINDOW
             | crate::engine::EngineRoutes::UNTRACKED_WINDOW
     ) || ContextReduction::parse(reason).is_some()
+        || CompactionError::is_reconstruction_limit(reason)
 }
 
 fn retryable_failure(reason: &str) -> bool {
     answer_cutoff(reason)
-        || matches!(reason, LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT)
+        || summary_tool_attempt(reason)
+        || matches!(
+            reason,
+            LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT | LEGACY_EMPTY_SUMMARY | EMPTY_SUMMARY
+        )
         || context_failure(reason)
 }
 

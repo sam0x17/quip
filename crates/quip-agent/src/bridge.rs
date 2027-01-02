@@ -983,7 +983,42 @@ impl<'a> ProviderSummarizer<'a> {
     }
 }
 
+async fn observer_allowed(
+    consent: crate::compaction::ObserverConsent<'_>,
+) -> Result<(), SummaryFailure> {
+    consent
+        .await
+        .then_some(())
+        .ok_or_else(|| SummaryFailure::InvalidRequest("observer settings changed".into()))
+}
+
+async fn memory_allowed(
+    consent: crate::compaction::SummaryConsent<'_>,
+) -> Result<(), SummaryFailure> {
+    consent
+        .await
+        .then_some(())
+        .ok_or(SummaryFailure::MemoryRevoked)
+}
+
 impl SummaryProvider for ProviderSummarizer<'_> {
+    async fn summarize_with_memory(
+        &mut self,
+        request: SummaryRequest<'_>,
+        consent: crate::compaction::SummaryConsent<'_>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        summarize(
+            self,
+            request,
+            &mut None,
+            None,
+            None,
+            || true,
+            memory_allowed(consent),
+        )
+        .await
+    }
+
     fn review_observer<'a>(
         &'a mut self,
         request: SummaryRequest<'a>,
@@ -993,7 +1028,16 @@ impl SummaryProvider for ProviderSummarizer<'_> {
             return None;
         }
         Some(Box::pin(async move {
-            summarize(self, request, &mut None, None, None, || true, consent).await
+            summarize(
+                self,
+                request,
+                &mut None,
+                None,
+                None,
+                || true,
+                observer_allowed(consent),
+            )
+            .await
         }))
     }
 
@@ -1005,7 +1049,7 @@ impl SummaryProvider for ProviderSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(self, request, &mut None, None, None, || true, ready(true)).await
+        summarize(self, request, &mut None, None, None, || true, ready(Ok(()))).await
     }
 }
 
@@ -1083,6 +1127,14 @@ impl<'a> LiveSummarizer<'a> {
 }
 
 impl SummaryProvider for LiveSummarizer<'_> {
+    async fn summarize_with_memory(
+        &mut self,
+        request: SummaryRequest<'_>,
+        consent: crate::compaction::SummaryConsent<'_>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        self.request(request, memory_allowed(consent)).await
+    }
+
     fn review_observer<'a>(
         &'a mut self,
         request: SummaryRequest<'a>,
@@ -1091,7 +1143,7 @@ impl SummaryProvider for LiveSummarizer<'_> {
         if !self.source.can_cap_output(request) {
             return None;
         }
-        Some(Box::pin(self.request(request, consent)))
+        Some(Box::pin(self.request(request, observer_allowed(consent))))
     }
 
     fn observer_text_allowed(&self, text: &str) -> bool {
@@ -1115,7 +1167,7 @@ impl SummaryProvider for LiveSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        self.request(request, ready(true)).await
+        self.request(request, ready(Ok(()))).await
     }
 }
 
@@ -1123,7 +1175,7 @@ impl LiveSummarizer<'_> {
     async fn request(
         &mut self,
         request: SummaryRequest<'_>,
-        consent: impl Future<Output = bool> + Send,
+        consent: impl Future<Output = Result<(), SummaryFailure>> + Send,
     ) -> Result<SummaryResponse, SummaryFailure> {
         if self.lost_filter() {
             self.transient = None;
@@ -1160,7 +1212,7 @@ async fn summarize(
     progress: Option<&mut SummaryWait<'_>>,
     secrets: Option<&crate::redact::SecretRedactor>,
     mut current: impl FnMut() -> bool + Send,
-    consent: impl Future<Output = bool> + Send,
+    consent: impl Future<Output = Result<(), SummaryFailure>> + Send,
 ) -> Result<SummaryResponse, SummaryFailure> {
     let provider = source.provider;
     let pool = source.pool;
@@ -1247,12 +1299,7 @@ async fn summarize(
     if !current() || privacy() != Some(prepared) {
         return Err(SummaryFailure::Cancelled);
     }
-    if !allowed {
-        // A changed observer preference skips only the optional edit.
-        return Err(SummaryFailure::InvalidRequest(
-            "observer settings changed".into(),
-        ));
-    }
+    allowed?;
     if let Some(pool) = pool {
         pool.begin(prompt, output).map_err(|mut error| {
             if let Some(secrets) = secrets {
@@ -1316,13 +1363,15 @@ async fn summarize(
                 // is invalid. Tool fragments never become summary text.
                 let capped = error.kind == ErrorKind::Truncated
                     && stream.partial().finish_reason == Some(FinishReason::Length);
-                if capped && let Some(pool) = pool {
+                let malformed = error.kind == ErrorKind::MalformedToolArguments
+                    && stream.partial().finish_reason == Some(FinishReason::ToolCalls);
+                if (capped || malformed)
+                    && let Some(pool) = pool
+                {
                     pool.end(None);
                 }
-                if !stream.partial().tool_calls.is_empty() {
-                    return Err(SummaryFailure::InvalidRequest(
-                        "summary attempted a tool call".into(),
-                    ));
+                if malformed || (capped && !stream.partial().tool_calls.is_empty()) {
+                    return Err(SummaryFailure::ToolRequest);
                 }
                 if capped {
                     return Ok(SummaryResponse {
@@ -1339,9 +1388,29 @@ async fn summarize(
         pool.end(None);
     }
     if !response.tool_calls.is_empty() {
-        return Err(SummaryFailure::InvalidRequest(
-            "summary attempted a tool call".into(),
-        ));
+        // Carry only the operation and a possible memory alias to the
+        // validator. Discard accompanying prose, reasoning and arguments.
+        let mut calls = response.tool_calls;
+        if calls.len() != 1 {
+            return Err(SummaryFailure::ToolRequest);
+        }
+        let call = calls.pop().expect("one call");
+        let path = if call.name == "read" {
+            call.arguments["path"]
+                .as_str()
+                .filter(|path| path.len() <= 4096)
+        } else {
+            None
+        };
+        return Ok(SummaryResponse {
+            finish: SummaryFinish::Stop,
+            content: vec![ContentBlock::ToolCall {
+                call_id: String::new(),
+                name: call.name,
+                arguments: serde_json::json!({"path":path}),
+                item: None,
+            }],
+        });
     }
     let mut text = response.text;
     if let Some(secrets) = secrets {

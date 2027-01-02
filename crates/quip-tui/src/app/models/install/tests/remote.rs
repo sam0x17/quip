@@ -385,6 +385,7 @@ async fn a_verified_remote_model_prepares_on_the_host_and_switches_only_the_orig
         let connected = Arc::new(AtomicBool::new(true));
         let master = connected.clone();
         app.remote_settings = Some(Arc::new(RemoteSettings {
+            connection_id: Arc::new(|| Some([1; 32])),
             host: "workstation".into(),
             open: Arc::new(|| panic!("a chat switch must never open the settings editor")),
             prepare_model: Arc::new(move |model| {
@@ -435,10 +436,14 @@ async fn a_verified_remote_model_prepares_on_the_host_and_switches_only_the_orig
         if outcome == "edited" {
             state.preferences.revision += 1;
         }
-        if outcome == "replaced" {
-            connected.store(false, Ordering::Relaxed);
-        }
         chat_model_update(&mut app, &state, None);
+        if outcome == "replaced" {
+            let occupied = tx.try_reserve_many(tx.max_capacity()).unwrap();
+            app.apply_requested_chat_model(&tx);
+            assert!(app.models.preparing.is_some() && app.models.unsent.is_none());
+            connected.store(false, Ordering::Relaxed);
+            drop(occupied);
+        }
         app.apply_requested_chat_model(&tx);
         if outcome == "ready" {
             assert_eq!(

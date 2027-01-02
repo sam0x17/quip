@@ -20,6 +20,10 @@ pub enum ErrorKind {
     Truncated,
     UncertainResponse,
     Protocol,
+    /// A completed tool response supplied invalid JSON or a non-object
+    /// argument. No call in the response was accepted. A caller may ask
+    /// for a corrected reply without retrying a transport failure.
+    MalformedToolArguments,
     LimitExceeded,
     Backend,
     /// The account's quota, spend limit or plan usage is used up. Never retried

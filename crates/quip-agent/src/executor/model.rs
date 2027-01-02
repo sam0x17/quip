@@ -294,7 +294,7 @@ impl Executor {
                 FixedCount::Counted(tokens) => costs.count_system(tokens),
                 FixedCount::Unavailable => {}
                 FixedCount::Refused | FixedCount::Cancelled => {
-                    return Err(ExecutorError::Invariant("compaction cancelled".into()));
+                    return Err(ExecutorError::Context("compaction cancelled".into()));
                 }
                 FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),
             }
@@ -322,20 +322,16 @@ impl Executor {
         policy
             .check_fixed_fit(&costs)
             .map_err(|error| ExecutorError::Context(error.to_string()))?;
-        let plan = compaction::plan_compaction(
+        let plan = compaction::plan_checkpoint(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
             costs,
             estimator,
-            reason,
+            compaction::CheckpointSource::Model(reason),
+            notes,
         )
-        .map_err(|error| match error {
-            CompactionError::NewestMessageTooLarge { .. } | CompactionError::CeilingTooSmall(_) => {
-                ExecutorError::Context(error.to_string())
-            }
-            error => ExecutorError::Invariant(error.to_string()),
-        })?;
+        .map_err(|error| ExecutorError::Context(error.to_string()))?;
         let Some(plan) = plan else {
             span.finish();
             return Ok(Compacted::Skipped);
@@ -361,6 +357,47 @@ impl Executor {
             .with_blob_store(&self.blobs)
             .with_memory_review(self.memory_migration())
             .with_data_marking(summarizer.marks());
+        let session = loaded.branch.session_id;
+        let memory = || -> compaction::MemoryRead<'_> {
+            Box::pin(async {
+                let secrets = self.secrets.as_deref();
+                let privacy = crate::redact::ActiveRevision::read(secrets)?;
+                if privacy.entries != 0 || !self.notes_access(session, false).await {
+                    return None;
+                }
+                let queries = memory::recall_queries(&loaded.projection);
+                let mut preview = self
+                    .coordinated
+                    .as_ref()?
+                    .recalled_memory_for(queries)
+                    .await?;
+                if !self.notes_access(session, false).await
+                    || crate::redact::ActiveRevision::read(secrets) != Some(privacy)
+                {
+                    return None;
+                }
+                if let Some(secrets) = secrets {
+                    secrets.redact_string(&mut preview);
+                }
+                Some(preview)
+            })
+        };
+        let allowed = || -> compaction::SummaryConsent<'_> {
+            Box::pin(async {
+                self.notes_access(session, false).await
+                    && crate::redact::ActiveRevision::read(self.secrets.as_deref())
+                        .is_some_and(|r| r.entries == 0)
+            })
+        };
+        let plan = if answer.is_none()
+            && self.supports_memory()
+            && !self.memory_migration()
+            && !self.research_workspace
+        {
+            plan.with_memory_preview(self.review_path(), &memory, &allowed)
+        } else {
+            plan
+        };
         let summary_cancellation = compaction::Cancellation::default();
         let prepared = {
             let preparation =
@@ -374,7 +411,7 @@ impl Executor {
                 result = &mut preparation => result,
             }
         };
-        let prepared = match prepared {
+        let mut prepared = match prepared {
             Ok(prepared) => prepared,
             Err(CompactionError::Cancelled) if summarizer.marking_changed() || resized() => {
                 return Ok(Compacted::Refresh);
@@ -382,15 +419,7 @@ impl Executor {
             Err(error) => {
                 // A model that refuses even the smallest chunk blocks the
                 // turn with its own refusal, which says why.
-                let failure = match error {
-                    CompactionError::CapacityExhausted { .. }
-                    | CompactionError::NoSummaryCapacity
-                    | CompactionError::SummaryTooLarge { .. }
-                    | CompactionError::TruncatedSummary => {
-                        ExecutorError::Context(error.to_string())
-                    }
-                    _ => ExecutorError::Invariant(error.to_string()),
-                };
+                let failure = ExecutorError::Context(error.to_string());
                 // The old projection and raw journal stay intact; the retried
                 // request plans compaction again from a stable revision.
                 if matches!(error, CompactionError::Provider(_))
@@ -406,7 +435,6 @@ impl Executor {
                 return Err(failure);
             }
         };
-        let mut prepared = prepared.with_controller_notes(notes);
         let access = match (
             self.secrets.as_deref(),
             self.current_tool_filter(loaded.branch.session_id).await,
@@ -427,13 +455,13 @@ impl Executor {
         };
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(ExecutorError::Invariant("compaction cancelled".into())),
-            _ = stop.cancelled() => return Err(ExecutorError::Invariant(BOUNDARY_PAUSE.into())),
+            _ = cancellation.cancelled() => return Err(ExecutorError::Context("compaction cancelled".into())),
+            _ = stop.cancelled() => return Err(ExecutorError::Context(BOUNDARY_PAUSE.into())),
             _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
             _ = prepared.observe(maximum, loaded, access) => {}
         }
         if cancellation.is_cancelled() || stop.is_cancelled() {
-            return Err(ExecutorError::Invariant("compaction cancelled".into()));
+            return Err(ExecutorError::Context("compaction cancelled".into()));
         }
         if revoked.is_some_and(Cancellation::is_cancelled) {
             return Err(ExecutorError::EngineDisabled);
@@ -442,14 +470,16 @@ impl Executor {
             prepared.scrub_active(secrets);
         }
         if summarizer.lost_filter() {
-            return Err(ExecutorError::Invariant(
+            return Err(ExecutorError::Context(
                 "Private entry ended during compaction. Quip withheld the summary.".into(),
             ));
         }
         self.append_timed(
             lease,
             &loaded.branch,
-            prepared.into_payload(),
+            prepared
+                .into_checked_payload(estimator)
+                .map_err(|error| ExecutorError::Context(error.to_string()))?,
             Some(started.elapsed().as_millis() as u64),
         )
         .await?;
