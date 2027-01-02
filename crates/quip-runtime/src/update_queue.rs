@@ -151,6 +151,74 @@ pub struct UpdateClaim<'a> {
     _lock: Lock,
 }
 
+/// A managed daemon can start before the old updater has finished switching
+/// the launcher. Observe that exact approval without taking either lock.
+pub(crate) struct SourceActivation {
+    queue: UpdateQueue,
+    paths: RuntimePaths,
+    approval: Approval,
+    executable: PathBuf,
+}
+
+impl SourceActivation {
+    pub(crate) fn capture(paths: &RuntimePaths, executable: &Path, revision: &str) -> Option<Self> {
+        // A receipt alone also exists for the previous build. Require a
+        // live source check, an active claim and this build's full revision.
+        if paths.is_remote()
+            || !crate::daemon_state::notice_held(paths, SOURCE_CHECK_LOCK)
+            || !crate::daemon_state::notice_held(paths, LOCK)
+        {
+            return None;
+        }
+        let queue = UpdateQueue::open(paths).ok()??;
+        let (_, record) = queue.read().ok()??;
+        let approval = record.latest;
+        if !record.pending || approval.install_path.is_none() {
+            return None;
+        }
+        queue.verify_path(&approval.sha256, executable).ok()?;
+        let receipt = format!("source-update-{}.rev", approval.sha256);
+        if revision.len() != 40
+            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || queue.config.read(&receipt, 41).ok()?? != format!("{revision}\n").as_bytes()
+        {
+            return None;
+        }
+        Some(Self {
+            queue,
+            paths: paths.clone(),
+            approval,
+            executable: executable.to_owned(),
+        })
+    }
+
+    pub(crate) async fn published(self) -> Option<PathBuf> {
+        // The service cannot become ready until the callback returns.
+        // Wait off the readiness path and leave slow or interrupted updates
+        // to the next ordinary source check.
+        for _ in 0..120 {
+            // Sample the locks first. If publication already released them,
+            // the subsequent snapshot will show the completed approval.
+            let active = crate::daemon_state::notice_held(&self.paths, SOURCE_CHECK_LOCK)
+                && crate::daemon_state::notice_held(&self.paths, LOCK);
+            let (_, record) = self.queue.read().ok()??;
+            if record.latest.id != self.approval.id || record.latest.sha256 != self.approval.sha256
+            {
+                return None;
+            }
+            if !record.pending {
+                let launcher = self.approval.install_path?;
+                return (fs::read_link(&launcher).ok()? == self.executable).then_some(launcher);
+            }
+            if !active || record.latest != self.approval {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        None
+    }
+}
+
 impl UpdateQueue {
     /// Opens an installed state/configuration pair without creating directories.
     pub fn open(paths: &RuntimePaths) -> Result<Option<Self>> {

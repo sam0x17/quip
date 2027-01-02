@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 const PAGE: usize = 4096;
-const MORE: &str = "\n[More notes in MEMORY.md. Use grep or read by line range.]";
+const MORE: &str = "\n[More notes in MEMORY.md. Use the grep tool or read by line range.]";
 const WIDTH: usize = 576; // Three excerpts plus labels and notices fit in half a page.
 
 fn prefix(text: &str, limit: usize) -> &str {

@@ -103,12 +103,35 @@ pub(crate) fn root_of(launcher: &Path) -> Option<&Path> {
 /// `None` without a tracker, or unless exactly one package installed `quip`.
 /// A tracker that is not valid JSON is an error.
 pub(crate) fn quip_owner(root: &Path) -> io::Result<Option<Tracked>> {
-    let file = match File::open(root.join(".crates2.json")) {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    // A daemon can inspect the tracker after an update. Never wait for
+    // a FIFO writer or let a growing file keep the worker alive.
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let file = match File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(root.join(".crates2.json"))
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let tracker: Tracker = serde_json::from_reader(io::BufReader::new(file))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Cargo install tracker",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Cargo install tracker too large",
+        ));
+    }
+    let tracker: Tracker = serde_json::from_slice(&data)?;
     let mut owners = tracker
         .installs
         .into_iter()

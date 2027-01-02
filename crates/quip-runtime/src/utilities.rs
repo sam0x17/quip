@@ -188,6 +188,45 @@ pub async fn provision(state_dir: &Path, cancel: &DownloadCancellation) -> io::R
     install(state_dir, &path, pins, cancel).await
 }
 
+/// Capture a Git update at managed readiness. The updater itself can be an
+/// older binary. Run the returned work separately so the updater can finish.
+pub fn ripgrep_after_update(
+    paths: &crate::RuntimePaths,
+    executable: &Path,
+    follows_main: fn(&Path) -> io::Result<bool>,
+) -> Option<impl Future<Output = io::Result<()>> + Send + use<>> {
+    activation_install(
+        paths,
+        executable,
+        crate::build_identity().commit()?,
+        env::var_os("PATH").unwrap_or_default(),
+        pins::host()?[0],
+        follows_main,
+    )
+}
+
+fn activation_install(
+    paths: &crate::RuntimePaths,
+    executable: &Path,
+    revision: &str,
+    path: std::ffi::OsString,
+    tool: Tool,
+    follows_main: fn(&Path) -> io::Result<bool>,
+) -> Option<impl Future<Output = io::Result<()>> + Send + use<>> {
+    let activation = crate::update_queue::SourceActivation::capture(paths, executable, revision)?;
+    let state = paths.state.clone();
+    Some(async move {
+        if let Some(launcher) = activation.published().await
+            && tokio::task::spawn_blocking(move || follows_main(&launcher))
+                .await
+                .is_ok_and(|result| matches!(result, Ok(true)))
+        {
+            install_one(&state, &path, tool, &DownloadCancellation::new()).await?;
+        }
+        Ok(())
+    })
+}
+
 fn check_cancelled(cancel: &DownloadCancellation) -> io::Result<()> {
     if cancel.is_cancelled() {
         return Err(io::Error::new(

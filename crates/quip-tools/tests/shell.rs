@@ -369,13 +369,13 @@ fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
     for hint in [
         "$SHELL",
         "zsh",
-        "Prefer rg for text and rg --files for paths",
-        "recursive grep or broad find",
-        "Scope searches to relevant directories",
-        "If rg is missing, use scoped grep or find",
+        "Run scoped rg (text) or rg --files (paths) in foreground with timeout=10 seconds",
+        "If slow or empty, narrow or change the query",
+        "Use scoped grep/find only if rg is missing",
         "rg --files -g '*.yml' src",
         "echo '===LOG==='",
-        "background=true",
+        "Reserve background=true for independent long jobs",
+        "Final checks foreground",
         "kind=timer",
         "monitor",
         "every_seconds",
@@ -1183,6 +1183,38 @@ async fn a_shell_accepts_long_timeouts_and_waits_by_default() {
         assert_eq!(text(&result), "finished");
         assert!(!result.is_error);
     }
+}
+
+#[tokio::test]
+async fn a_slow_foreground_search_times_out_and_a_narrow_retry_finds_the_match() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_secs(30), false);
+    fixture.context.jobs = Some(jobs.clone());
+    fs::write(fixture.root.path().join("source.txt"), "other\nneedle\n").unwrap();
+    // A FIFO with no writer stalls the broad search without a large fixture.
+    let _gate = fifo(&fixture);
+    let search = "search=rg; command -v rg >/dev/null || search=grep";
+    let broad = format!("{search}; cat gate source.txt | $search needle");
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.call("bash", json!({"command": broad, "timeout": 1})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.is_error, "{}", text(&result));
+    assert_eq!(result.structured_content["timed_out"], true);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert_reaped(fixture.observer.processes.lock().unwrap()[0].pid);
+
+    let narrow = format!("{search}; $search needle source.txt");
+    let retry = fixture
+        .call("bash", json!({"command": narrow, "timeout": 10}))
+        .await
+        .unwrap();
+    assert!(!retry.is_error, "{}", text(&retry));
+    assert_eq!(text(&retry), "needle\n");
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

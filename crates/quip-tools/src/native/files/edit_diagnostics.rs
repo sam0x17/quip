@@ -6,7 +6,7 @@ use std::path::Path;
 
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_BLOCK: usize = 64 * 1024;
-const SEARCH: &str = "Check the target path and use grep for a distinctive nearby line. For an insertion, match an existing anchor and keep it in newText";
+const SEARCH: &str = "Check the target path. Search that file with rg or the grep tool for a distinctive nearby line. For an insertion, match an existing anchor and keep it in newText";
 
 const SEARCH_PATCH: &str = "Read the patch and check the leading +, - or space on each hunk line. The source context may be absent. If so, insert a new hunk at a unique anchor in the patch";
 

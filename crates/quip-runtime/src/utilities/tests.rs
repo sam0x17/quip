@@ -372,3 +372,132 @@ fn unsafe_state_paths_and_nonprivate_binaries_are_rejected() {
     symlink(staged.path().join("jq"), file).unwrap();
     assert!(installed(&state, TOOLS[1]).is_err());
 }
+
+#[tokio::test]
+async fn source_activation_installs_missing_ripgrep_only_after_the_launcher_switches() {
+    use crate::{RuntimePaths, update_queue::UpdateQueue};
+
+    static URL: OnceLock<String> = OnceLock::new();
+    static HASH: OnceLock<String> = OnceLock::new();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asset = archive(&[("release/rg", EntryType::Regular, b"rg")]);
+    let mut tools = TOOLS;
+    tools[0].url = URL.get_or_init(|| format!("http://{}/rg", server.local_addr().unwrap()));
+    let archive = tools[0].archive.as_mut().unwrap();
+    archive.bytes = asset.len() as u64;
+    archive.sha256 = HASH.get_or_init(|| digest(&asset));
+
+    let root = temporary();
+    let state = temporary();
+    let paths = RuntimePaths::new(state.path(), root.path()).unwrap();
+    let config = paths.config.canonicalize().unwrap();
+    let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+    let launcher = config.join("quip");
+    let rev = "e".repeat(40);
+    let sha = "a".repeat(64);
+    let staged = |digest: &str| Ok(config.join("service/bin").join(digest).join("quip"));
+    let mut check = queue.begin_source_check(true, 1000).unwrap().unwrap();
+    let candidate = check
+        .stage_automatic(None, &sha, &launcher, staged)
+        .unwrap();
+    let exe = &candidate.executable;
+    let mut receipt = tempfile::NamedTempFile::new_in(&config).unwrap();
+    writeln!(receipt, "{rev}").unwrap();
+    receipt
+        .persist(config.join(format!("source-update-{sha}.rev")))
+        .unwrap();
+    let capture = || activation_install(&paths, exe, &rev, "".into(), tools[0], |_| Ok(true));
+    assert!(capture().is_none());
+    let claim = queue.claim(staged).unwrap().unwrap();
+    assert!(
+        activation_install(&paths, exe, &"f".repeat(40), "".into(), tools[0], |_| Ok(
+            true
+        ))
+        .is_none()
+    );
+    assert!(
+        activation_install(&paths, &launcher, &rev, "".into(), tools[0], |_| Ok(true)).is_none()
+    );
+    let pending = capture().unwrap();
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut pending)
+            .await
+            .is_err()
+    );
+    assert!(directories(state.path(), &tools).is_empty());
+    symlink(exe, &launcher).unwrap();
+    claim.complete().unwrap();
+    drop(check);
+    let (result, ()) = tokio::join!(pending, serve(&server, "rg", &asset));
+    result.unwrap();
+    let bins = directories(state.path(), &tools);
+    assert_eq!(bins.len(), 1);
+    assert_eq!(fs::read(bins[0].join("rg")).unwrap(), b"rg");
+    assert!(capture().is_none());
+}
+
+#[tokio::test]
+async fn an_abandoned_or_replaced_source_approval_cannot_fetch_ripgrep() {
+    use crate::{RuntimePaths, update_queue::UpdateQueue};
+    let root = temporary();
+    let state = temporary();
+    let paths = RuntimePaths::new(state.path(), root.path()).unwrap();
+    let config = paths.config.canonicalize().unwrap();
+    let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+    let launcher = config.join("quip");
+    let rev = "e".repeat(40);
+    let sha = "a".repeat(64);
+    let staged = |digest: &str| Ok(config.join("service/bin").join(digest).join("quip"));
+    let candidate = queue.stage_explicit(None, &sha, &launcher, staged).unwrap();
+    let exe = &candidate.executable;
+    let mut receipt = tempfile::NamedTempFile::new_in(&config).unwrap();
+    writeln!(receipt, "{rev}").unwrap();
+    receipt
+        .persist(config.join(format!("source-update-{sha}.rev")))
+        .unwrap();
+
+    // This tool has an invalid URL, so any attempted fetch would fail.
+    let capture = || activation_install(&paths, exe, &rev, "".into(), TOOLS[0], |_| Ok(true));
+    let claim = queue.claim(staged).unwrap().unwrap();
+    assert!(capture().is_none());
+    drop(claim);
+    let _check = queue.begin_source_check(false, 1000).unwrap().unwrap();
+    let claim = queue.claim(staged).unwrap().unwrap();
+    let first = capture().unwrap();
+    let abandoned = capture().unwrap();
+    drop(claim);
+    tokio::time::timeout(Duration::from_secs(2), abandoned)
+        .await
+        .unwrap()
+        .unwrap();
+    queue
+        .stage_explicit(Some(candidate.id), &sha, &launcher, staged)
+        .unwrap();
+    let claim = queue.claim(staged).unwrap().unwrap();
+    let second = capture().unwrap();
+    let pinned = activation_install(&paths, exe, &rev, "".into(), TOOLS[0], |_| Ok(false)).unwrap();
+    let system = temporary();
+    let rg = system.path().join("rg");
+    fs::write(&rg, b"existing").unwrap();
+    fs::set_permissions(&rg, Permissions::from_mode(0o700)).unwrap();
+    let on_path = activation_install(
+        &paths,
+        exe,
+        &rev,
+        system.path().as_os_str().to_owned(),
+        TOOLS[0],
+        |_| Ok(true),
+    )
+    .unwrap();
+    // A replacement with the same digest must not authorize a stale worker.
+    symlink(exe, &launcher).unwrap();
+    claim.complete().unwrap();
+    first.await.unwrap();
+    pinned.await.unwrap();
+    on_path.await.unwrap();
+    assert_eq!(fs::read(rg).unwrap(), b"existing");
+    fs::remove_file(&launcher).unwrap();
+    second.await.unwrap();
+    assert!(directories(state.path(), &TOOLS).is_empty());
+}

@@ -481,13 +481,13 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Chat cwd, $SHELL or sh. Scope searches to relevant directories. Prefer rg for text and rg --files for paths over recursive grep or broad find. If rg is missing, use scoped grep or find. Quote zsh globs and = prefixes (rg --files -g '*.yml' src, echo '===LOG==='). Long jobs background=true, final checks foreground. No nohup/disown/&. Group ends on exit. Requested watch in saved chat: monitor=label. Stream or repeat read-only via every_seconds from now (1–1800s, default timeout 300s, 120 events). One line/check, prefix problems '! '. End turn. Report changes, problems and final summary. report_each=true only on request. Wait via wake_timer or agent_wait kind=child or kind=timer, never sleep/poll.",
+            "Chat cwd, $SHELL or sh. Run scoped rg (text) or rg --files (paths) in foreground with timeout=10 seconds. If slow or empty, narrow or change the query. Use scoped grep/find only if rg is missing. Quote zsh globs and = prefixes (rg --files -g '*.yml' src, echo '===LOG==='). Reserve background=true for independent long jobs. Final checks foreground. No nohup/disown/&. Group ends on exit. Requested watch in saved chat: monitor=label. Stream or repeat read-only via every_seconds from now (1–1800s, default timeout 300s, 120 events). One line/check, prefix problems '! '. End turn. Report changes, problems and final summary. report_each=true only on request. Wait via wake_timer or agent_wait kind=child or kind=timer, never sleep/poll.",
             json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"},"monitor":{"type":"string","minLength":1,"maxLength":120},"every_seconds":{"type":"integer","minimum":1,"maximum":1800},"report_each":{"type":"boolean"}}),
             vec!["command"],
         ),
         (
             "grep",
-            "Search file contents with a regex or literal pattern, respecting ignore files. Returns paths and line numbers; hidden files are included and Git metadata is excluded.",
+            "Bounded foreground regex or literal search with paths and line numbers. Honors ignore files, includes hidden files and skips Git metadata.",
             json!({"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}),
             vec!["pattern"],
         ),

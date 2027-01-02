@@ -353,7 +353,7 @@ async fn edit_suggests_checking_for_a_missing_patch_hunk_when_source_does_not_ma
         assert!(!message.contains("offset="));
     }
     let ordinary = refused_edit(original, edits).await;
-    assert!(ordinary.contains("grep") && !ordinary.contains("hunk"));
+    assert!(ordinary.contains("rg or the grep tool") && !ordinary.contains("hunk"));
 }
 
 #[tokio::test]

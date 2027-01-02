@@ -1080,6 +1080,30 @@ mod tests {
             )],
         );
         assert!(!follows_main(&launcher).unwrap());
+
+        let tracker = temp.path().join(".crates2.json");
+        File::create(&tracker)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(
+            follows_main(&launcher).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&tracker).unwrap();
+        let fifo = temp.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::os::unix::fs::symlink(&fifo, tracker).unwrap();
+        assert_eq!(
+            follows_main(&launcher).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

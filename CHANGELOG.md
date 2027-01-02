@@ -1091,6 +1091,12 @@ journal format or the library APIs.
 
 ### Changed
 
+- Quip now asks the agent to use scoped foreground `rg` searches with
+  a ten-second timeout and to change course if a search stalls or finds
+  nothing. The guidance reserves background jobs for independent work.
+  After a Git update switches the launcher, the new daemon also installs
+  a private copy of missing ripgrep for chat shells on supported systems.
+
 - Observer sees recent tool outcomes, including failed edits. Quip asks
   the parent to apply advice as it works, pause for interventions and
   answer missed questions before using more tools. After an intervention,

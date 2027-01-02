@@ -499,6 +499,21 @@ async fn foreground(
             )
             .map(|_| ())
             .map_err(|error| quip_runtime::RuntimeError::State(error.to_string()))?;
+        if ready_service_id.is_some()
+            && let Some(install) = quip_runtime::utilities::ripgrep_after_update(
+                &ready_paths,
+                &executable,
+                crate::source_update::follows_main,
+            )
+        {
+            tokio::spawn(async move {
+                if install.await.is_err() {
+                    eprintln!(
+                        "quip: could not prepare ripgrep. Quip will retry on a later update check."
+                    );
+                }
+            });
+        }
         if cfg!(target_os = "linux")
             && ready_service_id.is_some()
             && let Err(error) = service_manager(ready_paths).and_then(|manager| {
