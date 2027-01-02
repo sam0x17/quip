@@ -758,6 +758,62 @@ async fn a_chat_rename_keeps_the_same_observer_review_in_flight() {
 }
 
 #[tokio::test]
+async fn later_interventions_reach_the_parent_and_the_final_review_can_still_reopen() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    enable(&mut client, session.id).await;
+    let run = turn(&mut client, &session, "Check the files and report gaps.").await;
+    let corrections = [
+        "Explain why the first directory matters.",
+        "Use the result from the second directory.",
+        "Report the missing file before more checks.",
+    ];
+    let mut expected = Vec::new();
+    for (round, correction) in corrections.into_iter().enumerate() {
+        for index in 0..3 {
+            let (mut stream, parent) = wire(&listener).await;
+            assert!(advertised(&parent, "ls"));
+            if index == 0 && round > 0 {
+                assert!(
+                    parent["messages"]
+                        .to_string()
+                        .contains(corrections[round - 1])
+                );
+            }
+            let id = format!("list-{round}-{index}");
+            reply(&mut stream, &tool(&id, "ls", json!({}))).await;
+        }
+        let (mut stream, review) = wire(&listener).await;
+        check_observer(&review);
+        say(&mut stream, &format!("INTERVENE {correction}")).await;
+        expected.push(format!("Observer intervention: {correction}"));
+    }
+    let (mut stream, parent) = wire(&listener).await;
+    let messages = parent["messages"].to_string();
+    assert!(messages.contains(corrections[2]));
+    assert!(messages.contains("Reply in visible text"));
+    reply(&mut stream, &silent_tool("skip", "ls", json!({}))).await;
+    let (mut stream, retry) = wire(&listener).await;
+    assert!(retry["messages"].to_string().contains(corrections[2]));
+    say(&mut stream, "The manifest is missing.").await;
+
+    let (mut stream, review) = wire(&listener).await;
+    check_observer(&review);
+    say(&mut stream, "INTERVENE Which directory?").await;
+    let (mut stream, parent) = wire(&listener).await;
+    assert!(parent["messages"].to_string().contains("Which directory?"));
+    say(&mut stream, "The project root has no manifest.").await;
+    expect_completion(&mut client, &run, &listener).await;
+    expected.push("Observer intervention: Which directory?".to_owned());
+    let rows = history(&mut client, run.branch_id).await;
+    assert_eq!(notes(&rows), expected);
+    assert_eq!(invocations(&mut client, run.id).await.len(), 9);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn queued_follow_ups_each_get_a_fresh_final_review_on_the_same_run() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
@@ -770,8 +826,8 @@ async fn queued_follow_ups_each_get_a_fresh_final_review_on_the_same_run() {
         "List the packaging cost and duration.",
     ];
     let run = turn(&mut client, &session, prompts[0]).await;
-    // The same omission can recur on distinct tasks. Exercise both duplicate
-    // suppression and the two-intervention limit across the three answers.
+    // The same omission can recur on distinct tasks. Exercise duplicate
+    // suppression across the three answers.
     for (index, prompt) in prompts.into_iter().enumerate() {
         let (mut stream, parent) = wire(&listener).await;
         assert!(advertised(&parent, "read"));

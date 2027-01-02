@@ -469,8 +469,10 @@ the proposed final answer. If the parent repeats itself or misses a
 task, the observer can leave a visible note or ask the parent to
 revisit its answer.
 Quip waits for the current group of tools to finish and resumes the same
-turn with the note. Running tools keep their results. Advice or an
-intervention at the final review can reopen the answer once.
+turn with the note. Running tools keep their results. Each progress
+review can raise a new concern, even on long tasks. Quip skips consecutive
+duplicate notes. Advice or an intervention at the final review can
+reopen the answer once.
 
 After advice or an intervention, the parent must also reply in visible
 text before using another tool. An intervention asks it to pause and

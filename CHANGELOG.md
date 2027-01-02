@@ -1091,6 +1091,10 @@ journal format or the library APIs.
 
 ### Changed
 
+- Observer can now deliver further corrections after two interventions
+  in the same turn. Quip asks the parent to explain what a lookup will
+  decide and to start work when it says it will.
+
 - Quip now asks the agent to use scoped foreground `rg` searches with
   a ten-second timeout and to change course if a search stalls or finds
   nothing. The guidance reserves background jobs for independent work.
