@@ -355,19 +355,22 @@ fn require_no_reservation(layout: &Layout) -> ServiceResult<()> {
     Ok(())
 }
 
-/// Staging can change the approval ID even for the same executable. The
-/// launcher is part of that approval. A systemd service transaction keeps
-/// its original queue entry until the service marker has been retired.
-fn check_ordinary_queue_write(config: &Path) -> ServiceResult<()> {
+/// A retry must keep the original approval ID, executable and launcher
+/// until the service marker is gone. Only staging the recorded executable
+/// on launchd is allowed. Writing an approval is a separate operation.
+fn check_ordinary_queue_write(config: &Path, staging: Option<&str>) -> ServiceResult<()> {
     let Some(update) = ownership::read_update_in(&config.join("service"))? else {
         return Ok(());
     };
     let reason = if matches!(update.phase, Phase::Drain(_)) {
         "finish the explicit drained update first"
-    } else if update.before.identity.platform == ServicePlatform::Systemd {
-        "an update is already in progress. Retry with `quip update --wait` without `--from-binary`"
-    } else {
+    } else if update.before.identity.platform == ServicePlatform::Launchd
+        && staging
+            .is_some_and(|digest| generation_digest(&update.candidate.executable) == Some(digest))
+    {
         return Ok(());
+    } else {
+        "an update is already in progress. Retry a queued update with `quip update --wait` without `--from-binary`. For a package update, retry from the original installed command."
     };
     Err(ServiceError::Degraded(reason.into()))
 }
@@ -377,13 +380,12 @@ fn check_ordinary_queue_write(config: &Path) -> ServiceResult<()> {
 /// check through the queue rename. Staging has released its own lock.
 pub(crate) fn guard_queue_write(config: &Path) -> ServiceResult<Option<impl Drop + use<>>> {
     let directory = config.join("service");
-    let lock =
-        if ServicePlatform::current() == ServicePlatform::Systemd && directory.try_exists()? {
-            Some(ownership::lock_directory(&directory)?)
-        } else {
-            None
-        };
-    check_ordinary_queue_write(config)?;
+    let lock = if directory.try_exists()? {
+        Some(ownership::lock_directory(&directory)?)
+    } else {
+        None
+    };
+    check_ordinary_queue_write(config, None)?;
     Ok(lock)
 }
 
@@ -413,7 +415,7 @@ impl ServiceManager {
     pub fn stage_update(&self, expected_sha256: &str) -> ServiceResult<PathBuf> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
-        check_ordinary_queue_write(&layout.identity.config)?;
+        check_ordinary_queue_write(&layout.identity.config, Some(expected_sha256))?;
         require_no_reservation(&layout)?;
         let manifest = required(&layout)?;
         if !manifest.current.installed {
@@ -497,6 +499,18 @@ impl ServiceManager {
                 let view = self.inspect_manager(&layout, Some(&manifest)).await?;
                 lifecycle::check_enabled(&view, &manifest)?;
                 update.boot = Some(update.boot_marker(&self.spec.paths)?);
+            } else if let Some(queue) = crate::update_queue::UpdateQueue::open(&self.spec.paths)
+                .map_err(handover::queue_error)?
+                && let Some((_, digest)) =
+                    queue.pending_approval().map_err(handover::queue_error)?
+                && update.candidate.executable != layout.generation_executable(&digest)
+            {
+                // A package installer may have started building before a source
+                // approval arrived. Queue writes now take this same operation lock.
+                return Err(ServiceError::Ownership(
+                    "another executable is queued. Finish that update before installing this one"
+                        .into(),
+                ));
             }
             update.validate(self, &layout)?;
             ownership::save_update(&layout, &update)?;

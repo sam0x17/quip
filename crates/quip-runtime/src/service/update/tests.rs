@@ -1400,6 +1400,170 @@ async fn launchd_rechecks_the_old_binary_after_an_interrupted_unload_or_enable()
 }
 
 #[tokio::test]
+async fn launchd_checks_the_queue_before_a_direct_service_update() {
+    use crate::update_queue::UpdateQueue;
+
+    for running in [false, true] {
+        let fixture = Fixture::new(running).await;
+        let manager = &fixture.manager;
+        let paths = &manager.spec.paths;
+        let before = fixture.manifest();
+        let queue = UpdateQueue::open(paths).unwrap().unwrap();
+        let digest = ownership::hash(BEFORE);
+        let approved = queue
+            .stage(None, &digest, |sha| manager.staged_update(sha))
+            .unwrap();
+
+        // The source approval arrived while a package installer was building.
+        // Its direct handoff must stop before changing the registration.
+        fixture.add_candidate();
+        let pending = paths.config.join("pending-update.json");
+        let original = fs::read(&pending).unwrap();
+        let error = manager.update().await.unwrap_err();
+        assert!(matches!(error, ServiceError::Ownership(_)));
+        assert_eq!(fixture.manifest(), before);
+        assert!(fixture.daemon.state.lock().unwrap().actions.is_empty());
+        assert!(
+            ownership::read_update(&fixture.daemon.layout)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&pending).unwrap(), original);
+        let claim = queue
+            .claim(|sha| manager.staged_update(sha))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.candidate(), &approved);
+        claim.complete().unwrap();
+        // A direct install with no outstanding approval still works.
+        let status = manager.update().await.unwrap();
+        assert_eq!(status.daemon.is_some(), running);
+        assert_eq!(fs::read(status.executable.unwrap()).unwrap(), CANDIDATE);
+    }
+}
+
+#[tokio::test]
+async fn launchd_keeps_the_same_approval_until_activation_finishes() {
+    check_launchd_approval(Phase::Applying).await;
+}
+
+#[tokio::test]
+async fn launchd_keeps_the_same_approval_until_rollback_finishes() {
+    check_launchd_approval(Phase::Restoring).await;
+}
+
+async fn check_launchd_approval(phase: Phase) {
+    use crate::update_queue::{UpdateQueue, UpdateQueueError};
+
+    let fixture = Fixture::new(true).await;
+    let manager = &fixture.manager;
+    let layout = &fixture.daemon.layout;
+    let queue = UpdateQueue::open(&manager.spec.paths).unwrap().unwrap();
+    let mut update = fixture.pending_update();
+    update.phase = phase;
+    let launcher = manager.spec.home.join("quip");
+    let other = manager.spec.home.join("other");
+    fs::copy(&update.before.current.executable, &launcher).unwrap();
+    let digest = ownership::hash(CANDIDATE);
+    let staged = |sha: &str| manager.staged_update(sha);
+    let approved = queue
+        .stage_for_install(None, &digest, Some(&launcher), |sha| {
+            manager.stage_update(sha)
+        })
+        .unwrap();
+    let stamp = Some(approved.id);
+    let pending = manager.spec.paths.config.join("pending-update.json");
+    let original = fs::read(&pending).unwrap();
+    let marker = layout.directory.join("update.json");
+    ownership::save_update(layout, &update).unwrap();
+    let recorded = fs::read(&marker).unwrap();
+    if update.phase == Phase::Restoring {
+        let mut owner = update.before.clone();
+        owner.operation_before = Some(owner.current.clone());
+        owner.current.enabled = false;
+        owner.current.inhibited = true;
+        owner.pending = Some("start_failed".into());
+        ownership::save(layout, &owner).unwrap();
+        let mut state = fixture.daemon.state.lock().unwrap();
+        state.daemon = None;
+        state.enabled = false;
+    }
+    let before = fixture.manifest();
+    let manifest = fs::read(&layout.manifest).unwrap();
+    let registration = fs::read(&layout.identity.registration).unwrap();
+
+    // A second CLI can select the previous executable. The interrupted
+    // service would still resume its recorded candidate on the next apply.
+    let mut spec = manager.spec.clone();
+    spec.executable = update.before.current.executable.clone();
+    let previous = ServiceManager::new(spec, fixture.daemon.clone()).unwrap();
+    let prior = ownership::hash(BEFORE);
+    let select_previous =
+        || queue.stage_explicit(stamp, &prior, &launcher, |sha| previous.stage_update(sha));
+    let error = select_previous().unwrap_err();
+    assert!(matches!(
+        error,
+        UpdateQueueError::Service(ServiceError::Degraded(_))
+    ));
+
+    // A verified path can bypass staging. Only a retry that leaves the
+    // ID, digest and launcher unchanged can reuse the pending approval.
+    let retry = queue
+        .stage_for_install(stamp, &digest, Some(&launcher), staged)
+        .unwrap();
+    assert_eq!(retry, approved);
+    for (sha, path) in [(&prior, &launcher), (&digest, &other), (&digest, &launcher)] {
+        assert!(matches!(
+            queue.stage_explicit(stamp, sha, path, staged),
+            Err(UpdateQueueError::Service(ServiceError::Degraded(_)))
+        ));
+    }
+    let claim = queue.claim(staged).unwrap().unwrap();
+    assert_eq!(claim.candidate(), &approved);
+    assert!(matches!(
+        claim.complete(),
+        Err(UpdateQueueError::Service(ServiceError::Degraded(_)))
+    ));
+    assert_eq!(fs::read(&pending).unwrap(), original);
+    assert_eq!(fs::read(&marker).unwrap(), recorded);
+    assert_eq!(fixture.manifest(), before);
+    assert_eq!(fs::read(&layout.manifest).unwrap(), manifest);
+    assert_eq!(
+        fs::read(&layout.identity.registration).unwrap(),
+        registration
+    );
+    assert_eq!(fs::read(&launcher).unwrap(), BEFORE);
+    assert!(!other.exists());
+    assert!(fixture.daemon.state.lock().unwrap().actions.is_empty());
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&pending), 0o600);
+    assert_eq!(mode(&marker), 0o600);
+    assert_eq!(mode(&launcher), 0o700);
+    assert_eq!(mode(&approved.executable), 0o700);
+
+    if update.phase == Phase::Applying {
+        let claim = queue.claim(staged).unwrap().unwrap();
+        let status = manager.update().await.unwrap();
+        assert_eq!(status.executable.as_ref(), Some(&approved.executable));
+        assert!(status.daemon.is_some() && status.pending.is_none());
+        assert!(!marker.exists());
+        fs::copy(&approved.executable, &launcher).unwrap();
+        claim.complete().unwrap();
+        assert!(!queue.has_pending().unwrap());
+    } else {
+        manager.resume_failed_launchd_restart().await.unwrap();
+        assert_eq!(fixture.manifest(), update.before);
+        assert!(fixture.daemon.state.lock().unwrap().daemon.is_some());
+        assert!(!marker.exists());
+        assert_eq!(fs::read(&pending).unwrap(), original);
+        let replacement = select_previous().unwrap();
+        assert_ne!(replacement.id, approved.id);
+        assert_eq!(replacement.executable, update.before.current.executable);
+        assert_eq!(replacement.install_path, Some(launcher));
+    }
+}
+
+#[tokio::test]
 async fn launchd_recovery_requires_the_original_rollback_and_queue() {
     let fixture = Fixture::new(true).await;
     let layout = &fixture.daemon.layout;
@@ -1442,12 +1606,16 @@ async fn launchd_recovery_requires_the_original_rollback_and_queue() {
     assert_eq!(fixture.manifest(), owner);
     owner.previous = None;
     ownership::save(layout, &owner).unwrap();
+    // Simulate a rollback record found without a pending approval.
+    // A live transaction now prevents completion of its own claim.
+    ownership::remove_update(layout).unwrap();
     queue
         .claim(|sha| fixture.manager.staged_update(sha))
         .unwrap()
         .unwrap()
         .complete()
         .unwrap();
+    ownership::save_update(layout, &update).unwrap();
     fixture
         .manager
         .resume_failed_launchd_restart()
@@ -3073,7 +3241,7 @@ async fn ordinary_rollback_repair_keeps_later_writes_and_resumes_after_transfer(
     // Reproduce the state left after candidate failure, a restored original
     // registration and an incompatible predecessor that failed to start.
     let mut marker = test.fixture.pending_update();
-    if ServicePlatform::current() == ServicePlatform::Systemd {
+    {
         // A concurrent service operation may be about to start applying
         // this approval. Even the direct queue API must wait for it.
         let _operation = ownership::lock(layout).unwrap();

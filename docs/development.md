@@ -890,9 +890,8 @@ The table maps each setting the implementation plan names to its key and its
 `schema_version` and `revision`, the file's own bookkeeping, and `settings
 edit`, `settings update --stdin` and a direct edit of the file change any. A
 read-only row shows its setting, which `quip setup` or an edit of the file
-changes. Use the file or the CLI for the skill keys without rows and for
-`[ui.terminal]` protocol, color and hyperlink overrides. Keybindings live in
-a separate file.
+changes. Use the file or the CLI for `[ui.terminal]` protocol, color and
+hyperlink overrides. Keybindings live in a separate file.
 
 | Setting | Key | `/settings` row | Class |
 |---|---|---|---|
@@ -3051,9 +3050,14 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
-On systemd, once the service starts applying or restoring an update, retry
-with `quip update --wait` without `--from-binary`. Quip keeps the queued
-approval, digest and launcher until that transaction finishes.
+On macOS and Linux, once the service starts applying or restoring a queued
+update, run `quip update --wait` without `--from-binary` to resume it. The original
+approval ID, digest and launcher stay together until that operation finishes.
+Even selecting the same binary explicitly would create a new approval.
+You can select a different build once activation or rollback finishes.
+For a package update that started without a queued approval, retry from
+the original installed command. If another executable is already queued
+when a package build finishes, complete the queued update first.
 
 #### Resuming a failed Mac update
 
