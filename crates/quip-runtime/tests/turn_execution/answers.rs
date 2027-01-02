@@ -401,7 +401,7 @@ async fn paused_child_answers_in_one_turn_and_stays_paused() {
     // The parent's follow-up resumes the child it interrupted.
     reply(
         &mut root_call,
-        &tool("follow", "agent_follow_up", json!({"agent_id": child.id})),
+        &silent_tool("follow", "agent_follow_up", json!({"agent_id": child.id})),
     )
     .await;
     let ((mut root_call, root_body), (mut child_call, child_body)) =
@@ -452,7 +452,7 @@ async fn parent_cannot_resume_a_user_paused_child() {
     );
     reply(
         &mut call,
-        &tool("follow", "agent_follow_up", json!({"agent_id": child.id})),
+        &silent_tool("follow", "agent_follow_up", json!({"agent_id": child.id})),
     )
     .await;
     let (mut call, body) = request(&listener).await;
@@ -1359,10 +1359,10 @@ async fn steer_waiting_goal(wait: ParentWait) {
     let call = if answer {
         let child = finished_child(&mut client, &listener, root.id).await;
         let follow = json!({"agent_id": child.id, "question": QUESTION});
-        tool("ask", "agent_follow_up", follow)
+        silent_tool("ask", "agent_follow_up", follow)
     } else {
         let spawn = json!({"workspace": "research", "objective": "Find the fixture value."});
-        tool("spawn", "agent_spawn", spawn)
+        silent_tool("spawn", "agent_spawn", spawn)
     };
     let goal = create_goal(&mut client, root.id).await;
     let (mut parent, _) = request(&listener).await;
@@ -1459,7 +1459,7 @@ async fn a_goal_waiting_for_an_answer_reminds_the_child_and_reads_one_reply() {
     let goal = create_goal(&mut client, root.id).await;
     let (mut call, _) = request(&listener).await;
     let follow = json!({"agent_id": child.id, "question": QUESTION});
-    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
+    reply(&mut call, &silent_tool("ask", "agent_follow_up", follow)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
@@ -1476,7 +1476,7 @@ async fn a_goal_waiting_for_an_answer_reminds_the_child_and_reads_one_reply() {
     for index in 0..AnswerRun::REQUEST_LIMIT {
         reply(
             &mut call,
-            &tool(&format!("list-{index}"), "agent_list", json!({})),
+            &silent_tool(&format!("list-{index}"), "agent_list", json!({})),
         )
         .await;
         (call, body) = request(&listener).await;
@@ -1526,7 +1526,7 @@ async fn a_child_answer_during_retry_after_wakes_the_goal_once_after_restart() {
     let goal = create_goal(&mut client, root.id).await;
     let (mut call, _) = request(&listener).await;
     let follow = json!({"agent_id": child.id, "question": QUESTION});
-    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
+    reply(&mut call, &silent_tool("ask", "agent_follow_up", follow)).await;
     let (mut call, _) = request(&listener).await;
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
 
@@ -2000,7 +2000,7 @@ async fn question_staged_before_a_stop_gets_an_answer_run() {
             QUESTION,
         )
         .await;
-        reply(&mut call, &tool("look", "ls", json!({}))).await;
+        reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
         // The child's next request stages the question; the user stops it.
         let (_call, body) = request(&listener).await;
         assert!(from_child(&body));
@@ -2180,7 +2180,7 @@ async fn root_asks_and_child_answers_in_prose(
     let (mut call, body) = request(listener).await;
     assert!(!from_child(&body));
     let ask = json!({"recipient": child, "kind": "question", "body": QUESTION});
-    reply(&mut call, &send_call("ask", ask)).await;
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
     let ((mut root_call, _), (mut child_call, child_body)) = parent_and_child(listener).await;
     assert_model_mail(&child_body, QUESTION, AgentMailOrigin::Agent);
     assert!(
@@ -2311,7 +2311,7 @@ async fn close_active_child(explicit: bool) {
     ));
     drop(child_call);
     let follow = json!({"agent_id":child.id, "objective":"Try again."});
-    reply(&mut call, &tool("follow", "agent_follow_up", follow)).await;
+    reply(&mut call, &silent_tool("follow", "agent_follow_up", follow)).await;
     let (call, body) = request(&listener).await;
     assert!(!from_child(&body));
     assert!(text(&body).contains("was cancelled. Use agent_spawn for new work."));
@@ -2358,7 +2358,11 @@ async fn parent_interrupt_reason_reaches_the_paused_child() {
         AgentState::Running
     );
     let interrupt = json!({"agent_id": child.id, "mode": "pause", "reason": WHY});
-    reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
+    reply(
+        &mut call,
+        &silent_tool("interrupt", "agent_interrupt", interrupt),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     let paused = child_at(&mut client, child.id, AgentState::Paused).await;
     assert_eq!(paused.paused_by(), Some(PauseCause::Parent));
@@ -2448,7 +2452,7 @@ async fn prose_answer_to_a_question_staged_before_the_stop_is_captured() {
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
-    reply(&mut call, &send_call("ask", ask)).await;
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
@@ -2458,7 +2462,7 @@ async fn prose_answer_to_a_question_staged_before_the_stop_is_captured() {
         RunState::Completed
     );
     // The child's next request stages the question; the user stops it.
-    reply(&mut child_call, &tool("look", "ls", json!({}))).await;
+    reply(&mut child_call, &silent_tool("look", "ls", json!({}))).await;
     let (_call, body) = request(&listener).await;
     assert!(from_child(&body));
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);

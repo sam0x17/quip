@@ -1023,6 +1023,7 @@ pub(super) struct GoalTurn {
     pub(super) id: GoalId,
     pub(super) prompt: String,
     pub(super) retry_output: bool,
+    pub(super) awaiting_reply: bool,
 }
 
 type GoalClaim = (Run, GoalTurn, Option<quip_store::AgentTurnTrigger>);
@@ -1071,6 +1072,7 @@ fn claim_turn(
             }
             // Summary and context retries keep the normal answer budget and steering.
             let mut retry_output = false;
+            let mut awaiting_reply = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
                 retry_output = retry_reason(&run, RunState::Blocked).is_some_and(answer_cutoff);
                 if !tx.goal_owns_run(record.id, run.id)? {
@@ -1078,6 +1080,7 @@ fn claim_turn(
                         "another turn already owns this chat".into(),
                     ));
                 }
+                awaiting_reply = tx.goal_run_awaits_reply(id, &run)?;
                 Command::ResumeRun {
                     run_id: run.id,
                     expected_epoch: run.epoch,
@@ -1149,6 +1152,7 @@ fn claim_turn(
                     id,
                     prompt: instruction,
                     retry_output,
+                    awaiting_reply,
                 },
                 trigger,
             ));

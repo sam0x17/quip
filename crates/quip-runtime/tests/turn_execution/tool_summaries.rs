@@ -34,13 +34,13 @@ async fn a_turns_file_tools_are_summarised_without_their_arguments_or_output() {
                 "write",
                 json!({"path":"notes.txt","content":"alpha secret\nbeta\n"}),
             ),
-            tool(
+            silent_tool(
                 "edit-1",
                 "edit",
                 json!({"path":"notes.txt","edits":[{"oldText":"beta","newText":"gamma\ndelta"}]}),
             ),
-            tool("read-1", "read", json!({"path":"notes.txt"})),
-            tool("read-2", "read", json!({"path":"absent.txt"})),
+            silent_tool("read-1", "read", json!({"path":"notes.txt"})),
+            silent_tool("read-2", "read", json!({"path":"absent.txt"})),
             stop(),
         ] {
             let (mut stream, request) = request(&listener).await;

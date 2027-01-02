@@ -281,7 +281,7 @@ async fn shell_user_shell_mcp_and_extension_see_one_snapshot_before_and_after_re
         let dirs = RuntimeDirs::new("env");
         recorders(&dirs, Settings::default());
         let secret = Canary::new("private");
-        let dump = sse::tool(
+        let dump = sse::reply_then_tool(
             "dump",
             "bash",
             json!({"command": "/usr/bin/env -0 > shell"}),

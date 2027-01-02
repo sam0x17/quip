@@ -228,7 +228,7 @@ async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restri
     assert_eq!(research.permissions, AgentPermissions::RESEARCH);
 
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, second) = request(&listener).await;
     assert_eq!(delegated(&second).as_deref(), Some(OMITTED));
     assert!(
@@ -236,7 +236,7 @@ async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restri
         "the child's running turn"
     );
     let spawn = json!({"objective": GRANDCHILD, "workspace": "shared"});
-    reply(&mut call, &tool("grandchild", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("grandchild", "agent_spawn", spawn)).await;
 
     let mut pending = vec![EXPLICIT, RESEARCH, GRANDCHILD];
     while !pending.is_empty() {
@@ -297,13 +297,13 @@ async fn a_widening_during_a_goal_reaches_the_child_its_attempt_started() {
     assert!(first.to_string().contains(OBJECTIVE) && delegated(&first).is_none());
     assert!(!writes(&first) && !shell(&first));
     let spawn = json!({"objective": CHILD, "workspace": "shared"});
-    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("spawn", "agent_spawn", spawn)).await;
     let (mut call, second) = request(&listener).await;
     assert_eq!(delegated(&second), None);
     let spawned = receipt(&last_result(&second));
     let child: AgentId = serde_json::from_value(spawned["result"]["data"]["id"].clone()).unwrap();
     let wait = json!({"kind": "child", "agent_id": child});
-    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", wait)).await;
 
     let (mut call, started) = request(&listener).await;
     assert_eq!(delegated(&started).as_deref(), Some(CHILD));
@@ -316,7 +316,7 @@ async fn a_widening_during_a_goal_reaches_the_child_its_attempt_started() {
     assert_eq!(record.permissions, AgentPermissions::FULL);
     assert_eq!(record.parent_goal, Some(goal));
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, next) = request(&listener).await;
     assert_eq!(delegated(&next).as_deref(), Some(CHILD));
     assert!(writes(&next) && shell(&next), "the child's running turn");
@@ -370,7 +370,7 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                 );
                 let spawn = json!({"objective": STRICT, "workspace": "shared",
                     "permissions": {"files": "none"}});
-                reply(&mut call, &tool("strict", "agent_spawn", spawn)).await;
+                reply(&mut call, &silent_tool("strict", "agent_spawn", spawn)).await;
             }
             (None, Some(result)) if turns == 1 => {
                 turns += 1;
@@ -379,7 +379,7 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                     "{result}"
                 );
                 assert!(receipt(&result).get("effective_permissions").is_none());
-                reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+                reply(&mut call, &silent_tool("list", "agent_list", json!({}))).await;
             }
             (None, Some(result)) => {
                 turns += 1;
@@ -409,7 +409,7 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                 copied += 1;
                 assert!(!writes(&next) && !shell(&next));
                 set_permissions(&store, AgentPermissions::FULL);
-                reply(&mut call, &tool("look", "ls", json!({}))).await;
+                reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
             }
             (Some(COPY), _) => {
                 copied += 1;
@@ -459,7 +459,7 @@ async fn a_restricted_spawn_under_full_settings_reads_as_its_receipt() {
     assert_eq!(spawned["result"]["data"]["permissions"], json!(NO_SHELL));
     assert!(spawned.get("effective_permissions").is_none());
     // A later assignment to the same child still needs to respect its cap.
-    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    reply(&mut call, &silent_tool("list", "agent_list", json!({}))).await;
     let (mut call, third) = request(&listener).await;
     let list = receipt(&last_result(&third));
     assert_eq!(list[0]["permissions"], json!(NO_SHELL));
@@ -560,14 +560,14 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                     );
                     let spawn = json!({"objective": NAMED, "workspace": "research",
                         "permissions": {"spawn": false}});
-                    reply(&mut call, &tool("named", "agent_spawn", spawn)).await;
+                    reply(&mut call, &silent_tool("named", "agent_spawn", spawn)).await;
                     continue;
                 }
                 assert!(receipt(&result).get("effective_permissions").is_none());
                 if turns == 2 {
                     set_default_workspace(&store, AgentWorkspaceChoice::Research);
                     let spawn = json!({"objective": DEFAULT, "permissions": {"spawn": false}});
-                    reply(&mut call, &tool("default", "agent_spawn", spawn)).await;
+                    reply(&mut call, &silent_tool("default", "agent_spawn", spawn)).await;
                 } else {
                     say(&mut call, "Started.").await;
                 }
@@ -580,7 +580,7 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                 assert!(!writes(&next) && !shell(&next));
                 set_permissions(&store, AgentPermissions::FULL);
                 widened = true;
-                reply(&mut call, &tool("look", "ls", json!({}))).await;
+                reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
             }
             (Some(NO_AGENTS), _) => {
                 assert!(
@@ -646,7 +646,7 @@ async fn a_full_request_under_read_only_settings_is_stored_and_widens_with_them(
         spawned["effective_permissions"],
         json!(AgentPermissions::RESEARCH)
     );
-    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    reply(&mut call, &silent_tool("list", "agent_list", json!({}))).await;
     let (mut call, third) = request(&listener).await;
     assert_eq!(delegated(&third), None);
     let list = receipt(&last_result(&third));
@@ -664,7 +664,7 @@ async fn a_full_request_under_read_only_settings_is_stored_and_widens_with_them(
     assert_eq!(delegated(&first).as_deref(), Some(CHILD));
     assert!(!writes(&first) && !shell(&first));
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, next) = request(&listener).await;
     assert_eq!(delegated(&next).as_deref(), Some(CHILD));
     assert!(writes(&next) && shell(&next));
@@ -720,7 +720,7 @@ async fn a_shared_child_that_may_write_holds_the_directory_while_settings_deny_w
     };
     assert_eq!(waiting.state, AgentState::Pending);
     // Had the reader started, its request would have the slot next.
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, second) = request(&listener).await;
     assert_eq!(delegated(&second).as_deref(), Some(WRITER));
     say(&mut call, "Rewritten.").await;

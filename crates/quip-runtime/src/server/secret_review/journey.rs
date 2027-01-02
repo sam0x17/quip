@@ -314,7 +314,7 @@ async fn steer(
     );
     respond(
         stream,
-        json!({"tool_calls":[{"index":0,"type":"function","id":"agents",
+        json!({"content":"I'll check the agents.", "tool_calls":[{"index":0,"type":"function","id":"agents",
                 "function":{"name":"agent_list","arguments":"{}"}}]}),
         "tool_calls",
     )
@@ -528,7 +528,7 @@ async fn run_case(binary: &Path, case: &str) {
         let arguments = json!({"action":{"operation":"latest_workflow_run","repository":{"owner":"fixture","name":"checks"}}});
         let request = model(
             &listener,
-            json!({"tool_calls":[{"index":0,"type":"function","id":"fixture-1",
+            json!({"content":"I'll check the workflow.", "tool_calls":[{"index":0,"type":"function","id":"fixture-1",
             "function":{"name":"secret_request","arguments":arguments.to_string()}}]}),
             "tool_calls",
         )

@@ -344,7 +344,7 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
     );
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "goal-write",
             "write",
             json!({"path":"summary.txt","content":"One line.\n"}),
@@ -408,7 +408,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
     assert!(advertised(&first, "write") && !advertised(&first, "bash"));
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "grandchild",
             "agent_spawn",
             json!({"objective": GRANDCHILD, "workspace": "shared"}),
@@ -437,7 +437,7 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
     assert_eq!(grandchild.permissions, AgentPermissions::FULL);
 
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, third) = request(&listener).await;
     assert!(advertised(&third, "bash"), "the child's running turn");
     say(&mut call, "Checked.").await;
@@ -718,7 +718,7 @@ async fn a_narrowing_mid_turn_drops_mcp_tools_and_full_access_offers_them_again(
     );
 
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look-again", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look-again", "ls", json!({}))).await;
     let (mut call, third) = request(&listener).await;
     assert!(advertised(&third, NOTE_TOOL), "{third}");
     assert_eq!(

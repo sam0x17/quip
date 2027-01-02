@@ -613,33 +613,45 @@ pub mod anthropic {
         Scripted::sse(frames)
     }
 
-    /// One tool call, streamed as partial JSON.
-    pub fn tool_use(model: &str, id: &str, name: &str, input: Value) -> Scripted {
+    fn tool_block(index: u64, id: &str, name: &str, input: Value) -> Vec<SseFrame> {
         let input = input.to_string();
         let middle = input.len() / 2;
         let middle = (middle..input.len())
             .find(|index| input.is_char_boundary(*index))
             .unwrap_or(input.len());
-        let mut frames = vec![
-            message_start(model),
-            SseFrame::event(
-                "content_block_start",
-                json!({"type": "content_block_start", "index": 0,
-                       "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
-            ),
-        ];
+        let mut frames = vec![SseFrame::event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index,
+                   "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+        )];
         for part in [&input[..middle], &input[middle..]] {
             frames.push(SseFrame::event(
                 "content_block_delta",
-                json!({"type": "content_block_delta", "index": 0,
+                json!({"type": "content_block_delta", "index": index,
                        "delta": {"type": "input_json_delta", "partial_json": part}}),
             ));
         }
         frames.push(SseFrame::event(
             "content_block_stop",
-            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_stop", "index": index}),
         ));
+        frames
+    }
+
+    /// One tool call, streamed as partial JSON.
+    pub fn tool_use(model: &str, id: &str, name: &str, input: Value) -> Scripted {
+        let mut frames = vec![message_start(model)];
+        frames.extend(tool_block(0, id, name, input));
         frames.extend(finish("tool_use", 7));
+        Scripted::sse(frames)
+    }
+
+    /// A visible reply followed by a tool call in the same message.
+    pub fn text_then_tool_use(model: &str, id: &str, name: &str, input: Value) -> Scripted {
+        let mut frames = vec![message_start(model)];
+        frames.extend(text_block(0, "Checking."));
+        frames.extend(tool_block(1, id, name, input));
+        frames.extend(finish("tool_use", 9));
         Scripted::sse(frames)
     }
 
@@ -826,6 +838,20 @@ pub mod responses {
         frames.extend(message_in_phase(1, preamble, Some("commentary")));
         frames.extend(function_call(2, call_id, "read", arguments));
         frames.push(completed(model, 40, 0, 12));
+        Scripted::sse(frames)
+    }
+
+    /// A visible commentary item followed by a function call.
+    pub fn text_then_function_call(
+        model: &str,
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Scripted {
+        let mut frames = vec![created(model)];
+        frames.extend(message_in_phase(0, "Checking.", Some("commentary")));
+        frames.extend(function_call(1, call_id, name, arguments));
+        frames.push(completed(model, 30, 0, 9));
         Scripted::sse(frames)
     }
 

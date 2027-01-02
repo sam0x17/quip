@@ -103,7 +103,28 @@ pub fn compare(name: &str, records: &[Value]) {
         .collect();
     assert!(!actual.iter().any(|row| row["role"] == "system"));
     let (events, queue, responses) = comparable(&actual);
-    let (reference, expected_queue, expected_responses) = comparable(expected);
+    let (mut reference, expected_queue, expected_responses) = comparable(expected);
+    if name == "tool-turn" {
+        // This parent replies before the call. Require the same text block
+        // as a basic prompt and leave the captured tool sequence intact.
+        let index = reference
+            .iter()
+            .position(|row| row["delta"] == "toolcall_start")
+            .unwrap();
+        let basic = captured["scenarios"]["basic-prompt"].as_array().unwrap();
+        let text = basic
+            .iter()
+            .filter(|row| matches!(row["delta"].as_str(), Some("text_start" | "text_end")));
+        reference.splice(index..index, text);
+        // A streamed tool can start while the preceding text block is
+        // still open. Both ends then arrive in order at message commit.
+        if events
+            .get(index + 1)
+            .is_some_and(|row| row["delta"] == "toolcall_start")
+        {
+            reference.swap(index + 1, index + 2);
+        }
+    }
     assert_eq!(events.len(), reference.len(), "{name}: {events:?}");
     for (index, (row, expected)) in events.iter().zip(reference).enumerate() {
         assert_eq!(*row, expected, "{name} event {index}");

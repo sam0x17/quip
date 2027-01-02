@@ -423,7 +423,7 @@ async fn a_refresh_during_a_turn_applies_from_the_next_turn_and_reconnects_mcp()
         let (mut stream, _) = request(&provider).await;
         asked.send(()).unwrap();
         bounded(refreshed_ready).await.unwrap();
-        reply(&mut stream, &tool("second", NOTE, json!({}))).await;
+        reply(&mut stream, &silent_tool("second", NOTE, json!({}))).await;
         let (mut stream, _) = request(&provider).await;
         reply(&mut stream, &done()).await;
         // The next turn calls it once.
@@ -650,7 +650,7 @@ async fn a_goal_losing_its_directory_mid_attempt_continues_once_after_reconnect_
     assert_ne!(next.run_id, first.run_id);
     reply(
         &mut call,
-        &tool("read-project", "read", json!({"path":"project.txt"})),
+        &silent_tool("read-project", "read", json!({"path":"project.txt"})),
     )
     .await;
     let (mut call, body) = request(&listener).await;
@@ -703,7 +703,7 @@ async fn a_refresh_during_a_goal_attempt_applies_to_its_automatic_continuation()
     let first = first.record.checkpoint.attempt.unwrap().lease;
     let outcome = refresh_to(&fixture, &mut client, &chat, labelled("after")).await;
     assert!(live_run(&outcome));
-    reply(&mut call, &tool("first", NOTE, json!({}))).await;
+    reply(&mut call, &silent_tool("first", NOTE, json!({}))).await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(super::mcp::notes_calls(&fixture), ["write_note before"]);
     reply(&mut call, &done()).await;
@@ -713,7 +713,7 @@ async fn a_refresh_during_a_goal_attempt_applies_to_its_automatic_continuation()
     let (mut call, _) = request(&listener).await;
     let next = goal_view(&mut client, chat.id, goal).await;
     assert_ne!(next.record.checkpoint.attempt.unwrap().lease, first);
-    reply(&mut call, &tool("second", NOTE, json!({}))).await;
+    reply(&mut call, &silent_tool("second", NOTE, json!({}))).await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(
         super::mcp::notes_calls(&fixture),
@@ -807,7 +807,7 @@ async fn a_root_its_child_woke_while_its_directory_was_missing_runs_after_an_ove
     };
     let child = children[0].id;
     let wait = json!({"kind": "child", "agent_id": child});
-    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", wait)).await;
 
     // The child runs, and the root's directory goes away before it reports.
     let (mut call, _) = request(&listener).await;
@@ -912,7 +912,7 @@ async fn a_child_spawned_after_a_refresh_during_its_parents_turn_runs_with_the_n
     };
     let child = children[0].id;
     let wait = json!({"kind": "child", "agent_id": child});
-    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", wait)).await;
 
     // The child's turn reaches the model, prepared from the new snapshot.
     let (call, _) = request(&listener).await;

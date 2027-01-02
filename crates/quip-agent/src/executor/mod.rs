@@ -666,6 +666,9 @@ pub struct RunOptions<'a> {
     pub goal_prompt: Option<&'a str>,
     /// Only a goal controller grants recovery beyond ordinary retry limits.
     pub goal_attempt: bool,
+    /// The scheduler opens with a user-role objective. A resumed goal
+    /// with outstanding human steering does not set this flag.
+    pub automated_goal: bool,
     /// The goal is retrying a truncated or empty response.
     pub retry_output: bool,
     /// Cancelled to pause the run at its next boundary: the model generation
@@ -1024,11 +1027,16 @@ impl Executor {
         // Volatile evidence belongs to this execution, never the projection.
         let mut fresh = None;
         let mut observer = observer::State::default();
-        let observe = session.parent_id.is_none()
-            && !self.private
+        let parent_chat = session.parent_id.is_none()
             && !self.delegated
             && answer.is_none()
             && !self.memory_migration();
+        let observe = parent_chat && !self.private;
+        // Keep the obligation across rerouting, output retries and automatic
+        // compaction. A partial response is never an acknowledgement.
+        let mut automated_goal = options.automated_goal;
+        let mut reply_due = false;
+        let mut silent_retry = false;
         // A retry before dispatch can rebuild with additional redactions.
         // Never rebuild that same input after losing one of its values.
         let privacy = || crate::redact::ActiveRevision::read(self.secrets.as_deref());
@@ -1054,6 +1062,17 @@ impl Executor {
                 Err(error) => return Err(error),
             };
             queued_reply.inspect(&loaded.projection);
+            // A direct /observer question has its own responder. It cannot
+            // turn the scheduler's earlier objective into a human prompt.
+            if matches!(queued_reply, QueuedReply::Due) {
+                automated_goal = false;
+            }
+            if parent_chat
+                && let Some((_, source)) = compaction::pending_text_reply(&loaded.projection)
+                && (!automated_goal || source == quip_types::ReplySource::Observer)
+            {
+                reply_due = true;
+            }
             self.begin_notice(&mut notice, loaded).await?;
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
@@ -1107,7 +1126,9 @@ impl Executor {
                         .await;
                 }
             }
-            let guidance = recovering_output.then_some(if thinking_only {
+            let guidance = recovering_output.then_some(if silent_retry {
+                "Quip discarded your reply and ran none of its tools. Address the user or the review in one visible sentence, then call any needed tools in the same response."
+            } else if thinking_only {
                 "Your last response ended before an answer or tool call. Check prior results before repeating work. Give a short answer or take one small step with a tool now."
             } else if empty_reply {
                 "Your last reply was empty. Continue the task with a short answer or one tool call. Check existing results before repeating any work."
@@ -1932,12 +1953,17 @@ impl Executor {
                     ""
                 };
                 let reply = queued_reply.instruction();
+                const BEFORE_TOOLS: &str = "\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.";
+                // Keep the same reserve on the next tool result so removing
+                // this hint does not invalidate external usage anchors.
+                let reply_reserve = if parent_chat { BEFORE_TOOLS.len() } else { 0 };
                 costs.fixed.other = costs
                     .fixed
                     .other
                     .saturating_add(advisory.len() as u64)
                     .saturating_add(observer_guidance.len() as u64)
-                    .saturating_add(reply.len() as u64);
+                    .saturating_add(reply.len() as u64)
+                    .saturating_add(reply_reserve as u64);
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
                 } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
@@ -2128,6 +2154,9 @@ impl Executor {
                 stamp.push_str(&hint);
                 stamp.push_str(observer_guidance);
                 stamp.push_str(reply);
+                if reply_due {
+                    stamp.push_str(BEFORE_TOOLS);
+                }
                 let mut request = match selected.read(&mut loaded.projection, |projection| {
                     bridge::prepare_turn_request(
                         projection,
@@ -2933,6 +2962,24 @@ impl Executor {
                         .await?;
                         return self.block(lease, error.to_string()).await;
                     }
+                    // Check the same ordered blocks and previews the user
+                    // will see. Rejected calls never become executable.
+                    if reply_due && !compaction::text_before_tools(&message.content) {
+                        let reason = "The model did not reply in visible text before acting. Quip discarded this response and ran none of its tools.";
+                        self.persist_rejected_message(lease, &mut loaded.branch, &message, reason)
+                            .await?;
+                        if !retry.can_retry_output(goal_attempt, output_retries, || {
+                            self.sample_retry_policy()
+                        }) {
+                            return self.block(lease, reason).await;
+                        }
+                        progress.clear_stream();
+                        output_retries += 1;
+                        silent_retry = true;
+                        recovering_output = true;
+                        steering_checked = false;
+                        continue 'request;
+                    }
                     fresh = self
                         .append_assistant(
                             lease,
@@ -2951,6 +2998,8 @@ impl Executor {
                     }
                     retry = RequestRetry::default();
                     output_retries = 0;
+                    reply_due = false;
+                    silent_retry = false;
                     recovering_output = false;
                     empty_reply = false;
                     thinking_only = false;

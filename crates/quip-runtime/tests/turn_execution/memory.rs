@@ -58,7 +58,11 @@ fn assert_recall(body: &Value, present: bool) {
     assert_eq!(suffix.contains(NOTE), present, "{suffix}");
     if present {
         let start = suffix.find("<untrusted-").expect("delimited memory");
-        assert_eq!(without_delimiters(&suffix[start..]).trim_end(), NOTE);
+        let recalled = without_delimiters(&suffix[start..]);
+        let note = recalled
+            .strip_suffix("\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.")
+            .unwrap_or(&recalled);
+        assert_eq!(note.trim_end(), NOTE);
     }
 }
 
@@ -173,7 +177,7 @@ async fn ordinary_search_and_in_place_edit_sync_through_the_daemon() {
     assert!(!calls.last().unwrap().outcome.as_ref().unwrap().is_error);
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "modify",
             "edit",
             json!({"path":path, "edits":[{"oldText":"example","newText":"cedar"}]}),
@@ -252,7 +256,7 @@ async fn large_memory_has_a_small_preview_and_a_searchable_editable_tail() {
     assert!(child_permissions::last_result(&found).contains("Archive location is cedar."));
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "edit-tail",
             "edit",
             json!({"path":path,"edits":[{"oldText":"cedar","newText":"birch"}]}),
@@ -304,7 +308,7 @@ async fn check_summary_recall() {
     assert!(!first["messages"].to_string().contains(fact));
     // Cross the automatic threshold with a tool call still in this turn.
     let response = delta(json!({"content":settings::long_answer()}), Value::Null)
-        + &tool("look", "ls", json!({}));
+        + &silent_tool("look", "ls", json!({}));
     reply(&mut stream, &response).await;
     let (mut stream, summary) = request(&listener).await;
     assert!(settings::summarizes(&summary));
@@ -561,7 +565,11 @@ async fn exercise_review_switch() {
         panic!("expected an approved reviewer")
     };
     let (mut stream, _) = Box::pin(wire(&listener)).await;
-    reply(&mut stream, &tool("overview", "read_history", json!({}))).await;
+    reply(
+        &mut stream,
+        &silent_tool("overview", "read_history", json!({})),
+    )
+    .await;
     let (mut stream, page) = Box::pin(wire(&listener)).await;
     assert!(child_permissions::last_result(&page).contains("willow-stream"));
 
@@ -599,7 +607,7 @@ async fn exercise_review_switch() {
         )
         .await,
     );
-    reply(&mut stream, &tool(
+    reply(&mut stream, &silent_tool(
         "handoff", "finish_memory_review",
         json!({"summary": "Historical queries use cedar-stream. Live queries use willow-stream."}),
     )).await;
@@ -665,7 +673,7 @@ async fn exercise_review_pages() {
         call: &str,
         args: Value,
     ) -> Value {
-        reply(stream, &tool(call, "read_history", args)).await;
+        reply(stream, &silent_tool(call, "read_history", args)).await;
         let (next, body) = Box::pin(wire(listener)).await;
         *stream = next;
         let result = child_permissions::last_result(&body);
@@ -855,7 +863,7 @@ async fn exercise_migration() {
     );
     assert!(prompt.contains("finish_memory_review"));
     let submit = |id| {
-        tool(
+        silent_tool(
             id,
             "finish_memory_review",
             json!({"summary": "Historical queries use cedar-stream. Keep live requests on willow-stream."}),
@@ -879,7 +887,7 @@ async fn exercise_migration() {
     assert!(child_permissions::last_result(&body).contains("on its own"));
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "not-allowed",
             "write",
             json!({"path":"other.md","content":"must not write"}),
@@ -890,7 +898,7 @@ async fn exercise_migration() {
     assert!(!fixture.cwd.join("other.md").exists());
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "update",
             "write",
             json!({"path":path,"content":"# Services\nHistorical reader is cedar-stream."}),
@@ -1126,7 +1134,7 @@ async fn review_across_compaction(case: Review) {
         for page in 0..9 {
             reply(
                 &mut stream,
-                &tool(&format!("page-{page}"), "read_history", json!({"limit":10})),
+                &silent_tool(&format!("page-{page}"), "read_history", json!({"limit":10})),
             )
             .await;
             pages += 1;
@@ -1142,7 +1150,7 @@ async fn review_across_compaction(case: Review) {
             if page == 0 {
                 reply(
                     &mut stream,
-                    &tool(
+                    &silent_tool(
                         "save-note",
                         "write",
                         json!({"path":working_path(&body),"content":REVIEW_NOTE}),
@@ -1157,7 +1165,7 @@ async fn review_across_compaction(case: Review) {
         if case == Review::Recover {
             reply(
                 &mut stream,
-                &tool(
+                &silent_tool(
                     "handoff",
                     "finish_memory_review",
                     json!({"summary":HANDOFF}),
@@ -1414,7 +1422,11 @@ async fn check_failed_notes_edit() {
             {"oldText":"End\n","newText":"End\n\n## 2. Options\n"}
         ]})
     };
-    reply(&mut stream, &tool("both", "edit", changes("1. Service\n"))).await;
+    reply(
+        &mut stream,
+        &silent_tool("both", "edit", changes("1. Service\n")),
+    )
+    .await;
     // Push the refused edit out of the last three tool results.
     for id in ["one", "two", "three", "four"] {
         let (mut stream, body) = wire(&listener).await;
@@ -1423,7 +1435,7 @@ async fn check_failed_notes_edit() {
             assert!(messages.contains("is not unique"));
             assert!(messages.contains("No edits in this call were applied"));
         }
-        reply(&mut stream, &tool(id, "read", json!({"path":path}))).await;
+        reply(&mut stream, &silent_tool(id, "read", json!({"path":path}))).await;
     }
     let (mut stream, _) = wire(&listener).await;
     agents::say(&mut stream, &settings::long_answer()).await;
@@ -1513,14 +1525,18 @@ async fn check_resumed_receipts() {
     check(&after_read, 0, 0);
     let claim = "Plan committed and pushed as abc1234.";
     let edit = |before: &str, after: &str| json!({"path":path, "edits":[{"oldText":before, "newText":after}]});
-    reply(&mut stream, &tool("claim", "edit", edit(NOTE, claim))).await;
+    reply(
+        &mut stream,
+        &silent_tool("claim", "edit", edit(NOTE, claim)),
+    )
+    .await;
     let (mut stream, after_note) = wire(&listener).await;
     check(&after_note, 1, 0);
     assert!(suffix(&after_note).contains(claim));
     assert!(!fixture.cwd.join("PLAN.md").exists());
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "plan",
             "write",
             json!({"path":"PLAN.md","content":"First step"}),
@@ -1533,7 +1549,11 @@ async fn check_resumed_receipts() {
         std::fs::read_to_string(fixture.cwd.join("PLAN.md")).unwrap(),
         "First step"
     );
-    reply(&mut stream, &tool("correct", "edit", edit(claim, NOTE))).await;
+    reply(
+        &mut stream,
+        &silent_tool("correct", "edit", edit(claim, NOTE)),
+    )
+    .await;
     let (mut stream, corrected) = wire(&listener).await;
     check(&corrected, 2, 1);
     assert!(!suffix(&corrected).contains(claim));
@@ -1578,7 +1598,7 @@ async fn parent_observer_reviews_only_the_finished_memory_after_an_approved_walk
     let path = working_path(&first);
     reply(
         &mut stream,
-        &tool("walk", "read_history", json!({"limit":10})),
+        &silent_tool("walk", "read_history", json!({"limit":10})),
     )
     .await;
     let (mut stream, page) = wire(&listener).await;
@@ -1587,7 +1607,7 @@ async fn parent_observer_reviews_only_the_finished_memory_after_an_approved_walk
     let current = "- Build using version two now replaces version one";
     reply(
         &mut stream,
-        &tool(
+        &silent_tool(
             "write-notes",
             "write",
             json!({"path":path,"content":format!("{stale}\n{current}\n")}),
@@ -1598,7 +1618,7 @@ async fn parent_observer_reviews_only_the_finished_memory_after_an_approved_walk
     assert!(suffix(&body).contains(current));
     reply(
         &mut stream,
-        &tool("submit", "finish_memory_review", json!({"summary":HANDOFF})),
+        &silent_tool("submit", "finish_memory_review", json!({"summary":HANDOFF})),
     )
     .await;
     let (mut stream, body) = wire(&listener).await;

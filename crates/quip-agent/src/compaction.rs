@@ -39,6 +39,8 @@ pub use review::prepare_review_checkpoint;
 mod observation;
 pub use observation::Observation;
 mod observer;
+mod reply;
+pub(crate) use reply::{pending_text_reply, text_before_tools};
 mod resume;
 pub use resume::SummaryRetry;
 mod system_tokens;
@@ -1377,6 +1379,7 @@ pub struct PreparedCheckpoint {
     pub controller_notes: String,
     /// Reply notices the checkpoint covers before the first model response.
     pub pending_replies: String,
+    reply_due: Option<quip_types::ReplySource>,
     /// Original user text in source order, outside the generated summary.
     pub user_turns: Vec<String>,
     recent_tools: Option<quip_types::CheckpointTools>,
@@ -1447,6 +1450,7 @@ impl PreparedCheckpoint {
             observer_edit: self.observer_edit,
             text: self.controller_notes,
             pending_replies: self.pending_replies,
+            reply_due: self.reply_due,
             user_turns: self.user_turns,
             recent_tools: self.recent_tools,
             excerpted_mail: self.excerpted_mail,
@@ -1596,7 +1600,12 @@ fn plan_checkpoint<'a>(
             ));
         }
         end = group.end_exclusive;
-        if end == count || ids[end - 1] != ids[end] {
+        // A direct Observer answer is identifiable by its question. Never
+        // leave it in the retained tail looking like unsolicited advice.
+        let direct_answer = end < count
+            && projection.asks_observer_at(end - 1)
+            && observer_text(projection, end).is_some_and(|s| s.starts_with("Observer: "));
+        if !direct_answer && (end == count || ids[end - 1] != ids[end]) {
             boundaries.push(end);
         }
     }
@@ -2458,6 +2467,9 @@ fn assemble_checkpoint(
         summary,
         controller_notes: String::new(),
         pending_replies: plan.pending_replies,
+        reply_due: pending_text_reply(plan.projection)
+            .filter(|(index, _)| *index < plan.messages.len())
+            .map(|(_, source)| source),
         user_turns,
         recent_tools: None,
         evidence_tokens: free
@@ -3663,6 +3675,7 @@ fn secret_checkpoint_scrubs_auxiliary_notes_and_user_turns() {
         summary: "fixture-key".into(),
         controller_notes: "keep fixture-key".into(),
         pending_replies: "fixture-key".into(),
+        reply_due: None,
         user_turns: vec!["one".into(), "two fixture-key".into()],
         recent_tools: Some(quip_types::CheckpointTools {
             calls: Vec::new(),

@@ -100,9 +100,9 @@ async fn environment_canaries_never_reach_logs_ipc_model_context_or_exports() {
         .initialize(settings)
         .unwrap();
     let provider = FakeProvider::start(vec![
-        sse::tool("before", "mcp__catalog__list", json!({})),
+        sse::reply_then_tool("before", "mcp__catalog__list", json!({})),
         sse::answer("First response."),
-        sse::tool("after", "mcp__catalog__list", json!({})),
+        sse::reply_then_tool("after", "mcp__catalog__list", json!({})),
         sse::answer("Second response."),
     ])
     .await;
@@ -195,7 +195,7 @@ async fn an_explicit_shell_echo_preserves_ordinary_text_and_redacts_a_token() {
     let token = Canary::new("token");
     let command = format!("printf '%s\\n' \"${}\" \"${}\"", visible.name, token.name);
     let provider = FakeProvider::start(vec![
-        sse::tool("echo", "bash", json!({"command": command})),
+        sse::reply_then_tool("echo", "bash", json!({"command": command})),
         sse::answer("Complete."),
     ])
     .await;

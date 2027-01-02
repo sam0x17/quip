@@ -1223,14 +1223,14 @@ async fn dialogue_while_open(case: Dialogue) {
     ];
     let mut action = submit(pairs[0].0);
     let mut receipt = command(ask(&mut client, action.clone()).await);
-    let call = tool("saved", NOTE_TOOL, json!({}));
-    if matches!(case, Dialogue::Retained) {
+    let call = if matches!(case, Dialogue::Retained) {
         // Trigger an ordinary checkpoint which keeps the recent dialogue.
-        let long = delta(json!({"content":settings::long_answer()}), Value::Null);
-        reply(&mut first, &(long + &call)).await;
+        delta(json!({"content":settings::long_answer()}), Value::Null)
+            + &silent_tool("saved", NOTE_TOOL, json!({}))
     } else {
-        reply(&mut first, &call).await;
-    }
+        tool("saved", NOTE_TOOL, json!({}))
+    };
+    reply(&mut first, &call).await;
     bounded(async {
         while notes_calls(&fixture).is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;

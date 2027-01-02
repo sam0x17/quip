@@ -211,37 +211,37 @@ async fn a_migration_child_can_only_review_its_pinned_file_and_report() {
     let other = path.with_file_name("other");
     fs::write(&other, "untouched").unwrap();
     let server = FakeServer::start(vec![
-        tool_reply("outside", "write", json!({"path":other,"content":"bad"})),
-        tool_reply(
+        silent_tool_reply("outside", "write", json!({"path":other,"content":"bad"})),
+        silent_tool_reply(
             "directory",
             "grep",
             json!({"pattern":"secret","path":path.parent().unwrap()}),
         ),
-        tool_reply(
+        silent_tool_reply(
             "traversal",
             "read",
             json!({"path":path.with_file_name("./MEMORY.md")}),
         ),
-        tool_reply("blob", "read", json!({"path":path,"blob":{}})),
-        tool_reply("spawn", "agent_spawn", json!({"objective":"Explore."})),
-        tool_reply(
+        silent_tool_reply("blob", "read", json!({"path":path,"blob":{}})),
+        silent_tool_reply("spawn", "agent_spawn", json!({"objective":"Explore."})),
+        silent_tool_reply(
             "question",
             "agent_send",
             json!({"kind":"question","body":"Explore?"}),
         ),
-        tool_reply("external", GOTO, json!({})),
-        tool_reply(
+        silent_tool_reply("external", GOTO, json!({})),
+        silent_tool_reply(
             "update",
             "write",
             json!({"path":path,"content":"# Decisions"}),
         ),
-        tool_reply(
+        silent_tool_reply(
             "replace",
             "edit",
             json!({"path":path,"edits":[{"oldText":"Decisions","newText":"Preferences"}]}),
         ),
-        tool_reply("inspect", "read", json!({"path":path})),
-        tool_reply("search", "grep", json!({"path":path,"pattern":"Pref"})),
+        silent_tool_reply("inspect", "read", json!({"path":path})),
+        silent_tool_reply("search", "grep", json!({"path":path,"pattern":"Pref"})),
         answer("Done."),
     ])
     .await;
@@ -286,7 +286,7 @@ async fn a_migration_child_can_only_review_its_pinned_file_and_report() {
 async fn migration_rechecks_the_live_ceiling_even_when_the_research_cap_would_hide_the_change() {
     let (_temp, notes) = WorkingFile::new(true, false);
     let server = FakeServer::start(vec![
-        tool_reply(
+        silent_tool_reply(
             "write",
             "write",
             json!({"path":notes.path,"content":"Changed."}),
@@ -328,7 +328,7 @@ async fn migration_rechecks_the_live_ceiling_even_when_the_research_cap_would_hi
 async fn migration_uses_the_ordinary_live_tool_filter() {
     let (_temp, notes) = WorkingFile::new(true, false);
     let server = FakeServer::start(vec![
-        tool_reply(
+        silent_tool_reply(
             "write",
             "write",
             json!({"path":notes.path,"content":"Changed."}),

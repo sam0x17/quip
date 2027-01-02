@@ -1097,9 +1097,10 @@ journal format or the library APIs.
   the parent gets one reminder to act on the next tool result. Automatic
   compaction keeps unread advice even if it arrived just after a tool result.
 
-- When you send a message during a task, Quip asks the agent to answer
-  you before its next tool call. If something needs checking, the agent
-  should say what's still uncertain and report back after checking.
+- The parent must reply in visible text before calling tools when it
+  receives your message, Observer advice or an intervention. Quip discards
+  silent calls and retries within the configured limit. A reply and tool
+  calls can still share one response.
   If you ask for an answer before starting a task, the default prompt
   now tells the agent to give it as soon as the necessary checks finish.
 

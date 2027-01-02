@@ -282,7 +282,7 @@ async fn a_write_refused_by_a_narrowing_blocks_on_file_writes() {
     set_permissions(&store, AgentPermissions::RESEARCH);
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "prepared-write",
             "write",
             json!({"path": "summary.txt", "content": "One line.\n"}),
@@ -325,7 +325,7 @@ async fn a_goal_that_wrote_a_file_without_the_shell_waits_to_verify_it() {
     let (mut call, _) = request(&listener).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "goal-write",
             "write",
             json!({"path": "summary.txt", "content": "One line.\n"}),
@@ -346,7 +346,7 @@ async fn a_goal_that_wrote_a_file_without_the_shell_waits_to_verify_it() {
     assert!(advertised(&body, "bash"));
     reply(
         &mut call,
-        &tool("check", "bash", json!({"command": "cat summary.txt"})),
+        &silent_tool("check", "bash", json!({"command": "cat summary.txt"})),
     )
     .await;
     let (mut call, _) = request(&listener).await;

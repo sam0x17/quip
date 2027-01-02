@@ -192,7 +192,11 @@ impl Step {
         );
         let call = json!({"index":0, "type":"function","id":id,
             "function":{"name":name, "arguments":arguments.to_string()}});
-        respond(self.stream, json!({"tool_calls":[call]}), "tool_calls").await;
+        let mut response = json!({"tool_calls":[call]});
+        if !self.child {
+            response["content"] = json!("I'll check.");
+        }
+        respond(self.stream, response, "tool_calls").await;
     }
 
     async fn done(self) {

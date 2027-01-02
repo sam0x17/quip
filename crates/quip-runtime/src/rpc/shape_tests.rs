@@ -538,6 +538,7 @@ fn shell_system_and_context_records_have_their_entry_shapes() {
                 user_turns: Vec::new(),
                 recent_tools: None,
                 pending_replies: String::new(),
+                reply_due: None,
                 text: "Owed: an answer".into(),
                 excerpted_mail: None,
             }),

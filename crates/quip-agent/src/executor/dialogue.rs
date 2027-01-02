@@ -449,14 +449,10 @@ impl Executor {
             let Generation::Complete(response) = generation else {
                 return None;
             };
-            if !unchanged()
-                || progress.lost_filter()
-                || !response.tool_calls.is_empty()
-                || response.text.trim().is_empty()
-            {
+            if !unchanged() || progress.lost_filter() || !response.tool_calls.is_empty() {
                 return None;
             }
-            Some(Message {
+            let message = Message {
                 model: Some(
                     route
                         .model
@@ -465,7 +461,8 @@ impl Executor {
                 ),
                 usage: Some(response.usage),
                 ..Message::text(Role::Assistant, response.text)
-            })
+            };
+            compaction::text_before_tools(&message.content).then_some(message)
         };
         tokio::select! {
             biased;

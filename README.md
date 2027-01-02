@@ -212,7 +212,11 @@ Use `/rename` to edit the current chat's name or type `/rename NAME`. Use `/move
 
 Use `/tree`, `/fork`, and `/clone` to manage history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While Quip works, press **Enter** or **Tab** to send a message. The agent gets your message after the current response and its tool calls finish. Quip also checks for new messages after automatic compaction and while preparing the next request, including after a wait for a busy model. It asks the agent to answer you before taking another action. **Esc** interrupts generation to send pending messages now. Use **Alt+Enter** to explicitly hold a follow-up for the end of the turn.
+While Quip works, press **Enter** or **Tab** to send a message. The agent gets your message after the current response and its tool calls finish. Quip also checks for new messages after automatic compaction and while preparing the next request, including after a wait for a busy model. **Esc** interrupts generation to send pending messages now. Use **Alt+Enter** to explicitly hold a follow-up for the end of the turn.
+
+When the parent receives your message, it must reply in visible text before using a tool. This applies to a new prompt and to messages delivered during a task. It can reply and call a tool in the same response. If the model skips the reply, Quip discards the proposed calls and asks again within your retry limit. If it still skips the reply, the turn stops with an explanation.
+
+Between groups of tool calls, the default prompt asks the parent to share a finding or action and explain the next step in one short sentence. It can keep investigating as long as the checks are useful.
 
 You can keep talking during a tool call. Quip can move a shell command into a free background slot. When a tool stays in the foreground, the model can answer in text while the tool runs. Actions wait for the real result. If the tool finishes before the reply, the model answers with the result available. Private entry and user shell commands keep their own controls.
 
@@ -463,11 +467,13 @@ the proposed final answer. If the parent repeats itself or misses a
 task, the observer can leave a visible note or ask the parent to
 revisit its answer.
 Quip waits for the current group of tools to finish and resumes the same
-turn with the note. Running tools keep their results.
+turn with the note. Running tools keep their results. Advice or an
+intervention at the final review can reopen the answer once.
 
-Quip asks the parent to apply advice as it works. An intervention asks
-it to pause and change course. If it calls a tool first, Quip reminds it
-once to use the result to address any remaining concern. If the parent
+After advice or an intervention, the parent must also reply in visible
+text before using another tool. An intervention asks it to pause and
+change course. After the next tool result, Quip reminds it once to
+address any remaining concern. If the parent
 missed a question, it should answer you before calling more tools and
 explain what it still needs to check.
 Automatic compaction keeps the latest unread advice for the parent.

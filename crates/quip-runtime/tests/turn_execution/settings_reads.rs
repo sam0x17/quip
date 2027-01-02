@@ -610,7 +610,7 @@ async fn a_held_goal_attempt_is_not_charged_and_resumes_after_the_fix() {
     rewrite(&fixture, &broken(&good));
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "goal-write",
             "write",
             json!({"path":"summary.txt","content":"One line.\n"}),

@@ -67,7 +67,7 @@ async fn three_levels(
     assert!(turn_of(&body, middle.id));
     let spawn =
         json!({"objective": "Inspect the fixture.", "workspace": "research", "name": "Inspector"});
-    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("spawn", "agent_spawn", spawn)).await;
     let grandchild = bounded(async {
         loop {
             if let Some(grandchild) = list(client, middle.id).await.pop() {
@@ -158,7 +158,7 @@ async fn user_answer_as_middle_agent_is_copied_to_it_quietly() {
     assert!(text.contains(ANSWER), "{text}");
     let run = active_run(&mut client, middle.id).await;
     let late = json!({"kind": "answer", "reply_to": question, "body": "Report 41."});
-    reply(&mut call, &tool("late", "agent_send", late)).await;
+    reply(&mut call, &silent_tool("late", "agent_send", late)).await;
     let (mut call, _) = request(&listener).await;
     let refusal = known_refusal(&mut client, run.id).await;
     assert!(
@@ -202,7 +202,7 @@ async fn wait_timeout_resolves_and_wakes() {
     };
     reply(
         &mut call,
-        &tool("wait", "agent_wait", serde_json::to_value(wait).unwrap()),
+        &silent_tool("wait", "agent_wait", serde_json::to_value(wait).unwrap()),
     )
     .await;
     assert_eq!(
@@ -330,7 +330,7 @@ async fn grandchild_question_relays_one_boundary_per_hop() {
     let (mut call, _) = turns.next().unwrap();
     say(&mut call, "Waiting for the answer.").await;
     let relay = json!({"recipient": root.id, "kind": "question", "body": "Inspector asks which fixture value to report."});
-    reply(&mut middle_call, &tool("relay", "agent_send", relay)).await;
+    reply(&mut middle_call, &silent_tool("relay", "agent_send", relay)).await;
     let (mut call, body) = request(&listener).await;
     assert!(turn_of(&body, middle.id));
     say(&mut call, "Asked the root.").await;
@@ -349,7 +349,7 @@ async fn grandchild_question_relays_one_boundary_per_hop() {
         .mail
         .id;
     let answer = json!({"kind": "answer", "reply_to": relayed, "body": ANSWER});
-    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    reply(&mut call, &silent_tool("answer", "agent_send", answer)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     say(&mut call, "Answered.").await;
@@ -359,7 +359,7 @@ async fn grandchild_question_relays_one_boundary_per_hop() {
     assert!(turn_of(&body, middle.id));
     assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
     let down = json!({"kind": "answer", "body": ANSWER});
-    reply(&mut call, &tool("down", "agent_send", down)).await;
+    reply(&mut call, &silent_tool("down", "agent_send", down)).await;
     let (mut call, body) = request(&listener).await;
     assert!(turn_of(&body, middle.id));
     say(&mut call, "Passed it on.").await;
@@ -491,7 +491,7 @@ async fn reminders_fire_twice_then_stop() {
     let (mut call, body) = request(&listener).await;
     assert!(turn_of(&body, middle.id));
     let answer = json!({"kind": "answer", "body": ANSWER});
-    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    reply(&mut call, &silent_tool("answer", "agent_send", answer)).await;
     let mut turns = turns_of(&listener, &[middle.id, root.id]).await.into_iter();
     let (mut call, _) = turns.next().unwrap();
     say(&mut call, RESULT).await;
@@ -684,7 +684,7 @@ async fn reply_capture_answers_with_the_final_text() {
             .all(|m| m.item.mail.kind != MailKind::Question)
     );
     let ask = json!({"agent_id": child.id, "question": QUESTION});
-    reply(&mut call, &tool("ask", "agent_follow_up", ask)).await;
+    reply(&mut call, &silent_tool("ask", "agent_follow_up", ask)).await;
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (mut child_call, body) = turns.next().unwrap();
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
@@ -802,7 +802,7 @@ async fn finished_child_answers(prose: &str) -> (AgentInboxItem, String) {
     if prose.len() < 32 * 1024 {
         reply(
             &mut call,
-            &tool(
+            &silent_tool(
                 "latest",
                 "agent_result",
                 json!({"agent_id":child.id,"latest_answer":true}),
@@ -816,7 +816,7 @@ async fn finished_child_answers(prose: &str) -> (AgentInboxItem, String) {
         assert!(result["next_offset"].is_number());
         reply(
             &mut ask,
-            &tool("original", "agent_result", json!({"agent_id":child.id})),
+            &silent_tool("original", "agent_result", json!({"agent_id":child.id})),
         )
         .await;
         let (last, body) = request(&listener).await;
@@ -875,7 +875,7 @@ async fn recover_a_long_child_report_in_pages() {
     );
     reply(
         &mut call,
-        &tool("first", "agent_result", json!({"agent_id":child.id})),
+        &silent_tool("first", "agent_result", json!({"agent_id":child.id})),
     )
     .await;
     let (mut call, body) = request(&listener).await;
@@ -885,7 +885,7 @@ async fn recover_a_long_child_report_in_pages() {
     let offset = first[3]["next_offset"].as_u64().unwrap();
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "stale",
             "agent_result",
             json!({"agent_id":child.id,"source":"wrong","offset":offset}),
@@ -897,13 +897,13 @@ async fn recover_a_long_child_report_in_pages() {
     // Keep the answer open between pages. Its incoming mail has advanced
     // the branch head but must leave the settled report's cursor valid.
     let ask = json!({"agent_id": child.id, "question": QUESTION});
-    reply(&mut call, &tool("ask", "agent_follow_up", ask)).await;
+    reply(&mut call, &silent_tool("ask", "agent_follow_up", ask)).await;
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (answer, _) = turns.next().unwrap();
     let (mut call, _) = turns.next().unwrap();
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "rest",
             "agent_result",
             json!({"agent_id":child.id,"source":source,"offset":offset}),
@@ -979,7 +979,7 @@ async fn a_timed_out_answer_wait_lets_the_child_finish() {
         .mail
         .id;
     let wait = json!({"kind": "answer", "correlation_id": question, "timeout_seconds": 1});
-    reply(&mut child_call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut child_call, &silent_tool("wait", "agent_wait", wait)).await;
     let (mut root_call, _) = turns.next().unwrap();
     say(&mut root_call, "Thinking about it.").await;
     child_at(&mut client, child.id, AgentState::Waiting).await;

@@ -986,7 +986,7 @@ async fn the_selected_route_limits_secret_tools_before_counting_and_generation()
         }
         let api = FakeAnthropic::start().await;
         api.push(counted(1_234));
-        api.push(anthropic::tool_use(
+        api.push(anthropic::text_then_tool_use(
             CLAUDE,
             "toolu_probe",
             REQUEST,
@@ -1185,6 +1185,7 @@ async fn combined_requests_are_refused_before_start() {
     });
     let combined = Reply {
         bytes: [
+            tool_preamble(),
             delta(json!({"tool_calls":calls}), json!("tool_calls")),
             b"data: [DONE]\n\n".to_vec(),
         ]

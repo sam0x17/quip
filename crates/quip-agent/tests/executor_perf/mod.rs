@@ -203,9 +203,10 @@ async fn recorded_spans() {
     let generations = of(&spans, Kind::Generate);
     assert_eq!(generations.len(), 2);
     for (generate, bytes) in generations.iter().zip([
-        json!({"path":"result.txt","content":"saved\n"})
-            .to_string()
-            .len(),
+        "Checking.".len()
+            + json!({"path":"result.txt","content":"saved\n"})
+                .to_string()
+                .len(),
         "Saved.".len(),
     ]) {
         assert!(!generate.incomplete);

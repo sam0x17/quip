@@ -218,6 +218,7 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
                 notes.user_turns.clear();
                 notes.recent_tools = None;
                 notes.pending_replies.clear();
+                notes.reply_due = None;
                 notes
             }),
         },

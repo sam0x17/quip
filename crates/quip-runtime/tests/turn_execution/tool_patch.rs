@@ -55,17 +55,17 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
                 "write",
                 json!({"path":"notes.txt","content":"alpha\nbeta\n"}),
             ),
-            tool(
+            silent_tool(
                 "edit-1",
                 "edit",
                 json!({"path":"notes.txt","edits":[{"oldText":"beta","newText":"gamma"}]}),
             ),
-            tool(
+            silent_tool(
                 "edit-2",
                 "edit",
                 json!({"path":"large.txt","edits":[{"oldText":original,"newText":revised}]}),
             ),
-            tool(
+            silent_tool(
                 "write-2",
                 "write",
                 json!({"path":"notes.txt","content":"replacement line\n".repeat(4_000)}),
@@ -257,7 +257,7 @@ async fn an_ephemeral_chats_patches_are_read_through_its_bound_connection() {
                 "write",
                 json!({"path":"scratch.txt","content":"one\n"}),
             ),
-            tool(
+            silent_tool(
                 "edit-ephemeral",
                 "edit",
                 json!({"path":"scratch.txt","edits":[{"oldText":"one","newText":"two"}]}),
@@ -328,12 +328,12 @@ async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_e
                 {"oldText":"keep","newText":"wrong"},
                 {"oldText":"function start\nold value","newText":"function start\nnew value"}]}),
             ),
-            tool(
+            silent_tool(
                 "fresh",
                 "read",
                 json!({"path":"current.txt", "offset":1, "limit":9}),
             ),
-            tool(
+            silent_tool(
                 "correct",
                 "edit",
                 json!({"path":"current.txt","edits":[

@@ -204,7 +204,11 @@ async fn request(listener: &TcpListener) -> (TcpStream, Value) {
 }
 
 async fn reply(stream: &mut TcpStream, delta: Value, finish: &str) {
-    let events = vec![sse::delta(delta, json!(finish)), sse::done()];
+    let mut events = Vec::new();
+    if finish == "tool_calls" {
+        events.push(sse::text("I'll check."));
+    }
+    events.extend([sse::delta(delta, json!(finish)), sse::done()]);
     send_reply(stream, Reply::sse(events)).await;
 }
 
@@ -824,7 +828,7 @@ async fn foreground_memory_append_survives_in_turn_compaction() {
         assert_eq!(fs::read_to_string(active).unwrap(), notes);
         assert_eq!(fs::read_to_string(&saved).unwrap(), notes);
     };
-    let seed = sse::tool("seed", "write", json!({"path":path, "content":prefix}));
+    let seed = sse::reply_then_tool("seed", "write", json!({"path":path, "content":prefix}));
     send_reply(&mut call, seed).await;
     let (mut call, seeded) = request(&listener).await;
     check(&seeded, &prefix);

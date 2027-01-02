@@ -84,7 +84,11 @@ async fn exercise(crash: Crash) {
             return Ok(sse::answer(&format!("durable segment {index}")));
         }
         match generation.fetch_add(1, Ordering::SeqCst) {
-            0 => Ok(sse::tool("read_once", "bash", json!({"command":command}))),
+            0 => Ok(sse::reply_then_tool(
+                "read_once",
+                "bash",
+                json!({"command":command}),
+            )),
             1 => Ok(sse::answer("complete")),
             _ => Err("unexpected extra generation".into()),
         }

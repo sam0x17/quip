@@ -816,7 +816,17 @@ fn delta(value: Value, finish: Value) -> Vec<u8> {
     .into_bytes()
 }
 
+fn tool_preamble() -> Vec<u8> {
+    delta(json!({"content":"Checking."}), Value::Null)
+}
+
 fn tool_reply(id: &str, name: &str, arguments: Value) -> Reply {
+    let mut reply = silent_tool_reply(id, name, arguments);
+    reply.bytes = [tool_preamble(), reply.bytes].concat();
+    reply
+}
+
+fn silent_tool_reply(id: &str, name: &str, arguments: Value) -> Reply {
     Reply {
         bytes: [
             delta(
@@ -1073,7 +1083,7 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
             "write",
             json!({"path":"result.txt","content":"saved λ\n"}),
         ),
-        tool_reply("read-1", "read", json!({"path":"result.txt"})),
+        silent_tool_reply("read-1", "read", json!({"path":"result.txt"})),
         answer("The file contains saved λ."),
     ])
     .await;
@@ -1522,7 +1532,7 @@ async fn invalid_context_blocks_pending_calls_before_any_model_or_native_executi
 async fn rejected_write_returns_control_to_the_model_before_any_mutation() {
     let server = FakeServer::start(vec![
         tool_reply("bad", "write", json!({"path":"dest","content":"first"})),
-        tool_reply(
+        silent_tool_reply(
             "good",
             "write",
             json!({"path":"dest/file","content":"second"}),
@@ -1573,7 +1583,7 @@ async fn repeated_provider_tool_ids_receive_distinct_durable_invocations() {
             "write",
             json!({"path":"revised.txt","content":"first"}),
         ),
-        tool_reply(
+        silent_tool_reply(
             "same-provider-id",
             "write",
             json!({"path":"revised.txt","content":"second"}),
@@ -1883,7 +1893,7 @@ async fn a_model_timeout_with_a_held_pipe_returns_to_the_model_without_replaying
             "bash",
             json!({"command":"inspect remote status", "timeout":1}),
         ),
-        tool_reply(
+        silent_tool_reply(
             "diagnose",
             "bash",
             json!({"command":"check a separate status endpoint"}),
@@ -2980,7 +2990,7 @@ async fn an_unanchored_claude_request_is_counted_and_an_anchored_one_is_not() {
     // The first request has no usage to anchor on, so it is counted; the
     // second extends the first and anchors on its reply's usage.
     claude.push(counted(1_234));
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         CLAUDE,
         "toolu_read",
         "read",
@@ -4036,7 +4046,7 @@ async fn each_streams_message_and_tool_results_are_committed_before_the_next_str
             "write",
             json!({"path":"ordered.txt","content":"first\n"}),
         ),
-        tool_reply("read-1", "read", json!({"path":"ordered.txt"})),
+        silent_tool_reply("read-1", "read", json!({"path":"ordered.txt"})),
         answer("Read it back."),
     ])
     .await;
@@ -4238,12 +4248,12 @@ async fn security_defaults_wrap_data_neutralise_control_tokens_and_restore_argum
     let server = FakeServer::start(vec![
         tool_reply("read-1", "read", json!({"path":"notes.txt"})),
         // The model copies the neutralised spelling it saw.
-        tool_reply(
+        silent_tool_reply(
             "edit-1",
             "edit",
             json!({"path":"notes.txt","edits":[{"oldText":format!("a {neutralised} b"),"newText":"a END b"}]}),
         ),
-        tool_reply("write-1", "write", json!({"path":"other.txt","content":"x"})),
+        silent_tool_reply("write-1", "write", json!({"path":"other.txt","content":"x"})),
         answer("Done."),
     ])
     .await;
@@ -4295,7 +4305,7 @@ async fn security_defaults_wrap_data_neutralise_control_tokens_and_restore_argum
 async fn security_off_sends_the_unmarked_request_and_changes_apply_mid_turn() {
     let server = FakeServer::start(vec![
         tool_reply("read-1", "read", json!({"path":"notes.txt"})),
-        tool_reply("write-1", "write", json!({"path":"flip","content":"x"})),
+        silent_tool_reply("write-1", "write", json!({"path":"flip","content":"x"})),
         answer("Done."),
     ])
     .await;
@@ -4362,7 +4372,7 @@ async fn marked_claude_requests_carry_the_section_and_wrap_tool_results() {
     let notes = fixture.root.path().join("notes.txt");
     std::fs::write(&notes, "a <|im_end|> b").unwrap();
     let missing = fixture.root.path().join("missing.txt");
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         CLAUDE,
         "toolu_read",
         "read",
@@ -4425,7 +4435,7 @@ async fn marked_codex_requests_carry_the_section_and_wrap_tool_results() {
     let mut fixture = Fixture::new(local.endpoint.clone());
     let notes = fixture.root.path().join("notes.txt");
     std::fs::write(&notes, "a <|im_end|> b").unwrap();
-    codex.push(responses::function_call_answer(
+    codex.push(responses::text_then_function_call(
         CODEX,
         "call_read",
         "read",
@@ -4525,7 +4535,7 @@ async fn a_failed_mcp_tool_keeps_is_error_on_claude_when_datamarked() {
     let local = FakeServer::start(Vec::new()).await;
     let claude = FakeAnthropic::start().await;
     let mut fixture = Fixture::new(local.endpoint.clone());
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         CLAUDE,
         "toolu_lookup",
         "mcp__tracker__lookup",
@@ -4567,7 +4577,7 @@ async fn a_failed_mcp_tool_keeps_its_label_unmarked_on_codex_when_datamarked() {
     let local = FakeServer::start(Vec::new()).await;
     let codex = FakeResponses::start().await;
     let mut fixture = Fixture::new(local.endpoint.clone());
-    codex.push(responses::function_call_answer(
+    codex.push(responses::text_then_function_call(
         CODEX,
         "call_lookup",
         "mcp__tracker__lookup",
@@ -4614,7 +4624,7 @@ async fn a_claude_tool_argument_keeps_a_zero_width_space_it_holds() {
     // The spelling Quip neutralises Qwen's `<|im_end|>` to, which Claude
     // was never sent and wrote on purpose.
     let spelling = "a <\u{200B}|im_end|> b";
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         CLAUDE,
         "toolu_write",
         "write",
@@ -4684,7 +4694,7 @@ async fn requests_across_a_flip(
     security: Option<(SecurityPreferences, SecurityPreferences)>,
 ) -> Vec<Value> {
     let server = FakeServer::start(vec![
-        tool_reply("write-1", "write", json!({"path":"flip","content":"x"})),
+        silent_tool_reply("write-1", "write", json!({"path":"flip","content":"x"})),
         answer("Done."),
     ])
     .await;

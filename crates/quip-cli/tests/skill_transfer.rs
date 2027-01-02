@@ -505,7 +505,8 @@ impl FakeModel {
                 match command {
                     Some(command) => {
                         calls += 1;
-                        let call = json!({"tool_calls": [{"index": 0, "id": format!("call_{calls}"),
+                        let call = json!({"content": "I will run the transfer.", "tool_calls": [{
+                            "index": 0, "id": format!("call_{calls}"),
                             "type": "function", "function": {"name": "bash",
                             "arguments": json!({"command": command}).to_string()}}]});
                         respond(stream, &chunk(call, json!("tool_calls")));

@@ -1882,6 +1882,7 @@ impl Supervisor {
         }
         let goal_id = goal.as_ref().map(|turn| turn.id);
         let retry_output = goal.as_ref().is_some_and(|turn| turn.retry_output);
+        let automated_goal = goal.as_ref().is_some_and(|turn| !turn.awaiting_reply);
         // What a goal attempt's checks last read decides whether the
         // settings held it back when it settles.
         let last_ceiling = goal_id.map(|_| Arc::new(goals::LastCeiling::default()));
@@ -2176,6 +2177,7 @@ impl Supervisor {
                         RunOptions {
                             goal_prompt: prompt.as_deref(),
                             goal_attempt: goal_id.is_some(),
+                            automated_goal,
                             retry_output,
                             generation_stop: Some(stop),
                             context_changes: Some(context_changes),

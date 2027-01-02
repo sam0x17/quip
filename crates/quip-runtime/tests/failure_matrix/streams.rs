@@ -293,7 +293,7 @@ async fn unknown_call(dirs: &RuntimeDirs, settings: Settings, tool: &str) {
         .initialize(settings)
         .unwrap();
     let private = Canary::new("secret");
-    let provider = FakeProvider::start(vec![sse::tool("once", tool, json!({}))]).await;
+    let provider = FakeProvider::start(vec![sse::reply_then_tool("once", tool, json!({}))]).await;
     let (daemon, mut client, run) = start(dirs, &provider, RetryPolicy::DISABLED, &private).await;
     assert_eq!(run.state, RunState::Blocked);
     let records = calls(&mut client, &run).await;
@@ -448,7 +448,7 @@ async fn a_failed_extension_handshake_is_a_known_refusal_before_dispatch() {
         .initialize(settings)
         .unwrap();
     let provider = FakeProvider::start(vec![
-        sse::tool("guessed", EXT_TOOL, json!({})),
+        sse::reply_then_tool("guessed", EXT_TOOL, json!({})),
         sse::answer("Done."),
     ])
     .await;

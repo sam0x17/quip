@@ -363,7 +363,7 @@ async fn a_codex_auth_command_gives_the_bearer_and_its_token_is_redacted() {
         Some("invalid_api_key"),
         "expired token",
     ));
-    codex.push(responses::function_call_answer(
+    codex.push(responses::text_then_function_call(
         "gpt-5.5",
         "call_read",
         "read",
@@ -442,7 +442,7 @@ async fn opus_medium_can_delegate_to_astra_max_without_changing_its_own_effort()
     )
     .await
     .unwrap();
-    claude.push(anthropic::tool_use("claude-opus-5-5","toolu_astra","agent_spawn",json!({
+    claude.push(anthropic::text_then_tool_use("claude-opus-5-5","toolu_astra","agent_spawn",json!({
         "model":"astra","effort":"max","objective":"Review from a different model.","workspace":"research",
     })));
     for _ in 0..4 {

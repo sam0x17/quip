@@ -204,7 +204,11 @@ async fn a_no_shell_child_writes_its_own_worktree_and_not_the_settings() {
     assert_eq!(delegated(&first).as_deref(), Some(OBJECTIVE));
     assert!(advertised(&first, "write") && !advertised(&first, "bash"));
     for (index, ((name, arguments), result)) in calls.into_iter().enumerate() {
-        reply(&mut call, &tool(&format!("call-{index}"), name, arguments)).await;
+        reply(
+            &mut call,
+            &silent_tool(&format!("call-{index}"), name, arguments),
+        )
+        .await;
         let next;
         (call, next) = request(&listener).await;
         assert_eq!(delegated(&next).as_deref(), Some(OBJECTIVE));
@@ -368,13 +372,13 @@ async fn a_goal_attempt_cannot_widen_itself_and_writes_once_the_user_widens() {
     assert!(first.to_string().contains(objective));
     assert!(!advertised(&first, "bash"));
     let (name, arguments) = write("~/config/settings.toml", &with_shell(&original));
-    reply(&mut call, &tool("widen", name, arguments)).await;
+    reply(&mut call, &silent_tool("widen", name, arguments)).await;
     let (mut call, second) = request(&listener).await;
     assert_eq!(last_result(&second), QUIP_PATHS_REFUSAL);
     assert!(!advertised(&second, "bash"));
     set_permissions(&store, AgentPermissions::FULL);
     let (name, arguments) = write("~/config/agent-notes.md", "checks\n");
-    reply(&mut call, &tool("notes", name, arguments)).await;
+    reply(&mut call, &silent_tool("notes", name, arguments)).await;
     let (mut call, third) = request(&listener).await;
     assert!(
         last_result(&third).starts_with("Wrote 7 bytes to ~/config/agent-notes.md."),

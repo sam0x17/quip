@@ -51,7 +51,7 @@ async fn a_model_shell_delay_receives_an_actionable_wait_without_starting_a_proc
     ] {
         let server = FakeServer::start(vec![
             tool_reply("idle", "bash", json!({"command":"sleep 1"})),
-            tool_reply("wait", "agent_wait", json!(expected)),
+            silent_tool_reply("wait", "agent_wait", json!(expected)),
         ])
         .await;
         let mut fixture = Fixture::new(server.endpoint.clone());
@@ -92,6 +92,7 @@ async fn wait_finishes_the_tool_group_without_another_model_request() {
     let child = AgentId::new();
     let server = FakeServer::start(vec![Reply {
         bytes: [
+            tool_preamble(),
             delta(
                 json!({"tool_calls": [
                     {"index": 0, "id": "wait", "type": "function", "function": {"name": "agent_wait", "arguments": json!({"kind": "child", "agent_id": child}).to_string()}},
@@ -223,7 +224,7 @@ async fn narrowing_permissions_hides_existing_tool_schemas_and_refuses_stale_cal
             "write",
             json!({"path": "forbidden.txt", "content": "bad"}),
         ),
-        tool_reply(
+        silent_tool_reply(
             "bad-spawn",
             "agent_spawn",
             json!({"objective": "Unauthorized child"}),
@@ -767,7 +768,7 @@ async fn a_saved_update_survives_a_restart_until_an_assistant_response() {
 async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_current_clock() {
     let server = FakeServer::start(vec![
         tool_reply("first", "ls", json!({})),
-        tool_reply("second", "ls", json!({})),
+        silent_tool_reply("second", "ls", json!({})),
         answer("Done."),
     ])
     .await;
@@ -806,6 +807,16 @@ async fn side_agent_room_is_sampled_after_each_tool_and_only_attached_to_the_cur
             .unwrap();
         let (_, clock) = text.split_once("[Quip current time ").unwrap();
         let (_, suffix) = clock.split_once(']').unwrap();
+        let suffix = if index == 0 {
+            suffix
+                .strip_suffix(
+                    "\n[Quip] Reply in visible text before tools. Answer the user directly or \
+                     state how you are addressing the review.",
+                )
+                .expect("the opening request needs a reply")
+        } else {
+            suffix
+        };
         if let Some(remaining) = expected {
             assert_eq!(
                 suffix,
@@ -917,7 +928,7 @@ async fn refused_send_is_a_tool_result_and_the_turn_continues() {
     let full = "Not sent: your parent has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them.";
     let server = FakeServer::start(vec![
         tool_reply("full", "agent_send", send.clone()),
-        tool_reply("broken", "agent_send", send),
+        silent_tool_reply("broken", "agent_send", send),
         answer("I will report in my final message instead."),
     ])
     .await;
@@ -1171,7 +1182,7 @@ async fn mail_during_a_wait_registering_group_continues_the_run() {
             "agent_wait",
             json!({"kind": "child", "agent_id": child_agent}),
         ),
-        tool_reply("list", "ls", json!({})),
+        silent_tool_reply("list", "ls", json!({})),
         answer("Answered the question; still waiting for the child."),
     ])
     .await;
@@ -1455,7 +1466,7 @@ async fn update_only_continuations_stop_after_four() {
         let replies = (0..requests)
             .map(|index| {
                 if works && index == 2 {
-                    tool_reply("list", "ls", json!({}))
+                    silent_tool_reply("list", "ls", json!({}))
                 } else {
                     answer(&format!("Acknowledged {index}."))
                 }
@@ -1873,7 +1884,7 @@ async fn answer_mode_refuses_before_the_permissions_and_before_the_call_starts()
 #[tokio::test]
 async fn answer_run_counts_the_requests_it_made_before_a_restart() {
     let replies = (0..2)
-        .map(|index| tool_reply(&format!("ls{index}"), "ls", json!({})))
+        .map(|index| silent_tool_reply(&format!("ls{index}"), "ls", json!({})))
         .collect();
     let server = FakeServer::start(replies).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
@@ -1913,7 +1924,7 @@ async fn answer_run_stops_after_sixteen_requests() {
     // Every response asks for another call, and the run ends after the
     // sixteenth: the fake provider has no seventeenth reply.
     let replies = (0..16)
-        .map(|index| tool_reply(&format!("ls{index}"), "ls", json!({})))
+        .map(|index| silent_tool_reply(&format!("ls{index}"), "ls", json!({})))
         .collect();
     let server = FakeServer::start(replies).await;
     let mut fixture = Fixture::new(server.endpoint.clone());

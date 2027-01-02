@@ -196,8 +196,12 @@ pub(super) async fn active(volume: &SmallVolume) {
         shell_quote(release.to_str().unwrap()),
         ledger.shell_append("emitted"),
     );
-    let provider =
-        FakeProvider::start(vec![sse::tool("fill", "bash", json!({"command": command}))]).await;
+    let provider = FakeProvider::start(vec![sse::reply_then_tool(
+        "fill",
+        "bash",
+        json!({"command": command}),
+    )])
+    .await;
     let mut daemon = boot(&dirs, &control, &provider);
     daemon.ready().await;
     let mut rpc = client(&dirs).await;

@@ -1,6 +1,6 @@
 use crate::{
-    AssistantResponse, ErrorKind, FinishReason, ModelError, ModelEvent, PartialResponse,
-    PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
+    AssistantPart, AssistantResponse, ErrorKind, FinishReason, ModelError, ModelEvent,
+    PartialResponse, PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
     types::{valid_tool_call_id, valid_tool_name},
 };
 use serde_json::{Map, Value};
@@ -14,6 +14,9 @@ pub(crate) struct Assembler {
     withheld: crate::secret_use::Withheld,
     /// Keep missing reports distinct from a measured zero for cold probes.
     pub(crate) peak_cache_read: Option<u64>,
+    // Text offsets at the start of each call. Later output must not be
+    // reconstructed as a reply that preceded the first tool.
+    call_offsets: Vec<usize>,
     retained_bytes: usize,
     failure: Option<ModelError>,
 }
@@ -25,6 +28,7 @@ impl Assembler {
             partial: PartialResponse::default(),
             withheld: Default::default(),
             peak_cache_read: None,
+            call_offsets: Vec::new(),
             retained_bytes: 0,
             failure: None,
         }
@@ -189,6 +193,7 @@ impl Assembler {
             if self.partial.tool_calls.len() >= self.limits.tool_calls {
                 return Err(limit());
             }
+            self.call_offsets.push(self.partial.text.len());
             self.partial.tool_calls.push(PartialToolCall {
                 index,
                 ..PartialToolCall::default()
@@ -314,13 +319,33 @@ impl Assembler {
                 arguments,
             });
         }
+        // The bridge already handles the usual text-then-calls layout.
+        // Supply ordered parts only when the compact form would lose order.
+        let mut parts = Vec::new();
+        let text = &self.partial.text;
+        if self.call_offsets.first().is_some_and(|&i| i < text.len()) {
+            if !self.partial.thinking.is_empty() {
+                parts.push(AssistantPart::thinking(&self.partial.thinking));
+            }
+            let mut start = 0;
+            for (&offset, call) in self.call_offsets.iter().zip(&calls) {
+                if start < offset {
+                    parts.push(AssistantPart::text(&text[start..offset]));
+                }
+                parts.push(AssistantPart::tool_call(call.clone()));
+                start = offset;
+            }
+            if start < text.len() {
+                parts.push(AssistantPart::text(&text[start..]));
+            }
+        }
         Ok(AssistantResponse {
             text: self.partial.text.clone(),
             thinking: self.partial.thinking.clone(),
             tool_calls: calls,
             usage: self.partial.usage.clone(),
             finish_reason: reason,
-            parts: Vec::new(),
+            parts,
             refusal: None,
         })
     }

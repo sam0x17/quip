@@ -794,7 +794,7 @@ async fn external_mail_that_joins_a_live_answer_run_waits_for_the_full_turn() {
     let receipt = accepted(deliver(&mut client, &letter).await);
     assert_eq!(receipt.disposition, ExternalDisposition::Queued);
     assert_eq!(receipt.run_id, Some(run.id));
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, body) = request(&listener).await;
     let read = contents(&body);
     assert!(read.contains(EXTERNAL), "{read}");
@@ -876,14 +876,14 @@ async fn recovery_preserves_deferred_reply_notices_until_the_first_full_response
     let a = accepted(deliver(&mut client, &first).await);
     let b = accepted(deliver(&mut client, &second).await);
     accepted(deliver(&mut client, &notice).await);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, body) = request(&listener).await;
     assert!(contents(&body).contains(EXTERNAL));
     assert!(contents(&body).contains(&second.body));
 
     // The restricted turn read both requests. Its checkpoint has already
     // consumed their one-time mentions in the ordinary mailbox recap.
-    reply(&mut call, &tool("again", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("again", "ls", json!({}))).await;
     let (mut call, _) = request(&listener).await;
     let (mut call, body) = recover(&mut call, &listener).await;
     assert!(contents(&body).contains(&a.mail_id.to_string()));
@@ -916,7 +916,7 @@ async fn recovery_preserves_deferred_reply_notices_until_the_first_full_response
     assert!(contents(&body).contains(&second.body));
     for letter in [&first, &second] {
         let args = json!({"message_id": letter.message_id, "body": "Confirmed."});
-        reply(&mut call, &tool("respond", REPLY_TOOL, args)).await;
+        reply(&mut call, &silent_tool("respond", REPLY_TOOL, args)).await;
         (call, _) = request(&listener).await;
     }
     say(&mut call, "Replied.").await;

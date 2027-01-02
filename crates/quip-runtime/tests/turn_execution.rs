@@ -90,6 +90,8 @@ mod quip_paths;
 mod refusals;
 #[path = "turn_execution/reload.rs"]
 mod reload;
+#[path = "turn_execution/reply_first.rs"]
+mod reply_first;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/retry.rs"]
@@ -488,6 +490,11 @@ fn delta(value: Value, finish: Value) -> String {
 }
 
 fn tool(id: &str, name: &str, arguments: Value) -> String {
+    quip_test_support::sse::text("I'll check.") + &silent_tool(id, name, arguments)
+}
+
+/// A complete call without a reply, for continuations and non-user turns.
+fn silent_tool(id: &str, name: &str, arguments: Value) -> String {
     delta(
         json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}),
         json!("tool_calls"),
@@ -905,7 +912,7 @@ async fn detached_turn_executes_once_and_survives_daemon_restart() {
         }));
         reply(
             &mut stream,
-            &tool("read-once", "read", json!({"path":"output.txt"})),
+            &silent_tool("read-once", "read", json!({"path":"output.txt"})),
         )
         .await;
         let (mut stream, third) = request(&listener).await;

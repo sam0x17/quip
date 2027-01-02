@@ -452,14 +452,13 @@ async fn steer_during_compaction(capacity: bool) {
     let session = fixture.session(&mut client).await;
     let run = settings::turn(&mut client, &session, "List the files.").await;
     let (mut call, _) = request(&listener).await;
-    let list = tool("look", "ls", json!({}));
     if capacity {
-        reply(&mut call, &list).await;
+        reply(&mut call, &tool("look", "ls", json!({}))).await;
         let (mut refused, _) = request(&listener).await;
         reject_capacity(&mut refused).await;
     } else {
         let long = delta(json!({"content":settings::long_answer()}), Value::Null);
-        reply(&mut call, &(long + &list)).await;
+        reply(&mut call, &(long + &silent_tool("look", "ls", json!({})))).await;
     }
     let (mut summary, body) = request(&listener).await;
     assert!(settings::summarizes(&body));

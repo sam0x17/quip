@@ -168,7 +168,7 @@ async fn exercise(crash: Crash) {
     let (call, _) = next(&endpoint).await;
     send(
         call,
-        sse::tool(
+        sse::reply_then_tool(
             "spawn",
             "agent_spawn",
             json!({"objective":"Choose an orchard","workspace":"research"}),

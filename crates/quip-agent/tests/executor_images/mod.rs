@@ -837,7 +837,7 @@ async fn responses_native_read_keeps_the_preview_and_respects_model_vision() {
     for images in [false, true] {
         let local = FakeServer::start(Vec::new()).await;
         let codex = FakeResponses::start().await;
-        codex.push(responses::function_call_answer(
+        codex.push(responses::text_then_function_call(
             CODEX,
             "call_chart",
             "read",

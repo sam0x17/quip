@@ -474,7 +474,7 @@ async fn resume_after_checkpoint(case: CheckpointCase) {
         reply(&mut attempt, &(draft + error + "\n\n")).await;
     } else {
         let long = delta(json!({"content":settings::long_answer()}), Value::Null);
-        reply(&mut call, &(long + &list)).await;
+        reply(&mut call, &(long + &silent_tool("list", "ls", json!({})))).await;
     }
     let (mut summary, body) = Box::pin(request(&listener)).await;
     assert!(settings::summarizes(&body));

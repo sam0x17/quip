@@ -1355,7 +1355,7 @@ async fn a_save_writes_immediate_and_turn_leaves_first_and_restarts_only_for_the
 
     model_reply(
         &mut call,
-        json!({"tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
+        json!({"content":"I will list the directory.", "tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
         "tool_calls",
     )
     .await;
@@ -1591,7 +1591,7 @@ async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_t
 
     model_reply(
         &mut call,
-        json!({"tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
+        json!({"content":"I will list the directory.", "tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
         "tool_calls",
     )
     .await;

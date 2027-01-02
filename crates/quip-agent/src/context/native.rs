@@ -77,6 +77,7 @@ pub struct ReplyNotices {
     // Source positions of interrupted attempts. Like pending notices,
     // these are reconstructed locally and never added to the prompt.
     interruptions: Vec<usize>,
+    pub(crate) checkpoint_reply_due: Option<quip_types::ReplySource>,
 }
 
 /// A body in an agent mail message's text that is data.
@@ -306,6 +307,7 @@ impl ProjectionBuilder {
             if !notes.pending_replies.is_empty() {
                 result.reply_notices.positions.push(0);
             }
+            result.reply_notices.checkpoint_reply_due = notes.reply_due;
             result.excerpted_mail = notes.excerpted_mail;
             result.checkpoint_user_turns.clone_from(&notes.user_turns);
             if let Some(recent) = &notes.recent_tools {

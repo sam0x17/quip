@@ -124,7 +124,7 @@ fn append(ledger: &EffectLedger) -> Reply {
         "{} && printf 'fixture result'",
         ledger.shell_append("effect")
     );
-    sse::tool("call_once", "bash", json!({"command":command}))
+    sse::reply_then_tool("call_once", "bash", json!({"command":command}))
 }
 
 pub(super) fn refused_resume(dirs: &RuntimeDirs, run_id: RunId) -> String {
@@ -178,7 +178,7 @@ async fn sigkill_during_a_running_shell_marks_outcome_unknown_and_never_reruns()
     let ledger = dirs.cwd.join("effects");
     let armed = dirs.cwd.join("armed");
     let provider = FakeProvider::start(vec![
-        sse::tool(
+        sse::reply_then_tool(
             "write",
             "bash",
             json!({
@@ -367,7 +367,7 @@ async fn sigkill_during_an_mcp_call_is_unknown_and_the_old_server_exits() {
         .initialize(settings)
         .unwrap();
     let provider = FakeProvider::start(vec![
-        sse::tool("write_once", "mcp__notes__write_note", json!({})),
+        sse::reply_then_tool("write_once", "mcp__notes__write_note", json!({})),
         sse::tool("check_note", "mcp__notes__read_note", json!({})),
         sse::answer("done"),
     ])

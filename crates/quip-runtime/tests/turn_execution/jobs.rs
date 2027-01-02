@@ -163,6 +163,10 @@ fn bash(id: &str, command: &str) -> String {
     tool(id, "bash", json!({"command": command}))
 }
 
+fn silent_bash(id: &str, command: &str) -> String {
+    silent_tool(id, "bash", json!({"command": command}))
+}
+
 /// Several tool calls in one response.
 fn tools(calls: &[(&str, &str, Value)]) -> String {
     let calls = calls
@@ -417,7 +421,7 @@ async fn review_after_job_exits() {
     first.open().await;
     second.open().await;
     no_jobs(&mut client, Some(root.id)).await;
-    reply(&mut call, &tool("list", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("list", "ls", json!({}))).await;
     let (mut review, audit) = wire(&listener).await;
     observer::check_observer(&audit);
     assert!(text(&audit).contains(QUESTION));
@@ -450,7 +454,7 @@ async fn review_after_job_exits() {
     assert!(text(&retry).contains(SUMMARY));
     check_parent(&retry);
     let answer = delta(json!({"content":"Both builds succeeded."}), Value::Null)
-        + &tool("next", "ls", json!({}));
+        + &silent_tool("next", "ls", json!({}));
     reply(&mut call, &answer).await;
     let (mut call, next) = wire(&listener).await;
     assert!(advertised(&next, "read"));
@@ -673,7 +677,11 @@ async fn question_detaches_a_long_bash_call() {
     assert!(body["messages"].to_string().contains(ANSWER));
     assert_research_tools(&body);
     let run = active_run(&mut client, child.id).await;
-    reply(&mut call, &tool("jobs", "background_jobs", json!({}))).await;
+    reply(
+        &mut call,
+        &silent_tool("jobs", "background_jobs", json!({})),
+    )
+    .await;
     let (mut call, _) = requests.child().await;
     assert_refused(
         &mut client,
@@ -790,7 +798,7 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     let piped = gate
         .build(0)
         .replace("echo built; exit 0", "echo built | tail -1");
-    reply(&mut call, &bash("build", &piped)).await;
+    reply(&mut call, &silent_bash("build", &piped)).await;
     let (_, build) = running_bash(&mut client, child.id).await;
 
     // The user's update detaches the build.
@@ -810,7 +818,11 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     check_shell_hint(&mut body, &job);
     assert_model_mail(&body, CHANGELOG, AgentMailOrigin::User);
 
-    reply(&mut call, &tool("jobs", "background_jobs", json!({}))).await;
+    reply(
+        &mut call,
+        &silent_tool("jobs", "background_jobs", json!({})),
+    )
+    .await;
     let (mut call, body) = requests.child().await;
     let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
     let rows = listed["running_jobs"].as_array().unwrap();
@@ -848,13 +860,17 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         known_refusal(&mut client, run.id).await,
         "Arguments do not match the coordinated tool schema."
     );
-    reply(&mut call, &tool("mine", "background_jobs", json!({}))).await;
+    reply(
+        &mut call,
+        &silent_tool("mine", "background_jobs", json!({})),
+    )
+    .await;
     let (mut call, body) = requests.root().await;
     let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
     assert_eq!(listed, json!({"running_jobs": []}));
     // A known ID from another session gives no confirmation or output.
     let args = json!({"agent_id": job.id});
-    reply(&mut call, &tool("foreign", "agent_result", args)).await;
+    reply(&mut call, &silent_tool("foreign", "agent_result", args)).await;
     let (call, _) = requests.root().await;
     assert_eq!(
         known_refusal(&mut client, run.id).await,
@@ -877,7 +893,11 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         text.contains("A pipeline can hide earlier failures"),
         "{text}"
     );
-    reply(&mut call, &tool("after", "background_jobs", json!({}))).await;
+    reply(
+        &mut call,
+        &silent_tool("after", "background_jobs", json!({})),
+    )
+    .await;
     let (mut call, body) = requests.child().await;
     let listed: Value = serde_json::from_str(&last_result(&body)).unwrap();
     assert_eq!(listed, json!({"running_jobs": []}));
@@ -1230,7 +1250,7 @@ async fn agent_result_redirects_job_ids_without_reading_or_stopping_the_job() {
     ] {
         reply(
             &mut call,
-            &tool(name, "agent_result", json!({"agent_id": id})),
+            &silent_tool(name, "agent_result", json!({"agent_id": id})),
         )
         .await;
         let (next, body) = requests.root().await;
@@ -1492,7 +1512,7 @@ async fn goal_job(steer: bool) {
         panic!("expected goal receipt");
     };
     let (mut call, _) = requests.root().await;
-    reply(&mut call, &bash("build", &gate.build(0))).await;
+    reply(&mut call, &silent_bash("build", &gate.build(0))).await;
     let (attempt, build) = running_bash(&mut client, root.id).await;
     if let Some(child) = child {
         user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
@@ -1593,7 +1613,7 @@ async fn limited_jobs(free_slot_first: bool) {
     let job = detached(&mut client, &build).await;
 
     // The second long call stays in the foreground despite the news.
-    reply(&mut call, &bash("second", &second.build(0))).await;
+    reply(&mut call, &silent_bash("second", &second.build(0))).await;
     let (run, held) = running_bash(&mut client, root.id).await;
     if free_slot_first {
         queue_message(
@@ -1795,7 +1815,7 @@ async fn parent_sees_the_shared_writer_until_its_job_exits() {
     let gate = Gate::new(&fixture, "build");
     let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
     let (mut call, _) = requests.child().await;
-    reply(&mut call, &bash("shared-build", &gate.build(0))).await;
+    reply(&mut call, &silent_bash("shared-build", &gate.build(0))).await;
     let (_, build) = running_bash(&mut client, child.id).await;
     user_mail(&mut client, (root.id, child.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.child().await;
@@ -1835,7 +1855,7 @@ async fn cancel_and_delete_kill_jobs() {
     // The child's build detaches and the child waits for it.
     let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
     let (mut call, _) = requests.child().await;
-    reply(&mut call, &bash("child-build", SLOW)).await;
+    reply(&mut call, &silent_bash("child-build", SLOW)).await;
     let (_, build) = running_bash(&mut client, child.id).await;
     user_mail(&mut client, (root.id, child.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.child().await;
@@ -1862,7 +1882,7 @@ async fn cancel_and_delete_kill_jobs() {
     let (mut call, body) = requests.root().await;
     assert_model_mail(&body, NEWS, AgentMailOrigin::User);
     assert!(text(&body).contains(BUSY), "{}", text(&body));
-    reply(&mut call, &bash("root-build", SLOW)).await;
+    reply(&mut call, &silent_bash("root-build", SLOW)).await;
     let (call, body) = requests.root().await;
     assert!(
         text(&body).contains("Not available while you are answering mail."),
@@ -1919,7 +1939,7 @@ async fn cancel_and_delete_kill_jobs() {
     user_mail(&mut client, (other.id, root.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.root().await;
     let killed = detached(&mut client, &build).await;
-    reply(&mut call, &bash("second", SLOW)).await;
+    reply(&mut call, &silent_bash("second", SLOW)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
     user_mail(
         &mut client,
@@ -2172,7 +2192,7 @@ async fn parent_user_turn_keeps_tools_beside_its_shared_writer() {
     child_at(&mut client, writer.id, AgentState::Complete).await;
     reply(
         &mut call,
-        &tool("read-once", "read", json!({"path": "output.txt"})),
+        &silent_tool("read-once", "read", json!({"path": "output.txt"})),
     )
     .await;
     let (call, body) = parent_request(&listener, None).await;
@@ -2329,7 +2349,7 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
     let mut requests = Requests::new(&listener);
     let writer = spawn_shared_child(&mut client, root.id, "Build the project.").await;
     let (mut call, _) = requests.child().await;
-    reply(&mut call, &bash("build", &gate.build(0))).await;
+    reply(&mut call, &silent_bash("build", &gate.build(0))).await;
     let (_, build) = running_bash(&mut client, writer.id).await;
 
     // The question starts the root's answer run beside the build; a write
@@ -2372,7 +2392,7 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
     );
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "write",
             "write",
             json!({"path": "notes.txt", "content": "Building."}),
@@ -2550,7 +2570,7 @@ async fn a_shared_writer_answers_while_its_directory_is_busy_then_works() {
     let writer = spawn_shared_child(&mut client, root.id, "Edit the fixture.").await;
     requests.none(Duration::from_millis(300)).await;
     let ask = json!({"recipient": writer.id, "kind": "question", "body": QUESTION});
-    reply(&mut root_call, &send_call("ask", ask)).await;
+    reply(&mut root_call, &tool("ask", "agent_send", ask)).await;
 
     // The question starts the writer's answer run; the writer stays pending.
     let (mut call, body) = requests.child().await;
@@ -2640,7 +2660,7 @@ async fn external_mail_read_in_a_busy_answer_run_is_answered_in_the_owed_turn() 
     requests.none(Duration::from_millis(300)).await;
 
     let ask = json!({"recipient": writer.id, "kind": "question", "body": QUESTION});
-    reply(&mut root_call, &send_call("ask", ask)).await;
+    reply(&mut root_call, &tool("ask", "agent_send", ask)).await;
     let (mut call, body) = requests.child().await;
     assert!(text(&body).contains(BUSY), "{}", text(&body));
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
@@ -2726,7 +2746,7 @@ async fn question_to_a_waiting_writer(
     let writer = spawn_shared_child(client, root.id, "Edit the fixture.").await;
     requests.none(Duration::from_millis(300)).await;
     let ask = json!({"recipient": writer.id, "kind": "question", "body": QUESTION});
-    reply(&mut root_call, &send_call("ask", ask)).await;
+    reply(&mut root_call, &tool("ask", "agent_send", ask)).await;
     let (call, body) = requests.child().await;
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
     assert!(text(&body).contains(BUSY), "{}", text(&body));
@@ -2904,7 +2924,7 @@ async fn a_resumed_writer_answers_while_its_directory_is_busy() {
 
     // The root's question starts the writer's answer run in its stopped run.
     let ask = json!({"recipient": writer.id, "kind": "question", "body": QUESTION});
-    reply(&mut root_call, &send_call("ask", ask)).await;
+    reply(&mut root_call, &tool("ask", "agent_send", ask)).await;
     let (mut call, body) = requests.child().await;
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
     assert!(text(&body).contains(BUSY), "{}", text(&body));
@@ -2990,7 +3010,7 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     let survives = detached(&mut client, &build).await;
     assert_eq!(survives.timeout_at, JobRecord::NO_TIMEOUT);
     const LOST: &str = "echo started; exec >/dev/null 2>&1; sleep 30";
-    reply(&mut call, &bash("lost", LOST)).await;
+    reply(&mut call, &silent_bash("lost", LOST)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
     user_mail(
         &mut client,
@@ -3293,7 +3313,7 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
     let (mut call, _) = requests.root().await;
     let chatty = detached(&mut client, &build).await;
     let command = format!("read go < {}; echo $JOB_API_TOKEN", gate.0.display());
-    reply(&mut call, &bash("early", &command)).await;
+    reply(&mut call, &silent_bash("early", &command)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
     user_mail(
         &mut client,
@@ -3416,18 +3436,16 @@ async fn long_build_answers(configuration: (usize, usize)) {
             }
         } else if root_turns.is_empty() {
             root_turns.push("start");
-            reply(
-                &mut stream,
-                &tools(&[
-                    (
-                        "spawn",
-                        "agent_spawn",
-                        json!({"objective": "Ask the parent which value to report, then report it.", "workspace": "research"}),
-                    ),
-                    ("build", "bash", json!({"command": gate.build(0)})),
-                ]),
-            )
-            .await;
+            let calls = tools(&[
+                (
+                    "spawn",
+                    "agent_spawn",
+                    json!({"objective": "Ask the parent which value to report, then report it.", "workspace": "research"}),
+                ),
+                ("build", "bash", json!({"command": gate.build(0)})),
+            ]);
+            let text = quip_test_support::sse::text("I'll start the build and ask for a review.");
+            reply(&mut stream, &(text + &calls)).await;
             child = Some(
                 bounded(async {
                     loop {

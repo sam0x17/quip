@@ -104,7 +104,7 @@ async fn say(stream: TcpStream, text: &str) {
     respond(stream, "text/event-stream", &answer(text).bytes).await;
 }
 
-/// A streamed response with `thinking`, when given, and `calls`.
+/// Stream optional thinking, a visible reply and the tool calls.
 fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
     let calls: Vec<_> = calls
         .iter()
@@ -114,15 +114,14 @@ fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8>
                 "function": {"name": name, "arguments": arguments.to_string()}})
         })
         .collect();
-    let mut value = json!({ "tool_calls": calls });
+    let mut bytes = Vec::new();
     if let Some(thinking) = thinking {
-        value["reasoning_content"] = json!(thinking);
+        bytes.extend(delta(json!({"reasoning_content": thinking}), Value::Null));
     }
-    [
-        delta(value, json!("tool_calls")),
-        b"data: [DONE]\n\n".to_vec(),
-    ]
-    .concat()
+    bytes.extend(tool_preamble());
+    bytes.extend(delta(json!({"tool_calls": calls}), json!("tool_calls")));
+    bytes.extend_from_slice(b"data: [DONE]\n\n");
+    bytes
 }
 
 async fn count(stream: TcpStream) {

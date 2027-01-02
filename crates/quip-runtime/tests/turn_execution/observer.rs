@@ -109,7 +109,7 @@ async fn a_shell_call_from_the_observer_never_reaches_the_parent_executor() {
     check_observer(&body);
     reply(
         &mut stream,
-        &tool("unexpected", "bash", json!({"command":"pwd"})),
+        &silent_tool("unexpected", "bash", json!({"command":"pwd"})),
     )
     .await;
     expect_completion(&mut client, &run, &listener).await;
@@ -151,7 +151,7 @@ async fn a_memory_write_beside_a_registered_wait_gets_reviewed_without_waking_th
     let path = memory_path(&first);
     let args = json!({"path":path, "content":format!("{OLD}\n{CURRENT}\n")});
     let timer = json!({"kind":"timer","timeout_seconds":3600});
-    let calls = json!({"tool_calls":[
+    let calls = json!({"content":"I'll save the version and wait.", "tool_calls":[
         {"index":0,"id":"save","type":"function","function":{"name":"write","arguments":args.to_string()}},
         {"index":1,"id":"wait","type":"function","function":{"name":"agent_wait","arguments":timer.to_string()}}
     ]});
@@ -336,7 +336,7 @@ async fn direct_question_reads_the_parent_and_saves_only_the_observer_reply() {
             .to_string()
             .contains("Which color was chosen?")
     );
-    reply(&mut stream, &tool("context", CONTEXT, json!({}))).await;
+    reply(&mut stream, &silent_tool("context", CONTEXT, json!({}))).await;
     let (mut stream, after) = wire(&listener).await;
     check_observer(&after);
     let result = after["messages"].as_array().unwrap().last().unwrap();
@@ -373,8 +373,8 @@ async fn only_enabled_chats_review_three_settled_groups_and_resume_without_repla
         let run = turn(&mut client, &session, "Check the fixture directory.").await;
         for response in [
             tool("w", "write", json!({"path":"note.txt","content":PRIVATE})),
-            tool("r", "read", json!({"path":"note.txt"})),
-            tool("l", "ls", json!({})),
+            silent_tool("r", "read", json!({"path":"note.txt"})),
+            silent_tool("l", "ls", json!({})),
         ] {
             let (mut stream, body) = wire(&listener).await;
             assert!(advertised(&body, "read"));
@@ -561,7 +561,7 @@ async fn one_follow_up_uses_the_result_of_a_tool_after_an_intervention() {
     let messages = parent["messages"].to_string();
     assert!(!messages.contains(REVIEW));
     assert_eq!(messages.matches(FOLLOW_UP).count(), 1);
-    let save = tool(
+    let save = silent_tool(
         "save",
         "write",
         json!({"path":"result","content":"Checked"}),
@@ -747,6 +747,10 @@ async fn a_chat_rename_keeps_the_same_observer_review_in_flight() {
     // A subsequent read waits for the rename's commit signal to publish.
     assert_eq!(get_run(&mut client, run.id).await.state, RunState::Running);
     say(&mut review, "ADVISE Check contrast.").await;
+    let (mut stream, parent) = wire(&listener).await;
+    let messages = parent["messages"].to_string();
+    assert!(messages.contains("Check contrast.") && messages.contains("Reply in visible text"));
+    say(&mut stream, "Use dark lettering for contrast.").await;
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
     assert_eq!(notes(&rows), ["Observer: Check contrast."]);
@@ -819,8 +823,8 @@ async fn observer_sees_ordered_edit_outcomes_but_only_the_parent_gets_the_refusa
     for response in [
         tool("read", "read", json!({"path":PATH})),
         delta(json!({"content":"I will apply the changes."}), Value::Null)
-            + &tool("first", "edit", first),
-        tool("second", "edit", stale),
+            + &silent_tool("first", "edit", first),
+        silent_tool("second", "edit", stale),
     ] {
         let (mut stream, parent) = wire(&listener).await;
         assert!(advertised(&parent, "edit"));
@@ -844,7 +848,7 @@ async fn observer_sees_ordered_edit_outcomes_but_only_the_parent_gets_the_refusa
         fs::read_to_string(&target).unwrap(),
         format!("{PRIVATE}\nsaved\n")
     );
-    reply(&mut stream, &tool("context", CONTEXT, json!({}))).await;
+    reply(&mut stream, &silent_tool("context", CONTEXT, json!({}))).await;
     let (mut stream, snapshot) = wire(&listener).await;
     check_outcomes(&snapshot);
     say(&mut stream, "QUIET").await;
@@ -977,10 +981,10 @@ async fn a_failed_memory_review_waits_for_an_edit_and_leaves_progress_and_final_
             .contains("Build name is Copper.")
     );
     // An unsupported call fails the review without granting tool access.
-    reply(&mut stream, &tool("bad", "write", json!({}))).await;
+    reply(&mut stream, &silent_tool("bad", "write", json!({}))).await;
     let (mut stream, parent) = wire(&listener).await;
     assert!(advertised(&parent, "read"));
-    reply(&mut stream, &tool("list", "ls", json!({}))).await;
+    reply(&mut stream, &silent_tool("list", "ls", json!({}))).await;
     let (mut stream, parent) = wire(&listener).await;
     assert!(advertised(&parent, "read"), "retried the unchanged edit");
     reply(&mut stream, &save("rename", "Violet")).await;
@@ -1076,6 +1080,10 @@ async fn a_deferred_memory_edit_and_a_final_answer_both_get_reviewed() {
             .contains("Test name is Violet.")
     );
     say(&mut stream, "MEMORY Keep this entry.").await;
+    let (mut stream, parent) = wire(&listener).await;
+    let messages = parent["messages"].to_string();
+    assert!(messages.contains("Include the name.") && messages.contains("Reply in visible text"));
+    say(&mut stream, "I saved the name Violet.").await;
     expect_completion(&mut client, &run, &listener).await;
     let rows = history(&mut client, run.branch_id).await;
     assert_eq!(
@@ -1086,7 +1094,9 @@ async fn a_deferred_memory_edit_and_a_final_answer_both_get_reviewed() {
         ]
     );
     assert!(
-        matches!(&rows.last().unwrap().payload, NodePayload::CustomMessage {kind, ..} if kind == OBSERVER_FINAL_KIND)
+        matches!(&rows.last().unwrap().payload, NodePayload::Message(message)
+            if message.role == Role::Assistant
+                && message.content == [ContentBlock::text("I saved the name Violet.")])
     );
     assert_eq!(invocations(&mut client, run.id).await.len(), 1);
     daemon.stop().await;
@@ -1094,19 +1104,21 @@ async fn a_deferred_memory_edit_and_a_final_answer_both_get_reviewed() {
 
 #[tokio::test]
 async fn steering_after_progress_advice_overtakes_the_pending_memory_review() {
-    Box::pin(steer_during_second_review(false)).await;
+    Box::pin(steer_during_second_review(false, false)).await;
 }
 
 #[tokio::test]
 async fn steering_after_final_advice_overtakes_the_pending_memory_review() {
-    Box::pin(steer_during_second_review(true)).await;
+    for ask_observer in [false, true] {
+        Box::pin(steer_during_second_review(true, ask_observer)).await;
+    }
 }
 
-async fn steer_during_second_review(finishing: bool) {
+async fn steer_during_second_review(finishing: bool, ask_observer: bool) {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    let (daemon, mut client) = fixture.start(&endpoint).await;
-    let session = fixture.session(&mut client).await;
+    let (daemon, mut client) = Box::pin(fixture.start(&endpoint)).await;
+    let session = Box::pin(fixture.session(&mut client)).await;
     enable(&mut client, session.id).await;
     let run = turn(&mut client, &session, "Remember the project.").await;
     if !finishing {
@@ -1121,13 +1133,13 @@ async fn steer_during_second_review(finishing: bool) {
     if finishing {
         let (_held, edit) = wire(&listener).await;
         check_observer(&edit);
-        queue_modes::queue(
+        Box::pin(queue_modes::queue(
             &mut client,
             &session,
             &run,
             QueuedInputKind::Steering,
             "Summarize.",
-        )
+        ))
         .await;
         let (mut stream, parent) = wire(&listener).await;
         assert!(advertised(&parent, "read"));
@@ -1144,16 +1156,30 @@ async fn steer_during_second_review(finishing: bool) {
             .to_string()
             .contains("Current memory excerpt")
     );
-    let request = "Add the date too.";
-    queue_modes::queue(
+    let request = if ask_observer {
+        "/observer What needs checking?"
+    } else {
+        "Add the date too."
+    };
+    Box::pin(queue_modes::queue(
         &mut client,
         &session,
         &run,
         QueuedInputKind::Steering,
         request,
-    )
+    ))
     .await;
+    if ask_observer {
+        let (mut stream, review) = wire(&listener).await;
+        check_observer(&review);
+        say(&mut stream, "REPLY The project name.").await;
+    }
     let (mut stream, parent) = wire(&listener).await;
+    assert!(
+        parent["messages"]
+            .to_string()
+            .contains("Reply in visible text")
+    );
     assert!(
         advertised(&parent, "read"),
         "review delayed steering at final={finishing}"

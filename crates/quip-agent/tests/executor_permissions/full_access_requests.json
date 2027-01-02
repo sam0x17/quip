@@ -311,7 +311,7 @@
       },
       {
         "role": "assistant",
-        "content": null,
+        "content": "Checking.",
         "tool_calls": [
           {
             "id": "call_<id>",

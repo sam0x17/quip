@@ -61,7 +61,17 @@ pub fn answer(text: &str) -> Reply {
     Reply::sse(vec![delta(json!({"content": text}), json!("stop")), done()])
 }
 
-/// A complete response that calls one tool.
+/// A parent reply with visible text before its first tool call.
+pub fn reply_then_tool(id: &str, name: &str, arguments: Value) -> Reply {
+    Reply::sse(vec![
+        text("Checking."),
+        tool_call(id, name, arguments),
+        finish("tool_calls"),
+        done(),
+    ])
+}
+
+/// A complete response that calls one tool without text.
 pub fn tool(id: &str, name: &str, arguments: Value) -> Reply {
     Reply::sse(vec![
         delta(

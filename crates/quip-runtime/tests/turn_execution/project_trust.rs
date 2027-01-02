@@ -1289,7 +1289,7 @@ async fn admitted_project_results_reach_a_claude_model_wrapped() {
     .await
     .unwrap();
 
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         MODEL,
         "toolu_note",
         NOTE_TOOL,

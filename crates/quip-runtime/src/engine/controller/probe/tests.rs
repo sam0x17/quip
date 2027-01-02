@@ -574,10 +574,12 @@ fn delta(value: Value, finish: Value) -> String {
 }
 
 fn tool_call(id: &str, name: &str, arguments: Value) -> String {
-    delta(
+    let reply = delta(json!({"content": "I'll read the notes."}), Value::Null);
+    let call = delta(
         json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}),
         json!("tool_calls"),
-    ) + "data: [DONE]\n\n"
+    );
+    reply + &call + "data: [DONE]\n\n"
 }
 
 fn answer(text: &str) -> String {

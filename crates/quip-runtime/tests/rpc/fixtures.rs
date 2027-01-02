@@ -124,7 +124,9 @@ async fn run(fixture: &Fixture, name: &str) -> Vec<Value> {
                     let tool = json!({"tool_calls":[{"index":0,"id":"read_1","type":"function","function":{
                         "name": "read", "arguments": json!({"path":"sample.txt"}).to_string()
                     }}]});
-                    let body = events::delta(tool, json!("tool_calls")) + "data: [DONE]\n\n";
+                    let body = quip_test_support::sse::text("I'll read the sample.")
+                        + &events::delta(tool, json!("tool_calls"))
+                        + "data: [DONE]\n\n";
                     let data = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()

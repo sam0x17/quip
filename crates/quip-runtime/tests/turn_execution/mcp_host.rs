@@ -385,7 +385,11 @@ async fn private_chat_cannot_schedule_gent_wakes_through_a_server_alias() {
     let (mut call, refused) = request(&listener).await;
     assert!(super::child_permissions::last_result(&refused).contains("Tool reported an error"));
     assert!(!calls.exists());
-    reply(&mut call, &tool("probe", "mcp__relay__probe", json!({}))).await;
+    reply(
+        &mut call,
+        &silent_tool("probe", "mcp__relay__probe", json!({})),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(fs::read_to_string(calls).unwrap(), "probe\n");
     reply(&mut call, &super::settings::stop()).await;
@@ -687,7 +691,7 @@ async fn gent_dashboard_refresh(
     let (mut call, _) = request(listener).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "remove",
             "mcp__relay__gent_wake_unschedule",
             json!({"name":"monitor"}),
@@ -792,7 +796,7 @@ async fn gent_registration_across_restart() {
     assert!(body.contains("A separate CLI process"));
     reply(
         &mut call,
-        &tool("identity", "mcp__relay__gent_identity", json!({})),
+        &silent_tool("identity", "mcp__relay__gent_identity", json!({})),
     )
     .await;
     let (mut call, identity) = request(&listener).await;
@@ -1273,12 +1277,12 @@ async fn a_per_chat_server_gives_a_child_its_own_process_and_id() {
     reply(&mut call, &tool("root-gent", "mcp__gent__probe", json!({}))).await;
     let (mut call, _) = request(&listener).await;
     let spawn = json!({"objective": "Probe the fixture.", "workspace": "shared"});
-    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("spawn", "agent_spawn", spawn)).await;
     let (mut call, _) = request(&listener).await;
     let child = list(&mut client, root.id).await.pop().unwrap();
     assert_eq!(child.permissions, AgentPermissions::FULL);
     let wait = json!({"kind": "child", "agent_id": child.id});
-    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", wait)).await;
 
     // The child sees only the per-chat server, through a process of its
     // own that names the child.
@@ -1291,14 +1295,14 @@ async fn a_per_chat_server_gives_a_child_its_own_process_and_id() {
     assert!(!offered(&from_child).contains(&"mcp__shared__probe".to_owned()));
     reply(
         &mut call,
-        &tool("child-gent", "mcp__gent__probe", json!({})),
+        &silent_tool("child-gent", "mcp__gent__probe", json!({})),
     )
     .await;
     // Nor can it call the root's connection to the other server.
     let (mut call, _) = request(&listener).await;
     reply(
         &mut call,
-        &tool("child-shared", "mcp__shared__probe", json!({})),
+        &silent_tool("child-shared", "mcp__shared__probe", json!({})),
     )
     .await;
     let (mut call, refused) = request(&listener).await;
@@ -1448,7 +1452,7 @@ async fn a_research_child_gets_no_per_chat_connection() {
     let (mut call, _) = request(&listener).await;
     let child = list(&mut client, root.id).await.pop().unwrap();
     let wait = json!({"kind": "child", "agent_id": child.id});
-    reply(&mut call, &tool("wait", "agent_wait", wait)).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", wait)).await;
 
     // MCP tools need full access, which a research workspace never has.
     let (mut call, from_child) = request(&listener).await;

@@ -4,83 +4,10 @@ use super::{
     Builder, ContentBlock, Kind, MAX_BLOCKS, MAX_SCAN_BYTES, TextBlobKind, Tone, Transcript,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
-use serde_json::Value;
+use quip_types::goal_report_label;
 
 const FENCE: &str = "```quip-goal";
 const JSON_FENCE: &str = "```json";
-
-// Match the controller's report shape. Ordinary JSON, code samples and
-// malformed submissions stay visible. No part of the journal is rewritten.
-fn report_label(body: &str, generic: bool) -> Option<String> {
-    fn strings(value: Option<&Value>) -> Option<usize> {
-        let Some(value) = value else { return Some(0) };
-        let entries = value.as_array()?;
-        entries
-            .iter()
-            .all(Value::is_string)
-            .then_some(entries.len())
-    }
-
-    let report: Value = serde_json::from_str(body).ok()?;
-    let object = report.as_object()?;
-    object.get("revision")?.as_u64()?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "revision" | "criteria" | "needs" | "limitations"
-        )
-    }) {
-        return None;
-    }
-    let needs = strings(object.get("needs"))?;
-    let limitations = strings(object.get("limitations"))?;
-    let mut checks = 0;
-    let mut cites_recent = false;
-    if let Some(criteria) = object.get("criteria").filter(|value| !value.is_null()) {
-        for (id, criterion) in criteria.as_object()? {
-            id.parse::<u64>().ok()?;
-            let criterion = criterion.as_object()?;
-            if criterion
-                .keys()
-                .any(|key| !matches!(key.as_str(), "assessment" | "checks"))
-            {
-                return None;
-            }
-            criterion.get("assessment")?.as_str()?;
-            checks += match criterion.get("checks") {
-                Some(Value::Object(recent)) if recent.len() == 1 => {
-                    // The controller accepts the last 1–32 settled shell checks.
-                    let last = recent.get("last")?.as_u64()?;
-                    if !(1..=32).contains(&last) {
-                        return None;
-                    }
-                    cites_recent = true;
-                    last as usize
-                }
-                exact => strings(exact)?,
-            };
-        }
-    } else if needs == 0 {
-        return None;
-    }
-    // Ordinary JSON examples stay visible. The recent-check notation
-    // identifies Quip reports even when a model uses a plain JSON fence.
-    if generic && (!cites_recent || needs != 0) {
-        return None;
-    }
-    let mut label = "Goal report".to_owned();
-    for (count, noun) in [
-        (checks, "check"),
-        (limitations, "limitation"),
-        (needs, "permission request"),
-    ] {
-        if count > 0 {
-            let plural = if count == 1 { "" } else { "s" };
-            label.push_str(&format!(" · {count} {noun}{plural}"));
-        }
-    }
-    Some(label)
-}
 
 /// Only fold consecutive, terminal report fences. A marker inside a
 /// Markdown example is part of that outer code block. While streaming,
@@ -113,7 +40,7 @@ fn split<'a>(text: &'a str, partial: Option<&str>) -> Option<(&'a str, &'a str, 
             .strip_prefix('\n')
             .and_then(|body| body.strip_suffix("\n```"))
         {
-            report_label(body, fence == JSON_FENCE)
+            goal_report_label(body, fence == JSON_FENCE)
         } else if fence == FENCE
             && !content.contains("\n```")
             && (content.is_empty() || content.trim_start().starts_with('{'))
@@ -157,9 +84,7 @@ impl Builder {
                     kind: TextBlobKind::Text,
                     ..
                 } => {
-                    let clipped = source.byte_length > preview.len() as u64
-                        && preview.contains("\"revision\"")
-                        && (preview.contains("\"criteria\"") || preview.contains("\"needs\""));
+                    let clipped = quip_types::clipped_goal_report(preview, source.byte_length);
                     split(preview, clipped.then_some("Goal report preview"))
                 }
                 _ => None,

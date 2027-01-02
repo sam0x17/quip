@@ -508,7 +508,9 @@ async fn delayed_session_reader_keeps_the_next_answer_after_the_tool() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(root.path().join("sample.txt"), "fixture contents").unwrap();
     let server = FakeServer::start(json!({})).await;
-    let tool = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_1","type":"function","function":{
+    let preamble = "I will read the file.";
+    let tool = json!({"choices":[{"index":0,"delta":{"content":preamble,"tool_calls":[{
+        "index":0,"id":"read_1","type":"function","function":{
         "name":"read","arguments":json!({"path":"sample.txt"}).to_string()
     }}]},"finish_reason":"tool_calls"}]});
     server
@@ -556,6 +558,11 @@ async fn delayed_session_reader_keeps_the_next_answer_after_the_tool() {
         .iter()
         .position(|row| row["type"] == "tool_execution_end")
         .unwrap();
+    assert!(
+        records[..tool_end]
+            .iter()
+            .any(|row| row["type"] == "message_end" && row.to_string().contains(preamble))
+    );
     assert!(
         records[..tool_end]
             .iter()

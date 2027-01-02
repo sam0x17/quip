@@ -1256,6 +1256,9 @@ pub fn check_request_clock(body: &mut Value) {
         let Some((message, stamp)) = text.rsplit_once("[Quip current time ") else {
             return false;
         };
+        let stamp = stamp
+            .strip_suffix("\n[Quip] Reply in visible text before tools. Answer the user directly or state how you are addressing the review.")
+            .unwrap_or(stamp);
         let stamp = if let Some((clock, reply)) =
             stamp.split_once("\n[Quip] The user spoke while you were working. ")
         {

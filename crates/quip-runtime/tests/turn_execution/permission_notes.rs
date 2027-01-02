@@ -193,7 +193,7 @@ async fn a_widening_during_a_goal_attempt_is_noted_in_its_next_request() {
     assert!(first.to_string().contains(objective));
     assert!(system_prompt(&first).contains(RESEARCH_SECTION));
     set_permissions(&store, AgentPermissions::FULL);
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, second) = request(&listener).await;
     assert!(advertised(&second, "write"));
     assert!(!system_prompt(&second).contains("Agent permissions"));
@@ -203,7 +203,7 @@ async fn a_widening_during_a_goal_attempt_is_noted_in_its_next_request() {
     assert!(result.ends_with(&format!("\n{WIDENED}")), "{result}");
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "goal-write",
             "write",
             json!({"path":"summary.txt","content":"One line.\n"}),

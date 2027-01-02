@@ -1029,7 +1029,7 @@ async fn a_file_change_keeps_work_moving_and_requires_a_real_verification_receip
     let (mut call, _) = request(&listener).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "write-fixture",
             "write",
             json!({
@@ -1195,7 +1195,7 @@ async fn a_file_write_before_a_transient_failure_resets_the_goal_streak() {
     let (mut call, _) = request(&listener).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "write-fixture",
             "write",
             json!({"path": "summary.txt", "content": "The result was 42."}),
@@ -1473,7 +1473,22 @@ async fn a_goal_recovers_automatically_with_steering_on_the_same_lease() {
     assert_eq!(body.to_string().matches(steering).count(), 1);
     assert!(!body.to_string().contains("discard the unfinished response"));
     assert!(body.to_string().contains("smaller steps"));
-    say(&mut next, &completion("Checked the fixture's result.", &[])).await;
+    let path = "unanswered.txt";
+    reply(
+        &mut next,
+        &silent_tool("blocked", "write", json!({"path":path, "content":"wrong"})),
+    )
+    .await;
+    let (mut corrected, body) = memory::wire(&listener).await;
+    assert!(body.to_string().contains("Reply in visible text"));
+    assert_eq!(body.to_string().matches(steering).count(), 1);
+    assert!(!fixture.cwd.join(path).exists());
+    assert!(invocations(&mut client, lease.run_id).await.is_empty());
+    say(
+        &mut corrected,
+        &completion("Checked the fixture's result.", &[]),
+    )
+    .await;
     await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
     daemon.stop().await;
 }
@@ -1960,7 +1975,7 @@ read release < gate && echo gate-released
     submit(&mut client, &spec).await;
     let (mut call, _) = request(&listener).await;
     let args = json!({"command": "check", "background": true, "timeout": 30});
-    reply(&mut call, &tool("check", "bash", args)).await;
+    reply(&mut call, &silent_tool("check", "bash", args)).await;
     let (mut call, _) = request(&listener).await;
     say(&mut call, "The check is running.").await;
     let first = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
@@ -2035,14 +2050,18 @@ async fn a_recheck_after_no_progress_keeps_feedback_and_cites_only_fresh_calls()
     let path = "private-fixture.txt";
     reply(
         &mut call,
-        &tool("write", "write", json!({"path":path, "content":"42"})),
+        &silent_tool("write", "write", json!({"path":path, "content":"42"})),
     )
     .await;
     let (mut call, _) = request(&listener).await;
     // A formatter can invalidate the version captured by the write tool.
     fs::write(fixture.cwd.join(path), "42\n").unwrap();
     let old = "cd . && test -f private-fixture.txt";
-    reply(&mut call, &tool("old", "bash", json!({"command":old}))).await;
+    reply(
+        &mut call,
+        &silent_tool("old", "bash", json!({"command":old})),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     say(&mut call, &completion("Checked.", &[old])).await;
 
@@ -2092,9 +2111,17 @@ async fn a_recheck_after_no_progress_keeps_feedback_and_cites_only_fresh_calls()
     assert!(system.contains("Earlier attempts do not count"));
     assert!(!system.contains(path));
     let last = "cd . && test -s private-fixture.txt";
-    reply(&mut call, &tool("first", "bash", json!({"command":old}))).await;
+    reply(
+        &mut call,
+        &silent_tool("first", "bash", json!({"command":old})),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
-    reply(&mut call, &tool("second", "bash", json!({"command":last}))).await;
+    reply(
+        &mut call,
+        &silent_tool("second", "bash", json!({"command":last})),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     // Real local models sometimes use a standard JSON fence for this exact report.
     say(&mut call, &report(2).replace("quip-goal", "json")).await;
@@ -2130,7 +2157,7 @@ async fn a_check_before_pause_cannot_verify_the_resumed_attempt_on_the_same_run(
     let (mut call, _) = request(&listener).await;
     reply(
         &mut call,
-        &tool("before", "bash", json!({"command":"test 42 = 42"})),
+        &silent_tool("before", "bash", json!({"command":"test 42 = 42"})),
     )
     .await;
     let (pending, _) = request(&listener).await;
@@ -2169,7 +2196,7 @@ async fn a_check_before_pause_cannot_verify_the_resumed_attempt_on_the_same_run(
     );
     reply(
         &mut call,
-        &tool("after", "bash", json!({"command":"test 42 = 42"})),
+        &silent_tool("after", "bash", json!({"command":"test 42 = 42"})),
     )
     .await;
     let (mut call, _) = request(&listener).await;
@@ -2190,7 +2217,7 @@ async fn a_partial_command_citation_is_rejected_then_an_exact_recheck_succeeds()
     let (mut first, _) = request(&listener).await;
     reply(
         &mut first,
-        &tool("combined", "bash", json!({"command":"pwd; test 42 = 42"})),
+        &silent_tool("combined", "bash", json!({"command":"pwd; test 42 = 42"})),
     )
     .await;
     let (mut report, _) = request(&listener).await;
@@ -2205,7 +2232,7 @@ async fn a_partial_command_citation_is_rejected_then_an_exact_recheck_succeeds()
     );
     reply(
         &mut retry,
-        &tool("recheck", "bash", json!({"command":"test 42 = 42"})),
+        &silent_tool("recheck", "bash", json!({"command":"test 42 = 42"})),
     )
     .await;
     let (mut corrected, body) = request(&listener).await;

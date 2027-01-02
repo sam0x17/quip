@@ -261,10 +261,13 @@ async fn occupy(
     let spawn = json!({"index":0,"id":"inspect","type":"function","function":{
         "name":"agent_spawn","arguments":json!({"objective":B,"workspace":"research"}).to_string()
     }});
+    let reply = json!({"choices":[{"index":0,"delta":{"content":"I'll ask for a review."}}]});
     let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":[spawn]},"finish_reason":"tool_calls"}]});
     initial
         .respond
-        .send(Some(format!("data: {chunk}\n\ndata: [DONE]\n\n")))
+        .send(Some(format!(
+            "data: {reply}\n\ndata: {chunk}\n\ndata: [DONE]\n\n"
+        )))
         .unwrap();
 
     // The parent's next inference and its first child may arrive in either order.

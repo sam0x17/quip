@@ -89,7 +89,7 @@ async fn tui_survives_daemon_sigkill_and_shows_the_interrupted_turn() {
 async fn a_new_message_after_a_crashed_mutation_keeps_its_result_unknown() {
     let dirs = RuntimeDirs::new("pty-tool");
     let provider = FakeProvider::start(vec![
-        sse::tool(
+        sse::reply_then_tool(
             "once",
             "bash",
             serde_json::json!({"command":"echo unexpected > marker"}),
@@ -166,6 +166,7 @@ async fn enter_after_a_lost_shell_receipt_never_replays_the_effect_or_its_siblin
         .collect::<Vec<_>>();
     let provider = FakeProvider::start(vec![
         Reply::sse(vec![
+            sse::text("I will run both commands."),
             sse::delta(json!({"tool_calls": calls}), json!("tool_calls")),
             sse::done(),
         ]),

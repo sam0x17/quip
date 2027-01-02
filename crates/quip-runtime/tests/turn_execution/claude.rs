@@ -369,7 +369,7 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     // The credential comes from Claude Code's settings file; a tool that
     // reads that file returns it redacted.
     let settings_path = claude_settings.to_str().unwrap().to_owned();
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         "claude-opus-5-5",
         "toolu_read",
         "read",
@@ -594,7 +594,7 @@ async fn turning_claude_off_stops_a_running_turn_at_its_next_request() {
     // The first reply asks for a tool, late enough to turn Claude off
     // while the request is open; the second must never be requested.
     claude.push(
-        anthropic::tool_use(
+        anthropic::text_then_tool_use(
             "claude-opus-5-5",
             "toolu_read",
             "read",
@@ -663,7 +663,7 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     )
     .await
     .unwrap();
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         "claude-opus-5-5",
         "toolu_spawn",
         "agent_spawn",
@@ -938,7 +938,7 @@ async fn a_claude_chats_env_output_names_its_credential_without_the_value() {
     change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
         .await
         .unwrap();
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         "claude-opus-5-5",
         "toolu_env",
         "bash",
@@ -1081,7 +1081,7 @@ async fn an_api_key_helper_fills_the_slots_and_its_value_is_redacted() {
         "authentication_error",
         "invalid x-api-key",
     ));
-    claude.push(anthropic::tool_use(
+    claude.push(anthropic::text_then_tool_use(
         "claude-opus-5-5",
         "toolu_read",
         "read",
@@ -1865,7 +1865,11 @@ async fn delegate_to_fable(decision: Option<bool>) {
             .into_iter()
             .enumerate()
             {
-                reply(&mut next, &tool(&format!("again-{index}"), name, arguments)).await;
+                reply(
+                    &mut next,
+                    &silent_tool(&format!("again-{index}"), name, arguments),
+                )
+                .await;
                 let review = bounded(async {
                     loop {
                         let ServerResult::MailboxSummary(view) = ask(&mut client, poll()).await
@@ -1924,7 +1928,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
         claude.push(anthropic::text("claude-fable-5-1", "Revision verified."));
         reply(
             &mut next,
-            &tool(
+            &silent_tool(
                 "approved-again",
                 "agent_follow_up",
                 json!({"agent_id":child.id, "objective":task}),

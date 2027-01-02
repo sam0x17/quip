@@ -35,7 +35,7 @@ async fn parent_reads_live_progress_then_pages_the_finished_child_without_waking
     let progress = format!("Checking rows. {} Last row verified.", "12345 ".repeat(210));
     let response = delta(json!({"reasoning_content": PRIVATE}), Value::Null)
         + &delta(json!({"content": progress}), Value::Null)
-        + &tool("look", "read", json!({"path":FILE}));
+        + &silent_tool("look", "read", json!({"path":FILE}));
     reply(&mut call, &response).await;
 
     // Hold the next inference open so the parent sees the work before the report.
@@ -134,7 +134,7 @@ async fn a_sibling_cannot_inspect_an_agent_and_the_parent_cannot_mix_their_curso
     let (mut call, _) = request(&listener).await;
     let active = active_run(&mut client, sibling.id).await;
     let args = json!({"agent_id":finished.id});
-    reply(&mut call, &tool("sibling", "read_history", args)).await;
+    reply(&mut call, &silent_tool("sibling", "read_history", args)).await;
     let (mut call, body) = request(&listener).await;
     assert!(from_child(&body));
     assert!(!known_refusal(&mut client, active.id).await.contains(RESULT));
@@ -148,7 +148,7 @@ async fn a_sibling_cannot_inspect_an_agent_and_the_parent_cannot_mix_their_curso
         ("message", json!({"agent_id":sibling.id, "id":report.id})),
         ("cursor", json!({"agent_id":sibling.id, "before":report.id})),
     ] {
-        reply(&mut call, &tool(id, "read_history", args)).await;
+        reply(&mut call, &silent_tool(id, "read_history", args)).await;
         let (next, body) = request(&listener).await;
         call = next;
         assert!(!from_child(&body));

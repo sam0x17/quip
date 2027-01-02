@@ -204,3 +204,86 @@ pub struct GoalWorkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<String>,
 }
+
+/// A clipped preview of a goal report may be missing its closing fence.
+/// Both the transcript and reply validation must recognize this case.
+pub fn clipped_goal_report(preview: &str, bytes: u64) -> bool {
+    bytes > preview.len() as u64
+        && preview.contains("\"revision\"")
+        && (preview.contains("\"criteria\"") || preview.contains("\"needs\""))
+}
+
+/// Match the controller's report shape. Ordinary JSON, code samples and
+/// malformed submissions stay visible. No part of the journal is rewritten.
+pub fn goal_report_label(body: &str, generic: bool) -> Option<String> {
+    use serde_json::Value;
+
+    fn strings(value: Option<&Value>) -> Option<usize> {
+        let Some(value) = value else { return Some(0) };
+        let entries = value.as_array()?;
+        entries
+            .iter()
+            .all(Value::is_string)
+            .then_some(entries.len())
+    }
+
+    let report: Value = serde_json::from_str(body).ok()?;
+    let object = report.as_object()?;
+    object.get("revision")?.as_u64()?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "revision" | "criteria" | "needs" | "limitations"
+        )
+    }) {
+        return None;
+    }
+    let needs = strings(object.get("needs"))?;
+    let limitations = strings(object.get("limitations"))?;
+    let mut checks = 0;
+    let mut cites_recent = false;
+    if let Some(criteria) = object.get("criteria").filter(|value| !value.is_null()) {
+        for (id, criterion) in criteria.as_object()? {
+            id.parse::<u64>().ok()?;
+            let criterion = criterion.as_object()?;
+            if criterion
+                .keys()
+                .any(|key| !matches!(key.as_str(), "assessment" | "checks"))
+            {
+                return None;
+            }
+            criterion.get("assessment")?.as_str()?;
+            checks += match criterion.get("checks") {
+                Some(Value::Object(recent)) if recent.len() == 1 => {
+                    // The controller accepts the last 1–32 settled shell checks.
+                    let last = recent.get("last")?.as_u64()?;
+                    if !(1..=32).contains(&last) {
+                        return None;
+                    }
+                    cites_recent = true;
+                    last as usize
+                }
+                exact => strings(exact)?,
+            };
+        }
+    } else if needs == 0 {
+        return None;
+    }
+    // Ordinary JSON examples stay visible. The recent-check notation
+    // identifies Quip reports even when a model uses a plain JSON fence.
+    if generic && (!cites_recent || needs != 0) {
+        return None;
+    }
+    let mut label = "Goal report".to_owned();
+    for (count, noun) in [
+        (checks, "check"),
+        (limitations, "limitation"),
+        (needs, "permission request"),
+    ] {
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            label.push_str(&format!(" · {count} {noun}{plural}"));
+        }
+    }
+    Some(label)
+}

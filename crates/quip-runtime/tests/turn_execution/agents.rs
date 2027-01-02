@@ -395,7 +395,7 @@ fn assert_research_tools(request: &Value) {
 async fn ask_parent(stream: &mut TcpStream, parent: SessionId) {
     reply(
         stream,
-        &tool(
+        &silent_tool(
             "question",
             "agent_send",
             json!({
@@ -409,7 +409,7 @@ async fn ask_parent(stream: &mut TcpStream, parent: SessionId) {
 async fn wait_for_answer(stream: &mut TcpStream, correlation: MailId) {
     reply(
         stream,
-        &tool(
+        &silent_tool(
             "answer-wait",
             "agent_wait",
             json!({
@@ -423,7 +423,7 @@ async fn wait_for_answer(stream: &mut TcpStream, correlation: MailId) {
 pub(super) async fn wait_for_child(stream: &mut TcpStream, child: AgentId, id: &str) {
     reply(
         stream,
-        &tool(
+        &silent_tool(
             id,
             "agent_wait",
             json!({"kind": "child", "agent_id": child}),
@@ -554,7 +554,7 @@ async fn coordinated_exchange(with_goal: bool) {
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "answer",
             "agent_send",
             json!({
@@ -579,7 +579,7 @@ async fn coordinated_exchange(with_goal: bool) {
     let last_run = active_run(&mut client, parent.id).await;
     reply(
         &mut call,
-        &tool("result", "agent_result", json!({"agent_id":child.id})),
+        &silent_tool("result", "agent_result", json!({"agent_id":child.id})),
     )
     .await;
     let (mut call, body) = request(&listener).await;
@@ -915,7 +915,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
 
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "too-deep",
             "agent_spawn",
             json!({"objective":"Inspect the fixture"}),
@@ -938,7 +938,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     });
     reply(
         &mut call,
-        &tool("stale-read", "read", json!({"path":"private.txt"})),
+        &silent_tool("stale-read", "read", json!({"path":"private.txt"})),
     )
     .await;
     let (mut call, restricted) = request(&provider).await;
@@ -948,7 +948,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     update_agents(&store, |agents| agents.permissions = AgentPermissions::FULL);
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "above-child-ceiling",
             "write",
             json!({"path":"child.txt","content":"surprise"}),
@@ -1176,7 +1176,7 @@ async fn cancel_running_child(stop_active: bool) {
     let active = active_run(&mut client, child.id).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "grandchild",
             "agent_spawn",
             json!({
@@ -1355,7 +1355,7 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
     );
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "full",
             "agent_send",
             json!({"recipient": child.id, "kind": "update", "body": "One more note."}),
@@ -1435,7 +1435,7 @@ async fn spawn_over_the_fan_out_limit_is_a_refusal() {
     let spawn = json!({"objective": "Find the fixture value", "workspace": "research"});
     reply(&mut call, &tool("first", "agent_spawn", spawn.clone())).await;
     let (mut call, _) = request(&listener).await;
-    reply(&mut call, &tool("second", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("second", "agent_spawn", spawn)).await;
     let (mut call, body) = request(&listener).await;
     let refusal = known_refusal(&mut client, run.id).await;
     assert_eq!(
@@ -1692,7 +1692,7 @@ async fn spawn_research_child(
 async fn answer_child(stream: &mut TcpStream, child: AgentId, question: MailId) {
     reply(
         stream,
-        &tool(
+        &silent_tool(
             "answer",
             "agent_send",
             json!({
@@ -1723,7 +1723,11 @@ async fn an_answer_without_a_recipient_goes_to_its_question() {
     assert!(!from_child(&body));
     let run = active_run(&mut client, parent.id).await;
     let unaddressed = json!({"kind": "update", "body": "Working on it."});
-    reply(&mut call, &tool("unaddressed", "agent_send", unaddressed)).await;
+    reply(
+        &mut call,
+        &silent_tool("unaddressed", "agent_send", unaddressed),
+    )
+    .await;
     let (mut call, _) = request(&listener).await;
     assert_eq!(
         known_refusal(&mut client, run.id).await,
@@ -1731,7 +1735,7 @@ async fn an_answer_without_a_recipient_goes_to_its_question() {
     );
     // An answer that names neither answers the only open question.
     let answer = json!({"kind": "answer", "body": ANSWER});
-    reply(&mut call, &tool("answer", "agent_send", answer)).await;
+    reply(&mut call, &silent_tool("answer", "agent_send", answer)).await;
     let (mut call, _) = request(&listener).await;
     say(&mut call, "Answered the child.").await;
     assert_eq!(
@@ -1777,7 +1781,7 @@ async fn ask_and_wait_with_one_active_run() {
         "workspace": "shared",
         "permissions": {"shell": true}
     });
-    reply(&mut call, &tool("check", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("check", "agent_spawn", spawn)).await;
     let (mut call, body) = request(&listener).await;
     assert_research_tools(&body);
     assert_refused(&mut client, run.id, "agent_spawn", ("shell", "assignment")).await;
@@ -2050,7 +2054,7 @@ async fn informal_reply(typed: bool) {
     } else {
         reply(
             &mut call,
-            &tool(
+            &silent_tool(
                 "informal",
                 "agent_send",
                 json!({
@@ -2302,7 +2306,7 @@ async fn agent_list_shows_the_selected_model_and_effort_for_a_completed_child() 
     )
     .await;
 
-    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    reply(&mut call, &silent_tool("list", "agent_list", json!({}))).await;
     let (call, body) = request(&listener).await;
     let results = super::child_permissions::call_results(&body);
     let entries: Vec<Value> = serde_json::from_str(results.last().unwrap()).unwrap();
@@ -2346,7 +2350,7 @@ async fn a_live_redirect_replaces_the_delegated_task_before_the_next_request() {
     for task in ["Inspect the second fixture.", current] {
         user_mail(&mut client, (parent.id, child.id), MailKind::Redirect, task).await;
     }
-    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    reply(&mut call, &silent_tool("list", "agent_list", json!({}))).await;
     let (mut call, second) = request(&listener).await;
     let updated = system(&second);
     assert_eq!(updated.matches(override_text).count(), 1);
@@ -2514,7 +2518,7 @@ async fn mail_after_the_report(
         assert_model_mail(&request, body, AgentMailOrigin::User);
     }
     if look {
-        reply(&mut call, &tool("look", "ls", json!({}))).await;
+        reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
         call = next_child_request(&listener).await.0;
     }
     say(&mut call, answer).await;
@@ -2563,7 +2567,7 @@ async fn result_mail_is_the_recorded_result() {
     let (mut call, _) = next_child_request(&listener).await;
     reply(
         &mut call,
-        &tool(
+        &silent_tool(
             "result",
             "agent_send",
             json!({"recipient": parent.id, "kind": "result", "body": REPORT}),
@@ -2773,7 +2777,8 @@ async fn repeating_a_child_wait_after_an_update_yields_without_another_model_req
     assert_eq!(summary.active_agents[0].agent_id, child.id);
     assert_eq!(summary.active_agents[0].context_tokens, Some(65_536));
     user_mail(&mut client, (child.id, root.id), MailKind::Update, UPDATE).await;
-    wait_for_child(&mut call, child.id, "first").await;
+    let wait = json!({"kind":"child", "agent_id":child.id});
+    reply(&mut call, &tool("first", "agent_wait", wait)).await;
     let (mut call, body) = request(&listener).await;
     assert_model_mail(&body, UPDATE, AgentMailOrigin::User);
     assert_eq!(active_run(&mut client, root.id).await.id, run.id);
@@ -2863,7 +2868,7 @@ async fn reading_a_redirect_retires_earlier_result_mail() {
         let (daemon, mut client) = fixture.start(&endpoint).await;
         let parent = fixture.session(&mut client).await;
         let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
-        let report = tool(
+        let report = silent_tool(
             "result",
             "agent_send",
             json!({"recipient": parent.id, "kind": "result", "body": REPORT}),
@@ -2939,7 +2944,7 @@ async fn a_redirect_read_during_a_reply_replaces_the_report() {
         REDIRECT,
     )
     .await;
-    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    reply(&mut call, &silent_tool("look", "ls", json!({}))).await;
     let (mut call, body) = next_child_request(&listener).await;
     assert_model_redirect(body, REDIRECT);
     say(&mut call, REOPENED).await;
@@ -2979,7 +2984,7 @@ async fn clarifying_question_inside_a_reply(wait: bool) {
     let (mut call, body) = next_child_request(&listener).await;
     assert_model_mail(&body, question, AgentMailOrigin::User);
     let clarify = json!({"recipient": parent.id, "kind": "question", "body": CLARIFY});
-    reply(&mut call, &tool("clarify", "agent_send", clarify)).await;
+    reply(&mut call, &silent_tool("clarify", "agent_send", clarify)).await;
     let (mut call, _) = next_child_request(&listener).await;
     let clarify = inbox(&mut client, parent.id).await.pop().unwrap();
     assert_eq!(clarify.item.mail.body, CLARIFY);
@@ -3135,7 +3140,7 @@ fn concurrent_config(endpoint: &str) -> ExecutionConfig {
 }
 
 fn send_call(id: &str, arguments: Value) -> String {
-    tool(id, "agent_send", arguments)
+    silent_tool(id, "agent_send", arguments)
 }
 
 async fn root_is_idle(client: &mut Client, listener: &TcpListener, root: SessionId) {
@@ -3673,7 +3678,7 @@ async fn status_mail_replaces_children_settled_prose() {
     // The child delegates in turn and ends its turn awaiting that work.
     let (mut call, _) = request(&listener).await;
     let spawn = json!({"objective": "Inspect the fixture.", "workspace": "research"});
-    reply(&mut call, &tool("grandchild", "agent_spawn", spawn)).await;
+    reply(&mut call, &silent_tool("grandchild", "agent_spawn", spawn)).await;
     let (mut call, _) = request(&listener).await;
     say(&mut call, "Delegated the inspection.").await;
     let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;

@@ -983,7 +983,7 @@ fn text_of(message: &Value) -> String {
 /// What the fake model does with a request.
 enum Step {
     Hold,
-    Call(&'static str, Value),
+    Call(&'static str, Value, bool),
     Say(&'static str),
 }
 
@@ -1028,7 +1028,8 @@ fn decide(body: &Value) -> Step {
             })
             .count();
         if let Some((name, arguments)) = plan.into_iter().nth(made) {
-            return Step::Call(name, arguments);
+            let reply = made == 0 && messages[anchor]["role"] == "user";
+            return Step::Call(name, arguments, reply);
         }
     }
     Step::Say("Done.")
@@ -1077,11 +1078,14 @@ fn answer(mut stream: TcpStream, requests: &Mutex<Vec<Request>>, hold: &(Mutex<H
             );
             event(json!({"content": "Held."}), "stop")
         }
-        Step::Call(name, arguments) => event(
-            json!({"tool_calls": [{"index": 0, "id": "check", "type": "function",
-                "function": {"name": name, "arguments": arguments.to_string()}}]}),
-            "tool_calls",
-        ),
+        Step::Call(name, arguments, reply) => {
+            let mut delta = json!({"tool_calls": [{"index": 0, "id": "check", "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}}]});
+            if reply {
+                delta["content"] = json!("I will check the environment.");
+            }
+            event(delta, "tool_calls")
+        }
         Step::Say(text) => event(json!({"content": text}), "stop"),
     };
     let response = format!(

@@ -665,6 +665,15 @@ pub enum ObserverEdit {
     FlaggedRequest,
 }
 
+/// The source of an unanswered delivery. A scheduled goal may provide its
+/// own user-role objective, but its observer feedback always needs a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    User,
+    Observer,
+}
+
 /// What Quip adds to a compaction checkpoint beside the model's summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNotes {
@@ -689,6 +698,10 @@ pub struct CheckpointNotes {
     /// ordinary mailbox recap, which has a different lifetime.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pending_replies: String,
+    /// A native user message or actionable Observer note still awaits a
+    /// visible reply. Only needed when the checkpoint covers the delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_due: Option<ReplySource>,
     /// A kept agent mail node too large to keep whole, which is shown as
     /// excerpts. `agent_mail_read` returns its messages in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -782,4 +795,16 @@ impl NodePayload {
             })
         )
     }
+}
+
+/// Whether text contains something besides whitespace, controls and
+/// invisible Unicode formatting or default-ignorable characters.
+pub fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && c != '\u{2800}' // blank braille cell
+            && !crate::tool_target::is_format(c)
+            && !crate::protocol::is_default_ignorable(c)
+    })
 }

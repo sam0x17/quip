@@ -425,7 +425,7 @@ pub(super) fn position(request: &Value, text: &str) -> Option<usize> {
 async fn mail_reaches_the_request_after_the_current_tool_group() {
     let server = FakeServer::start(vec![
         tool_reply("list", "agent_list", json!({})),
-        tool_reply("list-again", "agent_list", json!({})),
+        silent_tool_reply("list-again", "agent_list", json!({})),
         answer("Both questions are noted."),
     ])
     .await;
@@ -767,7 +767,7 @@ async fn agent_mail_read_returns_full_bodies() {
     let (report, stranger) = (MailId::new(), MailId::new());
     let server = FakeServer::start(vec![
         tool_reply("read", "agent_mail_read", json!({"mail": [report]})),
-        tool_reply("stranger", "agent_mail_read", json!({"mail": [stranger]})),
+        silent_tool_reply("stranger", "agent_mail_read", json!({"mail": [stranger]})),
         answer("The cache is stale."),
     ])
     .await;

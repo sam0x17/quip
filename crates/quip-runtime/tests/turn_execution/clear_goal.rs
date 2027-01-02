@@ -20,7 +20,7 @@ async fn cold_read(
         agent_id: child.id,
         timeout_seconds: Some(3600),
     };
-    reply(&mut call, &tool("wait", "agent_wait", json!(wait))).await;
+    reply(&mut call, &silent_tool("wait", "agent_wait", json!(wait))).await;
     assert_eq!(
         finished_run(client, chat.id).await.state,
         RunState::Completed
@@ -178,7 +178,7 @@ async fn a_held_child_question_reports_once_to_the_goal_and_stays_quiet_after_cl
     goals::submit(&mut client, &start).await;
     let (mut call, _) = request(&listener).await;
     let follow = json!({"agent_id": child.id, "question": QUESTION});
-    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
+    reply(&mut call, &silent_tool("ask", "agent_follow_up", follow)).await;
     let (mut call, _) = request(&listener).await;
     let question = newest_mail(&mut client, child.id).await.item.mail;
     assert_eq!(question.body, QUESTION);

@@ -768,6 +768,58 @@ async fn prepare(
     .await
 }
 
+#[test]
+fn a_covered_request_still_needs_a_reply_after_repeated_checkpoints() {
+    use quip_types::ReplySource::{Observer, User};
+    for (delivery, source) in [
+        (message(Role::User, "What happened?"), User),
+        (observer_note("Observer: Answer the question."), Observer),
+        (
+            observer_note("Observer intervention: Correct the answer."),
+            Observer,
+        ),
+    ] {
+        let mut nodes = Vec::new();
+        append(&mut nodes, delivery);
+        for _ in 0..2 {
+            let history = project_native(&nodes).unwrap();
+            let plan = plan(&history, None);
+            assert_eq!(plan.first_kept, None);
+            let saved = assemble_review_checkpoint(plan, "Earlier work.", &[]).unwrap();
+            let payload = saved.into_payload();
+            let mut imported = Vec::new();
+            append(
+                &mut imported,
+                quip_store::without_system_prompt(payload.clone()),
+            );
+            assert_eq!(
+                pending_text_reply(&project_native(&imported).unwrap()),
+                None
+            );
+            append(&mut nodes, payload);
+            assert_eq!(
+                pending_text_reply(&project_native(&nodes).unwrap()),
+                Some((0, source))
+            );
+        }
+        append(&mut nodes, message(Role::Assistant, "The test passed."));
+        assert_eq!(pending_text_reply(&project_native(&nodes).unwrap()), None);
+    }
+}
+
+#[test]
+fn a_checkpoint_keeps_a_direct_observer_answer_with_its_question() {
+    let mut nodes = Vec::new();
+    append(&mut nodes, message(Role::User, "/observer Any problems?"));
+    append(&mut nodes, observer_note("Observer: Recheck the tests."));
+    let history = project_native(&nodes).unwrap();
+    let plan = plan(&history, None);
+    assert_eq!(plan.first_kept, None);
+    let saved = assemble_review_checkpoint(plan, "Earlier work.", &[]).unwrap();
+    append(&mut nodes, saved.into_payload());
+    assert_eq!(pending_text_reply(&project_native(&nodes).unwrap()), None);
+}
+
 #[tokio::test]
 async fn short_review_keeps_a_tail_and_verifies_standing_rules_without_another_request() {
     let mut nodes = Vec::new();

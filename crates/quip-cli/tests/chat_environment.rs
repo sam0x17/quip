@@ -169,7 +169,8 @@ fn fake_model(listener: TcpListener) -> thread::JoinHandle<Vec<Value>> {
     thread::spawn(move || {
         let stream = accept(&listener);
         let first = read_request(&stream);
-        let call = json!({"tool_calls": [{"index": 0, "id": "call_env", "type": "function",
+        let call = json!({"content": "I will print the chat ID.", "tool_calls": [{
+            "index": 0, "id": "call_env", "type": "function",
             "function": {"name": "bash", "arguments": json!({"command": PRINT_ID}).to_string()}}]});
         respond(stream, &[chunk(call, json!("tool_calls"))]);
         let stream = accept(&listener);
@@ -368,7 +369,8 @@ fn reporting_model(listener: TcpListener) -> mpsc::Receiver<String> {
         loop {
             let stream = accept(&listener);
             read_request(&stream);
-            let call = json!({"tool_calls": [{"index": 0, "id": "call_report", "type": "function",
+            let call = json!({"content": "I will check the environment.", "tool_calls": [{
+                "index": 0, "id": "call_report", "type": "function",
                 "function": {"name": "bash", "arguments": json!({"command": REPORT}).to_string()}}]});
             respond(stream, &[chunk(call, json!("tool_calls"))]);
             let stream = accept(&listener);

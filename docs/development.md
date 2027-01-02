@@ -166,7 +166,8 @@ Run the observer cases against the loopback provider and disposable chat
 store. These tests register no external MCP server.
 
 ```sh
-cargo test --all-features -p quip-runtime --test turn_execution observer::
+cargo test --all-features -p quip-runtime --test turn_execution observer:: reply_first::
+cargo test --all-features -p quip-agent --lib compaction::reply:: a_covered_request a_checkpoint_keeps_a_direct_observer
 cargo test --all-features -p quip-runtime --test journal_roundtrip observer
 cargo test --all-features -p quip-runtime --lib observer
 cargo test --all-features -p quip-agent --lib observer
@@ -176,6 +177,13 @@ cargo test --all-features -p quip-agent --test compaction pasted_withdrawals
 cargo test --all-features -p quip-agent --lib historical_rule_recovery
 cargo test --all-features -p quip-tui --lib observer
 ```
+
+The reply tests send a silent write before a valid reply and write in the
+same response. Check that only the second write reaches the journal and
+filesystem. Repeat after steering, advice and an intervention. A later
+tool can run without another reply until a new message arrives. Also
+check that compaction preserves an unanswered request and that asking
+the observer directly does not require an extra reply from the parent.
 
 The observer runs between generations on the selected chat route. It
 takes a fresh reservation and caps each request, including output, at the
@@ -206,9 +214,10 @@ length stop ends the model reservation even if the reply contains an
 unusable tool fragment. With a broken stream the worker must drain first.
 
 Only the executor can append an observer note to this chat. Imported
-notes cannot claim that origin. An intervention resumes the same lease
-and may reopen a final answer once. A queued task that starts after that
-answer gets its own allowance. Confirm in the loopback tests that a
+notes cannot claim that origin. Advice and interventions resume the
+same lease. Either can reopen a final answer once. If the observer also
+reviews an edit to memory, its second note cannot settle the first one.
+A queued task that starts after that answer gets its own allowance. Confirm in the loopback tests that a
 saved result stays attached to its original call and no effect repeats.
 
 For memory review, run the tests in `executor::observer::notes`. Both

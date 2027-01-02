@@ -33,7 +33,7 @@ fn refused_in_label(character: char) -> bool {
 /// Unicode's `Default_Ignorable_Code_Point` characters that are not format
 /// characters: renderers show them as nothing, so they could hide text in a
 /// label that looks harmless.
-fn is_default_ignorable(character: char) -> bool {
+pub(crate) fn is_default_ignorable(character: char) -> bool {
     matches!(
         character,
         '\u{034f}'
